@@ -25,6 +25,13 @@ SCRIPT = Path(sys.argv[1]).resolve()
 ROOT = SCRIPT.parent.parent
 ALIASES = ("fastmcp", "fastmcp_rust")
 LIB_KINDS = {"lib", "rlib", "proc-macro", "dylib", "cdylib", "staticlib"}
+FND01_POLICY_TARGET = "fastmcp-rust::--test::fnd_01_a_evidence_binding"
+SDK_BATCH_EXAMPLE = "fnd_01_sdk_batch"
+COMPILE_PROFILES = {
+    "default": [],
+    "modern-only": ["--no-default-features"],
+    "all-features": ["--all-features"],
+}
 
 # THE LANE PARTITION (bd-green-rch-batch-unsatisfiable-qkr6e).
 #
@@ -63,7 +70,7 @@ LIB_KINDS = {"lib", "rlib", "proc-macro", "dylib", "cdylib", "staticlib"}
 #   baseline carries all eight. If a remote run of it proves otherwise, add it
 #   here WITH the observed failure, not on the strength of this reasoning.
 LOCAL_LANE = {
-    "fastmcp-rust::--test::fnd_01_a_evidence_binding":
+    FND01_POLICY_TARGET:
         "shells out to git (std::process::Command::new(\"git\"), :397) and reads "
         "AGENTS.md from the repository root (:767); the file's own comment at :408 "
         "already records that this check cannot evaluate on a worker",
@@ -132,6 +139,16 @@ def json_objects(text):
         position = end
         if isinstance(value, dict):
             yield value
+
+
+def sdk_batch_executable(target_directory, target):
+    if not re.fullmatch(r"[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)+", target):
+        raise Rejected(f"invalid SDK batch target triple: {target}")
+    name = SDK_BATCH_EXAMPLE + (".exe" if os.name == "nt" else "")
+    path = target_directory / target / "debug" / "examples" / name
+    if not path.resolve().is_relative_to(target_directory) or not path.is_file() or not os.access(path, os.X_OK):
+        raise Rejected(f"RCH did not deliver the {SDK_BATCH_EXAMPLE} executable to {path}")
+    return path
 
 
 class Rejected(Exception):
@@ -301,6 +318,64 @@ def self_test(gates):
         raise Rejected("manifest harness declaration was ignored")
     print("PASS custom_harness_manifest_negative")
     source_admission_self_test(gates.output)
+    sdk_batch_handoff_self_test(gates.output)
+    compile_profiles_self_test(gates)
+
+
+def compile_profiles_self_test(gates):
+    expected_flags = [("default", []), ("modern-only", ["--no-default-features"]),
+                      ("all-features", ["--all-features"])]
+    if list(COMPILE_PROFILES.items()) != expected_flags:
+        raise Rejected("workspace compile profiles differ from the required profiles")
+    expected = [name for name, _ in expected_flags]
+    attempted = []
+
+    def run(profile):
+        attempted.append(profile)
+        gates.run(f"compile-profile-control-{profile}", [(profile, "true")], [profile])
+
+    run_compile_profiles(expected, run)
+    if attempted != expected:
+        raise Rejected("compile matrix omitted a required profile")
+    print("PASS compile_profiles_positive")
+    attempted.clear()
+
+    def planted_failure(profile):
+        if profile == "modern-only":
+            attempted.append(profile)
+            gates.run(f"compile-profile-negative-{profile}", [(profile, "false")], [profile])
+        else:
+            run(profile)
+
+    try:
+        run_compile_profiles(expected, planted_failure)
+    except Rejected as error:
+        if "modern-only" not in str(error) or attempted != expected:
+            raise
+    else:
+        raise Rejected("compile matrix accepted a failed profile")
+    print("PASS compile_profiles_failed_arm_negative")
+
+
+def sdk_batch_handoff_self_test(output):
+    build_dir = output / "sdk target fixture"
+    target = "aarch64-apple-darwin"
+    name = SDK_BATCH_EXAMPLE + (".exe" if os.name == "nt" else "")
+    fixture = build_dir / target / "debug" / "examples" / name
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text("#!/bin/sh\nexit 0\n")
+    fixture.chmod(0o700)
+    if sdk_batch_executable(build_dir, target) != fixture:
+        raise Rejected("SDK batch handoff did not select the build's executable")
+    print("PASS sdk_batch_handoff_positive")
+    try:
+        sdk_batch_executable(build_dir, "x86_64-apple-darwin")
+    except Rejected as error:
+        if "did not deliver" not in str(error):
+            raise
+    else:
+        raise Rejected("SDK batch handoff accepted only an executable for another target")
+    print("PASS sdk_batch_handoff_wrong_target_negative")
 
 
 def source_admission_self_test(output):
@@ -500,9 +575,14 @@ def select_targets(inventory, packages, workspace, selectors, compile_only=False
     return sorted(selected, key=lambda target: target["id"])
 
 
-def observe_tests(list_log, run_log, filters):
+def listed_tests(list_log, filters):
     listed = re.findall(r"^(.+): test$", list_log, re.MULTILINE)
     required = [name for name in listed if not filters or any(value in name for value in filters)]
+    return listed, required
+
+
+def observe_tests(list_log, run_log, filters):
+    listed, required = listed_tests(list_log, filters)
     events = list(json_objects(run_log))
     started = [event["name"] for event in events if event.get("type") == "test" and event.get("event") == "started"]
     passed = [event["name"] for event in events if event.get("type") == "test" and event.get("event") == "ok"]
@@ -524,6 +604,17 @@ def observe_tests(list_log, run_log, filters):
             "passed": sorted(passed), "failed_or_ignored": failed, "suites": suites, "reasons": reasons}
 
 
+def run_compile_profiles(profiles, run):
+    failures = []
+    for profile in profiles:
+        try:
+            run(profile)
+        except Rejected as error:
+            failures.append(f"{profile}: {error}")
+    if failures:
+        raise Rejected("compile matrix failed:\n" + "\n".join(failures))
+
+
 def qualify(args, gates, receipt):
     packages, workspace, selectors, scope_features = parse_scope(args.scope)
     feature_args = scope_features + (["--features", args.features] if args.features else [])
@@ -531,6 +622,8 @@ def qualify(args, gates, receipt):
         feature_args.append("--all-features")
     if args.no_default_features:
         feature_args.append("--no-default-features")
+    if args.all_profiles and (not args.check_only or args.clippy or feature_args):
+        raise Rejected("--all-profiles requires --check-only without explicit feature flags")
     head = git("rev-parse", "HEAD")
     source_paths = workspace_source_paths(tomllib.loads(git("show", f"{head}:Cargo.toml")))
     admit_source_inputs(ROOT, source_paths)
@@ -556,8 +649,8 @@ def qualify(args, gates, receipt):
     inventories = {}
     metadata = {}
     metadata_checks = []
-    for name, flags in (("default", []), ("modern-only", ["--no-default-features"]),
-                        ("all-features", ["--all-features"]), ("selected", feature_args)):
+    for name, flags in (COMPILE_PROFILES if args.all_profiles else
+                        {**COMPILE_PROFILES, "selected": feature_args}).items():
         path = gates.output / f"metadata-{name}.json"
         argv = ["cargo", f"+{pin}", "metadata", "--locked", "--format-version", "1", *flags]
         metadata_checks.append((name, redirected(argv, path, gates.output / f"metadata-{name}.log")))
@@ -569,15 +662,23 @@ def qualify(args, gates, receipt):
     if git("rev-parse", "HEAD") != head:
         raise Rejected("compilation inputs moved while freezing metadata")
     admit_source_inputs(ROOT, source_paths)
-    selected = select_targets(inventories["selected"], packages, workspace, selectors,
-                              compile_only=args.check_only or args.clippy)
-    receipt["required_targets"] = [target["id"] for target in selected]
+    if args.all_profiles:
+        selected_profiles = {name: select_targets(inventories[name], packages, workspace, selectors,
+                                                  compile_only=True) for name in COMPILE_PROFILES}
+        required_by_profile = {name: [target["id"] for target in targets]
+                               for name, targets in selected_profiles.items()}
+        receipt["required_targets_by_profile"] = required_by_profile
+        receipt["required_targets"] = sorted(set().union(*required_by_profile.values()))
+        write_json(gates.output / "required-targets.json", selected_profiles)
+    else:
+        selected = select_targets(inventories["selected"], packages, workspace, selectors,
+                                  compile_only=args.check_only or args.clippy)
+        receipt["required_targets"] = [target["id"] for target in selected]
+        write_json(gates.output / "required-targets.json", selected)
     receipt["metadata_scope"] = (
-        "Cargo metadata resolves workspace feature unification. Eligibility is a candidate inventory, "
-        "not proof that a per-package execution enables a target. Every selected test target is "
-        "compiled, discovered and run explicitly; a skipped/empty target cannot pass."
+        "Cargo metadata resolves workspace feature unification. Eligibility describes the planned "
+        "targets, while the command logs report what Cargo actually checked or ran."
     )
-    write_json(gates.output / "required-targets.json", selected)
     rch = shutil.which("rch")
     if not rch:
         raise Rejected("installed rch is unavailable")
@@ -679,35 +780,6 @@ def qualify(args, gates, receipt):
         })
         return stdout.read_text(errors="replace")
 
-    # A lane key that matches no real target is worse than no key at all: its
-    # rows would stay on the remote lane, permanently red, while the receipt
-    # claimed a partition that covered them. Validate against the FULL
-    # inventory rather than the selected subset, so a narrowly scoped run does
-    # not report a stale declaration it simply did not select.
-    all_ids = inventory_ids(inventories["selected"])
-    unknown_lane_keys = sorted(set(LOCAL_LANE) - all_ids)
-    if unknown_lane_keys:
-        raise Rejected("LOCAL_LANE names targets that do not exist in the inventory; "
-                       f"the declaration is stale: {unknown_lane_keys}")
-    receipt["lane_partition"] = {
-        "rule": (
-            "Every required target runs exactly once. A target listed in LOCAL_LANE runs on "
-            "this host because its assertions read inputs RCH does not transfer (.rchignore "
-            "excludes .git/, and a worker has no git repository); every other target runs on "
-            "RCH exactly as before. No row is skipped, ignored or made conditional, so this "
-            "is a scope split of the instrument and not a relaxation of any assertion."
-        ),
-        "local": LOCAL_LANE,
-        "selected_local": sorted(set(LOCAL_LANE) & set(receipt["required_targets"])),
-        "selected_remote": sorted(set(receipt["required_targets"]) - set(LOCAL_LANE)),
-        "receipt_scope": (
-            "Each lane binds its own host, toolchain, profile, features and executed test "
-            "IDs. Neither lane's result is evidence for the other lane's rows, and "
-            "required/executed set equality (PL-1) is checked per lane and then over the "
-            "union."
-        ),
-    }
-
     if args.check_only or args.clippy:
         scope = ["--workspace"] if workspace else [value for name in packages for value in ("-p", name)]
         for flag, name in selectors:
@@ -715,12 +787,37 @@ def qualify(args, gates, receipt):
             if name is not None:
                 scope.append(name)
         command = "clippy" if args.clippy else "check"
+        if args.all_profiles:
+            receipt["mode"] = "compile matrix; no tests executed"
+
+            def check_profile(profile):
+                remote(f"check-{profile}", cargo_base + [command, *common, "--keep-going",
+                                                        *COMPILE_PROFILES[profile], *scope],
+                       required_by_profile[profile])
+
+            run_compile_profiles(COMPILE_PROFILES, check_profile)
+            return
         argv = cargo_base + [command, *common, *scope]
         if args.clippy:
             argv += ["--", "-D", "warnings"]
         remote(command, argv, receipt["required_targets"])
         receipt["mode"] = "compile-only; no tests executed"
         return
+
+    # Check the lane declarations against the full inventory so a stale key
+    # cannot send a checkout-dependent test to the wrong runner.
+    unknown_lane_keys = sorted(set(LOCAL_LANE) - inventory_ids(inventories["selected"]))
+    if unknown_lane_keys:
+        raise Rejected("LOCAL_LANE names targets that do not exist in the inventory; "
+                       f"the declaration is stale: {unknown_lane_keys}")
+    receipt["lane_partition"] = {
+        "rule": ("Run each required test target once. Targets in LOCAL_LANE read checkout "
+                 "inputs on this host. Other test targets use RCH."),
+        "local": LOCAL_LANE,
+        "selected_local": sorted(set(LOCAL_LANE) & set(receipt["required_targets"])),
+        "selected_remote": sorted(set(receipt["required_targets"]) - set(LOCAL_LANE)),
+        "receipt_scope": "Each lane records its host, profile and exact executed test IDs.",
+    }
     receipt["mode"] = "selected test targets"
     receipt["doctests"] = "not selected; only explicitly inventoried libtest targets are covered"
     for index, target in enumerate(selected):
@@ -736,8 +833,33 @@ def qualify(args, gates, receipt):
         run = local if target["id"] in LOCAL_LANE else remote
         run(label + "-compile", argv + ["--no-run"], [target["id"]])
         listing = run(label + "-list", argv + ["--", "--list"], [target["id"]])
-        execution = run(label + "-run", argv + ["--", "-Z", "unstable-options", "--format", "json",
-                                                "--test-threads", str(args.test_threads), *args.filter], [target["id"]])
+        execution_argv = argv + ["--", "-Z", "unstable-options", "--format", "json",
+                                 "--test-threads", str(args.test_threads), *args.filter]
+        if target["id"] == FND01_POLICY_TARGET and any(
+            name.startswith("fnd_01_b_sdk_batch_") for name in listed_tests(listing, args.filter)[1]
+        ):
+            # The example runs on the Git checkout host. RCH must build for
+            # that host and return the executable to this run's new directory.
+            example_id = target_id(target["package"], "--example", SDK_BATCH_EXAMPLE)
+            compiler = local(label + "-sdk-batch-host", ["rustc", f"+{pin}", "-vV"], [example_id])
+            hosts = re.findall(r"^host: (\S+)$", compiler, re.MULTILINE)
+            if len(hosts) != 1:
+                raise Rejected("could not establish the SDK batch execution host target from rustc -vV")
+            host = hosts[0]
+            if args.target and args.target != host:
+                raise Rejected(f"SDK batch tests need the native host target {host}; got {args.target}")
+            sdk_target_dir = gates.output / "sdk-batch-target"
+            sdk_target_dir.mkdir()
+            remote(label + "-sdk-batch-build",
+                   cargo_base + ["build", *common, *([] if args.target else ["--target", host]),
+                                 "--target-dir", str(sdk_target_dir), "-p", target["package"],
+                                 "--example", SDK_BATCH_EXAMPLE], [example_id])
+            executable = sdk_batch_executable(sdk_target_dir, host)
+            with executable.open("rb") as binary:
+                receipt["fnd01_sdk_batch"] = {"path": str(executable), "target": host,
+                                              "sha256": hashlib.file_digest(binary, "sha256").hexdigest()}
+            execution_argv = ["env", f"FASTMCP_FND01_SDK_BATCH_BIN={executable}", *execution_argv]
+        execution = run(label + "-run", execution_argv, [target["id"]])
         observed = observe_tests(listing, execution, args.filter)
         observed["lane"] = "local-policy" if target["id"] in LOCAL_LANE else "rch-remote"
         observed["lane_reason"] = LOCAL_LANE.get(target["id"])
@@ -767,6 +889,8 @@ def main():
     parser.add_argument("--test-threads", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--all-profiles", action="store_true",
+                        help="run --check-only with default, no default, and all features")
     parser.add_argument("--clippy", action="store_true")
     parser.add_argument("--beads", default="")
     parser.add_argument("--out", help="parent directory for a fresh retained run directory")
