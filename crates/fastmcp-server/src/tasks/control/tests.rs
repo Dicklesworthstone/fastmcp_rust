@@ -51,6 +51,7 @@ struct AsyncControlStore {
     inner: InMemoryFinalTaskStore,
     metadata_gate: Gate,
     payload_gate: Gate,
+    request_prewrite_gate: Gate,
     write_gate: Gate,
     audit_gate: Gate,
     retention_receipt_gate: Gate,
@@ -71,14 +72,17 @@ struct AsyncControlStore {
     cancel_write_with_error: AtomicBool,
     wait_for_request_cancellation: AtomicBool,
     request_cancellation_observed: AtomicBool,
+    before_request_write: Mutex<Option<Hook>>,
     after_write: Mutex<Option<Hook>>,
     before_intent_read: Mutex<Option<Hook>>,
     audit_override: Mutex<Option<TaskRetentionAuditPage>>,
     substitute_retention_receipt: AtomicBool,
     fail_reclamation_after_write: AtomicBool,
+    omit_request_admission: AtomicBool,
     omit_application_admission: AtomicBool,
     substitute_application_receipt: AtomicBool,
     fail_application_after_write: AtomicBool,
+    request_expiry_calls: AtomicUsize,
     application_expiry_calls: AtomicUsize,
     application_readback: Mutex<Option<FinalTaskSnapshot>>,
 }
@@ -89,6 +93,7 @@ impl AsyncControlStore {
             inner: InMemoryFinalTaskStore::default(),
             metadata_gate: Gate::new(),
             payload_gate: Gate::new(),
+            request_prewrite_gate: Gate::new(),
             write_gate: Gate::new(),
             audit_gate: Gate::new(),
             retention_receipt_gate: Gate::new(),
@@ -109,14 +114,17 @@ impl AsyncControlStore {
             cancel_write_with_error: AtomicBool::new(false),
             wait_for_request_cancellation: AtomicBool::new(false),
             request_cancellation_observed: AtomicBool::new(false),
+            before_request_write: Mutex::new(None),
             after_write: Mutex::new(None),
             before_intent_read: Mutex::new(None),
             audit_override: Mutex::new(None),
             substitute_retention_receipt: AtomicBool::new(false),
             fail_reclamation_after_write: AtomicBool::new(false),
+            omit_request_admission: AtomicBool::new(false),
             omit_application_admission: AtomicBool::new(false),
             substitute_application_receipt: AtomicBool::new(false),
             fail_application_after_write: AtomicBool::new(false),
+            request_expiry_calls: AtomicUsize::new(0),
             application_expiry_calls: AtomicUsize::new(0),
             application_readback: Mutex::new(None),
         }
@@ -125,6 +133,13 @@ impl AsyncControlStore {
     fn unexpected_sync<T>(&self) -> T {
         self.synchronous_calls.fetch_add(1, Ordering::SeqCst);
         panic!("a control RPC called a synchronous store fallback");
+    }
+
+    fn before_request_write(&self) {
+        let hook = self.before_request_write.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn after_write(&self) {
@@ -396,19 +411,27 @@ impl FinalTaskStore for AsyncControlStore {
         _ctx: &'a McpContext,
         expected: &'a FinalTaskSnapshot,
     ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+        self.request_expiry_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move { self.inner.expire_task_execution_if_current(expected) })
     }
 
     fn replace_task_and_append_input_if_current_with_context<'a>(
         &'a self,
-        ctx: &'a McpContext,
-        expected: &'a FinalTaskSnapshot,
+        admission: FinalTaskRequestControlAdmission<'a>,
         task: FinalTask,
         notification: FinalTaskStatusNotification,
         input_responses: FinalTaskInputResponses,
     ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
         self.update_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
+            self.request_prewrite_gate.wait().await;
+            self.before_request_write();
+            if self.omit_request_admission.load(Ordering::SeqCst) {
+                return Ok(Some(admission.expected().clone()));
+            }
+            admission.checkpoint_before_write()?;
+            let ctx = admission.context();
+            let expected = admission.expected();
             if self.wait_for_request_cancellation.load(Ordering::SeqCst) {
                 ctx.request_cancelled().await;
                 self.request_cancellation_observed
@@ -438,13 +461,20 @@ impl FinalTaskStore for AsyncControlStore {
 
     fn request_cancellation_and_clear_input_if_current_with_context<'a>(
         &'a self,
-        ctx: &'a McpContext,
-        expected: &'a FinalTaskSnapshot,
+        admission: FinalTaskRequestControlAdmission<'a>,
         task: FinalTask,
         notification: FinalTaskStatusNotification,
     ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
         self.cancel_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
+            self.request_prewrite_gate.wait().await;
+            self.before_request_write();
+            if self.omit_request_admission.load(Ordering::SeqCst) {
+                return Ok(Some(admission.expected().clone()));
+            }
+            admission.checkpoint_before_write()?;
+            let ctx = admission.context();
+            let expected = admission.expected();
             self.write_gate.wait().await;
             self.request_cancellation_observed
                 .store(ctx.ensure_live().is_err(), Ordering::SeqCst);
@@ -742,6 +772,283 @@ impl std::task::Wake for WakeCount {
 
     fn wake_by_ref(self: &Arc<Self>) {
         self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn request_control<'a>(
+    fixture: &'a Fixture,
+    responses: &'a FinalTaskInputResponses,
+    cancel: bool,
+) -> Pin<Box<dyn Future<Output = McpResult<()>> + Send + 'a>> {
+    Box::pin(async move {
+        if cancel {
+            fixture
+                .runtime
+                .cancel_task_for_request_with_cx(&fixture.ctx, &fixture.task_id)
+                .await
+                .map(|_| ())
+        } else {
+            fixture
+                .runtime
+                .update_task_for_request_with_cx(&fixture.ctx, &fixture.task_id, responses)
+                .await
+                .map(|_| ())
+        }
+    })
+}
+
+#[test]
+fn async_request_controls_reject_exhausted_shared_quota_before_write() {
+    for cancel in [false, true] {
+        let fixture = Fixture::new(true);
+        let sibling = McpContext::new(fixture.ctx.cx().clone(), 3);
+        let before = fixture.snapshot();
+        let retained = fixture.store.inner.retained_payload_bytes();
+        fixture.store.request_prewrite_gate.close();
+        let responses = roots_response();
+        let mut operation = request_control(&fixture, &responses, cancel);
+        assert!(poll_once(operation.as_mut()).is_pending());
+        let expiry_calls = fixture.store.request_expiry_calls.load(Ordering::SeqCst);
+        let tightened = fixture
+            .ctx
+            .clone()
+            .with_budget_ceiling(asupersync::Budget::new().with_poll_quota(0));
+        fixture.store.request_prewrite_gate.release();
+        let error = ready(poll_once(operation.as_mut())).unwrap_err();
+        assert_eq!(error.code, McpError::request_cancelled().code);
+        assert!(!error.message.contains("may have committed"));
+        assert_eq!(tightened.budget().poll_quota, 0);
+        assert!(!fixture.ctx.cx().is_cancel_requested());
+        assert!(sibling.checkpoint().is_ok());
+        assert_eq!(fixture.snapshot().generation(), before.generation());
+        assert!(final_tasks_match_exactly(fixture.snapshot().task(), before.task()).unwrap());
+        assert_eq!(fixture.store.inner.retained_payload_bytes(), retained);
+        assert!(
+            !fixture
+                .store
+                .inner
+                .is_cancellation_requested(&fixture.task_id)
+                .unwrap()
+        );
+        assert_eq!(
+            fixture.store.request_expiry_calls.load(Ordering::SeqCst),
+            expiry_calls
+        );
+        assert_eq!(fixture.store.committed_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.notifications.load(Ordering::SeqCst), 0);
+        fixture.store.assert_async_only();
+    }
+}
+
+#[test]
+fn async_request_controls_cancel_silent_prewrite_waits_without_mutation() {
+    for cancel in [false, true] {
+        for cancel_caller in [false, true] {
+            let fixture = Fixture::new(true);
+            let before = fixture.snapshot();
+            let retained = fixture.store.inner.retained_payload_bytes();
+            fixture.store.request_prewrite_gate.close();
+            let responses = roots_response();
+            let mut operation = request_control(&fixture, &responses, cancel);
+            let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut poll = Context::from_waker(&waker);
+            assert!(operation.as_mut().poll(&mut poll).is_pending());
+            let expiry_calls = fixture.store.request_expiry_calls.load(Ordering::SeqCst);
+            if cancel_caller {
+                fixture
+                    .ctx
+                    .cx()
+                    .cancel_with(asupersync::types::CancelKind::User, None);
+            } else {
+                assert!(fixture.ctx.request_cancellation().cancel());
+            }
+            assert!(wakes.0.load(Ordering::SeqCst) > 0);
+            let error = ready(operation.as_mut().poll(&mut poll)).unwrap_err();
+            assert_eq!(error.code, McpError::request_cancelled().code);
+            assert!(!error.message.contains("may have committed"));
+            assert!(!fixture.store.request_prewrite_gate.open.load(Ordering::SeqCst));
+            assert_eq!(fixture.snapshot().generation(), before.generation());
+            assert!(
+                final_tasks_match_exactly(fixture.snapshot().task(), before.task()).unwrap()
+            );
+            assert_eq!(fixture.store.inner.retained_payload_bytes(), retained);
+            assert!(
+                !fixture
+                    .store
+                    .inner
+                    .is_cancellation_requested(&fixture.task_id)
+                    .unwrap()
+            );
+            assert_eq!(
+                fixture.store.request_expiry_calls.load(Ordering::SeqCst),
+                expiry_calls
+            );
+            assert_eq!(fixture.store.committed_writes.load(Ordering::SeqCst), 0);
+            assert_eq!(fixture.notifications.load(Ordering::SeqCst), 0);
+            fixture.store.assert_async_only();
+        }
+    }
+}
+
+#[test]
+fn async_request_controls_revalidate_authority_at_the_first_write() {
+    for cancel in [false, true] {
+        for revoke in [false, true] {
+            for revoke_in_provider in [false, true] {
+                let fixture = Fixture::new(true);
+                let before = fixture.snapshot();
+                let retained = fixture.store.inner.retained_payload_bytes();
+                fixture.store.request_prewrite_gate.close();
+                if revoke_in_provider {
+                    let ctx = fixture.ctx.clone();
+                    *fixture.store.before_request_write.lock().unwrap() = Some(Box::new(move || {
+                        if revoke {
+                            assert!(ctx.disable_tool("async-control"));
+                        }
+                    }));
+                }
+                let responses = roots_response();
+                let mut operation = request_control(&fixture, &responses, cancel);
+                assert!(poll_once(operation.as_mut()).is_pending());
+                let expiry_calls = fixture.store.request_expiry_calls.load(Ordering::SeqCst);
+                if revoke && !revoke_in_provider {
+                    assert!(fixture.ctx.disable_tool("async-control"));
+                }
+                fixture.store.request_prewrite_gate.release();
+                let result = ready(poll_once(operation.as_mut()));
+                if revoke {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code, McpError::invalid_params("Task not found").code);
+                    assert!(!error.message.contains("may have committed"));
+                    assert_eq!(fixture.snapshot().generation(), before.generation());
+                    assert!(
+                        final_tasks_match_exactly(fixture.snapshot().task(), before.task()).unwrap()
+                    );
+                    assert_eq!(fixture.store.inner.retained_payload_bytes(), retained);
+                    assert!(
+                        !fixture
+                            .store
+                            .inner
+                            .is_cancellation_requested(&fixture.task_id)
+                            .unwrap()
+                    );
+                    assert_eq!(
+                        fixture.store.request_expiry_calls.load(Ordering::SeqCst),
+                        expiry_calls
+                    );
+                    assert_eq!(fixture.store.committed_writes.load(Ordering::SeqCst), 0);
+                    assert_eq!(fixture.notifications.load(Ordering::SeqCst), 0);
+                } else {
+                    result.expect("unchanged authority admits the exact pending control");
+                    assert_eq!(fixture.store.committed_writes.load(Ordering::SeqCst), 1);
+                    assert!(fixture.snapshot().generation() > before.generation());
+                    if cancel {
+                        assert!(matches!(fixture.snapshot().task(), FinalTask::Cancelled(_)));
+                    } else {
+                        fixture.assert_accepted_roots();
+                    }
+                }
+                fixture.store.assert_async_only();
+            }
+        }
+    }
+}
+
+#[test]
+fn async_request_controls_reject_receipts_without_write_admission() {
+    for cancel in [false, true] {
+        let fixture = Fixture::new(true);
+        let before = fixture.snapshot();
+        let retained = fixture.store.inner.retained_payload_bytes();
+        fixture.store.request_prewrite_gate.close();
+        fixture
+            .store
+            .omit_request_admission
+            .store(true, Ordering::SeqCst);
+        let responses = roots_response();
+        let mut operation = request_control(&fixture, &responses, cancel);
+        assert!(poll_once(operation.as_mut()).is_pending());
+        let expiry_calls = fixture.store.request_expiry_calls.load(Ordering::SeqCst);
+        fixture.store.request_prewrite_gate.release();
+        let error = ready(poll_once(operation.as_mut())).unwrap_err();
+        assert_eq!(error.code, McpError::internal_error("").code);
+        assert!(error.message.contains("without admitting the write"));
+        assert!(fixture.ctx.ensure_live().is_ok());
+        assert_eq!(fixture.snapshot().generation(), before.generation());
+        assert!(final_tasks_match_exactly(fixture.snapshot().task(), before.task()).unwrap());
+        assert_eq!(fixture.store.inner.retained_payload_bytes(), retained);
+        assert!(
+            !fixture
+                .store
+                .inner
+                .is_cancellation_requested(&fixture.task_id)
+                .unwrap()
+        );
+        assert_eq!(
+            fixture.store.request_expiry_calls.load(Ordering::SeqCst),
+            expiry_calls
+        );
+        assert_eq!(fixture.store.committed_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.notifications.load(Ordering::SeqCst), 0);
+        fixture.store.assert_async_only();
+    }
+}
+
+#[test]
+fn async_request_control_deadline_releases_silent_prewrite_without_mutation() {
+    for cancel in [false, true] {
+        let (host, clock_caller, clock, timer) = virtual_deadline_caller();
+        let caller = host.request_cx_with_budget(
+            Budget::INFINITE.with_deadline(clock_caller.now().saturating_add_nanos(1_000_000_000)),
+        );
+        let mut fixture = Fixture::new(true);
+        fixture.ctx = fixture.ctx.clone().with_request_cx(caller.clone());
+        let before = fixture.snapshot();
+        let retained = fixture.store.inner.retained_payload_bytes();
+        fixture.store.request_prewrite_gate.close();
+        let responses = roots_response();
+        let mut pending = request_control(&fixture, &responses, cancel);
+        let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut poll = Context::from_waker(&waker);
+        assert!(pending.as_mut().poll(&mut poll).is_pending());
+        let expiry_calls = fixture.store.request_expiry_calls.load(Ordering::SeqCst);
+        assert_eq!(timer.pending_count(), 1);
+        let before_deadline = wakes.0.load(Ordering::SeqCst);
+        assert_eq!(
+            advance_virtual_deadline(&host, &clock, &timer, 1_000_000_000),
+            1
+        );
+        assert!(wakes.0.load(Ordering::SeqCst) > before_deadline);
+        let error = ready(pending.as_mut().poll(&mut poll)).unwrap_err();
+        assert_eq!(error.code, McpError::request_cancelled().code);
+        assert!(!error.message.contains("may have committed"));
+        assert!(!caller.is_cancel_requested());
+        assert!(!fixture.store.request_prewrite_gate.open.load(Ordering::SeqCst));
+        assert_eq!(fixture.store.committed_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.store.inner.retained_payload_bytes(), retained);
+        assert_eq!(fixture.snapshot().generation(), before.generation());
+        assert!(final_tasks_match_exactly(fixture.snapshot().task(), before.task()).unwrap());
+        assert!(
+            !fixture
+                .store
+                .inner
+                .is_cancellation_requested(&fixture.task_id)
+                .unwrap()
+        );
+        assert_eq!(
+            fixture.store.request_expiry_calls.load(Ordering::SeqCst),
+            expiry_calls
+        );
+        assert_eq!(fixture.notifications.load(Ordering::SeqCst), 0);
+        assert_eq!(timer.pending_count(), 0);
+        fixture.store.assert_async_only();
+        drop(pending);
+        drop(fixture);
+        drop(caller);
+        drop(clock_caller);
+        assert!(host.shutdown_timeout(StdDuration::from_secs(1)));
     }
 }
 

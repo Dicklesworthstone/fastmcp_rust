@@ -244,15 +244,17 @@ impl FinalTaskStore for AsyncControlHttpStore {
 
     fn replace_task_and_append_input_if_current_with_context<'a>(
         &'a self,
-        ctx: &'a McpContext,
-        expected: &'a FinalTaskSnapshot,
+        admission: FinalTaskRequestControlAdmission<'a>,
         task: ControlTask,
         notification: ControlNotification,
         inputs: ControlInputs,
     ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
         self.constructed.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
+            let ctx = admission.context();
             self.wait_for_write(ctx).await?;
+            admission.checkpoint_before_write()?;
+            let expected = admission.expected();
             let result = self.inner.replace_task_and_append_input_if_current(
                 expected,
                 task,
@@ -271,14 +273,16 @@ impl FinalTaskStore for AsyncControlHttpStore {
 
     fn request_cancellation_and_clear_input_if_current_with_context<'a>(
         &'a self,
-        ctx: &'a McpContext,
-        expected: &'a FinalTaskSnapshot,
+        admission: FinalTaskRequestControlAdmission<'a>,
         task: ControlTask,
         notification: ControlNotification,
     ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
         self.constructed.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
+            let ctx = admission.context();
             self.wait_for_write(ctx).await?;
+            admission.checkpoint_before_write()?;
+            let expected = admission.expected();
             let result = self
                 .inner
                 .request_cancellation_and_clear_input_if_current(expected, task, notification)?;
@@ -1043,6 +1047,131 @@ fn public_task_control_cancelled_before_poll_never_constructs_store_operations()
             serde_json::to_vec(&store.inner.latest_notification(&id)).unwrap(),
             notification
         );
+    }
+}
+
+#[test]
+fn public_task_controls_cancel_prewrite_without_losing_sibling_progress() {
+    for method in [
+        fastmcp_protocol::tasks_extension::TASK_UPDATE,
+        fastmcp_protocol::TASK_CANCEL,
+    ] {
+        for cancel_request in [false, true] {
+            let store = Arc::new(AsyncControlHttpStore::new());
+            let task = async_control_input_task();
+            let id = task.base().task_id.clone();
+            store.seed(task);
+            let before = store.inner.get_task_snapshot(&id).unwrap().unwrap();
+            let notification = serde_json::to_vec(&store.inner.latest_notification(&id)).unwrap();
+            let retained = store.inner.retained_payload_bytes();
+            store.write_blocked.store(true, Ordering::Release);
+            let emitted = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&emitted);
+            let runtime = FinalTaskRuntime::new(
+                store.clone(),
+                FinalTaskRuntimeConfig::new(60_000, None).unwrap(),
+                Arc::new(move |_| {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+            let server = Server::new("prewrite-task-controls", "1")
+                .protocol_policy(ProtocolPolicy::ModernOnly)
+                .unwrap()
+                .mask_error_details(true)
+                .final_tasks(runtime)
+                .unwrap()
+                .build();
+            let cx = Cx::for_testing();
+            let inbound =
+                InboundRequestContext::new(cx.clone(), 91, InboundRequestTransport::Memory);
+            let request = async_control_request(method, 91);
+            let mut pending = Box::pin(server.dispatch_stateless(&inbound, &request));
+            assert!(
+                pending
+                    .as_mut()
+                    .poll(&mut TaskContext::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(store.write_entered.load(Ordering::Acquire));
+
+            let sibling_inbound =
+                InboundRequestContext::new(Cx::for_testing(), 92, InboundRequestTransport::Memory);
+            let discover = JsonRpcRequest::new(
+                SERVER_DISCOVER_METHOD,
+                Some(serde_json::json!({
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": MODERN_PROTOCOL_VERSION,
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                })),
+                92_i64,
+            );
+            let mut sibling = Box::pin(server.dispatch_stateless(&sibling_inbound, &discover));
+            let TaskPoll::Ready(sibling) = sibling
+                .as_mut()
+                .poll(&mut TaskContext::from_waker(Waker::noop()))
+            else {
+                panic!("sibling discovery must progress while Task storage waits");
+            };
+            let sibling = sibling.unwrap();
+            assert!(sibling.error.is_none(), "{:?}", sibling.error);
+            assert!(sibling.result.is_some());
+            assert!(store.write_blocked.load(Ordering::Acquire));
+
+            if cancel_request {
+                cx.cancel_with(CancelKind::User, None);
+            } else {
+                store.release_write();
+            }
+            let TaskPoll::Ready(response) = pending
+                .as_mut()
+                .poll(&mut TaskContext::from_waker(Waker::noop()))
+            else {
+                panic!("prewrite cancellation or release must settle the control");
+            };
+            let response = response.expect("the Task control retains its JSON-RPC response");
+            let after = store.inner.get_task_snapshot(&id).unwrap().unwrap();
+            if cancel_request {
+                assert!(response.result.is_none());
+                let error = response
+                    .error
+                    .expect("the request was cancelled before admission");
+                assert_eq!(
+                    error.code.as_i32(),
+                    Some(i32::from(McpErrorCode::RequestCancelled))
+                );
+                assert!(error.data.is_none());
+                assert!(store.write_blocked.load(Ordering::Acquire));
+                assert_eq!(after.generation(), before.generation());
+                assert_eq!(
+                    serde_json::to_vec(after.task()).unwrap(),
+                    serde_json::to_vec(before.task()).unwrap()
+                );
+                assert_eq!(
+                    serde_json::to_vec(&store.inner.latest_notification(&id)).unwrap(),
+                    notification
+                );
+                assert_eq!(store.inner.retained_payload_bytes(), retained);
+                assert!(!store.inner.is_cancellation_requested(&id).unwrap());
+                assert_eq!(store.updates.load(Ordering::SeqCst), 0);
+                assert_eq!(store.cancellations.load(Ordering::SeqCst), 0);
+                assert_eq!(emitted.load(Ordering::SeqCst), 0);
+            } else {
+                assert!(response.error.is_none(), "{:?}", response.error);
+                assert!(response.result.is_some());
+                assert!(after.generation() > before.generation());
+                if method == fastmcp_protocol::tasks_extension::TASK_UPDATE {
+                    assert!(matches!(after.task(), ControlTask::Working(_)));
+                    assert_eq!(store.updates.load(Ordering::SeqCst), 1);
+                    assert_eq!(store.cancellations.load(Ordering::SeqCst), 0);
+                } else {
+                    assert!(matches!(after.task(), ControlTask::Cancelled(_)));
+                    assert_eq!(store.updates.load(Ordering::SeqCst), 0);
+                    assert_eq!(store.cancellations.load(Ordering::SeqCst), 1);
+                }
+            }
+            assert_eq!(store.synchronous.load(Ordering::SeqCst), 0);
+        }
     }
 }
 

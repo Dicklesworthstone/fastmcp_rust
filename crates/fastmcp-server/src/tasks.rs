@@ -53,7 +53,10 @@ pub use authorization::{
     FinalTaskAccessMetadata, FinalTaskOperation, TaskAccessAction, TaskAccessAuthorizer,
     TaskExecutionAuthorizer,
 };
-pub use control::{FinalTaskApplicationControlAdmission, FinalTaskRetentionAdmission};
+pub use control::{
+    FinalTaskApplicationControlAdmission, FinalTaskRequestControlAdmission,
+    FinalTaskRetentionAdmission,
+};
 pub use creation::FinalTaskCreationAdmission;
 pub use worker::FinalTaskWorkerAdmission;
 
@@ -1654,20 +1657,20 @@ pub trait FinalTaskStore: Send + Sync {
 
     /// Atomically commits the exact Task transition, notification and accepted
     /// inputs under the requesting caller. All synchronous CAS and receipt
-    /// requirements also apply to this asynchronous override.
+    /// requirements also apply to this asynchronous override. After any wait,
+    /// call the admission checkpoint immediately before the first irreversible
+    /// write and settle the original receipt once that boundary is crossed.
     fn replace_task_and_append_input_if_current_with_context<'a>(
         &'a self,
-        ctx: &'a McpContext,
-        expected: &'a FinalTaskSnapshot,
+        admission: FinalTaskRequestControlAdmission<'a>,
         task: FinalTask,
         notification: FinalTaskStatusNotification,
         input_responses: FinalTaskInputResponses,
     ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
         Box::pin(async move {
-            ctx.checkpoint()
-                .map_err(|_| McpError::request_cancelled())?;
+            admission.checkpoint_before_write()?;
             self.replace_task_and_append_input_if_current(
-                expected,
+                admission.expected(),
                 task,
                 notification,
                 input_responses,
@@ -1678,18 +1681,18 @@ pub trait FinalTaskStore: Send + Sync {
     /// Atomically commits cooperative cancellation and clears unconsumed input.
     /// An override must return the same exact committed snapshot required by
     /// the synchronous operation; it must not reconstruct a newer live value.
+    /// Call the admission checkpoint after any wait and immediately before the
+    /// first irreversible write, then settle that original storage operation.
     fn request_cancellation_and_clear_input_if_current_with_context<'a>(
         &'a self,
-        ctx: &'a McpContext,
-        expected: &'a FinalTaskSnapshot,
+        admission: FinalTaskRequestControlAdmission<'a>,
         cancelled_task: FinalTask,
         cancelled_notification: FinalTaskStatusNotification,
     ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
         Box::pin(async move {
-            ctx.checkpoint()
-                .map_err(|_| McpError::request_cancelled())?;
+            admission.checkpoint_before_write()?;
             self.request_cancellation_and_clear_input_if_current(
-                expected,
+                admission.expected(),
                 cancelled_task,
                 cancelled_notification,
             )

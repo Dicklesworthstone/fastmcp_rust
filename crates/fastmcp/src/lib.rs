@@ -515,6 +515,7 @@ pub mod server {
     pub use fastmcp_server::{
         ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
         FinalTaskAcceptedInput, FinalTaskAccessMetadata, FinalTaskApplicationControlAdmission,
+        FinalTaskRequestControlAdmission,
         FinalTaskCreationAdmission,
         FinalTaskExecutionBudget, FinalTaskExecutionLimits, FinalTaskInitialWork,
         FinalTaskNotificationEmitter, FinalTaskOperation, FinalTaskRetentionAdmission,
@@ -1025,7 +1026,7 @@ pub use fastmcp_server::{
 pub use fastmcp_server::{
     ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
     FinalTaskAcceptedInput, FinalTaskAcceptedInputClaim, FinalTaskAccessMetadata,
-    FinalTaskApplicationControlAdmission,
+    FinalTaskApplicationControlAdmission, FinalTaskRequestControlAdmission,
     FinalTaskCreationAdmission, FinalTaskExecutionBudget, FinalTaskExecutionLimits,
     FinalTaskInitialWork, FinalTaskInitialWorkClaim, FinalTaskNotificationEmitter,
     FinalTaskOperation, FinalTaskRetentionAdmission, FinalTaskRetentionAuthority,
@@ -3785,6 +3786,7 @@ pub mod modern {
     pub use fastmcp_server::{
         ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
         FinalTaskAcceptedInput, FinalTaskAccessMetadata, FinalTaskApplicationControlAdmission,
+        FinalTaskRequestControlAdmission,
         FinalTaskCreationAdmission,
         FinalTaskExecutionBudget, FinalTaskExecutionLimits, FinalTaskInitialWork,
         FinalTaskNotificationEmitter, FinalTaskOperation, FinalTaskRetentionAdmission,
@@ -14959,7 +14961,7 @@ pub mod prelude {
     pub use crate::{
         ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
         FinalTask, FinalTaskAcceptedInput, FinalTaskAccessMetadata, FinalTaskCallToolResult,
-        FinalTaskApplicationControlAdmission,
+        FinalTaskApplicationControlAdmission, FinalTaskRequestControlAdmission,
         FinalTaskCreationAdmission, FinalTaskExecutionBudget, FinalTaskExecutionLimits,
         FinalTaskHandle, FinalTaskId, FinalTaskInitialWork, FinalTaskInputResponses,
         FinalTaskNotificationEmitter, FinalTaskOperation, FinalTaskRetentionAdmission,

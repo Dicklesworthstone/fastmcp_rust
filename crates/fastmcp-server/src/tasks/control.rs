@@ -9,6 +9,53 @@ use super::*;
 use crate::extensions::TaskControlReceipt;
 use std::task::Poll;
 
+/// Request-owned admission for one atomic Task update or cancellation.
+///
+/// The framework binds the original operation, current caller, exact expected
+/// snapshot and control action before handing this value to storage. A provider
+/// may await before writing, then must call [`Self::checkpoint_before_write`]
+/// immediately before its first irreversible write. That checkpoint revalidates
+/// request authority and transfers settlement to the original storage operation;
+/// later cancellation cannot establish that an admitted write did not commit.
+/// This value cannot be constructed or cloned by application code.
+pub struct FinalTaskRequestControlAdmission<'a> {
+    runtime: &'a FinalTaskRuntime,
+    ctx: &'a McpContext,
+    expected: &'a FinalTaskSnapshot,
+    action: TaskAccessAction,
+    receipt: &'a TaskControlReceipt,
+}
+
+impl<'a> FinalTaskRequestControlAdmission<'a> {
+    /// Returns the original request context for I/O and cancellation.
+    #[must_use]
+    pub fn context(&self) -> &'a McpContext {
+        self.ctx
+    }
+
+    /// Returns the exact generation and immutable authority to compare.
+    #[must_use]
+    pub fn expected(&self) -> &'a FinalTaskSnapshot {
+        self.expected
+    }
+
+    /// Revalidates the original control action immediately before writing.
+    pub fn checkpoint_before_write(&self) -> McpResult<()> {
+        self.ctx
+            .checkpoint()
+            .map_err(|_| McpError::request_cancelled())?;
+        self.runtime.authorize_original_operation(
+            self.ctx,
+            self.action,
+            self.expected.original_operation(),
+        )?;
+        // An application authorizer may invalidate authentication or liveness.
+        authorization::ensure_current_task_authentication(self.ctx)?;
+        self.receipt.admit_write();
+        Ok(())
+    }
+}
+
 /// Caller-owned admission for one trusted application's atomic Task control.
 ///
 /// This carries no incoming-request authorization. The application already
@@ -604,26 +651,33 @@ impl FinalTaskRuntime {
                 current.original_operation(),
             )?;
             authorization::ensure_current_task_authentication(ctx)?;
-            // Do not wrap an admitted mutation in the read guard. The provider
-            // receives the full request context so it can observe cancellation
-            // and settle its own receipt after an earlier Pending poll.
-            receipt.admit_write();
-            let result = self
+            let admission = FinalTaskRequestControlAdmission {
+                runtime: self,
+                ctx,
+                expected: &current,
+                action: TaskAccessAction::Update,
+                receipt: &receipt,
+            };
+            let pending = self
                 .store
                 .replace_task_and_append_input_if_current_with_context(
-                    ctx,
-                    &current,
+                    admission,
                     task.clone(),
                     notification.clone(),
                     outstanding_responses,
-                )
-                .await;
-            if matches!(&result, Ok(None)) {
-                receipt.no_commit();
-            }
-            let result =
-                result.map_err(|error| control_write_error(ctx, "Task input update", error));
-            if !matches!(&result, Ok(Some(_)))
+                );
+            let result = settle_request_control(
+                self,
+                ctx,
+                &current,
+                TaskAccessAction::Update,
+                &receipt,
+                "Task input update",
+                pending,
+            )
+            .await;
+            if (receipt.has_admitted_write() || matches!(&result, Ok(None)))
+                && !matches!(&result, Ok(Some(_)))
                 && self
                     .authorize_original_operation(
                         ctx,
@@ -700,26 +754,35 @@ impl FinalTaskRuntime {
                 current.original_operation(),
             )?;
             authorization::ensure_current_task_authentication(ctx)?;
-            receipt.admit_write();
-            let cancellation = self
+            let admission = FinalTaskRequestControlAdmission {
+                runtime: self,
+                ctx,
+                expected: &current,
+                action: TaskAccessAction::Cancel,
+                receipt: &receipt,
+            };
+            let pending = self
                 .store
                 .request_cancellation_and_clear_input_if_current_with_context(
-                    ctx,
-                    &current,
+                    admission,
                     cancelled_task.clone(),
                     notification.clone(),
+                );
+            let cancellation = settle_request_control(
+                self,
+                ctx,
+                &current,
+                TaskAccessAction::Cancel,
+                &receipt,
+                "Task cancellation",
+                pending,
+            )
+            .await?
+            .ok_or_else(|| {
+                McpError::invalid_params(
+                    "Task state changed before cancellation could be recorded",
                 )
-                .await;
-            if matches!(&cancellation, Ok(None)) {
-                receipt.no_commit();
-            }
-            let cancellation = cancellation
-                .map_err(|error| control_write_error(ctx, "Task cancellation", error))?
-                .ok_or_else(|| {
-                    McpError::invalid_params(
-                        "Task state changed before cancellation could be recorded",
-                    )
-                })?;
+            })?;
             let cancellation = self.validate_loaded_task_snapshot(cancellation, Some(task_id))?;
             let terminal =
                 validate_control_cancellation_receipt(&current, &cancelled_task, &cancellation)?;
@@ -1014,6 +1077,44 @@ impl FinalTaskRuntime {
             );
         }
     }
+}
+
+async fn settle_request_control(
+    runtime: &FinalTaskRuntime,
+    ctx: &McpContext,
+    expected: &FinalTaskSnapshot,
+    action: TaskAccessAction,
+    receipt: &TaskControlReceipt,
+    operation: &str,
+    future: FinalTaskStoreFuture<'_, Option<FinalTaskSnapshot>>,
+) -> McpResult<Option<FinalTaskSnapshot>> {
+    let outcome = await_admitted_write(
+        ctx,
+        future,
+        || receipt.has_admitted_write(),
+        || {
+            runtime.authorize_original_operation(ctx, action, expected.original_operation())?;
+            authorization::ensure_current_task_authentication(ctx)
+        },
+    )
+    .await;
+    let outcome = if receipt.has_admitted_write() {
+        outcome.map_err(|error| control_write_error(ctx, operation, error))?
+    } else {
+        let outcome = outcome?;
+        if outcome.is_some() {
+            return Err(McpError::internal_error(
+                "Task control backend returned a receipt without admitting the write",
+            ));
+        }
+        outcome
+    };
+    if outcome.is_none() {
+        receipt.no_commit();
+        runtime.authorize_original_operation(ctx, action, expected.original_operation())?;
+        authorization::ensure_current_task_authentication(ctx)?;
+    }
+    Ok(outcome)
 }
 
 async fn settle_application_control(
