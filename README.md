@@ -798,7 +798,7 @@ fastmcp-rust = "0.14.0"
 ```toml
 [dependencies]
 fastmcp-rust = { git = "https://github.com/Dicklesworthstone/fastmcp_rust" }
-asupersync = "=0.6.2"
+asupersync = { version = "=0.7.0", default-features = false }
 ```
 
 ### Headless server embeddings (current source tree)
@@ -2567,7 +2567,7 @@ cd my-mcp-server
 # Cargo.toml
 [dependencies]
 fastmcp-rust = { git = "https://github.com/Dicklesworthstone/fastmcp_rust" }
-asupersync = "=0.6.2"
+asupersync = { version = "=0.7.0", default-features = false }
 ```
 
 ### 3. Write Your Server

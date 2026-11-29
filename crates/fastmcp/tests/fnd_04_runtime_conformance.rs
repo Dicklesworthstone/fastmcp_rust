@@ -82,11 +82,11 @@ const TARGET_MATRIX: [&str; 3] = [
 /// archive*. A different version number does not move any of them: it
 /// invalidates them, and they must be re-derived against the new checksum
 /// before any claim is restated (FND-04-B-12).
-const PINNED_RUNTIME_VERSION: &str = "0.6.2";
+const PINNED_RUNTIME_VERSION: &str = "0.7.0";
 
 /// Exact registry checksum of the pinned runtime archive.
 const PINNED_RUNTIME_CHECKSUM: &str =
-    "e5b2e20bf4312b9fedbc06d6c7244e994119b987946f44f82a447e3bc3c9bb03";
+    "dd9be531765145b804069bc42322f736ef5b03e73717f0ff139110126eca7bf2";
 
 /// The feature that must never appear in a product dependency graph.
 const FORBIDDEN_RUNTIME_FEATURE: &str = "test-internals";
@@ -601,6 +601,128 @@ impl EffectLedger {
 // Prerequisite derivation
 // ===========================================================================
 
+/// Source observations are distinct from operational qualification. A public
+/// adapter, including one reexported from a private module, does not by itself
+/// prove the frozen cancellation, region-ownership, and target requirements.
+#[derive(Debug)]
+struct OwnProcessStdioObservation {
+    sources_present: bool,
+    public_handles: bool,
+    blocking_read: bool,
+    private_thread_fallback: bool,
+    qualification_note: &'static str,
+}
+
+fn observe_own_process_stdio(
+    io_source: &str,
+    stdio_source: &str,
+    blocking_source: &str,
+) -> OwnProcessStdioObservation {
+    let sources_present =
+        !io_source.is_empty() && !stdio_source.is_empty() && !blocking_source.is_empty();
+    let io_tokens = io_source.split_whitespace().collect::<String>();
+    let stdio_tokens = stdio_source.split_whitespace().collect::<String>();
+    let exports = io_tokens
+        .split_once("pubusestdio::{")
+        .and_then(|(_, tail)| tail.split_once("};"))
+        .map(|(items, _)| items.split(',').collect::<Vec<_>>())
+        .unwrap_or_default();
+    let both_exported = ["Stdin", "Stdout", "stdin", "stdout"]
+        .iter()
+        .all(|name| exports.contains(name));
+    let stdin_defined = stdio_tokens.contains("pubfnstdin()->Stdin");
+    // The pinned archive emits stdout through output_handle!, so searching
+    // only for a literal public stdout function incorrectly reports it absent.
+    let stdout_defined = stdio_tokens.contains("pubfnstdout()->Stdout")
+        || (stdio_tokens.contains("pubfn$constructor()->$name")
+            && stdio_tokens.contains("Stdout,stdout,Target::Stdout,"));
+    let public_handles = both_exported && stdin_defined && stdout_defined;
+    let blocking_read = stdio_source.contains("io::stdin().lock().read(");
+    let private_thread_fallback = stdio_source.contains("try_spawn_blocking_io_on_thread(")
+        || (stdio_source.contains("spawn_blocking_io_off_worker(")
+            && blocking_source
+                .contains("spawn_blocking_io_on_thread_with(f, spawn_fallback_thread)"));
+    let qualification_note = if !sources_present {
+        "stdio qualification is unavailable because required archive source is missing"
+    } else if !public_handles {
+        "both public own-process stdin/stdout exports and definitions were not observed"
+    } else if blocking_read || private_thread_fallback {
+        "public own-process handles use non-interruptible standard input and/or a helper-thread \
+         fallback; these do not meet the frozen structured cancellation contract"
+    } else {
+        "public source alone does not establish cancellation, region retirement, or target \
+         qualification; the unrecognized implementation remains unqualified"
+    };
+    OwnProcessStdioObservation {
+        sources_present,
+        public_handles,
+        blocking_read,
+        private_thread_fallback,
+        qualification_note,
+    }
+}
+
+#[test]
+fn fnd_04_b_stdio_source_probe_recognizes_reexports_without_qualifying_them() {
+    let io = "pub use stdio::{Stderr, Stdin, Stdout, stderr, stdin, stdout};";
+    let stdio = concat!(
+        "pub fn stdin() -> Stdin { Stdin }\n",
+        "pub fn $constructor() -> $name { $name }\n",
+        "output_handle!(Stdout, stdout, Target::Stdout, \"output\");\n",
+        "io::stdin().lock().read(&mut bytes);\n",
+        "spawn_blocking_io_off_worker(pool, op);\n",
+    );
+    let blocking = "spawn_blocking_io_on_thread_with(f, spawn_fallback_thread).await";
+    let observed = observe_own_process_stdio(io, stdio, blocking);
+    assert!(observed.sources_present);
+    assert!(observed.public_handles);
+    assert!(observed.blocking_read);
+    assert!(observed.private_thread_fallback);
+    assert!(observed.qualification_note.contains("do not meet"));
+
+    // A public-only implementation must not become qualified merely because
+    // known blocking/fallback spellings are absent.
+    let public_only = concat!(
+        "pub fn stdin() -> Stdin { Stdin }\n",
+        "pub fn stdout() -> Stdout { Stdout }\n",
+    );
+    let unknown = observe_own_process_stdio(io, public_only, "unrecognized implementation");
+    assert!(unknown.public_handles);
+    assert!(!unknown.blocking_read);
+    assert!(!unknown.private_thread_fallback);
+    assert!(unknown.qualification_note.contains("remains unqualified"));
+}
+
+#[test]
+fn fnd_04_b_stdio_source_probe_fails_closed_on_missing_source_or_exports() {
+    let io = "pub use stdio::{Stdin, Stdout, stdin, stdout};";
+    let stdio = concat!(
+        "pub fn stdin() -> Stdin { Stdin }\n",
+        "pub fn stdout() -> Stdout { Stdout }\n",
+    );
+    let missing_helper = observe_own_process_stdio(io, stdio, "");
+    assert!(missing_helper.public_handles);
+    assert!(!missing_helper.sources_present);
+    assert!(
+        missing_helper
+            .qualification_note
+            .contains("source is missing")
+    );
+
+    let missing_stdout_export = observe_own_process_stdio(
+        "pub use stdio::{Stdin, Stdout, stdin};",
+        stdio,
+        "helper source",
+    );
+    assert!(missing_stdout_export.sources_present);
+    assert!(!missing_stdout_export.public_handles);
+    assert!(
+        missing_stdout_export
+            .qualification_note
+            .contains("not observed")
+    );
+}
+
 /// Derives the three upstream prerequisite receipts against the pinned archive.
 ///
 /// Each observation is made by reading the archive's own source. None of them
@@ -608,9 +730,9 @@ impl EffectLedger {
 fn derive_prerequisite_receipts() -> Vec<PrerequisiteReceipt> {
     let archive_present = pinned_runtime_archive().is_some();
     let packaging = if archive_present {
-        // A registry archive under CARGO_HOME/registry/src is by construction
-        // what `cargo package` consumed; a path or git patch would not be here.
-        "registry-archive-consumable-by-cargo-package".to_owned()
+        // Presence permits source inspection; it is not evidence that this
+        // evaluator has executed cargo package or downstream installation.
+        "registry-source-present; cargo-package-not-run-by-this-evaluator".to_owned()
     } else {
         "archive-not-present-on-this-machine".to_owned()
     };
@@ -618,6 +740,10 @@ fn derive_prerequisite_receipts() -> Vec<PrerequisiteReceipt> {
     let child_region_src = read_pinned_runtime_file("src/cx/child_region.rs").unwrap_or_default();
     let cx_src = read_pinned_runtime_file("src/cx/cx.rs").unwrap_or_default();
     let process_src = read_pinned_runtime_file("src/process.rs").unwrap_or_default();
+    let blocking_src =
+        read_pinned_runtime_file("src/runtime/spawn_blocking.rs").unwrap_or_default();
+    let io_src = read_pinned_runtime_file("src/io/mod.rs").unwrap_or_default();
+    let stdio_src = read_pinned_runtime_file("src/io/stdio.rs").unwrap_or_default();
 
     // P1: an owned child region derived from an ambient `&Cx`, with
     // independent cancellation plus close/drain/quiescence semantics.
@@ -635,7 +761,12 @@ fn derive_prerequisite_receipts() -> Vec<PrerequisiteReceipt> {
     // fallback itself is not the capability and is never accepted as one.
     let handle_is_public = cx_src.contains("pub fn blocking_pool_handle(&self) -> Option<");
     let inline_fallback_still_present = cx_src.contains("None => f(child)");
-    let p2_satisfied = archive_present && handle_is_public;
+    let drained_spawn_is_public = cx_src.contains("pub fn spawn_blocking_drained");
+    let cancellable_join_is_public = blocking_src.contains("pub async fn join_cancellable");
+    let p2_satisfied = archive_present
+        && handle_is_public
+        && drained_spawn_is_public
+        && cancellable_join_is_public;
 
     // P3: a public, cancel-aware path for *this process's own* stdin/stdout
     // as well as spawned-child stdin/stdout, without test-internals, a private
@@ -643,10 +774,12 @@ fn derive_prerequisite_receipts() -> Vec<PrerequisiteReceipt> {
     let child_stdio_public = process_src
         .contains("pub fn stdout(&mut self) -> Option<ChildStdout>")
         && process_src.contains("pub fn stdin(&mut self) -> Option<ChildStdin>");
-    let own_process_stdio_public = cx_src.contains("pub fn stdin(")
-        || read_pinned_runtime_file("src/io/mod.rs")
-            .is_some_and(|io| io.contains("pub fn stdin(") || io.contains("pub fn stdout("));
-    let p3_satisfied = archive_present && child_stdio_public && own_process_stdio_public;
+    let own_stdio = observe_own_process_stdio(&io_src, &stdio_src, &blocking_src);
+    // 0.7.0 exposes own-process handles, but the inspected implementation
+    // still has uninterruptible OS work and a helper-thread fallback. Source
+    // presence alone can never substitute for target cancellation/retirement
+    // qualification, including when the implementation shape is unknown.
+    let p3_satisfied = false;
 
     vec![
         PrerequisiteReceipt {
@@ -669,11 +802,14 @@ fn derive_prerequisite_receipts() -> Vec<PrerequisiteReceipt> {
             checksum: PINNED_RUNTIME_CHECKSUM.to_owned(),
             api_observation: format!(
                 "Cx::blocking_pool_handle_public={handle_is_public}; \
+                 Cx::spawn_blocking_drained_public={drained_spawn_is_public}; \
+                 DrainedBlockingHandle::join_cancellable_public={cancellable_join_is_public}; \
                  inline_fallback_still_reachable={inline_fallback_still_present}"
             ),
             packaging: packaging.clone(),
             satisfied: p2_satisfied,
-            evidence: "src/cx/cx.rs of the pinned archive".to_owned(),
+            evidence: "src/cx/cx.rs + src/runtime/spawn_blocking.rs of the pinned archive"
+                .to_owned(),
         },
         PrerequisiteReceipt {
             ordinal: 3,
@@ -682,14 +818,21 @@ fn derive_prerequisite_receipts() -> Vec<PrerequisiteReceipt> {
             checksum: PINNED_RUNTIME_CHECKSUM.to_owned(),
             api_observation: format!(
                 "spawned_child_stdio_public={child_stdio_public}; \
-                 own_process_stdio_public={own_process_stdio_public}"
+                 own_process_stdio_public={}; own_process_sources_present={}; \
+                 own_process_blocking_read={}; own_process_private_thread_fallback={}; \
+                 own_process_cancel_aware_qualified=false",
+                own_stdio.public_handles,
+                own_stdio.sources_present,
+                own_stdio.blocking_read,
+                own_stdio.private_thread_fallback,
             ),
             packaging,
             satisfied: p3_satisfied,
-            evidence: "src/process.rs + src/io/ of the pinned archive; only spawned-child \
-                       adapters are exposed, so this process's own stdin/stdout has no \
-                       public cancel-aware asupersync path"
-                .to_owned(),
+            evidence: format!(
+                "src/process.rs + src/io/mod.rs + src/io/stdio.rs + \
+                 src/runtime/spawn_blocking.rs of the pinned archive: {}",
+                own_stdio.qualification_note,
+            ),
         },
     ]
 }
@@ -1980,60 +2123,187 @@ fn subcase_09_bounded_blocking_admission_reconciliation() -> SubcaseOutcome {
 /// A hung synchronous call must not strand the caller, and the pool must recover.
 fn subcase_10_hung_endpoint_and_recovery() -> SubcaseOutcome {
     let mut outcome = SubcaseOutcome::new("FND-04-B-10", "hung-endpoint-and-recovery");
-    // One blocking worker: a hung job occupies the whole facility, which is
-    // exactly the saturation the acceptance criteria call an unsupported
-    // configuration rather than an acceptable one.
+    // One worker makes the occupied capacity observable. Cancellation may
+    // release the caller, but must not manufacture a free worker or quiescence.
     let runtime = application_runtime(1, 1);
 
+    struct ReleaseOnDrop(Arc<AtomicU64>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(1, Ordering::SeqCst);
+        }
+    }
+
+    struct CaptureRetired(Arc<AtomicU64>);
+    impl Drop for CaptureRetired {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     let release = Arc::new(AtomicU64::new(0));
+    let completed = Arc::new(AtomicU64::new(0));
+    let retired = Arc::new(AtomicU64::new(0));
     let report: Arc<Mutex<BTreeMap<&'static str, String>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let sink = Arc::clone(&report);
     let release_handle = Arc::clone(&release);
 
     let bounded = run_bounded(&runtime, async move {
+        // A failed assertion, cancelled evaluator, or timeout must also release
+        // the test endpoint. No private thread is needed for test cleanup.
+        let _release_on_drop = ReleaseOnDrop(Arc::clone(&release_handle));
         let ambient = Cx::current().expect("runtime installs an ambient Cx");
         let region = ambient
             .open_child_region(ChildRegionSpec::inherit())
             .await
             .expect("hung-endpoint caller region opens");
+        let executor_thread = std::thread::current().id();
+        let (entered, mut started) = asupersync::channel::oneshot::channel();
+        let (waiting, mut waiter_started) = asupersync::channel::oneshot::channel();
 
-        // A synchronous call that does not return until told to. This models a
-        // half-open socket or a hung filesystem endpoint.
         let hung_release = Arc::clone(&release_handle);
-        let mut hung = region
+        let hung_completed = Arc::clone(&completed);
+        let captured = CaptureRetired(Arc::clone(&retired));
+        let mut caller_task = region
             .cx()
-            .spawn_blocking(move |_cx| {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while hung_release.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                "hung-returned"
-            })
-            .expect("the hung job is admitted");
+            .spawn(move |caller| async move {
+                let mut hung = caller
+                    .spawn_blocking_drained(move |_cx| {
+                        let _captured = captured;
+                        let _ =
+                            entered.send_blocking(std::thread::current().id() != executor_thread);
+                        // This endpoint ignores cancellation like a blocked
+                        // syscall. The safety bound prevents a broken runtime
+                        // from stranding the test, but is not a release witness.
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        while hung_release.load(Ordering::SeqCst) == 0 && Instant::now() < deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        hung_completed.store(1, Ordering::SeqCst);
+                        "hung-returned"
+                    })
+                    .expect("the hung job is admitted");
 
-        // The caller must be released on cancellation within a bound, even
-        // though the occupied worker cannot be preempted.
-        let started = Instant::now();
+                let result = {
+                    // Use this admitted task's real cancellation record. The
+                    // region's principal Cx is a spawn capability, not an
+                    // independently cancellable caller-task record.
+                    let mut joining = Box::pin(hung.join_cancellable(&caller));
+                    let first_poll = std::future::poll_fn(|task| {
+                        std::task::Poll::Ready(joining.as_mut().poll(task))
+                    })
+                    .await;
+                    let _ = waiting.send_blocking(first_poll.is_pending());
+                    // Register the wait before the parent cancels, so a fast
+                    // path for an already-cancelled Cx cannot pass this test.
+                    match first_poll {
+                        std::task::Poll::Ready(result) => result,
+                        std::task::Poll::Pending => joining.await,
+                    }
+                };
+                // join_cancellable acknowledges attributed cancellation.
+                // Cx::spawn preserves this typed result after acknowledgement,
+                // including the still-owned handle needed for the drain proof.
+                (result, hung)
+            })
+            .expect("the caller task is admitted");
+
+        // Start handshakes distinguish in-flight cancellation from a queued
+        // closure or waiter that never ran. The parent stays uncancelled.
+        let worker_started_on_pool = asupersync::time::timeout(
+            ambient.now(),
+            Duration::from_secs(5),
+            started.recv(&ambient),
+        )
+        .await
+        .expect("the hung worker starts within the test bound")
+        .expect("the hung worker publishes its start");
+        let waiter_pending_before_cancel = asupersync::time::timeout(
+            ambient.now(),
+            Duration::from_secs(5),
+            waiter_started.recv(&ambient),
+        )
+        .await
+        .expect("the caller suspends within the test bound")
+        .expect("the caller publishes its first join poll");
+
+        let cancelled_at = Instant::now();
         region
             .cancel(CancelReason::user(
                 "FND-04-B-10 caller gives up on a hung endpoint",
             ))
             .expect("cancellation is accepted");
-        let hung_result = hung.join(region.cx()).await;
-        let caller_release_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (hung_result, mut hung) = caller_task
+            .join(&ambient)
+            .await
+            .expect("the admitted caller returns its acknowledged cancellation result");
+        let caller_release_ms =
+            u64::try_from(cancelled_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let caller_cancelled = matches!(
+            &hung_result,
+            Err(asupersync::runtime::JoinError::Cancelled(_))
+        );
+        let worker_still_occupied = worker_started_on_pool
+            && completed.load(Ordering::SeqCst) == 0
+            && retired.load(Ordering::SeqCst) == 0
+            && !hung.is_finished();
 
-        // The worker is still occupied here: this is the documented
-        // unsupported configuration, recorded rather than smoothed over.
-        let worker_still_occupied = release_handle.load(Ordering::SeqCst) == 0;
+        // The near-identical retirement wait must stay pending after the
+        // cancellable wait returns. Keep the consuming close future alive too:
+        // releasing a caller is not permission to close its owning region.
+        let (retired_result, close_result, full_join_waited, close_waited) = {
+            let mut retirement = Box::pin(hung.join());
+            let mut closing = Box::pin(region.close());
+            let mut early_result = None;
+            let mut early_close = None;
+            let mut observation = Box::pin(asupersync::time::Sleep::new(
+                ambient.now().saturating_add_nanos(50_000_000),
+            ));
+            std::future::poll_fn(|task| {
+                if early_result.is_none() {
+                    if let std::task::Poll::Ready(result) = retirement.as_mut().poll(task) {
+                        early_result = Some(result);
+                    }
+                }
+                if early_close.is_none() {
+                    if let std::task::Poll::Ready(result) = closing.as_mut().poll(task) {
+                        early_close = Some(result);
+                    }
+                }
+                observation.as_mut().poll(task)
+            })
+            .await;
+            let full_join_waited = early_result.is_none();
+            let close_waited = early_close.is_none();
 
-        // Release the hung call and prove the facility recovers.
-        release_handle.store(1, Ordering::SeqCst);
+            release_handle.store(1, Ordering::SeqCst);
+            // Never repoll a completed future, even on the failing control.
+            let retired_result = match early_result {
+                Some(result) => result,
+                None => retirement.await,
+            };
+            let close_result = match early_close {
+                Some(result) => result,
+                None => closing.await,
+            };
+            (retired_result, close_result, full_join_waited, close_waited)
+        };
+        let exact_result_retained = matches!(retired_result.as_ref(), Ok(&"hung-returned"));
+        let worker_retired = completed.load(Ordering::SeqCst) == 1
+            && retired.load(Ordering::SeqCst) == 1
+            && hung.is_finished();
+
+        // Recovery also uses strict, non-inline admission: an inline fallback
+        // on the executor cannot pass for a recovered blocking facility.
         let recovery_deadline = Instant::now() + Duration::from_secs(5);
         let mut recovered = false;
         while Instant::now() < recovery_deadline {
-            let probe = ambient.spawn_blocking(|_cx| "recovered");
+            let probe = ambient.spawn_blocking_drained(move |_cx| {
+                (std::thread::current().id() != executor_thread, "recovered")
+            });
             if let Ok(mut probe) = probe {
-                if matches!(probe.join(&ambient).await.as_ref(), Ok(&"recovered")) {
+                if matches!(probe.join().await, Ok((true, "recovered"))) {
                     recovered = true;
                     break;
                 }
@@ -2044,6 +2314,12 @@ fn subcase_10_hung_endpoint_and_recovery() -> SubcaseOutcome {
         let mut sink = sink.lock().expect("report sink is uncontended");
         sink.insert("hung_result", format!("{hung_result:?}"));
         sink.insert("caller_release_ms", caller_release_ms.to_string());
+        sink.insert("worker_started_on_pool", worker_started_on_pool.to_string());
+        sink.insert(
+            "waiter_pending_before_cancel",
+            waiter_pending_before_cancel.to_string(),
+        );
+        sink.insert("caller_observed_cancellation", caller_cancelled.to_string());
         sink.insert(
             "caller_released_within_bound",
             (caller_release_ms < 2_000).to_string(),
@@ -2052,6 +2328,13 @@ fn subcase_10_hung_endpoint_and_recovery() -> SubcaseOutcome {
             "worker_occupied_at_caller_release",
             worker_still_occupied.to_string(),
         );
+        sink.insert("full_join_waited_for_release", full_join_waited.to_string());
+        sink.insert("region_close_waited_for_release", close_waited.to_string());
+        sink.insert("retired_result", format!("{retired_result:?}"));
+        sink.insert("exact_result_retained", exact_result_retained.to_string());
+        sink.insert("worker_and_captures_retired", worker_retired.to_string());
+        sink.insert("region_close_result", format!("{close_result:?}"));
+        sink.insert("region_close_completed", close_result.is_ok().to_string());
         sink.insert("pool_recovered_after_release", recovered.to_string());
     });
     if let Err(error) = bounded {
@@ -2063,21 +2346,58 @@ fn subcase_10_hung_endpoint_and_recovery() -> SubcaseOutcome {
     for (field, value) in report.iter() {
         outcome.observe(field, value);
     }
-    outcome.require(
-        report
-            .get("caller_released_within_bound")
-            .map(String::as_str)
-            == Some("true"),
-        "cancelling a caller blocked on a hung endpoint must release the caller within a \
-         bounded time, even though the occupied worker cannot be preempted",
-    );
-    outcome.require(
-        report
-            .get("pool_recovered_after_release")
-            .map(String::as_str)
-            == Some("true"),
-        "the bounded blocking facility must accept new work once the hung call returns",
-    );
+    for (field, failure) in [
+        (
+            "worker_started_on_pool",
+            "the endpoint must start on the blocking pool before cancellation",
+        ),
+        (
+            "waiter_pending_before_cancel",
+            "the cancellable join must be suspended before cancellation wakes it",
+        ),
+        (
+            "caller_observed_cancellation",
+            "the caller wait must report cancellation, not a completed or lost operation",
+        ),
+        (
+            "caller_released_within_bound",
+            "cancelling a caller blocked on a hung endpoint must release the caller within \
+             2000ms, even though the occupied worker cannot be preempted",
+        ),
+        (
+            "worker_occupied_at_caller_release",
+            "caller release must not retire a running closure or its captures",
+        ),
+        (
+            "full_join_waited_for_release",
+            "ordinary join must still wait for the blocked operation after caller cancellation",
+        ),
+        (
+            "region_close_waited_for_release",
+            "the owning region must not close while the blocking operation is still running",
+        ),
+        (
+            "exact_result_retained",
+            "the eventual exact operation result must survive an interrupted caller wait",
+        ),
+        (
+            "worker_and_captures_retired",
+            "full join must retire the worker and its captured resources exactly once",
+        ),
+        (
+            "region_close_completed",
+            "the region must close after actual operation retirement",
+        ),
+        (
+            "pool_recovered_after_release",
+            "the bounded blocking facility must accept non-inline work once the hung call returns",
+        ),
+    ] {
+        outcome.require(
+            report.get(field).map(String::as_str) == Some("true"),
+            failure,
+        );
+    }
     outcome
 }
 
@@ -2295,15 +2615,17 @@ fn subcase_13_cross_platform_stdio() -> SubcaseOutcome {
 
     let process_src = read_pinned_runtime_file("src/process.rs").unwrap_or_default();
     let io_src = read_pinned_runtime_file("src/io/mod.rs").unwrap_or_default();
-    let cx_src = read_pinned_runtime_file("src/cx/cx.rs").unwrap_or_default();
+    let stdio_src = read_pinned_runtime_file("src/io/stdio.rs").unwrap_or_default();
+    let blocking_src =
+        read_pinned_runtime_file("src/runtime/spawn_blocking.rs").unwrap_or_default();
 
-    // The pinned archive exposes adapters for a *spawned child's* stdio only.
     let child_stdio = process_src.contains("pub fn stdin(&mut self) -> Option<ChildStdin>")
         && process_src.contains("pub fn stdout(&mut self) -> Option<ChildStdout>");
-    // No own-process async stdin/stdout is exported anywhere in the archive.
-    let own_stdio = io_src.contains("pub fn stdin(")
-        || io_src.contains("pub fn stdout(")
-        || cx_src.contains("pub fn stdin(");
+    let own_stdio = observe_own_process_stdio(&io_src, &stdio_src, &blocking_src);
+    // Public handles are present at 0.7.0. Their blocking implementation does
+    // not qualify the required cancellation/retirement behavior on any target.
+    // An unknown or missing source shape also remains explicitly unqualified.
+    let own_stdio_qualified = false;
 
     // The shipped stdio transport builds on blocking std handles.
     let transport_src = read_workspace_file("crates/fastmcp-transport/src/stdio.rs");
@@ -2315,15 +2637,16 @@ fn subcase_13_cross_platform_stdio() -> SubcaseOutcome {
         .iter()
         .map(|target| StdioTargetRow {
             target,
-            own_process_cancel_aware: own_stdio,
+            own_process_cancel_aware: own_stdio_qualified,
             child_process_cancel_aware: child_stdio,
             transport_avoids_blocking_own_stdio: !uses_blocking_std_stdio,
             note: if *target == "x86_64-pc-windows-msvc" {
-                "Windows additionally requires proof that pipe polling never blocks an executor \
-                 worker; with no own-process adapter there is nothing to make that proof about"
-                    .to_owned()
+                format!(
+                    "{}; Windows additionally requires nonblocking pipe and cancellation proof",
+                    own_stdio.qualification_note,
+                )
             } else {
-                "only spawned-child adapters are publicly exposed by the pinned archive".to_owned()
+                own_stdio.qualification_note.to_owned()
             },
         })
         .collect();
@@ -2348,6 +2671,17 @@ fn subcase_13_cross_platform_stdio() -> SubcaseOutcome {
     outcome
         .observe("target_rows", rows.len())
         .observe("native_target", std::env::consts::OS)
+        .observe("own_process_stdio_public", own_stdio.public_handles)
+        .observe("own_process_sources_present", own_stdio.sources_present)
+        .observe("own_process_blocking_read", own_stdio.blocking_read)
+        .observe(
+            "own_process_private_thread_fallback",
+            own_stdio.private_thread_fallback,
+        )
+        .observe(
+            "own_process_qualification_note",
+            own_stdio.qualification_note,
+        )
         .observe(
             "shipped_transport_uses_blocking_std_stdio",
             uses_blocking_std_stdio,
@@ -2366,9 +2700,9 @@ fn subcase_13_cross_platform_stdio() -> SubcaseOutcome {
         format!(
             "this process's own stdin/stdout must have a public, cancel-aware asupersync path on \
              every target without test-internals, a private I/O-driver handle, a per-stream \
-             thread, or a blocking Windows pipe fallback; at asupersync {PINNED_RUNTIME_VERSION} \
-             only spawned-child adapters are exposed, so no such path exists on any of the three \
-             targets and the third upstream prerequisite is unmet"
+             thread, or a blocking Windows pipe fallback; asupersync {PINNED_RUNTIME_VERSION} \
+             source qualification: {}",
+            own_stdio.qualification_note,
         ),
     );
     outcome.require(

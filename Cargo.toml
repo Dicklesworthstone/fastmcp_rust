@@ -36,12 +36,13 @@ strip = true
 # owners install an ambient context only at their top-level runtime boundary.
 # Test-only constructors remain opt-in at the test or facade-lab boundary and
 # must not leak into the workspace production graph.
-# 0.5.0 preserves runtime capability ceilings when caller-owned contexts are
-# installed by server polling. Test-only constructors remain opt-in above.
+# Keep the public Cx boundary on the 0.7 line shared with FrankenGraphDB
+# and FastAPI. Host applications must also unify the runtime's package source.
+# Spell out the host capabilities so another consumer's slim profile cannot
+# remove process or service APIs. Outcome's experimental nightly Try support
+# is not required by FastMCP; test-only constructors remain opt-in above.
 # Bounded shutdown migration and product-profile verification: UPGRADE_LOG.md.
-# 0.6.2: consumers that pass a Cx into fastmcp (frankenterm) moved to 0.6.2,
-# and a Cx from one asupersync version is not a Cx of another.
-asupersync = { version = "=0.6.2" }
+asupersync = { version = "=0.7.0", default-features = false, features = ["proc-macros", "runtime-core", "native-runtime", "process", "service-protocols"] }
 rich_rust = { version = "=0.2.4" }
 # Safe readiness polling for interruptible Unix child-stdout reads and
 # signal-free process-group existence probes after a managed leader is reaped.
