@@ -31142,19 +31142,21 @@ impl Client {
             .await
     }
 
-    /// Sends one modern core stdio request and delivers its progress as it arrives.
+    /// Sends one core stdio request and delivers its progress as it arrives.
     ///
     /// The callback receives exact validated protocol numbers, including their
     /// original decimal/exponent spellings, without conversion to `f64`.
-    /// Delivered updates are consumed instead of being copied into
-    /// [`Self::take_final_progress_notifications`]'s bounded retention queue,
-    /// so a long-running request can report more than that queue's capacity.
+    /// Delivered updates are consumed instead of being copied into the selected
+    /// era's bounded notification retention queue, so a long-running request
+    /// can report more than that queue's capacity.
     /// Other requests keep their own progress and result ownership.
     ///
     /// This method generates a unique local progress token and refuses an
     /// explicit `_meta.progressToken`. It supports the ordinary core methods
-    /// accepted by [`Self::request_core_with_cx`] on MCP 2026-07-28 only, returns
-    /// the full typed result, and does not follow pagination or MRTR retries.
+    /// accepted by [`Self::request_core_with_cx`] in either negotiated era,
+    /// returns the full typed result, and does not follow pagination or MRTR
+    /// retries. Exact-2024 calls retain their legacy wire shape and metadata;
+    /// the shared progress value type does not add modern protocol fields.
     /// Tasks are not advertised by this request.
     ///
     /// Callbacks run synchronously on the caller's runtime and must be short
@@ -31239,11 +31241,6 @@ impl Client {
         }
         self.ensure_initialized_with_cancellation_until(cx, Some(cancellation), operation_deadline)
             .await?;
-        if on_progress.is_some() && self.session.selected_era() != Some(ProtocolEra::Modern2026) {
-            return Err(McpError::invalid_params(
-                "Exact live progress requires MCP 2026-07-28",
-            ));
-        }
         let parameters = self.prepare_request_parameters(parameters)?;
         #[cfg(feature = "tasks")]
         let parameters = {
@@ -31254,12 +31251,18 @@ impl Client {
         let mut request = self
             .prepared_core_request(method, &parameters)?
             .ok_or_else(|| McpError::invalid_params("Unsupported selected-era core request"))?;
+        let mut legacy_progress_metadata = None;
         if on_progress.is_some() {
             let mut parameters = parameters;
             let metadata = parameters
-                .get_mut("_meta")
-                .and_then(serde_json::Value::as_object_mut)
-                .ok_or_else(|| McpError::invalid_params("Modern request metadata is missing"))?;
+                .as_object_mut()
+                .ok_or_else(|| {
+                    McpError::invalid_params("Core request parameters must be an object")
+                })?
+                .entry("_meta")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .ok_or_else(|| McpError::invalid_params("Request metadata must be an object"))?;
             if metadata.contains_key("progressToken") {
                 return Err(McpError::invalid_params(
                     "Live progress owns the request progress token",
@@ -31274,14 +31277,33 @@ impl Client {
             // rejects a collision with an explicitly chosen raw-request token.
             let token = self.next_request_id()?;
             metadata.insert("progressToken".to_owned(), serde_json::json!(token));
-            trace::apply_metadata(metadata, self.session.outbound_trace_context.as_ref());
+            let trace_decision = if self.session.selected_era() == Some(ProtocolEra::Modern2026) {
+                self.session.outbound_trace_context.as_ref()
+            } else {
+                None
+            };
+            trace::apply_metadata(metadata, trace_decision);
             request = self
                 .prepared_core_request(method, &parameters)?
                 .ok_or_else(|| McpError::invalid_params("Unsupported selected-era core request"))?;
+            if self.session.selected_era() == Some(ProtocolEra::Legacy2024) {
+                legacy_progress_metadata = parameters.get("_meta").cloned();
+            }
         }
-        let parameters = request.encode_params().map_err(|error| {
+        let mut parameters = request.encode_params().map_err(|error| {
             McpError::invalid_params(format!("Invalid selected-era core parameters: {error}"))
         })?;
+        if let Some(metadata) = legacy_progress_metadata {
+            // Legacy catalog parameter types omit metadata. Retain only the
+            // admitted progress metadata while keeping typed body encoding.
+            parameters
+                .get_or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .ok_or_else(|| {
+                    McpError::invalid_params("Core request parameters must be an object")
+                })?
+                .insert("_meta".to_owned(), metadata);
+        }
         self.last_core_result_receipt = None;
         let received = self
             .send_yielding_prepared_request_until_and_progress(
@@ -71967,44 +71989,432 @@ while IFS= read -r unexpected; do exit 20; done
     }
 
     #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    fn legacy_async_progress_handshake_script() -> &'static str {
+        r#"
+IFS= read -r initialize || exit 10
+case "$initialize" in *'"method":"initialize"'*'"protocolVersion":"2024-11-05"'*) ;; *) exit 11 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"legacy-progress-peer","version":"1"}}}'
+IFS= read -r initialized || exit 12
+case "$initialized" in *'"method":"notifications/initialized"'*) ;; *) exit 13 ;; esac
+"#
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
     #[test]
-    fn clt_01_async_progress_refuses_legacy_without_sending() {
+    fn clt_01_async_legacy_progress_streams_all_core_methods_and_preserves_siblings() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .blocking_threads(0, 0)
             .build()
             .unwrap();
         let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
         runtime.block_on(async {
-            let script = r#"
-IFS= read -r initialize || exit 10
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"legacy-progress-peer","version":"1"}}}'
-IFS= read -r initialized || exit 11
-case "$initialized" in *'"method":"notifications/initialized"'*) ;; *) exit 12 ;; esac
-IFS= read -r recovery || exit 13
-case "$recovery" in *'"method":"tools/list"'*'"id":2'*) ;; *) exit 14 ;; esac
-printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'
-while IFS= read -r unexpected; do exit 15; done
-"#;
+            let cases = [
+                ("tools/list", serde_json::json!({}), r#"{"tools":[]}"#),
+                (
+                    "tools/call",
+                    serde_json::json!({"name": "work", "arguments": {}}),
+                    r#"{"content":[{"type":"text","text":"done"}],"isError":false}"#,
+                ),
+                ("resources/list", serde_json::json!({}), r#"{"resources":[]}"#),
+                (
+                    "resources/templates/list",
+                    serde_json::json!({}),
+                    r#"{"resourceTemplates":[]}"#,
+                ),
+                (
+                    "resources/read",
+                    serde_json::json!({"uri": "file:///progress"}),
+                    r#"{"contents":[{"uri":"file:///progress","text":"done"}]}"#,
+                ),
+                ("prompts/list", serde_json::json!({}), r#"{"prompts":[]}"#),
+                (
+                    "prompts/get",
+                    serde_json::json!({"name": "work", "arguments": {}}),
+                    r#"{"messages":[{"role":"user","content":{"type":"text","text":"done"}}]}"#,
+                ),
+                (
+                    "completion/complete",
+                    serde_json::json!({
+                        "ref": {"type": "ref/prompt", "name": "work"},
+                        "argument": {"name": "value", "value": "a"},
+                    }),
+                    r#"{"completion":{"values":["answer"],"total":1,"hasMore":false}}"#,
+                ),
+            ];
+            let mut script = legacy_async_progress_handshake_script().to_owned();
+            script.push_str(
+                r#"
+IFS= read -r sibling || exit 14
+case "$sibling" in *'"method":"tools/list"'*'"id":2'*) ;; *) exit 15 ;; esac
+"#,
+            );
+            for (index, (method, _, result)) in cases.iter().enumerate() {
+                let token = 3 + index * 3;
+                let request_id = token + 1;
+                let probe_id = token + 2;
+                let updates = if *method == "tools/call" { 80 } else { 1 };
+                script.push_str(&format!(
+                    r#"
+IFS= read -r pending || exit 20
+case "$pending" in *'"method":"{method}"'*'"id":{request_id}'*) ;; *) exit 21 ;; esac
+case "$pending" in *'"progressToken":{token}'*) ;; *) exit 22 ;; esac
+case "$pending" in *io.modelcontextprotocol/*|*traceparent*|*tracestate*|*baggage*) exit 23 ;; esac
+"#
+                ));
+                if *method != "tools/call" {
+                    script.push_str(&format!(
+                        r#"case "$pending" in *'"com.example/retained":"{method}"'*) ;; *) exit 24 ;; esac
+"#
+                    ));
+                }
+                if index == 0 {
+                    script.push_str(
+                        r#"printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"sibling","progress":7,"message":"sibling"}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":999,"progress":1,"message":"foreign"}}'
+"#,
+                    );
+                }
+                script.push_str(&format!(
+                    r#"printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{token},"progress":1.2500e0,"total":1.2300e5,"message":"step-1"}}}}'
+IFS= read -r probe || exit 25
+case "$probe" in *'"method":"ping"'*'"id":{probe_id}'*) ;; *) exit 26 ;; esac
+printf '%s\n' '{{"jsonrpc":"2.0","id":{probe_id},"result":{{"owner":"callback"}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{token},"progress":1.2500e0,"total":1.2300e5,"message":"duplicate"}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{token},"progress":0.5,"total":1.2300e5,"message":"regression"}}}}'
+step=2
+while [ "$step" -le {updates} ]; do
+    printf '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{token},"progress":%s,"total":1.2300e5,"message":"step-%s"}}}}\n' "$step" "$step"
+    step=$((step + 1))
+done
+"#
+                ));
+                if index == 0 {
+                    script.push_str(
+                        r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[],"owner":"sibling"}}'
+"#,
+                    );
+                }
+                script.push_str(&format!(
+                    "printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":{request_id},\"result\":{result}}}'\n"
+                ));
+            }
+            script.push_str("while IFS= read -r unexpected; do exit 27; done\n");
             let mut client = ClientBuilder::new()
                 .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::LegacyOnly))
                 .request_timeout_policy(
-                    RequestTimeoutPolicy::new(Duration::from_secs(2), Duration::from_secs(2))
+                    RequestTimeoutPolicy::new(Duration::from_secs(10), Duration::from_secs(10))
                         .unwrap(),
                 )
-                .connect_stdio_with_cx(&cx, "sh", &["-c", script])
+                .connect_stdio_with_cx(&cx, "sh", &["-c", script.as_str()])
                 .await
                 .unwrap();
+            let executor = client.multiplexed_stdio_executor().unwrap();
+            let mut sibling = executor
+                .execute(
+                    &cx,
+                    "tools/list",
+                    Some(serde_json::json!({"_meta": {"progressToken": "sibling"}})),
+                )
+                .unwrap();
+            for (index, (method, mut parameters, _)) in cases.into_iter().enumerate() {
+                let token = 3 + index * 3;
+                let updates = if method == "tools/call" { 80 } else { 1 };
+                if method != "tools/call" {
+                    parameters.as_object_mut().unwrap().insert(
+                        "_meta".to_owned(),
+                        serde_json::json!({
+                            "com.example/retained": method,
+                            "traceparent": "caller-trace-must-not-escape",
+                            "tracestate": "caller=untrusted",
+                            "baggage": "private=must-not-escape",
+                        }),
+                    );
+                }
+                let mut observed = Vec::new();
+                let mut probe = None;
+                let result = client
+                    .request_core_with_progress_with_cx(
+                        &cx,
+                        &McpRequestCancellation::new(),
+                        method,
+                        parameters,
+                        |progress| {
+                            assert_eq!(
+                                serde_json::to_value(&progress.progress_token).unwrap(),
+                                serde_json::json!(token)
+                            );
+                            observed.push((
+                                progress.progress.as_str().to_owned(),
+                                progress.total.as_ref().unwrap().as_str().to_owned(),
+                                progress.message.clone().unwrap(),
+                            ));
+                            if observed.len() == 1 {
+                                // The peer withholds the result until it sees
+                                // this request from the live progress callback.
+                                probe = Some(
+                                    executor
+                                        .execute(&cx, "ping", Some(serde_json::json!({})))
+                                        .unwrap(),
+                                );
+                            }
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(result, CoreResult::Legacy(_)));
+                if let CoreResult::Legacy(LegacyCoreResult::ToolsCall(result)) = result {
+                    assert_eq!(
+                        serde_json::to_value(result).unwrap()["content"][0]["text"],
+                        "done"
+                    );
+                    assert!(observed.len() > MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS);
+                }
+                assert_eq!(observed.len(), updates);
+                for (step, (progress, total, message)) in observed.iter().enumerate() {
+                    assert_eq!(
+                        progress,
+                        &if step == 0 {
+                            "1.2500e0".to_owned()
+                        } else {
+                            (step + 1).to_string()
+                        }
+                    );
+                    assert_eq!(total, "1.2300e5");
+                    assert_eq!(message, &format!("step-{}", step + 1));
+                }
+                assert_eq!(
+                    executor
+                        .try_take_response(probe.as_mut().unwrap())
+                        .unwrap()
+                        .unwrap()
+                        .result
+                        .unwrap()["owner"],
+                    "callback"
+                );
+            }
+            let retained = client.take_legacy_notifications();
+            assert_eq!(retained.len(), 1, "delivered updates must not be retained");
+            assert_eq!(retained[0].params.as_ref().unwrap()["message"], "foreign");
+            assert!(client.take_final_progress_notifications().is_empty());
+            let sibling_progress = sibling.take_stream_notifications().unwrap();
+            assert_eq!(sibling_progress.len(), 1);
+            assert_eq!(
+                sibling_progress[0].params.as_ref().unwrap()["progressToken"],
+                "sibling"
+            );
+            assert_eq!(
+                executor
+                    .try_take_response(&mut sibling)
+                    .unwrap()
+                    .unwrap()
+                    .result
+                    .unwrap()["owner"],
+                "sibling"
+            );
+            assert_eq!(client.peek_next_request_id(), 27);
+            assert!(executor.executor.pending_records().is_empty());
+            assert!(executor.executor.terminal_error().is_none());
+            client.close_with_cx(&cx).await.unwrap();
+        });
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn clt_01_async_legacy_progress_stops_locally_and_preserves_siblings() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            for stop in ["token", "panic", "drop"] {
+                let mut script = legacy_async_progress_handshake_script().to_owned();
+                script.push_str(
+                    r#"
+IFS= read -r sibling || exit 14
+case "$sibling" in *'"method":"tools/list"'*'"id":2'*) ;; *) exit 15 ;; esac
+IFS= read -r pending || exit 16
+case "$pending" in *'"method":"tools/call"'*'"id":4'*) ;; *) exit 17 ;; esac
+case "$pending" in *'"progressToken":3'*) ;; *) exit 18 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"sibling","progress":7}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":999,"progress":1}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":3,"progress":1.2500e0}}'
+IFS= read -r cancellation || exit 19
+case "$cancellation" in *'"method":"notifications/cancelled"'*'"requestId":4'*) ;; *) exit 20 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":3,"progress":2}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"content":[]}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[],"owner":"sibling"}}'
+IFS= read -r recovery || exit 21
+case "$recovery" in *'"method":"tools/list"'*'"id":5'*) ;; *) exit 22 ;; esac
+printf '{"jsonrpc":"2.0","id":5,"result":{"tools":[],"control":%s}}\n' "$cancellation"
+while IFS= read -r unexpected; do exit 23; done
+"#,
+                );
+                let mut client = ClientBuilder::new()
+                    .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::LegacyOnly))
+                    .request_timeout_policy(
+                        RequestTimeoutPolicy::new(Duration::from_secs(10), Duration::from_secs(10))
+                            .unwrap(),
+                    )
+                    .connect_stdio_with_cx(&cx, "sh", &["-c", script.as_str()])
+                    .await
+                    .unwrap();
+                let executor = client.multiplexed_stdio_executor().unwrap();
+                let mut sibling = executor
+                    .execute(
+                        &cx,
+                        "tools/list",
+                        Some(serde_json::json!({"_meta": {"progressToken": "sibling"}})),
+                    )
+                    .unwrap();
+                let cancellation = McpRequestCancellation::new();
+                let observed = Arc::new(AtomicUsize::new(0));
+                let mut request = Box::pin(client.request_core_with_progress_with_cx(
+                    &cx,
+                    &cancellation,
+                    "tools/call",
+                    serde_json::json!({"name": "work"}),
+                    {
+                        let observed = Arc::clone(&observed);
+                        let cancellation = cancellation.clone();
+                        move |progress| {
+                            assert_eq!(progress.progress.as_str(), "1.2500e0");
+                            observed.fetch_add(1, Ordering::SeqCst);
+                            if stop == "panic" {
+                                panic!("private legacy observer panic payload");
+                            }
+                            if stop == "token" {
+                                cancellation.cancel();
+                            }
+                        }
+                    },
+                ));
+                if stop == "drop" {
+                    std::future::poll_fn(|task_cx| {
+                        assert!(request.as_mut().poll(task_cx).is_pending());
+                        if observed.load(Ordering::SeqCst) == 1 {
+                            std::task::Poll::Ready(())
+                        } else {
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                    drop(request);
+                } else {
+                    let error = request.await.unwrap_err();
+                    if stop == "panic" {
+                        assert_eq!(error.code, McpErrorCode::InternalError);
+                        assert_eq!(error.message, PROGRESS_CALLBACK_PANIC_ERROR);
+                        assert!(!error.message.contains("private legacy observer"));
+                    } else {
+                        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                    }
+                }
+                assert_eq!(observed.load(Ordering::SeqCst), 1);
+                let recovered = client
+                    .request_with_cx(&cx, "tools/list", Some(serde_json::json!({})))
+                    .await
+                    .unwrap()
+                    .result
+                    .unwrap();
+                assert_eq!(recovered["control"]["params"]["requestId"], 4);
+                assert!(recovered["control"].get("id").is_none());
+                assert_eq!(sibling.take_stream_notifications().unwrap().len(), 1);
+                assert_eq!(
+                    executor
+                        .try_take_response(&mut sibling)
+                        .unwrap()
+                        .unwrap()
+                        .result
+                        .unwrap()["owner"],
+                    "sibling"
+                );
+                assert_eq!(observed.load(Ordering::SeqCst), 1);
+                assert_eq!(client.peek_next_request_id(), 6);
+                assert!(cx.checkpoint().is_ok());
+                assert!(client.is_initialized());
+                assert!(executor.executor.pending_records().is_empty());
+                assert!(executor.executor.terminal_error().is_none());
+                client.close_with_cx(&cx).await.unwrap();
+            }
+        });
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn clt_01_async_legacy_progress_refuses_invalid_inputs_before_contact() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            let mut script = legacy_async_progress_handshake_script().to_owned();
+            script.push_str(
+                r#"
+IFS= read -r recovery || exit 14
+case "$recovery" in *'"method":"tools/list"'*'"id":2'*) ;; *) exit 15 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'
+while IFS= read -r unexpected; do exit 16; done
+"#,
+            );
+            let mut client = ClientBuilder::new()
+                .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::LegacyOnly))
+                .request_timeout_policy(
+                    RequestTimeoutPolicy::new(Duration::from_secs(10), Duration::from_secs(10))
+                        .unwrap(),
+                )
+                .connect_stdio_with_cx(&cx, "sh", &["-c", script.as_str()])
+                .await
+                .unwrap();
+            let executor = client.multiplexed_stdio_executor().unwrap();
+            for (method, parameters) in [
+                (
+                    "tools/call",
+                    serde_json::json!({"name": "work", "_meta": {"progressToken": "caller"}}),
+                ),
+                (
+                    "tools/list",
+                    serde_json::json!({"_meta": {"progressToken": 17}}),
+                ),
+                (
+                    "tools/list",
+                    serde_json::json!({"_meta": {"progressToken": null}}),
+                ),
+                ("tools/list", serde_json::json!({"_meta": null})),
+                ("tools/list", serde_json::json!({"_meta": []})),
+                ("tools/call", serde_json::json!({"name": 17})),
+                ("sampling/createMessage", serde_json::json!({})),
+                ("subscriptions/listen", serde_json::json!({})),
+            ] {
+                let error = client
+                    .request_core_with_progress_with_cx(
+                        &cx,
+                        &McpRequestCancellation::new(),
+                        method,
+                        parameters,
+                        |_| panic!("an uncommitted request cannot deliver progress"),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert_eq!(client.peek_next_request_id(), 2);
+                assert!(executor.executor.pending_records().is_empty());
+                assert!(client.is_initialized());
+            }
+            let cancelled = McpRequestCancellation::new();
+            cancelled.cancel();
             let error = client
                 .request_core_with_progress_with_cx(
                     &cx,
-                    &McpRequestCancellation::new(),
+                    &cancelled,
                     "tools/call",
                     serde_json::json!({"name": "work"}),
-                    |_| panic!("the modern observer cannot receive legacy progress"),
+                    |_| panic!("pre-send cancellation cannot deliver progress"),
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(error.code, McpErrorCode::InvalidParams);
+            assert_eq!(error.code, McpErrorCode::RequestCancelled);
             assert_eq!(client.peek_next_request_id(), 2);
             let recovered = client
                 .request_with_cx(&cx, "tools/list", Some(serde_json::json!({})))
