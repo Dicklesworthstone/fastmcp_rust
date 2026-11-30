@@ -100,6 +100,7 @@ struct AsyncRecoveryStore {
     sync_settlements: AtomicUsize,
     initial_pause_from: AtomicUsize,
     receipt: Gate,
+    claim_receipt_for: Mutex<Option<FinalTaskId>>,
     claimed: AtomicUsize,
     claim_attempts: Mutex<Vec<FinalTaskId>>,
     refuse_claim_for: Mutex<BTreeSet<FinalTaskId>>,
@@ -108,6 +109,9 @@ struct AsyncRecoveryStore {
     forbid_sync: AtomicBool,
     sync_calls: AtomicUsize,
     substitute_read: Mutex<Option<FinalTaskSnapshot>>,
+    fail_recovery_read: AtomicBool,
+    substitute_expired: Mutex<Option<FinalTaskSnapshot>>,
+    refuse_expiry_for: Mutex<BTreeSet<FinalTaskId>>,
     cancel_after_claim: AtomicBool,
     cancel_after_expiry: AtomicBool,
     budget_factories: AtomicUsize,
@@ -161,6 +165,7 @@ impl AsyncRecoveryStore {
             sync_settlements: AtomicUsize::new(0),
             initial_pause_from: AtomicUsize::new(1),
             receipt: Gate::new(),
+            claim_receipt_for: Mutex::new(None),
             claimed: AtomicUsize::new(0),
             claim_attempts: Mutex::new(Vec::new()),
             refuse_claim_for: Mutex::new(BTreeSet::new()),
@@ -169,6 +174,9 @@ impl AsyncRecoveryStore {
             forbid_sync: AtomicBool::new(false),
             sync_calls: AtomicUsize::new(0),
             substitute_read: Mutex::new(None),
+            fail_recovery_read: AtomicBool::new(false),
+            substitute_expired: Mutex::new(None),
+            refuse_expiry_for: Mutex::new(BTreeSet::new()),
             cancel_after_claim: AtomicBool::new(false),
             cancel_after_expiry: AtomicBool::new(false),
             budget_factories: AtomicUsize::new(0),
@@ -287,6 +295,18 @@ impl AsyncRecoveryStore {
         let task_id = &expected.task().base().task_id;
         self.claim_attempts.lock().unwrap().push(task_id.clone());
         self.refuse_claim_for.lock().unwrap().contains(task_id)
+    }
+
+    async fn settle_claim_receipt(&self, task_id: &FinalTaskId) {
+        let selected = self
+            .claim_receipt_for
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|selected| selected == task_id);
+        if selected {
+            self.receipt.wait().await;
+        }
     }
 
     fn renew_exact_lease(
@@ -637,7 +657,11 @@ impl FinalTaskStore for AsyncRecoveryStore {
         self.caller(cx);
         Box::pin(async move {
             self.enter(cx, Step::ExpiredScan).await?;
-            let result = self.inner.next_expired_execution_snapshot();
+            let substitute = self.substitute_expired.lock().unwrap().clone();
+            let result = match substitute {
+                Some(candidate) => Ok(Some(candidate)),
+                None => self.inner.next_expired_execution_snapshot(),
+            };
             if self
                 .pause_authorization_after_expiry_scan
                 .swap(false, Ordering::SeqCst)
@@ -658,6 +682,9 @@ impl FinalTaskStore for AsyncRecoveryStore {
         self.caller(cx);
         Box::pin(async move {
             self.enter(cx, Step::Read).await?;
+            if self.fail_recovery_read.load(Ordering::SeqCst) {
+                return Err(McpError::internal_error("recovery snapshot read failed"));
+            }
             let substitute = self.substitute_read.lock().unwrap().take();
             match substitute {
                 Some(snapshot) => Ok(Some(snapshot)),
@@ -674,6 +701,9 @@ impl FinalTaskStore for AsyncRecoveryStore {
         self.caller(cx);
         Box::pin(async move {
             self.enter(cx, Step::Expire).await?;
+            if self.refuse_expiry_for.lock().unwrap().contains(&expected.task().base().task_id) {
+                return Ok(None);
+            }
             let committed = self.inner.expire_task_execution_if_current(expected)?;
             if self.cancel_after_expiry.load(Ordering::SeqCst) {
                 cx.cancel_with(asupersync::types::CancelKind::User, None);
@@ -702,7 +732,7 @@ impl FinalTaskStore for AsyncRecoveryStore {
                 if self.cancel_after_claim.load(Ordering::SeqCst) {
                     cx.cancel_with(asupersync::types::CancelKind::User, None);
                 }
-                self.receipt.wait().await;
+                self.settle_claim_receipt(&expected.task().base().task_id).await;
             }
             Ok(claim)
         })
@@ -728,7 +758,7 @@ impl FinalTaskStore for AsyncRecoveryStore {
                 if self.cancel_after_claim.load(Ordering::SeqCst) {
                     cx.cancel_with(asupersync::types::CancelKind::User, None);
                 }
-                self.receipt.wait().await;
+                self.settle_claim_receipt(&expected.task().base().task_id).await;
             }
             Ok(claim)
         })
@@ -1511,11 +1541,14 @@ fn task_recovery_async_known_claim_is_restored_on_cancel_drop_and_bad_reread() {
                         }
                         "drop" => drop(operation),
                         "bad-reread" => {
+                            // A newer generation alone can be legitimate
+                            // lease recovery; substituting its incarnation
+                            // must still fail and restore our exact claim.
                             let changed = FinalTaskSnapshot::new(
                                 snapshot.task().clone(),
                                 snapshot.generation() + 1,
                             )
-                            .with_creation_generation(snapshot.creation_generation());
+                            .with_creation_generation(snapshot.creation_generation() + 1);
                             *fixture.store.substitute_read.lock().unwrap() = Some(changed);
                             fixture.store.gate(Step::Read).release();
                             assert!(operation.await.is_err());
@@ -1529,6 +1562,407 @@ fn task_recovery_async_known_claim_is_restored_on_cancel_drop_and_bad_reread() {
             });
         }
     }
+}
+
+
+fn cancel_recovery_claim(
+    fixture: &Fixture,
+    expected: &FinalTaskSnapshot,
+) -> FinalTaskSnapshot {
+    let cancelled = FinalTask::Cancelled(
+        transition_terminal_final_task_base(
+            expected.task().base().clone(),
+            FinalTaskStatus::Cancelled,
+            None,
+        )
+        .unwrap(),
+    );
+    fixture
+        .store
+        .inner
+        .request_cancellation_and_clear_input_if_current(
+            expected,
+            cancelled.clone(),
+            final_task_notification(&cancelled),
+        )
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn task_recovery_async_superseded_claims_do_not_release_obsolete_work() {
+    for resumed in [false, true] {
+        for signaled in [false, true] {
+            for outcome in ["cancelled", "execution-expired", "retention-expired", "reclaimed"] {
+                run(|caller| async move {
+                    let host = Cx::current().unwrap();
+                    let limits = if outcome == "execution-expired" {
+                        FinalTaskExecutionLimits::new(
+                            StdDuration::from_secs(1),
+                            StdDuration::from_secs(2),
+                            4,
+                        )
+                        .unwrap()
+                    } else {
+                        FinalTaskExecutionLimits::default()
+                    };
+                    let fixture = Fixture::with_store(AsyncRecoveryStore::with_limits(limits));
+                    let expected = fixture.seed("recover-superseded", resumed);
+                    let task_id = &expected.task().base().task_id;
+                    fixture.store.receipt.close();
+                    let mut operation = Box::pin(recover(
+                        &fixture,
+                        &caller,
+                        &expected,
+                        resumed,
+                        signaled,
+                        "obsolete-owner",
+                    ));
+                    drive_until(&host, operation.as_mut(), || {
+                        fixture.store.claimed.load(Ordering::SeqCst) == 1
+                    })
+                    .await;
+                    match outcome {
+                        "cancelled" => {
+                            let current = cancel_recovery_claim(&fixture, &expected);
+                            assert!(matches!(current.task(), FinalTask::Cancelled(_)));
+                        }
+                        "execution-expired" => {
+                            *fixture.store.clock.lock().unwrap() += StdDuration::from_secs(1);
+                            let current = fixture
+                                .store
+                                .inner
+                                .expire_task_execution_if_current(&expected)
+                                .unwrap()
+                                .unwrap();
+                            assert!(matches!(current.task(), FinalTask::Failed { .. }));
+                        }
+                        "retention-expired" => {
+                            *fixture.store.clock.lock().unwrap() += StdDuration::from_secs(60);
+                            assert!(fixture.store.inner.get_task_snapshot(task_id).unwrap().is_none());
+                        }
+                        "reclaimed" => {
+                            *fixture.store.clock.lock().unwrap() += IN_MEMORY_FINAL_TASK_HANDOFF_LEASE;
+                            let current = fixture.store.inner.get_task_snapshot(task_id).unwrap().unwrap();
+                            assert!(current.generation() > expected.generation());
+                            assert!(final_tasks_match_exactly(current.task(), expected.task()).unwrap());
+                        }
+                        _ => unreachable!(),
+                    }
+                    let retained = retained_unclaimed_state(&fixture, &expected);
+                    fixture.store.receipt.release();
+                    assert!(
+                        operation.await.unwrap().is_none(),
+                        "an invalidated claim must release no application handoff"
+                    );
+                    assert_eq!(retained_unclaimed_state(&fixture, &expected), retained);
+                    assert_eq!(fixture.store.inner.active_task_count(), 0);
+                    assert!(fixture.emitted.lock().unwrap().is_empty());
+
+                    if outcome == "reclaimed" {
+                        let current = fixture.store.inner.get_task_snapshot(task_id).unwrap().unwrap();
+                        let handoff = recover(
+                            &fixture,
+                            &caller,
+                            &current,
+                            resumed,
+                            true,
+                            "replacement-owner",
+                        )
+                        .await
+                        .unwrap()
+                        .expect("the current generation remains recoverable");
+                        assert_handoff(&handoff, &current, resumed);
+                        drop(FinalTaskExecutionGuard::new(
+                            &fixture.runtime,
+                            "replacement-owner",
+                            &handoff,
+                        ));
+                        fixture.assert_recoverable(&current, resumed);
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn task_recovery_async_post_claim_corruption_and_provider_errors_remain_failures() {
+    for resumed in [false, true] {
+        for fault in [
+            "same-generation",
+            "regressed-generation",
+            "new-incarnation",
+            "immutable-retention",
+            "wrong-task",
+            "read-error",
+        ] {
+            run(|caller| async move {
+                let host = Cx::current().unwrap();
+                let fixture = Fixture::new();
+                let expected = fixture.seed("recover-corrupt-reread", resumed);
+                fixture.store.receipt.close();
+                let mut operation = Box::pin(recover(
+                    &fixture,
+                    &caller,
+                    &expected,
+                    resumed,
+                    false,
+                    "verified-owner",
+                ));
+                drive_until(&host, operation.as_mut(), || {
+                    fixture.store.claimed.load(Ordering::SeqCst) == 1
+                })
+                .await;
+                if fault == "read-error" {
+                    fixture.store.fail_recovery_read.store(true, Ordering::SeqCst);
+                } else {
+                    let mut base = expected.task().base().clone();
+                    let mut generation = expected.generation();
+                    let mut incarnation = expected.creation_generation();
+                    match fault {
+                        "same-generation" => base.status_message = Some("substituted".to_owned()),
+                        "regressed-generation" => generation -= 1,
+                        "new-incarnation" => {
+                            generation += 1;
+                            incarnation += 1;
+                        }
+                        "immutable-retention" => {
+                            generation += 1;
+                            base.ttl_ms = Some(final_task_duration(60_001).unwrap());
+                        }
+                        "wrong-task" => base.task_id = FinalTaskId::parse("substituted-task").unwrap(),
+                        _ => unreachable!(),
+                    }
+                    *fixture.store.substitute_read.lock().unwrap() = Some(
+                        FinalTaskSnapshot::new(FinalTask::Working(base), generation)
+                            .with_creation_generation(incarnation),
+                    );
+                }
+                fixture.store.receipt.release();
+                assert!(operation.await.is_err(), "storage corruption is not a benign claim race");
+                assert_eq!(fixture.store.restored.load(Ordering::SeqCst), 1);
+                fixture.assert_recoverable(&expected, resumed);
+                assert!(fixture.emitted.lock().unwrap().is_empty());
+            });
+        }
+    }
+}
+
+#[test]
+fn task_recovery_async_invalidated_claim_keeps_live_sibling_and_new_work_running() {
+    for resumed in [false, true] {
+        run(|caller| async move {
+            let host = Cx::current().unwrap();
+            let fixture = Fixture::new();
+            let sibling = fixture.seed("a-current-service", false);
+            let obsolete = fixture.seed("b-invalidated-service", resumed);
+            *fixture.store.claim_receipt_for.lock().unwrap() =
+                Some(obsolete.task().base().task_id.clone());
+            fixture.store.receipt.close();
+            let supervisor = Arc::new(PendingSupervisor::new());
+            let mut runner = fixture
+                .runtime
+                .install_task_service(2, supervisor.clone())
+                .unwrap()
+                .with_max_concurrent_handoffs(2)
+                .unwrap();
+            let mut service = Box::pin(runner.run_service(&caller));
+            drive_until(&host, service.as_mut(), || {
+                fixture.store.claimed.load(Ordering::SeqCst) == 2
+                    && supervisor.progressed.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            assert_eq!(
+                supervisor.started.lock().unwrap().as_slice(),
+                &[sibling.task().base().task_id.clone()]
+            );
+            let cancelled = cancel_recovery_claim(&fixture, &obsolete);
+            assert!(matches!(cancelled.task(), FinalTask::Cancelled(_)));
+            let retained = retained_unclaimed_state(&fixture, &obsolete);
+            let available = fixture.seed("c-later-service", resumed);
+            fixture.store.receipt.release();
+            drive_until(&host, service.as_mut(), || {
+                supervisor.progressed.load(Ordering::SeqCst) == 2
+            })
+            .await;
+            assert!(fixture.runtime.is_task_service_ready());
+            assert_eq!(supervisor.active.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                supervisor.started.lock().unwrap().as_slice(),
+                &[
+                    sibling.task().base().task_id.clone(),
+                    available.task().base().task_id.clone(),
+                ]
+            );
+            assert_eq!(retained_unclaimed_state(&fixture, &obsolete), retained);
+            assert_eq!(fixture.store.inner.active_task_count(), 2);
+            caller.cancel_with(asupersync::types::CancelKind::User, None);
+            service.await.unwrap();
+            assert!(!fixture.runtime.is_task_service_ready());
+            assert_eq!(supervisor.active.load(Ordering::SeqCst), 0);
+            assert_eq!(fixture.store.inner.active_task_count(), 0);
+        });
+    }
+}
+
+#[test]
+fn task_recovery_async_expiry_stops_on_no_progress_and_repeated_candidates() {
+    for contended in [false, true] {
+        run(|caller| async move {
+            let fixture = Fixture::with_store(AsyncRecoveryStore::with_limits(
+                FinalTaskExecutionLimits::new(
+                    StdDuration::from_secs(5),
+                    StdDuration::from_secs(5),
+                    3,
+                )
+                .unwrap(),
+            ));
+            let expected = fixture.seed("expiry-stale-index", false);
+            let task_id = &expected.task().base().task_id;
+            *fixture.store.clock.lock().unwrap() += StdDuration::from_secs(5);
+            if contended {
+                fixture.store.refuse_expiry_for.lock().unwrap().insert(task_id.clone());
+            } else {
+                *fixture.store.substitute_expired.lock().unwrap() = Some(expected.clone());
+            }
+            let retained = retained_unclaimed_state(&fixture, &expected);
+            let mut runner = fixture
+                .runtime
+                .install_task_service(1, Arc::new(PendingSupervisor::new()))
+                .unwrap();
+            fixture.runtime.expire_pending_execution_with_cx(&caller).await.unwrap();
+            assert_eq!(fixture.store.count(Step::Expire), 1);
+            assert_eq!(fixture.store.count(Step::ExpiredScan), if contended { 1 } else { 2 });
+            assert!(
+                runner.receiver.try_recv().is_err(),
+                "stale expiry work cannot manufacture a recovery self-wakeup"
+            );
+            if contended {
+                assert_eq!(retained_unclaimed_state(&fixture, &expected), retained);
+                assert!(fixture.emitted.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(fixture.emitted.lock().unwrap().len(), 1);
+            }
+            fixture.store.refuse_expiry_for.lock().unwrap().clear();
+            *fixture.store.substitute_expired.lock().unwrap() = None;
+            fixture.runtime.expire_pending_execution_with_cx(&caller).await.unwrap();
+            let terminal = fixture.store.inner.get_task_snapshot(task_id).unwrap().unwrap();
+            assert!(matches!(terminal.task(), FinalTask::Failed { .. }));
+            assert_eq!(fixture.emitted.lock().unwrap().len(), 1);
+            assert!(runner.receiver.try_recv().is_err());
+        });
+    }
+}
+
+#[test]
+fn task_recovery_async_full_expiry_batch_wakes_once_and_finishes_remaining_work() {
+    run(|caller| async move {
+        let maximum = MAX_FINAL_TASK_RECOVERY_HANDOFFS_PER_SCAN + 1;
+        let mut store = AsyncRecoveryStore::with_limits_and_capacity(
+            FinalTaskExecutionLimits::new(
+                StdDuration::from_secs(5),
+                StdDuration::from_secs(5),
+                3,
+            )
+            .unwrap(),
+            maximum,
+        );
+        store.inner = store
+            .inner
+            .with_owner_capacity(maximum, InMemoryFinalTaskStore::DEFAULT_MAX_PAYLOAD_BYTES)
+            .unwrap();
+        let fixture = Fixture::with_store(store);
+        let expected: Vec<_> = (0..maximum)
+            .map(|index| fixture.seed(&format!("expiry-backlog-{index:03}"), index % 2 != 0))
+            .collect();
+        *fixture.store.clock.lock().unwrap() += StdDuration::from_secs(5);
+        let mut runner = fixture
+            .runtime
+            .install_task_service(1, Arc::new(PendingSupervisor::new()))
+            .unwrap();
+        fixture.runtime.expire_pending_execution_with_cx(&caller).await.unwrap();
+        assert_eq!(fixture.store.count(Step::Expire), MAX_FINAL_TASK_RECOVERY_HANDOFFS_PER_SCAN);
+        assert_eq!(fixture.emitted.lock().unwrap().len(), MAX_FINAL_TASK_RECOVERY_HANDOFFS_PER_SCAN);
+        assert!(runner.receiver.try_recv().is_ok(), "committed backlog must continue promptly");
+        assert!(runner.receiver.try_recv().is_err());
+        fixture.runtime.expire_pending_execution_with_cx(&caller).await.unwrap();
+        assert_eq!(fixture.store.count(Step::Expire), maximum);
+        assert_eq!(fixture.emitted.lock().unwrap().len(), maximum);
+        assert!(runner.receiver.try_recv().is_err());
+        for previous in expected {
+            let terminal = fixture
+                .store
+                .inner
+                .get_task_snapshot(&previous.task().base().task_id)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(terminal.task(), FinalTask::Failed { .. }));
+            assert!(terminal.generation() > previous.generation());
+            assert_eq!(terminal.creation_generation(), previous.creation_generation());
+            assert_eq!(terminal.task().base().ttl_ms, previous.task().base().ttl_ms);
+        }
+        assert_eq!(fixture.store.inner.active_task_count(), 0);
+    });
+}
+
+#[test]
+fn task_recovery_async_stalled_expiry_keeps_service_and_siblings_live() {
+    run(|caller| async move {
+        let host = Cx::current().unwrap();
+        let fixture = Fixture::with_store(AsyncRecoveryStore::with_limits(
+            FinalTaskExecutionLimits::new(
+                StdDuration::from_secs(5),
+                StdDuration::from_secs(5),
+                3,
+            )
+            .unwrap(),
+        ));
+        let expired = fixture.seed("a-contended-expiry", false);
+        let task_id = &expired.task().base().task_id;
+        *fixture.store.clock.lock().unwrap() += StdDuration::from_secs(5);
+        fixture.store.refuse_expiry_for.lock().unwrap().insert(task_id.clone());
+        let first = fixture.seed("b-live-initial", false);
+        let second = fixture.seed("c-live-resumed", true);
+        let supervisor = Arc::new(PendingSupervisor::new());
+        let mut runner = fixture
+            .runtime
+            .install_task_service(2, supervisor.clone())
+            .unwrap()
+            .with_max_concurrent_handoffs(3)
+            .unwrap();
+        let mut service = Box::pin(runner.run_service(&caller));
+        drive_until(&host, service.as_mut(), || {
+            supervisor.progressed.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        assert!(fixture.runtime.is_task_service_ready());
+        assert_eq!(supervisor.active.load(Ordering::SeqCst), 2);
+        assert!(
+            fixture.store.count(Step::ExpiredScan) < MAX_FINAL_TASK_RECOVERY_HANDOFFS_PER_SCAN,
+            "a stale expiry candidate must not consume a full batch or continuously self-wake"
+        );
+        assert!(matches!(fixture.store.inner.get_task(task_id).unwrap(), Some(FinalTask::Working(_))));
+        let started = supervisor.started.lock().unwrap().clone();
+        assert!(started.contains(&first.task().base().task_id));
+        assert!(started.contains(&second.task().base().task_id));
+        assert!(!started.contains(task_id));
+
+        fixture.store.refuse_expiry_for.lock().unwrap().clear();
+        fixture.runtime.signal_task_service(task_id.clone());
+        drive_until(&host, service.as_mut(), || {
+            matches!(fixture.store.inner.get_task(task_id).unwrap(), Some(FinalTask::Failed { .. }))
+        })
+        .await;
+        assert_eq!(supervisor.active.load(Ordering::SeqCst), 2);
+        assert!(fixture.runtime.is_task_service_ready());
+        assert_eq!(fixture.emitted.lock().unwrap().len(), 1);
+        caller.cancel_with(asupersync::types::CancelKind::User, None);
+        service.await.unwrap();
+        assert!(!fixture.runtime.is_task_service_ready());
+        assert_eq!(supervisor.active.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.store.inner.active_task_count(), 0);
+    });
 }
 
 #[test]

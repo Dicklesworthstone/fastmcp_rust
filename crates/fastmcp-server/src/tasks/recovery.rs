@@ -997,19 +997,36 @@ impl FinalTaskRuntime {
         // losing it between the provider receipt and application dispatch.
         let task_id = &expected.task().base().task_id;
         final_task_service_caller(cx)?;
-        let current =
+        let Some(current) =
             await_recovery_store(cx, self.store.get_task_snapshot_with_cx(cx, task_id), false)
                 .await?
-                .ok_or_else(|| McpError::invalid_params("Task not found"))?;
+        else {
+            // Retention may reclaim the record after the claim commits. Its
+            // absence invalidates this handoff, not the whole Task service.
+            // Dropping pending can restore only the exact old owner/claim.
+            return Ok(None);
+        };
         let current = self.validate_loaded_task_snapshot(current, Some(task_id))?;
-        if current.generation() != expected.generation()
-            || current.creation_generation() != expected.creation_generation()
+        if current.creation_generation() != expected.creation_generation()
             || current.authenticated_principal() != expected.authenticated_principal()
             || current.original_operation() != expected.original_operation()
-            || !final_tasks_match_exactly(current.task(), expected.task())?
+            || current.generation() < expected.generation()
         {
             return Err(McpError::internal_error(
-                "Final task store changed the claimed task before application handoff",
+                "Final task store changed the claimed task authority before application handoff",
+            ));
+        }
+        if current.generation() > expected.generation() {
+            // A concurrent cancellation, execution expiry, input transition or
+            // stale-lease reclamation can legitimately advance the record.
+            // Validate its immutable identity and lifecycle, then relinquish
+            // only our obsolete claim; a successor never authorizes this work.
+            validate_final_task_transition(expected.task(), current.task())?;
+            return Ok(None);
+        }
+        if !final_tasks_match_exactly(current.task(), expected.task())? {
+            return Err(McpError::internal_error(
+                "Final task store changed the claimed task without advancing its generation",
             ));
         }
         final_task_service_caller(cx)?;
@@ -1167,6 +1184,7 @@ impl FinalTaskRuntime {
         cx: &'a Cx,
     ) -> impl Future<Output = McpResult<()>> + Send + 'a {
         CallerContextFuture::new(cx, async move {
+            let mut visited = BTreeSet::new();
             for turn in 0..MAX_FINAL_TASK_RECOVERY_HANDOFFS_PER_SCAN {
                 final_task_service_caller(cx)?;
                 let Some(candidate) = await_recovery_store(
@@ -1179,10 +1197,26 @@ impl FinalTaskRuntime {
                     break;
                 };
                 let candidate = self.validate_loaded_task_snapshot(candidate, None)?;
-                self.expire_execution_snapshot_with_cx(cx, &candidate)
-                    .await?;
+                let task_id = candidate.task().base().task_id.clone();
+                if !visited.insert(task_id.clone()) {
+                    // A duplicate index entry cannot cause repeated mutation
+                    // attempts or manufacture progress within this pass.
+                    break;
+                }
+                if self
+                    .expire_execution_snapshot_with_cx(cx, &candidate)
+                    .await?
+                    .is_none()
+                {
+                    // The comparison may lose while an index still returns
+                    // its old candidate. Leave reconciliation to the ordinary
+                    // recovery timer instead of repeatedly waking ourselves.
+                    break;
+                }
                 if turn + 1 == MAX_FINAL_TASK_RECOVERY_HANDOFFS_PER_SCAN {
-                    self.signal_task_service(candidate.task().base().task_id.clone());
+                    // Immediate continuation is reserved for a full batch of
+                    // distinct, successfully committed expiration transitions.
+                    self.signal_task_service(task_id);
                 }
             }
             Ok(())
