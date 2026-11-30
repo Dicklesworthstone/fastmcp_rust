@@ -5364,7 +5364,6 @@ async fn admit_apps_server_tool<C: McpAppsServerInputClient>(
     prepared_parameters: &Value,
 ) -> Result<(), McpAppsHostError> {
     let mut names = BTreeSet::new();
-    let mut cursors = BTreeSet::new();
     let mut next_cursor = None;
     let mut remaining_bytes = MAX_MCP_APPS_VIEW_TOOL_STATE_BYTES;
     let mut eligible = false;
@@ -5422,7 +5421,10 @@ async fn admit_apps_server_tool<C: McpAppsServerInputClient>(
                 Err(wire_policy_denied())
             };
         };
-        if cursor.len() > MAX_APPS_CATALOG_CURSOR_BYTES || !cursors.insert(cursor.clone()) {
+        // Cursors are opaque continuations, including empty, repeated and
+        // cyclic values. Only absence ends the catalog; the page, item, byte
+        // and operation deadline budgets bound a nonterminating peer.
+        if cursor.len() > MAX_APPS_CATALOG_CURSOR_BYTES {
             return Err(wire_policy_denied());
         }
         next_cursor = Some(cursor);
@@ -6992,6 +6994,80 @@ exec sleep 10
     }
 
     #[test]
+    fn public_http_apps_tool_visibility_preserves_empty_repeated_and_cyclic_cursors() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for sse in [false, true] {
+                let cursors = [
+                    Some(""),
+                    Some(" \topaque/雪?x=%2f "),
+                    Some(" \topaque/雪?x=%2f "),
+                    Some("cycle"),
+                    Some(" \topaque/雪?x=%2f "),
+                    Some(""),
+                    None,
+                ];
+                let mut results = Vec::new();
+                for (index, cursor) in cursors.iter().enumerate() {
+                    let mut page = if index == 0 {
+                        apps_server_tool_page(&["selected"])
+                    } else {
+                        apps_server_tool_page(&[])
+                    };
+                    if let Some(cursor) = cursor {
+                        page["nextCursor"] = json!(cursor);
+                    }
+                    results.push(page);
+                }
+                results.push(server_input_complete());
+                let (address, peer) =
+                    server_input_http_peer_with_catalog(results, false, sse, false);
+                let cx = Cx::current().unwrap();
+                let mut client = server_input_http_client(&cx, address).await;
+                let (transport, mut view) = mcp_apps_in_memory_wire_pair(8);
+                let mut host = client
+                    .mcp_apps_wire_host(transport, wire_configuration())
+                    .unwrap();
+                activate_stateful_wire_host(&mut host, &mut view, &cx, None).await;
+                let response = stateful_wire_request(
+                    &mut host,
+                    &mut view,
+                    &cx,
+                    "opaque-cursor-view",
+                    "tools/call",
+                    json!({"name": "selected", "arguments": {"value": 7}}),
+                )
+                .await;
+                assert_eq!(
+                    response["result"],
+                    json!({"content": [{"type": "text", "text": "completed core operation"}]})
+                );
+                assert_eq!(host.lifecycle(), McpAppsBridgeLifecycle::Active);
+                assert!(!response.to_string().contains("opaque/"));
+                let requests = peer.join().unwrap();
+                assert_eq!(requests.len(), cursors.len() + 2);
+                for (index, request) in requests[1..=cursors.len()].iter().enumerate() {
+                    assert_eq!(request["method"], "tools/list");
+                    assert_eq!(
+                        request["params"].get("cursor").and_then(Value::as_str),
+                        index.checked_sub(1).and_then(|previous| cursors[previous]),
+                    );
+                    assert_eq!(request["params"]["_meta"], requests[1]["params"]["_meta"]);
+                    assert!(request["params"].get("name").is_none());
+                    assert!(request["params"].get("arguments").is_none());
+                }
+                let call = requests.last().unwrap();
+                assert_eq!(call["method"], "tools/call");
+                assert_eq!(call["params"]["name"], "selected");
+                assert_eq!(call["params"]["arguments"], json!({"value": 7}));
+                assert!(call["params"].get("cursor").is_none());
+            }
+        });
+    }
+
+    #[test]
     fn public_http_apps_tool_visibility_rejects_missing_ambiguous_and_unbounded_catalogs() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -7023,12 +7099,17 @@ exec sleep 10
                         page["tools"][1]["_meta"] = json!({"ui": {"visibility": ["unknown"]}});
                         vec![page]
                     }
-                    "cursor-cycle" => {
-                        page["nextCursor"] = json!("same");
-                        let mut next = apps_server_tool_page(&[]);
-                        next["nextCursor"] = json!("same");
-                        vec![page, next]
-                    }
+                    "cursor-cycle" => (0..MAX_APPS_CATALOG_PAGES)
+                        .map(|index| {
+                            let mut page = if index == 0 {
+                                apps_server_tool_page(&["selected"])
+                            } else {
+                                apps_server_tool_page(&[])
+                            };
+                            page["nextCursor"] = json!(if index % 2 == 0 { "one" } else { "two" });
+                            page
+                        })
+                        .collect(),
                     "page-floor" | "pages" => (0..MAX_APPS_CATALOG_PAGES)
                         .map(|index| {
                             let mut page = if index == 0 {
@@ -7037,7 +7118,10 @@ exec sleep 10
                                 apps_server_tool_page(&[])
                             };
                             if index + 1 < MAX_APPS_CATALOG_PAGES || !allowed {
-                                page["nextCursor"] = json!(format!("page-{index}"));
+                                // The pair differs only in whether the final
+                                // page terminates. Repetition grants no extra
+                                // page and must not prematurely refuse one.
+                                page["nextCursor"] = json!("");
                             }
                             page
                         })
