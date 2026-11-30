@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use asupersync::Cx;
 use fastmcp_client::{CompletionParams, MemoryClient, MemoryClientBuilder};
 use fastmcp_core::{McpError, McpErrorCode, McpResult};
+use fastmcp_protocol::methods::{
+    Legacy2024Direction, Legacy2024EnvelopeKind, legacy_2024_11_05_method,
+    validate_legacy_2024_11_05_method_params,
+};
 use fastmcp_protocol::protocol_policy::ProtocolEra;
 use fastmcp_protocol::{
     CallToolParams, CallToolResult, ClientCapabilities, ClientInfo, CoreRequest, CoreResult,
@@ -584,6 +588,10 @@ impl TestClient {
     /// admission uses the original bounded transport source, preserving exact
     /// numbers and member order. Input-required results remain visible to the
     /// caller instead of becoming an empty successful legacy-shaped result.
+    /// Exact-2024 requests must be permitted from the client as requests;
+    /// initialization replay, reverse requests and notifications are refused
+    /// before allocating an ID or contacting the peer. Use the raw injection
+    /// APIs when deliberately testing an invalid envelope.
     ///
     /// Use [`Self::connect_modern_with`] for subscriptions, Tasks, reverse RPC,
     /// or concurrent executions; this synchronous helper does not own them.
@@ -610,6 +618,23 @@ impl TestClient {
         let era = if self.is_modern() {
             ProtocolEra::Modern2026
         } else {
+            let definition = legacy_2024_11_05_method(method).ok_or_else(|| {
+                McpError::invalid_params("TestClient core method is not admitted by MCP 2024-11-05")
+            })?;
+            if method == fastmcp_protocol::methods::INITIALIZE
+                || !matches!(
+                    definition.direction,
+                    Legacy2024Direction::ClientToServer | Legacy2024Direction::Bidirectional
+                )
+                || definition.envelope != Legacy2024EnvelopeKind::Request
+            {
+                return Err(McpError::invalid_params(
+                    "TestClient core request has the wrong role, envelope or lifecycle in MCP 2024-11-05",
+                ));
+            }
+            validate_legacy_2024_11_05_method_params(method, Some(&params)).map_err(|_| {
+                McpError::invalid_params("Invalid TestClient MCP 2024-11-05 request parameters")
+            })?;
             ProtocolEra::Legacy2024
         };
         let params = if self.is_modern() {
@@ -758,6 +783,9 @@ impl TestClient {
 
     /// Calls a tool with the given arguments.
     ///
+    /// Null omits the optional arguments member in either protocol era. Other
+    /// non-object arguments are rejected before contacting the peer.
+    ///
     /// # Errors
     ///
     /// Returns an error if the tool call fails.
@@ -792,7 +820,11 @@ impl TestClient {
         } else {
             let params = CallToolParams {
                 name: name.to_string(),
-                arguments: Some(arguments),
+                arguments: if arguments.is_null() {
+                    None
+                } else {
+                    Some(arguments)
+                },
                 meta: None,
             };
             let result: CallToolResult = self.send_request("tools/call", params)?;
@@ -1012,6 +1044,9 @@ impl TestClient {
     ) -> McpResult<R> {
         let params_value = serde_json::to_value(params)
             .map_err(|e| McpError::internal_error(format!("Failed to serialize params: {e}")))?;
+        validate_legacy_2024_11_05_method_params(method, Some(&params_value)).map_err(|_| {
+            McpError::invalid_params("Invalid TestClient MCP 2024-11-05 request parameters")
+        })?;
         let request = CoreRequest::decode(ProtocolEra::Legacy2024, method, Some(&params_value))
             .map_err(|_| McpError::invalid_params("Invalid or unavailable exact-2024 request"))?;
         let received = self.exchange(method, params_value)?;
@@ -2131,6 +2166,232 @@ mod tests {
             assert_eq!(initialized.method, "notifications/initialized");
         }
         (client, peer)
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    fn legacy_core_fixture(mode: TestClientProtocolMode) -> (TestClient, MemoryTransport) {
+        if mode == TestClientProtocolMode::Legacy2024 {
+            return catalog_fixture(mode);
+        }
+        assert_eq!(mode, TestClientProtocolMode::Auto);
+        let (transport, mut probe) = create_memory_transport_pair();
+        let (legacy_transport, mut peer) = create_memory_transport_pair();
+        let cx = Cx::for_testing();
+        probe
+            .send(
+                &cx,
+                &JsonRpcMessage::Response(JsonRpcResponse::error(
+                    Some(RequestId::Number(1)),
+                    McpError::method_not_found("server/discover").into(),
+                )),
+            )
+            .unwrap();
+        queue_catalog_result(
+            &mut peer,
+            2,
+            serde_json::json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "serverInfo": {"name": "fresh-legacy", "version": "1"},
+            }),
+        );
+        let mut client = TestClient::new_auto(cx.clone(), transport)
+            .with_legacy_transport_factory(move |_| Ok(legacy_transport));
+        client.initialize_core().unwrap();
+        assert_eq!(client.negotiated_mode(), Some(TestClientProtocolMode::Legacy2024));
+        let JsonRpcMessage::Request(discover) = probe.recv(&cx).unwrap() else {
+            panic!("Auto must probe the original endpoint");
+        };
+        assert_eq!(discover.method, "server/discover");
+        for (method, id) in [
+            ("initialize", Some(RequestId::Number(2))),
+            ("notifications/initialized", None),
+        ] {
+            let JsonRpcMessage::Request(request) = peer.recv(&cx).unwrap() else {
+                panic!("the fresh endpoint must receive the exact legacy lifecycle");
+            };
+            assert_eq!(request.method, method);
+            assert_eq!(request.id, id);
+        }
+        (client, peer)
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn test_client_legacy_core_admits_all_ordinary_client_requests() {
+        for mode in [TestClientProtocolMode::Legacy2024, TestClientProtocolMode::Auto] {
+            let (mut client, mut peer) = legacy_core_fixture(mode);
+            for (method, params, result) in [
+                ("ping", serde_json::json!({}), serde_json::json!({})),
+                ("tools/list", serde_json::json!({"cursor": ""}), serde_json::json!({"tools": []})),
+                (
+                    "tools/call",
+                    serde_json::json!({"name": "echo", "arguments": {"message": "hello"}}),
+                    serde_json::json!({"content": [{"type": "text", "text": "hello"}]}),
+                ),
+                ("resources/list", serde_json::json!({}), serde_json::json!({"resources": []})),
+                (
+                    "resources/templates/list",
+                    serde_json::json!({}),
+                    serde_json::json!({"resourceTemplates": []}),
+                ),
+                (
+                    "resources/read",
+                    serde_json::json!({"uri": "memory://item"}),
+                    serde_json::json!({"contents": [{"uri": "memory://item", "text": "item"}]}),
+                ),
+                ("resources/subscribe", serde_json::json!({"uri": "memory://item"}), serde_json::json!({})),
+                ("resources/unsubscribe", serde_json::json!({"uri": "memory://item"}), serde_json::json!({})),
+                ("prompts/list", serde_json::json!({}), serde_json::json!({"prompts": []})),
+                (
+                    "prompts/get",
+                    serde_json::json!({"name": "greet", "arguments": {"name": "reader"}}),
+                    serde_json::json!({"messages": [{"role": "user", "content": {"type": "text", "text": "hello"}}]}),
+                ),
+                ("logging/setLevel", serde_json::json!({"level": "info"}), serde_json::json!({})),
+                (
+                    "completion/complete",
+                    serde_json::json!({"ref": {"type": "ref/prompt", "name": "greet"}, "argument": {"name": "name", "value": "re"}}),
+                    serde_json::json!({"completion": {"values": ["reader"]}}),
+                ),
+            ] {
+                let id = i64::try_from(client.next_id.load(Ordering::SeqCst)).unwrap();
+                queue_catalog_result(&mut peer, id, result);
+                assert!(
+                    matches!(client.request_core(method, params.clone()).unwrap(), CoreResult::Legacy(_)),
+                    "{mode:?}: {method} must retain exact legacy result admission"
+                );
+                let JsonRpcMessage::Request(request) = peer.recv(&client.cx).unwrap() else {
+                    panic!("expected an ordinary client request");
+                };
+                assert_eq!(request.method, method);
+                assert_eq!(request.id, Some(RequestId::Number(id)));
+                assert_eq!(request.params, Some(params));
+            }
+        }
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn test_client_legacy_core_refuses_wrong_roles_and_malformed_requests_without_contact() {
+        for mode in [TestClientProtocolMode::Legacy2024, TestClientProtocolMode::Auto] {
+            let (mut client, mut peer) = legacy_core_fixture(mode);
+            let next_id = client.next_id.load(Ordering::SeqCst);
+            let id = i64::try_from(next_id).unwrap();
+            // This response belongs to the later valid ping. Keeping it queued
+            // also makes an accidental invalid exchange fail without hanging.
+            queue_catalog_result(&mut peer, id, serde_json::json!({}));
+            for (method, params) in [
+                (
+                    "sampling/createMessage",
+                    serde_json::json!({"messages": [{"role": "user", "content": {"type": "text", "text": "hello"}}], "maxTokens": 8}),
+                ),
+                ("roots/list", serde_json::json!({})),
+                (
+                    "initialize",
+                    serde_json::json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "other", "version": "1"}}),
+                ),
+                ("notifications/initialized", serde_json::json!({})),
+                ("notifications/cancelled", serde_json::json!({"requestId": 1})),
+                ("notifications/progress", serde_json::json!({"progressToken": "owned", "progress": 1})),
+                ("notifications/roots/list_changed", serde_json::json!({})),
+                ("notifications/message", serde_json::json!({"level": "info", "data": "message"})),
+                ("notifications/tools/list_changed", serde_json::json!({})),
+                ("notifications/resources/list_changed", serde_json::json!({})),
+                ("notifications/prompts/list_changed", serde_json::json!({})),
+                ("notifications/resources/updated", serde_json::json!({"uri": "memory://item"})),
+                ("server/discover", serde_json::json!({})),
+                ("elicitation/create", serde_json::json!({})),
+                ("com.example/private", serde_json::json!({})),
+                ("tools/list", serde_json::json!({"cursor": 1})),
+                ("tools/list", serde_json::json!({"cursor": null})),
+                ("resources/list", serde_json::json!({"cursor": {}})),
+                ("resources/templates/list", serde_json::json!({"cursor": false})),
+                ("prompts/list", serde_json::json!({"cursor": []})),
+                ("tools/call", serde_json::json!({"name": "echo", "arguments": 1})),
+                ("tools/call", serde_json::json!({"name": "echo", "arguments": []})),
+                ("tools/call", serde_json::json!({"name": "echo", "arguments": null})),
+                ("resources/read", serde_json::json!({"uri": false})),
+                ("resources/subscribe", serde_json::json!({"uri": null})),
+                ("resources/unsubscribe", serde_json::json!({})),
+                ("prompts/get", serde_json::json!({"name": "greet", "arguments": {"name": 1}})),
+                ("logging/setLevel", serde_json::json!({"level": "verbose"})),
+                ("completion/complete", serde_json::json!({"ref": {"type": "ref/unknown"}, "argument": {"name": "name", "value": "re"}})),
+                ("ping", serde_json::json!({"unexpected": true})),
+            ] {
+                let error = client.request_core(method, params).unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams, "{mode:?}: {method}");
+                assert_eq!(client.next_id.load(Ordering::SeqCst), next_id, "{method}");
+                assert!(client.is_initialized(), "{method}");
+                assert!(!client.transport().is_closed(), "{method}");
+                assert_eq!(client.protocol_version(), Some(PROTOCOL_VERSION));
+            }
+            assert!(matches!(
+                client.request_core("ping", serde_json::json!({})).unwrap(),
+                CoreResult::Legacy(LegacyCoreResult::Ping(_))
+            ));
+            let JsonRpcMessage::Request(request) = peer.recv(&client.cx).unwrap() else {
+                panic!("the peer must see only the valid request");
+            };
+            assert_eq!(request.method, "ping");
+            assert_eq!(request.id, Some(RequestId::Number(id)));
+            client.close();
+            assert!(matches!(peer.recv(&client.cx), Err(TransportError::Closed)));
+        }
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn test_client_legacy_tool_arguments_are_validated_before_contact() {
+        for mode in [TestClientProtocolMode::Legacy2024, TestClientProtocolMode::Auto] {
+            let (mut client, mut peer) = legacy_core_fixture(mode);
+            let result = serde_json::json!({"content": [{"type": "text", "text": "pong"}]});
+            let id = i64::try_from(client.next_id.load(Ordering::SeqCst)).unwrap();
+            queue_catalog_result(&mut peer, id, result.clone());
+            let content = client.call_tool("ping", serde_json::Value::Null).unwrap();
+            assert!(matches!(&content[0], LegacyContent::Text { text, .. } if text == "pong"));
+            let JsonRpcMessage::Request(request) = peer.recv(&client.cx).unwrap() else {
+                panic!("expected the argument-free tool call");
+            };
+            assert_eq!(request.id, Some(RequestId::Number(id)));
+            assert_eq!(request.method, "tools/call");
+            assert_eq!(request.params, Some(serde_json::json!({"name": "ping"})));
+
+            let next_id = client.next_id.load(Ordering::SeqCst);
+            let id = i64::try_from(next_id).unwrap();
+            queue_catalog_result(&mut peer, id, result.clone());
+            for invalid in [
+                serde_json::json!(42),
+                serde_json::json!([]),
+                serde_json::json!("argument"),
+                serde_json::json!(true),
+            ] {
+                let error = client.call_tool("ping", invalid).unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert_eq!(client.next_id.load(Ordering::SeqCst), next_id);
+                assert!(client.is_initialized());
+                assert!(!client.transport().is_closed());
+            }
+            client.call_tool("ping", serde_json::json!({})).unwrap();
+            let JsonRpcMessage::Request(request) = peer.recv(&client.cx).unwrap() else {
+                panic!("the peer must see only the next valid tool call");
+            };
+            assert_eq!(request.id, Some(RequestId::Number(id)));
+            assert_eq!(request.params, Some(serde_json::json!({"name": "ping", "arguments": {}})));
+
+            // Deliberately invalid wire injections remain available to tests
+            // through the explicit raw API; typed helpers do not use this seam.
+            queue_catalog_result(&mut peer, id + 1, result.clone());
+            let raw = serde_json::json!({"name": "ping", "arguments": 42});
+            assert_eq!(client.send_request_json("tools/call", raw.clone()).unwrap(), result);
+            let JsonRpcMessage::Request(request) = peer.recv(&client.cx).unwrap() else {
+                panic!("the explicit raw injection must remain available");
+            };
+            assert_eq!(request.id, Some(RequestId::Number(id + 1)));
+            assert_eq!(request.params, Some(raw));
+            client.close();
+            assert!(matches!(peer.recv(&client.cx), Err(TransportError::Closed)));
+        }
     }
 
     fn catalog_result(
