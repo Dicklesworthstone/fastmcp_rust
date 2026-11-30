@@ -7175,14 +7175,18 @@ where
             .await
     }
 
-    /// Sends one modern request with caller cancellation and live progress.
+    /// Sends one selected-era request with caller cancellation and live progress.
     ///
     /// Application parameters and non-trace metadata retain their admitted
     /// values; trace fields follow this handle's explicit outbound policy. Only
     /// strictly increasing progress for this request's `progressToken` reaches
-    /// the callback, before waiting for the terminal result. Delivered progress
-    /// is not also retained in [`Self::take_final_progress_notifications`].
-    /// Unrelated notifications keep their existing connection ownership.
+    /// the callback, before waiting for the terminal result. Progress values
+    /// retain their exact decimal/exponent spelling. Delivered progress is not
+    /// also retained in [`Self::take_final_progress_notifications`] or
+    /// [`Self::take_legacy_notifications`]. Exact-2024 updates use the same
+    /// typed progress view as stdio, without adding modern wire fields. Valid
+    /// matching duplicate or decreasing legacy updates are consumed without
+    /// delivery. Unrelated notifications keep their connection ownership.
     ///
     /// Cancellation before sending starts writes nothing. Interruption before
     /// send commitment makes the connection terminal because the request may
@@ -7268,10 +7272,27 @@ where
         if self.closed {
             return Err(McpError::internal_error("WebSocket client is closed"));
         }
-        if self.selected_protocol_era() != ProtocolEra::Modern2026 {
+        if on_log.is_some() && self.selected_protocol_era() != ProtocolEra::Modern2026 {
             return Err(McpError::invalid_request(
-                "Live final WebSocket progress requires the modern protocol era",
+                "Live WebSocket log callbacks require the modern protocol era",
             ));
+        }
+        if self.selected_protocol_era() == ProtocolEra::Legacy2024
+            && let Some(metadata) = params.as_ref().and_then(|params| params.get("_meta"))
+        {
+            // Legacy catalog parameter types do not own metadata. Validate
+            // the live callback's correlation before allocating or sending,
+            // while retaining all other application metadata unchanged.
+            let metadata = metadata
+                .as_object()
+                .ok_or_else(|| McpError::invalid_params("Request metadata must be an object"))?;
+            if let Some(marker) = metadata.get("progressToken") {
+                let marker = serde_json::from_value::<ProgressMarker>(marker.clone())
+                    .map_err(|_| McpError::invalid_params("Invalid request progress token"))?;
+                if execution::progress_marker_key(&marker).is_none() {
+                    return Err(McpError::invalid_params("Invalid request progress token"));
+                }
+            }
         }
         if let Some(parameters) = params.as_mut() {
             trace::apply_parameters(parameters, self.session.outbound_trace_context.as_ref());
@@ -7682,6 +7703,86 @@ where
                     }
                     continue;
                 }
+                let legacy_live_progress = if callbacks.on_progress.is_some()
+                    && self.selected_protocol_era() == ProtocolEra::Legacy2024
+                    && let Some(expected_key) = expected_progress_key.as_ref()
+                    && let JsonRpcMessage::Request(notification) = frame.message()
+                    && server_notification_kind(notification)
+                        == Some(ServerNotificationKind::Progress)
+                    && let Some(params) = notification.params.as_ref()
+                    && let Some(object) = params.as_object()
+                    && object.keys().all(|member| {
+                        matches!(
+                            member.as_str(),
+                            "progressToken" | "progress" | "total" | "message" | "_meta"
+                        )
+                    })
+                    && !["total", "message", "_meta"]
+                        .iter()
+                        .any(|member| object.get(*member).is_some_and(serde_json::Value::is_null))
+                    && let Ok(Some(raw)) = raw_notification_params_from_frame(frame.source())
+                    && let Ok(ServerNotification::Progress(progress)) =
+                        decode_final_server_notification(notification, Some(&raw))
+                    && execution::progress_marker_key(&progress.progress_token).as_ref()
+                        == Some(expected_key)
+                {
+                    Some(progress)
+                } else {
+                    None
+                };
+                if let Some(progress) = legacy_live_progress {
+                    // The live owner consumes matching updates before the
+                    // bounded legacy queue. Keep exact comparisons here: f64
+                    // would collapse adjacent large integers and decimals.
+                    if cx.checkpoint().is_err()
+                        || cx
+                            .budget()
+                            .deadline
+                            .is_some_and(|deadline| cx.now() >= deadline)
+                        || cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                    {
+                        return Err(self
+                            .retire_committed_request_after_cancellation(id, false)
+                            .await);
+                    }
+                    if operation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        return Err(self
+                            .retire_committed_request_after_timeout(
+                                id,
+                                RequestTimeoutSource::Absolute,
+                            )
+                            .await);
+                    }
+                    if cx.now() >= idle_deadline.min(absolute_deadline) {
+                        let source = if absolute_deadline <= idle_deadline {
+                            RequestTimeoutSource::Absolute
+                        } else {
+                            RequestTimeoutSource::Idle
+                        };
+                        return Err(self
+                            .retire_committed_request_after_timeout(id, source)
+                            .await);
+                    }
+                    if last_forwarded_progress
+                        .as_ref()
+                        .is_none_or(|last| progress.progress.cmp(last).is_gt())
+                    {
+                        last_forwarded_progress = Some(progress.progress.clone());
+                        if timeout_policy.resets_idle_on_matching_progress() {
+                            idle_deadline = received_at + timeout_policy.idle_timeout();
+                        }
+                        callbacks
+                            .on_progress
+                            .as_deref_mut()
+                            .expect("live legacy progress callback was selected")(
+                            progress
+                        );
+                    }
+                    // A continuously readable progress stream must still let
+                    // the caller's cancellation and runtime timers advance.
+                    asupersync::runtime::yield_now().await;
+                    continue;
+                }
                 let retained_progress = self.final_progress_notifications.len();
                 if let Err(error) = self
                     .handle_unsolicited_websocket_request(cx, &frame, received_at)
@@ -7714,7 +7815,8 @@ where
                         } else {
                             false
                         }
-                    } else if let JsonRpcMessage::Request(notification) = frame.message()
+                    } else if callbacks.on_progress.is_none()
+                        && let JsonRpcMessage::Request(notification) = frame.message()
                         && server_notification_kind(notification)
                             == Some(ServerNotificationKind::Progress)
                         && let Some(params) = notification.params.as_ref()
@@ -37004,6 +37106,826 @@ exec sleep 2
                     client.close(&cx).await.unwrap();
                     assert_eq!(probe.accepted.lock().unwrap().len(), 8);
                 }
+            }
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_consumes_long_exact_stream_before_result() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) = websocket_catalog_test_fixture(&cx, true).await;
+                let cancellation = McpRequestCancellation::new();
+                let observed = Arc::new(Mutex::new(Vec::new()));
+                let mut on_progress = {
+                    let observed = Arc::clone(&observed);
+                    move |progress: FinalProgressNotificationParams| {
+                        observed.lock().unwrap().push(progress);
+                    }
+                };
+                let parameters = serde_json::json!({
+                    "name": "work",
+                    "arguments": {"keep": [1, true, "opaque"]},
+                    "_meta": {
+                        "progressToken": "legacy-live",
+                        "com.example/request": {"preserved": true}
+                    }
+                });
+                let mut pending = Box::pin(client.request_with_raw_result_and_progress(
+                    &cx,
+                    "tools/call",
+                    Some(parameters.clone()),
+                    &cancellation,
+                    &mut on_progress,
+                ));
+                assert!(
+                    std::future::poll_fn(|task_cx| Poll::Ready(pending.as_mut().poll(task_cx)))
+                        .await
+                        .is_pending()
+                );
+                let retained = [
+                    r#"{"progressToken":"foreign","progress":17,"message":"unrelated"}"#,
+                    r#"{"progressToken":"legacy-live","progress":null}"#,
+                    r#"{"progressToken":"legacy-live","progress":"1"}"#,
+                    r#"{"progressToken":"legacy-live","progress":1,"total":null}"#,
+                    r#"{"progressToken":"legacy-live","progress":1,"message":null}"#,
+                    r#"{"progressToken":"legacy-live","progress":1,"_meta":null}"#,
+                    r#"{"progressToken":"legacy-live","progress":1,"_meta":[]}"#,
+                    r#"{"progressToken":"legacy-live","progress":1,"unknown":true}"#,
+                    r#"{"progressToken":"legacy-live","progress":1,"total":"2"}"#,
+                    r#"{"progressToken":"legacy-live"}"#,
+                ];
+                for params in retained {
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{params}}}"#
+                        ),
+                    )
+                    .await;
+                }
+                let mut exact_values = vec![
+                    "9007199254740992".to_owned(),
+                    "9007199254740993".to_owned(),
+                    "1.2300e+400".to_owned(),
+                ];
+                exact_values.extend((2..=80).map(|step| format!("{step}e400")));
+                for (index, exact) in exact_values.iter().enumerate() {
+                    if index != 0 {
+                        for old in [exact_values[index - 1].as_str(), "0"] {
+                            write_server_text_frame(
+                                &mut peer_io,
+                                &format!(
+                                    r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"legacy-live","progress":{old},"message":"nonincreasing"}}}}"#
+                                ),
+                            )
+                            .await;
+                        }
+                    }
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"legacy-live","progress":{exact},"total":1.2300e500,"message":"step-{index}","_meta":{{"com.example/progress":{{"step":{index},"preserved":true}}}}}}}}"#
+                        ),
+                    )
+                    .await;
+                    std::future::poll_fn(|task_cx| {
+                        assert!(
+                            pending.as_mut().poll(task_cx).is_pending(),
+                            "the peer has not sent a terminal response"
+                        );
+                        let delivered = observed.lock().unwrap().len();
+                        assert!(
+                            delivered <= index + 1,
+                            "invalid or nonincreasing progress cannot reach the callback"
+                        );
+                        if delivered == index + 1 {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                }
+                assert!(exact_values.len() > MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS);
+                assert_eq!(observed.lock().unwrap().len(), exact_values.len());
+                let raw_result =
+                    r#"{"content":[{"type":"text","text":"done"}],"opaque":1.20e+4}"#;
+                write_server_text_frame(
+                    &mut peer_io,
+                    &format!(r#"{{"jsonrpc":"2.0","id":2,"result":{raw_result}}}"#),
+                )
+                .await;
+                let result = pending.await.unwrap();
+                assert_eq!(result.raw_result.as_deref(), Some(raw_result));
+                assert_eq!(result.response.result.unwrap()["content"][0]["text"], "done");
+                {
+                    let observed = observed.lock().unwrap();
+                    for (index, progress) in observed.iter().enumerate() {
+                        assert_eq!(progress.progress.as_str(), exact_values[index]);
+                        assert_eq!(progress.total.as_ref().unwrap().as_str(), "1.2300e500");
+                        let message = format!("step-{index}");
+                        assert_eq!(progress.message.as_deref(), Some(message.as_str()));
+                        assert_eq!(
+                            serde_json::to_value(progress).unwrap()["_meta"],
+                            serde_json::json!({
+                                "com.example/progress": {"step": index, "preserved": true}
+                            })
+                        );
+                    }
+                }
+                let notifications = client.take_legacy_notifications();
+                assert_eq!(notifications.len(), retained.len());
+                for (notification, source) in notifications.iter().zip(retained) {
+                    assert_eq!(notification.method, "notifications/progress");
+                    assert_eq!(
+                        notification.params.as_ref().unwrap(),
+                        &serde_json::from_str::<serde_json::Value>(source).unwrap()
+                    );
+                }
+                assert!(client.take_final_progress_notifications().is_empty());
+                assert!(client.transient_request.is_none());
+                assert!(client.retired_requests.is_empty());
+                assert!(!client.is_closed());
+                client.close(&cx).await.unwrap();
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                receive_websocket_catalog_test_handshake(&mut peer, &cx, true).await;
+                let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                    panic!("the live progress operation sends one ordinary legacy request");
+                };
+                assert_eq!(request.method, "tools/call");
+                assert_eq!(request.id, Some(RequestId::Number(2)));
+                assert_eq!(request.params, Some(parameters));
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            })
+            .await
+            .expect("legacy progress reaches its callback before the bounded peer result");
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_matches_exact_numeric_aliases_not_strings() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) = websocket_catalog_test_fixture(&cx, true).await;
+                for params in [
+                    r#"{"progressToken":"9007199254740993","progress":1,"message":"string"}"#,
+                    r#"{"progressToken":9007199254740992,"progress":1,"message":"neighbor"}"#,
+                    r#"{"progressToken":90071992547409930e-1,"progress":1.20e+4,"message":"exact"}"#,
+                ] {
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{params}}}"#
+                        ),
+                    )
+                    .await;
+                }
+                write_server_text_frame(
+                    &mut peer_io,
+                    r#"{"jsonrpc":"2.0","id":2,"result":{"content":[]}}"#,
+                )
+                .await;
+                let parameters = serde_json::from_str(
+                    r#"{"name":"work","_meta":{"progressToken":9007199254740993}}"#,
+                )
+                .unwrap();
+                let mut observed = Vec::new();
+                let mut on_progress = |progress: FinalProgressNotificationParams| {
+                    observed.push((progress.progress.as_str().to_owned(), progress.message));
+                };
+                client
+                    .request_with_raw_result_and_progress(
+                        &cx,
+                        "tools/call",
+                        Some(parameters),
+                        &McpRequestCancellation::new(),
+                        &mut on_progress,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    observed,
+                    vec![("1.20e+4".to_owned(), Some("exact".to_owned()))]
+                );
+                let retained = client.take_legacy_notifications();
+                assert_eq!(retained.len(), 2);
+                assert_eq!(
+                    retained[0].params.as_ref().unwrap()["progressToken"],
+                    "9007199254740993"
+                );
+                assert_eq!(
+                    retained[1].params.as_ref().unwrap()["progressToken"],
+                    serde_json::json!(9_007_199_254_740_992_u64)
+                );
+                assert!(client.take_final_progress_notifications().is_empty());
+                assert!(client.retired_requests.is_empty());
+                client.close(&cx).await.unwrap();
+            })
+            .await
+            .expect("exact numeric progress tokens remain distinct from strings and neighbors");
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_preserves_signed_and_over_total_values() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) = websocket_catalog_test_fixture(&cx, true).await;
+                for (progress, total) in [
+                    ("-2.5", "-3"),
+                    ("-2.50", "-3"),
+                    ("-3", "-3"),
+                    ("-2.4", "-3"),
+                    ("2", "1"),
+                ] {
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"signed","progress":{progress},"total":{total}}}}}"#
+                        ),
+                    )
+                    .await;
+                }
+                write_server_text_frame(
+                    &mut peer_io,
+                    r#"{"jsonrpc":"2.0","id":2,"result":{"content":[]}}"#,
+                )
+                .await;
+                let mut observed = Vec::new();
+                let mut on_progress = |progress: FinalProgressNotificationParams| {
+                    observed.push((
+                        progress.progress.as_str().to_owned(),
+                        progress.total.unwrap().as_str().to_owned(),
+                    ));
+                };
+                client
+                    .request_with_raw_result_and_progress(
+                        &cx,
+                        "tools/call",
+                        Some(serde_json::json!({
+                            "name": "work",
+                            "_meta": {"progressToken": "signed"}
+                        })),
+                        &McpRequestCancellation::new(),
+                        &mut on_progress,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    observed,
+                    vec![
+                        ("-2.5".to_owned(), "-3".to_owned()),
+                        ("-2.4".to_owned(), "-3".to_owned()),
+                        ("2".to_owned(), "1".to_owned()),
+                    ]
+                );
+                assert!(
+                    client.take_legacy_notifications().is_empty(),
+                    "matching duplicate and decreasing values are consumed without retention"
+                );
+                assert!(client.take_final_progress_notifications().is_empty());
+                client.close(&cx).await.unwrap();
+            })
+            .await
+            .expect("legacy progress retains the shared typed signed and unordered-total contract");
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_refuses_bad_metadata_and_combined_logs_before_contact() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) = websocket_catalog_test_fixture(&cx, true).await;
+                let next_id = client.next_id;
+                let cache_stats = client.final_result_cache_stats();
+                let cancellation = McpRequestCancellation::new();
+                let observed = Arc::new(AtomicUsize::new(0));
+                let mut on_progress = {
+                    let observed = Arc::clone(&observed);
+                    move |_: FinalProgressNotificationParams| {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                    }
+                };
+                for metadata in [
+                    serde_json::json!(null),
+                    serde_json::json!([]),
+                    serde_json::json!(false),
+                    serde_json::json!("metadata"),
+                    serde_json::json!({"progressToken": null}),
+                    serde_json::json!({"progressToken": true}),
+                    serde_json::json!({"progressToken": []}),
+                    serde_json::json!({"progressToken": {}}),
+                    serde_json::json!({"progressToken": 1.5}),
+                ] {
+                    let error = client
+                        .request_with_raw_result_and_progress(
+                            &cx,
+                            "tools/list",
+                            Some(serde_json::json!({"_meta": metadata})),
+                            &cancellation,
+                            &mut on_progress,
+                        )
+                        .await
+                        .expect_err("present malformed metadata is rejected locally");
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                    assert_eq!(client.next_id, next_id);
+                    assert_eq!(client.final_result_cache_stats(), cache_stats);
+                    assert!(client.transient_request.is_none());
+                    assert!(client.retired_requests.is_empty());
+                    assert!(client.legacy_server_notifications.is_empty());
+                    assert!(!client.is_closed());
+                }
+                let mut on_log = |_: FinalLogMessageParams| {
+                    panic!("legacy progress does not authorize modern log callbacks");
+                };
+                let error = client
+                    .request_with_raw_result_and_progress_and_logs(
+                        &cx,
+                        "tools/list",
+                        Some(serde_json::json!({"_meta": {"progressToken": "admitted"}})),
+                        &cancellation,
+                        &mut on_progress,
+                        &mut on_log,
+                    )
+                    .await
+                    .expect_err("the combined modern callback API still refuses legacy");
+                assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                assert_eq!(client.next_id, next_id);
+                assert_eq!(client.final_result_cache_stats(), cache_stats);
+                assert!(client.transient_request.is_none());
+                assert_eq!(observed.load(Ordering::SeqCst), 0);
+                let admitted = [
+                    serde_json::json!({}),
+                    serde_json::json!({"_meta": {"com.example/request": "without-token"}}),
+                    serde_json::json!({"_meta": {"progressToken": "admitted"}}),
+                ];
+                for (index, parameters) in admitted.iter().enumerate() {
+                    let id = next_id + u64::try_from(index).unwrap();
+                    if index == 2 {
+                        write_server_text_frame(
+                            &mut peer_io,
+                            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"admitted","progress":1}}"#,
+                        )
+                        .await;
+                    }
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[]}}}}"#),
+                    )
+                    .await;
+                    let result = client
+                        .request_with_raw_result_and_progress(
+                            &cx,
+                            "tools/list",
+                            Some(parameters.clone()),
+                            &cancellation,
+                            &mut on_progress,
+                        )
+                        .await
+                        .expect("local refusals preserve the negotiated connection");
+                    assert_eq!(
+                        result.response.result.unwrap(),
+                        serde_json::json!({"tools": []})
+                    );
+                }
+                assert_eq!(observed.load(Ordering::SeqCst), 1);
+                assert_eq!(client.next_id, next_id + 3);
+                assert!(client.take_legacy_notifications().is_empty());
+                client.close(&cx).await.unwrap();
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                receive_websocket_catalog_test_handshake(&mut peer, &cx, true).await;
+                for (index, parameters) in admitted.into_iter().enumerate() {
+                    let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                        panic!("only the three admitted requests reach the peer");
+                    };
+                    assert_eq!(request.method, "tools/list");
+                    assert_eq!(
+                        request.id,
+                        Some(RequestId::Number(
+                            i64::try_from(next_id).unwrap() + i64::try_from(index).unwrap()
+                        ))
+                    );
+                    assert_eq!(request.params, Some(parameters));
+                }
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            })
+            .await
+            .expect("legacy progress rejects malformed metadata before transport contact");
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    fn websocket_legacy_live_progress_interruption_probe(stop: &'static str) {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) = websocket_catalog_test_fixture(&cx, true).await;
+                let caller = Cx::for_testing();
+                let cancellation = McpRequestCancellation::new();
+                let observed = Arc::new(AtomicUsize::new(0));
+                let mut on_progress = {
+                    let observed = Arc::clone(&observed);
+                    let cancellation = cancellation.clone();
+                    let caller = caller.clone();
+                    move |progress: FinalProgressNotificationParams| {
+                        assert_eq!(progress.progress.as_str(), "1.2300e+400");
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        match stop {
+                            "token" => {
+                                cancellation.cancel();
+                            }
+                            "context" => {
+                                caller.set_cancel_requested(true);
+                            }
+                            "panic" => panic!("legacy progress callback panic sentinel"),
+                            "drop" => {}
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+                write_server_text_frame(
+                    &mut peer_io,
+                    r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"interrupted","progress":1.2300e+400}}"#,
+                )
+                .await;
+                let late_progress = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"interrupted","progress":2e400,"message":"late"}}"#;
+                if stop != "drop" {
+                    write_server_text_frame(&mut peer_io, late_progress).await;
+                }
+                let mut pending = Box::pin(client.request_with_raw_result_and_progress(
+                    &caller,
+                    "tools/call",
+                    Some(serde_json::json!({
+                        "name": "work",
+                        "_meta": {"progressToken": "interrupted"}
+                    })),
+                    &cancellation,
+                    &mut on_progress,
+                ));
+                match stop {
+                    "token" | "context" => {
+                        let error = pending.await.unwrap_err();
+                        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                    }
+                    "drop" => {
+                        std::future::poll_fn(|task_cx| {
+                            assert!(pending.as_mut().poll(task_cx).is_pending());
+                            if observed.load(Ordering::SeqCst) == 1 {
+                                Poll::Ready(())
+                            } else {
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                        drop(pending);
+                    }
+                    "panic" => {
+                        let payload = std::future::poll_fn(|task_cx| {
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                pending.as_mut().poll(task_cx)
+                            })) {
+                                Err(payload) => Poll::Ready(payload),
+                                Ok(Poll::Pending) => Poll::Pending,
+                                Ok(Poll::Ready(outcome)) => {
+                                    panic!(
+                                        "the established callback panic must unwind: {outcome:?}"
+                                    )
+                                }
+                            }
+                        })
+                        .await;
+                        assert_eq!(
+                            payload.downcast_ref::<&str>(),
+                            Some(&"legacy progress callback panic sentinel")
+                        );
+                        drop(pending);
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(observed.load(Ordering::SeqCst), 1);
+                assert_eq!(client.next_id, 3);
+                assert!(!client.is_closed());
+                assert!(client.receiver.is_some());
+                assert!(cx.checkpoint().is_ok());
+                if stop == "drop" {
+                    write_server_text_frame(&mut peer_io, late_progress).await;
+                }
+                for source in [
+                    r#"{"jsonrpc":"2.0","id":2,"result":{"content":[],"owner":"retired"}}"#,
+                    r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"recovery","progress":1,"message":"recovered"}}"#,
+                    r#"{"jsonrpc":"2.0","id":3,"result":{"content":[],"owner":"recovered"}}"#,
+                ] {
+                    write_server_text_frame(&mut peer_io, source).await;
+                }
+                let mut recovered_progress = Vec::new();
+                let mut on_recovered = |progress: FinalProgressNotificationParams| {
+                    recovered_progress.push(progress.message.unwrap());
+                };
+                let recovered = client
+                    .request_with_raw_result_and_progress(
+                        &cx,
+                        "tools/call",
+                        Some(serde_json::json!({
+                            "name": "work",
+                            "_meta": {"progressToken": "recovery"}
+                        })),
+                        &McpRequestCancellation::new(),
+                        &mut on_recovered,
+                    )
+                    .await
+                    .expect("the late retired response cannot satisfy the next live request");
+                assert_eq!(recovered.response.result.unwrap()["owner"], "recovered");
+                assert_eq!(recovered_progress, vec!["recovered"]);
+                assert_eq!(observed.load(Ordering::SeqCst), 1);
+                assert_eq!(client.next_id, 4);
+                assert!(client.transient_request.is_none());
+                assert!(client.retired_requests.is_empty());
+                let late = client.take_legacy_notifications();
+                assert_eq!(late.len(), 1);
+                assert_eq!(
+                    late[0].params.as_ref().unwrap()["progressToken"],
+                    "interrupted"
+                );
+                assert!(!client.is_closed());
+                client.close(&cx).await.unwrap();
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                receive_websocket_catalog_test_handshake(&mut peer, &cx, true).await;
+                let JsonRpcMessage::Request(first) = peer.recv(&cx).await.unwrap() else {
+                    panic!("the first request commits before its progress callback");
+                };
+                assert_eq!(first.method, "tools/call");
+                assert_eq!(first.id, Some(RequestId::Number(2)));
+                let JsonRpcMessage::Request(control) = peer.recv(&cx).await.unwrap() else {
+                    panic!("one legacy cancellation settles the interrupted owner");
+                };
+                assert_eq!(control.method, "notifications/cancelled");
+                assert!(control.id.is_none());
+                assert_eq!(control.params.as_ref().unwrap()["requestId"], 2);
+                let JsonRpcMessage::Request(next) = peer.recv(&cx).await.unwrap() else {
+                    panic!("the same connection accepts a distinct live request");
+                };
+                assert_eq!(next.method, "tools/call");
+                assert_eq!(next.id, Some(RequestId::Number(3)));
+                assert_eq!(
+                    next.params.as_ref().unwrap()["_meta"]["progressToken"],
+                    "recovery"
+                );
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            })
+            .await
+            .expect("interrupted legacy progress settles and the native connection is reusable");
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_token_cancellation_preserves_connection() {
+        websocket_legacy_live_progress_interruption_probe("token");
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_context_cancellation_preserves_connection() {
+        websocket_legacy_live_progress_interruption_probe("context");
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_dropped_future_preserves_connection() {
+        websocket_legacy_live_progress_interruption_probe("drop");
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_callback_unwind_preserves_connection() {
+        websocket_legacy_live_progress_interruption_probe("panic");
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    async fn websocket_legacy_live_progress_timeout_probe(
+        updates: &[(bool, u64)],
+        policy: RequestTimeoutPolicy,
+        null_member: Option<&'static str>,
+        expected_timeout: Option<&'static str>,
+        expected_progress: &[u64],
+    ) {
+        let cx = Cx::current().expect("test runtime installs caller context");
+        asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+            let (mut client, peer_io) = websocket_catalog_test_fixture(&cx, true).await;
+            assert_eq!(client.selected_protocol_era(), ProtocolEra::Legacy2024);
+            let sent_updates = updates.to_vec();
+            let mut peer = cx
+                .spawn(move |peer_cx| async move {
+                    let mut server = AsyncWsServerTransport::from_upgraded(peer_io);
+                    receive_websocket_catalog_test_handshake(&mut server, &peer_cx, true).await;
+                    let JsonRpcMessage::Request(request) = server.recv(&peer_cx).await.unwrap()
+                    else {
+                        panic!("legacy progress owner must be a request");
+                    };
+                    assert_eq!(request.method, "tools/call");
+                    assert_eq!(
+                        request.params.as_ref().unwrap()["_meta"],
+                        serde_json::json!({"progressToken": "legacy-timeout"})
+                    );
+                    let request_id = request.id.expect("progress owner has an exact ID");
+                    // Three 80 ms updates and a fourth step before the result
+                    // exceed the initial 200 ms idle deadline. Only admitted
+                    // strictly increasing updates can keep this request alive.
+                    for (matching, value) in sent_updates {
+                        asupersync::time::sleep(peer_cx.now(), Duration::from_millis(80)).await;
+                        let mut params = serde_json::json!({
+                            "progressToken": if matching { "legacy-timeout" } else { "foreign" },
+                            "progress": value,
+                        });
+                        if let Some(member) = null_member {
+                            params[member] = serde_json::Value::Null;
+                        }
+                        server
+                            .send(
+                                &peer_cx,
+                                &JsonRpcMessage::Request(JsonRpcRequest::notification(
+                                    NOTIFICATIONS_PROGRESS,
+                                    Some(params),
+                                )),
+                            )
+                            .await
+                            .expect("send legacy progress on the native stream");
+                    }
+                    asupersync::time::sleep(peer_cx.now(), Duration::from_millis(80)).await;
+                    server
+                        .send(
+                            &peer_cx,
+                            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                                request_id.clone(),
+                                serde_json::json!({"content": [{"type": "text", "text": "done"}]}),
+                            )),
+                        )
+                        .await
+                        .expect("send final result, possibly after its owner timed out");
+                    if expected_timeout.is_some() {
+                        let JsonRpcMessage::Request(cancellation) =
+                            server.recv(&peer_cx).await.unwrap()
+                        else {
+                            panic!("timeout must send a legacy cancellation notification");
+                        };
+                        let CancellationWireMessage::Legacy2024 { params, .. } =
+                            CancellationWireMessage::decode(
+                                ProtocolEra::Legacy2024,
+                                CancellationSender::Client,
+                                &cancellation,
+                            )
+                            .expect("timeout uses the negotiated exact-2024 cancellation")
+                        else {
+                            panic!("legacy timeout must not send a modern cancellation");
+                        };
+                        assert!(params.request_id.correlates_with(&request_id));
+                        let JsonRpcMessage::Request(next) = server.recv(&peer_cx).await.unwrap()
+                        else {
+                            panic!("the next request must reuse the native connection");
+                        };
+                        assert_eq!(next.method, "tools/list", "no duplicate cancellation");
+                        let next_id = next.id.unwrap();
+                        assert!(!next_id.correlates_with(&request_id));
+                        server
+                            .send(
+                                &peer_cx,
+                                &JsonRpcMessage::Response(JsonRpcResponse::success(
+                                    next_id,
+                                    serde_json::json!({"tools": []}),
+                                )),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    assert!(matches!(
+                        server.recv(&peer_cx).await,
+                        Err(TransportError::Closed)
+                    ));
+                })
+                .expect("spawn the caller-owned native legacy peer");
+            client.request_timeout_policy = policy;
+            let cancellation = McpRequestCancellation::new();
+            let mut observed = Vec::new();
+            let result = client
+                .request_with_raw_result_and_progress(
+                    &cx,
+                    "tools/call",
+                    Some(serde_json::json!({
+                        "name": "work",
+                        "_meta": {"progressToken": "legacy-timeout"}
+                    })),
+                    &cancellation,
+                    &mut |progress| observed.push(progress.progress.as_str().to_owned()),
+                )
+                .await;
+            assert_eq!(
+                observed,
+                expected_progress.iter().map(u64::to_string).collect::<Vec<_>>(),
+                "only matching, typed, strictly increasing progress reaches the callback"
+            );
+            assert!(!cx.is_cancel_requested(), "timeout leaves the caller alive");
+            assert!(!cancellation.is_cancel_requested());
+            assert!(!client.closed, "timeout cleanup preserves the connection");
+            assert!(client.receiver.is_some(), "the native reader remains owned");
+            if let Some(source) = expected_timeout {
+                let error = result.expect_err("progress cannot extend this policy limit");
+                assert_eq!(error.code, McpErrorCode::InternalError);
+                assert_eq!(error.data, Some(serde_json::json!({"timeoutSource": source})));
+                assert_eq!(client.retired_requests.len(), 1);
+                client.request_timeout_policy = RequestTimeoutPolicy::default();
+                let reused = client
+                    .request_with_raw_result(&cx, "tools/list", Some(serde_json::json!({})))
+                    .await
+                    .expect("the late old response cannot satisfy the next request");
+                assert_eq!(reused.response.result, Some(serde_json::json!({"tools": []})));
+                assert!(client.retired_requests.is_empty());
+            } else {
+                let response = result.expect("matching progress advances the idle deadline");
+                assert_eq!(response.response.result.unwrap()["content"][0]["text"], "done");
+                assert!(client.retired_requests.is_empty());
+            }
+            assert!(client.take_final_progress_notifications().is_empty());
+            client.close(&cx).await.unwrap();
+            assert!(matches!(peer.join(&cx).await, Ok(())));
+        })
+        .await
+        .expect("legacy progress, timeout cleanup, and connection reuse finish before the watchdog");
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_matching_updates_extend_only_idle() {
+        run_test(|| async {
+            let policy =
+                RequestTimeoutPolicy::new(Duration::from_millis(200), Duration::from_secs(2))
+                    .unwrap();
+            for reset_idle in [true, false] {
+                websocket_legacy_live_progress_timeout_probe(
+                    &[(true, 1), (true, 2), (true, 3)],
+                    policy.reset_idle_on_matching_progress(reset_idle),
+                    None,
+                    if reset_idle { None } else { Some("idle") },
+                    if reset_idle { &[1, 2, 3] } else { &[1, 2] },
+                )
+                .await;
+            }
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_cannot_extend_absolute_deadline() {
+        run_test(|| async {
+            websocket_legacy_live_progress_timeout_probe(
+                &[(true, 1), (true, 2), (true, 3)],
+                RequestTimeoutPolicy::new(Duration::from_millis(200), Duration::from_millis(280))
+                    .unwrap(),
+                None,
+                Some("absolute"),
+                &[1, 2, 3],
+            )
+            .await;
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_ineligible_updates_cannot_extend_idle() {
+        run_test(|| async {
+            let policy =
+                RequestTimeoutPolicy::new(Duration::from_millis(200), Duration::from_secs(2))
+                    .unwrap();
+            for updates in [
+                [(true, 1), (true, 1), (true, 0)],
+                [(false, 1), (false, 2), (false, 3)],
+            ] {
+                websocket_legacy_live_progress_timeout_probe(
+                    &updates,
+                    policy,
+                    None,
+                    Some("idle"),
+                    if updates[0].0 { &[1] } else { &[] },
+                )
+                .await;
+            }
+            for member in ["total", "message", "_meta"] {
+                websocket_legacy_live_progress_timeout_probe(
+                    &[(true, 1), (true, 2), (true, 3)],
+                    policy,
+                    Some(member),
+                    Some("idle"),
+                    &[],
+                )
+                .await;
             }
         });
     }
