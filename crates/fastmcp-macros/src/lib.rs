@@ -298,21 +298,117 @@ fn invalid_mrtr_resume_parameter_error(ty: &Type) -> syn::Error {
     syn::Error::new_spanned(ty, "MRTR resume input must be Option<&MrtrCompletedInputs>")
 }
 
-/// Checks if a type is `Option<T>`.
+/// Recognizes the paths for which the macro owns a built-in schema shape.
+///
+/// Qualified application types resolve through their actual schema provider:
+/// `domain::Value` is not arbitrary JSON, and `domain::Option<T>` need not
+/// share the standard option's representation or missing-field behavior.
+/// Bare names retain the conventional prelude/import spelling. Other qualified
+/// paths, including aliases, use context-aware provider dispatch.
+fn is_builtin_schema_path(path: &syn::TypePath) -> bool {
+    if path.qself.is_some() {
+        return false;
+    }
+    let segments = &path.path.segments;
+    let Some(last) = segments.last() else {
+        return false;
+    };
+    if segments.len() == 1 {
+        return true;
+    }
+    if segments
+        .iter()
+        .take(segments.len() - 1)
+        .any(|part| !part.arguments.is_none())
+    {
+        return false;
+    }
+    let namespace = segments
+        .iter()
+        .take(segments.len() - 1)
+        .map(|part| part.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::");
+    if matches!(
+        namespace.as_str(),
+        "std::prelude::v1"
+            | "std::prelude::rust_2015"
+            | "std::prelude::rust_2018"
+            | "std::prelude::rust_2021"
+            | "std::prelude::rust_2024"
+    ) {
+        return matches!(
+            last.ident.to_string().as_str(),
+            "Option" | "String" | "Vec" | "Box"
+        );
+    }
+    if matches!(
+        namespace.as_str(),
+        "core::prelude::v1"
+            | "core::prelude::rust_2015"
+            | "core::prelude::rust_2018"
+            | "core::prelude::rust_2021"
+            | "core::prelude::rust_2024"
+    ) {
+        return last.ident == "Option";
+    }
+    match last.ident.to_string().as_str() {
+        "str" | "char" | "bool" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8"
+        | "u16" | "u32" | "u64" | "u128" | "usize" | "f32" | "f64" => {
+            matches!(namespace.as_str(), "std::primitive" | "core::primitive")
+        }
+        "String" => matches!(namespace.as_str(), "std::string" | "alloc::string"),
+        "Option" => matches!(namespace.as_str(), "std::option" | "core::option"),
+        "Vec" => matches!(namespace.as_str(), "std::vec" | "alloc::vec"),
+        "Box" => matches!(namespace.as_str(), "std::boxed" | "alloc::boxed"),
+        "Rc" => matches!(namespace.as_str(), "std::rc" | "alloc::rc"),
+        "Arc" => matches!(namespace.as_str(), "std::sync" | "alloc::sync"),
+        "Cow" => matches!(namespace.as_str(), "std::borrow" | "alloc::borrow"),
+        "HashMap" => matches!(
+            namespace.as_str(),
+            "std::collections" | "std::collections::hash_map"
+        ),
+        "HashSet" => matches!(
+            namespace.as_str(),
+            "std::collections" | "std::collections::hash_set"
+        ),
+        "BTreeMap" => matches!(
+            namespace.as_str(),
+            "std::collections"
+                | "alloc::collections"
+                | "std::collections::btree_map"
+                | "alloc::collections::btree_map"
+        ),
+        "BTreeSet" => matches!(
+            namespace.as_str(),
+            "std::collections"
+                | "alloc::collections"
+                | "std::collections::btree_set"
+                | "alloc::collections::btree_set"
+        ),
+        "Value" => matches!(namespace.as_str(), "serde_json" | "serde_json::value"),
+        _ => false,
+    }
+}
+
+/// Checks if a type uses the standard `Option<T>` spelling.
 fn is_option_type(ty: &Type) -> bool {
     if let Type::Path(type_path) = ty {
-        return type_path
-            .path
-            .segments
-            .last()
-            .is_some_and(|s| s.ident == "Option");
+        return is_builtin_schema_path(type_path)
+            && type_path
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "Option");
     }
     false
 }
 
 /// Returns the inner type if `ty` is `Option<T>`.
 fn option_inner_type(ty: &Type) -> Option<&Type> {
-    if let Type::Path(type_path) = ty {
+    if let Type::Path(type_path) = ty
+        && is_builtin_schema_path(type_path)
+    {
         if let Some(segment) = type_path.path.segments.last() {
             if segment.ident == "Option" {
                 if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
@@ -329,11 +425,12 @@ fn option_inner_type(ty: &Type) -> Option<&Type> {
 /// Returns true if the type is `String`.
 fn is_string_type(ty: &Type) -> bool {
     if let Type::Path(type_path) = ty {
-        return type_path
-            .path
-            .segments
-            .last()
-            .is_some_and(|s| s.ident == "String");
+        return is_builtin_schema_path(type_path)
+            && type_path
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "String");
     }
     false
 }
@@ -3825,6 +3922,12 @@ mod async_handler_expansion_tests {
 /// Custom schemas can contain `enum`, `const`, or combinators that still reject
 /// null even when `type` admits it, or when `type` is absent altogether.
 fn uses_compact_nullable_schema(ty: &Type, generic_params: &[Ident]) -> bool {
+    let Type::Path(type_path) = ty else {
+        return false;
+    };
+    if !is_builtin_schema_path(type_path) {
+        return false;
+    }
     if let Type::Path(type_path) = ty
         && is_schema_generic_param(type_path, generic_params)
     {
@@ -3885,6 +3988,19 @@ fn type_accepts_missing(ty: &Type, generic_params: &[Ident]) -> TokenStream2 {
         use fastmcp_protocol::schema::DispatchSchema as _;
         (&fastmcp_protocol::schema::SchemaTypeDispatch::<#ty>::new())
             .accepts_missing(__fastmcp_schema_context)
+    }}
+}
+
+/// Resolves a custom or aliased type without guessing from its last identifier.
+fn custom_type_to_json_schema(ty: &Type) -> TokenStream2 {
+    quote! {{
+        use fastmcp_protocol::schema::DispatchSchema as _;
+        #[allow(unused_imports)]
+        use fastmcp_protocol::schema::SchemaTypeFallback as _;
+        (&fastmcp_protocol::schema::SchemaTypeDispatch::<#ty>::new()).schema(
+            __fastmcp_schema_context,
+            || <#ty>::json_schema(),
+        )
     }}
 }
 
@@ -3963,6 +4079,10 @@ fn type_to_json_schema(ty: &Type, generic_params: &[Ident]) -> TokenStream2 {
         return quote! {
             __fastmcp_schema_context.subschema_for::<#ty>()
         };
+    }
+
+    if !is_builtin_schema_path(type_path) {
+        return custom_type_to_json_schema(ty);
     }
 
     let segment = type_path.path.segments.last().unwrap();
@@ -4123,16 +4243,7 @@ fn type_to_json_schema(ty: &Type, generic_params: &[Ident]) -> TokenStream2 {
             // repeated or recursive occurrence can use one local definition.
             // Autoref dispatch retains manually authored inherent providers:
             // those types need not implement the generated context hook.
-            quote! {{
-                use fastmcp_protocol::schema::DispatchSchema as _;
-                // Inherent providers take precedence and do not need this import.
-                #[allow(unused_imports)]
-                use fastmcp_protocol::schema::SchemaTypeFallback as _;
-                (&fastmcp_protocol::schema::SchemaTypeDispatch::<#ty>::new()).schema(
-                    __fastmcp_schema_context,
-                    || <#ty>::json_schema(),
-                )
-            }}
+            custom_type_to_json_schema(ty)
         }
     }
 }
@@ -7536,6 +7647,9 @@ fn schema_flatten_type(ty: &Type) -> syn::Result<SchemaFlattenType<'_>> {
             "serde(flatten) requires a derived named object or a String-keyed map",
         ));
     };
+    if !is_builtin_schema_path(path) {
+        return Ok(SchemaFlattenType::Object(ty));
+    }
     let segment = path.path.segments.last().expect("nonempty type path");
     match segment.ident.to_string().as_str() {
         "Box" | "Rc" | "Arc" | "Cow" => {

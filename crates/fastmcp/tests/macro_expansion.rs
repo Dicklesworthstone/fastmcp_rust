@@ -7642,6 +7642,240 @@ mod alias_schema_providers {
     }
 }
 
+// Qualified domain names are never evidence of a standard Rust wire shape.
+mod qualified_schema_types {
+    use super::*;
+    use fastmcp_rust::schema::{JsonSchemaType, admit_final_schema};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    mod domain {
+        use fastmcp_rust::JsonSchema;
+
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+        pub enum String {
+            Allowed,
+        }
+
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        pub struct Value {
+            pub count: u8,
+            pub next: ::std::option::Option<::std::boxed::Box<Self>>,
+        }
+
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        pub struct Vec<T: fastmcp_rust::schema::JsonSchemaType> {
+            pub item: T,
+        }
+
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        pub struct Option<T: fastmcp_rust::schema::JsonSchemaType> {
+            pub item: T,
+        }
+
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+        pub struct Box {
+            pub code: u8,
+        }
+
+        // Inherent-only providers also remain usable inside standard containers.
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        pub struct HashMap(pub bool);
+
+        impl HashMap {
+            pub fn json_schema() -> serde_json::Value {
+                serde_json::json!({"type": "boolean"})
+            }
+        }
+    }
+
+    trait Payload {
+        type Value: JsonSchemaType;
+    }
+    struct Associated;
+    impl Payload for Associated {
+        type Value = domain::Value;
+    }
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct Arguments {
+        choice: domain::String,
+        recursive: domain::Value,
+        vector: domain::Vec<u8>,
+        required: domain::Option<u8>,
+        nullable: ::std::prelude::rust_2024::Option<domain::String>,
+        nullable_value: ::core::prelude::v1::Option<domain::Value>,
+        manual: domain::HashMap,
+        manual_items: ::std::prelude::v1::Vec<domain::HashMap>,
+        associated: <Associated as Payload>::Value,
+    }
+
+    fn valid_arguments() -> serde_json::Value {
+        json!({
+            "choice": "Allowed",
+            "recursive": {"count": 1, "next": {"count": 2, "next": null}},
+            "vector": {"item": 255},
+            "required": {"item": 7},
+            "nullable": null,
+            "nullable_value": null,
+            "manual": true,
+            "manual_items": [true, false],
+            "associated": {"count": 3, "next": null},
+        })
+    }
+
+    #[test]
+    fn qualified_builtin_names_keep_actual_schema_presence_and_recursive_constraints() {
+        let schema = admit_final_schema(Arguments::try_json_schema().unwrap()).unwrap();
+        let valid = valid_arguments();
+        schema.validate(&valid).unwrap();
+        let decoded: Arguments = serde_json::from_value(valid.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), valid);
+
+        let mut present = valid.clone();
+        present["nullable"] = json!("Allowed");
+        present["nullable_value"] = json!({"count": 255, "next": null});
+        schema.validate(&present).unwrap();
+        serde_json::from_value::<Arguments>(present).unwrap();
+
+        let mut omitted = valid.clone();
+        omitted.as_object_mut().unwrap().remove("nullable");
+        omitted.as_object_mut().unwrap().remove("nullable_value");
+        schema.validate(&omitted).unwrap();
+        serde_json::from_value::<Arguments>(omitted).unwrap();
+
+        for (path, wrong) in [
+            ("/choice", json!("Denied")),
+            ("/recursive/next/count", json!(256)),
+            ("/vector", json!([255])),
+            ("/vector/item", json!(256)),
+            ("/required", json!(7)),
+            ("/nullable", json!("Denied")),
+            ("/nullable_value", json!("not an object")),
+            ("/manual", json!({})),
+            ("/manual_items/0", json!(1)),
+            ("/associated/count", json!(256)),
+        ] {
+            let mut invalid = valid.clone();
+            *invalid.pointer_mut(path).unwrap() = wrong;
+            assert!(schema.validate(&invalid).is_err(), "{path}: {invalid}");
+            assert!(serde_json::from_value::<Arguments>(invalid).is_err(), "{path}");
+        }
+        let mut missing = valid;
+        missing.as_object_mut().unwrap().remove("required");
+        assert!(schema.validate(&missing).is_err());
+        assert!(serde_json::from_value::<Arguments>(missing).is_err());
+    }
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+    struct Flattened {
+        name: ::std::string::String,
+        #[serde(flatten)]
+        fields: domain::Box,
+    }
+
+    #[test]
+    fn qualified_container_named_objects_use_their_actual_flattened_fields() {
+        let schema = admit_final_schema(Flattened::try_json_schema().unwrap()).unwrap();
+        let valid = json!({"name": "request", "code": 255});
+        schema.validate(&valid).unwrap();
+        let decoded: Flattened = serde_json::from_value(valid.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), valid);
+        for invalid in [
+            json!({"name": "request"}),
+            json!({"name": "request", "code": 256}),
+        ] {
+            assert!(schema.validate(&invalid).is_err());
+            assert!(serde_json::from_value::<Flattened>(invalid).is_err());
+        }
+    }
+
+    static TOOL_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[tool]
+    fn echo_qualified_schema_types(
+        choice: domain::String,
+        required: domain::Option<u8>,
+        manual: ::std::vec::Vec<domain::HashMap>,
+        nullable: ::std::prelude::rust_2024::Option<domain::String>,
+    ) -> McpResult<::std::string::String> {
+        TOOL_CALLS.fetch_add(1, Ordering::SeqCst);
+        serde_json::to_string(&json!({
+            "choice": choice,
+            "required": required,
+            "manual": manual,
+            "nullable": nullable,
+        }))
+        .map_err(McpError::from)
+    }
+
+    #[test]
+    fn qualified_option_tool_parameters_remain_required_on_public_dispatch() {
+        let handler = EchoQualifiedSchemaTypes;
+        let schema = admit_final_schema(handler.definition().input_schema).unwrap();
+        let valid = json!({
+            "choice": "Allowed", "required": {"item": 255},
+            "manual": [true, false], "nullable": null,
+        });
+        schema.validate(&valid).unwrap();
+        let before = TOOL_CALLS.load(Ordering::SeqCst);
+        let mut without_optional = valid.clone();
+        without_optional.as_object_mut().unwrap().remove("nullable");
+        schema.validate(&without_optional).unwrap();
+        let result = handler.call(&test_ctx(), without_optional).unwrap();
+        let actual: serde_json::Value = serde_json::from_str(expect_text(&result[0])).unwrap();
+        assert_eq!(actual, valid);
+
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove("required");
+        let mut wrong_choice = valid.clone();
+        wrong_choice["choice"] = json!("Denied");
+        let mut wrong_option = valid.clone();
+        wrong_option["required"] = json!(255);
+        for invalid in [missing, wrong_choice, wrong_option] {
+            assert!(schema.validate(&invalid).is_err());
+            assert!(handler.call(&test_ctx(), invalid).is_err());
+            assert_eq!(TOOL_CALLS.load(Ordering::SeqCst), before + 1);
+        }
+
+        on_caller_runtime(async {
+            let connection = ModernConnection::new();
+            let server = Server::new("qualified-schema-types", "1.0")
+                .tool(EchoQualifiedSchemaTypes)
+                .try_build()
+                .expect("the real domain schema registers");
+            let result = schema_bound_complete(
+                schema_bound_wire_call(
+                    &server,
+                    &connection,
+                    "echo_qualified_schema_types",
+                    valid.clone(),
+                )
+                .await,
+            );
+            let actual: serde_json::Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(actual, valid);
+            let mut invalid = valid;
+            invalid.as_object_mut().unwrap().remove("required");
+            let result = schema_bound_complete(
+                schema_bound_wire_call(
+                    &server,
+                    &connection,
+                    "echo_qualified_schema_types",
+                    invalid,
+                )
+                .await,
+            );
+            assert_eq!(result["isError"], true);
+        });
+        assert_eq!(TOOL_CALLS.load(Ordering::SeqCst), before + 2);
+    }
+}
+
 fn serde_schema_default_retry_limit() -> u32 {
     3
 }
