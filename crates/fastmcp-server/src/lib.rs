@@ -6105,6 +6105,10 @@ impl Drop for FinalSubscriptionReservation {
 /// own subscription. These encoded-byte limits do not promise decoded heap
 /// sizes or replace the receiving transport's independent admission.
 const MAX_FINAL_SUBSCRIPTION_QUEUED_EVENTS: usize = 64;
+// A bounded queue alone cannot bound a synchronous drain: a sender can
+// replenish one event on every callback without ever filling that queue.
+// Charge every admission until the active callback and its FIFO quiesce.
+const MAX_FINAL_SUBSCRIPTION_EVENTS_PER_TURN: usize = 64;
 const MAX_FINAL_SUBSCRIPTION_EVENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FINAL_SUBSCRIPTION_QUEUED_BYTES: usize = 9 * 1024 * 1024;
 const MAX_FINAL_SUBSCRIPTION_PRINCIPAL_EVENT_BYTES: usize = 64 * 1024 * 1024;
@@ -6679,6 +6683,7 @@ struct FinalSubscriptionEventQueue {
     events: VecDeque<FinalSubscriptionQueuedEvent>,
     retained_events: usize,
     retained_bytes: usize,
+    admitted_in_turn: usize,
 }
 
 struct FinalSubscriptionQueuedEvent {
@@ -6709,12 +6714,14 @@ impl FinalSubscriptionEventQueue {
     fn try_push(&mut self, event: FinalSubscriptionQueuedEvent) -> bool {
         let bytes = event.reservation.bytes;
         if self.retained_events >= MAX_FINAL_SUBSCRIPTION_QUEUED_EVENTS
+            || self.admitted_in_turn >= MAX_FINAL_SUBSCRIPTION_EVENTS_PER_TURN
             || bytes > MAX_FINAL_SUBSCRIPTION_QUEUED_BYTES.saturating_sub(self.retained_bytes)
         {
             return false;
         }
         self.retained_events += 1;
         self.retained_bytes += bytes;
+        self.admitted_in_turn += 1;
         self.events.push_back(event);
         true
     }
@@ -6728,12 +6735,16 @@ impl FinalSubscriptionEventQueue {
     fn finish_delivery(&mut self, bytes: usize) {
         self.retained_events = self.retained_events.saturating_sub(1);
         self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
+        if self.retained_events == 0 {
+            self.admitted_in_turn = 0;
+        }
     }
 
     fn clear(&mut self) {
         self.events.clear();
         self.retained_events = 0;
         self.retained_bytes = 0;
+        self.admitted_in_turn = 0;
     }
 }
 
@@ -18281,10 +18292,14 @@ impl Server {
     /// A valid trusted change also invalidates affected response-cache entries
     /// before delivery, including when no listener accepts the notification.
     ///
-    /// Each listener retains at most 64 events and 256 KiB of encoded event
+    /// Each listener retains at most 64 events and 9 MiB of encoded event
     /// data, including its active callback. Concurrent and reentrant publishes
     /// queue in admission order behind that callback; their return count means
     /// queue admission. Overflow cancels and unregisters only that listener.
+    /// At most 64 events may join one uninterrupted drain, including an opening
+    /// acknowledgement's queued events. Continuous refill beyond that bound
+    /// cancels only that listener, even if its queue never fills. Once all its
+    /// callbacks and queued events finish, a new drain receives a fresh budget.
     /// The caller that starts a drain invokes callbacks synchronously, so an
     /// application callback must still bound its own work.
     ///
@@ -72975,6 +72990,182 @@ mod lib_unit_tests {
                 assert!(queue.events.is_empty());
                 assert_eq!((queue.retained_events, queue.retained_bytes), (0, 0));
             }
+        }
+    }
+
+    fn assert_final_subscription_refill_turn(opening: bool, over_limit: bool) {
+        fn event(sequence: usize) -> ServerNotification {
+            ServerNotification::ToolsListChanged(Some(
+                fastmcp_protocol::FinalEmptyNotificationParams {
+                    additional: [("sequence".to_owned(), serde_json::json!(sequence))]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+            ))
+        }
+
+        let server = Arc::new(Server::new("bounded-subscription-turn", "1.0.0").build());
+        let sibling_frames = Arc::new(Mutex::new(Vec::new()));
+        let sibling_sender = Arc::clone(&sibling_frames);
+        let sibling = server
+            .open_subscription_listen(
+                RequestId::Number(735),
+                SubscriptionFilter {
+                    resources_list_changed: Some(true),
+                    ..SubscriptionFilter::default()
+                },
+                Arc::new(move |notification| sibling_sender.lock().unwrap().push(notification)),
+            )
+            .expect("an independent subscription remains available");
+
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let sender_frames = Arc::clone(&frames);
+        let sender_server = Arc::downgrade(&server);
+        let refused = Arc::new(AtomicUsize::new(0));
+        let sender_refused = Arc::clone(&refused);
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let sender_max_active = Arc::clone(&max_active);
+        let active = AtomicUsize::new(0);
+        // The negative changes only the requested burst length. This finite
+        // cap also makes a regression fail without hanging the test process.
+        let requested_events = MAX_FINAL_SUBSCRIPTION_EVENTS_PER_TURN + usize::from(over_limit);
+        let sender: NotificationSender = Arc::new(move |notification| {
+            let active_count = active.fetch_add(1, Ordering::AcqRel) + 1;
+            sender_max_active.fetch_max(active_count, Ordering::AcqRel);
+            let next = if notification.method == "notifications/subscriptions/acknowledged" {
+                opening.then_some(0)
+            } else {
+                assert_eq!(notification.method, "notifications/tools/list_changed");
+                let sequence = usize::try_from(
+                    notification.params.as_ref().unwrap()["sequence"]
+                        .as_u64()
+                        .unwrap(),
+                )
+                .unwrap();
+                (sequence + 1 < requested_events).then_some(sequence + 1)
+            };
+            sender_frames.lock().unwrap().push(notification);
+            if let Some(next) = next {
+                let delivered = sender_server
+                    .upgrade()
+                    .expect("the synchronous publisher is still owned")
+                    .publish_subscription_notification(event(next))
+                    .expect("bounded catalog event remains valid");
+                if delivered == 0 {
+                    sender_refused.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    assert_eq!(delivered, 1);
+                }
+            }
+            active.fetch_sub(1, Ordering::AcqRel);
+        });
+        let opened = server.open_subscription_listen(
+            RequestId::Number(736),
+            SubscriptionFilter {
+                tools_list_changed: Some(true),
+                ..SubscriptionFilter::default()
+            },
+            sender,
+        );
+        let target = if opening && over_limit {
+            match opened {
+                Err(error) => assert_eq!(error.code, McpError::request_cancelled().code),
+                Ok(_) => panic!("continuously refilled opening must terminate within its turn"),
+            }
+            None
+        } else {
+            Some(opened.expect("an admissible opening returns its lifetime handle"))
+        };
+        if !opening {
+            assert_eq!(
+                server.publish_subscription_notification(event(0)).unwrap(),
+                1,
+                "the original event was delivered before any stream-local overflow"
+            );
+        }
+
+        let assert_frames = |bursts: usize| {
+            let frames = frames.lock().unwrap();
+            assert_eq!(frames.len(), 1 + bursts * MAX_FINAL_SUBSCRIPTION_EVENTS_PER_TURN);
+            assert_eq!(frames[0].method, "notifications/subscriptions/acknowledged");
+            for (index, frame) in frames.iter().skip(1).enumerate() {
+                assert_eq!(frame.method, "notifications/tools/list_changed");
+                let params = frame.params.as_ref().unwrap();
+                assert_eq!(
+                    params["sequence"],
+                    serde_json::json!(index % MAX_FINAL_SUBSCRIPTION_EVENTS_PER_TURN),
+                    "every admitted burst keeps its exact FIFO ordering"
+                );
+                assert_eq!(params["_meta"][FINAL_SUBSCRIPTION_ID_META_KEY], 736);
+            }
+        };
+        assert_frames(1);
+        assert_eq!(refused.load(Ordering::Acquire), usize::from(over_limit));
+        assert_eq!(max_active.load(Ordering::Acquire), 1);
+        if let Some(target) = &target {
+            assert_eq!(
+                *target.lease().election.phase.lock().unwrap(),
+                if over_limit {
+                    FinalSubscriptionPhase::PeerTerminated
+                } else {
+                    FinalSubscriptionPhase::Active
+                }
+            );
+            let queue = target.lease().election.opening_events.lock().unwrap();
+            assert!(queue.events.is_empty());
+            assert_eq!(
+                (queue.retained_events, queue.retained_bytes, queue.admitted_in_turn),
+                (0, 0, 0)
+            );
+        }
+        if !over_limit {
+            assert_eq!(server.publish_subscription_notification(event(0)).unwrap(), 1);
+            assert_frames(2);
+        }
+        assert_eq!(
+            server
+                .publish_subscription_notification(ServerNotification::ResourcesListChanged(None))
+                .unwrap(),
+            1,
+            "overflow cannot retire an unrelated listener"
+        );
+        assert_eq!(sibling_frames.lock().unwrap().len(), 2);
+        assert_eq!(
+            *sibling.lease().election.phase.lock().unwrap(),
+            FinalSubscriptionPhase::Active
+        );
+        assert_eq!(
+            server.final_subscriptions.inner.lock().unwrap().entries.len(),
+            1 + usize::from(!over_limit)
+        );
+        {
+            let admission = server.final_subscriptions.admission.lock().unwrap();
+            assert_eq!(admission.event_bytes, 0);
+            assert!(admission.principal_event_bytes.is_empty());
+            assert_eq!(admission.total, 1 + usize::from(target.is_some()));
+        }
+        drop(target);
+        assert_eq!(server.final_subscriptions.admission.lock().unwrap().total, 1);
+        drop(sibling);
+        let admission = server.final_subscriptions.admission.lock().unwrap();
+        assert_eq!(admission.total, 0);
+        assert!(admission.principals.is_empty());
+        assert_eq!(admission.event_bytes, 0);
+        assert!(admission.principal_event_bytes.is_empty());
+    }
+
+    #[test]
+    fn final_subscription_reentrant_turn_limit_preserves_bounded_bursts() {
+        for opening in [false, true] {
+            assert_final_subscription_refill_turn(opening, false);
+        }
+    }
+
+    #[test]
+    fn final_subscription_reentrant_turn_limit_terminates_only_refilling_stream() {
+        for opening in [false, true] {
+            assert_final_subscription_refill_turn(opening, true);
         }
     }
 
