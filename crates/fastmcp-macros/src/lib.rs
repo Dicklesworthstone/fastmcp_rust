@@ -6349,8 +6349,10 @@ impl Parse for PromptAttrs {
 ///
 /// # Argument Defaults
 ///
-/// Prompt handlers take a `HashMap<String, String>` of arguments. For feature
-/// parity with Python FastMCP, `#[prompt]` supports defaults via `defaults(...)`:
+/// MCP sends prompt arguments as strings. Handler parameters can receive the
+/// string directly or parse it through `FromStr`, including inside `Option<T>`.
+/// Missing arguments can receive a typed default through `defaults(...)`.
+/// A supplied value that fails to parse produces an invalid-params error.
 ///
 /// ```ignore
 /// #[prompt(defaults(greeting = "Hi"))]
@@ -6510,54 +6512,42 @@ pub fn prompt(attr: TokenStream, item: TokenStream) -> TokenStream {
                 let param_name = &pat_ident.ident;
                 let param_name_str = param_name.to_string();
                 let param_ty = pat_type.ty.as_ref();
-                let is_optional = is_option_type(param_ty);
+                let inner_ty = option_inner_type(param_ty);
                 let default_lit = attrs.defaults.get(&param_name_str).cloned();
 
-                param_names.push(param_name.clone());
-
-                if is_optional {
-                    if let Some(default_lit) = default_lit {
-                        let default_expr = match default_lit_expr_for_type(&default_lit, param_ty) {
-                            Ok(v) => v,
-                            Err(e) => return e.to_compile_error().into(),
-                        };
-                        // Optional parameters with defaults: use default if missing
-                        param_extractions.push(quote! {
-                            let #param_name: #param_ty = match arguments.get(#param_name_str) {
-                                Some(v) => Some(v.clone()),
-                                None => #default_expr,
-                            };
-                        });
-                    } else {
-                        // Optional parameters: return None if not provided
-                        param_extractions.push(quote! {
-                            let #param_name: #param_ty = arguments.get(#param_name_str).cloned();
-                        });
-                    }
+                let ty = inner_ty.unwrap_or(param_ty);
+                let parsed = quote! {
+                    value.parse::<#ty>().map_err(|_| fastmcp_core::McpError::invalid_params(
+                        format!("invalid prompt argument: {}", #param_name_str)
+                    ))?
+                };
+                let supplied = if inner_ty.is_some() {
+                    quote! { Some(#parsed) }
                 } else {
-                    if let Some(default_lit) = default_lit {
-                        let default_expr = match default_lit_expr_for_type(&default_lit, param_ty) {
-                            Ok(v) => v,
-                            Err(e) => return e.to_compile_error().into(),
-                        };
-                        // Required-typed parameters with defaults: use default if missing.
-                        param_extractions.push(quote! {
-                            let #param_name: #param_ty = match arguments.get(#param_name_str) {
-                                Some(v) => v.clone(),
-                                None => #default_expr,
-                            };
-                        });
-                    } else {
-                        // Required parameters: return an error if missing
-                        param_extractions.push(quote! {
-                            let #param_name: #param_ty = arguments.get(#param_name_str)
-                                .cloned()
-                                .ok_or_else(|| fastmcp_core::McpError::invalid_params(
-                                    format!("missing required argument: {}", #param_name_str)
-                                ))?;
-                        });
-                    }
-                }
+                    parsed
+                };
+                let missing = match default_lit {
+                    Some(lit) => match default_lit_expr_for_type(&lit, param_ty) {
+                        Ok(default) => default,
+                        Err(error) => return error.to_compile_error().into(),
+                    },
+                    None if inner_ty.is_some() => quote! { None },
+                    None => quote! {
+                        return Err(fastmcp_core::McpError::invalid_params(
+                            format!("missing required argument: {}", #param_name_str)
+                        ))
+                    },
+                };
+                // Keep wire names such as "arguments" and "ctx" from shadowing
+                // the map or the request context while binding later parameters.
+                let binding = format_ident!("__fastmcp_prompt_arg_{i}", span = Span::mixed_site());
+                param_extractions.push(quote! {
+                    let #binding: #param_ty = match arguments.get(#param_name_str) {
+                        Some(value) => #supplied,
+                        None => #missing,
+                    };
+                });
+                param_names.push(binding);
             }
         }
     }
