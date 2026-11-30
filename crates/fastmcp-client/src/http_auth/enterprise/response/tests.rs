@@ -12,6 +12,7 @@ use crate::http_auth::enterprise::identity::{
     EnterpriseTenantRelationshipConfiguration, PreexistingEnterpriseSubjectMapping,
     ResourceAsIdpRelyingPartyConfiguration,
 };
+use crate::http_auth::enterprise::oidc::persistence::tests::browser_grant_for_exchange;
 use crate::http_auth::enterprise::oidc::tests::{
     grant_for_exchange, token_body as oidc_token_body,
 };
@@ -31,6 +32,27 @@ fn fixtures() -> Value {
 fn now() -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000)
 }
+// Preserve the signed fixture's issuer, audience, times, subject and at_hash,
+// while binding its real RSA signature to this browser flow's generated nonce.
+fn oidc_token_body_with_nonce(nonce: &str) -> Vec<u8> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let mut body: Value = serde_json::from_slice(&oidc_token_body()).unwrap();
+    let compact = body["id_token"].as_str().unwrap();
+    let mut segments = compact.split('.');
+    let header = URL_SAFE_NO_PAD.decode(segments.next().unwrap()).unwrap();
+    let payload = URL_SAFE_NO_PAD.decode(segments.next().unwrap()).unwrap();
+    let mut claims: Value = serde_json::from_slice(&payload).unwrap();
+    claims["nonce"] = Value::String(nonce.to_owned());
+    body["id_token"] = Value::String(
+        crate::http_auth::enterprise::oidc::browser::tests::signed_json(
+            &header,
+            &serde_json::to_vec(&claims).unwrap(),
+        ),
+    );
+    serde_json::to_vec(&body).unwrap()
+}
+
 fn headers() -> Vec<(String, String)> {
     vec![
         ("Content-Type".to_owned(), "application/json".to_owned()),
@@ -1056,12 +1078,19 @@ fn enterprise_protected_credentials_drive_all_three_posts_with_both_authenticati
                 "protected-resource +/=",
             )
             .await;
+            let (_flow_fixture, grant, nonce) = browser_grant_for_exchange(
+                &cx,
+                selected.clone(),
+                EnterpriseResponsePolicy::default(),
+                mappings.snapshot(),
+            )
+            .await;
             let fetcher = test_fetcher();
             let poster = ScriptedExchangePoster::new(vec![
                 Ok(ok_exchange_response(
                     "idp.example",
                     fetcher.root_identity(),
-                    oidc_token_body(),
+                    oidc_token_body_with_nonce(&nonce),
                 )),
                 Ok(ok_exchange_response(
                     "idp.example",
@@ -1078,7 +1107,7 @@ fn enterprise_protected_credentials_drive_all_three_posts_with_both_authenticati
             let (outcome, _) = driver
                 .exchange_oidc_code_for_identity_with_provider(
                     &cx,
-                    grant_for_exchange(selected.clone(), EnterpriseResponsePolicy::default(), 0x22),
+                    grant,
                     &idp,
                     mappings.snapshot(),
                     &oidc_keys,
@@ -1219,12 +1248,19 @@ fn enterprise_protected_credentials_refuse_role_profile_snapshot_and_input_drift
             } else {
                 selected.clone()
             };
+            let (_flow_fixture, grant, _nonce) = browser_grant_for_exchange(
+                &cx,
+                grant_profile,
+                EnterpriseResponsePolicy::default(),
+                mappings.snapshot(),
+            )
+            .await;
             let poster = ScriptedExchangePoster::new(vec![]);
             let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
             let result = driver
                 .exchange_oidc_code_for_identity_with_provider(
                     &cx,
-                    grant_for_exchange(grant_profile, EnterpriseResponsePolicy::default(), 0x22),
+                    grant,
                     &provider,
                     mappings.snapshot(),
                     &oidc_keys,
@@ -1363,6 +1399,13 @@ fn enterprise_protected_credential_acquisition_keeps_deadline_cancellation_and_e
                 "pending-acquisition-secret",
             )
             .await;
+            let (_flow_fixture, grant, _nonce) = browser_grant_for_exchange(
+                &cx,
+                selected.clone(),
+                EnterpriseResponsePolicy::default(),
+                mappings.snapshot(),
+            )
+            .await;
             let gate = fixture.pause_next_read();
             let poster = ScriptedExchangePoster::new(vec![]);
             let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
@@ -1370,11 +1413,7 @@ fn enterprise_protected_credential_acquisition_keeps_deadline_cancellation_and_e
                 let mut pending =
                     std::pin::pin!(driver.exchange_oidc_code_for_identity_with_provider(
                         &cx,
-                        grant_for_exchange(
-                            selected.clone(),
-                            EnterpriseResponsePolicy::default(),
-                            0x22
-                        ),
+                        grant,
                         &provider,
                         mappings.snapshot(),
                         &oidc_keys,
@@ -1460,21 +1499,24 @@ fn enterprise_protected_credential_acquisition_keeps_deadline_cancellation_and_e
                 // The failed operation did not cancel a fresh caller or consume
                 // another code. A later admitted operation reads its own record.
                 let sibling = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+                let (_next_flow_fixture, grant, nonce) = browser_grant_for_exchange(
+                    &sibling,
+                    selected.clone(),
+                    EnterpriseResponsePolicy::default(),
+                    mappings.snapshot(),
+                )
+                .await;
                 let fetcher = test_fetcher();
                 let poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
                     "idp.example",
                     fetcher.root_identity(),
-                    oidc_token_body(),
+                    oidc_token_body_with_nonce(&nonce),
                 ))]);
                 let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
                 let result = driver
                     .exchange_oidc_code_for_identity_with_provider(
                         &sibling,
-                        grant_for_exchange(
-                            selected.clone(),
-                            EnterpriseResponsePolicy::default(),
-                            0x22,
-                        ),
+                        grant,
                         &provider,
                         mappings.snapshot(),
                         &oidc_keys,
@@ -1960,6 +2002,13 @@ fn enterprise_protected_credential_rotation_revokes_pending_post_and_next_post_u
                 "old-protected-secret",
             )
             .await;
+            let (_flow_fixture, grant, _nonce) = browser_grant_for_exchange(
+                &cx,
+                selected.clone(),
+                EnterpriseResponsePolicy::default(),
+                mappings.snapshot(),
+            )
+            .await;
             let parked = Arc::new(ParkedCodePoster {
                 calls: std::sync::atomic::AtomicUsize::new(0),
                 held_lifetime: std::sync::Mutex::new(None),
@@ -1975,11 +2024,7 @@ fn enterprise_protected_credential_rotation_revokes_pending_post_and_next_post_u
                 let mut pending =
                     std::pin::pin!(driver.exchange_oidc_code_for_identity_with_provider(
                         &cx,
-                        grant_for_exchange(
-                            selected.clone(),
-                            EnterpriseResponsePolicy::default(),
-                            0x22
-                        ),
+                        grant,
                         &provider,
                         mappings.snapshot(),
                         &oidc_keys,
@@ -2034,11 +2079,18 @@ fn enterprise_protected_credential_rotation_revokes_pending_post_and_next_post_u
             assert!(driver.inner.busy.load(Ordering::Acquire));
             drop(parked.held_lifetime.lock().unwrap().take());
             assert!(!driver.inner.busy.load(Ordering::Acquire));
+            let (_next_flow_fixture, grant, nonce) = browser_grant_for_exchange(
+                &cx,
+                selected.clone(),
+                EnterpriseResponsePolicy::default(),
+                mappings.snapshot(),
+            )
+            .await;
             let poster = ScriptedExchangePoster::new(if rotate {
                 vec![Ok(ok_exchange_response(
                     "idp.example",
                     driver.inner.fetcher.root_identity(),
-                    oidc_token_body(),
+                    oidc_token_body_with_nonce(&nonce),
                 ))]
             } else {
                 vec![]
@@ -2047,7 +2099,7 @@ fn enterprise_protected_credential_rotation_revokes_pending_post_and_next_post_u
             let next = driver
                 .exchange_oidc_code_for_identity_with_provider(
                     &cx,
-                    grant_for_exchange(selected.clone(), EnterpriseResponsePolicy::default(), 0x22),
+                    grant,
                     &provider,
                     mappings.snapshot(),
                     &oidc_keys,
@@ -2125,11 +2177,18 @@ fn enterprise_protected_credential_revocation_discards_a_ready_valid_signed_resp
         )
         .await;
         let provider = Arc::new(provider);
+        let (_flow_fixture, grant, nonce) = browser_grant_for_exchange(
+            &cx,
+            selected.clone(),
+            EnterpriseResponsePolicy::default(),
+            mappings.snapshot(),
+        )
+        .await;
         let fetcher = test_fetcher();
         let poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
             "idp.example",
             fetcher.root_identity(),
-            oidc_token_body(),
+            oidc_token_body_with_nonce(&nonce),
         ))]);
         let mut driver = EnterpriseExchangeDriver::new(
             selected.clone(),
@@ -2146,7 +2205,7 @@ fn enterprise_protected_credential_revocation_discards_a_ready_valid_signed_resp
             driver
                 .exchange_oidc_code_for_identity_with_provider(
                     &cx,
-                    grant_for_exchange(selected, EnterpriseResponsePolicy::default(), 0x22),
+                    grant,
                     &provider,
                     mappings.snapshot(),
                     &oidc_keys,
@@ -4259,28 +4318,54 @@ async fn resumed_protected_code(
     resume_at: SystemTime,
     callback_at: SystemTime,
 ) -> (OidcCodeGrant, fastmcp_core::persistent::PersistentBlobRevision) {
-    use crate::http_auth::enterprise::oidc::{OidcCallbackOutcome, persistence::OidcPendingFlowStore};
+    use crate::http_auth::enterprise::oidc::{
+        OidcCallbackOutcome,
+        browser::tests::{SESSION, SigningBrowser, configuration as browser_configuration},
+        persistence::OidcPendingFlowStore,
+    };
 
-    let flows = OidcPendingFlowStore::new(configuration.clone(), snapshot.clone(), fixture.store()).unwrap();
-    let pending = flows.prepare(cx, now(), Duration::from_secs(300), Time::MAX).await.unwrap();
+    let browser_configuration = browser_configuration();
+    let flows = OidcPendingFlowStore::new(
+        configuration.clone(), snapshot.clone(), fixture.store(),
+        Arc::clone(&browser_configuration),
+    ).unwrap();
+    let pending = flows.prepare(
+        cx, now(), Duration::from_secs(300), SESSION, Time::MAX,
+    ).await.unwrap();
+    let browser = SigningBrowser::default();
+    let pending = pending.launch(cx, &browser, now(), Time::MAX).await.unwrap();
     let revision = pending.revision();
-    let parsed = CanonicalHttpUrl::parse(pending.authorization_url().unwrap()).unwrap();
-    let state = parsed.query().unwrap().split('&').find_map(|field| field.strip_prefix("state=")).unwrap();
-    let callback = format!("https://client.example/callback?state={state}&iss=https%3A%2F%2Fidp.example&code=resumed-code");
+    let url = browser.authorization_url();
+    let parsed = CanonicalHttpUrl::parse(&url).unwrap();
+    let state = parsed.query().unwrap().split('&')
+        .find_map(|field| field.strip_prefix("state=")).unwrap();
+    let callback = format!(
+        "https://client.example/callback?state={state}&iss=https%3A%2F%2Fidp.example&code=resumed-code",
+    );
     drop(pending);
     let pending = flows.resume(cx, revision, resume_at, Time::MAX).await.unwrap();
-    let outcome = pending.admit_callback(cx, &callback, callback_at, Time::MAX).await.unwrap();
-    let code_revision = match outcome {
+    let outcome = pending.admit_callback(
+        cx, &callback, SESSION, callback_at, Time::MAX,
+    ).await.unwrap();
+    let (code_revision, launch_receipt, callback_receipt) = match outcome {
         OidcCallbackOutcome::Code(grant) => {
             let revision = grant.persistent_revision().unwrap();
+            let launch_receipt = *grant.browser_launch_receipt_digest().unwrap();
+            let callback_receipt = *grant.authorization_callback_receipt_digest().unwrap();
             drop(grant);
-            revision
+            (revision, launch_receipt, callback_receipt)
         }
         OidcCallbackOutcome::Denied(_) => panic!("expected persisted code grant"),
     };
     drop(flows);
-    let flows = OidcPendingFlowStore::new(configuration, snapshot.clone(), fixture.store()).unwrap();
-    let grant = flows.resume_code(cx, code_revision, resume_at.max(callback_at), Time::MAX).await.unwrap();
+    let flows = OidcPendingFlowStore::new(
+        configuration, snapshot.clone(), fixture.store(), browser_configuration,
+    ).unwrap();
+    let grant = flows.resume_code(
+        cx, code_revision, resume_at.max(callback_at), Time::MAX,
+    ).await.unwrap();
+    assert_eq!(grant.browser_launch_receipt_digest(), Some(&launch_receipt));
+    assert_eq!(grant.authorization_callback_receipt_digest(), Some(&callback_receipt));
     (grant, code_revision)
 }
 
@@ -4486,6 +4571,7 @@ fn enterprise_code_ready_competing_restarts_emit_exactly_one_native_post() {
         ).await;
         let flows = OidcPendingFlowStore::new(
             configuration, mappings.snapshot().clone(), flow_fixture.store(),
+            crate::http_auth::enterprise::oidc::browser::tests::configuration(),
         ).unwrap();
         let second = flows.resume_code(&cx, revision, now(), Time::MAX).await.unwrap();
         let credential_fixture = CredentialStoreFixture::new(&cx).await;
@@ -4620,4 +4706,80 @@ fn enterprise_code_ready_pending_redemption_claim_observes_cancellation_expiry_a
             assert!(!driver.inner.busy.load(Ordering::Acquire));
         });
     }
+}
+
+#[test]
+fn enterprise_protected_oidc_code_refuses_local_grant_before_read_and_accepts_browser_grant() {
+    let (oidc_keys, _) = keys();
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let selected = profile(&["read"]);
+        let mappings = subject_mappings(&selected);
+        let fixture = CredentialStoreFixture::new(&cx).await;
+        let (provider, _) = protected_exchange_provider(
+            &cx,
+            &fixture,
+            &selected,
+            mappings.snapshot(),
+            EnterpriseCredentialRole::Idp,
+            "browser-bound-client-secret",
+        )
+        .await;
+        let refused_poster = ScriptedExchangePoster::new(vec![]);
+        let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&refused_poster));
+        let refused = driver
+            .exchange_oidc_code_for_identity_with_provider(
+                &cx,
+                grant_for_exchange(selected.clone(), EnterpriseResponsePolicy::default(), 0x22),
+                &provider,
+                mappings.snapshot(),
+                &oidc_keys,
+                now(),
+            )
+            .await;
+        assert_eq!(
+            refused.err(),
+            Some(EnterpriseExchangeError::CodeFlowRejected(
+                OidcCodeFlowError::PersistentCustodyUnavailable,
+            ))
+        );
+        assert_eq!(fixture.read_count(), 0);
+        assert!(refused_poster.take_recorded().is_empty());
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+
+        let (_flow_fixture, grant, nonce) = browser_grant_for_exchange(
+            &cx,
+            selected.clone(),
+            EnterpriseResponsePolicy::default(),
+            mappings.snapshot(),
+        )
+        .await;
+        assert!(grant.persistent_revision().is_some());
+        assert!(grant.browser_launch_receipt_digest().is_some());
+        assert!(grant.authorization_callback_receipt_digest().is_some());
+        let fetcher = test_fetcher();
+        let accepted_poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+            "idp.example",
+            fetcher.root_identity(),
+            oidc_token_body_with_nonce(&nonce),
+        ))]);
+        let (driver, _) = driver_with_poster(selected, Arc::clone(&accepted_poster));
+        let accepted = driver
+            .exchange_oidc_code_for_identity_with_provider(
+                &cx,
+                grant,
+                &provider,
+                mappings.snapshot(),
+                &oidc_keys,
+                now(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(accepted.0, EnterpriseResponseOutcome::Success { .. }));
+        assert_eq!(fixture.read_count(), 1);
+        let posted = accepted_poster.take_recorded();
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].body.starts_with("grant_type=authorization_code&"));
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+    });
 }

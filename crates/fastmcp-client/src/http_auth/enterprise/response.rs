@@ -1133,14 +1133,17 @@ impl EnterpriseExchangeDriver {
         .await
     }
 
-    /// Redeems a local OIDC code with an exact protected IdP credential record.
-    /// The independently selected current mapping snapshot and full profile
-    /// must match the provider before its authenticated store read. Acquisition
-    /// and POST share one original deadline; rotation/revocation invalidates
-    /// either pending stage. A resumed protected `CodeReady` record is atomically
-    /// consumed after credential acquisition and before serialization/POST.
-    /// A competing or uncertain consume releases no request bytes. This does
-    /// not attest browser or deployment custody.
+    /// Redeems a protected browser-flow code with its exact IdP credential.
+    ///
+    /// The grant must retain the verified browser-launch and callback receipts
+    /// from its protected `CodeReady` record. Local codec grants are refused
+    /// before credential access. The independently selected current mapping
+    /// snapshot and full profile must also match before the provider store read.
+    /// Acquisition and POST share one original deadline; credential rotation or
+    /// revocation invalidates either pending stage. The exact `CodeReady` revision
+    /// is consumed after credential acquisition and before serialization/POST.
+    /// A competing or uncertain consume releases no request bytes. Qualified
+    /// adapter/storage deployment and final assertion activation remain separate.
     pub async fn exchange_oidc_code_for_identity_with_provider(
         &self,
         cx: &Cx,

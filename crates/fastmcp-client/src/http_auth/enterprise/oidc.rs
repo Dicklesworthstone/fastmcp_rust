@@ -6,12 +6,13 @@
 //! guarded [`super::response::EnterpriseExchangeDriver`] can consume its code
 //! grant directly for native HTTPS redemption. These codecs do not launch a
 //! browser or create deployment/dispatch receipts.
-//! The optional `persistence` consumer protects pending challenges through an
-//! exact-revision blob store, durably retains admitted codes for restart, and
-//! claims them atomically before native redemption. It does not attest browser
-//! launch, callback origin, or the full enterprise flow. An embedding must
-//! separately provide qualified storage, browser, replay and identity
-//! authorities for enterprise activation.
+//! The optional `persistence` consumer commits challenges before browser effects,
+//! verifies a configured adapter's signed receipt for the exact sealed GET,
+//! and admits callbacks only after its durable launch transition. It retains
+//! protected codes for restart and claims them before native redemption. The
+//! adapter remains part of the identity trust boundary; its signature alone
+//! does not prove what a browser sent. Qualified storage, adapter conformance,
+//! replay and final identity authorities remain necessary for full activation.
 //! HTTPS checks here admit URL syntax only. Public-address/DNS/SSRF and origin
 //! authorization still belong to the independently guarded adapter and transport.
 
@@ -40,6 +41,7 @@ use super::response::{
 };
 use super::verification::{OidcVerificationKeys, TenantExpectation};
 
+pub mod browser;
 pub mod persistence;
 
 #[cfg(test)]
@@ -733,6 +735,24 @@ impl OidcCodeGrant {
         self.pending_redemption
     }
 
+    /// Digest of the configured adapter's verified launch receipt.
+    ///
+    /// Present only for the protected browser flow. This binds adapter evidence
+    /// to the exact launch; it is not independent proof of browser/network I/O.
+    pub fn browser_launch_receipt_digest(&self) -> Option<&[u8; 32]> {
+        self.persistent_custody
+            .as_ref()
+            .and_then(persistence::OidcFlowCustodyGuard::browser_launch_receipt_digest)
+    }
+
+    /// Framework callback receipt bound to the launch, session and raw callback.
+    /// Local, nonpersistent callback codecs return `None`.
+    pub fn authorization_callback_receipt_digest(&self) -> Option<&[u8; 32]> {
+        self.persistent_custody
+            .as_ref()
+            .and_then(persistence::OidcFlowCustodyGuard::authorization_callback_receipt_digest)
+    }
+
     pub(super) async fn into_redeeming(
         mut self,
         cx: &Cx,
@@ -766,10 +786,11 @@ impl OidcCodeGrant {
         &self,
         snapshot: Option<&super::identity::EnterpriseIdentitySnapshotKey>,
     ) -> Result<(), OidcCodeFlowError> {
-        if let Some(guard) = &self.persistent_custody {
-            guard.admit_snapshot(snapshot)?;
+        match &self.persistent_custody {
+            Some(guard) => guard.admit_snapshot(snapshot),
+            None if snapshot.is_none() => Ok(()),
+            None => Err(OidcCodeFlowError::PersistentCustodyUnavailable),
         }
-        Ok(())
     }
 
     /// Reject input authority drift before a provider is allowed to access a
@@ -888,7 +909,8 @@ impl OidcCodeGrant {
 }
 
 /// One consuming response validator bound to the generated nonce and profile.
-/// Digests record local byte correspondence, not transport/launch provenance.
+/// Local codecs retain byte correspondence. Protected flows additionally retain
+/// their verified adapter and framework callback receipts through this owner.
 pub struct OidcCodeResponseAdmission {
     configuration: OidcCodeFlowConfiguration,
     nonce: SecretString,
@@ -916,6 +938,21 @@ impl OidcCodeResponseAdmission {
     }
     pub fn request_digest(&self) -> &[u8; 32] {
         &self.request_digest
+    }
+
+    /// Retained verified adapter receipt from protected code admission.
+    /// Local form serializers have no browser receipt.
+    pub fn browser_launch_receipt_digest(&self) -> Option<&[u8; 32]> {
+        self.persistent_custody
+            .as_ref()
+            .and_then(persistence::OidcFlowCustodyGuard::browser_launch_receipt_digest)
+    }
+
+    /// Retained callback-to-launch binding, unchanged by code serialization.
+    pub fn authorization_callback_receipt_digest(&self) -> Option<&[u8; 32]> {
+        self.persistent_custody
+            .as_ref()
+            .and_then(persistence::OidcFlowCustodyGuard::authorization_callback_receipt_digest)
     }
 
     /// Applies the existing distinct OIDC response and real signature checks.

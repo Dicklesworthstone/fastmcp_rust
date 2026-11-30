@@ -974,12 +974,14 @@ name = "fastmcp-client"
 version = "0.14.0"
 dependencies = [
  "asupersync",
+ "base64",
  "dirs",
  "fastmcp-core",
  "fastmcp-protocol",
  "fastmcp-transport",
  "html5ever",
  "log",
+ "ring",
  "rustix",
  "serde",
  "serde_json",
