@@ -333,6 +333,7 @@ impl FromStr for UriTemplate {
 pub struct ReversibleResourceTemplate {
     template: UriTemplate,
     parts: Vec<ReversibleTemplatePart>,
+    suffix: String,
 }
 
 impl ReversibleResourceTemplate {
@@ -343,10 +344,25 @@ impl ReversibleResourceTemplate {
 
     /// Compiles a borrowed template for deterministic reverse matching.
     pub fn from_template(template: &UriTemplate) -> Result<Self, UriTemplateError> {
-        let mut parts = Vec::with_capacity(template.parts.len());
+        // A mandatory final literal has exactly one possible position. Remove
+        // it from the variable-width part of the grammar so a scalar may
+        // contain the same text (e.g. "{filename}.json" with "old.json").
+        let mut suffix = String::new();
+        let body = match template.parts.split_last() {
+            Some((UriTemplatePart::Literal(literal), preceding)) => {
+                append_encoded_literal(
+                    &mut suffix,
+                    literal,
+                    UriTemplateExpansionLimits::default(),
+                )?;
+                preceding
+            }
+            _ => template.parts(),
+        };
+        let mut parts = Vec::with_capacity(body.len());
         let mut variable_names = BTreeSet::new();
 
-        for (index, part) in template.parts.iter().enumerate() {
+        for (index, part) in body.iter().enumerate() {
             match part {
                 UriTemplatePart::Literal(literal) => {
                     let mut encoded = String::new();
@@ -399,7 +415,7 @@ impl ReversibleResourceTemplate {
                     // boundary reachable through those omissions, stopping at
                     // the first literal because that part is mandatory.
                     let mut next_boundaries = Vec::new();
-                    for next_part in &template.parts[index + 1..] {
+                    for next_part in &body[index + 1..] {
                         match next_part {
                             UriTemplatePart::Literal(literal) => {
                                 let mut encoded = String::new();
@@ -434,7 +450,28 @@ impl ReversibleResourceTemplate {
         Ok(Self {
             template: template.clone(),
             parts,
+            suffix,
         })
+    }
+
+    /// Returns whether the routes could match a common URI. Incompatible
+    /// mandatory prefixes or suffixes prove disjointness. Other pairs remain
+    /// potential collisions, including a broad route with no fixed ending.
+    #[must_use]
+    pub fn may_overlap(&self, other: &Self) -> bool {
+        let left = self.literal_prefix();
+        let right = other.literal_prefix();
+        (left.starts_with(right) || right.starts_with(left))
+            && (self.suffix.ends_with(other.suffix.as_str())
+                || other.suffix.ends_with(self.suffix.as_str()))
+    }
+
+    fn literal_prefix(&self) -> &str {
+        match self.parts.first() {
+            Some(ReversibleTemplatePart::Literal(prefix)) => prefix,
+            Some(ReversibleTemplatePart::Expression(_)) => "",
+            None => &self.suffix,
+        }
     }
 
     /// Returns the original RFC 6570 template.
@@ -495,36 +532,35 @@ impl ReversibleResourceTemplate {
             });
         }
 
-        let mut offset = 0;
+        let Some(mut remainder) = uri.strip_suffix(self.suffix.as_str()) else {
+            return Ok(None);
+        };
         let mut values = TemplateValues::new();
         for part in &self.parts {
             match part {
                 ReversibleTemplatePart::Literal(literal) => {
-                    let Some(remainder) = uri.get(offset..) else {
+                    let Some(rest) = remainder.strip_prefix(literal) else {
                         return Ok(None);
                     };
-                    let Some(remainder) = remainder.strip_prefix(literal) else {
-                        return Ok(None);
-                    };
-                    offset = uri.len() - remainder.len();
+                    remainder = rest;
                 }
                 ReversibleTemplatePart::Expression(expression) => {
-                    let Some(remainder) = uri.get(offset..) else {
-                        return Ok(None);
-                    };
                     let Some((captures, consumed)) =
                         reverse_match_expression(expression, remainder)
                     else {
                         return Ok(None);
                     };
-                    offset = offset.saturating_add(consumed);
+                    let Some(rest) = remainder.get(consumed..) else {
+                        return Ok(None);
+                    };
+                    remainder = rest;
                     for (name, capture) in captures {
                         values.insert(name, TemplateValue::Scalar(capture));
                     }
                 }
             }
         }
-        if offset != uri.len() {
+        if !remainder.is_empty() {
             return Ok(None);
         }
         if self.expand(&values)? != uri {
@@ -2225,7 +2261,7 @@ mod tests {
     fn reversible_omitted_expressions_cannot_hide_ambiguous_boundaries() {
         for source in [
             "mcp://resource{/first}{?revision}{/second}",
-            "mcp://resource{/first}{?revision}.suffix",
+            "mcp://resource{/first}{?revision}.suffix{second}",
             "mcp://resource{/first}{?revision}{second}",
         ] {
             let template = UriTemplate::parse(source).expect("valid RFC 6570 syntax");
@@ -2241,6 +2277,59 @@ mod tests {
                 "omitting revision exposes the ambiguous capture boundary: {source}",
             );
             assert_eq!(template, before, "refused compilation leaves its input unchanged");
+        }
+    }
+
+    #[test]
+    fn reversible_terminal_literals_bind_from_the_end_of_the_wire_uri() {
+        for (source, name, value) in [
+            ("mcp://reports/{name}.json", "name", "draft.json"),
+            ("mcp://docs/{+path}/index", "path", "books/index/archive"),
+            ("mcp://docs/{name}é", "name", "été"),
+            ("mcp://items{?id,other}.json", "other", "x.json"),
+            ("mcp://items{/name}{?revision}.json", "name", "x.json"),
+        ] {
+            let matcher = UriTemplate::parse(source)
+                .unwrap()
+                .compile_reversible()
+                .unwrap();
+            for bindings in [
+                TemplateValues::new(),
+                TemplateValues::from([(name.to_owned(), TemplateValue::scalar(value))]),
+            ] {
+                let uri = matcher.expand(&bindings).unwrap();
+                assert_eq!(matcher.match_uri(&uri).unwrap(), Some(bindings));
+                assert_eq!(matcher.match_uri(&format!("{uri}!")).unwrap(), None);
+            }
+        }
+        let unicode = UriTemplate::parse("mcp://docs/{name}é")
+            .unwrap()
+            .compile_reversible()
+            .unwrap();
+        assert_eq!(unicode.match_uri("mcp://docs/test%c3%a9").unwrap(), None);
+    }
+
+    #[test]
+    fn reversible_route_overlap_requires_compatible_wire_prefixes_and_suffixes() {
+        let compile = |source| {
+            UriTemplate::parse(source)
+                .unwrap()
+                .compile_reversible()
+                .unwrap()
+        };
+        let json = compile("mcp://reports/{name}.json");
+        for (source, overlaps) in [
+            ("mcp://reports/{name}.csv", false),
+            ("mcp://archives/{name}.json", false),
+            ("mcp://reports/{name}.geo.json", true),
+            ("mcp://reports/{name}", true),
+            ("mcp://reports/{other}.json", true),
+            ("mcp://reports/raw.json", true),
+            ("mcp://reports/raw.csv", false),
+        ] {
+            let other = compile(source);
+            assert_eq!(json.may_overlap(&other), overlaps);
+            assert_eq!(other.may_overlap(&json), overlaps);
         }
     }
 
