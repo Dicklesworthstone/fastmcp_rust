@@ -225,6 +225,79 @@ fn session_capabilities(session: &fastmcp_client::ClientSession) -> McpResult<In
     }
 }
 
+/// One core subscription owns this connection until explicit bounded close.
+/// The shared SDK listener validates subscription IDs and the accepted filter;
+/// a gap never opens another socket or replays a listen request.
+pub(super) async fn watch(
+    cx: &Cx,
+    url: &str,
+    options: &WatchArguments,
+    filter: fastmcp_protocol::SubscriptionFilter,
+    control: &mut WatchControl,
+    output: &mut WatchOutput,
+) -> McpResult<WatchEnd> {
+    let bearer = read_websocket_bearer_token(url, options.bearer_token_file.as_deref())?;
+    let budget = control.budget;
+    let mut connection = control
+        .wait(
+            cx,
+            Connection::connect(
+                cx,
+                url,
+                bearer.as_ref(),
+                CliProtocolPolicy::ModernOnly,
+                budget,
+            ),
+        )
+        .await?;
+    let acquisition = match &mut connection {
+        Connection::Plain(client) => {
+            Box::pin(execute_watch(cx, client, filter, control, output)).await
+        }
+        Connection::Tls(client) => {
+            Box::pin(execute_watch(cx, client, filter, control, output)).await
+        }
+    };
+    // Closing both native halves retires the subscription even if the peer
+    // never acknowledges cancellation. No event is read during settlement.
+    finish_inspect_acquisition_async(acquisition, connection.close(cx)).await
+}
+
+async fn execute_watch<IO>(
+    cx: &Cx,
+    client: &mut WebSocketClient<IO>,
+    filter: fastmcp_protocol::SubscriptionFilter,
+    control: &mut WatchControl,
+    output: &mut WatchOutput,
+) -> McpResult<WatchEnd>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    control
+        .wait(cx, async {
+            client.open_subscriptions_listener(cx, filter).await.map_err(|error| {
+                operation_failure(error, "could not open the watch WebSocket subscription")
+            })
+        })
+        .await?;
+    let cancellation = McpRequestCancellation::new();
+    loop {
+        let event = control
+            .wait(cx, async {
+                client.next_subscription_event(cx, &cancellation).await.map_err(|error| {
+                    operation_failure(
+                        error,
+                        "watch WebSocket stream failed; no reconnection was attempted",
+                    )
+                })
+            })
+            .await?;
+        if let Some(end) = output.observe(cx, control.budget, event)? {
+            return Ok(end);
+        }
+    }
+}
+
 pub(super) async fn operation(
     cx: &Cx,
     url: &str,

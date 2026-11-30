@@ -7,6 +7,7 @@
 //! - `install` - Install server config for Claude Desktop etc.
 //! - `test` - Exercise a local server with per-request idle/absolute timeouts
 //! - `tasks` - Get/watch/update/cancel official tasks (requires `tasks` feature)
+//! - `watch` - Observe modern catalog and resource changes on a bounded subscription
 //!
 //! MCP 2026-07-28 support is under implementation and remains unverified. The
 //! CLI builds with default features include the exact `2024-11-05` adapter;
@@ -124,6 +125,7 @@ const EXPECTED_CLI_ROOT_HELP_PREFIX: &str = concat!(
     "read Read one MCP resource ",
     "prompt Render one MCP prompt ",
     "complete Complete one prompt argument or resource-template variable ",
+    "watch Watch catalog and resource changes ",
     "install Install server configuration into Claude Desktop or other clients ",
     "list List configured MCP servers ",
     "test Test MCP server connectivity ",
@@ -143,6 +145,7 @@ const EXPECTED_CLI_ROOT_HELP_PREFIX: &str = concat!(
     "read Read one MCP resource ",
     "prompt Render one MCP prompt ",
     "complete Complete one prompt argument or resource-template variable ",
+    "watch Watch catalog and resource changes ",
     "tasks Get, watch, update, or cancel an official MCP task ",
     "install Install server configuration into Claude Desktop or other clients ",
     "list List configured MCP servers ",
@@ -777,6 +780,19 @@ enum Commands {
         connection: OperationConnection,
     },
 
+    /// Watch catalog and resource changes.
+    ///
+    /// Opens one modern subscriptions/listen request and emits the accepted
+    /// filter before notifications. A clean terminal result or --max-events
+    /// ends successfully. Timeout, cancellation, and broken streams fail
+    /// nonzero. There is no reconnect or replay; start a new watch after a gap.
+    /// Unix is required for bounded stdout and owned transport settlement.
+    /// Ctrl+C or SIGTERM stops observation and performs bounded cleanup.
+    Watch {
+        #[command(flatten)]
+        watch: WatchArguments,
+    },
+
     /// Get, watch, update, or cancel an official MCP task.
     #[cfg(feature = "tasks")]
     Tasks {
@@ -992,6 +1008,7 @@ impl Commands {
             | Self::Read { connection, .. }
             | Self::Prompt { connection, .. }
             | Self::Complete { connection, .. } => Some(connection.protocol_policy),
+            Self::Watch { watch } => Some(watch.protocol_policy),
             Self::List { .. } => None,
             #[cfg(feature = "tasks")]
             Self::Tasks { .. } => Some(CliProtocolPolicy::ModernOnly),
@@ -1146,6 +1163,103 @@ struct CompletionArguments {
     /// Read context from a regular JSON file (at most 1 MiB); use for sensitive input.
     #[arg(long, value_name = "PATH")]
     context_file: Option<PathBuf>,
+}
+
+/// A bounded modern core subscription; every transport uses the same filter.
+#[derive(clap::Args)]
+struct WatchArguments {
+    /// Stdio server executable (Unix only); choose one explicit transport.
+    #[arg(long, conflicts_with_all = ["http_url", "websocket_url", "bearer_token_file"])]
+    server: Option<String>,
+    /// Argument passed literally to the stdio server (repeatable).
+    #[arg(long, requires = "server", allow_hyphen_values = true)]
+    server_arg: Vec<String>,
+    /// Explicit modern Streamable HTTP POST endpoint.
+    #[arg(long, value_name = "URL", conflicts_with = "websocket_url")]
+    http_url: Option<String>,
+    /// Explicit ws:// or wss:// endpoint; requires websocket-experimental.
+    #[arg(long, value_name = "URL")]
+    websocket_url: Option<String>,
+    /// Read a bearer token from a regular file (at most 16 KiB); HTTPS or WSS only.
+    #[arg(long, value_name = "PATH")]
+    bearer_token_file: Option<PathBuf>,
+    /// Core subscriptions require modern-only; Auto and legacy-only are refused.
+    #[arg(long, value_enum, default_value_t = CliProtocolPolicy::ModernOnly)]
+    protocol_policy: CliProtocolPolicy,
+    /// Watch changes to the tool catalog.
+    #[arg(long)]
+    tools: bool,
+    /// Watch changes to the resource and resource-template catalogs.
+    #[arg(long)]
+    resources: bool,
+    /// Watch changes to the prompt catalog.
+    #[arg(long)]
+    prompts: bool,
+    /// Watch updates to this exact absolute resource URI (repeatable).
+    /// The URI is sent unchanged; the CLI never fetches it independently.
+    #[arg(long, value_name = "URI")]
+    resource: Vec<String>,
+    /// Maximum notifications after acknowledgement; both are emitted immediately.
+    #[arg(long, default_value_t = 100,
+        value_parser = clap::value_parser!(u64).range(1..=10_000))]
+    max_events: u64,
+    /// Total connection and observation budget in seconds; idle bounds may end sooner.
+    /// Ordinary stdout pipes have a separate write bound of at most 250ms.
+    /// Bounded subprocess or socket cleanup may finish after this deadline.
+    #[arg(long, default_value_t = 30,
+        value_parser = clap::value_parser!(u64).range(1..=900))]
+    timeout: u64,
+    /// Emit acknowledged, notification, and ended records as JSON lines.
+    /// Admitted notification content is unredacted in this mode.
+    #[arg(long)]
+    json: bool,
+}
+
+impl WatchArguments {
+    fn filter(&self) -> McpResult<fastmcp_protocol::SubscriptionFilter> {
+        if self.protocol_policy != CliProtocolPolicy::ModernOnly {
+            return Err(fastmcp_core::McpError::invalid_params(
+                "watch requires --protocol-policy modern-only",
+            ));
+        }
+        if usize::from(self.server.is_some())
+            + usize::from(self.http_url.is_some())
+            + usize::from(self.websocket_url.is_some())
+            != 1
+        {
+            return Err(fastmcp_core::McpError::invalid_params(
+                "watch requires exactly one of --server, --http-url, or --websocket-url",
+            ));
+        }
+        if self.server.is_some() && self.bearer_token_file.is_some() {
+            return Err(fastmcp_core::McpError::invalid_params(
+                "--bearer-token-file requires HTTPS or WSS",
+            ));
+        }
+        if !(1..=10_000).contains(&self.max_events) || !(1..=900).contains(&self.timeout) {
+            return Err(fastmcp_core::McpError::invalid_params(
+                "watch requires --max-events between 1 and 10000 and --timeout between 1 and 900",
+            ));
+        }
+        if !self.tools && !self.resources && !self.prompts && self.resource.is_empty() {
+            return Err(fastmcp_core::McpError::invalid_params(
+                "watch requires --tools, --resources, --prompts, or at least one --resource",
+            ));
+        }
+        let filter = fastmcp_protocol::SubscriptionFilter {
+            tools_list_changed: self.tools.then_some(true),
+            resources_list_changed: self.resources.then_some(true),
+            prompts_list_changed: self.prompts.then_some(true),
+            resource_subscriptions: (!self.resource.is_empty()).then(|| self.resource.clone()),
+            additional: Default::default(),
+        };
+        filter.validate_resource_subscriptions().map_err(|_| {
+            fastmcp_core::McpError::invalid_params(
+                "watch resource filters must be bounded absolute URIs",
+            )
+        })?;
+        Ok(filter)
+    }
 }
 
 /// Tasks never fall back to a legacy custom task protocol.
@@ -1601,6 +1715,7 @@ async fn run_cli(cx: &Cx, cli: Cli) -> McpResult<()> {
             ))
             .await
         }
+        Commands::Watch { watch } => Box::pin(cmd_watch(cx, &watch)).await,
         #[cfg(feature = "tasks")]
         Commands::Tasks { connection, action } => {
             Box::pin(cmd_tasks(cx, &connection, &action)).await
@@ -7981,6 +8096,459 @@ fn write_operation_output(cx: &Cx, budget: OperationBudget, output: &str) -> Mcp
     Ok(())
 }
 
+/// The command owns signal receivers and one original deadline. Dropping a
+/// pending receive leaves the native client available for explicit cleanup.
+struct WatchControl {
+    budget: OperationBudget,
+    interrupt: asupersync::signal::Signal,
+    #[cfg(unix)]
+    terminate: asupersync::signal::Signal,
+}
+
+impl WatchControl {
+    fn new(budget: OperationBudget) -> McpResult<Self> {
+        let unavailable = |_| {
+            fastmcp_core::McpError::internal_error("could not install watch shutdown handlers")
+        };
+        Ok(Self {
+            budget,
+            interrupt: asupersync::signal::signal(asupersync::signal::SignalKind::interrupt())
+                .map_err(unavailable)?,
+            #[cfg(unix)]
+            terminate: asupersync::signal::signal(asupersync::signal::SignalKind::terminate())
+                .map_err(unavailable)?,
+        })
+    }
+
+    async fn wait<T>(
+        &mut self,
+        cx: &Cx,
+        future: impl std::future::Future<Output = McpResult<T>>,
+    ) -> McpResult<T> {
+        use std::future::Future as _;
+        use std::task::Poll;
+
+        let remaining = watch_remaining(cx, self.budget)?;
+        let mut future = std::pin::pin!(future);
+        let mut interrupt = std::pin::pin!(self.interrupt.recv());
+        #[cfg(unix)]
+        let mut terminate = std::pin::pin!(self.terminate.recv());
+        let waiting = std::future::poll_fn(|task_cx| {
+            if cx.checkpoint().is_err() {
+                return Poll::Ready(Err(fastmcp_core::McpError::request_cancelled()));
+            }
+            if let Poll::Ready(signal) = interrupt.as_mut().poll(task_cx) {
+                return Poll::Ready(Err(watch_signal_error(signal)));
+            }
+            #[cfg(unix)]
+            if let Poll::Ready(signal) = terminate.as_mut().poll(task_cx) {
+                return Poll::Ready(Err(watch_signal_error(signal)));
+            }
+            future.as_mut().poll(task_cx)
+        });
+        asupersync::time::timeout(cx.now(), remaining, waiting)
+            .await
+            .map_err(|_| watch_timeout_error())?
+    }
+}
+
+fn watch_signal_error(signal: Option<()>) -> fastmcp_core::McpError {
+    if signal.is_some() {
+        fastmcp_core::McpError::request_cancelled()
+    } else {
+        fastmcp_core::McpError::internal_error("watch shutdown handler became unavailable")
+    }
+}
+
+fn watch_timeout_error() -> fastmcp_core::McpError {
+    fastmcp_core::McpError::internal_error(
+        "watch reached --timeout; no reconnection was attempted",
+    )
+}
+
+fn watch_remaining(cx: &Cx, budget: OperationBudget) -> McpResult<std::time::Duration> {
+    budget.remaining(cx).map_err(|error| {
+        if error.code == fastmcp_core::McpErrorCode::RequestCancelled {
+            error
+        } else {
+            watch_timeout_error()
+        }
+    })
+}
+
+#[derive(Clone, Copy)]
+enum WatchEnd {
+    EventLimit,
+    PeerComplete,
+}
+
+struct WatchOutput {
+    json: bool,
+    maximum_events: u64,
+    events: u64,
+    acknowledged: bool,
+}
+
+impl WatchOutput {
+    fn new(watch: &WatchArguments) -> Self {
+        Self {
+            json: watch.json,
+            maximum_events: watch.max_events,
+            events: 0,
+            acknowledged: false,
+        }
+    }
+
+    /// Native listeners admit the request ID, accepted subset and each event's
+    /// exact URI before yielding. This state only controls incremental output.
+    fn observe(
+        &mut self,
+        cx: &Cx,
+        budget: OperationBudget,
+        event: fastmcp_client::StdioSubscriptionEvent,
+    ) -> McpResult<Option<WatchEnd>> {
+        use fastmcp_client::StdioSubscriptionEvent;
+        let remaining = watch_remaining(cx, budget)?;
+        match event {
+            StdioSubscriptionEvent::Acknowledged(filter) => {
+                if self.acknowledged {
+                    return Err(fastmcp_core::McpError::invalid_request(
+                        "watch received a duplicate acknowledgement",
+                    ));
+                }
+                write_watch_record(
+                    self.json,
+                    "acknowledged",
+                    &serde_json::json!({"notifications": filter}),
+                    remaining,
+                )?;
+                self.acknowledged = true;
+            }
+            StdioSubscriptionEvent::Notification(notification) => {
+                if !self.acknowledged {
+                    return Err(fastmcp_core::McpError::invalid_request(
+                        "watch received a notification before acknowledgement",
+                    ));
+                }
+                // Core watch never subscribes to progress, logs, reverse
+                // requests or extension events. Keep the output union exact.
+                if !matches!(
+                    &notification,
+                    fastmcp_protocol::ServerNotification::ToolsListChanged(_)
+                        | fastmcp_protocol::ServerNotification::ResourcesListChanged(_)
+                        | fastmcp_protocol::ServerNotification::PromptsListChanged(_)
+                        | fastmcp_protocol::ServerNotification::ResourceUpdated(_)
+                ) {
+                    return Err(fastmcp_core::McpError::invalid_request(
+                        "watch received an unrelated notification category",
+                    ));
+                }
+                let wire = notification.encode_wire().map_err(|_| {
+                    fastmcp_core::McpError::internal_error("could not encode watch notification")
+                })?;
+                let data: &serde_json::value::RawValue =
+                    serde_json::from_str(&wire).map_err(|_| {
+                        fastmcp_core::McpError::internal_error("could not encode watch notification")
+                    })?;
+                write_watch_record(self.json, "notification", data, remaining)?;
+                self.events += 1;
+                watch_remaining(cx, budget)?;
+                if self.events >= self.maximum_events {
+                    return Ok(Some(WatchEnd::EventLimit));
+                }
+            }
+            StdioSubscriptionEvent::Terminal => {
+                if !self.acknowledged {
+                    return Err(fastmcp_core::McpError::invalid_request(
+                        "watch ended before acknowledgement",
+                    ));
+                }
+                return Ok(Some(WatchEnd::PeerComplete));
+            }
+        }
+        watch_remaining(cx, budget)?;
+        Ok(None)
+    }
+
+    /// Emit the local summary only after successful transport cleanup. This
+    /// bounded settlement publishes no new protocol work after the deadline.
+    fn finish(&self, end: WatchEnd) -> McpResult<()> {
+        let reason = match end {
+            WatchEnd::EventLimit => "max_events",
+            WatchEnd::PeerComplete => "complete",
+        };
+        write_watch_record(
+            self.json,
+            "ended",
+            &serde_json::json!({"reason": reason, "events": self.events}),
+            std::time::Duration::from_millis(250),
+        )
+    }
+}
+
+fn render_watch_record<T: Serialize + ?Sized>(
+    json: bool,
+    event: &str,
+    data: &T,
+) -> McpResult<String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WatchRecord<'a, T: ?Sized> {
+        schema: &'static str,
+        event: &'a str,
+        protocol_version: &'static str,
+        data: &'a T,
+    }
+    if json {
+        serde_json::to_string(&WatchRecord {
+            schema: "fastmcp.cli.watch/v1",
+            event,
+            protocol_version: "2026-07-28",
+            data,
+        })
+    } else {
+        serde_json::to_value(data)
+            .map(|value| {
+                task_terminal_fields(bounded_json_preview_inner(
+                    &value,
+                    0,
+                    &mut JsonPreviewBudget::default(),
+                ))
+            })
+            .and_then(|preview| serde_json::to_string(&preview))
+            .map(|preview| format!("{event} (MCP 2026-07-28): {preview}"))
+    }
+    .map_err(|_| fastmcp_core::McpError::internal_error("could not render watch output"))
+}
+
+fn write_watch_record<T: Serialize + ?Sized>(
+    json: bool,
+    event: &str,
+    data: &T,
+    remaining: std::time::Duration,
+) -> McpResult<()> {
+    let output = render_watch_record(json, event, data)?;
+    let total_bytes = output.len().saturating_add(1);
+    if total_bytes > CLI_OUTPUT_MAX_BYTES {
+        return Err(output_too_large("MCP watch event", total_bytes));
+    }
+    let mut bytes = output.into_bytes();
+    bytes.push(b'\n');
+    STDOUT_STARTED.store(true, std::sync::atomic::Ordering::Release);
+    #[cfg(unix)]
+    let written = fastmcp_transport::AsyncStdout::new().write_all_bounded(
+        &bytes,
+        remaining.min(std::time::Duration::from_millis(250)),
+    );
+    #[cfg(not(unix))]
+    let written: std::io::Result<()> = {
+        let _ = (remaining, bytes);
+        Err(std::io::ErrorKind::Unsupported.into())
+    };
+    written.map_err(|_| {
+        fastmcp_core::McpError::internal_error(
+            "could not write watch output within its bounded settlement",
+        )
+    })
+}
+
+async fn cmd_watch(cx: &Cx, watch: &WatchArguments) -> McpResult<()> {
+    // Freeze policy and the bounded exact filter before credential reads,
+    // subprocess creation, DNS or any transport connection.
+    let filter = watch.filter()?;
+    if watch.websocket_url.is_some() {
+        validate_websocket_cli_policy(watch.protocol_policy)?;
+    }
+    if !cfg!(unix) {
+        return Err(fastmcp_core::McpError::invalid_params(
+            "watch requires Unix for bounded stdout and owned transport settlement",
+        ));
+    }
+    let budget = OperationBudget::new(watch.timeout)?;
+    let mut control = WatchControl::new(budget)?;
+    let mut output = WatchOutput::new(watch);
+    let end = if let Some(server) = watch.server.as_deref() {
+        #[cfg(unix)]
+        {
+            Box::pin(stdio_watch(cx, watch, server, filter, &mut control, &mut output)).await?
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = server;
+            unreachable!("stdio platform admission returned an error");
+        }
+    } else if let Some(url) = watch.websocket_url.as_deref() {
+        #[cfg(feature = "websocket-experimental")]
+        {
+            Box::pin(websocket::watch(cx, url, watch, filter, &mut control, &mut output)).await?
+        }
+        #[cfg(not(feature = "websocket-experimental"))]
+        {
+            let _ = url;
+            unreachable!("WebSocket feature admission returned an error");
+        }
+    } else {
+        Box::pin(http_watch(cx, watch, filter, &mut control, &mut output)).await?
+    };
+    output.finish(end)
+}
+
+#[cfg(unix)]
+async fn stdio_watch(
+    cx: &Cx,
+    watch: &WatchArguments,
+    server: &str,
+    filter: fastmcp_protocol::SubscriptionFilter,
+    control: &mut WatchControl,
+    output: &mut WatchOutput,
+) -> McpResult<WatchEnd> {
+    let remaining = watch_remaining(cx, control.budget)?;
+    let args = watch.server_arg.iter().map(String::as_str).collect::<Vec<_>>();
+    let builder = client_builder_for_protocol_policy(CliProtocolPolicy::ModernOnly)?
+        .owned_process_group(true)
+        .auto_initialize(true)
+        .connection_retry_policy(
+            1,
+            std::time::Duration::ZERO,
+            remaining.min(std::time::Duration::from_secs(120)),
+        )?
+        .request_timeout_policy(OperationBudget::request_policy(remaining)?);
+    let mut client = control
+        .wait(cx, async {
+            builder.connect_stdio_with_cx(cx, server, &args).await.map_err(|error| {
+                operation_failure(error, "could not establish the watch stdio connection")
+            })
+        })
+        .await?;
+    let cancellation = fastmcp_core::McpRequestCancellation::new();
+    let acquisition = async {
+        control
+            .wait(cx, async {
+                client.open_subscriptions_listener_with_cx(cx, &cancellation, filter)
+                    .await
+                    .map_err(|error| operation_failure(error, "could not open the watch subscription"))
+            })
+            .await?;
+        loop {
+            let event = control
+                .wait(cx, async {
+                    client.next_subscription_event_with_cx(cx, &cancellation)
+                        .await
+                        .map_err(|error| {
+                            operation_failure(error, "watch subscription failed; no reconnection was attempted")
+                        })
+                })
+                .await?;
+            if let Some(end) = output.observe(cx, control.budget, event)? {
+                return Ok(end);
+            }
+        }
+    }
+    .await;
+    finish_inspect_acquisition_async(acquisition, async {
+        // Attempt cancellation, then always close/reap the owned child even
+        // when committing that control fails. Closing has its own bounded
+        // settlement and does not start a fresh watch.
+        let cancelled = client.cancel_live_catalog_subscription(cx)
+            .map_err(|error| operation_failure(error, "watch cancellation could not be committed"));
+        let closed = client.close_with_cx(cx).await
+            .map_err(|error| operation_failure(error, "watch subprocess cleanup failed"));
+        cancelled.and(closed)
+    })
+    .await
+}
+
+async fn http_watch(
+    cx: &Cx,
+    watch: &WatchArguments,
+    filter: fastmcp_protocol::SubscriptionFilter,
+    control: &mut WatchControl,
+    output: &mut WatchOutput,
+) -> McpResult<WatchEnd> {
+    use fastmcp_client::ModernHttpSubscriptionListenEvent;
+    use fastmcp_client::StdioSubscriptionEvent;
+
+    let plan = http_inspect_protocol_plan(
+        watch.http_url.as_deref(),
+        None,
+        None,
+        CliProtocolPolicy::ModernOnly,
+    )?;
+    let remaining = watch_remaining(cx, control.budget)?;
+    let builder = http_client_builder(plan, watch.bearer_token_file.as_deref())?
+        .request_timeout_policy(OperationBudget::request_policy(remaining)?);
+    let mut client = control
+        .wait(cx, async {
+            builder.connect_http_client_with_cx(cx).await.map_err(|_| {
+                fastmcp_core::McpError::internal_error("could not establish the watch HTTP connection")
+            })
+        })
+        .await?;
+    let limits = fastmcp_client::sse::SseLimits::with_data_lines(
+        CLI_OUTPUT_MAX_BYTES,
+        CLI_OUTPUT_MAX_BYTES,
+        4096,
+        4096,
+    )
+    .ok_or_else(|| fastmcp_core::McpError::internal_error("invalid watch SSE limits"))?;
+    let mut listener = control
+        .wait(cx, async {
+            client.open_subscriptions_listener(cx, filter, limits).await.map_err(|_| {
+                fastmcp_core::McpError::internal_error("could not open the watch HTTP subscription")
+            })
+        })
+        .await?;
+    let acquisition = async {
+        loop {
+            let event = control
+                .wait(cx, async {
+                    listener.next_event(cx).await.map_err(|_| {
+                        fastmcp_core::McpError::invalid_request(
+                            "watch HTTP stream failed admission or disconnected; no reconnection was attempted",
+                        )
+                    })
+                })
+                .await?;
+            let event = match event {
+                Some(ModernHttpSubscriptionListenEvent::Acknowledged { accepted_filter }) => {
+                    StdioSubscriptionEvent::Acknowledged(accepted_filter)
+                }
+                Some(ModernHttpSubscriptionListenEvent::Notification(notification)) => {
+                    StdioSubscriptionEvent::Notification(notification)
+                }
+                Some(ModernHttpSubscriptionListenEvent::Terminal { .. }) => {
+                    StdioSubscriptionEvent::Terminal
+                }
+                Some(ModernHttpSubscriptionListenEvent::Cancelled { .. }) => {
+                    return Err(fastmcp_core::McpError::new(
+                        fastmcp_core::McpErrorCode::RequestCancelled,
+                        "watch subscription was cancelled by the server; start a new watch to resume",
+                    ));
+                }
+                #[cfg(feature = "tasks")]
+                Some(ModernHttpSubscriptionListenEvent::TaskNotification(_)) => {
+                    return Err(fastmcp_core::McpError::invalid_request(
+                        "watch received an unrequested Tasks notification",
+                    ));
+                }
+                None => {
+                    return Err(fastmcp_core::McpError::invalid_request(
+                        "watch HTTP stream ended without an admitted terminal signal",
+                    ));
+                }
+            };
+            if let Some(end) = output.observe(cx, control.budget, event)? {
+                return Ok(end);
+            }
+        }
+    }
+    .await;
+    // This listener owns only its SSE POST body. Closing it is immediate and
+    // neither sends a second request nor waits for a silent upstream.
+    listener.cancel();
+    acquisition
+}
+
 #[cfg(feature = "tasks")]
 fn read_task_inputs(path: &Path) -> McpResult<fastmcp_protocol::TaskInputResponses> {
     const MAX_INPUT_BYTES: u64 = 1024 * 1024;
@@ -8184,7 +8752,6 @@ fn write_task_event_to<T: Serialize, W: Write>(
 /// Sanitize each field before JSON quoting joins them. Redacting a whole
 /// serialized object can mistake subsequent fields for part of a credential
 /// in a status message and erase the task ID or other useful fields.
-#[cfg(feature = "tasks")]
 fn task_terminal_fields(value: serde_json::Value) -> serde_json::Value {
     use fastmcp_console::console::UntrustedDisplayText;
     use serde_json::Value;

@@ -1369,3 +1369,221 @@ fn websocket_cli_call_wait_timeout_retains_the_task_receipt_without_cancelling_w
     assert_single_task_creation(&fixture);
     fixture.stop();
 }
+
+
+#[derive(Clone, Copy, Debug)]
+enum CoreWatchPeerMode {
+    Complete,
+    EventLimit,
+    ForeignAcknowledgement,
+    ForeignResource,
+    Silent,
+}
+
+fn core_watch_peer(
+    mode: CoreWatchPeerMode,
+    resource_uri: String,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    let (ready, address) = mpsc::sync_channel(1);
+    let peer = std::thread::spawn(move || {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = asupersync::Cx::current().unwrap();
+            let listener = fastmcp_transport::websocket::WebSocketListener::bind("127.0.0.1:0")
+                .await
+                .unwrap();
+            ready.send(listener.local_addr().unwrap()).unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(10), async {
+                let upgrade = listener.accept(&cx).await.unwrap();
+                assert_eq!(upgrade.path(), "/mcp");
+                let mut transport = upgrade.into_admission().unwrap().complete(&cx).await.unwrap();
+                let mut methods = Vec::new();
+                let fastmcp_protocol::JsonRpcMessage::Request(discovery) =
+                    transport.recv(&cx).await.unwrap()
+                else {
+                    panic!("watch must discover before subscribing");
+                };
+                assert_eq!(discovery.method, "server/discover");
+                methods.push(discovery.method);
+                let response = json!({
+                    "jsonrpc": "2.0", "id": discovery.id, "result": {
+                        "resultType": "complete",
+                        "supportedVersions": ["2026-07-28"],
+                        "capabilities": {}, "ttlMs": 0, "cacheScope": "private",
+                        "_meta": {"io.modelcontextprotocol/serverInfo": {
+                            "name": "core-watch-peer", "version": "1",
+                        }},
+                    },
+                });
+                transport.send(&cx, &serde_json::from_value(response).unwrap()).await.unwrap();
+                let fastmcp_protocol::JsonRpcMessage::Request(listen) =
+                    transport.recv(&cx).await.unwrap()
+                else {
+                    panic!("watch must open one subscription request");
+                };
+                assert_eq!(listen.method, "subscriptions/listen");
+                let request_id = listen.id.expect("listen must be a request");
+                let params = listen.params.expect("listen must carry the exact filter");
+                let expected_filter = json!({
+                    "toolsListChanged": true,
+                    "resourceSubscriptions": [resource_uri],
+                });
+                assert_eq!(params["notifications"], expected_filter);
+                assert_eq!(params["_meta"]["io.modelcontextprotocol/protocolVersion"], "2026-07-28");
+                methods.push(listen.method);
+
+                let owner = if matches!(mode, CoreWatchPeerMode::ForeignAcknowledgement) {
+                    json!(9127)
+                } else {
+                    serde_json::to_value(&request_id).unwrap()
+                };
+                let mut frames = vec![json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/subscriptions/acknowledged",
+                    "params": {
+                        "notifications": expected_filter,
+                        "_meta": {"io.modelcontextprotocol/subscriptionId": owner},
+                    },
+                })];
+                if matches!(mode, CoreWatchPeerMode::EventLimit) {
+                    frames.push(json!({
+                        "jsonrpc": "2.0", "method": "notifications/tools/list_changed",
+                        "params": {"_meta": {"io.modelcontextprotocol/subscriptionId": request_id}},
+                    }));
+                }
+                if !matches!(mode, CoreWatchPeerMode::Silent | CoreWatchPeerMode::ForeignAcknowledgement) {
+                    let emitted_uri = if matches!(mode, CoreWatchPeerMode::ForeignResource) {
+                        format!("{resource_uri}-foreign")
+                    } else {
+                        resource_uri.clone()
+                    };
+                    frames.push(json!({
+                        "jsonrpc": "2.0", "method": "notifications/resources/updated",
+                        "params": {
+                            "uri": emitted_uri,
+                            "_meta": {
+                                "io.modelcontextprotocol/subscriptionId": request_id,
+                                "watchCanary": "native-watch-secret",
+                            },
+                        },
+                    }));
+                }
+                if matches!(mode, CoreWatchPeerMode::Complete) {
+                    frames.push(json!({
+                        "jsonrpc": "2.0", "id": request_id,
+                        "result": {
+                            "resultType": "complete",
+                            "_meta": {"io.modelcontextprotocol/subscriptionId": request_id},
+                        },
+                    }));
+                }
+                for frame in frames {
+                    transport.send(&cx, &serde_json::from_value(frame).unwrap()).await.unwrap();
+                }
+                loop {
+                    match transport.recv(&cx).await {
+                        Err(fastmcp_transport::TransportError::Closed) => break,
+                        Ok(fastmcp_protocol::JsonRpcMessage::Request(request)) => {
+                            assert_eq!(request.method, "notifications/cancelled");
+                        }
+                        other => panic!("watch must explicitly close without reconnecting, got {other:?}"),
+                    }
+                }
+                methods.push("close".to_owned());
+                methods
+            })
+            .await
+            .expect("watch peer must observe bounded native socket cleanup")
+        })
+    });
+    let address = address.recv_timeout(Duration::from_secs(5)).unwrap();
+    (format!("ws://{address}/mcp"), peer)
+}
+
+fn run_core_watch(endpoint: &str, resource_uri: &str, max_events: u64, timeout: u64) -> Output {
+    let mut command = Command::new(get_binary_path());
+    command.args(["watch", "--tools", "--resource"])
+        .arg(resource_uri)
+        .arg("--websocket-url")
+        .arg(endpoint)
+        .arg("--max-events")
+        .arg(max_events.to_string())
+        .arg("--timeout")
+        .arg(timeout.to_string())
+        .arg("--json")
+        .env("FASTMCP_CHECK_FOR_UPDATES", "0");
+    run_with_deadline(command, Duration::from_secs(12))
+        .unwrap_or_else(|error| panic!("WebSocket watch exceeded outer deadline: {error:?}"))
+}
+
+#[test]
+fn websocket_cli_core_watch_streams_and_closes_on_terminal_or_event_limit() {
+    for (mode, max_events, expected_reason, expected_events) in [
+        (CoreWatchPeerMode::Complete, 10, "complete", 1),
+        (CoreWatchPeerMode::EventLimit, 2, "max_events", 2),
+    ] {
+        let root = TestTempDir::new("websocket-core-watch");
+        let resource_uri = format!(
+            "test://catalog/{}?view=%2F",
+            root.file_name().unwrap().to_str().unwrap(),
+        );
+        let (endpoint, peer) = core_watch_peer(mode, resource_uri.clone());
+        let output = run_core_watch(&endpoint, &resource_uri, max_events, 5);
+        assert!(output.status.success(), "{mode:?}: {}", stderr_str(&output));
+        let records = stdout_str(&output).lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), expected_events + 2);
+        assert_eq!(records[0]["event"], "acknowledged");
+        assert_eq!(records[0]["data"]["notifications"]["resourceSubscriptions"], json!([resource_uri]));
+        let resource = &records[records.len() - 2];
+        assert_eq!(resource["event"], "notification");
+        assert_eq!(resource["data"]["method"], "notifications/resources/updated");
+        assert_eq!(resource["data"]["params"]["uri"], resource_uri);
+        assert_eq!(resource["data"]["params"]["_meta"]["watchCanary"], "native-watch-secret");
+        assert_eq!(records.last().unwrap()["data"],
+            json!({"reason": expected_reason, "events": expected_events}));
+        for record in records {
+            assert_eq!(record["schema"], "fastmcp.cli.watch/v1");
+            assert_eq!(record["protocolVersion"], "2026-07-28");
+        }
+        assert_eq!(peer.join().unwrap(), ["server/discover", "subscriptions/listen", "close"]);
+    }
+}
+
+#[test]
+fn websocket_cli_core_watch_refuses_foreign_frames_and_times_out_without_reconnect() {
+    for mode in [
+        CoreWatchPeerMode::ForeignAcknowledgement,
+        CoreWatchPeerMode::ForeignResource,
+        CoreWatchPeerMode::Silent,
+    ] {
+        let root = TestTempDir::new("websocket-core-watch-refusal");
+        let resource_uri = format!(
+            "test://catalog/{}",
+            root.file_name().unwrap().to_str().unwrap(),
+        );
+        let (endpoint, peer) = core_watch_peer(mode, resource_uri.clone());
+        let started = Instant::now();
+        let output = run_core_watch(&endpoint, &resource_uri, 10, 1);
+        assert!(!output.status.success(), "{mode:?} must not fabricate completion");
+        assert!(started.elapsed() < Duration::from_secs(8));
+        let records = stdout_str(&output).lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert!(records.iter().all(|record| record["event"] == "acknowledged"));
+        assert!(!stdout_str(&output).contains("native-watch-secret"));
+        assert!(!stderr_str(&output).contains("native-watch-secret"));
+        if matches!(mode, CoreWatchPeerMode::ForeignAcknowledgement) {
+            assert!(records.is_empty());
+        }
+        if matches!(mode, CoreWatchPeerMode::Silent) {
+            assert_eq!(records.len(), 1);
+            assert!(stderr_str(&output).contains("--timeout"));
+        }
+        assert_eq!(peer.join().unwrap(), ["server/discover", "subscriptions/listen", "close"]);
+    }
+}

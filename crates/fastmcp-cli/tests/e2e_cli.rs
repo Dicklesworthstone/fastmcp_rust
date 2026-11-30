@@ -51,6 +51,7 @@ fn websocket_cli_without_feature_refuses_before_contact() {
     for prefix in [
         vec!["inspect", "--format", "json"],
         vec!["test", "--json"],
+        vec!["watch", "--tools", "--json"],
         vec!["call", "echo", "--json"],
         vec!["read", "test://status", "--json"],
         vec!["prompt", "greeting", "--json"],
@@ -6667,4 +6668,516 @@ else:
             assert_eq!(requests[2]["params"]["cursor"], "");
         }
     }
+}
+
+
+#[cfg(unix)]
+mod core_watch {
+    use super::*;
+    use serde_json::{Value, json};
+
+    // Both transports deliberately stay open after their last notification.
+    // The command must stop the actual subscription, rather than wait for EOF,
+    // manufacture completion, or reconnect to make progress.
+    const PEER: &str = r#"
+import http.server, json, os, pathlib, socket, sys
+mode, log_path, transport, ready_path, resource_uri = sys.argv[1:]
+subscription_key = 'io.modelcontextprotocol/subscriptionId'
+canary = 'watch-peer-secret-\x1b[31m\nnext-line'
+if mode == 'blocked':
+    canary += 'x' * 262144
+
+def log(value):
+    with open(log_path, 'a', encoding='utf-8') as target:
+        target.write(json.dumps(value, separators=(',', ':')) + '\n')
+
+log({'kind': 'started', 'pid': os.getpid()})
+
+def discovery(request):
+    return {'jsonrpc': '2.0', 'id': request['id'], 'result': {
+        'resultType': 'complete', 'supportedVersions': ['2026-07-28'],
+        'capabilities': {}, 'ttlMs': 0, 'cacheScope': 'private',
+        '_meta': {'io.modelcontextprotocol/serverInfo': {
+            'name': 'watch-peer', 'version': '1'}}}}
+
+def stream(request):
+    request_id = request['id']
+    accepted = request['params']['notifications']
+    if mode in ['narrowed', 'wrong_filter']:
+        accepted = {'toolsListChanged': True}
+    elif mode == 'widened':
+        accepted = dict(accepted)
+        accepted['resourceSubscriptions'] = [resource_uri + '-foreign']
+    owner = request_id + 100 if mode == 'foreign_ack' else request_id
+    acknowledgement = {'jsonrpc': '2.0',
+        'method': 'notifications/subscriptions/acknowledged',
+        'params': {'notifications': accepted, '_meta': {subscription_key: owner}}}
+    def event(method, uri=None):
+        params = {'_meta': {subscription_key: request_id, 'watchCanary': canary}}
+        if uri is not None:
+            params['uri'] = uri
+        return {'jsonrpc': '2.0', 'method': method, 'params': params}
+    tool = event('notifications/tools/list_changed')
+    if mode == 'before_ack':
+        return [tool]
+    frames = [acknowledgement]
+    if mode in ['silent', 'disconnect', 'widened']:
+        return frames
+    if mode == 'wrong_filter':
+        return frames + [event('notifications/prompts/list_changed')]
+    if mode == 'wrong_resource':
+        return frames + [event('notifications/resources/updated', resource_uri + '-foreign')]
+    if mode == 'foreign_ack':
+        return frames
+    frames.append(tool)
+    if mode == 'limit':
+        return frames + [event('notifications/resources/list_changed')]
+    if mode not in ['narrowed', 'blocked']:
+        frames += [
+            event('notifications/resources/list_changed'),
+            event('notifications/prompts/list_changed'),
+            event('notifications/resources/updated', resource_uri)]
+    if mode in ['complete', 'narrowed']:
+        frames.append({'jsonrpc': '2.0', 'id': request_id, 'result': {
+            'resultType': 'complete', '_meta': {subscription_key: request_id}}})
+    return frames
+
+if transport == 'stdio':
+    for line in sys.stdin:
+        request = json.loads(line)
+        log({'kind': 'request', 'request': request})
+        if request['method'] == 'server/discover':
+            print(json.dumps(discovery(request)), flush=True)
+        elif request['method'] == 'subscriptions/listen':
+            for frame in stream(request):
+                print(json.dumps(frame), flush=True)
+            if mode == 'disconnect':
+                break
+        elif request['method'] != 'notifications/cancelled':
+            raise RuntimeError('unexpected request')
+    log({'kind': 'closed'})
+else:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            log({'kind': 'request', 'request': request})
+            if request['method'] == 'server/discover':
+                body = json.dumps(discovery(request)).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                return
+            assert request['method'] == 'subscriptions/listen'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                for frame in stream(request):
+                    body = ('event: message\ndata: ' + json.dumps(frame) + '\n\n').encode()
+                    self.wfile.write(('%X\r\n' % len(body)).encode() + body + b'\r\n')
+                    self.wfile.flush()
+                if mode in ['complete', 'narrowed', 'disconnect']:
+                    self.wfile.write(b'0\r\n\r\n')
+                    self.wfile.flush()
+                else:
+                    self.connection.settimeout(8)
+                    assert self.connection.recv(1) == b'', 'watch opened another request on the stream'
+                log({'kind': 'closed'})
+            except (BrokenPipeError, ConnectionResetError):
+                log({'kind': 'closed'})
+            finally:
+                self.close_connection = True
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    pathlib.Path(ready_path).write_text('http://127.0.0.1:%d/mcp' % server.server_port)
+    server.serve_forever()
+"#;
+
+    struct Peer {
+        root: TestTempDir,
+        script: PathBuf,
+        log: PathBuf,
+        mode: &'static str,
+        uri: String,
+        endpoint: Option<String>,
+        _process: Option<ProcessGroupGuard>,
+    }
+
+    impl Peer {
+        fn start(mode: &'static str, http: bool) -> Self {
+            let root = TestTempDir::new("core-watch");
+            let script = root.join("peer.py");
+            let log = root.join("peer.jsonl");
+            let ready = root.join("ready");
+            // A caller-chosen URI with meaningful escaped bytes; neither the
+            // command nor a fixture may normalize it into a different owner.
+            let uri = format!(
+                "test://catalog/{}?view=%2F",
+                root.file_name().unwrap().to_str().unwrap(),
+            );
+            std::fs::write(&script, PEER).unwrap();
+            let mut peer = Self {
+                root,
+                script,
+                log,
+                mode,
+                uri,
+                endpoint: None,
+                _process: None,
+            };
+            if http {
+                let mut command = Command::new("python3");
+                command
+                    .arg("-u")
+                    .arg(&peer.script)
+                    .arg(mode)
+                    .arg(&peer.log)
+                    .arg("http")
+                    .arg(&ready)
+                    .arg(&peer.uri)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(std::fs::File::create(peer.root.join("peer.stderr")).unwrap());
+                peer._process = Some(ProcessGroupGuard::spawn(&mut command));
+                let started = Instant::now();
+                loop {
+                    if let Ok(endpoint) = std::fs::read_to_string(&ready)
+                        && endpoint.starts_with("http://")
+                    {
+                        peer.endpoint = Some(endpoint);
+                        break;
+                    }
+                    assert!(started.elapsed() < Duration::from_secs(5), "HTTP watch peer did not bind");
+                    std::thread::sleep(PROCESS_POLL_INTERVAL);
+                }
+            }
+            peer
+        }
+
+        fn command(&self, max_events: u64, timeout: u64, json: bool) -> Command {
+            let mut command = Command::new(get_binary_path());
+            command
+                .arg("watch")
+                .args(["--tools", "--resources", "--prompts", "--resource"])
+                .arg(&self.uri)
+                .arg("--max-events")
+                .arg(max_events.to_string())
+                .arg("--timeout")
+                .arg(timeout.to_string())
+                .env("FASTMCP_CHECK_FOR_UPDATES", "0");
+            if json {
+                command.arg("--json");
+            }
+            if let Some(endpoint) = &self.endpoint {
+                command.arg("--http-url").arg(endpoint);
+            } else {
+                command.args(["--server", "python3"]);
+                for argument in [
+                    "-u",
+                    self.script.to_str().unwrap(),
+                    self.mode,
+                    self.log.to_str().unwrap(),
+                    "stdio",
+                    "unused",
+                    &self.uri,
+                ] {
+                    command.arg("--server-arg").arg(argument);
+                }
+            }
+            command
+        }
+
+        fn records(&self) -> Vec<Value> {
+            std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        fn assert_closed(&self) {
+            let started = Instant::now();
+            while !self.records().iter().any(|record| record["kind"] == "closed") {
+                assert!(
+                    started.elapsed() < Duration::from_secs(3),
+                    "owned subscription did not observe cancellation or connection close",
+                );
+                std::thread::sleep(PROCESS_POLL_INTERVAL);
+            }
+            if self.endpoint.is_none() {
+                let pid = u32::try_from(self.records()[0]["pid"].as_u64().unwrap()).unwrap();
+                assert!(
+                    !process_group_has_live_member(pid).unwrap(),
+                    "watch left a live subprocess group",
+                );
+            }
+        }
+
+        fn requests(&self) -> Vec<Value> {
+            self.records().into_iter()
+                .filter_map(|record| record.get("request").cloned())
+                .collect()
+        }
+
+        fn assert_one_subscription(&self) {
+            let requests = self.requests();
+            let ordinary = requests.iter()
+                .filter(|request| request.get("id").is_some())
+                .collect::<Vec<_>>();
+            assert_eq!(ordinary.len(), 2, "watch must not reconnect or retry");
+            assert_eq!(ordinary[0]["method"], "server/discover");
+            assert_eq!(ordinary[1]["method"], "subscriptions/listen");
+            assert_eq!(
+                ordinary[1]["params"]["notifications"],
+                json!({
+                    "toolsListChanged": true,
+                    "resourcesListChanged": true,
+                    "promptsListChanged": true,
+                    "resourceSubscriptions": [self.uri],
+                }),
+            );
+            for request in ordinary {
+                assert_eq!(
+                    request["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
+                    "2026-07-28",
+                );
+            }
+        }
+    }
+
+    fn output(peer: &Peer, max_events: u64, timeout: u64, json: bool) -> Output {
+        run_with_deadline(peer.command(max_events, timeout, json), Duration::from_secs(12))
+            .unwrap_or_else(|error| panic!("watch exceeded its outer test deadline: {error:?}"))
+    }
+
+    fn records(output: &Output) -> Vec<Value> {
+        String::from_utf8(output.stdout.clone()).unwrap().lines()
+            .map(|line| serde_json::from_str(line).expect("one complete JSON value per output line"))
+            .collect()
+    }
+
+    #[test]
+    fn cli_core_watch_streams_all_categories_and_preserves_exact_resource_bytes() {
+        for http in [false, true] {
+            let peer = Peer::start("complete", http);
+            let output = output(&peer, 10, 5, true);
+            assert!(output.status.success(), "{}", stderr_str(&output));
+            let records = records(&output);
+            assert_eq!(records.len(), 6);
+            for record in &records {
+                assert_eq!(record["schema"], "fastmcp.cli.watch/v1");
+                assert_eq!(record["protocolVersion"], "2026-07-28");
+            }
+            assert_eq!(records[0]["event"], "acknowledged");
+            assert_eq!(records[0]["data"]["notifications"]["resourceSubscriptions"], json!([peer.uri]));
+            let methods = records[1..5].iter()
+                .map(|record| record["data"]["method"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(methods, [
+                "notifications/tools/list_changed",
+                "notifications/resources/list_changed",
+                "notifications/prompts/list_changed",
+                "notifications/resources/updated",
+            ]);
+            assert_eq!(records[4]["data"]["params"]["uri"], peer.uri);
+            assert_eq!(records[4]["data"]["params"]["_meta"]["watchCanary"], "watch-peer-secret-\u{1b}[31m\nnext-line");
+            assert_eq!(records[5]["data"], json!({"reason": "complete", "events": 4}));
+            peer.assert_closed();
+            peer.assert_one_subscription();
+        }
+    }
+
+    #[test]
+    fn cli_core_watch_event_limit_counts_notifications_and_closes_live_stream() {
+        for http in [false, true] {
+            let peer = Peer::start("limit", http);
+            let output = output(&peer, 2, 5, true);
+            assert!(output.status.success(), "{}", stderr_str(&output));
+            let records = records(&output);
+            assert_eq!(records.iter().map(|record| record["event"].as_str().unwrap()).collect::<Vec<_>>(),
+                ["acknowledged", "notification", "notification", "ended"]);
+            assert_eq!(records[3]["data"], json!({"reason": "max_events", "events": 2}));
+            peer.assert_closed();
+            peer.assert_one_subscription();
+            if !http {
+                let requests = peer.requests();
+                let cancellations = requests.iter()
+                    .filter(|request| request["method"] == "notifications/cancelled")
+                    .collect::<Vec<_>>();
+                assert_eq!(cancellations.len(), 1);
+                assert_eq!(cancellations[0]["params"]["requestId"], 2);
+            }
+        }
+    }
+
+    #[test]
+    fn cli_core_watch_reports_narrowed_acknowledgement_without_fabricating_categories() {
+        for http in [false, true] {
+            let peer = Peer::start("narrowed", http);
+            let output = output(&peer, 10, 5, true);
+            assert!(output.status.success(), "{}", stderr_str(&output));
+            let records = records(&output);
+            assert_eq!(records.len(), 3);
+            assert_eq!(records[0]["data"]["notifications"], json!({"toolsListChanged": true}));
+            assert_eq!(records[1]["data"]["method"], "notifications/tools/list_changed");
+            assert_eq!(records[2]["data"], json!({"reason": "complete", "events": 1}));
+            peer.assert_closed();
+            peer.assert_one_subscription();
+        }
+    }
+
+    #[test]
+    fn cli_core_watch_refuses_foreign_unacknowledged_and_widened_frames_without_reconnect() {
+        for http in [false, true] {
+            for mode in ["foreign_ack", "widened", "before_ack", "wrong_filter", "wrong_resource", "disconnect"] {
+                let peer = Peer::start(mode, http);
+                let output = output(&peer, 10, 2, true);
+                assert!(!output.status.success(), "{mode} must not become successful completion");
+                let records = records(&output);
+                assert!(records.iter().all(|record| record["event"] == "acknowledged"),
+                    "{mode} leaked an unowned notification or fabricated completion");
+                assert!(!stdout_str(&output).contains("watch-peer-secret"));
+                assert!(!stderr_str(&output).contains("watch-peer-secret"));
+                if matches!(mode, "foreign_ack" | "widened" | "before_ack") {
+                    assert!(records.is_empty(), "{mode} was not an owned acknowledgement");
+                }
+                peer.assert_closed();
+                peer.assert_one_subscription();
+            }
+        }
+    }
+
+    #[test]
+    fn cli_core_watch_times_out_a_silent_acknowledged_stream_and_still_closes() {
+        for http in [false, true] {
+            let peer = Peer::start("silent", http);
+            let started = Instant::now();
+            let output = output(&peer, 10, 1, true);
+            assert!(!output.status.success());
+            assert!(started.elapsed() < Duration::from_secs(8));
+            let records = records(&output);
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0]["event"], "acknowledged");
+            assert!(stderr_str(&output).contains("--timeout"));
+            peer.assert_closed();
+            peer.assert_one_subscription();
+        }
+    }
+
+    #[test]
+    fn cli_core_watch_human_output_cannot_inject_terminal_controls() {
+        let peer = Peer::start("complete", false);
+        let output = output(&peer, 10, 5, false);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        let stdout = stdout_str(&output);
+        assert_eq!(stdout.lines().count(), 6);
+        assert!(!stdout.contains('\u{1b}'));
+        assert!(stdout.contains("acknowledged (MCP 2026-07-28)"));
+        assert!(stdout.contains("notifications/resources/updated"));
+        assert!(stdout.contains("ended (MCP 2026-07-28)"));
+        peer.assert_closed();
+    }
+
+    #[test]
+    fn cli_core_watch_sigterm_settles_an_open_subscription_without_claiming_completion() {
+        let peer = Peer::start("silent", false);
+        let stdout = peer.root.join("watch.stdout");
+        let stderr = peer.root.join("watch.stderr");
+        let mut command = peer.command(10, 15, true);
+        command.stdout(std::fs::File::create(&stdout).unwrap())
+            .stderr(std::fs::File::create(&stderr).unwrap());
+        let mut process = ProcessGroupGuard::spawn(&mut command);
+        let started = Instant::now();
+        loop {
+            if std::fs::read_to_string(&stdout).unwrap_or_default().contains("\"event\":\"acknowledged\"") {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "watch did not acknowledge");
+            std::thread::sleep(PROCESS_POLL_INTERVAL);
+        }
+        let pid = process.child_mut().id().to_string();
+        assert!(Command::new("/bin/kill").args(["-TERM", "--", &pid]).status().unwrap().success());
+        let status = process.wait_until(Duration::from_secs(8)).expect("signal cleanup must be bounded");
+        assert!(!status.success());
+        let stdout = std::fs::read_to_string(stdout).unwrap();
+        assert_eq!(stdout.lines().count(), 1);
+        assert!(!stdout.contains("\"event\":\"ended\""));
+        peer.assert_closed();
+        peer.assert_one_subscription();
+    }
+
+    #[test]
+    fn cli_core_watch_full_stdout_pipe_settles_and_reaps_its_subscription() {
+        let peer = Peer::start("blocked", false);
+        let stderr = peer.root.join("blocked.stderr");
+        let mut command = peer.command(10, 5, true);
+        command.stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&stderr).unwrap());
+        let mut process = ProcessGroupGuard::spawn(&mut command);
+        // Retain the reader without draining it: one admitted event exceeds
+        // pipe capacity, so a blocking stdout fallback would hang here.
+        let _unread_stdout = process.child_mut().stdout.take().unwrap();
+        let started = Instant::now();
+        let status = process.wait_until(Duration::from_secs(8))
+            .expect("a full stdout pipe must not strand the owned server");
+        assert!(!status.success());
+        assert!(started.elapsed() < Duration::from_secs(7));
+        assert!(std::fs::read_to_string(stderr).unwrap().contains("bounded settlement"));
+        peer.assert_closed();
+        peer.assert_one_subscription();
+    }
+
+    #[test]
+    fn cli_core_watch_invalid_inputs_refuse_before_process_or_network_contact() {
+        let root = TestTempDir::new("watch-no-contact");
+        let marker = root.join("spawned");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        for arguments in [
+            vec![],
+            vec!["--tools", "--protocol-policy", "auto"],
+            vec!["--tools", "--protocol-policy", "legacy-only"],
+            vec!["--resource", "relative/path"],
+            vec!["--tools", "--max-events", "0"],
+            vec!["--tools", "--timeout", "0"],
+        ] {
+            let mut command = Command::new(get_binary_path());
+            command.arg("watch")
+                .args(["--server", "/bin/sh", "--server-arg=-c", "--server-arg"])
+                .arg("printf spawned > \"$1\"")
+                .args(["--server-arg=watch", "--server-arg"])
+                .arg(&marker)
+                .args(&arguments);
+            let output = run_with_deadline(command, Duration::from_secs(5)).unwrap();
+            assert!(!output.status.success());
+            assert!(!marker.exists(), "invalid watch options spawned a process");
+
+            let mut command = Command::new(get_binary_path());
+            command.arg("watch").arg("--http-url").arg(&endpoint).args(&arguments);
+            let output = run_with_deadline(command, Duration::from_secs(5)).unwrap();
+            assert!(!output.status.success());
+            assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+    }
+}
+
+
+#[cfg(not(unix))]
+#[test]
+fn core_watch_platform_refusal_happens_before_http_contact() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let output = run_cli(&["watch", "--http-url", &endpoint, "--tools", "--json"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(stderr_str(&output).contains("watch requires Unix"));
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
 }
