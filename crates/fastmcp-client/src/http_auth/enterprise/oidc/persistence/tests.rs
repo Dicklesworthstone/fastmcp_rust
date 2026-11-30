@@ -72,13 +72,28 @@ fn oidc_protected_pending_flow_resumes_exact_get_and_native_code_request() {
         assert_eq!(resumed.expires_at(), expires_at);
         let reply = callback(&resumed, "code=one-use%2Bcode%3Dvalue");
         let grant = code(resumed.admit_callback(&cx, &reply, now() + Duration::from_secs(10), Time::MAX).await.unwrap());
+        let ready_revision = grant.persistent_revision().unwrap();
+        assert_eq!(ready_revision.generation(), revision.generation() + 1);
+        let launch_digest = grant.launch_url_digest;
+        let callback_digest = grant.callback_digest;
+        drop(grant);
+        drop(resumed_store);
+        let resumed_store = selected(&fixture);
+        let grant = resumed_store.resume_code(
+            &cx, ready_revision, now() + Duration::from_secs(20), Time::MAX,
+        ).await.unwrap();
+        assert_eq!(grant.expires_at(), expires_at);
+        assert_eq!(grant.launch_url_digest, launch_digest);
+        assert_eq!(grant.callback_digest, callback_digest);
         grant.admit_credential_snapshot(Some(&resumed_store.snapshot)).unwrap();
+        let grant = grant.into_redeeming(&cx, Time::MAX).await.unwrap();
+        assert!(grant.persistent_revision().is_none());
         let (request, response) = grant.into_token_request(
             &resumed_store.configuration.profile,
             resumed_store.configuration.response_policy,
             "protected-idp-client-secret",
             &keys(),
-            now() + Duration::from_secs(10),
+            now() + Duration::from_secs(20),
         ).unwrap();
         let form = std::str::from_utf8(request.body()).unwrap();
         assert!(form.contains("code=one-use%2Bcode%3Dvalue"));
@@ -88,7 +103,8 @@ fn oidc_protected_pending_flow_resumes_exact_get_and_native_code_request() {
             resumed_store.resume(&cx, revision, now(), Time::MAX).await,
             Err(OidcPendingFlowError::ConsumedOrChanged)
         ));
-        assert_eq!(fixture.current_revision(revision.record_id()).generation(), revision.generation() + 1);
+        assert!(resumed_store.resume_code(&cx, ready_revision, now(), Time::MAX).await.is_err());
+        assert_eq!(fixture.current_revision(revision.record_id()).generation(), revision.generation() + 2);
     });
 }
 
@@ -178,12 +194,13 @@ fn oidc_protected_pending_flow_competing_cas_returns_only_one_code_grant() {
         assert!(matches!(losing.await, Err(OidcPendingFlowError::ConsumedOrChanged)));
         assert!(!fixture.store().is_quarantined());
         winner.admit_credential_snapshot(Some(&store.snapshot)).unwrap();
+        let winner = winner.into_redeeming(&cx, Time::MAX).await.unwrap();
         let (request, _) = winner.into_token_request(
             &store.configuration.profile, store.configuration.response_policy,
             "protected-client-secret", &keys(), now(),
         ).unwrap();
         assert!(std::str::from_utf8(request.body()).unwrap().contains("code=winning-code"));
-        assert_eq!(fixture.current_revision(revision.record_id()).generation(), revision.generation() + 1);
+        assert_eq!(fixture.current_revision(revision.record_id()).generation(), revision.generation() + 2);
         assert!(matches!(store.resume(&cx, revision, now(), Time::MAX).await,
             Err(OidcPendingFlowError::ConsumedOrChanged)));
     });
@@ -329,7 +346,7 @@ fn oidc_protected_pending_flow_grants_refuse_unbound_serializers_and_retain_quar
             grant.admit_credential_snapshot(Some(&store.snapshot)).unwrap();
             let mut grant = Some(grant);
             let response = if after_serialization {
-                Some(grant.take().unwrap().into_token_request(
+                Some(grant.take().unwrap().into_redeeming(&cx, Time::MAX).await.unwrap().into_token_request(
                     &store.configuration.profile, store.configuration.response_policy,
                     "protected-client-secret", &keys(), now(),
                 ).unwrap().1)
@@ -342,5 +359,140 @@ fn oidc_protected_pending_flow_grants_refuse_unbound_serializers_and_retain_quar
                 else { response.unwrap().check_custody() };
             assert_eq!(check, Err(OidcCodeFlowError::PersistentCustodyUnavailable));
         }
+    });
+}
+
+#[test]
+fn oidc_protected_code_ready_requires_claim_and_only_one_resumed_owner_serializes() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let fixture = CredentialStoreFixture::new(&cx).await;
+        let store = selected(&fixture);
+        let pending = store.prepare(&cx, now(), Duration::from_secs(300), Time::MAX).await.unwrap();
+        let reply = callback(&pending, "code=restart-safe-code");
+        let grant = code(pending.admit_callback(&cx, &reply, now(), Time::MAX).await.unwrap());
+        let revision = grant.persistent_revision().unwrap();
+        assert!(matches!(grant.into_token_request(
+            &store.configuration.profile, store.configuration.response_policy,
+            "protected-client-secret", &keys(), now(),
+        ), Err(crate::http_auth::enterprise::response::EnterpriseExchangeError::CodeFlowRejected(
+            OidcCodeFlowError::PersistentCustodyUnavailable,
+        ))));
+        assert_eq!(fixture.current_revision(revision.record_id()).encode(), revision.encode());
+
+        let first = store.resume_code(&cx, revision, now(), Time::MAX).await.unwrap();
+        let second = store.resume_code(&cx, revision, now(), Time::MAX).await.unwrap();
+        let gate = fixture.pause_next_commit();
+        let mut losing = std::pin::pin!(first.into_redeeming(&cx, Time::MAX));
+        poll_fn(|task| {
+            assert!(losing.as_mut().poll(task).is_pending());
+            Poll::Ready(())
+        }).await;
+        let winner = second.into_redeeming(&cx, Time::MAX).await.unwrap();
+        gate.release();
+        assert!(matches!(losing.await, Err(OidcPendingFlowError::ConsumedOrChanged)));
+        let (request, _) = winner.into_token_request(
+            &store.configuration.profile, store.configuration.response_policy,
+            "protected-client-secret", &keys(), now(),
+        ).unwrap();
+        assert!(std::str::from_utf8(request.body()).unwrap().contains("code=restart-safe-code"));
+        let consumed = fixture.current_revision(revision.record_id());
+        assert_eq!(consumed.generation(), revision.generation() + 1);
+        let record = fixture.store().read(&cx, &consumed, Time::MAX).await.unwrap();
+        assert_eq!(record.as_bytes().len(), PREFIX.len() + 1 + 32);
+        assert_eq!(record.as_bytes()[PREFIX.len()], CONSUMED);
+        assert!(store.resume_code(&cx, revision, now(), Time::MAX).await.is_err());
+        assert!(store.resume_code(&cx, consumed, now(), Time::MAX).await.is_err());
+        assert!(!fixture.store().is_quarantined());
+    });
+}
+
+#[test]
+fn oidc_protected_code_ready_resume_rejects_drift_expiry_and_wrong_record_without_mutation() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let fixture = CredentialStoreFixture::new(&cx).await;
+        let store = selected(&fixture);
+        let pending = store.prepare(&cx, now(), Duration::from_secs(300), Time::MAX).await.unwrap();
+        assert!(matches!(store.resume_code(&cx, pending.revision(), now(), Time::MAX).await,
+            Err(OidcPendingFlowError::InvalidRecord)));
+        let reply = callback(&pending, "code=bound-code");
+        let grant = code(pending.admit_callback(&cx, &reply, now(), Time::MAX).await.unwrap());
+        let revision = grant.persistent_revision().unwrap();
+        drop(grant);
+        for dimension in 0..3 {
+            let mut changed = store.configuration.clone();
+            let mut snapshot = store.snapshot.clone();
+            match dimension {
+                0 => changed.metadata_digest[0] ^= 1,
+                1 => changed.profile = profile(&["write"]),
+                2 => snapshot = subject_mappings(&profile(&["write"])).snapshot().clone(),
+                _ => unreachable!(),
+            }
+            let other = OidcPendingFlowStore::new(changed, snapshot, fixture.store()).unwrap();
+            assert!(matches!(other.resume_code(&cx, revision, now(), Time::MAX).await,
+                Err(OidcPendingFlowError::BindingMismatch)), "dimension {dimension}");
+            assert_eq!(fixture.current_revision(revision.record_id()).encode(), revision.encode());
+        }
+        assert!(matches!(store.resume(&cx, revision, now(), Time::MAX).await,
+            Err(OidcPendingFlowError::InvalidRecord)));
+        assert!(matches!(store.resume_code(&cx, revision, now() + Duration::from_secs(300), Time::MAX).await,
+            Err(OidcPendingFlowError::CodeFlow(OidcCodeFlowError::InvalidLifetime))));
+        assert!(matches!(store.resume_code(&cx, revision, now() - Duration::from_secs(1), Time::MAX).await,
+            Err(OidcPendingFlowError::CodeFlow(OidcCodeFlowError::InvalidLifetime))));
+        assert_eq!(fixture.current_revision(revision.record_id()).encode(), revision.encode());
+        let grant = store.resume_code(&cx, revision, now() + Duration::from_secs(299), Time::MAX).await.unwrap();
+        assert!(grant.custody_deadline().unwrap() <= Instant::now() + Duration::from_secs(1));
+        assert!(!fixture.store().is_quarantined());
+    });
+}
+
+#[test]
+fn oidc_protected_code_ready_record_refuses_noncanonical_and_overbound_payloads() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let fixture = CredentialStoreFixture::new(&cx).await;
+        let store = selected(&fixture);
+        for dimension in 0..7 {
+            let pending = store.prepare(&cx, now(), Duration::from_secs(300), Time::MAX).await.unwrap();
+            let reply = callback(&pending, "code=bounded-code");
+            let grant = code(pending.admit_callback(&cx, &reply, now(), Time::MAX).await.unwrap());
+            let revision = grant.persistent_revision().unwrap();
+            let mut bytes = fixture.store().read(&cx, &revision, Time::MAX).await.unwrap().into_zeroizing();
+            match dimension {
+                0 => bytes[PREFIX.len()] = PENDING,
+                1 => bytes.push(0),
+                2 => bytes[CODE_RECORD_FIXED_BYTES - 4..CODE_RECORD_FIXED_BYTES].copy_from_slice(&u32::MAX.to_be_bytes()),
+                3 => bytes[CODE_RECORD_FIXED_BYTES] = 0,
+                4 => bytes[CODE_RECORD_FIXED_BYTES - 5] = b'B',
+                5 => bytes.truncate(CODE_RECORD_FIXED_BYTES),
+                6 => bytes.resize(MAX_CODE_RECORD_BYTES + 1, b'a'),
+                _ => unreachable!(),
+            }
+            let changed = fixture.store().replace(
+                &cx, &revision, BoundedPlaintext::new(bytes).unwrap(), Time::MAX,
+            ).await.unwrap();
+            assert!(matches!(store.resume_code(&cx, changed, now(), Time::MAX).await,
+                Err(OidcPendingFlowError::InvalidRecord)), "dimension {dimension}");
+            assert_eq!(fixture.current_revision(revision.record_id()).encode(), changed.encode());
+        }
+    });
+}
+
+#[test]
+fn oidc_protected_code_ready_uncertain_claim_returns_no_redemption_authority() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let fixture = CredentialStoreFixture::new(&cx).await;
+        let store = selected(&fixture);
+        let pending = store.prepare(&cx, now(), Duration::from_secs(300), Time::MAX).await.unwrap();
+        let reply = callback(&pending, "code=ambiguous-claim");
+        let grant = code(pending.admit_callback(&cx, &reply, now(), Time::MAX).await.unwrap());
+        let revision = grant.persistent_revision().unwrap();
+        fixture.lose_next_commit_response();
+        assert!(grant.into_redeeming(&cx, Time::MAX).await.is_err());
+        assert!(fixture.store().is_quarantined());
+        assert_eq!(fixture.current_revision(revision.record_id()).generation(), revision.generation() + 1);
+        assert!(store.resume_code(&cx, revision, now(), Time::MAX).await.is_err());
     });
 }

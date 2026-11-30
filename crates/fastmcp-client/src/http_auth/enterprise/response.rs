@@ -1137,7 +1137,10 @@ impl EnterpriseExchangeDriver {
     /// The independently selected current mapping snapshot and full profile
     /// must match the provider before its authenticated store read. Acquisition
     /// and POST share one original deadline; rotation/revocation invalidates
-    /// either pending stage. This does not attest browser or deployment custody.
+    /// either pending stage. A resumed protected `CodeReady` record is atomically
+    /// consumed after credential acquisition and before serialization/POST.
+    /// A competing or uncertain consume releases no request bytes. This does
+    /// not attest browser or deployment custody.
     pub async fn exchange_oidc_code_for_identity_with_provider(
         &self,
         cx: &Cx,
@@ -1218,6 +1221,17 @@ impl EnterpriseExchangeDriver {
                         .check_custody()
                         .map_err(EnterpriseExchangeError::CodeFlowRejected)
                 },
+            )
+            .await?;
+        let grant = deadline
+            .run_with_credential(
+                &admitted,
+                async {
+                    grant.into_redeeming(&admitted, deadline.runtime)
+                        .await.map_err(map_code_custody_error)
+                },
+                credential.revoked(),
+                || credential.check(),
             )
             .await?;
         let (request, response_admission) = grant.into_token_request(
@@ -2097,6 +2111,22 @@ fn map_reservation_error(error: IdentityAssertionReplayError) -> EnterpriseExcha
             )
         }
         _ => EnterpriseExchangeError::ReservationRejected,
+    }
+}
+
+fn map_code_custody_error(
+    error: super::oidc::persistence::OidcPendingFlowError,
+) -> EnterpriseExchangeError {
+    use super::oidc::persistence::OidcPendingFlowError;
+    match error {
+        OidcPendingFlowError::Cancelled => EnterpriseExchangeError::Cancelled,
+        OidcPendingFlowError::TimedOut | OidcPendingFlowError::Expired => {
+            EnterpriseExchangeError::TimedOut
+        }
+        OidcPendingFlowError::CodeFlow(error) => EnterpriseExchangeError::CodeFlowRejected(error),
+        _ => EnterpriseExchangeError::CodeFlowRejected(
+            OidcCodeFlowError::PersistentCustodyUnavailable,
+        ),
     }
 }
 

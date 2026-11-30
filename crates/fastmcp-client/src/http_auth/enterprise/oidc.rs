@@ -7,10 +7,11 @@
 //! grant directly for native HTTPS redemption. These codecs do not launch a
 //! browser or create deployment/dispatch receipts.
 //! The optional `persistence` consumer protects pending challenges through an
-//! exact-revision blob store and consumes them atomically before callback
-//! admission. It does not attest browser launch, callback origin, or the full
-//! enterprise flow. An embedding must separately provide qualified storage,
-//! browser, replay and identity authorities for enterprise activation.
+//! exact-revision blob store, durably retains admitted codes for restart, and
+//! claims them atomically before native redemption. It does not attest browser
+//! launch, callback origin, or the full enterprise flow. An embedding must
+//! separately provide qualified storage, browser, replay and identity
+//! authorities for enterprise activation.
 //! HTTPS checks here admit URL syntax only. Public-address/DNS/SSRF and origin
 //! authorization still belong to the independently guarded adapter and transport.
 
@@ -644,6 +645,7 @@ impl PreparedOidcAuthorization {
                     created_at: received_at,
                     expires_at: self.expires_at,
                     persistent_custody: None,
+                    pending_redemption: None,
                 }))
             }
             (None, Some(error)) => {
@@ -706,6 +708,7 @@ pub struct OidcCodeGrant {
     created_at: SystemTime,
     expires_at: SystemTime,
     persistent_custody: Option<persistence::OidcFlowCustodyGuard>,
+    pending_redemption: Option<fastmcp_core::persistent::PersistentBlobRevision>,
 }
 
 impl OidcCodeGrant {
@@ -714,6 +717,38 @@ impl OidcCodeGrant {
     }
     pub fn expires_at(&self) -> SystemTime {
         self.expires_at
+    }
+
+    /// Exact protected `CodeReady` revision to retain in trusted control state.
+    ///
+    /// A persistent callback commits this revision before returning its grant.
+    /// After dropping the in-memory grant, reconstruct it with
+    /// [`persistence::OidcPendingFlowStore::resume_code`] and the same current
+    /// configuration and identity snapshot. A revision is not a launch receipt
+    /// or redemption authority: native redemption still requires a winning
+    /// one-use store transition. Local, nonpersistent grants return `None`.
+    pub const fn persistent_revision(
+        &self,
+    ) -> Option<fastmcp_core::persistent::PersistentBlobRevision> {
+        self.pending_redemption
+    }
+
+    pub(super) async fn into_redeeming(
+        mut self,
+        cx: &Cx,
+        deadline: asupersync::types::Time,
+    ) -> Result<Self, persistence::OidcPendingFlowError> {
+        if let Some(revision) = self.pending_redemption {
+            let custody = self.persistent_custody.as_ref().ok_or(
+                persistence::OidcPendingFlowError::CodeFlow(
+                    OidcCodeFlowError::PersistentCustodyUnavailable,
+                ),
+            )?;
+            custody.claim_code(cx, &revision, deadline).await?;
+            self.pending_redemption = None;
+        }
+        self.check_custody()?;
+        Ok(self)
     }
 
     pub(super) fn check_custody(&self) -> Result<(), OidcCodeFlowError> {
@@ -779,6 +814,11 @@ impl OidcCodeGrant {
         ),
         EnterpriseExchangeError,
     > {
+        if self.pending_redemption.is_some() {
+            return Err(EnterpriseExchangeError::CodeFlowRejected(
+                OidcCodeFlowError::PersistentCustodyUnavailable,
+            ));
+        }
         self.admit_token_request(profile, policy, keys, now)?;
         let mut fields = self.token_fields().to_vec();
         let request = build_confidential_token_request(

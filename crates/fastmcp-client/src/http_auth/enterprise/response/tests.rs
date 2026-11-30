@@ -4261,7 +4261,7 @@ async fn resumed_protected_code(
 ) -> (OidcCodeGrant, fastmcp_core::persistent::PersistentBlobRevision) {
     use crate::http_auth::enterprise::oidc::{OidcCallbackOutcome, persistence::OidcPendingFlowStore};
 
-    let flows = OidcPendingFlowStore::new(configuration, snapshot.clone(), fixture.store()).unwrap();
+    let flows = OidcPendingFlowStore::new(configuration.clone(), snapshot.clone(), fixture.store()).unwrap();
     let pending = flows.prepare(cx, now(), Duration::from_secs(300), Time::MAX).await.unwrap();
     let revision = pending.revision();
     let parsed = CanonicalHttpUrl::parse(pending.authorization_url().unwrap()).unwrap();
@@ -4270,10 +4270,18 @@ async fn resumed_protected_code(
     drop(pending);
     let pending = flows.resume(cx, revision, resume_at, Time::MAX).await.unwrap();
     let outcome = pending.admit_callback(cx, &callback, callback_at, Time::MAX).await.unwrap();
-    match outcome {
-        OidcCallbackOutcome::Code(grant) => (grant, fixture.current_revision(revision.record_id())),
+    let code_revision = match outcome {
+        OidcCallbackOutcome::Code(grant) => {
+            let revision = grant.persistent_revision().unwrap();
+            drop(grant);
+            revision
+        }
         OidcCallbackOutcome::Denied(_) => panic!("expected persisted code grant"),
-    }
+    };
+    drop(flows);
+    let flows = OidcPendingFlowStore::new(configuration, snapshot.clone(), fixture.store()).unwrap();
+    let grant = flows.resume_code(cx, code_revision, resume_at.max(callback_at), Time::MAX).await.unwrap();
+    (grant, code_revision)
 }
 
 #[test]
@@ -4352,7 +4360,8 @@ fn enterprise_persisted_oidc_quarantine_during_post_withholds_the_response() {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 self.flow.corrupt_next_read_receipt();
-                assert!(self.flow.store().read(cx, &self.consumed, Time::MAX).await.is_err());
+                let consumed = self.flow.current_revision(self.consumed.record_id());
+                assert!(self.flow.store().read(cx, &consumed, Time::MAX).await.is_err());
                 assert!(self.flow.store().is_quarantined());
                 Ok(self.response.lock().unwrap().take().unwrap())
             })
@@ -4459,4 +4468,156 @@ fn enterprise_persisted_oidc_original_expiry_caps_native_timer_despite_stale_wal
         drop(poster.held_lifetime.lock().unwrap().take());
         assert!(!driver.inner.busy.load(Ordering::Acquire));
     });
+}
+
+#[test]
+fn enterprise_code_ready_competing_restarts_emit_exactly_one_native_post() {
+    use crate::http_auth::enterprise::oidc::persistence::OidcPendingFlowStore;
+
+    let (oidc_keys, _) = keys();
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let (configuration, selected) =
+            crate::http_auth::enterprise::oidc::tests::configuration_and_profile();
+        let mappings = subject_mappings(&selected);
+        let flow_fixture = CredentialStoreFixture::new(&cx).await;
+        let (first, revision) = resumed_protected_code(
+            &cx, &flow_fixture, configuration.clone(), mappings.snapshot(), now(), now(),
+        ).await;
+        let flows = OidcPendingFlowStore::new(
+            configuration, mappings.snapshot().clone(), flow_fixture.store(),
+        ).unwrap();
+        let second = flows.resume_code(&cx, revision, now(), Time::MAX).await.unwrap();
+        let credential_fixture = CredentialStoreFixture::new(&cx).await;
+        let (provider, _) = protected_exchange_provider(
+            &cx, &credential_fixture, &selected, mappings.snapshot(),
+            EnterpriseCredentialRole::Idp, "restart-bound-client-secret",
+        ).await;
+
+        let losing_poster = ScriptedExchangePoster::new(vec![]);
+        let (losing_driver, _) = driver_with_poster(selected.clone(), Arc::clone(&losing_poster));
+        let fetcher = test_fetcher();
+        let mut response = ok_exchange_response(
+            "idp.example", fetcher.root_identity(), br#"{"error":"invalid_grant"}"#.to_vec(),
+        );
+        response.status = 400;
+        let winning_poster = ScriptedExchangePoster::new(vec![Ok(response)]);
+        let (winning_driver, _) = driver_with_poster(selected, Arc::clone(&winning_poster));
+
+        let gate = flow_fixture.pause_next_commit();
+        let mut losing = std::pin::pin!(losing_driver.exchange_oidc_code_for_identity_with_provider(
+            &cx, first, &provider, mappings.snapshot(), &oidc_keys, now(),
+        ));
+        poll_fn(|task| {
+            assert!(losing.as_mut().poll(task).is_pending());
+            Poll::Ready(())
+        }).await;
+        assert!(losing_poster.take_recorded().is_empty());
+        let won = winning_driver.exchange_oidc_code_for_identity_with_provider(
+            &cx, second, &provider, mappings.snapshot(), &oidc_keys, now(),
+        ).await;
+        assert!(matches!(won, Ok((EnterpriseResponseOutcome::Denied { denial, .. }, _))
+            if denial.code() == EnterpriseOAuthErrorCode::InvalidGrant));
+        gate.release();
+        assert_eq!(losing.await.err(), Some(EnterpriseExchangeError::CodeFlowRejected(
+            OidcCodeFlowError::PersistentCustodyUnavailable,
+        )));
+        assert!(losing_poster.take_recorded().is_empty());
+        let posted = winning_poster.take_recorded();
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].body.contains("code=resumed-code"));
+        assert!(posted[0].body.contains("code_verifier="));
+        assert_eq!(flow_fixture.current_revision(revision.record_id()).generation(), revision.generation() + 1);
+        assert!(flows.resume_code(&cx, revision, now(), Time::MAX).await.is_err());
+        assert!(!flow_fixture.store().is_quarantined());
+        assert!(!losing_driver.inner.busy.load(Ordering::Acquire));
+        assert!(!winning_driver.inner.busy.load(Ordering::Acquire));
+    });
+}
+
+#[test]
+fn enterprise_code_ready_uncertain_redemption_claim_never_posts() {
+    let (oidc_keys, _) = keys();
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let (configuration, selected) =
+            crate::http_auth::enterprise::oidc::tests::configuration_and_profile();
+        let mappings = subject_mappings(&selected);
+        let flow_fixture = CredentialStoreFixture::new(&cx).await;
+        let (grant, revision) = resumed_protected_code(
+            &cx, &flow_fixture, configuration, mappings.snapshot(), now(), now(),
+        ).await;
+        let credential_fixture = CredentialStoreFixture::new(&cx).await;
+        let (provider, _) = protected_exchange_provider(
+            &cx, &credential_fixture, &selected, mappings.snapshot(),
+            EnterpriseCredentialRole::Idp, "live-client-secret",
+        ).await;
+        let poster = ScriptedExchangePoster::new(vec![]);
+        let (driver, _) = driver_with_poster(selected, Arc::clone(&poster));
+        flow_fixture.lose_next_commit_response();
+        let result = driver.exchange_oidc_code_for_identity_with_provider(
+            &cx, grant, &provider, mappings.snapshot(), &oidc_keys, now(),
+        ).await;
+        assert!(result.is_err());
+        assert!(poster.take_recorded().is_empty());
+        assert!(flow_fixture.store().is_quarantined());
+        assert_eq!(flow_fixture.current_revision(revision.record_id()).generation(), revision.generation() + 1);
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+    });
+}
+
+#[test]
+fn enterprise_code_ready_pending_redemption_claim_observes_cancellation_expiry_and_revocation() {
+    for mode in 0..3 {
+        let clock = Arc::new(asupersync::time::VirtualClock::new());
+        let timer = asupersync::time::TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .with_timer_driver(timer).build().unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            let (configuration, selected) =
+                crate::http_auth::enterprise::oidc::tests::configuration_and_profile();
+            let mappings = subject_mappings(&selected);
+            let flow_fixture = CredentialStoreFixture::new(&cx).await;
+            let (grant, revision) = resumed_protected_code(
+                &cx, &flow_fixture, configuration, mappings.snapshot(), now(), now(),
+            ).await;
+            let credential_fixture = CredentialStoreFixture::new(&cx).await;
+            let (provider, _) = protected_exchange_provider(
+                &cx, &credential_fixture, &selected, mappings.snapshot(),
+                EnterpriseCredentialRole::Idp, "bounded-client-secret",
+            ).await;
+            let poster = ScriptedExchangePoster::new(vec![]);
+            let (driver, _) = driver_with_poster(selected, Arc::clone(&poster));
+            let (oidc_keys, _) = keys();
+            let gate = flow_fixture.pause_next_commit();
+            let mut exchange = std::pin::pin!(driver.exchange_oidc_code_for_identity_with_provider(
+                &cx, grant, &provider, mappings.snapshot(), &oidc_keys, now(),
+            ));
+            poll_fn(|task| {
+                assert!(exchange.as_mut().poll(task).is_pending());
+                Poll::Ready(())
+            }).await;
+            assert_eq!(credential_fixture.read_count(), 1);
+            assert!(poster.take_recorded().is_empty());
+            match mode {
+                0 => { cx.set_cancel_requested(true); }
+                1 => { clock.advance(31_000_000_000); }
+                2 => { provider.revoke(); }
+                _ => unreachable!(),
+            }
+            let error = exchange.await.err().expect("pending claim must stop without a storage wake");
+            match mode {
+                0 => assert_eq!(error, EnterpriseExchangeError::Cancelled),
+                1 => assert_eq!(error, EnterpriseExchangeError::TimedOut),
+                2 => assert_eq!(error, EnterpriseExchangeError::CredentialRejected(EnterpriseCredentialError::Revoked)),
+                _ => unreachable!(),
+            }
+            gate.release();
+            assert!(poster.take_recorded().is_empty());
+            assert_eq!(flow_fixture.current_revision(revision.record_id()).encode(), revision.encode());
+            assert!(!driver.inner.busy.load(Ordering::Acquire));
+        });
+    }
 }
