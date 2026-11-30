@@ -1268,9 +1268,9 @@ fn generate_tool_execution_methods(
         #final_outcome_request_method
     };
     let sync_invocation = if expects_context {
-        quote! { #fn_name(ctx, #(#param_names),*) }
+        quote! { super::#fn_name(ctx, #(#param_names),*) }
     } else {
-        quote! { #fn_name(#(#param_names),*) }
+        quote! { super::#fn_name(#(#param_names),*) }
     };
 
     if !is_async {
@@ -1355,9 +1355,9 @@ fn generate_tool_execution_methods(
     }
 
     let async_invocation = if expects_context {
-        quote! { #fn_name(ctx, #(#param_names),*).await }
+        quote! { super::#fn_name(ctx, #(#param_names),*).await }
     } else {
-        quote! { #fn_name(#(#param_names),*).await }
+        quote! { super::#fn_name(#(#param_names),*).await }
     };
 
     let final_method = if let Some(conversion) = final_result_conversion {
@@ -1544,14 +1544,14 @@ fn generate_tool_mrtr_resume_method(
     final_outcome_conversion: &TokenStream2,
 ) -> TokenStream2 {
     let sync_invocation = if expects_context {
-        quote! { #fn_name(ctx, #(#param_names),*) }
+        quote! { super::#fn_name(ctx, #(#param_names),*) }
     } else {
-        quote! { #fn_name(#(#param_names),*) }
+        quote! { super::#fn_name(#(#param_names),*) }
     };
     let async_invocation = if expects_context {
-        quote! { #fn_name(ctx, #(#param_names),*).await }
+        quote! { super::#fn_name(ctx, #(#param_names),*).await }
     } else {
-        quote! { #fn_name(#(#param_names),*).await }
+        quote! { super::#fn_name(#(#param_names),*).await }
     };
     let invocation = if is_async {
         quote! {
@@ -2069,9 +2069,9 @@ fn generate_prompt_execution_methods(
         }
     };
     let sync_invocation = if expects_context {
-        quote! { #fn_name(ctx, #(#param_names),*) }
+        quote! { super::#fn_name(ctx, #(#param_names),*) }
     } else {
-        quote! { #fn_name(#(#param_names),*) }
+        quote! { super::#fn_name(#(#param_names),*) }
     };
 
     if !is_async {
@@ -2121,9 +2121,9 @@ fn generate_prompt_execution_methods(
     }
 
     let async_invocation = if expects_context {
-        quote! { #fn_name(ctx, #(#param_names),*).await }
+        quote! { super::#fn_name(ctx, #(#param_names),*).await }
     } else {
-        quote! { #fn_name(#(#param_names),*).await }
+        quote! { super::#fn_name(#(#param_names),*).await }
     };
 
     let final_method = final_result_conversion.map_or_else(TokenStream2::new, |conversion| {
@@ -2297,14 +2297,14 @@ fn generate_prompt_mrtr_outcome_methods(
     conversion: &TokenStream2,
 ) -> TokenStream2 {
     let sync_invocation = if expects_context {
-        quote! { #fn_name(ctx, #(#param_names),*) }
+        quote! { super::#fn_name(ctx, #(#param_names),*) }
     } else {
-        quote! { #fn_name(#(#param_names),*) }
+        quote! { super::#fn_name(#(#param_names),*) }
     };
     let async_invocation = if expects_context {
-        quote! { #fn_name(ctx, #(#param_names),*).await }
+        quote! { super::#fn_name(ctx, #(#param_names),*).await }
     } else {
-        quote! { #fn_name(#(#param_names),*).await }
+        quote! { super::#fn_name(#(#param_names),*).await }
     };
     let initial_invocation = if is_async {
         quote! {
@@ -2649,7 +2649,7 @@ fn generate_resource_final_outcome_method(
         quote! {
             let result: fastmcp_core::McpResult<fastmcp_server::FinalMethodOutcome<fastmcp_protocol::FinalReadResourceResult>> = async move {
                 #(#param_extractions)*
-                let result = #fn_name(#call_args).await;
+                let result = super::#fn_name(#call_args).await;
                 #conversion
             }.await;
         }
@@ -2657,7 +2657,7 @@ fn generate_resource_final_outcome_method(
         quote! {
             let result: fastmcp_core::McpResult<fastmcp_server::FinalMethodOutcome<fastmcp_protocol::FinalReadResourceResult>> = (|| {
                 #(#param_extractions)*
-                let result = #fn_name(#call_args);
+                let result = super::#fn_name(#call_args);
                 #conversion
             })();
         }
@@ -2812,7 +2812,7 @@ fn generate_resource_execution_methods(
                     fastmcp_protocol::CompleteResult<fastmcp_protocol::FinalReadResourceResult>,
                 > {
                     #(#param_extractions)*
-                    let result = #fn_name(#call_args);
+                    let result = super::#fn_name(#call_args);
                     #conversion
                 }
             }
@@ -2843,7 +2843,7 @@ fn generate_resource_execution_methods(
                     uri_params: &std::collections::HashMap<String, String>,
                 ) -> fastmcp_core::McpResult<Vec<fastmcp_protocol::ResourceContent>> {
                     #(#param_extractions)*
-                    let result = #fn_name(#call_args);
+                    let result = super::#fn_name(#call_args);
                     #result_conversion
                 }
 
@@ -2892,7 +2892,7 @@ fn generate_resource_execution_methods(
                         fastmcp_protocol::CompleteResult<fastmcp_protocol::FinalReadResourceResult>,
                     > = async move {
                         #(#param_extractions)*
-                        let result = #fn_name(#call_args).await;
+                        let result = super::#fn_name(#call_args).await;
                         #conversion
                     }.await;
 
@@ -2954,7 +2954,7 @@ fn generate_resource_execution_methods(
                         Vec<fastmcp_protocol::ResourceContent>,
                     > = async move {
                         #(#param_extractions)*
-                        let result = #fn_name(#call_args).await;
+                        let result = super::#fn_name(#call_args).await;
                         #result_conversion
                     }.await;
 
@@ -4154,7 +4154,7 @@ fn generate_resource_mrtr_outcome_methods(
             let result: fastmcp_core::McpResult<fastmcp_server::FinalMethodOutcome<fastmcp_protocol::FinalReadResourceResult>> = async move {
                 #(#param_extractions)*
                 let #resume_name: #resume_type = None;
-                let result = #fn_name(#call_args).await;
+                let result = super::#fn_name(#call_args).await;
                 #conversion
             }.await;
         }
@@ -4163,7 +4163,7 @@ fn generate_resource_mrtr_outcome_methods(
             let result: fastmcp_core::McpResult<fastmcp_server::FinalMethodOutcome<fastmcp_protocol::FinalReadResourceResult>> = (|| {
                 #(#param_extractions)*
                 let #resume_name: #resume_type = None;
-                let result = #fn_name(#call_args);
+                let result = super::#fn_name(#call_args);
                 #conversion
             })();
         }
@@ -4173,7 +4173,7 @@ fn generate_resource_mrtr_outcome_methods(
             let result: fastmcp_core::McpResult<fastmcp_server::FinalMethodOutcome<fastmcp_protocol::FinalReadResourceResult>> = async move {
                 #(#param_extractions)*
                 let #resume_name: #resume_type = resume_inputs;
-                let result = #fn_name(#call_args).await;
+                let result = super::#fn_name(#call_args).await;
                 #conversion
             }.await;
         }
@@ -4182,7 +4182,7 @@ fn generate_resource_mrtr_outcome_methods(
             let result: fastmcp_core::McpResult<fastmcp_server::FinalMethodOutcome<fastmcp_protocol::FinalReadResourceResult>> = (|| {
                 #(#param_extractions)*
                 let #resume_name: #resume_type = resume_inputs;
-                let result = #fn_name(#call_args);
+                let result = super::#fn_name(#call_args);
                 #conversion
             })();
         }
@@ -5496,7 +5496,8 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // Parse parameters (skip first if it's &McpContext)
     let mut params: Vec<(&Ident, &Type, Option<String>, Option<Lit>)> = Vec::new();
-    let mut call_param_names: Vec<&Ident> = Vec::new();
+    let mut call_param_names: Vec<Ident> = Vec::new();
+    let mrtr_binding = format_ident!("__fastmcp_tool_resume_inputs", span = Span::mixed_site());
     let mut mrtr_resume_param: Option<(&Ident, &Type)> = None;
     let mut required_params: Vec<String> = Vec::new();
     let mut expects_context = false;
@@ -5528,7 +5529,7 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
                 }
                 let param_name = &pat_ident.ident;
                 mrtr_resume_param = Some((param_name, pat_type.ty.as_ref()));
-                call_param_names.push(param_name);
+                call_param_names.push(mrtr_binding.clone());
                 continue;
             }
             if contains_mrtr_completed_inputs(pat_type.ty.as_ref()) {
@@ -5550,8 +5551,12 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
                     required_params.push(param_name.to_string());
                 }
 
+                call_param_names.push(format_ident!(
+                    "__fastmcp_tool_arg_{}",
+                    params.len(),
+                    span = Span::mixed_site()
+                ));
                 params.push((param_name, param_type, param_doc, param_default));
-                call_param_names.push(param_name);
             }
         }
     }
@@ -5564,10 +5569,12 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
         &serde_json,
     );
 
-    // Generate parameter extraction code
+    // Keep wire names separate from generated locals: names such as
+    // `arguments` and `ctx` must not replace the source map or request context.
     let mut param_extractions: Vec<TokenStream2> = Vec::new();
-    for (name, ty, _, default_lit) in &params {
+    for (index, (name, ty, _, default_lit)) in params.iter().enumerate() {
         let name_str = name.to_string();
+        let binding = format_ident!("__fastmcp_tool_arg_{index}", span = Span::mixed_site());
         let is_optional = is_option_type(ty);
 
         if is_optional {
@@ -5577,7 +5584,7 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
                     Err(e) => return e.to_compile_error().into(),
                 };
                 param_extractions.push(quote! {
-                    let #name: #ty = match arguments.get(#name_str) {
+                    let #binding: #ty = match arguments.get(#name_str) {
                         // Explicit JSON null on an Option parameter is the
                         // wire spelling of "omitted": fall through to the
                         // default exactly as if the field were absent.
@@ -5591,7 +5598,7 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
                 });
             } else {
                 param_extractions.push(quote! {
-                    let #name: #ty = match arguments.get(#name_str) {
+                    let #binding: #ty = match arguments.get(#name_str) {
                         // Explicit JSON null on an Option parameter is the
                         // wire spelling of "omitted" (Python parity): both
                         // deserialize to None.
@@ -5610,7 +5617,7 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
                 Err(e) => return e.to_compile_error().into(),
             };
             param_extractions.push(quote! {
-                let #name: #ty = match arguments.get(#name_str) {
+                let #binding: #ty = match arguments.get(#name_str) {
                     Some(v) => serde_json::from_value(v.clone())
                         .map_err(|e| fastmcp_core::McpError::invalid_params(e.to_string()))?,
                     None => #default_expr,
@@ -5618,7 +5625,7 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
             });
         } else {
             param_extractions.push(quote! {
-                let #name: #ty = arguments.get(#name_str)
+                let #binding: #ty = arguments.get(#name_str)
                     .ok_or_else(|| fastmcp_core::McpError::invalid_params(
                         format!("missing required parameter: {}", #name_str)
                     ))
@@ -5629,14 +5636,14 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 
     let mrtr_param_extractions = param_extractions.clone();
-    if let Some((name, ty)) = mrtr_resume_param {
+    if let Some((_, ty)) = mrtr_resume_param {
         param_extractions.push(quote! {
-            let #name: #ty = None;
+            let #mrtr_binding: #ty = None;
         });
     }
 
     // Generate parameter names for function call
-    let param_names = call_param_names;
+    let param_names: Vec<&Ident> = call_param_names.iter().collect();
 
     // Check if function is async
     let is_async = input_fn.sig.asyncness.is_some();
@@ -5688,13 +5695,13 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
         final_outcome_conversion.as_ref(),
     );
     let mrtr_resume_method = match (mrtr_resume_param, final_outcome_conversion.as_ref()) {
-        (Some((name, ty)), Some(conversion)) => generate_tool_mrtr_resume_method(
+        (Some((_, ty)), Some(conversion)) => generate_tool_mrtr_resume_method(
             is_async,
             expects_context,
             fn_name,
             &param_names,
             &mrtr_param_extractions,
-            name,
+            &mrtr_binding,
             ty,
             conversion,
         ),
@@ -5981,7 +5988,8 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // Parse parameters (skip first if it's &McpContext)
     let mut params: Vec<(&Ident, &Type)> = Vec::new();
-    let mut call_param_names: Vec<&Ident> = Vec::new();
+    let mut call_param_names: Vec<Ident> = Vec::new();
+    let mrtr_binding = format_ident!("__fastmcp_resource_resume_inputs", span = Span::mixed_site());
     let mut mrtr_resume_param: Option<(&Ident, &Type)> = None;
     let mut expects_context = false;
 
@@ -6011,7 +6019,7 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
                 }
                 let param_name = &pat_ident.ident;
                 mrtr_resume_param = Some((param_name, pat_type.ty.as_ref()));
-                call_param_names.push(param_name);
+                call_param_names.push(mrtr_binding.clone());
                 continue;
             }
             if contains_mrtr_completed_inputs(pat_type.ty.as_ref()) {
@@ -6023,8 +6031,12 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
             if let Pat::Ident(pat_ident) = pat_type.pat.as_ref() {
                 let param_name = &pat_ident.ident;
                 let param_type = pat_type.ty.as_ref();
+                call_param_names.push(format_ident!(
+                    "__fastmcp_resource_arg_{}",
+                    params.len(),
+                    span = Span::mixed_site()
+                ));
                 params.push((param_name, param_type));
-                call_param_names.push(param_name);
             }
         }
     }
@@ -6060,16 +6072,20 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let mut param_extractions: Vec<TokenStream2> = params
         .iter()
-        .map(|(name, ty)| {
+        .enumerate()
+        .map(|(index, (name, ty))| {
             let name_str = name.to_string();
+            // A template variable named `uri` must not replace the full routed
+            // URI used by result conversion; `uri_params` and `ctx` are owners.
+            let binding = format_ident!("__fastmcp_resource_arg_{index}", span = Span::mixed_site());
             if let Some(inner_ty) = option_inner_type(ty) {
                 if is_string_type(inner_ty) {
                     quote! {
-                        let #name: #ty = uri_params.get(#name_str).cloned();
+                        let #binding: #ty = uri_params.get(#name_str).cloned();
                     }
                 } else {
                     quote! {
-                        let #name: #ty = match uri_params.get(#name_str) {
+                        let #binding: #ty = match uri_params.get(#name_str) {
                             Some(value) => Some(value.parse().map_err(|_| {
                                 fastmcp_core::McpError::invalid_params(
                                     format!("invalid uri parameter: {}", #name_str)
@@ -6081,7 +6097,7 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
                 }
             } else if is_string_type(ty) {
                 quote! {
-                    let #name: #ty = uri_params
+                    let #binding: #ty = uri_params
                         .get(#name_str)
                         .ok_or_else(|| fastmcp_core::McpError::invalid_params(
                             format!("missing uri parameter: {}", #name_str)
@@ -6090,7 +6106,7 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
                 }
             } else {
                 quote! {
-                    let #name: #ty = uri_params
+                    let #binding: #ty = uri_params
                         .get(#name_str)
                         .ok_or_else(|| fastmcp_core::McpError::invalid_params(
                             format!("missing uri parameter: {}", #name_str)
@@ -6105,9 +6121,9 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
         .collect();
 
     let mrtr_param_extractions = param_extractions.clone();
-    if let Some((name, ty)) = mrtr_resume_param {
+    if let Some((_, ty)) = mrtr_resume_param {
         param_extractions.push(quote! {
-            let #name: #ty = None;
+            let #mrtr_binding: #ty = None;
         });
     }
 
@@ -6173,12 +6189,12 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
             && final_outcome_conversion.is_none(),
     );
     let mrtr_outcome_methods = match (mrtr_resume_param, final_outcome_conversion.as_ref()) {
-        (Some((name, ty)), Some(conversion)) => generate_resource_mrtr_outcome_methods(
+        (Some((_, ty)), Some(conversion)) => generate_resource_mrtr_outcome_methods(
             is_async,
             fn_name,
             &call_args,
             &mrtr_param_extractions,
-            name,
+            &mrtr_binding,
             ty,
             conversion,
         ),
@@ -6492,6 +6508,7 @@ pub fn prompt(attr: TokenStream, item: TokenStream) -> TokenStream {
     // Generate parameter extraction for the get method
     let mut param_extractions: Vec<TokenStream2> = Vec::new();
     let mut param_names: Vec<Ident> = Vec::new();
+    let mrtr_binding = format_ident!("__fastmcp_prompt_resume_inputs", span = Span::mixed_site());
 
     for (i, arg) in input_fn.sig.inputs.iter().enumerate() {
         if let FnArg::Typed(pat_type) = arg {
@@ -6501,10 +6518,10 @@ pub fn prompt(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
 
             if is_mrtr_completed_inputs_option_ref(pat_type.ty.as_ref()) {
-                let Pat::Ident(pat_ident) = pat_type.pat.as_ref() else {
+                let Pat::Ident(_) = pat_type.pat.as_ref() else {
                     unreachable!("the first prompt parameter pass validated the pattern")
                 };
-                param_names.push(pat_ident.ident.clone());
+                param_names.push(mrtr_binding.clone());
                 continue;
             }
 
@@ -6553,9 +6570,9 @@ pub fn prompt(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 
     let mrtr_param_extractions = param_extractions.clone();
-    if let Some((name, ty)) = mrtr_resume_param {
+    if let Some((_, ty)) = mrtr_resume_param {
         param_extractions.push(quote! {
-            let #name: #ty = None;
+            let #mrtr_binding: #ty = None;
         });
     }
 
@@ -6591,13 +6608,13 @@ pub fn prompt(attr: TokenStream, item: TokenStream) -> TokenStream {
         is_async && mrtr_resume_param.is_none(),
     );
     let mrtr_outcome_methods = match (mrtr_resume_param, final_outcome_conversion.as_ref()) {
-        (Some((name, ty)), Some(conversion)) => generate_prompt_mrtr_outcome_methods(
+        (Some((_, ty)), Some(conversion)) => generate_prompt_mrtr_outcome_methods(
             is_async,
             expects_context,
             fn_name,
             &param_names,
             &mrtr_param_extractions,
-            name,
+            &mrtr_binding,
             ty,
             conversion,
         ),

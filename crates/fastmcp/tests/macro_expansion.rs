@@ -81,6 +81,352 @@ fn expect_text(content: &Content) -> &str {
     }
 }
 
+// MAC-01 / TOOL-02 / RES-02: wire names must never become dispatch locals.
+mod parameter_hygiene {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TOOL_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static ASYNC_TOOL_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[tool]
+    fn arguments(arguments: serde_json::Value, amount: u32) -> String {
+        TOOL_CALLS.fetch_add(1, Ordering::SeqCst);
+        format!("nested={};amount={amount}", arguments["amount"])
+    }
+
+    #[test]
+    fn tool_arguments_read_the_validated_top_level_fields() {
+        TOOL_CALLS.store(0, Ordering::SeqCst);
+        let request = test_ctx();
+        let wire = json!({"arguments": {"amount": 999}, "amount": 7});
+        let content = Arguments
+            .call(&request, wire.clone())
+            .expect("valid arguments");
+        assert_eq!(expect_text(&content[0]), "nested=999;amount=7");
+        assert_eq!(TOOL_CALLS.load(Ordering::SeqCst), 1);
+
+        // A valid nested value cannot rescue an invalid top-level argument.
+        let error = Arguments
+            .call(
+                &request,
+                json!({"arguments": {"amount": 7}, "amount": "bad"}),
+            )
+            .expect_err("the top-level amount remains the source of truth");
+        assert_eq!(error.code, fastmcp_rust::McpErrorCode::InvalidParams);
+        assert_eq!(TOOL_CALLS.load(Ordering::SeqCst), 1);
+
+        on_caller_runtime(async {
+            let connection = ModernConnection::new();
+            let server = Server::new("macro-tool-hygiene", "1.0")
+                .tool(Arguments)
+                .try_build()
+                .expect("the generated input schema registers");
+            let response = schema_bound_wire_call(&server, &connection, "arguments", wire).await;
+            let result = schema_bound_complete(response);
+            assert_eq!(result["content"][0]["text"], "nested=999;amount=7");
+        });
+        assert_eq!(TOOL_CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    #[tool(defaults(ctx = 2, optional = 3))]
+    async fn ctx(
+        request: &McpContext,
+        arguments: String,
+        ctx: u32,
+        optional: Option<u32>,
+        tail: Option<String>,
+    ) -> McpResult<String> {
+        request.checkpoint()?;
+        ASYNC_TOOL_CALLS.fetch_add(1, Ordering::SeqCst);
+        asupersync::runtime::yield_now().await;
+        Ok(format!("{arguments}:{ctx}:{optional:?}:{tail:?}"))
+    }
+
+    #[test]
+    fn async_tool_context_defaults_and_optional_arguments_keep_their_owners() {
+        ASYNC_TOOL_CALLS.store(0, Ordering::SeqCst);
+        for (wire, expected) in [
+            (json!({"arguments": "payload"}), "payload:2:Some(3):None"),
+            (
+                json!({"arguments": "payload", "ctx": 7, "optional": 8, "tail": "end"}),
+                "payload:7:Some(8):Some(\"end\")",
+            ),
+        ] {
+            let request = test_ctx();
+            let content = expect_outcome_ok(run_outcome(async move {
+                Ctx.call_async(&request, wire).await
+            }));
+            assert_eq!(expect_text(&content[0]), expected);
+        }
+        let request = test_ctx();
+        let outcome = run_outcome(async move {
+            Ctx.call_async(&request, json!({"arguments": "payload", "ctx": "bad"}))
+                .await
+        });
+        let Outcome::Err(error) = outcome else {
+            panic!("an invalid wire ctx must fail before the async handler");
+        };
+        assert_eq!(error.code, fastmcp_rust::McpErrorCode::InvalidParams);
+        assert_eq!(ASYNC_TOOL_CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    #[resource(uri = "hygiene://sync/{uri}/{uri_params}/{ctx}/{tail}")]
+    fn uri(
+        request: &McpContext,
+        uri: String,
+        uri_params: String,
+        ctx: u32,
+        tail: u32,
+    ) -> McpResult<String> {
+        request.checkpoint()?;
+        Ok(format!("{uri}:{uri_params}:{ctx}:{tail}"))
+    }
+
+    #[test]
+    fn resource_parameters_preserve_context_and_full_routed_uri() {
+        let request = test_ctx();
+        let full_uri = "hygiene://sync/page/slot/7/9";
+        let mut parameters = HashMap::from([
+            ("uri".to_owned(), "page".to_owned()),
+            ("uri_params".to_owned(), "slot".to_owned()),
+            ("ctx".to_owned(), "7".to_owned()),
+            ("tail".to_owned(), "9".to_owned()),
+        ]);
+        let contents = UriResource
+            .read_with_uri(&request, full_uri, &parameters)
+            .expect("all captures retain their wire values");
+        assert_eq!(contents[0].uri, full_uri);
+        assert_eq!(contents[0].text.as_deref(), Some("page:slot:7:9"));
+
+        parameters.insert("tail".to_owned(), "bad".to_owned());
+        let error = UriResource
+            .read_with_uri(&request, full_uri, &parameters)
+            .expect_err("invalid later captures cannot be hidden by uri_params");
+        assert_eq!(error.code, fastmcp_rust::McpErrorCode::InvalidParams);
+
+        on_caller_runtime(async {
+            let connection = ModernConnection::new();
+            let server = Server::new("macro-resource-hygiene", "1.0")
+                .resource(UriResource)
+                .try_build()
+                .expect("the resource template registers");
+            let request = JsonRpcRequest::new(
+                "resources/read",
+                Some(json!({
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": MODERN_PROTOCOL_VERSION,
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                    },
+                    "uri": full_uri,
+                })),
+                64_i64,
+            );
+            let response = server
+                .dispatch_stateless(&facade_final_inbound(&connection), &request)
+                .await
+                .expect("the resource read returns a wire response");
+            let result = schema_bound_complete(response);
+            assert_eq!(result["contents"][0]["uri"], full_uri);
+            assert_eq!(result["contents"][0]["text"], "page:slot:7:9");
+        });
+    }
+
+    #[resource(uri = "hygiene://async/{uri}{?uri_params,ctx,tail}")]
+    async fn uri_params(
+        request: &McpContext,
+        uri: String,
+        uri_params: Option<String>,
+        ctx: Option<u32>,
+        tail: Option<u32>,
+    ) -> McpResult<String> {
+        request.checkpoint()?;
+        asupersync::runtime::yield_now().await;
+        Ok(format!("{uri}:{uri_params:?}:{ctx:?}:{tail:?}"))
+    }
+
+    #[test]
+    fn async_resource_optional_parameters_preserve_full_routed_uri() {
+        for (full_uri, parameters, expected) in [
+            (
+                "hygiene://async/page",
+                HashMap::from([("uri".to_owned(), "page".to_owned())]),
+                "page:None:None:None",
+            ),
+            (
+                "hygiene://async/page?uri_params=slot&ctx=7&tail=9",
+                HashMap::from([
+                    ("uri".to_owned(), "page".to_owned()),
+                    ("uri_params".to_owned(), "slot".to_owned()),
+                    ("ctx".to_owned(), "7".to_owned()),
+                    ("tail".to_owned(), "9".to_owned()),
+                ]),
+                "page:Some(\"slot\"):Some(7):Some(9)",
+            ),
+        ] {
+            let request = test_ctx();
+            let contents = expect_outcome_ok(run_outcome(async move {
+                UriParamsResource
+                    .read_async_with_uri(&request, full_uri, &parameters)
+                    .await
+            }));
+            assert_eq!(contents[0].uri, full_uri);
+            assert_eq!(contents[0].text.as_deref(), Some(expected));
+        }
+    }
+
+    mod resumable {
+        use super::*;
+        use fastmcp_rust::MrtrCompletedInputs;
+        use fastmcp_rust::server::FinalMethodOutcome;
+
+        #[tool]
+        fn request_cx(
+            request: &McpContext,
+            resume_inputs: String,
+            ctx: Option<&MrtrCompletedInputs>,
+            value: u32,
+        ) -> fastmcp_rust::FinalToolOutcome {
+            request
+                .checkpoint()
+                .expect("the request context remains intact");
+            fastmcp_rust::FinalToolOutcome::Complete(final_tool_payload(&format!(
+                "{resume_inputs}:{value}:{}",
+                ctx.is_none()
+            )))
+        }
+
+        #[resource(uri = "hygiene://resume/{uri_params}/{tail}")]
+        async fn uri(
+            request: &McpContext,
+            uri_params: String,
+            ctx: Option<&MrtrCompletedInputs>,
+            tail: u32,
+        ) -> FinalMethodOutcome<FinalReadResourceResult> {
+            request
+                .checkpoint()
+                .expect("the request context remains intact");
+            asupersync::runtime::yield_now().await;
+            FinalMethodOutcome::Complete(final_resource_payload(&format!(
+                "{uri_params}:{tail}:{}",
+                ctx.is_none()
+            )))
+        }
+
+        #[prompt]
+        fn arguments(
+            request: &McpContext,
+            resume_inputs: String,
+            ctx: Option<&MrtrCompletedInputs>,
+            tail: u32,
+        ) -> FinalMethodOutcome<FinalGetPromptResult> {
+            request
+                .checkpoint()
+                .expect("the request context remains intact");
+            FinalMethodOutcome::Complete(final_prompt_payload(&format!(
+                "{resume_inputs}:{tail}:{}",
+                ctx.is_none()
+            )))
+        }
+
+        #[test]
+        fn mrtr_parameter_names_do_not_replace_dispatch_owners() {
+            for retry_hook in [false, true] {
+                expect_outcome_ok(run_outcome(async move {
+                    let request = test_ctx();
+                    let wire = json!({"resume_inputs": "tool", "value": 7});
+                    let tool = if retry_hook {
+                        RequestCx
+                            .call_final_outcome_async_resuming_in_request(
+                                &request,
+                                request.cx(),
+                                wire,
+                                None,
+                            )
+                            .await
+                    } else {
+                        RequestCx
+                            .call_final_outcome_async_in_request(&request, request.cx(), wire)
+                            .await
+                    };
+                    let FinalToolOutcome::Complete(tool) = expect_outcome_ok(tool) else {
+                        panic!("the tool returned a complete result");
+                    };
+                    let ContentBlock::Text { text, .. } = &tool.payload.content[0] else {
+                        panic!("the tool returned its argument text");
+                    };
+                    assert_eq!(text, "tool:7:true");
+
+                    let parameters = HashMap::from([
+                        ("uri_params".to_owned(), "resource".to_owned()),
+                        ("tail".to_owned(), "9".to_owned()),
+                    ]);
+                    let resource = if retry_hook {
+                        UriResource
+                            .read_final_outcome_async_with_uri_resuming_in_request(
+                                &request,
+                                request.cx(),
+                                "hygiene://resume/resource/9",
+                                &parameters,
+                                None,
+                            )
+                            .await
+                    } else {
+                        UriResource
+                            .read_final_outcome_async_with_uri_in_request(
+                                &request,
+                                request.cx(),
+                                "hygiene://resume/resource/9",
+                                &parameters,
+                            )
+                            .await
+                    };
+                    let FinalMethodOutcome::Complete(resource) = expect_outcome_ok(resource) else {
+                        panic!("the resource returned a complete result");
+                    };
+                    let EmbeddedResourceContents::Text { text, .. } =
+                        &resource.payload.contents[0]
+                    else {
+                        panic!("the resource returned its argument text");
+                    };
+                    assert_eq!(text, "resource:9:true");
+
+                    let parameters = HashMap::from([
+                        ("resume_inputs".to_owned(), "prompt".to_owned()),
+                        ("tail".to_owned(), "11".to_owned()),
+                    ]);
+                    let prompt = if retry_hook {
+                        ArgumentsPrompt
+                            .get_final_outcome_async_resuming_in_request(
+                                &request,
+                                request.cx(),
+                                parameters,
+                                None,
+                            )
+                            .await
+                    } else {
+                        ArgumentsPrompt
+                            .get_final_outcome_async_in_request(
+                                &request,
+                                request.cx(),
+                                parameters,
+                            )
+                            .await
+                    };
+                    let FinalMethodOutcome::Complete(prompt) = expect_outcome_ok(prompt) else {
+                        panic!("the prompt returned a complete result");
+                    };
+                    let ContentBlock::Text { text, .. } = &prompt.payload.messages[0].content else {
+                        panic!("the prompt returned its argument text");
+                    };
+                    assert_eq!(text, "prompt:11:true");
+                    Outcome::Ok(())
+                }));
+            }
+        }
+    }
+}
+
 /// Final input responses are a public, validated correlation map rather than
 /// a caller-assembled JSON object. The root, modern, and prelude spellings
 /// must remain constructible from a facade-only dependency.
