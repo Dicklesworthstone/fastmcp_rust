@@ -101,6 +101,8 @@ struct AsyncRecoveryStore {
     initial_pause_from: AtomicUsize,
     receipt: Gate,
     claimed: AtomicUsize,
+    claim_attempts: Mutex<Vec<FinalTaskId>>,
+    refuse_claim_for: Mutex<BTreeSet<FinalTaskId>>,
     restored: AtomicUsize,
     renewals: AtomicUsize,
     forbid_sync: AtomicBool,
@@ -138,11 +140,15 @@ impl AsyncRecoveryStore {
     }
 
     fn with_limits(limits: FinalTaskExecutionLimits) -> Self {
+        Self::with_limits_and_capacity(limits, 16)
+    }
+
+    fn with_limits_and_capacity(limits: FinalTaskExecutionLimits, max_tasks: usize) -> Self {
         let clock = Arc::new(Mutex::new(Instant::now()));
         let clock_source = Arc::clone(&clock);
         Self {
             inner: InMemoryFinalTaskStore::with_clock_payload_and_execution_limits(
-                16,
+                max_tasks,
                 InMemoryFinalTaskStore::DEFAULT_MAX_PAYLOAD_BYTES,
                 limits,
                 Arc::new(move || *clock_source.lock().unwrap()),
@@ -156,6 +162,8 @@ impl AsyncRecoveryStore {
             initial_pause_from: AtomicUsize::new(1),
             receipt: Gate::new(),
             claimed: AtomicUsize::new(0),
+            claim_attempts: Mutex::new(Vec::new()),
+            refuse_claim_for: Mutex::new(BTreeSet::new()),
             restored: AtomicUsize::new(0),
             renewals: AtomicUsize::new(0),
             forbid_sync: AtomicBool::new(false),
@@ -273,6 +281,12 @@ impl AsyncRecoveryStore {
             self.inner.next_initial_work_snapshot_after(None)
         }
         .unwrap()
+    }
+
+    fn refuse_claim(&self, expected: &FinalTaskSnapshot) -> bool {
+        let task_id = &expected.task().base().task_id;
+        self.claim_attempts.lock().unwrap().push(task_id.clone());
+        self.refuse_claim_for.lock().unwrap().contains(task_id)
     }
 
     fn renew_exact_lease(
@@ -677,6 +691,9 @@ impl FinalTaskStore for AsyncRecoveryStore {
         self.caller(cx);
         Box::pin(async move {
             self.enter(cx, Step::InitialClaim).await?;
+            if self.refuse_claim(expected) {
+                return Ok(None);
+            }
             let claim = self
                 .inner
                 .take_initial_work_handoff_for_owner_if_current(expected, owner_id)?;
@@ -700,6 +717,9 @@ impl FinalTaskStore for AsyncRecoveryStore {
         self.caller(cx);
         Box::pin(async move {
             self.enter(cx, Step::InputClaim).await?;
+            if self.refuse_claim(expected) {
+                return Ok(None);
+            }
             let claim = self
                 .inner
                 .take_input_handoff_for_owner_if_current(expected, owner_id)?;
@@ -1073,20 +1093,60 @@ async fn recover(
     } else {
         let mut cursor = None;
         let excluded = BTreeSet::new();
-        if resumed {
-            fixture
-                .runtime
-                .recover_accepted_input_excluding_with_cx(cx, owner, &mut cursor, &excluded)
-                .await
-                .map(|value| value.map(FinalTaskSupervisorHandoff::Resumed))
-        } else {
-            fixture
-                .runtime
-                .recover_initial_work_excluding_with_cx(cx, owner, &mut cursor, &excluded)
-                .await
-                .map(|value| value.map(FinalTaskSupervisorHandoff::Initial))
-        }
+        recover_scan(fixture, cx, resumed, owner, &mut cursor, &excluded).await
     }
+}
+
+async fn recover_scan(
+    fixture: &Fixture,
+    cx: &Cx,
+    resumed: bool,
+    owner: &str,
+    cursor: &mut Option<FinalTaskId>,
+    excluded: &BTreeSet<FinalTaskId>,
+) -> McpResult<Option<FinalTaskSupervisorHandoff>> {
+    if resumed {
+        fixture
+            .runtime
+            .recover_accepted_input_excluding_with_cx(cx, owner, cursor, excluded)
+            .await
+            .map(|value| value.map(FinalTaskSupervisorHandoff::Resumed))
+    } else {
+        fixture
+            .runtime
+            .recover_initial_work_excluding_with_cx(cx, owner, cursor, excluded)
+            .await
+            .map(|value| value.map(FinalTaskSupervisorHandoff::Initial))
+    }
+}
+
+fn retained_unclaimed_state(
+    fixture: &Fixture,
+    snapshot: &FinalTaskSnapshot,
+) -> (
+    serde_json::Value,
+    Option<FinalTaskExecutionBudget>,
+    Option<Instant>,
+) {
+    let task_id = &snapshot.task().base().task_id;
+    let state = fixture.store.inner.state.lock().unwrap();
+    assert!(!state.handoff_leases.contains_key(task_id));
+    (
+        serde_json::json!({
+            "task": state.tasks.get(task_id),
+            "generation": state.generations.get(task_id),
+            "creation_generation": state.creation_generations.get(task_id),
+            "notification": state.latest_notifications.get(task_id),
+            "work": state.work_descriptors.get(task_id).map(FinalTaskWorkDescriptor::as_value),
+            "initial": state.initial_work.get(task_id).map(FinalTaskWorkDescriptor::as_value),
+            "inputs": state.accepted_inputs.get(task_id),
+            "history": state.input_key_history.get(task_id).map(|history| (&history.keys, history.key_bytes)),
+            "cancelled": state.cancellation_requests.contains(task_id),
+            "payload_charge": state.payload_accounting.records.get(task_id),
+        }),
+        state.execution_budgets.get(task_id).copied(),
+        state.expires_at.get(task_id).copied(),
+    )
 }
 
 fn assert_handoff(
@@ -1197,6 +1257,217 @@ fn task_recovery_async_scan_and_signaled_claims_preserve_exact_handoffs() {
                 fixture.assert_recoverable(&snapshot, resumed);
             });
         }
+    }
+}
+
+#[test]
+fn task_recovery_async_lost_claim_cas_advances_to_available_work() {
+    for resumed in [false, true] {
+        for wrapped in [false, true] {
+            for contended in [false, true] {
+                run(|caller| async move {
+                    let fixture = Fixture::new();
+                    let first = fixture.seed("a-contended", resumed);
+                    let excluded = fixture.seed("b-excluded", resumed);
+                    let available = fixture.seed("c-available", resumed);
+                    let first_before = retained_unclaimed_state(&fixture, &first);
+                    let excluded_before = retained_unclaimed_state(&fixture, &excluded);
+                    if contended {
+                        fixture
+                            .store
+                            .refuse_claim_for
+                            .lock()
+                            .unwrap()
+                            .insert(first.task().base().task_id.clone());
+                    }
+                    let mut cursor = wrapped.then(|| available.task().base().task_id.clone());
+                    let exclusions = BTreeSet::from([excluded.task().base().task_id.clone()]);
+                    fixture.store.forbid_sync.store(true, Ordering::SeqCst);
+                    let handoff = recover_scan(
+                        &fixture,
+                        &caller,
+                        resumed,
+                        "fair-owner",
+                        &mut cursor,
+                        &exclusions,
+                    )
+                    .await
+                    .expect("contention must not fail recovery")
+                    .expect("a later available Task must not be starved");
+                    let expected = if contended { &available } else { &first };
+                    assert_handoff(&handoff, expected, resumed);
+                    let attempts = fixture.store.claim_attempts.lock().unwrap().clone();
+                    let expected_attempts = if contended {
+                        vec![
+                            first.task().base().task_id.clone(),
+                            available.task().base().task_id.clone(),
+                        ]
+                    } else {
+                        vec![first.task().base().task_id.clone()]
+                    };
+                    assert_eq!(attempts, expected_attempts);
+                    assert_eq!(
+                        retained_unclaimed_state(&fixture, &excluded),
+                        excluded_before,
+                        "an excluded Task receives neither a claim nor a mutation"
+                    );
+                    if contended {
+                        assert_eq!(
+                            retained_unclaimed_state(&fixture, &first),
+                            first_before,
+                            "a lost CAS cannot spend an attempt, quota, input, or notification"
+                        );
+                    }
+                    assert_eq!(fixture.store.sync_calls.load(Ordering::SeqCst), 0);
+                    fixture.store.forbid_sync.store(false, Ordering::SeqCst);
+                    drop(FinalTaskExecutionGuard::new(
+                        &fixture.runtime,
+                        "fair-owner",
+                        &handoff,
+                    ));
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn task_recovery_async_contended_wraparound_is_bounded_and_retryable() {
+    for resumed in [false, true] {
+        run(|caller| async move {
+            let fixture = Fixture::new();
+            let contended = fixture.seed("a-contended-wrap", resumed);
+            let excluded = fixture.seed("b-excluded-wrap", resumed);
+            let before = retained_unclaimed_state(&fixture, &contended);
+            fixture
+                .store
+                .refuse_claim_for
+                .lock()
+                .unwrap()
+                .insert(contended.task().base().task_id.clone());
+            let exclusions = BTreeSet::from([excluded.task().base().task_id.clone()]);
+            let mut cursor = Some(excluded.task().base().task_id.clone());
+            let scan = if resumed {
+                Step::InputScan
+            } else {
+                Step::InitialScan
+            };
+            assert!(
+                recover_scan(
+                    &fixture,
+                    &caller,
+                    resumed,
+                    "wrap-owner",
+                    &mut cursor,
+                    &exclusions,
+                )
+                .await
+                .expect("ordinary contention is not a backend failure")
+                .is_none()
+            );
+            assert_eq!(fixture.store.count(scan), 3);
+            assert_eq!(fixture.store.claim_attempts.lock().unwrap().len(), 1);
+            assert_eq!(cursor.as_ref(), Some(&excluded.task().base().task_id));
+            assert_eq!(retained_unclaimed_state(&fixture, &contended), before);
+            assert_eq!(fixture.store.inner.active_task_count(), 0);
+            fixture.store.refuse_claim_for.lock().unwrap().clear();
+            let handoff = recover_scan(
+                &fixture,
+                &caller,
+                resumed,
+                "wrap-owner",
+                &mut cursor,
+                &exclusions,
+            )
+            .await
+            .unwrap()
+            .expect("the next scan freshly accepts the unchanged candidate");
+            assert_handoff(&handoff, &contended, resumed);
+            drop(FinalTaskExecutionGuard::new(
+                &fixture.runtime,
+                "wrap-owner",
+                &handoff,
+            ));
+        });
+    }
+}
+
+#[test]
+fn task_recovery_async_contended_batch_keeps_cursor_beyond_scan_limit() {
+    for resumed in [false, true] {
+        run(|caller| async move {
+            let mut store = AsyncRecoveryStore::with_limits_and_capacity(
+                FinalTaskExecutionLimits::default(),
+                MAX_FINAL_TASK_RECOVERY_CAS_RETRIES + 1,
+            );
+            store.inner = store
+                .inner
+                .with_owner_capacity(
+                    MAX_FINAL_TASK_RECOVERY_CAS_RETRIES + 1,
+                    InMemoryFinalTaskStore::DEFAULT_MAX_PAYLOAD_BYTES,
+                )
+                .unwrap();
+            let fixture = Fixture::with_store(store);
+            for index in 0..MAX_FINAL_TASK_RECOVERY_CAS_RETRIES {
+                let candidate = fixture.seed(&format!("contended-{index:03}"), resumed);
+                fixture
+                    .store
+                    .refuse_claim_for
+                    .lock()
+                    .unwrap()
+                    .insert(candidate.task().base().task_id.clone());
+            }
+            let available = fixture.seed("z-available-after-batch", resumed);
+            let mut runner = fixture
+                .runtime
+                .install_task_service(1, Arc::new(PendingSupervisor::new()))
+                .unwrap();
+            let mut cursor = None;
+            let exclusions = BTreeSet::new();
+            assert!(
+                recover_scan(
+                    &fixture,
+                    &caller,
+                    resumed,
+                    "batch-owner",
+                    &mut cursor,
+                    &exclusions,
+                )
+                .await
+                .expect("a full contended batch preserves the running service")
+                .is_none()
+            );
+            assert_eq!(
+                fixture.store.claim_attempts.lock().unwrap().len(),
+                MAX_FINAL_TASK_RECOVERY_CAS_RETRIES
+            );
+            assert_eq!(fixture.store.claimed.load(Ordering::SeqCst), 0);
+            assert!(
+                runner.receiver.try_recv().is_err(),
+                "an all-contended batch must wait for periodic recovery instead of signaling itself"
+            );
+            let handoff = recover_scan(
+                &fixture,
+                &caller,
+                resumed,
+                "batch-owner",
+                &mut cursor,
+                &exclusions,
+            )
+            .await
+            .unwrap()
+            .expect("the next bounded batch must continue after prior contenders");
+            assert_handoff(&handoff, &available, resumed);
+            assert_eq!(
+                fixture.store.claim_attempts.lock().unwrap().len(),
+                MAX_FINAL_TASK_RECOVERY_CAS_RETRIES + 1
+            );
+            drop(FinalTaskExecutionGuard::new(
+                &fixture.runtime,
+                "batch-owner",
+                &handoff,
+            ));
+        });
     }
 }
 
@@ -1456,6 +1727,66 @@ impl ApplicationTaskSupervisor for PendingSupervisor {
                 "released active recovery test task",
             ))
         })
+    }
+}
+
+#[test]
+fn task_recovery_async_claim_contention_keeps_service_and_siblings_live() {
+    for resumed in [false, true] {
+        run(|caller| async move {
+            let host = Cx::current().unwrap();
+            let fixture = Fixture::new();
+            let contended = fixture.seed("a-contended-service", resumed);
+            let available = fixture.seed("b-available-service", resumed);
+            let before = retained_unclaimed_state(&fixture, &contended);
+            fixture
+                .store
+                .refuse_claim_for
+                .lock()
+                .unwrap()
+                .insert(contended.task().base().task_id.clone());
+            let supervisor = Arc::new(PendingSupervisor::new());
+            let mut runner = fixture
+                .runtime
+                .install_task_service(2, supervisor.clone())
+                .unwrap()
+                .with_max_concurrent_handoffs(2)
+                .unwrap();
+            let mut service = Box::pin(runner.run_service(&caller));
+            drive_until(&host, service.as_mut(), || {
+                supervisor.progressed.load(Ordering::SeqCst) == 1
+                    && fixture.store.claim_attempts.lock().unwrap().len() >= 3
+            })
+            .await;
+            assert!(fixture.runtime.is_task_service_ready());
+            assert_eq!(supervisor.active.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                supervisor.started.lock().unwrap().as_slice(),
+                &[available.task().base().task_id.clone()]
+            );
+            assert_eq!(retained_unclaimed_state(&fixture, &contended), before);
+            fixture.store.refuse_claim_for.lock().unwrap().clear();
+            fixture
+                .runtime
+                .signal_task_service(contended.task().base().task_id.clone());
+            drive_until(&host, service.as_mut(), || {
+                supervisor.progressed.load(Ordering::SeqCst) == 2
+            })
+            .await;
+            assert_eq!(supervisor.active.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                supervisor.started.lock().unwrap().as_slice(),
+                &[
+                    available.task().base().task_id.clone(),
+                    contended.task().base().task_id.clone(),
+                ]
+            );
+            caller.cancel_with(asupersync::types::CancelKind::User, None);
+            service.await.unwrap();
+            assert!(!fixture.runtime.is_task_service_ready());
+            assert_eq!(supervisor.active.load(Ordering::SeqCst), 0);
+            assert_eq!(fixture.store.inner.active_task_count(), 0);
+        });
     }
 }
 

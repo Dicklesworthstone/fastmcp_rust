@@ -765,8 +765,8 @@ impl FinalTaskRuntime {
         excluded_task_ids: &BTreeSet<FinalTaskId>,
         kind: FinalTaskRecoveryKind,
     ) -> McpResult<Option<FinalTaskSupervisorHandoff>> {
-        let mut skipped = BTreeSet::new();
-        let mut lost_comparisons = 0;
+        let mut visited = BTreeSet::new();
+        let mut expired_work = false;
         let mut work_steps = 0;
         for _ in 0..MAX_FINAL_TASK_RECOVERY_CAS_RETRIES + excluded_task_ids.len() {
             final_task_service_caller(cx)?;
@@ -783,10 +783,14 @@ impl FinalTaskRuntime {
             };
             let candidate = self.validate_loaded_task_snapshot(candidate, None)?;
             let task_id = candidate.task().base().task_id.clone();
+            // A claim may lose its CAS while the same Task remains eligible.
+            // Visit each ID at most once in this bounded pass, including when
+            // the backend wraps its cursor. Contention is not a service error
+            // and cannot spend every retry on one low-sort-key candidate.
+            if !visited.insert(task_id.clone()) {
+                return Ok(None);
+            }
             if excluded_task_ids.contains(&task_id) {
-                if !skipped.insert(task_id.clone()) {
-                    return Ok(None);
-                }
                 *recovery_cursor = Some(task_id);
                 continue;
             }
@@ -797,6 +801,7 @@ impl FinalTaskRuntime {
                 .is_some()
             {
                 *recovery_cursor = Some(task_id);
+                expired_work = true;
                 if work_steps == MAX_FINAL_TASK_RECOVERY_CAS_RETRIES {
                     break;
                 }
@@ -813,20 +818,20 @@ impl FinalTaskRuntime {
             {
                 return Ok(Some(handoff));
             }
-            lost_comparisons += 1;
+            *recovery_cursor = Some(task_id);
             if work_steps == MAX_FINAL_TASK_RECOVERY_CAS_RETRIES {
                 break;
             }
         }
-        if lost_comparisons < MAX_FINAL_TASK_RECOVERY_CAS_RETRIES {
-            if let Some(task_id) = recovery_cursor.as_ref() {
-                self.signal_task_service(task_id.clone());
-            }
-            return Ok(None);
+        if expired_work
+            && let Some(task_id) = recovery_cursor.as_ref()
+        {
+            self.signal_task_service(task_id.clone());
         }
-        Err(McpError::internal_error(
-            "Task recovery exceeded bounded lost-CAS retries",
-        ))
+        // Keep the cursor even when every candidate lost its comparison. The
+        // ordinary recovery timer resumes after this batch without failing
+        // live siblings or hot-looping a self-wakeup under contention.
+        Ok(None)
     }
 
     pub(super) fn take_initial_work_with_cx<'a>(
