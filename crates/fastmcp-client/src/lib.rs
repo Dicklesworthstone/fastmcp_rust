@@ -8762,6 +8762,14 @@ where
     where
         IO: Send + 'static,
     {
+        if !matches!(
+            method,
+            "tools/list" | "resources/list" | "resources/templates/list" | "prompts/list"
+        ) {
+            return Err(McpError::invalid_params(
+                "WebSocket catalog pages require a catalog list method",
+            ));
+        }
         self.request_core_verb(cx, method, parameters).await
     }
 
@@ -13363,28 +13371,27 @@ where
                     "WebSocket modern raw request method has the wrong direction or envelope",
                 ));
             }
+        } else {
+            let method_definition = legacy_2024_11_05_method(method).ok_or_else(|| {
+                McpError::invalid_params(
+                    "WebSocket raw request method is not admitted by MCP 2024-11-05",
+                )
+            })?;
+            if !matches!(
+                method_definition.direction,
+                Legacy2024Direction::ClientToServer | Legacy2024Direction::Bidirectional
+            ) || method_definition.envelope != Legacy2024EnvelopeKind::Request
+            {
+                return Err(McpError::invalid_params(
+                    "WebSocket raw request method has the wrong direction or envelope in MCP 2024-11-05",
+                ));
+            }
         }
-        #[cfg(feature = "legacy-2024-11-05")]
-        let request = CoreRequest::decode(era, method, params).map_err(|_| {
-            McpError::invalid_params(
-                "WebSocket raw request is not admitted by the negotiated protocol era",
-            )
-        })?;
-        #[cfg(not(feature = "legacy-2024-11-05"))]
         CoreRequest::decode(era, method, params).map_err(|_| {
             McpError::invalid_params(
                 "WebSocket raw request is not admitted by the negotiated protocol era",
             )
         })?;
-        #[cfg(feature = "legacy-2024-11-05")]
-        if matches!(
-            request,
-            CoreRequest::Legacy(LegacyCoreRequest::SamplingCreateMessage(_))
-        ) {
-            return Err(McpError::invalid_params(
-                "WebSocket raw request method is server-to-client in MCP 2024-11-05",
-            ));
-        }
         Ok(())
     }
 
@@ -39378,6 +39385,278 @@ exec sleep 2
     #[test]
     fn clt_01_websocket_all_catalogs_preserve_exact_legacy_pages_and_request_shapes() {
         websocket_catalogs_preserve_pages_probe(true);
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    fn websocket_catalog_page_method_admission_probe(legacy: bool) {
+        run_test(|| async {
+            let cx = Cx::current().expect("test runtime installs caller context");
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) =
+                    websocket_catalog_test_fixture(&cx, legacy).await;
+                let parameters = serde_json::json!({
+                    "cursor": " opaque cursor ",
+                    "includeTags": ["visible"],
+                    "excludeTags": ["hidden"]
+                });
+                let methods = [
+                    "tools/list",
+                    "resources/list",
+                    "resources/templates/list",
+                    "prompts/list",
+                ];
+                for (index, method) in methods.into_iter().enumerate() {
+                    let result = websocket_catalog_test_result(
+                        method,
+                        Some("admitted-entry"),
+                        None,
+                        "private",
+                        legacy,
+                    );
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{result}}}",
+                            index + 2
+                        ),
+                    )
+                    .await;
+                    let page = client
+                        .list_catalog_page(&cx, method, parameters.clone())
+                        .await
+                        .expect("each catalog method remains available");
+                    assert_eq!(catalog_page(method, &page).unwrap().0, 1);
+                    assert_eq!(
+                        page.era(),
+                        if legacy {
+                            ProtocolEra::Legacy2024
+                        } else {
+                            ProtocolEra::Modern2026
+                        }
+                    );
+                }
+                let next_id = client.next_id;
+                let cache_stats = client.final_result_cache_stats();
+                let last_page = client
+                    .last_final_cache_page
+                    .map(|page| (page.generation, page.scope, page.miss));
+                let sampling = serde_json::json!({"messages": [], "maxTokens": 8});
+                let initialize = serde_json::json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "catalog-client", "version": "7"}
+                });
+                if legacy {
+                    for (method, params) in [
+                        ("initialize", &initialize),
+                        ("sampling/createMessage", &sampling),
+                    ] {
+                        assert!(
+                            CoreRequest::decode(ProtocolEra::Legacy2024, method, Some(params))
+                                .is_ok(),
+                            "{method} must differ from an admitted request by its role, not its shape"
+                        );
+                    }
+                }
+                for (method, params) in [
+                    ("initialize", initialize),
+                    ("sampling/createMessage", sampling),
+                    ("roots/list", serde_json::json!({})),
+                    ("server/discover", serde_json::json!({})),
+                    ("ping", serde_json::json!({})),
+                    (
+                        "tools/call",
+                        serde_json::json!({"name": "not-a-catalog", "arguments": {}}),
+                    ),
+                    (
+                        "resources/read",
+                        serde_json::json!({"uri": "file:///not-a-catalog"}),
+                    ),
+                    ("prompts/get", serde_json::json!({"name": "not-a-catalog"})),
+                    ("notifications/initialized", serde_json::json!({})),
+                    ("example/private", serde_json::json!({})),
+                ] {
+                    let error = client
+                        .list_catalog_page(&cx, method, params)
+                        .await
+                        .expect_err("catalog pages cannot send non-catalog methods");
+                    assert_eq!(error.code, McpErrorCode::InvalidParams, "{method}");
+                    assert_eq!(client.next_id, next_id, "{method} allocated no ID");
+                    assert_eq!(client.final_result_cache_stats(), cache_stats, "{method}");
+                    assert_eq!(
+                        client
+                            .last_final_cache_page
+                            .map(|page| (page.generation, page.scope, page.miss)),
+                        last_page,
+                        "{method} left the last admitted page unchanged"
+                    );
+                    assert!(client.transient_request.is_none(), "{method}");
+                    assert!(client.retired_requests.is_empty(), "{method}");
+                    assert!(!client.closed, "{method}");
+                }
+                for method in methods {
+                    let error = client
+                        .list_catalog_page(&cx, method, serde_json::json!({"cursor": 7}))
+                        .await
+                        .expect_err("an allowed method still validates its parameters");
+                    assert_eq!(error.code, McpErrorCode::InvalidParams, "{method}");
+                    assert_eq!(client.next_id, next_id, "{method}");
+                    assert_eq!(client.final_result_cache_stats(), cache_stats, "{method}");
+                    assert!(client.transient_request.is_none(), "{method}");
+                    assert!(client.retired_requests.is_empty(), "{method}");
+                    assert!(!client.closed, "{method}");
+                }
+                let result = websocket_catalog_test_result(
+                    "tools/list",
+                    Some("after-rejection"),
+                    None,
+                    "private",
+                    legacy,
+                );
+                write_server_text_frame(
+                    &mut peer_io,
+                    &format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{next_id},\"result\":{result}}}"
+                    ),
+                )
+                .await;
+                assert!(
+                    client
+                        .list_catalog_page(&cx, "tools/list", parameters)
+                        .await
+                        .expect("the same connection is reusable after every rejection")
+                        .encode()
+                        .unwrap()
+                        .contains("after-rejection")
+                );
+                assert_eq!(client.next_id, next_id + 1);
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                receive_websocket_catalog_test_handshake(&mut peer, &cx, legacy).await;
+                for (index, method) in methods.into_iter().chain(["tools/list"]).enumerate() {
+                    assert_websocket_catalog_test_request(
+                        &mut peer,
+                        &cx,
+                        method,
+                        index as i64 + 2,
+                        Some(" opaque cursor "),
+                        legacy,
+                    )
+                    .await;
+                }
+                client.close(&cx).await.expect("close the reusable client");
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            })
+            .await
+            .expect("catalog admission and reuse finish before the watchdog");
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_modern_catalog_page_rejects_non_catalog_methods_before_contact() {
+        websocket_catalog_page_method_admission_probe(false);
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_catalog_page_rejects_non_catalog_methods_before_contact() {
+        websocket_catalog_page_method_admission_probe(true);
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_raw_request_admission_preserves_connection_and_request_ids() {
+        run_test(|| async {
+            let cx = Cx::current().expect("test runtime installs caller context");
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) = websocket_catalog_test_fixture(&cx, true).await;
+                let next_id = client.next_id;
+                let cache_stats = client.final_result_cache_stats();
+                for (method, params) in [
+                    (
+                        "initialize",
+                        serde_json::json!({
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "clientInfo": {"name": "catalog-client", "version": "7"}
+                        }),
+                    ),
+                    (
+                        "sampling/createMessage",
+                        serde_json::json!({"messages": [], "maxTokens": 8}),
+                    ),
+                    ("roots/list", serde_json::json!({})),
+                    ("notifications/initialized", serde_json::json!({})),
+                    (
+                        "notifications/cancelled",
+                        serde_json::json!({"requestId": 1, "reason": "not a request"}),
+                    ),
+                    (
+                        "notifications/progress",
+                        serde_json::json!({"progressToken": 1, "progress": 1}),
+                    ),
+                    ("notifications/roots/list_changed", serde_json::json!({})),
+                    ("server/discover", serde_json::json!({})),
+                    ("subscriptions/listen", serde_json::json!({})),
+                    (
+                        "elicitation/create",
+                        serde_json::json!({
+                            "message": "not a legacy method",
+                            "requestedSchema": {"type": "object", "properties": {}}
+                        }),
+                    ),
+                ] {
+                    let error = client
+                        .request_with_raw_result(&cx, method, Some(params))
+                        .await
+                        .expect_err("the negotiated client role rejects this core method");
+                    assert_eq!(error.code, McpErrorCode::InvalidParams, "{method}");
+                    assert_eq!(client.next_id, next_id, "{method} allocated no ID");
+                    assert_eq!(client.final_result_cache_stats(), cache_stats, "{method}");
+                    assert!(client.transient_request.is_none(), "{method}");
+                    assert!(client.retired_requests.is_empty(), "{method}");
+                    assert!(client.legacy_server_notifications.is_empty(), "{method}");
+                    assert!(!client.closed, "{method}");
+                }
+                for (index, (method, result)) in [
+                    ("ping", serde_json::json!({})),
+                    ("tools/list", serde_json::json!({"tools": []})),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let id = next_id + index as u64;
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}"),
+                    )
+                    .await;
+                    let received = client
+                        .request_with_raw_result(&cx, method, Some(serde_json::json!({})))
+                        .await
+                        .expect("admitted exact-2024 requests remain usable");
+                    assert!(received.response.error.is_none());
+                    assert_eq!(received.response.result, Some(result));
+                }
+                assert_eq!(client.next_id, next_id + 2);
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                receive_websocket_catalog_test_handshake(&mut peer, &cx, true).await;
+                for (index, method) in ["ping", "tools/list"].into_iter().enumerate() {
+                    let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                        panic!("only the two admitted requests reach the peer");
+                    };
+                    assert_eq!(request.method, method);
+                    assert!(request.id.unwrap().correlates_with(&RequestId::Number(
+                        (next_id + index as u64) as i64
+                    )));
+                    assert_eq!(request.params, Some(serde_json::json!({})));
+                }
+                client.close(&cx).await.expect("close the reusable legacy client");
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            })
+            .await
+            .expect("legacy raw admission and reuse finish before the watchdog");
+        });
     }
 
     #[cfg(feature = "websocket-experimental")]
