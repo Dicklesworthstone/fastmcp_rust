@@ -3383,6 +3383,74 @@ fn prompt_with_context_schema_excludes_ctx() {
 
 // --- Async prompt ---
 
+#[derive(Debug)]
+enum PromptLayout {
+    Wide,
+    Narrow,
+}
+
+impl std::str::FromStr for PromptLayout {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "wide" => Ok(Self::Wide),
+            "narrow" => Ok(Self::Narrow),
+            _ => Err(()),
+        }
+    }
+}
+
+#[prompt(defaults(count = 3, page = 2))]
+fn typed_prompt_arguments(
+    context: &McpContext,
+    arguments: u16,
+    ctx: Option<bool>,
+    count: u8,
+    page: Option<u8>,
+    layout: Option<PromptLayout>,
+) -> Vec<PromptMessage> {
+    vec![PromptMessage {
+        role: Role::User,
+        content: Content::Text {
+            text: format!(
+                "{} {arguments} {ctx:?} {count} {page:?} {layout:?}",
+                context.request_id()
+            ),
+        },
+    }]
+}
+
+#[test]
+fn typed_prompt_arguments_parse_supplied_values_and_default_only_absent_values() {
+    let handler = TypedPromptArgumentsPrompt;
+    let ctx = test_ctx();
+    let arguments = handler.definition().arguments;
+    assert_eq!(arguments.len(), 5);
+    assert!(arguments[0].required);
+    assert!(arguments[1..].iter().all(|arg| !arg.required));
+    let mut wire = HashMap::from([("arguments".to_owned(), "42".to_owned())]);
+    let result = handler.get(&ctx, wire.clone()).unwrap();
+    assert_eq!(expect_text(&result[0].content), "1 42 None 3 Some(2) None");
+    for (name, value) in [("ctx", "true"), ("count", "5"), ("page", "7"), ("layout", "narrow")] {
+        wire.insert(name.to_owned(), value.to_owned());
+    }
+    let result = handler.get(&ctx, wire.clone()).unwrap();
+    assert_eq!(
+        expect_text(&result[0].content),
+        "1 42 Some(true) 5 Some(7) Some(Narrow)"
+    );
+    for name in ["arguments", "ctx", "count", "page", "layout"] {
+        let mut malformed = wire.clone();
+        malformed.insert(name.to_owned(), "private-invalid-input".to_owned());
+        let error = handler.get(&ctx, malformed).unwrap_err();
+        assert_eq!(error.code, fastmcp_rust::McpErrorCode::InvalidParams);
+        assert_eq!(error.message, format!("invalid prompt argument: {name}"));
+    }
+    let error = handler.get(&ctx, HashMap::new()).unwrap_err();
+    assert_eq!(error.code, fastmcp_rust::McpErrorCode::InvalidParams);
+}
+
 /// An async prompt.
 #[prompt]
 async fn async_prompt(text: String) -> Vec<PromptMessage> {
