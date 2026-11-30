@@ -921,6 +921,17 @@ mod acknowledged_input_custody {
         }
     }
 
+    impl crate::task_wait::cancellation::TaskCancellationTransport for UpdateBoundary {
+        async fn cancel(
+            &mut self,
+            _cx: &Cx,
+            _cancellation: &McpRequestCancellation,
+            _task_id: FinalTaskId,
+        ) -> McpResult<()> {
+            panic!("local observation cancellation must not cancel a remote Task");
+        }
+    }
+
     fn check(acknowledged: bool) {
         let runtime = RuntimeBuilder::current_thread()
             .blocking_threads(0, 0)

@@ -63,7 +63,8 @@ mod task_wait;
 pub use task_wait::FinalTaskStreamWatch;
 #[cfg(feature = "tasks")]
 pub use task_wait::{
-    FinalTaskDrivePolicy, FinalTaskDriver, FinalTaskWaitOutcome, FinalTaskWaitPolicy,
+    FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
+    FinalTaskDriver, FinalTaskWaitOutcome, FinalTaskWaitPolicy,
 };
 pub mod http_auth;
 #[cfg_attr(

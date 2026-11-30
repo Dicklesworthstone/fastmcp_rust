@@ -3,7 +3,13 @@
 //! Waiting only reads Tasks. Explicit input submission, reconciliation and
 //! opt-in automatic driving share caller-owned request and callback machinery.
 //! Reusable drivers retain input custody and never replay uncertain work.
-//! Remote cancellation, reconnects and persistence remain application actions.
+//! Remote cancellation is an explicit driver request, separate from stopping
+//! local observation. Reconnects and persistence remain application actions.
+
+mod cancellation;
+
+pub use cancellation::{FinalTaskCancellationHandle, FinalTaskCancellationState};
+use cancellation::{drive_task, drive_task_watching};
 
 use std::future::Future;
 use std::task::Poll;
@@ -103,6 +109,13 @@ pub enum FinalTaskWaitOutcome {
     PollLimitReached,
     /// Local observation was cancelled. This says nothing about remote work.
     ObservationCancelled,
+    /// One explicit remote cancellation was acknowledged. Automatic driving
+    /// stopped; the retained snapshot is not changed to terminal `cancelled`.
+    CancellationRequested,
+    /// A cancellation attempt may have reached the peer but no acknowledgement
+    /// was retained. Automatic driving stopped and never repeats that attempt.
+    /// Use the retained handle for explicit, read-only reconciliation.
+    CancellationUnconfirmed,
     /// The caller's effective context supplied no usable timer driver.
     TimerUnavailable,
 }
@@ -218,6 +231,10 @@ impl FinalTaskDrivePolicy {
 /// installed roots, sampling and elicitation callbacks, followed by updates
 /// and authoritative reads until completion or a local bound. No worker,
 /// runtime, reconnect, Task creation or remote cancellation is implicit.
+/// A [`FinalTaskCancellationHandle`] obtained before driving can explicitly
+/// request remote cancellation while this owner holds the client. Its signal
+/// wakes polling or a parked subscription; local request cancellation remains
+/// separate and never sends `tasks/cancel`.
 ///
 /// This owner is deliberately not `Clone`. Acknowledged input fingerprints
 /// survive repeated snapshots and subsequent drive calls; the same key cannot
@@ -235,6 +252,7 @@ pub struct FinalTaskDriver {
     handle: FinalTaskHandle,
     policy: FinalTaskDrivePolicy,
     inputs: DriverState,
+    remote_cancellation: FinalTaskCancellationHandle,
     input_resolution_interrupted: bool,
     // A listen gap, changed freshness hint or acknowledged update must not
     // authorize another callback before an authoritative read, even if this
@@ -255,6 +273,15 @@ impl FinalTaskDriver {
         self.handle.task_id()
     }
 
+    /// Returns an independent signal for this driver's single remote cancellation
+    /// attempt. Merely obtaining or dropping the handle has no network effect.
+    /// [`FinalTaskCancellationHandle::request`] is acted on only while driving,
+    /// under that invocation's original caller, deadline and Task retention.
+    #[must_use]
+    pub fn cancellation_handle(&self) -> FinalTaskCancellationHandle {
+        self.remote_cancellation.clone()
+    }
+
     /// True means automatic input custody was interrupted and cannot be retried
     /// safely. A read-only cancellation between input batches does not set it.
     #[must_use]
@@ -264,7 +291,9 @@ impl FinalTaskDriver {
 
     /// Explicitly hands the retained Task back to manual control. This consumes
     /// the automatic owner and discards its input fingerprints and interruption
-    /// latch. Creating another driver is a new disclosure decision: reconcile
+    /// latch. It also detaches the old remote-cancellation signal; a pending or
+    /// uncertain cancellation is never replayed by the returned handle.
+    /// Creating another driver is a new disclosure decision: reconcile
     /// uncertain Host and peer effects first; a new owner cannot deduplicate
     /// the old owner's input keys.
     #[must_use]
@@ -273,8 +302,9 @@ impl FinalTaskDriver {
     }
 
     /// Drives over the native HTTP client's existing connection and allocator.
-    /// The original invocation deadline covers callbacks, update ACKs and all
-    /// subsequent reads. A new invocation starts a new local observation budget
+    /// The original invocation deadline covers callbacks, update ACKs, all
+    /// subsequent reads and any explicit remote cancellation. A new invocation
+    /// starts a new local observation budget
     /// while preserving this owner's input ledger and interruption latch.
     /// Update/key/byte exhaustion and changed descriptors return sanitized
     /// request errors; local wait bounds return [`FinalTaskWaitOutcome`].
@@ -401,8 +431,9 @@ impl FinalTaskDriver {
     /// over from a stream wait. Notifications can deliver input and completion
     /// before that poll, under the same reconciliation, input-custody and
     /// bounded fallback policy as [`Self::drive_watching`]. This does not open
-    /// another Task listener when one is already live, reconnect, or cancel the
-    /// remote Task. Clean observation cancellation and drop retire the exact
+    /// another Task listener when one is already live or reconnect. Remote Task
+    /// cancellation requires an explicit request through
+    /// [`Self::cancellation_handle`]. Local observation cancellation and drop retire the exact
     /// listen owner. An uncertain interrupted write still follows the existing
     /// connection-failure rules because its frame cannot safely be replayed.
     #[cfg(feature = "websocket-experimental")]
@@ -495,6 +526,7 @@ impl FinalTaskHandle {
             handle: self,
             policy,
             inputs: DriverState::default(),
+            remote_cancellation: FinalTaskCancellationHandle::new(),
             input_resolution_interrupted: false,
             reconcile_before_input: false,
         }
@@ -2676,24 +2708,20 @@ async fn next_drive_watch_step<T: TaskDriveWatchTransport>(
     .await
 }
 
-async fn drive_task_watching<T: TaskDriveWatchTransport>(
+async fn drive_task_watching_inner<T: TaskDriveWatchTransport>(
     driver: &mut FinalTaskDriver,
     cx: &Cx,
     client: &mut T,
     cancellation: &McpRequestCancellation,
     options: T::Options,
+    budget: &mut WaitBudget,
 ) -> Result<FinalTaskWaitOutcome, T::Error> {
     if let Some(outcome) = ready_outcome(driver.task())
         && outcome != FinalTaskWaitOutcome::InputRequired
     {
         return Ok(outcome);
     }
-    let caller = with_caller(cx, || {
-        Cx::current().expect("Task drive caller is installed")
-    });
-    let cx = &caller;
     let policy = driver.policy;
-    let mut budget = WaitBudget::new(cx, policy.wait.timeout, driver.task())?;
     if let Some(outcome) = budget.stop(cx, cancellation) {
         return Ok(outcome);
     }
@@ -2750,7 +2778,7 @@ async fn drive_task_watching<T: TaskDriveWatchTransport>(
             cx,
             watch.client,
             cancellation,
-            &budget,
+            budget,
             &mut updates,
         )
         .await?
@@ -2764,7 +2792,7 @@ async fn drive_task_watching<T: TaskDriveWatchTransport>(
             .guard(
                 cx,
                 cancellation,
-                next_drive_watch_step(&mut watch, cx, cancellation, &schedule, &budget),
+                next_drive_watch_step(&mut watch, cx, cancellation, &schedule, budget),
             )
             .await
         {
@@ -2871,11 +2899,12 @@ async fn drive_task_watching<T: TaskDriveWatchTransport>(
     }
 }
 
-async fn drive_task<T: TaskInputTransport>(
+async fn drive_task_inner<T: TaskInputTransport>(
     driver: &mut FinalTaskDriver,
     cx: &Cx,
     client: &mut T,
     cancellation: &McpRequestCancellation,
+    budget: &mut WaitBudget,
 ) -> Result<FinalTaskWaitOutcome, T::Error> {
     // Already delivered results remain inspectable even after local expiry.
     if let Some(outcome) = ready_outcome(driver.task())
@@ -2883,12 +2912,7 @@ async fn drive_task<T: TaskInputTransport>(
     {
         return Ok(outcome);
     }
-    let caller = with_caller(cx, || {
-        Cx::current().expect("Task drive caller is installed")
-    });
-    let cx = &caller;
     let policy = driver.policy;
-    let mut budget = WaitBudget::new(cx, policy.wait.timeout, driver.task())?;
     if let Some(outcome) = budget.stop(cx, cancellation) {
         return Ok(outcome);
     }
@@ -2909,7 +2933,7 @@ async fn drive_task<T: TaskInputTransport>(
             return Ok(outcome);
         }
         if let Some(outcome) =
-            resolve_driver_inputs(driver, cx, client, cancellation, &budget, &mut updates).await?
+            resolve_driver_inputs(driver, cx, client, cancellation, budget, &mut updates).await?
         {
             return Ok(outcome);
         }

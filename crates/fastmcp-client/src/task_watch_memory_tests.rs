@@ -1870,3 +1870,6 @@ fn created_task_clones_share_the_first_selected_client() {
         finish(&cx, &mut other, other_peer, vec![], 3).await;
     });
 }
+
+#[path = "task_wait/cancellation/memory_tests.rs"]
+mod cancellation_tests;

@@ -169,6 +169,17 @@ mod opening_handoff {
         }
     }
 
+    impl crate::task_wait::cancellation::TaskCancellationTransport for CancellingOpen {
+        async fn cancel(
+            &mut self,
+            _cx: &Cx,
+            _cancellation: &McpRequestCancellation,
+            _task_id: FinalTaskId,
+        ) -> McpResult<()> {
+            panic!("local observation cancellation must not cancel a remote Task");
+        }
+    }
+
     impl TaskDriveWatchTransport for CancellingOpen {
         type Listener = RequestId;
         type Options = ();

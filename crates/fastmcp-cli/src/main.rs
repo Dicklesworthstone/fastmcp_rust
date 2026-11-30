@@ -7790,6 +7790,14 @@ fn finish_operation_task_wait(
         FinalTaskWaitOutcome::ObservationCancelled => {
             Err(fastmcp_core::McpError::request_cancelled())
         }
+        FinalTaskWaitOutcome::CancellationRequested => Err(fastmcp_core::McpError::new(
+            fastmcp_core::McpErrorCode::RequestCancelled,
+            "task cancellation was acknowledged; automatic observation stopped with the latest admitted snapshot; remote terminal state is unknown",
+        )),
+        FinalTaskWaitOutcome::CancellationUnconfirmed => Err(fastmcp_core::McpError::new(
+            fastmcp_core::McpErrorCode::RequestCancelled,
+            "task cancellation delivery is unknown; automatic work stopped with the latest admitted snapshot; reconcile manually with tasks get; no action was retried",
+        )),
         FinalTaskWaitOutcome::TimerUnavailable => Err(fastmcp_core::McpError::internal_error(
             "task observation requires the caller's timer driver; no action was retried",
         )),

@@ -3548,3 +3548,6 @@ fn public_http_tasks_mrtr_cancellation_and_drop_close_pending_body_without_repla
     }
 }
 
+
+#[path = "task_wait/cancellation/http_tests.rs"]
+mod cancellation_tests;

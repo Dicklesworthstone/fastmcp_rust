@@ -324,7 +324,8 @@ pub mod client {
     };
     #[cfg(feature = "tasks")]
     pub use crate::{
-        FinalTask, FinalTaskDrivePolicy, FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
+        FinalTask, FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
+        FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
         FinalTaskStatusNotification, FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch,
         FinalTaskWatchEvent, FinalToolCallOutcome, FinalUpdateTaskResult,
         StdioTaskSubscriptionEvent,
@@ -1198,7 +1199,8 @@ pub use fastmcp_client::WebSocketTaskSubscriptionOwner;
 pub use fastmcp_client::FinalTaskStreamWatch;
 #[cfg(feature = "tasks")]
 pub use fastmcp_client::{
-    FinalTask, FinalTaskDrivePolicy, FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
+    FinalTask, FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
+    FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
     FinalTaskStatusNotification, FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch,
     FinalTaskWatchEvent, FinalToolCallOutcome, FinalUpdateTaskResult, StdioTaskSubscriptionEvent,
 };
@@ -1341,7 +1343,8 @@ pub mod auto {
     pub use fastmcp_client::McpAppsServerTaskPolicy;
     #[cfg(feature = "tasks")]
     pub use fastmcp_client::{
-        FinalTask, FinalTaskDrivePolicy, FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
+        FinalTask, FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
+        FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
         FinalTaskStatusNotification, FinalTaskWaitOutcome, FinalTaskWaitPolicy,
         FinalToolCallOutcome, FinalUpdateTaskResult,
     };
@@ -3757,7 +3760,8 @@ pub mod modern {
     pub use fastmcp_client::FinalTaskStreamWatch;
     #[cfg(feature = "tasks")]
     pub use fastmcp_client::{
-        FinalTask, FinalTaskDrivePolicy, FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
+        FinalTask, FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
+        FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
         FinalTaskStatusNotification, FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch,
         FinalTaskWatchEvent, FinalToolCallOutcome, FinalUpdateTaskResult,
     };
@@ -15026,7 +15030,10 @@ pub mod prelude {
         ProxyUpstreamBindingRegistry,
     };
     #[cfg(feature = "tasks")]
-    pub use crate::{FinalTaskDrivePolicy, FinalTaskDriver, FinalTaskStreamWatch};
+    pub use crate::{
+        FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
+        FinalTaskDriver, FinalTaskStreamWatch,
+    };
     #[cfg(feature = "apps")]
     pub use crate::{
         MAX_MCP_APPS_CSP_DOMAIN_BYTES, MAX_MCP_APPS_CSP_DOMAINS_PER_DIRECTIVE,
