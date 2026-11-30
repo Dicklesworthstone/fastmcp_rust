@@ -5917,6 +5917,9 @@ pub struct LegacySseConnection {
     reverse_request_handlers: ReverseRequestHandlers,
     cancelled_response_ids: VecDeque<RequestId>,
     persistent_receiver: Option<Arc<LegacySsePersistentReceiver>>,
+    /// Retains a staged generation until guarded initialization publishes it.
+    /// Failed or dropped initialization stops it; the next attempt joins it.
+    pending_reconnect_receiver: Option<Arc<LegacySsePersistentReceiver>>,
     request_timeout_policy: RequestTimeoutPolicy,
     client_extension_runtime: Option<Arc<ClientExtensionRuntime>>,
 }
@@ -5936,6 +5939,42 @@ pub enum ClientHttpConnection {
     /// Exact MCP 2024-11-05 SSE plus message POST transport.
     #[cfg(feature = "legacy-2024-11-05")]
     LegacySse(LegacySseConnection),
+}
+
+/// A staged ready-client generation whose receive owner is also retained by
+/// the previous connection until the guarded handshake commits.
+#[cfg(feature = "legacy-2024-11-05")]
+pub(crate) struct LegacyHttpReconnectCandidate {
+    connection: Option<ClientHttpConnection>,
+}
+
+#[cfg(feature = "legacy-2024-11-05")]
+impl LegacyHttpReconnectCandidate {
+    pub(crate) fn connection_mut(&mut self) -> &mut ClientHttpConnection {
+        self.connection
+            .as_mut()
+            .expect("an unpublished reconnect candidate owns its connection")
+    }
+
+    pub(crate) fn into_connection(mut self) -> ClientHttpConnection {
+        self.connection
+            .take()
+            .expect("a reconnect candidate can be published only once")
+    }
+}
+
+#[cfg(feature = "legacy-2024-11-05")]
+impl Drop for LegacyHttpReconnectCandidate {
+    fn drop(&mut self) {
+        if let Some(ClientHttpConnection::LegacySse(connection)) = self.connection.as_ref()
+            && let Some(receiver) = connection.persistent_receiver.as_ref()
+        {
+            // The old connection still owns this Arc and its task handles,
+            // so abort here even though dropping this candidate is not the
+            // last reference. A later retry must join it before another GET.
+            receiver.stop();
+        }
+    }
 }
 
 /// One response returned through `ClientHttpConnection::request`.
@@ -6405,6 +6444,9 @@ pub enum ClientHttpConnectionError {
     /// Exact-2024 callback handlers and client capabilities did not describe
     /// the same callable server-to-client surface before SSE ingress started.
     LegacyCallbackConfiguration(McpError),
+    /// Retiring a previous ready-client generation failed or exceeded its
+    /// shutdown bound. Its stopped receiver remains owned for another attempt.
+    LegacyReconnectCleanup(McpError),
     /// The ready legacy SSE reader has stopped, so it cannot accept another
     /// locally owned request.
     LegacyPersistentReceiverStopped,
@@ -6525,7 +6567,9 @@ impl fmt::Display for ClientHttpConnectionError {
             Self::LegacyReceiverNeedsRuntimeCx => formatter.write_str(
                 "the legacy SSE receiver needs a runtime-backed Cx; this context has no runtime to drive it",
             ),
-            Self::LegacyCallbackConfiguration(error) => error.fmt(formatter),
+            Self::LegacyCallbackConfiguration(error) | Self::LegacyReconnectCleanup(error) => {
+                error.fmt(formatter)
+            }
             Self::LegacyPersistentReceiverStopped => formatter
                 .write_str("ready legacy SSE receiver has stopped"),
             Self::LegacyPersistentReceiverFailed(error) => {
@@ -6624,7 +6668,9 @@ impl std::error::Error for ClientHttpConnectionError {
             | Self::MrtrRequiresModern
             | Self::FinalToolCallRequiresModern
             | Self::FinalTasksRequiresModern { .. } => None,
-            Self::LegacyCallbackConfiguration(error) => Some(error),
+            Self::LegacyCallbackConfiguration(error) | Self::LegacyReconnectCleanup(error) => {
+                Some(error)
+            }
             Self::FinalExtensionAdmission(error) => Some(error),
             Self::ResponseAdmission(error) => Some(error),
             Self::SubscriptionsListen(error) => Some(error),
@@ -6702,6 +6748,7 @@ impl ClientHttpConnection {
                     reverse_request_handlers: ReverseRequestHandlers::new(),
                     cancelled_response_ids: VecDeque::new(),
                     persistent_receiver: None,
+                    pending_reconnect_receiver: None,
                     request_timeout_policy: legacy_request_timeout_policy,
                     client_extension_runtime: legacy_client_extension_runtime,
                 }))
@@ -6918,6 +6965,114 @@ impl ClientHttpConnection {
             *request_timeout_policy,
         )?));
         Ok(())
+    }
+
+    /// Admits one explicit ready-client reconnect before its first await.
+    ///
+    /// Keep the stopped receiver installed: old retained receiver Arcs and
+    /// request handles must stay fenced, and a failed attempt must never fall
+    /// through to the raw POST path.
+    #[cfg(feature = "legacy-2024-11-05")]
+    pub(crate) fn begin_legacy_reconnect(
+        &mut self,
+        cx: &Cx,
+    ) -> Result<(), ClientHttpConnectionError> {
+        let Self::LegacySse(connection) = self else {
+            return Err(ClientHttpConnectionError::LegacyRequestOperationRequiresLegacy);
+        };
+        let _caller = legacy_receive_pump_caller(cx)?;
+        connection
+            .reverse_request_handlers
+            .validate_legacy_capabilities(&connection.client_capabilities)
+            .map_err(ClientHttpConnectionError::LegacyCallbackConfiguration)?;
+        let receiver = connection
+            .persistent_receiver
+            .as_ref()
+            .ok_or(ClientHttpConnectionError::LegacyPersistentReceiverUnavailable)?;
+        if connection.client.closed {
+            return Err(ClientHttpConnectionError::Legacy(
+                LegacySseHttpClientError::Closed,
+            ));
+        }
+        if connection.client.reconnect_attempts >= MAX_LEGACY_SSE_RECONNECT_ATTEMPTS {
+            return Err(ClientHttpConnectionError::Legacy(
+                LegacySseHttpClientError::ReconnectLimitExceeded {
+                    maximum_attempts: MAX_LEGACY_SSE_RECONNECT_ATTEMPTS,
+                },
+            ));
+        }
+
+        connection.client.reconnect_attempts += 1;
+        connection.negotiated_protocol_version = None;
+        connection.cancelled_response_ids.clear();
+        connection.client.notifications.clear();
+        receiver.stop();
+        if let Some(pending) = connection.pending_reconnect_receiver.as_ref() {
+            pending.stop();
+        }
+        Ok(())
+    }
+
+    /// Opens a candidate after the old generation has fully retired. The
+    /// caller owns initialization and publishes this candidate only after the
+    /// complete lifecycle succeeds; dropping it closes its new receive owner.
+    #[cfg(feature = "legacy-2024-11-05")]
+    pub(crate) async fn open_legacy_reconnect(
+        &mut self,
+        cx: &Cx,
+    ) -> Result<LegacyHttpReconnectCandidate, ClientHttpConnectionError> {
+        let Self::LegacySse(connection) = self else {
+            return Err(ClientHttpConnectionError::LegacyRequestOperationRequiresLegacy);
+        };
+        let receiver = connection
+            .persistent_receiver
+            .as_ref()
+            .ok_or(ClientHttpConnectionError::LegacyPersistentReceiverUnavailable)?;
+        receiver.retire_with_cx(cx).await?;
+        if let Some(pending) = connection.pending_reconnect_receiver.as_ref() {
+            pending.retire_with_cx(cx).await?;
+        }
+        connection.pending_reconnect_receiver = None;
+        let (stream, advertised_message_post_target) = open_legacy_sse_generation(
+            cx,
+            &connection.client.protocol_plan,
+            connection.client.lifetimes,
+        )
+        .await
+        .map_err(ClientHttpConnectionError::Legacy)?;
+        let mut candidate = Self::LegacySse(LegacySseConnection {
+            client: LegacySseHttpClient {
+                protocol_plan: connection.client.protocol_plan.clone(),
+                configured_message_post_target: connection
+                    .client
+                    .configured_message_post_target
+                    .clone(),
+                advertised_message_post_target,
+                post_client: connection.client.post_client.clone(),
+                stream: Some(stream),
+                notifications: VecDeque::new(),
+                stream_generation: connection.client.stream_generation + 1,
+                reconnect_attempts: connection.client.reconnect_attempts,
+                closed: false,
+                lifetimes: connection.client.lifetimes,
+            },
+            negotiated_protocol_version: None,
+            client_capabilities: connection.client_capabilities.clone(),
+            reverse_request_handlers: connection.reverse_request_handlers.clone(),
+            cancelled_response_ids: VecDeque::new(),
+            persistent_receiver: None,
+            pending_reconnect_receiver: None,
+            request_timeout_policy: connection.request_timeout_policy,
+            client_extension_runtime: connection.client_extension_runtime.clone(),
+        });
+        candidate.start_legacy_receive_pump(cx)?;
+        // There is no await between starting and retaining the candidate.
+        // Its guard stops it on every unsuccessful exit; this slot keeps
+        // the handles available for the next attempt's bounded retirement.
+        connection.pending_reconnect_receiver = candidate.legacy_persistent_receiver();
+        Ok(LegacyHttpReconnectCandidate {
+            connection: Some(candidate),
+        })
     }
 
     /// Returns the live exact-2024 SSE pump so a caller can start a request
@@ -12079,7 +12234,7 @@ fn legacy_sse_reverse_request_dispatch(
 #[cfg(feature = "legacy-2024-11-05")]
 pub struct LegacySsePersistentReceiver {
     state: Arc<std::sync::Mutex<LegacySsePersistentState>>,
-    task: asupersync::runtime::TaskHandle<()>,
+    task: std::sync::Mutex<Option<asupersync::runtime::TaskHandle<()>>>,
     /// Admission and the receive task must measure the guard on one clock.
     clock_cx: Cx,
     outbound: LegacySseHttpOutbound,
@@ -12361,12 +12516,95 @@ impl LegacySsePersistentReceiver {
         };
         Ok(Self {
             state,
-            task,
+            task: std::sync::Mutex::new(Some(task)),
             clock_cx: task_cx,
             outbound,
             request_timeout_policy,
             reverse_callbacks,
         })
+    }
+
+    /// Revoke every old POST before waking callbacks or response waiters.
+    /// This also fences independently retained receiver and request handles.
+    fn stop(&self) {
+        stop_legacy_persistent_state(&self.state, None);
+        self.reverse_callbacks.close();
+        if let Some(task) = self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            task.abort();
+        }
+    }
+
+    /// Observe both the reader and callback tasks retiring before a new
+    /// generation can contact the peer. Unfinished handles stay installed
+    /// across cancellation, timeout or a dropped reconnect future.
+    async fn retire_with_cx(&self, cx: &Cx) -> Result<(), ClientHttpConnectionError> {
+        self.stop();
+        let deadline = cx.now().saturating_add_nanos(
+            u64::try_from(crate::REVERSE_CALLBACK_SHUTDOWN_TIMEOUT.as_nanos())
+                .unwrap_or(u64::MAX),
+        );
+        loop {
+            cx.checkpoint().map_err(|_| {
+                ClientHttpConnectionError::Legacy(LegacySseHttpClientError::Cancelled)
+            })?;
+            // The reader may have admitted an immediate response just before
+            // its abort. Repeat callback cancellation until the reader has
+            // joined, then require the callback registry to be empty too.
+            self.reverse_callbacks.close();
+            let reader_finished = {
+                let mut slot = self
+                    .task
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match slot.as_mut() {
+                    None => true,
+                    Some(task) => match task.try_join() {
+                        Ok(None) => false,
+                        Ok(Some(())) | Err(asupersync::runtime::JoinError::Cancelled(_)) => {
+                            *slot = None;
+                            true
+                        }
+                        Err(
+                            asupersync::runtime::JoinError::Panicked(_)
+                            | asupersync::runtime::JoinError::PolledAfterCompletion,
+                        ) => {
+                            *slot = None;
+                            return Err(ClientHttpConnectionError::LegacyReconnectCleanup(
+                                McpError::internal_error(
+                                    "Legacy HTTP receive task failed during reconnect",
+                                ),
+                            ));
+                        }
+                    },
+                }
+            };
+            let callbacks = self
+                .reverse_callbacks
+                .reap_finished_tasks()
+                .map_err(ClientHttpConnectionError::LegacyReconnectCleanup)?;
+            if reader_finished && callbacks == 0 {
+                return Ok(());
+            }
+            let now = cx.now();
+            if now >= deadline {
+                return Err(ClientHttpConnectionError::LegacyReconnectCleanup(
+                    McpError::internal_error(
+                        "Legacy HTTP receive and callback tasks did not stop within the reconnect shutdown bound",
+                    ),
+                ));
+            }
+            let remaining = std::time::Duration::from_nanos(deadline.duration_since(now));
+            asupersync::time::sleep(
+                now,
+                remaining.min(crate::REVERSE_CALLBACK_POLL_SLICE),
+            )
+            .await;
+        }
     }
 
     fn take_notification(&self) -> Option<JsonRpcRequest> {
@@ -12561,9 +12799,7 @@ impl LegacySsePersistentReceiver {
 #[cfg(feature = "legacy-2024-11-05")]
 impl Drop for LegacySsePersistentReceiver {
     fn drop(&mut self) {
-        self.reverse_callbacks.close();
-        stop_legacy_persistent_state(&self.state, None);
-        self.task.abort();
+        self.stop();
     }
 }
 

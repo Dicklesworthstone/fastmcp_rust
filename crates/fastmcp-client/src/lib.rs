@@ -15911,7 +15911,8 @@ pub struct HttpClient {
     client_capabilities: ClientCapabilities,
     /// Peer identity admitted at connect. `None` only on a modern connection
     /// whose discovery result supplied identity in neither position, which the
-    /// 2026-07-28 schema permits. Exact 2024-11-05 always stores `Some`.
+    /// 2026-07-28 schema permits, or while a retired legacy connection awaits a
+    /// successful reconnect. Ready exact 2024-11-05 connections store `Some`.
     server_info: Option<ServerInfo>,
     #[cfg(feature = "legacy-2024-11-05")]
     legacy_server_capabilities: Option<ServerCapabilities>,
@@ -16926,42 +16927,14 @@ impl HttpClient {
                 }
                 #[cfg(feature = "legacy-2024-11-05")]
                 ProtocolEra::Legacy2024 => {
-                    let parameters = serde_json::to_value(InitializeParams {
-                        protocol_version: PROTOCOL_VERSION.to_owned(),
-                        capabilities: client_capabilities.clone(),
-                        client_info: client_info.clone(),
-                    })
-                    .map_err(|_| HttpClientError::LegacyInitializationInvalidResult)?;
-                    let response = connection
-                        .request(cx, "initialize", parameters, RequestId::Number(1))
-                        .await
-                        .map_err(HttpClientError::Connection)?;
-                    let ClientHttpResponse::Legacy(JsonRpcMessage::Response(response)) = response
-                    else {
-                        return Err(HttpClientError::LegacyInitializationInvalidResult);
-                    };
-                    if response.error.is_some() {
-                        return Err(HttpClientError::LegacyInitializationRejected);
-                    }
-                    let value = response
-                        .result
-                        .ok_or(HttpClientError::LegacyInitializationMissingResult)?;
-                    let initialization = serde_json::from_value::<InitializeResult>(value)
-                        .map_err(|_| HttpClientError::LegacyInitializationInvalidResult)?;
-                    if initialization.protocol_version != PROTOCOL_VERSION {
-                        return Err(
-                            HttpClientError::LegacyInitializationUnsupportedProtocolVersion {
-                                actual: initialization.protocol_version,
-                            },
-                        );
-                    }
-                    connection.record_legacy_negotiated_protocol_version(
-                        initialization.protocol_version.clone(),
-                    );
-                    connection
-                        .notify(cx, "notifications/initialized", None)
-                        .await
-                        .map_err(HttpClientError::Connection)?;
+                    let initialization = Self::initialize_legacy_connection(
+                        cx,
+                        &mut connection,
+                        &client_info,
+                        &client_capabilities,
+                        RequestId::Number(1),
+                    )
+                    .await?;
                     (
                         // Exact 2024-11-05 `initialize` requires `serverInfo`,
                         // so the legacy arm always yields an identity.
@@ -17008,6 +16981,134 @@ impl HttpClient {
             final_server_notifications: VecDeque::new(),
             final_progress_notifications: VecDeque::new(),
         })
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    async fn initialize_legacy_connection(
+        cx: &Cx,
+        connection: &mut ClientHttpConnection,
+        client_info: &ClientInfo,
+        client_capabilities: &ClientCapabilities,
+        request_id: RequestId,
+    ) -> Result<InitializeResult, HttpClientError> {
+        let parameters = serde_json::to_value(InitializeParams {
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            capabilities: client_capabilities.clone(),
+            client_info: client_info.clone(),
+        })
+        .map_err(|_| HttpClientError::LegacyInitializationInvalidResult)?;
+        let response = connection
+            .request(cx, "initialize", parameters, request_id)
+            .await
+            .map_err(HttpClientError::Connection)?;
+        let ClientHttpResponse::Legacy(JsonRpcMessage::Response(response)) = response else {
+            return Err(HttpClientError::LegacyInitializationInvalidResult);
+        };
+        if response.error.is_some() {
+            return Err(HttpClientError::LegacyInitializationRejected);
+        }
+        let value = response
+            .result
+            .ok_or(HttpClientError::LegacyInitializationMissingResult)?;
+        let initialization = serde_json::from_value::<InitializeResult>(value)
+            .map_err(|_| HttpClientError::LegacyInitializationInvalidResult)?;
+        if initialization.protocol_version != PROTOCOL_VERSION {
+            return Err(
+                HttpClientError::LegacyInitializationUnsupportedProtocolVersion {
+                    actual: initialization.protocol_version,
+                },
+            );
+        }
+        connection
+            .notify(cx, "notifications/initialized", None)
+            .await
+            .map_err(HttpClientError::Connection)?;
+        connection.record_legacy_negotiated_protocol_version(
+            initialization.protocol_version.clone(),
+        );
+        Ok(initialization)
+    }
+
+    /// Reconnects an already selected exact-2024 HTTP+SSE client.
+    ///
+    /// This is an explicit new session, with a fresh SSE GET, validated message
+    /// endpoint, `initialize`, and `notifications/initialized`. The original
+    /// policy and endpoint bundle remain immutable, including an `Auto` plan;
+    /// this operation never repeats modern discovery or changes protocol era.
+    /// Client identity, callback handlers, capabilities and request limits are
+    /// retained. Server identity, capabilities and instructions are refreshed.
+    ///
+    /// An admitted attempt first retires the old receive owner, callbacks and
+    /// pending request waiters. Old requests may already have reached the peer;
+    /// none are replayed, and subscriptions and logging settings are not
+    /// silently restored. Request IDs continue increasing across generations.
+    ///
+    /// Both successful and failed admitted attempts count against the same
+    /// eight-attempt lifetime bound as the raw legacy transport. One ordinary
+    /// absolute request timeout covers retirement, GET and initialization,
+    /// with the caller's earlier deadline or cancellation taking precedence.
+    ///
+    /// Preflight refusal leaves a ready connection unchanged. After retirement,
+    /// an error, cancellation or dropped future leaves the old generation
+    /// stopped and its server metadata cleared. A later explicit attempt can
+    /// recover it while attempts remain. A new connection becomes visible only
+    /// after the entire initialization succeeds. Modern clients are refused
+    /// without network I/O or state changes.
+    #[cfg(feature = "legacy-2024-11-05")]
+    pub async fn reconnect_legacy_with_cx(&mut self, cx: &Cx) -> Result<(), HttpClientError> {
+        let deadline = cx.now().saturating_add_nanos(
+            u64::try_from(self.request_timeout_policy.absolute_timeout().as_nanos())
+                .unwrap_or(u64::MAX),
+        );
+        let (connection, initialization) = wait_for_http_operation(
+            cx,
+            None,
+            deadline,
+            "Legacy HTTP reconnect absolute timeout exceeded",
+            async {
+                // This method holds the client's exclusive borrow, so no
+                // sibling can consume its allocator between this preflight
+                // and the allocation after connection admission.
+                if self.next_id.load(Ordering::Relaxed) >= i64::MAX as u64 {
+                    return Err(HttpClientError::RequestIdExhausted);
+                }
+                self.connection
+                    .begin_legacy_reconnect(cx)
+                    .map_err(HttpClientError::Connection)?;
+                self.server_info = None;
+                self.legacy_server_capabilities = None;
+                self.instructions = None;
+                self.final_result_cache.clear();
+                self.final_cache_ttl_diagnostics.clear();
+                self.final_server_notifications.clear();
+                self.final_progress_notifications.clear();
+
+                let request_id = self.next_request_id()?;
+                let mut candidate = self
+                    .connection
+                    .open_legacy_reconnect(cx)
+                    .await
+                    .map_err(HttpClientError::Connection)?;
+                let initialization = Self::initialize_legacy_connection(
+                    cx,
+                    candidate.connection_mut(),
+                    &self.client_info,
+                    &self.client_capabilities,
+                    request_id,
+                )
+                .await?;
+                Ok((candidate, initialization))
+            },
+        )
+        .await?;
+
+        // Publish only after the operation guard has checked cancellation and
+        // its absolute deadline on the completing poll.
+        self.connection = connection.into_connection();
+        self.server_info = Some(initialization.server_info);
+        self.legacy_server_capabilities = Some(initialization.capabilities);
+        self.instructions = initialization.instructions;
+        Ok(())
     }
 
     /// Returns the negotiated protocol era.
@@ -17197,8 +17298,9 @@ impl HttpClient {
     /// Returns the server identity admitted by discovery or initialization.
     ///
     /// `None` means a modern peer supplied identity in neither the final
-    /// `_meta` position nor the pre-2026 top-level sibling. Exact 2024-11-05
-    /// `initialize` requires `serverInfo`, so a legacy connection always
+    /// `_meta` position nor the pre-2026 top-level sibling, or a retired legacy
+    /// generation has not yet reconnected successfully. Exact 2024-11-05
+    /// `initialize` requires `serverInfo`, so a ready legacy connection
     /// returns `Some`.
     #[must_use]
     pub const fn server_info(&self) -> Option<&ServerInfo> {
