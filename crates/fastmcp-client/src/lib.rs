@@ -295,6 +295,7 @@ use fastmcp_protocol::methods::{
     NOTIFICATIONS_RESOURCES_LIST_CHANGED, NOTIFICATIONS_RESOURCES_UPDATED,
     NOTIFICATIONS_ROOTS_LIST_CHANGED, NOTIFICATIONS_TOOLS_LIST_CHANGED,
     final_2026_07_28_method, legacy_2024_11_05_method,
+    validate_legacy_2024_11_05_method_params,
 };
 use fastmcp_protocol::protocol_policy::MODERN_PROTOCOL_VERSION;
 #[cfg(feature = "tasks")]
@@ -23860,6 +23861,11 @@ impl Client {
                 "Legacy client request parameters are invalid: {error}"
             ))
         })?;
+        let empty_params = serde_json::json!({});
+        self.prepared_core_request(method, params.as_ref().unwrap_or(&empty_params))?
+            .ok_or_else(|| {
+                McpError::invalid_params("Unsupported exact-2024 client core request")
+            })?;
         let (mut response, raw_result) = self
             .request_with_cx_and_raw_result(cx, method, params)
             .await?;
@@ -23913,6 +23919,11 @@ impl Client {
                 "Legacy client request parameters are invalid: {error}"
             ))
         })?;
+        let empty_params = serde_json::json!({});
+        self.prepared_core_request(method, params.as_ref().unwrap_or(&empty_params))?
+            .ok_or_else(|| {
+                McpError::invalid_params("Unsupported exact-2024 client core request")
+            })?;
         let received = self
             .send_yielding_prepared_request(cx, cancellation, method, params)
             .await?;
@@ -24271,6 +24282,17 @@ impl Client {
             })
     }
 
+    // Legacy convenience APIs historically use Value::Null for omitted tool
+    // arguments. Keep that API convention without admitting null on the wire
+    // or changing the modern dialect's explicit-null refusal.
+    fn tool_call_arguments(&self, arguments: serde_json::Value) -> Option<serde_json::Value> {
+        if self.session.selected_era() == Some(ProtocolEra::Legacy2024) && arguments.is_null() {
+            None
+        } else {
+            Some(arguments)
+        }
+    }
+
     fn prepare_request_parameters(
         &self,
         mut params: serde_json::Value,
@@ -24587,6 +24609,30 @@ impl Client {
         let Some(era) = self.session.selected_era() else {
             return Ok(None);
         };
+        if era == ProtocolEra::Legacy2024
+            && let Some(definition) = legacy_2024_11_05_method(method)
+        {
+            if (method == "initialize" && self.is_initialized())
+                || !matches!(
+                    definition.direction,
+                    Legacy2024Direction::ClientToServer | Legacy2024Direction::Bidirectional
+                )
+                || definition.envelope != Legacy2024EnvelopeKind::Request
+            {
+                return Err(McpError::invalid_params(
+                    "Client core request has the wrong lifecycle, direction or envelope in MCP 2024-11-05",
+                ));
+            }
+            // The shared legacy request union also represents server requests,
+            // and its serde types accept null optional members and arbitrary
+            // tool arguments. Admit the original client parameters against the
+            // frozen wire contract before decoding can discard that distinction.
+            validate_legacy_2024_11_05_method_params(method, Some(params)).map_err(|_| {
+                McpError::invalid_params(
+                    "Client core request parameters do not match MCP 2024-11-05",
+                )
+            })?;
+        }
         match CoreRequest::decode(era, method, Some(params)) {
             Ok(request) => Ok(Some(request)),
             Err(CoreDispatchError::UnsupportedMethod { .. }) => Ok(None),
@@ -28025,7 +28071,7 @@ impl Client {
         self.ensure_initialized()?;
         let params = CallToolParams {
             name: name.to_string(),
-            arguments: Some(arguments),
+            arguments: self.tool_call_arguments(arguments),
             meta: None,
         };
         if self.session.selected_era() == Some(ProtocolEra::Modern2026)
@@ -28064,9 +28110,13 @@ impl Client {
         name: &str,
         arguments: serde_json::Value,
     ) -> McpResult<CoreResult> {
+        if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
+            return Err(McpError::request_cancelled());
+        }
+        self.ensure_initialized()?;
         let params = CallToolParams {
             name: name.to_string(),
-            arguments: Some(arguments),
+            arguments: self.tool_call_arguments(arguments),
             meta: None,
         };
         let parameters = serde_json::to_value(params).map_err(|error| {
@@ -28297,7 +28347,7 @@ impl Client {
         self.ensure_initialized()?;
         let params = CallToolParams {
             name: name.to_string(),
-            arguments: Some(arguments),
+            arguments: self.tool_call_arguments(arguments),
             meta: Some(RequestMeta {
                 progress_marker: Some(progress_marker),
             }),
@@ -28422,19 +28472,26 @@ impl Client {
         // before registration so it remains safe when called directly.
         let timeout_policy = self.timeout_policy;
         timeout_policy.validate()?;
-        // Generate a unique request ID and reuse it as the progress token.
+        let mut params = CallToolParams {
+            name: name.to_string(),
+            arguments: self.tool_call_arguments(arguments),
+            meta: None,
+        };
+        let parameters = serde_json::to_value(&params).map_err(|_| {
+            McpError::internal_error("Client tools/call parameters could not serialize")
+        })?;
+        let parameters = self.prepare_request_parameters(parameters)?;
+        self.prepared_core_request("tools/call", &parameters)?
+            .ok_or_else(|| McpError::invalid_params("Unsupported selected-era tools/call"))?;
+        // Allocate the progress token only after parameter admission, so a
+        // rejected tool call cannot consume either a token or a request ID.
         let request_id = self.next_request_id()?;
         let progress_marker = ProgressMarker::Number(JsonInteger::from(
             i64::try_from(request_id).expect("request ID allocator enforces the i64 bound"),
         ));
-
-        let params = CallToolParams {
-            name: name.to_string(),
-            arguments: Some(arguments),
-            meta: Some(RequestMeta {
-                progress_marker: Some(progress_marker.clone()),
-            }),
-        };
+        params.meta = Some(RequestMeta {
+            progress_marker: Some(progress_marker.clone()),
+        });
 
         let result = convenience_tool_call(self.send_typed_core_request_with_progress(
             "tools/call",
@@ -32079,7 +32136,19 @@ impl Client {
         let limits =
             MrtrDriverLimits::new(MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES)?;
         let mut driver = MrtrDriver::new(cx, deadline, limits)?;
-        let original_parameters = self.prepare_request_parameters(original_parameters)?;
+        let mut original_parameters = self.prepare_request_parameters(original_parameters)?;
+        // These are the typed tool/read/prompt convenience entry points.
+        // Normalize the historical tool API only after deferred negotiation
+        // has selected its era; generic core requests retain strict admission.
+        if self.session.selected_era() == Some(ProtocolEra::Legacy2024)
+            && method == "tools/call"
+            && let Some(parameters) = original_parameters.as_object_mut()
+            && parameters
+                .get("arguments")
+                .is_some_and(serde_json::Value::is_null)
+        {
+            parameters.remove("arguments");
+        }
         #[cfg(feature = "tasks")]
         let original_parameters = {
             let mut original_parameters = original_parameters;
@@ -82296,6 +82365,358 @@ while IFS= read -r unexpected; do exit 37; done
         assert_eq!(error.code, McpErrorCode::InvalidParams);
         assert_eq!(client.next_id.load(Ordering::SeqCst), next_id_before);
         client.close().expect("legacy Tasks client cleanup");
+    }
+
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    fn core_admission_peer_script(
+        replies: &[(&str, serde_json::Value)],
+        bootstrap: bool,
+    ) -> String {
+        let mut script = String::new();
+        if bootstrap {
+            script.push_str(
+                r#"IFS= read -r opening || exit 10
+case "$opening" in
+*'"method":"server/discover"'*)
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}'
+    exec sleep 2 ;;
+*'"method":"initialize"'*'"protocolVersion":"2024-11-05"'*)
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"admission-peer","version":"1"}}}' ;;
+*) exit 11 ;;
+esac
+IFS= read -r initialized || exit 12
+case "$initialized" in *'"method":"notifications/initialized"'*) ;; *) exit 13 ;; esac
+"#,
+            );
+        }
+        for (index, (method, result)) in replies.iter().enumerate() {
+            let id = index + 2;
+            script.push_str(&format!(
+                "IFS= read -r request || exit 20\n\
+                 case \"$request\" in *'\"method\":\"{method}\"'*) ;; *) exit 21 ;; esac\n\
+                 case \"$request\" in *'\"id\":{id}'*) ;; *) exit 22 ;; esac\n\
+                 case \"$request\" in *'\"arguments\":null'*) exit 23 ;; *) ;; esac\n"
+            ));
+            if *method == "tools/call" {
+                let mut result = result.to_string();
+                assert_eq!(result.pop(), Some('}'));
+                result.push_str(",\"observedRequest\":%s}");
+                let response = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}");
+                script.push_str(&format!(
+                    "printf '{}\\n' \"$request\"\n",
+                    response.replace('\'', "'\\''")
+                ));
+            } else {
+                let response = serde_json::json!({
+                    "jsonrpc":"2.0", "id":id, "result":result,
+                });
+                script.push_str(&format!(
+                    "printf '%s\\n' '{}'\n",
+                    response.to_string().replace('\'', "'\\''")
+                ));
+            }
+        }
+        script.push_str("while IFS= read -r unexpected; do exit 24; done\n");
+        script
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn legacy_core_request_admission_preserves_bootstrap_and_ordinary_methods() {
+        let operations = [
+            ("tools/list", serde_json::json!({}), serde_json::json!({"tools":[]})),
+            ("tools/call", serde_json::json!({"name":"echo","arguments":{}}), serde_json::json!({"content":[]})),
+            ("resources/list", serde_json::json!({}), serde_json::json!({"resources":[]})),
+            ("resources/templates/list", serde_json::json!({}), serde_json::json!({"resourceTemplates":[]})),
+            ("resources/read", serde_json::json!({"uri":"resource://one"}), serde_json::json!({"contents":[]})),
+            ("resources/subscribe", serde_json::json!({"uri":"resource://one"}), serde_json::json!({})),
+            ("resources/unsubscribe", serde_json::json!({"uri":"resource://one"}), serde_json::json!({})),
+            ("prompts/list", serde_json::json!({}), serde_json::json!({"prompts":[]})),
+            ("prompts/get", serde_json::json!({"name":"greeting","arguments":{"name":"Ada"}}), serde_json::json!({"messages":[]})),
+            ("completion/complete", serde_json::json!({"ref":{"type":"ref/prompt","name":"greeting"},"argument":{"name":"name","value":"A"}}), serde_json::json!({"completion":{"values":[]}})),
+            ("logging/setLevel", serde_json::json!({"level":"info"}), serde_json::json!({})),
+        ];
+        let mut replies: Vec<_> = operations
+            .iter()
+            .map(|(method, _, result)| (*method, result.clone()))
+            .collect();
+        replies.push(("ping", serde_json::json!({})));
+        let script = core_admission_peer_script(&replies, true);
+        for policy in [ProtocolPolicy::LegacyOnly, ProtocolPolicy::Auto] {
+            let cx = Cx::for_request();
+            let mut client = Client::stdio_with_protocol_plan_with_cx(
+                cx.clone(),
+                "sh",
+                &["-c", script.as_str()],
+                ClientProtocolPlan::stdio(policy),
+            )
+            .expect("the actual exact-2024 bootstrap remains available");
+            assert_eq!(client.selected_protocol_era(), Some(ProtocolEra::Legacy2024));
+            assert_eq!(client.peek_next_request_id(), 2);
+            let cancellation = McpRequestCancellation::new();
+            for (method, parameters, _) in &operations {
+                let result = client
+                    .request_core_with_cancellation(
+                        &cx,
+                        &cancellation,
+                        method,
+                        parameters.clone(),
+                        |_| {},
+                    )
+                    .unwrap_or_else(|error| panic!("{method} remains admitted: {error}"));
+                assert!(matches!(result, CoreResult::Legacy(_)));
+                assert_eq!(result.method(), *method);
+                if *method == "tools/call" {
+                    let encoded: serde_json::Value =
+                        serde_json::from_str(&result.encode().unwrap()).unwrap();
+                    assert_eq!(encoded["observedRequest"]["params"], *parameters);
+                }
+            }
+            client.ping().expect("the bidirectional legacy liveness request remains available");
+            assert_eq!(client.peek_next_request_id(), 14);
+            assert_eq!(client.responses.pending_len(), 0);
+            client.close().expect("ordinary legacy client cleanup");
+        }
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn legacy_core_request_admission_refuses_roles_and_shapes_without_contact_or_ids() {
+        let script = core_admission_peer_script(
+            &[("tools/list", serde_json::json!({"tools":[]}))],
+            true,
+        );
+        for policy in [ProtocolPolicy::LegacyOnly, ProtocolPolicy::Auto] {
+            let cx = Cx::for_request();
+            let mut client = Client::stdio_with_protocol_plan_with_cx(
+                cx.clone(),
+                "sh",
+                &["-c", script.as_str()],
+                ClientProtocolPlan::stdio(policy),
+            )
+            .unwrap();
+            let cancellation = McpRequestCancellation::new();
+            let committed = Cell::new(false);
+            for (method, parameters) in [
+                ("initialize", serde_json::json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"replay","version":"1"}})),
+                ("sampling/createMessage", serde_json::json!({"messages":[],"maxTokens":1})),
+                ("roots/list", serde_json::json!({})),
+                ("notifications/initialized", serde_json::json!({})),
+                ("notifications/cancelled", serde_json::json!({"requestId":2})),
+                ("notifications/progress", serde_json::json!({"progressToken":2,"progress":1})),
+                ("notifications/resources/updated", serde_json::json!({"uri":"resource://one"})),
+                ("notifications/roots/list_changed", serde_json::json!({})),
+                ("server/discover", serde_json::json!({})),
+                ("tools/list", serde_json::json!({"cursor":null})),
+                ("resources/list", serde_json::json!({"cursor":false})),
+                ("resources/templates/list", serde_json::json!({"cursor":[]})),
+                ("prompts/list", serde_json::json!({"cursor":{}})),
+                ("tools/call", serde_json::json!({"name":"echo","arguments":null})),
+                ("tools/call", serde_json::json!({"name":"echo","arguments":[]})),
+                ("tools/call", serde_json::json!({"name":"echo","arguments":7})),
+                ("tools/call", serde_json::json!({"name":"echo","arguments":true})),
+                ("tools/call", serde_json::json!({"name":"echo","arguments":"scalar"})),
+                ("tools/call", serde_json::json!({"name":null,"arguments":{}})),
+                ("resources/read", serde_json::json!({"uri":null})),
+                ("prompts/get", serde_json::json!({"name":"greeting","arguments":null})),
+                ("prompts/get", serde_json::json!({"name":"greeting","arguments":{"name":1}})),
+                ("logging/setLevel", serde_json::json!({"level":"verbose"})),
+            ] {
+                let error = client
+                    .request_core_with_cancellation(
+                        &cx,
+                        &cancellation,
+                        method,
+                        parameters,
+                        |_| committed.set(true),
+                    )
+                    .expect_err("invalid client core requests must fail before publication");
+                assert_eq!(error.code, McpErrorCode::InvalidParams, "{method}: {error}");
+                assert!(!committed.get(), "{method} must not publish a commit callback");
+                assert_eq!(client.peek_next_request_id(), 2, "{method} must not spend an ID");
+                assert_eq!(client.responses.pending_len(), 0);
+                assert_eq!(client.responses.tombstone_len(), 0);
+                assert_eq!(client.responses.cancellation_control_len(), 0);
+                assert!(client.responses.terminal_error().is_none());
+                assert!(client.is_initialized());
+            }
+            assert!(matches!(
+                client.list_tools_typed(None).unwrap(),
+                CoreResult::Legacy(LegacyCoreResult::ToolsList(_))
+            ));
+            assert_eq!(client.peek_next_request_id(), 3);
+            client.close().expect("locally refused requests keep the connection reusable");
+        }
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn typed_tool_arguments_preserve_legacy_omission_and_modern_null_refusal() {
+        for legacy in [true, false] {
+            let result = if legacy {
+                serde_json::json!({"content":[]})
+            } else {
+                serde_json::json!({"resultType":"complete","content":[]})
+            };
+            let replies = vec![("tools/call", result); if legacy { 5 } else { 1 }];
+            let script = core_admission_peer_script(&replies, false);
+            let version = if legacy { PROTOCOL_VERSION } else { MODERN_PROTOCOL_VERSION };
+            let mut client = make_shell_scripted_initialized_client_for_version(
+                &script,
+                Duration::from_secs(3),
+                version,
+            );
+            let cx = Cx::for_request();
+            let cancellation = McpRequestCancellation::new();
+            let mut invalid = vec![
+                serde_json::json!([]),
+                serde_json::json!("scalar"),
+                serde_json::json!(false),
+                serde_json::json!(7),
+            ];
+            if !legacy {
+                invalid.push(serde_json::Value::Null);
+            }
+            for arguments in invalid {
+                for api in 0..4 {
+                    let error = match api {
+                        0 => client.call_tool_typed("echo", arguments.clone())
+                            .expect_err("typed arguments must be an object"),
+                        1 => client.call_tool_with_cancellation(
+                            &cx, &cancellation, "echo", arguments.clone(),
+                        ).expect_err("cancellable arguments must be an object"),
+                        2 => client.call_tool_with_progress_marker(
+                            "echo", arguments.clone(), ProgressMarker::String("caller-marker".to_owned()),
+                        ).expect_err("marked arguments must be an object"),
+                        3 => client.call_tool_with_progress(
+                            "echo", arguments.clone(),
+                            &mut |_, _, _| panic!("a refused request cannot deliver progress"),
+                        ).expect_err("progress arguments must fail before token allocation"),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                    assert_eq!(client.peek_next_request_id(), 2);
+                    assert_eq!(client.responses.pending_len(), 0);
+                    assert_eq!(client.responses.tombstone_len(), 0);
+                    assert!(client.responses.terminal_error().is_none());
+                }
+            }
+            let valid = client.call_tool_typed("echo", serde_json::json!({})).unwrap();
+            let encoded: serde_json::Value = serde_json::from_str(&valid.encode().unwrap()).unwrap();
+            assert_eq!(encoded["observedRequest"]["params"]["arguments"], serde_json::json!({}));
+            if legacy {
+                let omitted = [
+                    client.call_tool_typed("echo", serde_json::Value::Null).unwrap(),
+                    client.call_tool_with_cancellation(
+                        &cx, &cancellation, "echo", serde_json::Value::Null,
+                    ).unwrap(),
+                    client.call_tool_with_progress_marker(
+                        "echo", serde_json::Value::Null, ProgressMarker::String("caller-marker".to_owned()),
+                    ).unwrap(),
+                ];
+                for result in omitted {
+                    let encoded: serde_json::Value =
+                        serde_json::from_str(&result.encode().unwrap()).unwrap();
+                    assert!(encoded["observedRequest"]["params"].get("arguments").is_none());
+                }
+                assert!(client.call_tool_with_progress(
+                    "echo", serde_json::Value::Null,
+                    &mut |_, _, _| panic!("this peer emits no progress"),
+                ).unwrap().is_empty());
+                assert_eq!(client.peek_next_request_id(), 7);
+            } else {
+                assert_eq!(client.peek_next_request_id(), 3);
+            }
+            client.close().expect("typed argument refusal leaves the selected era reusable");
+        }
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn async_legacy_tool_admission_preserves_omission_after_negotiation() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            let script = core_admission_peer_script(
+                &[
+                    ("tools/call", serde_json::json!({"content":[]})),
+                    ("tools/call", serde_json::json!({"content":[]})),
+                    ("tools/call", serde_json::json!({"content":[]})),
+                    ("ping", serde_json::json!({})),
+                ],
+                true,
+            );
+            let mut client = ClientBuilder::new()
+                .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::LegacyOnly))
+                .max_retries(0)
+                .connect_stdio_with_cx(&cx, "sh", &["-c", script.as_str()])
+                .await
+                .unwrap();
+            let cancellation = McpRequestCancellation::new();
+            for arguments in [serde_json::json!([]), serde_json::json!(false)] {
+                let error = client.call_tool_with_cx(
+                    &cx, &cancellation, "echo", arguments.clone(),
+                ).await.expect_err("async legacy tool arguments must be an object");
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert_eq!(client.peek_next_request_id(), 2);
+                let request = LegacyCoreRequest::ToolsCall(CallToolParams {
+                    name: "echo".to_owned(),
+                    arguments: Some(arguments),
+                    meta: None,
+                });
+                for error in [
+                    client.request_legacy_core_with_cx(&cx, request.clone())
+                        .await.expect_err("typed legacy requests retain frozen parameter admission"),
+                    client.request_legacy_core_with_cx_and_cancellation(
+                        &cx, &cancellation, request,
+                    ).await.expect_err("cancellable typed legacy requests retain parameter admission"),
+                ] {
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                    assert_eq!(client.peek_next_request_id(), 2);
+                }
+                assert_eq!(client.responses.pending_len(), 0);
+                assert_eq!(client.responses.tombstone_len(), 0);
+                assert_eq!(client.responses.cancellation_control_len(), 0);
+                assert!(client.responses.terminal_error().is_none());
+            }
+            let error = client.request_core_with_cx(
+                &cx, &cancellation, "tools/call",
+                serde_json::json!({"name":"echo","arguments":null}),
+            ).await.expect_err("the generic core path does not normalize malformed wire parameters");
+            assert_eq!(error.code, McpErrorCode::InvalidParams);
+            assert_eq!(client.peek_next_request_id(), 2);
+            let result = client.call_tool_with_cx(
+                &cx, &cancellation, "echo", serde_json::Value::Null,
+            ).await.unwrap();
+            let encoded: serde_json::Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
+            assert!(encoded["observedRequest"]["params"].get("arguments").is_none());
+            let result = client.call_tool_with_mrtr_retry_with_cx(
+                &cx, &cancellation, Instant::now() + Duration::from_secs(3),
+                "echo", serde_json::Value::Null,
+                |_| panic!("an exact-2024 result cannot request modern input"),
+            ).await.unwrap();
+            let encoded: serde_json::Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
+            assert!(encoded["observedRequest"]["params"].get("arguments").is_none());
+            let result = client.request_legacy_core_with_cx(
+                &cx,
+                LegacyCoreRequest::ToolsCall(CallToolParams {
+                    name: "echo".to_owned(),
+                    arguments: None,
+                    meta: None,
+                }),
+            ).await.unwrap();
+            assert!(matches!(result, LegacyCoreResult::ToolsCall(_)));
+            let result = client.request_legacy_core_with_cx_and_cancellation(
+                &cx, &cancellation, LegacyCoreRequest::Ping,
+            ).await.unwrap();
+            assert!(matches!(result, LegacyCoreResult::Ping(_)));
+            assert_eq!(client.peek_next_request_id(), 6);
+            client.close_with_cx(&cx).await.unwrap();
+        });
     }
 
     #[cfg(unix)]
