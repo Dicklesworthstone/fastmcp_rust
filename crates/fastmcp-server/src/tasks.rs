@@ -1581,6 +1581,64 @@ fn validate_json_rpc_error(error: &serde_json::Value) -> McpResult<()> {
 /// identity; cancellation is not evidence that the mutation did not commit.
 pub type FinalTaskStoreFuture<'a, T> = Pin<Box<dyn Future<Output = McpResult<T>> + Send + 'a>>;
 
+/// Framework-owned authority to retire an elected handoff without granting
+/// application execution after cancellation or authorization loss.
+///
+/// Only the service constructs this admission. The backend must atomically
+/// compare its snapshot, owner, fence and cancellation disposition before
+/// retaining the terminal Task and notification and clearing private input.
+/// This is separate from worker admission: a revoked worker cannot authorize
+/// an application write, while the framework must still retire that invocation.
+pub struct FinalTaskRetirementAdmission<'a> {
+    cx: &'a Cx,
+    expected: &'a FinalTaskSnapshot,
+    owner_id: &'a str,
+    dispatch_fence: u64,
+    cancellation_required: bool,
+}
+
+impl<'a> FinalTaskRetirementAdmission<'a> {
+    /// Caller-owned context for storage I/O and cancellation.
+    #[must_use]
+    pub fn context(&self) -> &'a Cx {
+        self.cx
+    }
+
+    /// Exact current record compared by the terminal transaction.
+    #[must_use]
+    pub fn expected(&self) -> &'a FinalTaskSnapshot {
+        self.expected
+    }
+
+    /// Exact elected owner whose fence the transaction must still retain.
+    #[must_use]
+    pub fn owner_id(&self) -> &'a str {
+        self.owner_id
+    }
+
+    /// Nonzero fencing token for this invocation.
+    #[must_use]
+    pub const fn dispatch_fence(&self) -> u64 {
+        self.dispatch_fence
+    }
+
+    /// Whether cancellation intent must have won before this transaction.
+    #[must_use]
+    pub const fn cancellation_required(&self) -> bool {
+        self.cancellation_required
+    }
+
+    /// Checks the service caller immediately before an irreversible write.
+    ///
+    /// This does not reauthorize application work. The backend independently
+    /// compares the complete record, owner, fence, deadlines and cancellation
+    /// disposition. After admission, preserve an already committed receipt
+    /// even if the caller is cancelled while that receipt is delivered.
+    pub fn checkpoint_before_write(&self) -> McpResult<()> {
+        final_task_service_caller(self.cx).map(|_| ())
+    }
+}
+
 /// Application-owned durable storage for final Tasks.
 ///
 /// `create_task` and `replace_task` must atomically retain the task and its
@@ -2343,6 +2401,37 @@ pub trait FinalTaskStore: Send + Sync {
     fn replace_task_and_clear_input_for_handoff_with_context<'a>(
         &'a self,
         admission: FinalTaskWorkerAdmission<'a>,
+        task: FinalTask,
+        notification: FinalTaskStatusNotification,
+    ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+        Box::pin(async move {
+            admission.checkpoint_before_write()?;
+            self.replace_task_and_clear_input_for_handoff_if_current(
+                admission.expected(),
+                admission.owner_id(),
+                admission.dispatch_fence(),
+                admission.cancellation_required(),
+                task,
+                notification,
+            )
+        })
+    }
+
+
+    /// Retires one exact elected handoff through caller-owned asynchronous I/O.
+    ///
+    /// Cancellation and authorization loss are framework transitions, not a
+    /// renewed application grant. Preserve the admission's complete snapshot,
+    /// owner, fence and cancellation comparison in the same atomic write as
+    /// the terminal Task, notification and input cleanup. After suspension,
+    /// checkpoint immediately before the first write and settle its original
+    /// receipt even if cancellation arrives during receipt delivery. A lost
+    /// comparison returns None without mutation. An uncertain outcome remains
+    /// behind the original finite lease; the service never repeats cleanup
+    /// from Drop after handing this operation its restoration custody.
+    fn retire_handoff_with_context<'a>(
+        &'a self,
+        admission: FinalTaskRetirementAdmission<'a>,
         task: FinalTask,
         notification: FinalTaskStatusNotification,
     ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
@@ -11330,7 +11419,7 @@ impl FinalTaskHandoffExecutor {
             guard.disarm();
             return Ok(());
         }
-        if guard.retire_if_execution_expired()? {
+        if guard.retire_if_execution_expired_with_cx(cx).await? {
             return Ok(());
         }
         let cancellation_wake = self
@@ -11340,10 +11429,13 @@ impl FinalTaskHandoffExecutor {
             guard.disarm();
             return Ok(());
         }
-        if guard.retire_if_cancellation_requested()? {
+        if guard.retire_if_cancellation_requested_with_cx(cx).await? {
             return Ok(());
         }
-        if guard.retire_if_execution_authorization_lost()? {
+        if guard
+            .retire_if_execution_authorization_lost_with_cx(cx)
+            .await?
+        {
             return Ok(());
         }
         handoff.attach_authority(guard.authority()?);
@@ -11525,27 +11617,39 @@ impl FinalTaskHandoffExecutor {
             guard.disarm();
             return Err(worker::worker_outcome_unknown());
         }
+        if result.is_ok()
+            && guard.transition_committed.load(TaskServiceOrdering::Acquire)
+            && cx.checkpoint().is_err()
+        {
+            // The original validated commit survives the sanctioned
+            // self-cancel-on-success wind-down and late service cancellation.
+            guard.disarm();
+            return Ok(());
+        }
         match result {
             Ok(()) => {
-                if guard.retire_if_execution_authorization_lost()? {
+                if guard
+                    .retire_if_execution_authorization_lost_with_cx(cx)
+                    .await?
+                {
                     return Ok(());
                 }
-                if guard.retire_if_execution_expired()? {
+                if guard.retire_if_execution_expired_with_cx(cx).await? {
                     return Ok(());
                 }
                 if guard.is_authoritatively_expired() {
                     guard.disarm();
                     return Ok(());
                 }
-                if guard.retire_if_cancellation_requested()? {
+                if guard.retire_if_cancellation_requested_with_cx(cx).await? {
                     return Ok(());
                 }
-                if guard.is_recoverable_without_transition()? {
+                if guard.is_recoverable_without_transition_with_cx(cx).await? {
                     let restored = guard
                         .settle_dispatch_with_cx(cx, FinalTaskDispatchSettlement::Restore)
                         .await?;
                     if !restored {
-                        if guard.retire_if_cancellation_requested()? {
+                        if guard.retire_if_cancellation_requested_with_cx(cx).await? {
                             return Ok(());
                         }
                         return Err(McpError::internal_error(
@@ -11559,43 +11663,45 @@ impl FinalTaskHandoffExecutor {
                 let finish = guard
                     .settle_dispatch_with_cx(cx, FinalTaskDispatchSettlement::Finish)
                     .await;
-                // A committed transition consumes this invocation's mutation
-                // authority. Late caller cancellation during final bookkeeping
-                // cannot turn the worker's acknowledged result into a failure.
+                // Late cancellation during bookkeeping cannot erase an
+                // already validated Task transition.
                 if guard.transition_committed.load(TaskServiceOrdering::Acquire)
                     && cx.checkpoint().is_err()
-                    && finish.as_ref().is_err_and(|error| error.code == fastmcp_core::McpErrorCode::RequestCancelled)
+                    && finish.as_ref().is_err_and(|error| {
+                        error.code == fastmcp_core::McpErrorCode::RequestCancelled
+                    })
                 {
                     guard.disarm();
                     return Ok(());
                 }
                 let finished = finish?;
-                if !finished && guard.retire_if_cancellation_requested()? {
+                if !finished && guard.retire_if_cancellation_requested_with_cx(cx).await? {
                     return Ok(());
                 }
                 guard.disarm();
                 Ok(())
             }
             Err(error) => {
-                if guard.retire_if_execution_authorization_lost()? {
+                if guard
+                    .retire_if_execution_authorization_lost_with_cx(cx)
+                    .await?
+                {
                     return Ok(());
                 }
-                if guard.retire_if_execution_expired()? {
+                if guard.retire_if_execution_expired_with_cx(cx).await? {
                     return Ok(());
                 }
-                // Return the original descriptor or accepted inputs to the
-                // store with the exact elected fence for this restoration.
                 if guard.is_authoritatively_expired() {
                     guard.disarm();
                     return Err(error);
                 }
-                if guard.retire_if_cancellation_requested()? {
+                if guard.retire_if_cancellation_requested_with_cx(cx).await? {
                     return Ok(());
                 }
                 let restored = guard
                     .settle_dispatch_with_cx(cx, FinalTaskDispatchSettlement::Restore)
                     .await?;
-                if !restored && guard.retire_if_cancellation_requested()? {
+                if !restored && guard.retire_if_cancellation_requested_with_cx(cx).await? {
                     return Ok(());
                 }
                 Err(error)
@@ -11613,17 +11719,13 @@ impl FinalTaskHandoffExecutor {
         if guard.pending_write.application_closed() {
             return Err(McpError::request_cancelled());
         }
-        // A stalled service may lose its claim even before the application
-        // constructs its future. Revalidate the exact owner fence at every
-        // application entry, rather than relying on a timer being polled first.
         cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
-        if guard.retire_if_execution_expired()? {
-            return Ok(());
-        }
-        if guard.retire_if_execution_authorization_lost()? {
-            return Ok(());
-        }
-        if guard.retire_if_cancellation_requested()? {
+        if guard.retire_if_execution_expired_with_cx(cx).await?
+            || guard
+                .retire_if_execution_authorization_lost_with_cx(cx)
+                .await?
+            || guard.retire_if_cancellation_requested_with_cx(cx).await?
+        {
             return Ok(());
         }
         guard
@@ -11634,8 +11736,13 @@ impl FinalTaskHandoffExecutor {
         }
         let mut supervisor = self.supervisor.resume(cx, handoff);
         let mut supervisor_started = false;
-        // Keep this timer across lease heartbeats. Resetting it at every
-        // heartbeat would let a pending callback postpone cancellation forever.
+        let application_wake = Arc::new(FinalTaskHandoffWake {
+            ready: AtomicBool::new(true),
+            parent: Mutex::new(None),
+        });
+        let application_waker = std::task::Waker::from(Arc::clone(&application_wake));
+        // Keep this timer across lease heartbeats and storage waits. Neither a
+        // provider wake nor a fresh proof can renew cooperative cleanup time.
         let mut cancellation_grace: Option<Pin<Box<asupersync::time::Sleep>>> = None;
         loop {
             std::future::poll_fn(|poll| guard.pending_write.poll_settlement(poll, false)).await;
@@ -11645,214 +11752,198 @@ impl FinalTaskHandoffExecutor {
             if guard.pending_write.application_closed() {
                 return Err(McpError::request_cancelled());
             }
-            // The application callback is allowed to be pending for longer
-            // than one lease interval. The attempt context is nevertheless
-            // authoritative: observe its cancellation before polling more
-            // application work and before renewing durable ownership.
-            cx.checkpoint()
-                .map_err(|error| McpError::internal_error(error.to_string()))?;
-            self.expire_pending_execution_with_lease_heartbeat(cx, guard, cancellation_wake)
-                .await?;
-            if guard.retire_if_execution_expired()? {
+            cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
+            if cancellation_grace.is_none() {
+                self.expire_pending_execution_with_lease_heartbeat(cx, guard, cancellation_wake)
+                    .await?;
+            }
+            if guard.execution_deadline_expired() {
+                // Close the attempt region before awaiting terminal storage.
+                // Its descendants cannot borrow an expired application budget.
                 return Ok(());
             }
             if guard.is_authoritatively_expired() {
                 guard.disarm();
                 return Ok(());
             }
-            if guard.retire_if_execution_authorization_lost()? {
-                return Ok(());
-            }
+            // The retained per-poll proof below rechecks authorization.
+            // Awaiting another bulk probe here could hide cancellation grace.
             let backend_heartbeat_interval = guard.bounded_heartbeat_interval()?;
             let heartbeat_interval =
-                cx.budget()
-                    .deadline
-                    .map_or(backend_heartbeat_interval, |deadline| {
-                        backend_heartbeat_interval
-                            .min(StdDuration::from_nanos(deadline.duration_since(cx.now())))
-                    });
+                cx.budget().deadline.map_or(backend_heartbeat_interval, |deadline| {
+                    backend_heartbeat_interval
+                        .min(StdDuration::from_nanos(deadline.duration_since(cx.now())))
+                });
             let mut heartbeat = Box::pin(asupersync::time::sleep(cx.now(), heartbeat_interval));
             let mut renewal = recovery::FinalTaskLeaseRenewal::default();
+            let mut supervision = recovery::FinalTaskSupervisionProbe::default();
+            #[derive(Clone, Copy)]
+            enum Stage {
+                BeforeRenewal,
+                AfterRenewal,
+                AfterApplication,
+                Parked,
+            }
+            let mut stage = Stage::BeforeRenewal;
+            // Preserve both Ready and Pending while their post-poll proof
+            // awaits storage. A Ready future is never polled a second time.
+            let mut observed_application: Option<std::task::Poll<McpResult<()>>> = None;
             let completed = std::future::poll_fn(|task_context| {
-                // A backend may have committed and parked its receipt. Settle
-                // only that provider before checking the now-consumed lease;
-                // all application checkpoints below still apply afterward.
-                if guard
-                    .pending_write
-                    .poll_settlement(task_context, false)
-                    .is_pending()
-                {
+                application_wake.register_parent(task_context.waker());
+                if guard.pending_write.poll_settlement(task_context, false).is_pending() {
                     return std::task::Poll::Pending;
                 }
-                if guard.pending_write.outcome_uncertain() {
-                    return std::task::Poll::Ready(Some(Err(worker::worker_outcome_unknown())));
-                }
-                if guard.pending_write.application_closed() {
-                    return std::task::Poll::Ready(Some(Err(McpError::request_cancelled())));
-                }
-                if let Err(error) = cx.checkpoint() {
-                    return std::task::Poll::Ready(Some(Err(McpError::internal_error(
-                        error.to_string(),
-                    ))));
-                }
-                match guard.retire_if_execution_expired() {
-                    Ok(true) => return std::task::Poll::Ready(Some(Ok(()))),
-                    Ok(false) => {}
-                    Err(error) => return std::task::Poll::Ready(Some(Err(error))),
-                }
-                // A wake may arrive after retention elapsed while application
-                // work was pending. Retire it before giving it another poll;
-                // unlike cooperative cancellation, expiry grants no final
-                // application poll boundary.
-                if guard.is_authoritatively_expired() {
-                    return std::task::Poll::Ready(None);
-                }
-                match guard.retire_if_execution_authorization_lost() {
-                    Ok(true) => return std::task::Poll::Ready(Some(Ok(()))),
-                    Ok(false) => {}
-                    Err(error) => return std::task::Poll::Ready(Some(Err(error))),
-                }
-                cancellation_wake.register_waker(task_context.waker());
-                if !supervisor_started {
-                    match guard.is_cancellation_requested() {
-                        Ok(true) => return std::task::Poll::Ready(Some(Ok(()))),
-                        Ok(false) => {}
+                loop {
+                    let committed = guard.transition_committed.load(TaskServiceOrdering::Acquire);
+                    let committed_ready = committed
+                        && matches!(&observed_application, Some(std::task::Poll::Ready(_)));
+                    match guard.application_checkpoint(cx, committed_ready) {
+                        Ok(true) => {}
+                        Ok(false) => return std::task::Poll::Ready(Some(Ok(()))),
                         Err(error) => return std::task::Poll::Ready(Some(Err(error))),
                     }
-                }
-                if cancellation_grace.is_none() {
-                    match guard.is_cancellation_requested() {
-                        Ok(true) => {
-                            cancellation_grace = Some(Box::pin(asupersync::time::sleep(
-                                cx.now(),
-                                FINAL_TASK_CANCELLATION_GRACE_PERIOD,
-                            )));
-                        }
-                        Ok(false) => {}
-                        Err(error) => return std::task::Poll::Ready(Some(Err(error))),
-                    }
-                }
-                // The grace deadline wins before another application poll,
-                // including a simultaneously-ready late success. On grace
-                // expiry the future is dropped below before the runner
-                // publishes terminal cancellation.
-                if cancellation_grace
-                    .as_mut()
-                    .is_some_and(|grace| grace.as_mut().poll(task_context).is_ready())
-                {
-                    return std::task::Poll::Ready(Some(Ok(())));
-                }
-                // Cancellation grace keeps running while storage is pending.
-                // A timely receipt permits cooperative cleanup; expiry never
-                // grants another application poll under an unconfirmed lease.
-                match renewal.poll(cx, guard, task_context) {
-                    std::task::Poll::Pending => return std::task::Poll::Pending,
-                    std::task::Poll::Ready(Ok(true)) => {}
-                    std::task::Poll::Ready(Ok(false)) => {
-                        return std::task::Poll::Ready(Some(Err(McpError::internal_error(
-                            "Final task dispatch lease was lost while application work was running",
-                        ))));
-                    }
-                    std::task::Poll::Ready(Err(error)) => {
-                        return std::task::Poll::Ready(Some(Err(error)));
-                    }
-                }
-                // A provider poll may itself publish cancellation or consume
-                // the remaining grace. Check the receipt's application
-                // boundary as well as the boundary before waiting for it.
-                match guard.is_cancellation_requested() {
-                    Ok(true) if !supervisor_started => {
+                    if cancellation_grace
+                        .as_mut()
+                        .is_some_and(|grace| grace.as_mut().poll(task_context).is_ready())
+                    {
                         return std::task::Poll::Ready(Some(Ok(())));
                     }
-                    Ok(true) if cancellation_grace.is_none() => {
-                        cancellation_grace = Some(Box::pin(asupersync::time::sleep(
-                            cx.now(),
-                            FINAL_TASK_CANCELLATION_GRACE_PERIOD,
-                        )));
+                    if matches!(stage, Stage::Parked) {
+                        if heartbeat.as_mut().poll(task_context).is_ready() {
+                            return std::task::Poll::Ready(None);
+                        }
+                        if !application_wake.ready.load(TaskServiceOrdering::Acquire)
+                            && !supervision.cancellation_notified()
+                        {
+                            // Storage wakes cannot repeatedly poll a parked
+                            // application or start an endless proof/read loop.
+                            return std::task::Poll::Pending;
+                        }
+                        stage = Stage::BeforeRenewal;
                     }
-                    Ok(_) => {}
-                    Err(error) => return std::task::Poll::Ready(Some(Err(error))),
-                }
-                if cancellation_grace
-                    .as_mut()
-                    .is_some_and(|grace| grace.as_mut().poll(task_context).is_ready())
-                {
-                    return std::task::Poll::Ready(Some(Ok(())));
-                }
-                if guard.pending_write.application_closed() {
-                    return std::task::Poll::Ready(Some(Err(McpError::request_cancelled())));
-                }
-                supervisor_started = true;
-                if let std::task::Poll::Ready(result) = supervisor.as_mut().poll(task_context) {
-                    match guard.retire_if_execution_authorization_lost() {
-                        Ok(true) => return std::task::Poll::Ready(Some(Ok(()))),
-                        Ok(false) => {}
+                    let cancellation_requested = if committed {
+                        // The ordinary worker proof rejects consumed ownership.
+                        // Cleanup instead uses only this invocation's original
+                        // policy and original finite bounds; never a successor.
+                        let Some(expected) = guard.execution_authorization.as_ref() else {
+                            return std::task::Poll::Ready(Some(Err(McpError::internal_error(
+                                "Final task handoff has no execution authorization binding",
+                            ))));
+                        };
+                        if let Err(error) = guard.runtime.authorize_task_execution(expected) {
+                            guard.execution_revoked.store(true, TaskServiceOrdering::Release);
+                            return std::task::Poll::Ready(Some(Err(error)));
+                        }
+                        false
+                    } else {
+                        match supervision.poll(cx, guard, cancellation_wake, task_context) {
+                            std::task::Poll::Pending => return std::task::Poll::Pending,
+                            std::task::Poll::Ready(Ok(
+                                recovery::FinalTaskSupervisionState::Active {
+                                    cancellation_requested,
+                                },
+                            )) => cancellation_requested,
+                            std::task::Poll::Ready(Ok(recovery::FinalTaskSupervisionState::Inactive)) => {
+                                return std::task::Poll::Ready(Some(Ok(())));
+                            }
+                            std::task::Poll::Ready(Err(error)) => {
+                                return std::task::Poll::Ready(Some(Err(error)));
+                            }
+                        }
+                    };
+                    // A provider or policy callback can itself consume time,
+                    // cancel the caller or replace the original registration.
+                    match guard.application_checkpoint(cx, committed_ready) {
+                        Ok(true) => {}
+                        Ok(false) => return std::task::Poll::Ready(Some(Ok(()))),
                         Err(error) => return std::task::Poll::Ready(Some(Err(error))),
                     }
-                    match guard.retire_if_execution_expired() {
-                        Ok(true) => return std::task::Poll::Ready(Some(Ok(()))),
-                        Ok(false) => {}
-                        Err(error) => return std::task::Poll::Ready(Some(Err(error))),
-                    }
-                    // A completed application result is authoritative. The
-                    // sanctioned wind-down idiom cancels the attempt context
-                    // and then returns success; observing that cancellation
-                    // here would overwrite the success and restore a durable
-                    // handoff the application already consumed.
-                    return std::task::Poll::Ready(Some(result));
-                }
-                if guard.pending_write.admitted_pending() {
-                    return std::task::Poll::Pending;
-                }
-                match guard.retire_if_execution_expired() {
-                    Ok(true) => return std::task::Poll::Ready(Some(Ok(()))),
-                    Ok(false) => {}
-                    Err(error) => return std::task::Poll::Ready(Some(Err(error))),
-                }
-                if guard.is_authoritatively_expired() {
-                    return std::task::Poll::Ready(None);
-                }
-                // A parked supervisor cannot observe cancellation merely by
-                // being polled twice in the same instant: its awaited timer or
-                // I/O may still be pending. Allow actual asynchronous progress,
-                // but keep an independent deadline for an uncooperative future.
-                match guard.is_cancellation_requested() {
-                    Ok(true) => {
+                    if cancellation_requested {
+                        if !supervisor_started {
+                            return std::task::Poll::Ready(Some(Ok(())));
+                        }
                         if cancellation_grace.is_none() {
                             cancellation_grace = Some(Box::pin(asupersync::time::sleep(
                                 cx.now(),
                                 FINAL_TASK_CANCELLATION_GRACE_PERIOD,
                             )));
-                            // Register the new timer and offer one immediate
-                            // cooperative poll without repeatedly self-waking.
-                            task_context.waker().wake_by_ref();
+                            // One immediate cooperative poll is due, even if
+                            // the application's own future did not wake.
+                            application_wake.ready.store(true, TaskServiceOrdering::Release);
                         }
                     }
-                    Ok(false) => {}
-                    Err(error) => return std::task::Poll::Ready(Some(Err(error))),
+                    if cancellation_grace
+                        .as_mut()
+                        .is_some_and(|grace| grace.as_mut().poll(task_context).is_ready())
+                    {
+                        return std::task::Poll::Ready(Some(Ok(())));
+                    }
+                    match stage {
+                        Stage::BeforeRenewal => match renewal.poll(cx, guard, task_context) {
+                            std::task::Poll::Pending => return std::task::Poll::Pending,
+                            std::task::Poll::Ready(Ok(true)) => stage = Stage::AfterRenewal,
+                            std::task::Poll::Ready(Ok(false)) => {
+                                return std::task::Poll::Ready(Some(Err(McpError::internal_error(
+                                    "Final task dispatch lease was lost while application work was running",
+                                ))));
+                            }
+                            std::task::Poll::Ready(Err(error)) => {
+                                return std::task::Poll::Ready(Some(Err(error)));
+                            }
+                        },
+                        Stage::AfterRenewal => {
+                            application_wake.ready.store(false, TaskServiceOrdering::Release);
+                            supervisor_started = true;
+                            observed_application = Some(supervisor.as_mut().poll(
+                                &mut std::task::Context::from_waker(&application_waker),
+                            ));
+                            stage = Stage::AfterApplication;
+                            // An admitted worker write owns its exact result.
+                            // Settle that provider before reading a consumed
+                            // lease or permitting another application poll.
+                            if guard.pending_write.admitted_pending() {
+                                return std::task::Poll::Pending;
+                            }
+                        }
+                        Stage::AfterApplication => {
+                            match observed_application.take().expect("application poll is retained") {
+                                std::task::Poll::Ready(result) => {
+                                    return std::task::Poll::Ready(Some(result));
+                                }
+                                std::task::Poll::Pending => {
+                                    stage = Stage::Parked;
+                                    // Preserve an application wake that arrived
+                                    // while the post-poll storage proof waited.
+                                    if application_wake.ready.load(TaskServiceOrdering::Acquire)
+                                        || supervision.cancellation_notified()
+                                    {
+                                        task_context.waker().wake_by_ref();
+                                    }
+                                    if heartbeat.as_mut().poll(task_context).is_ready() {
+                                        return std::task::Poll::Ready(None);
+                                    }
+                                    return std::task::Poll::Pending;
+                                }
+                            }
+                        }
+                        Stage::Parked => unreachable!("parked stage is handled before proof"),
+                    }
                 }
-                if heartbeat.as_mut().poll(task_context).is_ready() {
-                    return std::task::Poll::Ready(None);
-                }
-                std::task::Poll::Pending
             })
             .await;
-            // Grace expiry can select a terminal result while renewal is
-            // parked. Drop that provider before dropping the supervisor or
-            // finishing the guard's cancellation/restoration path.
+            // Drop any parked proof/renewal before application destruction and
+            // terminal settlement. Their absence never proves a write rolled back.
+            drop(supervision);
             drop(renewal);
             let Some(result) = completed else {
-                if guard.retire_if_execution_expired()? {
+                if guard.execution_deadline_expired() {
                     return Ok(());
                 }
-                cx.checkpoint()
-                    .map_err(|error| McpError::internal_error(error.to_string()))?;
+                cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
                 if guard.is_authoritatively_expired() {
                     guard.disarm();
                     return Ok(());
                 }
-                // The next maintenance pass renews before another application
-                // poll. A second wait here could hide task cancellation grace.
                 continue;
             };
             drop(supervisor);
@@ -11867,9 +11958,9 @@ impl FinalTaskHandoffExecutor {
                 guard.disarm();
                 return Ok(());
             }
-            if guard.retire_if_cancellation_requested()? {
-                return Ok(());
-            }
+            // The custodian closes this attempt's region before
+            // finish_handoff awaits any terminal read/write. Grace expiry
+            // cannot leave descendants running behind a parked store call.
             return result;
         }
     }
@@ -12452,6 +12543,274 @@ impl FinalTaskExecutionGuard {
         self.disarm();
         Ok(true)
     }
+    /// Local gates remain active while an asynchronous proof is pending.
+    /// A completed, privately attested transition may return its already
+    /// observed result after self-cancellation, but receives no new app poll.
+    fn application_checkpoint(&self, cx: &Cx, committed_ready: bool) -> McpResult<bool> {
+        if self.pending_write.outcome_uncertain() {
+            return Err(worker::worker_outcome_unknown());
+        }
+        if !committed_ready {
+            if self.pending_write.application_closed() {
+                return Err(McpError::request_cancelled());
+            }
+            cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
+        }
+        if self.execution_deadline_expired() || self.is_authoritatively_expired() {
+            return Ok(false);
+        }
+        let expected = self.execution_authorization.as_ref().ok_or_else(|| {
+            McpError::internal_error("Final task handoff has no execution authorization binding")
+        })?;
+        if self.execution_revoked.load(TaskServiceOrdering::Acquire)
+            || expected.original_operation().is_some_and(|operation| !operation.is_registered())
+        {
+            self.execution_revoked.store(true, TaskServiceOrdering::Release);
+            return Err(authorization::task_execution_denied());
+        }
+        Ok(true)
+    }
+
+    fn execution_deadline_expired(&self) -> bool {
+        self.execution_budget.is_some_and(|budget| {
+            let now = self.runtime.retention_clock_now();
+            now >= budget.total_deadline
+                || budget.attempt_deadline.is_some_and(|deadline| now >= deadline)
+        })
+    }
+
+    /// Normal service execution uses awaitable storage throughout. The
+    /// synchronous counterparts remain only for emergency Drop restoration.
+    async fn retire_if_execution_expired_with_cx(&mut self, cx: &Cx) -> McpResult<bool> {
+        if !self.execution_deadline_expired() {
+            return Ok(false);
+        }
+        let current = recovery::await_recovery_store(
+            cx,
+            self.runtime.store.get_task_snapshot_with_cx(cx, &self.task_id),
+            false,
+        )
+        .await?;
+        // Expiry is now owned by the backend's exact deadline transaction.
+        // Abandonment must not issue a second mutation from Drop.
+        self.disarm();
+        if let Some(current) = current {
+            let current = self
+                .runtime
+                .validate_loaded_task_snapshot(current, Some(&self.task_id))?;
+            self.runtime
+                .expire_execution_snapshot_with_cx(cx, &current)
+                .await?;
+        }
+        Ok(true)
+    }
+
+    async fn ensure_execution_authorized_with_cx(&self, cx: &Cx) -> McpResult<()> {
+        let expected = self.execution_authorization.as_ref().ok_or_else(|| {
+            McpError::internal_error("Final task handoff has no execution authorization binding")
+        })?;
+        if self.execution_revoked.load(TaskServiceOrdering::Acquire) {
+            return Err(authorization::task_execution_denied());
+        }
+        let result = if self.transition_committed.load(TaskServiceOrdering::Acquire) {
+            // A consumed invocation may finish bounded cleanup under only its
+            // original policy. A successor never grants it new authority.
+            self.runtime.authorize_task_execution(expected)
+        } else {
+            let fence = self.dispatch_fence.ok_or_else(|| {
+                McpError::internal_error("Final task handoff has no dispatch fence")
+            })?;
+            recovery::await_recovery_store(
+                cx,
+                recovery::FinalTaskLeaseRenewal::authorization(cx, self, fence),
+                false,
+            )
+            .await
+        };
+        if result.is_err() && cx.checkpoint().is_ok() {
+            self.execution_revoked.store(true, TaskServiceOrdering::Release);
+        }
+        result
+    }
+
+    async fn current_handoff_with_cx(&self, cx: &Cx) -> McpResult<Option<FinalTaskSnapshot>> {
+        let Some(current) = recovery::await_recovery_store(
+            cx,
+            self.runtime.store.get_task_snapshot_with_cx(cx, &self.task_id),
+            false,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let current = self
+            .runtime
+            .validate_loaded_task_snapshot(current, Some(&self.task_id))?;
+        let Some(expected) = self.execution_authorization.as_ref() else {
+            return Err(McpError::internal_error(
+                "Final task handoff has no execution authorization binding",
+            ));
+        };
+        if !expected.admits_snapshot(&current) {
+            return Ok(None);
+        }
+        if current.generation() == self.generation {
+            // As in the synchronous path, the terminal transaction itself
+            // still compares the exact elected owner and fence atomically.
+            return Ok(Some(current));
+        }
+        let Some(fence) = self.dispatch_fence else {
+            return Ok(None);
+        };
+        let ctx = McpContext::new(cx.clone(), 0);
+        let continuity = recovery::await_recovery_store(
+            cx,
+            self.runtime.store.get_handoff_access_metadata_with_context(
+                &ctx,
+                &self.task_id,
+                self.generation,
+                &self.owner_id,
+                fence,
+            ),
+            false,
+        )
+        .await?;
+        Ok(continuity
+            .is_some_and(|metadata| {
+                metadata.generation() == current.generation()
+                    && metadata.generation() > self.generation
+                    && metadata.admits_snapshot(&current)
+            })
+            .then_some(current))
+    }
+
+    /// Cancellation wins over authorization loss if it reaches the same
+    /// elected record first. At most one lost CAS is retried to observe that
+    /// winner; every write retains its own exact prepared snapshot.
+    async fn retire_handoff_with_cx(&mut self, cx: &Cx, cancellation_only: bool) -> McpResult<bool> {
+        if self.transition_committed.load(TaskServiceOrdering::Acquire)
+            || self.is_authoritatively_expired()
+            || self.execution_deadline_expired()
+        {
+            return Ok(false);
+        }
+        let fence = self.dispatch_fence.ok_or_else(|| {
+            McpError::internal_error("Final task retirement requires an elected dispatch fence")
+        })?;
+        for _ in 0..2 {
+            let Some(current) = self.current_handoff_with_cx(cx).await? else {
+                return Ok(false);
+            };
+            if !matches!(current.task(), FinalTask::Working(_)) {
+                return Ok(false);
+            }
+            let cancelled = recovery::await_recovery_store(
+                cx,
+                self.runtime.store.is_cancellation_requested_with_cx(cx, &self.task_id),
+                false,
+            )
+            .await?;
+            if cancellation_only && !cancelled {
+                return Ok(false);
+            }
+            let task = if cancelled {
+                FinalTask::Cancelled(transition_terminal_final_task_base(
+                    current.task().base().clone(),
+                    FinalTaskStatus::Cancelled,
+                    None,
+                )?)
+            } else {
+                FinalTask::Failed {
+                    base: transition_terminal_final_task_base(
+                        current.task().base().clone(),
+                        FinalTaskStatus::Failed,
+                        None,
+                    )?,
+                    error: FinalTaskError {
+                        code: (-32000).into(),
+                        message: "Task execution is no longer authorized".to_owned(),
+                        data: None,
+                        additional: BTreeMap::new(),
+                    },
+                }
+            };
+            let notification = final_task_notification(&task);
+            self.runtime
+                .validate_task_transition_write(&current, &task, &notification)?;
+            final_task_service_caller(cx)?;
+            // Even a provider factory may dispatch. Transfer restoration
+            // custody before constructing it; an uncertain write is recovered
+            // through the same finite backend lease, never a second Drop write.
+            self.disarm();
+            let admission = FinalTaskRetirementAdmission {
+                cx,
+                expected: &current,
+                owner_id: &self.owner_id,
+                dispatch_fence: fence,
+                cancellation_required: cancelled,
+            };
+            let committed = recovery::await_recovery_store(
+                cx,
+                self.runtime.store.retire_handoff_with_context(
+                    admission,
+                    task.clone(),
+                    notification,
+                ),
+                true,
+            )
+            .await?;
+            if let Some(committed) = committed {
+                let committed = self
+                    .runtime
+                    .validate_committed_transition(&current, &task, committed)?;
+                self.transition_committed.store(true, TaskServiceOrdering::Release);
+                // Publication is best effort after the exact commit receipt;
+                // late cancellation cannot turn it into an uncommitted write.
+                self.runtime.emit_recovery_commit(cx, &committed).await;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn retire_if_execution_authorization_lost_with_cx(&mut self, cx: &Cx) -> McpResult<bool> {
+        if self.dispatch_fence.is_none() || self.execution_deadline_expired() {
+            return Ok(false);
+        }
+        if self.ensure_execution_authorized_with_cx(cx).await.is_ok() {
+            return Ok(false);
+        }
+        // A cancelled caller is not evidence of authorization loss. Its
+        // existing restoration or finite recovery lease retains custody.
+        final_task_service_caller(cx)?;
+        self.retire_handoff_with_cx(cx, false).await?;
+        self.disarm();
+        Ok(true)
+    }
+
+    async fn retire_if_cancellation_requested_with_cx(&mut self, cx: &Cx) -> McpResult<bool> {
+        self.retire_handoff_with_cx(cx, true).await
+    }
+
+    async fn is_recoverable_without_transition_with_cx(&self, cx: &Cx) -> McpResult<bool> {
+        if self.transition_committed.load(TaskServiceOrdering::Acquire)
+            || self.is_authoritatively_expired()
+        {
+            return Ok(false);
+        }
+        let Some(current) = self.current_handoff_with_cx(cx).await? else {
+            return Ok(false);
+        };
+        if !matches!(current.task(), FinalTask::Working(_)) {
+            return Ok(false);
+        }
+        Ok(!recovery::await_recovery_store(
+            cx,
+            self.runtime.store.is_cancellation_requested_with_cx(cx, &self.task_id),
+            false,
+        )
+        .await?)
+    }
 
     #[cfg(test)]
     async fn renew_with_cx(&self, cx: &Cx) -> McpResult<bool> {
@@ -12556,6 +12915,7 @@ impl FinalTaskExecutionGuard {
     /// state without a cancellation winner. A successful supervisor return in
     /// that state has not consumed its mutation authority and must be restored
     /// for a later service generation rather than silently dropping work.
+    #[cfg(test)]
     fn is_recoverable_without_transition(&self) -> McpResult<bool> {
         if self.is_authoritatively_expired() {
             return Ok(false);
@@ -13031,6 +13391,526 @@ mod tests {
             }
         }
     }
+
+    mod asynchronous_supervisor_tests {
+        use super::*;
+        use std::task::{Poll, Waker};
+
+        const PRIMARY: &str = "a-asynchronous-supervisor";
+        const SIBLING: &str = "b-asynchronous-supervisor";
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Case {
+            Wake,
+            ReadyError,
+            Cancel,
+            Expire,
+            Revoke,
+            CommitThenCancel,
+        }
+
+        #[derive(Default)]
+        struct ProofGate {
+            released: AtomicUsize,
+            parked: AtomicUsize,
+            waker: Mutex<Option<Waker>>,
+        }
+
+        impl ProofGate {
+            fn release(&self, through: usize) {
+                self.released.store(through, AtomicOrdering::SeqCst);
+                if let Some(waker) = self.waker.lock().unwrap().take() {
+                    waker.wake();
+                }
+            }
+
+            async fn wait(&self, poll_count: usize) {
+                std::future::poll_fn(|poll| {
+                    if poll_count <= self.released.load(AtomicOrdering::SeqCst) {
+                        return Poll::Ready(());
+                    }
+                    *self.waker.lock().unwrap() = Some(poll.waker().clone());
+                    self.parked.fetch_max(poll_count, AtomicOrdering::SeqCst);
+                    Poll::Pending
+                })
+                .await;
+            }
+        }
+
+        struct DropSignal(Arc<AtomicBool>);
+
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.store(true, AtomicOrdering::SeqCst);
+            }
+        }
+
+        struct AsyncOnlyStore {
+            inner: Arc<InMemoryFinalTaskStore>,
+            application_polls: Arc<AtomicUsize>,
+            gate: Arc<ProofGate>,
+            synchronous_calls: AtomicUsize,
+            asynchronous_calls: AtomicUsize,
+            cancel_after_retirement: bool,
+        }
+
+        impl AsyncOnlyStore {
+            fn synchronous<T>(&self) -> McpResult<T> {
+                self.synchronous_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                Err(McpError::internal_error(
+                    "live async supervisor used synchronous storage",
+                ))
+            }
+
+            async fn enter(&self, cx: &Cx, task_id: Option<&FinalTaskId>) -> McpResult<()> {
+                self.asynchronous_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                let mut yielded = false;
+                std::future::poll_fn(|poll| {
+                    if yielded {
+                        Poll::Ready(())
+                    } else {
+                        yielded = true;
+                        poll.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                })
+                .await;
+                if task_id.is_some_and(|id| id.as_str() == PRIMARY) {
+                    self.gate.wait(self.application_polls.load(AtomicOrdering::SeqCst)).await;
+                }
+                cx.checkpoint().map_err(|_| McpError::request_cancelled())
+            }
+        }
+
+        // Every storage read and write used by the service yields. Synchronous
+        // metadata/data hooks refuse; only immutable configuration and the
+        // explicitly non-blocking authoritative clock remain synchronous.
+        impl FinalTaskStore for AsyncOnlyStore {
+            fn execution_limits(&self) -> McpResult<FinalTaskExecutionLimits> {
+                self.inner.execution_limits()
+            }
+            fn handoff_dispatch_lease_heartbeat_interval(&self) -> McpResult<StdDuration> {
+                self.inner.handoff_dispatch_lease_heartbeat_interval()
+            }
+            fn retention_clock_now(&self) -> Instant {
+                self.inner.retention_clock_now()
+            }
+            fn create_task(&self, _: FinalTask, _: FinalTaskStatusNotification) -> McpResult<()> {
+                self.synchronous()
+            }
+            fn get_task(&self, _: &FinalTaskId) -> McpResult<Option<FinalTask>> {
+                self.synchronous()
+            }
+            fn get_task_snapshot(&self, _: &FinalTaskId) -> McpResult<Option<FinalTaskSnapshot>> {
+                self.synchronous()
+            }
+            fn get_task_access_metadata(&self, _: &FinalTaskId) -> McpResult<Option<FinalTaskAccessMetadata>> {
+                self.synchronous()
+            }
+            fn get_handoff_access_metadata(&self, _: &FinalTaskId, _: u64, _: &str, _: u64) -> McpResult<Option<FinalTaskAccessMetadata>> {
+                self.synchronous()
+            }
+            fn replace_task(&self, _: FinalTask, _: FinalTaskStatusNotification) -> McpResult<()> {
+                self.synchronous()
+            }
+            fn replace_task_if_current(&self, _: &FinalTaskSnapshot, _: FinalTask, _: FinalTaskStatusNotification) -> McpResult<bool> {
+                self.synchronous()
+            }
+            fn replace_task_and_clear_input_for_handoff_if_current(&self, _: &FinalTaskSnapshot, _: &str, _: u64, _: bool, _: FinalTask, _: FinalTaskStatusNotification) -> McpResult<Option<FinalTaskSnapshot>> {
+                self.synchronous()
+            }
+            fn request_cancellation(&self, _: &FinalTaskId) -> McpResult<()> {
+                self.synchronous()
+            }
+            fn request_cancellation_if_current(&self, _: &FinalTaskSnapshot) -> McpResult<bool> {
+                self.synchronous()
+            }
+            fn is_cancellation_requested(&self, _: &FinalTaskId) -> McpResult<bool> {
+                self.synchronous()
+            }
+            fn task_retention_deadline_if_current(&self, _: &FinalTaskId, _: u64) -> McpResult<Option<FinalTaskRetentionDeadline>> {
+                self.synchronous()
+            }
+
+            fn get_task_snapshot_with_cx<'a>(&'a self, cx: &'a Cx, id: &'a FinalTaskId) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+                Box::pin(async move {
+                    self.enter(cx, Some(id)).await?;
+                    self.inner.get_task_snapshot(id)
+                })
+            }
+            fn get_task_snapshot_with_context<'a>(&'a self, ctx: &'a McpContext, id: &'a FinalTaskId) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+                self.get_task_snapshot_with_cx(ctx.cx(), id)
+            }
+            fn get_task_access_metadata_with_cx<'a>(&'a self, cx: &'a Cx, id: &'a FinalTaskId) -> FinalTaskStoreFuture<'a, Option<FinalTaskAccessMetadata>> {
+                Box::pin(async move {
+                    self.enter(cx, Some(id)).await?;
+                    self.inner.get_task_access_metadata(id)
+                })
+            }
+            fn get_task_access_metadata_with_context<'a>(&'a self, ctx: &'a McpContext, id: &'a FinalTaskId) -> FinalTaskStoreFuture<'a, Option<FinalTaskAccessMetadata>> {
+                self.get_task_access_metadata_with_cx(ctx.cx(), id)
+            }
+            fn get_handoff_access_metadata_with_context<'a>(&'a self, ctx: &'a McpContext, id: &'a FinalTaskId, generation: u64, owner: &'a str, fence: u64) -> FinalTaskStoreFuture<'a, Option<FinalTaskAccessMetadata>> {
+                Box::pin(async move {
+                    self.enter(ctx.cx(), Some(id)).await?;
+                    self.inner.get_handoff_access_metadata(id, generation, owner, fence)
+                })
+            }
+            fn is_cancellation_requested_with_cx<'a>(&'a self, cx: &'a Cx, id: &'a FinalTaskId) -> FinalTaskStoreFuture<'a, bool> {
+                Box::pin(async move {
+                    self.enter(cx, Some(id)).await?;
+                    self.inner.is_cancellation_requested(id)
+                })
+            }
+            fn is_cancellation_requested_with_context<'a>(&'a self, ctx: &'a McpContext, id: &'a FinalTaskId) -> FinalTaskStoreFuture<'a, bool> {
+                self.is_cancellation_requested_with_cx(ctx.cx(), id)
+            }
+            fn next_initial_work_snapshot_after_with_cx<'a>(&'a self, cx: &'a Cx, after: Option<&'a FinalTaskId>) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+                Box::pin(async move {
+                    self.enter(cx, None).await?;
+                    self.inner.next_initial_work_snapshot_after(after)
+                })
+            }
+            fn next_accepted_input_snapshot_after_with_cx<'a>(&'a self, cx: &'a Cx, after: Option<&'a FinalTaskId>) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+                Box::pin(async move {
+                    self.enter(cx, None).await?;
+                    self.inner.next_accepted_input_snapshot_after(after)
+                })
+            }
+            fn next_expired_execution_snapshot_with_cx<'a>(&'a self, cx: &'a Cx) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+                Box::pin(async move {
+                    self.enter(cx, None).await?;
+                    self.inner.next_expired_execution_snapshot()
+                })
+            }
+            fn expire_task_execution_if_current_with_cx<'a>(&'a self, cx: &'a Cx, expected: &'a FinalTaskSnapshot) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+                Box::pin(async move {
+                    self.enter(cx, Some(&expected.task().base().task_id)).await?;
+                    self.inner.expire_task_execution_if_current(expected)
+                })
+            }
+            fn take_initial_work_handoff_for_owner_if_current_with_cx<'a>(&'a self, cx: &'a Cx, expected: &'a FinalTaskSnapshot, owner: &'a str) -> FinalTaskStoreFuture<'a, Option<FinalTaskInitialWorkClaim>> {
+                Box::pin(async move {
+                    self.enter(cx, Some(&expected.task().base().task_id)).await?;
+                    self.inner.take_initial_work_handoff_for_owner_if_current(expected, owner)
+                })
+            }
+            fn take_input_handoff_for_owner_if_current_with_cx<'a>(&'a self, cx: &'a Cx, expected: &'a FinalTaskSnapshot, owner: &'a str) -> FinalTaskStoreFuture<'a, Option<FinalTaskAcceptedInputClaim>> {
+                Box::pin(async move {
+                    self.enter(cx, Some(&expected.task().base().task_id)).await?;
+                    self.inner.take_input_handoff_for_owner_if_current(expected, owner)
+                })
+            }
+            fn task_execution_budget_if_current_with_cx<'a>(&'a self, cx: &'a Cx, expected: &'a FinalTaskSnapshot) -> FinalTaskStoreFuture<'a, Option<FinalTaskExecutionBudget>> {
+                Box::pin(async move {
+                    self.enter(cx, Some(&expected.task().base().task_id)).await?;
+                    self.inner.task_execution_budget_if_current(expected)
+                })
+            }
+            fn task_retention_deadline_if_current_with_cx<'a>(&'a self, cx: &'a Cx, id: &'a FinalTaskId, generation: u64) -> FinalTaskStoreFuture<'a, Option<FinalTaskRetentionDeadline>> {
+                Box::pin(async move {
+                    self.enter(cx, Some(id)).await?;
+                    self.inner.task_retention_deadline_if_current(id, generation)
+                })
+            }
+            fn begin_handoff_dispatch_for_owner_if_current_with_cx<'a>(&'a self, cx: &'a Cx, id: &'a FinalTaskId, generation: u64, owner: &'a str) -> FinalTaskStoreFuture<'a, Option<u64>> {
+                Box::pin(async move {
+                    self.enter(cx, Some(id)).await?;
+                    self.inner.begin_handoff_dispatch_for_owner_if_current(id, generation, owner)
+                })
+            }
+            fn renew_handoff_dispatch_if_current_with_cx<'a>(&'a self, cx: &'a Cx, id: &'a FinalTaskId, generation: u64, owner: &'a str, fence: u64) -> FinalTaskStoreFuture<'a, bool> {
+                Box::pin(async move {
+                    self.enter(cx, Some(id)).await?;
+                    self.inner.renew_handoff_dispatch_if_current(id, generation, owner, fence)
+                })
+            }
+            fn replace_task_and_clear_input_for_handoff_with_context<'a>(&'a self, admission: FinalTaskWorkerAdmission<'a>, task: FinalTask, notification: FinalTaskStatusNotification) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+                Box::pin(async move {
+                    self.enter(admission.context().cx(), Some(&admission.expected().task().base().task_id)).await?;
+                    admission.checkpoint_before_write()?;
+                    self.inner.replace_task_and_clear_input_for_handoff_if_current(
+                        admission.expected(), admission.owner_id(), admission.dispatch_fence(),
+                        admission.cancellation_required(), task, notification,
+                    )
+                })
+            }
+            fn retire_handoff_with_context<'a>(&'a self, admission: FinalTaskRetirementAdmission<'a>, task: FinalTask, notification: FinalTaskStatusNotification) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+                Box::pin(async move {
+                    self.enter(admission.context(), Some(&admission.expected().task().base().task_id)).await?;
+                    admission.checkpoint_before_write()?;
+                    let committed = self.inner.replace_task_and_clear_input_for_handoff_if_current(
+                        admission.expected(), admission.owner_id(), admission.dispatch_fence(),
+                        admission.cancellation_required(), task, notification,
+                    )?;
+                    if committed.is_some() && self.cancel_after_retirement {
+                        admission.context().cancel_with(asupersync::types::CancelKind::User, None);
+                    }
+                    Ok(committed)
+                })
+            }
+            fn finish_handoff_dispatch_for_owner_if_current_with_cx<'a>(&'a self, cx: &'a Cx, id: &'a FinalTaskId, generation: u64, owner: &'a str, fence: u64) -> FinalTaskStoreFuture<'a, bool> {
+                Box::pin(async move {
+                    self.enter(cx, Some(id)).await?;
+                    self.inner.finish_handoff_dispatch_for_owner_if_current(id, generation, owner, fence)
+                })
+            }
+            fn restore_initial_work_for_owner_if_current_with_cx<'a>(&'a self, cx: &'a Cx, id: &'a FinalTaskId, generation: u64, owner: &'a str, fence: u64, descriptor: FinalTaskWorkDescriptor) -> FinalTaskStoreFuture<'a, bool> {
+                Box::pin(async move {
+                    self.enter(cx, Some(id)).await?;
+                    self.inner.restore_initial_work_for_owner_if_current(id, generation, owner, Some(fence), descriptor)
+                })
+            }
+        }
+
+        struct Policy {
+            allowed: Arc<AtomicBool>,
+        }
+
+        impl TaskExecutionAuthorizer for Policy {
+            fn authorize(&self, task: &FinalTaskAccessMetadata) -> McpResult<()> {
+                if task.task_id().as_str() == PRIMARY
+                    && !self.allowed.load(AtomicOrdering::SeqCst)
+                {
+                    Err(authorization::task_execution_denied())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        struct Supervisor {
+            case: Case,
+            polls: Arc<AtomicUsize>,
+            ready: AtomicBool,
+            waker: Mutex<Option<Waker>>,
+            body_dropped: Arc<AtomicBool>,
+            child_started: Arc<AtomicBool>,
+            child_dropped: Arc<AtomicBool>,
+        }
+
+        impl ApplicationTaskSupervisor for Supervisor {
+            fn resume<'a>(
+                &'a self,
+                cx: &'a Cx,
+                handoff: FinalTaskSupervisorHandoff,
+            ) -> FinalTaskSupervisorFuture<'a> {
+                Box::pin(async move {
+                    let primary = final_task_handoff_task_id(&handoff).as_str() == PRIMARY;
+                    let mut child = None;
+                    let body = primary.then(|| DropSignal(Arc::clone(&self.body_dropped)));
+                    if primary {
+                        let started = Arc::clone(&self.child_started);
+                        let dropped = Arc::clone(&self.child_dropped);
+                        child = Some(cx.spawn(move |_| async move {
+                            let _drop = DropSignal(dropped);
+                            started.store(true, AtomicOrdering::SeqCst);
+                            std::future::pending::<()>().await;
+                        }).map_err(|_| McpError::internal_error("test child admission failed"))?);
+                        std::future::poll_fn(|poll| {
+                            let previous = self.polls.fetch_add(1, AtomicOrdering::SeqCst);
+                            *self.waker.lock().unwrap() = Some(poll.waker().clone());
+                            if self.case == Case::ReadyError {
+                                assert_eq!(previous, 0, "a Ready application was polled twice");
+                                return Poll::Ready(Err(McpError::internal_error("retained Ready result")));
+                            }
+                            if self.ready.load(AtomicOrdering::SeqCst) {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                Poll::Pending
+                            }
+                        }).await?;
+                    }
+                    let result: FinalTaskCallToolResult = serde_json::from_value(
+                        serde_json::json!({"content":[{"type":"text","text":"asynchronous completion"}]}),
+                    ).unwrap();
+                    match handoff {
+                        FinalTaskSupervisorHandoff::Initial(work) => {
+                            work.complete_task_with_cx(cx, result, None).await?;
+                        }
+                        FinalTaskSupervisorHandoff::Resumed(work) => {
+                            work.complete_task_with_cx(cx, result, None).await?;
+                        }
+                    }
+                    if primary && self.case == Case::CommitThenCancel {
+                        cx.cancel_with(asupersync::types::CancelKind::User, None);
+                    }
+                    drop(child);
+                    drop(body);
+                    Ok(())
+                })
+            }
+        }
+
+        async fn wait_until(cx: &Cx, condition: impl Fn() -> bool) {
+            asupersync::time::timeout(cx.now(), StdDuration::from_secs(5), async {
+                while !condition() {
+                    asupersync::time::sleep(cx.now(), StdDuration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("async supervisor must make bounded progress");
+        }
+
+        fn run_case(case: Case) {
+            asupersync::lab::run_async_under_lab(0x715C_2026 + case as u64, move |cx| async move {
+                let (inner, clock) = in_memory_store_with_test_clock(2);
+                let polls = Arc::new(AtomicUsize::new(0));
+                let gate = Arc::new(ProofGate::default());
+                if case == Case::CommitThenCancel {
+                    gate.release(usize::MAX);
+                }
+                let store = Arc::new(AsyncOnlyStore {
+                    inner: Arc::clone(&inner),
+                    application_polls: Arc::clone(&polls),
+                    gate: Arc::clone(&gate),
+                    synchronous_calls: AtomicUsize::new(0),
+                    asynchronous_calls: AtomicUsize::new(0),
+                    cancel_after_retirement: case == Case::Cancel,
+                });
+                let runtime = FinalTaskRuntime::new(
+                    store.clone(),
+                    FinalTaskRuntimeConfig::new(7_200_000, None).unwrap(),
+                    Arc::new(|_| {}),
+                );
+                let allowed = Arc::new(AtomicBool::new(true));
+                runtime.install_execution_authorizer(Arc::new(Policy {
+                    allowed: Arc::clone(&allowed),
+                })).unwrap();
+                for name in [PRIMARY, SIBLING] {
+                    let task = final_working_task_with_ttl(name, 7_200_000);
+                    inner.create_task_with_work(
+                        task.clone(), final_task_notification(&task), final_test_work_descriptor(),
+                    ).unwrap();
+                }
+                let primary = FinalTaskId::parse(PRIMARY).unwrap();
+                let sibling = FinalTaskId::parse(SIBLING).unwrap();
+                let supervisor = Arc::new(Supervisor {
+                    case,
+                    polls: Arc::clone(&polls),
+                    ready: AtomicBool::new(case == Case::CommitThenCancel),
+                    waker: Mutex::new(None),
+                    body_dropped: Arc::new(AtomicBool::new(false)),
+                    child_started: Arc::new(AtomicBool::new(false)),
+                    child_dropped: Arc::new(AtomicBool::new(false)),
+                });
+                let runner = runtime.install_task_service(4, supervisor.clone()).unwrap()
+                    .with_max_concurrent_handoffs(2).unwrap();
+                let mut running = cx.spawn(move |caller| async move { runner.run(&caller).await }).unwrap();
+
+                if case != Case::CommitThenCancel {
+                    wait_until(&cx, || gate.parked.load(AtomicOrdering::SeqCst) >= 1).await;
+                    assert_eq!(polls.load(AtomicOrdering::SeqCst), 1);
+                    // The same real Task service completes another worker while
+                    // the target's post-application storage proof is parked.
+                    wait_until(&cx, || matches!(inner.get_task(&sibling).unwrap(), Some(FinalTask::Completed { .. }))).await;
+                    assert_eq!(polls.load(AtomicOrdering::SeqCst), 1);
+                    assert_eq!(store.synchronous_calls.load(AtomicOrdering::SeqCst), 0);
+                    match case {
+                        Case::Wake => {
+                            supervisor.ready.store(true, AtomicOrdering::SeqCst);
+                            supervisor.waker.lock().unwrap().as_ref().unwrap().wake_by_ref();
+                            let mut sibling = cx.spawn(|_| async { 41usize }).unwrap();
+                            assert_eq!(sibling.join(&cx).await.unwrap(), 41);
+                            assert_eq!(polls.load(AtomicOrdering::SeqCst), 1);
+                            gate.release(usize::MAX);
+                        }
+                        Case::ReadyError => {
+                            supervisor.waker.lock().unwrap().as_ref().unwrap().wake_by_ref();
+                            let mut sibling = cx.spawn(|_| async { 43usize }).unwrap();
+                            assert_eq!(sibling.join(&cx).await.unwrap(), 43);
+                            assert_eq!(polls.load(AtomicOrdering::SeqCst), 1);
+                            gate.release(usize::MAX);
+                        }
+                        Case::Cancel => {
+                            wait_until(&cx, || supervisor.child_started.load(AtomicOrdering::SeqCst)).await;
+                            // Model the durable cancellation and its normal
+                            // runtime wake arriving from a separate request.
+                            inner.request_cancellation(&primary).unwrap();
+                            runtime.signal_task_service_cancellation(primary.clone());
+                            gate.release(1);
+                            // Only one cooperative application poll may run.
+                            // Its next proof stays parked past the original
+                            // grace deadline; descendants must still quiesce
+                            // before terminal storage is allowed to finish.
+                            wait_until(&cx, || gate.parked.load(AtomicOrdering::SeqCst) >= 2).await;
+                            wait_until(&cx, || supervisor.body_dropped.load(AtomicOrdering::SeqCst)
+                                && supervisor.child_dropped.load(AtomicOrdering::SeqCst)).await;
+                            assert_eq!(polls.load(AtomicOrdering::SeqCst), 2);
+                            gate.release(usize::MAX);
+                        }
+                        Case::Expire => {
+                            wait_until(&cx, || supervisor.child_started.load(AtomicOrdering::SeqCst)).await;
+                            *clock.lock().unwrap() += StdDuration::from_hours(1);
+                            // The original backend deadline remains effective
+                            // while the proof's provider never wakes.
+                            wait_until(&cx, || supervisor.body_dropped.load(AtomicOrdering::SeqCst)
+                                && supervisor.child_dropped.load(AtomicOrdering::SeqCst)).await;
+                            assert_eq!(polls.load(AtomicOrdering::SeqCst), 1);
+                            gate.release(usize::MAX);
+                        }
+                        Case::Revoke => {
+                            allowed.store(false, AtomicOrdering::SeqCst);
+                            gate.release(usize::MAX);
+                        }
+                        Case::CommitThenCancel => unreachable!(),
+                    }
+                }
+                if case == Case::ReadyError {
+                    let result = running.join(&cx).await.unwrap().unwrap_err();
+                    assert!(result.message.contains("retained Ready result"));
+                    assert_eq!(polls.load(AtomicOrdering::SeqCst), 1);
+                    assert!(matches!(inner.get_task(&primary).unwrap(), Some(FinalTask::Working(_))));
+                    assert_eq!(inner.next_initial_work_snapshot_after(None).unwrap().unwrap().task().base().task_id, primary);
+                } else {
+                    wait_until(&cx, || {
+                        inner.get_task(&primary).unwrap().is_some_and(|task| {
+                            matches!(task, FinalTask::Completed { .. } | FinalTask::Cancelled(_) | FinalTask::Failed { .. })
+                        })
+                    }).await;
+                    wait_until(&cx, || inner.execution_admission.state.lock().unwrap().reservations.is_empty()).await;
+                    let task = inner.get_task(&primary).unwrap().unwrap();
+                    match case {
+                        Case::Wake => {
+                            assert!(matches!(task, FinalTask::Completed { .. }));
+                            assert_eq!(polls.load(AtomicOrdering::SeqCst), 2, "application wake must survive its pending post-proof");
+                        }
+                        Case::CommitThenCancel => assert!(matches!(task, FinalTask::Completed { .. })),
+                        Case::Cancel => assert!(matches!(task, FinalTask::Cancelled(_)), "late receipt cancellation cannot erase the terminal commit"),
+                        Case::Expire => assert!(matches!(task, FinalTask::Failed { .. })),
+                        Case::Revoke => {
+                            assert!(matches!(&task, FinalTask::Failed { error, .. } if error.message == "Task execution is no longer authorized"));
+                            assert_eq!(polls.load(AtomicOrdering::SeqCst), 1, "revoked work must not receive another application poll");
+                        }
+                        Case::ReadyError => unreachable!(),
+                    }
+                    assert_eq!(task.base().ttl_ms, Some(final_task_duration(7_200_000).unwrap()));
+                    assert!(matches!(inner.get_task(&sibling).unwrap(), Some(FinalTask::Completed { .. })));
+                    running.abort_with_reason(CancelReason::user("async supervisor regression finished"));
+                    let _ = running.join(&cx).await;
+                }
+                assert!(store.asynchronous_calls.load(AtomicOrdering::SeqCst) > 0);
+                assert_eq!(store.synchronous_calls.load(AtomicOrdering::SeqCst), 0, "{case:?}");
+                assert!(inner.execution_admission.state.lock().unwrap().reservations.is_empty());
+                assert_final_task_payload_accounting(&inner);
+            });
+        }
+
+        #[test]
+        fn async_supervisor_yielding_store_preserves_siblings_wakes_and_ready_results() {
+            for case in [Case::Wake, Case::ReadyError, Case::CommitThenCancel] {
+                run_case(case);
+            }
+        }
+
+        #[test]
+        fn async_supervisor_pending_proofs_preserve_grace_expiry_and_authorization() {
+            for case in [Case::Cancel, Case::Expire, Case::Revoke] {
+                run_case(case);
+            }
+        }
+    }
+
 
     mod task_operator_tests {
         use super::*;

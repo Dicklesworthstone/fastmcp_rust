@@ -148,7 +148,7 @@ impl FinalTaskLeaseRenewal {
 
     /// Reproduce the synchronous guard's continuity and exact-generation
     /// fallback checks using only the store's awaitable metadata entrypoints.
-    fn authorization(
+    pub(super) fn authorization(
         caller: &Cx,
         guard: &FinalTaskExecutionGuard,
         fence: u64,
@@ -331,6 +331,12 @@ pub(super) enum FinalTaskSupervisionState {
 }
 
 impl FinalTaskSupervisionProbe {
+    /// A Task cancellation wake is distinct from storage progress. The active
+    /// supervisor retains it while a post-poll proof is suspended or parked.
+    pub(super) fn cancellation_notified(&self) -> bool {
+        self.cancellation_notified.load(TaskServiceOrdering::Acquire)
+    }
+
     pub(super) fn poll(
         &mut self,
         cx: &Cx,
@@ -537,7 +543,7 @@ impl Drop for PendingRecoveryHandoff<'_> {
 /// A receipt-producing operation is checked before each poll, but a returned
 /// receipt reaches its owner before another cancellation check. This allows
 /// the owner to establish restoration custody or publish an expiry commit.
-async fn await_recovery_store<T>(
+pub(super) async fn await_recovery_store<T>(
     cx: &Cx,
     operation: impl Future<Output = McpResult<T>>,
     committed_receipt: bool,
@@ -1005,7 +1011,7 @@ impl FinalTaskRuntime {
         Ok(pending.handoff.take())
     }
 
-    async fn expire_execution_snapshot_with_cx(
+    pub(super) async fn expire_execution_snapshot_with_cx(
         &self,
         cx: &Cx,
         expected: &FinalTaskSnapshot,

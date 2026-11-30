@@ -47,6 +47,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "tasks")]
 use std::task::Poll;
 
+#[cfg(feature = "tasks")]
+#[test]
+fn task_retirement_admission_is_forwarded_by_all_facade_routes() {
+    fn forwarded<'a>(
+        admission: fastmcp_rust::FinalTaskRetirementAdmission<'a>,
+    ) -> fastmcp_rust::modern::FinalTaskRetirementAdmission<'a> {
+        let admission: fastmcp_rust::server::FinalTaskRetirementAdmission<'a> = admission;
+        admission
+    }
+
+    let _: for<'a> fn(
+        fastmcp_server::FinalTaskRetirementAdmission<'a>,
+    ) -> fastmcp_rust::modern::FinalTaskRetirementAdmission<'a> = forwarded;
+}
+
 fn test_ctx() -> McpContext {
     McpContext::new(Cx::for_testing(), 1)
 }
