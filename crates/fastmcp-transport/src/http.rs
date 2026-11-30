@@ -7189,6 +7189,24 @@ impl DualEraHttpLegacySseResponse {
         self.pending.store(0, Ordering::Release);
     }
 
+    fn deliver_message(
+        &self,
+        message: LegacySseLiveMessage,
+    ) -> Result<SseEvent, DualEraHttpEndpointError> {
+        // A writer can wake for a queued message after session.close() has
+        // revoked this generation and reset its pending count. A reconnect
+        // uses fresh atomics, so a lost reservation always means closure.
+        let released = self
+            .pending
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+                pending.checked_sub(1)
+            });
+        if released.is_err() || !self.active.load(Ordering::Acquire) {
+            return Err(DualEraHttpEndpointError::Transport(TransportError::Closed));
+        }
+        Ok(SseEvent::message(message.data))
+    }
+
     /// Returns the HTTP status and headers to send before the live SSE body.
     #[must_use]
     pub fn response(&self) -> &HttpResponse {
@@ -7217,11 +7235,7 @@ impl DualEraHttpLegacySseResponse {
             return Ok(Some(event));
         }
         match self.receiver.try_recv() {
-            Ok(message) => {
-                let previous = self.pending.fetch_sub(1, Ordering::AcqRel);
-                debug_assert!(previous > 0, "legacy SSE live-event count underflow");
-                Ok(Some(SseEvent::message(message.data)))
-            }
+            Ok(message) => self.deliver_message(message).map(Some),
             Err(mpsc::RecvError::Empty) => Ok(None),
             Err(mpsc::RecvError::Disconnected) => {
                 Err(DualEraHttpEndpointError::Transport(TransportError::Closed))
@@ -7254,60 +7268,24 @@ impl DualEraHttpLegacySseResponse {
         }
 
         match self.receiver.recv(cx).await {
-            Ok(message) => {
-                let previous = self.pending.fetch_sub(1, Ordering::AcqRel);
-                debug_assert!(previous > 0, "legacy SSE live-event count underflow");
-                Ok(SseEvent::message(message.data))
-            }
+            Ok(message) => self.deliver_message(message),
             Err(mpsc::RecvError::Disconnected) => {
                 Err(DualEraHttpEndpointError::Transport(TransportError::Closed))
             }
-            Err(mpsc::RecvError::Cancelled) => Err(DualEraHttpEndpointError::Transport(
-                TransportError::Cancelled,
-            )),
+            Err(mpsc::RecvError::Cancelled) => {
+                self.deactivate();
+                Err(DualEraHttpEndpointError::Transport(
+                    TransportError::Cancelled,
+                ))
+            }
             Err(mpsc::RecvError::Empty) => unreachable!("a waiting receive cannot return Empty"),
         }
     }
 
     pub fn recv_event(&mut self, cx: &Cx) -> Result<SseEvent, DualEraHttpEndpointError> {
-        if let Err(error) = http_checkpoint(cx) {
-            self.deactivate();
-            return Err(DualEraHttpEndpointError::Transport(error));
-        }
-        if !self.active.load(Ordering::Acquire) {
-            return Err(DualEraHttpEndpointError::Transport(TransportError::Closed));
-        }
-        if let Some(event) = self.initial_events.pop_front() {
-            return Ok(event);
-        }
-
         loop {
-            if let Err(error) = http_checkpoint(cx) {
-                self.deactivate();
-                return Err(DualEraHttpEndpointError::Transport(error));
-            }
-            if !self.active.load(Ordering::Acquire) {
-                return Err(DualEraHttpEndpointError::Transport(TransportError::Closed));
-            }
-            match self.receiver.try_recv() {
-                Ok(message) => {
-                    let previous = self.pending.fetch_sub(1, Ordering::AcqRel);
-                    debug_assert!(previous > 0, "legacy SSE live-event count underflow");
-                    return Ok(SseEvent::message(message.data));
-                }
-                Err(mpsc::RecvError::Empty) => {
-                    // This poll loop runs on a blocking thread; without a
-                    // pause it spins one core at 100% between events.
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(mpsc::RecvError::Disconnected) => {
-                    return Err(DualEraHttpEndpointError::Transport(TransportError::Closed));
-                }
-                Err(mpsc::RecvError::Cancelled) => {
-                    return Err(DualEraHttpEndpointError::Transport(
-                        TransportError::Cancelled,
-                    ));
-                }
+            if let Some(event) = self.try_recv_event(cx)? {
+                return Ok(event);
             }
             std::thread::sleep(self.poll_interval);
         }
@@ -15960,6 +15938,37 @@ Content-Length: {}\r\n\
             Some(response),
             "only the request-only params member differs from the admitted reverse response"
         );
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn dual_era_legacy_parked_writer_discards_queued_message_on_session_close() {
+        let mut session = dual_era_endpoint().open_session().expect("open session");
+        let cx = Cx::for_testing();
+        let stream = session
+            .handle(&cx, HttpRequest::new(HttpMethod::Get, "/legacy/sse"))
+            .expect("open legacy SSE");
+        let DualEraHttpEndpointResponse::LegacySse(mut stream) = stream else {
+            panic!("expected a live response body");
+        };
+        stream.recv_event(&cx).expect("initial endpoint");
+        let mut receive = std::pin::pin!(stream.recv_event_async(&cx));
+        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(receive.as_mut().poll(&mut task).is_pending());
+        session
+            .publish_legacy_message(&JsonRpcMessage::Response(JsonRpcResponse::success(
+                RequestId::Number(1),
+                serde_json::json!({}),
+            )))
+            .expect("wake the writer with a live message");
+        session.close();
+        assert!(matches!(
+            receive.as_mut().poll(&mut task),
+            Poll::Ready(Err(DualEraHttpEndpointError::Transport(
+                TransportError::Closed
+            )))
+        ));
+        assert_eq!(session.legacy_live_pending.load(Ordering::Acquire), 0);
     }
 
     #[cfg(feature = "legacy-2024-11-05")]
