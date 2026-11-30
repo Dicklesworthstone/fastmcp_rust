@@ -297,6 +297,7 @@ pub struct MemoryClient {
     session: ClientSession,
     next_id: i64,
     timeout_policy: RequestTimeoutPolicy,
+    log_level: Option<crate::LoggingLevel>,
     reverse_request_handlers: ReverseRequestHandlers,
     subscriptions: subscriptions::MemorySubscriptionRegistry,
     cache_diagnostics: VecDeque<FinalCacheTtlDiagnostic>,
@@ -323,6 +324,20 @@ impl fastmcp_core::OperatorSnapshotSource<fastmcp_core::OperatorExecutorCapacity
 }
 
 impl MemoryClient {
+    /// Sets the default severity floor advertised on subsequent modern requests.
+    /// An explicit request-level floor takes precedence. This is local policy
+    /// and does not send a `logging/setLevel` RPC.
+    pub fn set_log_level_typed(&mut self, level: crate::LoggingLevel) -> McpResult<()> {
+        self.ensure_open()?;
+        self.log_level = Some(level);
+        Ok(())
+    }
+
+    /// Removes the default log request for future operations.
+    pub fn clear_log_level(&mut self) {
+        self.log_level = None;
+    }
+
     /// Binds an explicitly evaluated outbound policy to this owned memory
     /// peer. The host supplies its local peer identity; discovery and caller
     /// metadata never grant forwarding authority. Trace-bearing responses are
@@ -488,6 +503,7 @@ impl MemoryClient {
             session,
             next_id: 1,
             timeout_policy,
+            log_level: None,
             reverse_request_handlers,
             subscriptions: subscriptions::MemorySubscriptionRegistry::default(),
             cache_diagnostics: VecDeque::new(),
@@ -1472,25 +1488,23 @@ impl MemoryClient {
             additional_metadata: BTreeMap::new(),
         })
         .map_err(|_| McpError::invalid_params("Memory client metadata is invalid"))?;
+        let generated = metadata
+            .as_object_mut()
+            .expect("typed metadata is an object");
         if let Some(existing) = object.remove("_meta") {
             let existing = existing.as_object().ok_or_else(|| {
                 McpError::invalid_params("Memory request metadata must be an object")
             })?;
-            let generated = metadata
-                .as_object_mut()
-                .expect("typed metadata is an object");
             for (key, value) in existing {
                 generated
                     .entry(key.clone())
                     .or_insert_with(|| value.clone());
             }
         }
-        crate::trace::apply_metadata(
-            metadata
-                .as_object_mut()
-                .expect("typed metadata is an object"),
-            self.session.outbound_trace_context.as_ref(),
-        );
+        if !generated.contains_key(crate::FINAL_LOG_LEVEL_META_KEY) {
+            crate::insert_final_request_log_level(generated, self.log_level)?;
+        }
+        crate::trace::apply_metadata(generated, self.session.outbound_trace_context.as_ref());
         object.insert("_meta".to_owned(), metadata);
         Ok(parameters)
     }
@@ -1934,6 +1948,44 @@ mod tests {
                 None => panic!("execution lost its result"),
             }
         }
+    }
+
+    #[test]
+    fn memory_log_floor_is_per_request_and_explicit_metadata_takes_precedence() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected(&cx).await;
+            let live = McpRequestCancellation::new();
+            for (id, parameters, expected) in [
+                (2, json!({}), None),
+                (3, json!({}), Some("warning")),
+                (
+                    4,
+                    json!({"_meta":{"io.modelcontextprotocol/logLevel":"debug"}}),
+                    Some("debug"),
+                ),
+                (5, json!({}), Some("warning")),
+                (6, json!({}), None),
+            ] {
+                if id == 3 {
+                    client.set_log_level_typed(crate::LoggingLevel::Warning).unwrap();
+                } else if id == 6 {
+                    client.clear_log_level();
+                }
+                let mut execution = client
+                    .execute_core(&cx, &live, "tools/list", parameters)
+                    .await
+                    .unwrap();
+                let wire = receive(&cx, &mut peer, "tools/list", Some(id)).await;
+                let parameters = wire.params.unwrap();
+                assert_eq!(
+                    parameters["_meta"].get(crate::FINAL_LOG_LEVEL_META_KEY),
+                    expected.map(|level| json!(level)).as_ref(),
+                );
+                peer.send_async(&cx, &response(id, tools())).await.unwrap();
+                result(&cx, &mut client, &mut execution).await;
+            }
+            client.close(&cx).unwrap();
+        });
     }
 
     #[test]
