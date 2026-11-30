@@ -71,6 +71,10 @@ use std::io::{BufReader, Read, Write};
 #[cfg(feature = "legacy-2024-11-05")]
 use asupersync::Cx;
 #[cfg(feature = "legacy-2024-11-05")]
+use fastmcp_protocol::methods::{
+    Legacy2024Direction, Legacy2024EnvelopeKind, final_2026_07_28_method, legacy_2024_11_05_method,
+};
+#[cfg(feature = "legacy-2024-11-05")]
 use fastmcp_protocol::{JsonRpcMessage, JsonRpcRequest, JsonRpcResponse};
 
 #[cfg(feature = "legacy-2024-11-05")]
@@ -1368,6 +1372,43 @@ pub trait LegacySsePostSink {
     fn post(&mut self, cx: &Cx, post: LegacySseMessagePost) -> Result<(), TransportError>;
 }
 
+/// Check locally produced method frames before writing to the exact-2024 peer.
+/// Responses have no method and can flow in either direction. Inbound requests
+/// retain their IDs for the protocol dispatcher to produce JSON-RPC errors.
+#[cfg(feature = "legacy-2024-11-05")]
+pub(crate) fn validate_legacy_sse_outbound(
+    message: &JsonRpcMessage,
+    direction: Legacy2024Direction,
+) -> Result<(), TransportError> {
+    let JsonRpcMessage::Request(request) = message else {
+        return Ok(());
+    };
+    let Some(method) = legacy_2024_11_05_method(&request.method) else {
+        if final_2026_07_28_method(&request.method).is_some() {
+            return Err(TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "modern core method cannot be sent over MCP 2024-11-05",
+            )));
+        }
+        // The transport has no capability transcript for private extensions.
+        // Their admission belongs to the caller that negotiated them.
+        return Ok(());
+    };
+    if method.direction != Legacy2024Direction::Bidirectional && method.direction != direction {
+        return Err(TransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "method cannot be sent in this MCP 2024-11-05 direction",
+        )));
+    }
+    if (method.envelope == Legacy2024EnvelopeKind::Request) != request.id.is_some() {
+        return Err(TransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "request ID does not match the MCP 2024-11-05 method's envelope kind",
+        )));
+    }
+    Ok(())
+}
+
 /// Exact MCP 2024-11-05 client-side SSE adapter.
 ///
 /// This adapter is deliberately separate from [`SseClientTransport`]. It
@@ -1477,6 +1518,7 @@ impl<R: Read, P: LegacySsePostSink> Transport for LegacySseClientTransport<R, P>
                 "legacy SSE endpoint event must be established before POSTing messages",
             ))
         })?;
+        validate_legacy_sse_outbound(message, Legacy2024Direction::ClientToServer)?;
         let post = LegacySseMessagePost::new(endpoint, self.encode_client_message(message)?);
         // Encoding may itself spend the remaining budget. Do not invoke the
         // caller-owned HTTP adapter after that budget is exhausted.
@@ -1586,6 +1628,7 @@ where
 {
     fn send(&mut self, cx: &Cx, message: &JsonRpcMessage) -> Result<(), TransportError> {
         self.open(cx)?;
+        validate_legacy_sse_outbound(message, Legacy2024Direction::ServerToClient)?;
         self.inner.send(cx, message)
     }
 
@@ -2154,6 +2197,57 @@ mod tests {
         assert!(bytes.starts_with("event: endpoint\ndata: /mcp\n\n"));
         assert!(bytes.contains("event: message\n"));
         assert!(bytes.contains("\"id\":41"));
+    }
+
+    #[test]
+    fn exact_legacy_sse_writes_only_methods_owned_by_the_sending_peer() {
+        #[derive(Default)]
+        struct Posts(Vec<LegacySseMessagePost>);
+
+        impl LegacySsePostSink for Posts {
+            fn post(&mut self, _: &Cx, post: LegacySseMessagePost) -> Result<(), TransportError> {
+                self.0.push(post);
+                Ok(())
+            }
+        }
+
+        let cx = Cx::for_testing();
+        let mut wire = Vec::new();
+        let roots = JsonRpcMessage::Request(JsonRpcRequest::new("roots/list", None, 1_i64));
+        let tools = JsonRpcMessage::Request(JsonRpcRequest::new("tools/list", None, 2_i64));
+        let ping = JsonRpcMessage::Request(JsonRpcRequest::new("ping", None, 3_i64));
+        let unknown = JsonRpcMessage::Request(JsonRpcRequest::new("server/discover", None, 4_i64));
+        let extension = JsonRpcMessage::Request(JsonRpcRequest::new("vendor/example", None, 5_i64));
+        let missing_id = JsonRpcMessage::Request(JsonRpcRequest::notification("ping", None));
+        let invalid = |result| matches!(result, Err(TransportError::Io(error))
+            if error.kind() == std::io::ErrorKind::InvalidInput);
+
+        {
+            let mut server = LegacySseServerTransport::new(
+                &mut wire,
+                std::iter::empty::<JsonRpcRequest>(),
+                "/messages",
+            );
+            for message in [&tools, &unknown, &missing_id] {
+                assert!(invalid(server.send(&cx, message)));
+            }
+            server.send(&cx, &roots).expect("server owns roots/list");
+            server.send(&cx, &ping).expect("server may ping the client");
+            server.send(&cx, &extension).expect("caller-owned extension");
+        }
+
+        let mut client = LegacySseClientTransport::new(std::io::Cursor::new(wire), Posts::default());
+        assert!(matches!(client.recv(&cx), Ok(JsonRpcMessage::Request(r)) if r.method == "roots/list"));
+        assert!(matches!(client.recv(&cx), Ok(JsonRpcMessage::Request(r)) if r.method == "ping"));
+        assert!(matches!(client.recv(&cx), Ok(JsonRpcMessage::Request(r)) if r.method == "vendor/example"));
+        for message in [&roots, &unknown, &missing_id] {
+            assert!(invalid(client.send(&cx, message)));
+        }
+        assert!(client.post_sink.0.is_empty());
+        client.send(&cx, &tools).expect("client owns tools/list");
+        client.send(&cx, &ping).expect("client may ping the server");
+        client.send(&cx, &extension).expect("caller-owned extension");
+        assert_eq!(client.post_sink.0.len(), 3);
     }
 
     #[test]

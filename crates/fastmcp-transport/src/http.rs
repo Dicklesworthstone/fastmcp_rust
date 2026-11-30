@@ -7752,6 +7752,7 @@ impl DualEraHttpSession {
         &self,
         message: &JsonRpcMessage,
     ) -> Result<String, DualEraHttpEndpointError> {
+        crate::sse::validate_legacy_sse_outbound(message, Legacy2024Direction::ServerToClient)?;
         let mut encoded = match message {
             JsonRpcMessage::Request(request) => self.legacy_codec.encode_request(request)?,
             JsonRpcMessage::Response(response) => self.legacy_codec.encode_response(response)?,
@@ -16214,6 +16215,13 @@ Content-Length: {}\r\n\
         let _endpoint = legacy_sse
             .recv_event(&cx)
             .expect("endpoint event is available before live messages");
+
+        let wrong_direction = JsonRpcMessage::Request(JsonRpcRequest::new("tools/list", None, 84_i64));
+        assert!(matches!(
+            session.publish_legacy_message(&wrong_direction),
+            Err(DualEraHttpEndpointError::Transport(TransportError::Io(error)))
+                if error.kind() == std::io::ErrorKind::InvalidInput
+        ));
 
         session
             .publish_legacy_message(&JsonRpcMessage::Response(JsonRpcResponse::success(
