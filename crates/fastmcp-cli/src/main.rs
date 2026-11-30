@@ -660,12 +660,12 @@ enum Commands {
         /// Explicit ws:// or wss:// MCP endpoint; requires the
         /// websocket-experimental feature. TLS uses WebPKI trust roots.
         #[arg(long, value_name = "URL", conflicts_with_all = [
-            "server", "http_url", "bearer_token_file", "legacy_sse_url", "legacy_message_url",
+            "server", "http_url", "legacy_sse_url", "legacy_message_url",
         ])]
         websocket_url: Option<String>,
 
-        /// Read a bearer token from a regular file (at most 16 KiB); HTTPS only.
-        #[arg(long, value_name = "PATH", requires = "http_url")]
+        /// Read a bearer token from a regular file (at most 16 KiB); HTTPS or WSS only.
+        #[arg(long, value_name = "PATH")]
         bearer_token_file: Option<PathBuf>,
 
         /// Explicit MCP 2024-11-05 SSE GET endpoint (requires the legacy feature).
@@ -863,12 +863,12 @@ enum Commands {
         /// Explicit ws:// or wss:// MCP endpoint; requires the
         /// websocket-experimental feature. TLS uses WebPKI trust roots.
         #[arg(long, value_name = "URL", conflicts_with_all = [
-            "server", "http_url", "bearer_token_file", "legacy_sse_url", "legacy_message_url",
+            "server", "http_url", "legacy_sse_url", "legacy_message_url",
         ])]
         websocket_url: Option<String>,
 
-        /// Read a bearer token from a regular file (at most 16 KiB); HTTPS only.
-        #[arg(long, value_name = "PATH", requires = "http_url")]
+        /// Read a bearer token from a regular file (at most 16 KiB); HTTPS or WSS only.
+        #[arg(long, value_name = "PATH")]
         bearer_token_file: Option<PathBuf>,
 
         /// Explicit MCP 2024-11-05 SSE GET endpoint (requires the legacy feature).
@@ -1038,11 +1038,11 @@ struct OperationConnection {
     /// Explicit ws:// or wss:// MCP endpoint; requires the
     /// websocket-experimental feature. TLS uses WebPKI trust roots.
     #[arg(long, value_name = "URL", conflicts_with_all = [
-        "server", "http_url", "bearer_token_file", "legacy_sse_url", "legacy_message_url",
+        "server", "http_url", "legacy_sse_url", "legacy_message_url",
     ])]
     websocket_url: Option<String>,
-    /// Read a bearer token from a regular file (at most 16 KiB); HTTPS only.
-    #[arg(long, value_name = "PATH", requires = "http_url")]
+    /// Read a bearer token from a regular file (at most 16 KiB); HTTPS or WSS only.
+    #[arg(long, value_name = "PATH")]
     bearer_token_file: Option<PathBuf>,
     /// Explicit MCP 2024-11-05 SSE GET endpoint (requires the legacy feature).
     #[arg(long, value_name = "URL")]
@@ -1166,11 +1166,11 @@ struct TaskConnection {
     /// Explicit ws:// or wss:// MCP endpoint; requires websocket-experimental.
     /// Tasks always use modern-only. TLS uses WebPKI trust roots.
     #[arg(long, global = true, value_name = "URL", conflicts_with_all = [
-        "server", "http_url", "bearer_token_file",
+        "server", "http_url",
     ])]
     websocket_url: Option<String>,
-    /// Read a bearer token from a regular file (at most 16 KiB); HTTPS only.
-    #[arg(long, global = true, value_name = "PATH", requires = "http_url")]
+    /// Read a bearer token from a regular file (at most 16 KiB); HTTPS or WSS only.
+    #[arg(long, global = true, value_name = "PATH")]
     bearer_token_file: Option<PathBuf>,
     /// Emit one JSON document per snapshot, acknowledgement, or watch event.
     #[arg(long, global = true)]
@@ -1652,6 +1652,7 @@ async fn run_cli(cx: &Cx, cli: Cli) -> McpResult<()> {
                     Box::pin(websocket::inspect(
                         cx,
                         url,
+                        bearer_token_file.as_deref(),
                         protocol_policy,
                         format,
                         output.as_deref(),
@@ -1754,6 +1755,7 @@ async fn run_cli(cx: &Cx, cli: Cli) -> McpResult<()> {
                     Box::pin(websocket::test(
                         cx,
                         url,
+                        bearer_token_file.as_deref(),
                         protocol_policy,
                         idle_timeout,
                         absolute_timeout,
@@ -6652,6 +6654,19 @@ fn read_http_bearer_credential(
     resource: CanonicalHttpUrl,
     path: &Path,
 ) -> McpResult<fastmcp_client::http_auth::BoundBearerCredential> {
+    read_bearer_token_file(path, |token| {
+        fastmcp_client::http_auth::BoundBearerCredential::bind(resource, token).map_err(|_| {
+            fastmcp_core::McpError::invalid_params("--bearer-token-file contains an invalid bearer token")
+        })
+    })
+}
+
+/// Keep file contents in zeroizing custody through success and every error.
+/// Only the transport's validated credential may retain a copy of the token.
+fn read_bearer_token_file<T>(
+    path: &Path,
+    admit: impl FnOnce(&str) -> McpResult<T>,
+) -> McpResult<T> {
     const MAX_FILE_BYTES: u64 = 16 * 1024;
     let invalid = || {
         fastmcp_core::McpError::invalid_params(
@@ -6681,25 +6696,27 @@ fn read_http_bearer_credential(
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
         return Err(invalid());
     }
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| invalid())?;
-    if bytes.len() > MAX_FILE_BYTES as usize {
+    let mut buffer = String::with_capacity((MAX_FILE_BYTES + 1) as usize);
+    let read = file.take(MAX_FILE_BYTES + 1).read_to_string(&mut buffer);
+    // Wrap before propagating read errors: SecretString also wipes spare
+    // capacity, including any bytes retained after an invalid UTF-8 read.
+    let secret = asupersync::security::SecretString::from_string(buffer);
+    read.map_err(|_| invalid())?;
+    if secret.len() > MAX_FILE_BYTES as usize {
         return Err(invalid());
     }
-    let token = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    let token = secret.as_str();
     let token = token
         .strip_suffix("\r\n")
         .or_else(|| token.strip_suffix('\n'))
         .unwrap_or(token);
-    if token
+    if token.is_empty() || token
         .chars()
         .any(|ch| ch.is_whitespace() || ch.is_control())
     {
         return Err(invalid());
     }
-    fastmcp_client::http_auth::BoundBearerCredential::bind(resource, token).map_err(|_| invalid())
+    admit(token)
 }
 
 /// HTTP commands use the SDK's exact-endpoint credential binding.
@@ -8432,7 +8449,9 @@ async fn cmd_tasks(cx: &Cx, connection: &TaskConnection, action: &TaskAction) ->
     };
     if let Some(url) = &connection.websocket_url {
         #[cfg(feature = "websocket-experimental")]
-        return websocket::tasks(cx, url, &output, budget, action, task_id, inputs).await;
+        return websocket::tasks(
+            cx, url, connection.bearer_token_file.as_deref(), &output, budget, action, task_id, inputs,
+        ).await;
         #[cfg(not(feature = "websocket-experimental"))]
         {
             let _ = url;
@@ -18264,6 +18283,55 @@ IFS= read -r end
             );
             assert_eq!(protocol_policy, CliProtocolPolicy::Auto);
             assert!(json);
+        }
+
+        #[test]
+        fn test_websocket_commands_accept_bearer_files() {
+            let cases: &[&[&str]] = &[
+                &["inspect"], &["test"], &["call", "echo"],
+                &["read", "file:///example"], &["prompt", "greeting"],
+                &["complete", "--prompt", "greeting", "--argument", "name", "--value", "Al"],
+            ];
+            for command in cases {
+                let mut arguments = vec!["fastmcp"];
+                arguments.extend_from_slice(command);
+                arguments.extend_from_slice(&[
+                    "--websocket-url", "wss://example.test/mcp",
+                    "--bearer-token-file", "token.txt",
+                ]);
+                let parsed = Cli::try_parse_from(arguments).unwrap();
+                let (url, token) = match parsed.command {
+                    Commands::Inspect { websocket_url, bearer_token_file, .. }
+                    | Commands::Test { websocket_url, bearer_token_file, .. } =>
+                        (websocket_url, bearer_token_file),
+                    Commands::Call { connection, .. }
+                    | Commands::Read { connection, .. }
+                    | Commands::Prompt { connection, .. }
+                    | Commands::Complete { connection, .. } =>
+                        (connection.websocket_url, connection.bearer_token_file),
+                    _ => panic!("unexpected command"),
+                };
+                assert_eq!(url.as_deref(), Some("wss://example.test/mcp"));
+                assert_eq!(token.as_deref(), Some(Path::new("token.txt")));
+            }
+        }
+
+        #[cfg(feature = "tasks")]
+        #[test]
+        fn test_websocket_tasks_accept_bearer_on_either_side_of_subcommand() {
+            for arguments in [
+                vec!["fastmcp", "tasks", "--websocket-url", "wss://example.test/mcp",
+                     "get", "task-id", "--bearer-token-file", "token.txt"],
+                vec!["fastmcp", "tasks", "--bearer-token-file", "token.txt",
+                     "get", "task-id", "--websocket-url", "wss://example.test/mcp"],
+            ] {
+                let parsed = Cli::try_parse_from(arguments).unwrap();
+                let Commands::Tasks { connection, .. } = parsed.command else {
+                    panic!("Tasks command expected");
+                };
+                assert_eq!(connection.websocket_url.as_deref(), Some("wss://example.test/mcp"));
+                assert_eq!(connection.bearer_token_file.as_deref(), Some(Path::new("token.txt")));
+            }
         }
 
         #[test]

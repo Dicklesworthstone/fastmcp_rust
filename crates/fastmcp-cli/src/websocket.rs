@@ -11,7 +11,7 @@ use asupersync::tls::TlsStream;
 use fastmcp_client::WebSocketClient;
 use fastmcp_core::{McpError, McpRequestCancellation};
 use fastmcp_protocol::CoreResult;
-use fastmcp_transport::websocket::AsyncWsClientTransport;
+use fastmcp_transport::websocket::{AsyncWsClientTransport, WebSocketBearerToken};
 
 use super::*;
 
@@ -24,6 +24,7 @@ impl Connection {
     async fn connect(
         cx: &Cx,
         url: &str,
+        bearer: Option<&WebSocketBearerToken>,
         protocol_policy: CliProtocolPolicy,
         budget: OperationBudget,
     ) -> McpResult<Self> {
@@ -32,7 +33,7 @@ impl Connection {
         asupersync::time::timeout(
             cx.now(),
             remaining,
-            Box::pin(Self::connect_with_policy(cx, url, protocol_policy, policy)),
+            Box::pin(Self::connect_with_policy(cx, url, bearer, protocol_policy, policy)),
         )
         .await
         .map_err(|_| OperationBudget::timeout_error())?
@@ -43,6 +44,7 @@ impl Connection {
     async fn connect_with_policy(
         cx: &Cx,
         url: &str,
+        bearer: Option<&WebSocketBearerToken>,
         protocol_policy: CliProtocolPolicy,
         policy: fastmcp_client::RequestTimeoutPolicy,
     ) -> McpResult<Self> {
@@ -60,14 +62,23 @@ impl Connection {
         let endpoint = asupersync::net::websocket::WsUrl::parse(url).map_err(|_| {
             McpError::invalid_params("--websocket-url must be a valid ws:// or wss:// URL")
         })?;
+        if bearer.is_some() && !endpoint.tls {
+            return Err(McpError::invalid_params(
+                "--bearer-token-file requires a wss:// --websocket-url",
+            ));
+        }
         if endpoint.tls {
             Ok(Self::Tls(Box::new(
                 connect_client(cx, protocol_policy, policy, |factory_cx| {
                     let factory_cx = factory_cx.clone();
                     async move {
-                        AsyncWsClientTransport::connect_wss(&factory_cx, url)
-                            .await
-                            .map_err(|_| {
+                        let transport = match bearer {
+                            Some(token) => AsyncWsClientTransport::connect_wss_with_bearer(
+                                &factory_cx, url, token,
+                            ).await,
+                            None => AsyncWsClientTransport::connect_wss(&factory_cx, url).await,
+                        };
+                        transport.map_err(|_| {
                                 McpError::internal_error(
                                     "could not establish the TLS WebSocket transport",
                                 )
@@ -148,7 +159,8 @@ where
         .request_timeout_policy(policy);
     // The native Auto driver owns fallback eligibility, first-connection
     // cleanup and the shared deadline. Every factory invocation receives its
-    // narrowed caller and opens the same immutable URL with the same TLS policy.
+    // narrowed caller and opens the same immutable URL with the same TLS policy
+    // and borrowed credential. No application request is replayed after failure.
     let connection = if protocol_policy == CliProtocolPolicy::Auto {
         Box::pin(builder.connect_websocket_auto_with_cx(cx, fresh_transport)).await
     } else {
@@ -156,6 +168,34 @@ where
         Box::pin(builder.connect_websocket_with_cx(cx, transport)).await
     };
     connection.map_err(|error| operation_failure(error, "WebSocket MCP negotiation failed"))
+}
+
+/// Admit the secure destination before opening a credential file. The same
+/// validated credential remains borrowed by every eligible Auto connection.
+fn read_websocket_bearer_token(
+    url: &str,
+    path: Option<&Path>,
+) -> McpResult<Option<WebSocketBearerToken>> {
+    path.map(|path| {
+        if url.len() > 8192 || url.chars().any(char::is_control) {
+            return Err(McpError::invalid_params("invalid authenticated WebSocket endpoint"));
+        }
+        let endpoint = asupersync::net::websocket::WsUrl::parse(url)
+            .map_err(|_| McpError::invalid_params("invalid authenticated WebSocket endpoint"))?;
+        let authority = url
+            .split_once("://")
+            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""));
+        if !endpoint.tls || url.contains('#') || authority.is_some_and(|host| host.contains('@')) {
+            return Err(McpError::invalid_params(
+                "--bearer-token-file requires a wss:// --websocket-url without userinfo or a fragment",
+            ));
+        }
+        read_bearer_token_file(path, |token| {
+            WebSocketBearerToken::new(token.to_owned()).map_err(|_| {
+                McpError::invalid_params("--bearer-token-file contains an invalid bearer token")
+            })
+        })
+    }).transpose()
 }
 
 fn session_capabilities(session: &fastmcp_client::ClientSession) -> McpResult<InspectCapabilities> {
@@ -194,7 +234,8 @@ pub(super) async fn operation(
     budget: OperationBudget,
     mode: CallTaskMode,
 ) -> McpResult<Option<CoreResult>> {
-    let mut client = Connection::connect(cx, url, connection.protocol_policy, budget).await?;
+    let bearer = read_websocket_bearer_token(url, connection.bearer_token_file.as_deref())?;
+    let mut client = Connection::connect(cx, url, bearer.as_ref(), connection.protocol_policy, budget).await?;
     let acquisition = match &mut client {
         Connection::Plain(client) => {
             Box::pin(execute(
@@ -356,6 +397,7 @@ where
 pub(super) async fn inspect(
     cx: &Cx,
     url: &str,
+    bearer_token_file: Option<&Path>,
     protocol_policy: CliProtocolPolicy,
     format: InspectFormat,
     output: Option<&Path>,
@@ -363,7 +405,8 @@ pub(super) async fn inspect(
     timeout: u64,
 ) -> McpResult<()> {
     let budget = OperationBudget::new(timeout)?;
-    let mut client = Connection::connect(cx, url, protocol_policy, budget).await?;
+    let bearer = read_websocket_bearer_token(url, bearer_token_file)?;
+    let mut client = Connection::connect(cx, url, bearer.as_ref(), protocol_policy, budget).await?;
     let acquisition = async {
         let session = client.session();
         let info =
@@ -407,6 +450,7 @@ pub(super) async fn inspect(
 pub(super) async fn test(
     cx: &Cx,
     url: &str,
+    bearer_token_file: Option<&Path>,
     protocol_policy: CliProtocolPolicy,
     idle_timeout_secs: u64,
     absolute_timeout_secs: u64,
@@ -422,6 +466,7 @@ pub(super) async fn test(
         absolute_timeout,
     )?;
     let budget = OperationBudget::new(absolute_timeout_secs)?;
+    let bearer = read_websocket_bearer_token(url, bearer_token_file)?;
     if !json_output {
         write_stdout(
             &format!("Testing server: {}", sanitize_peer_text(url, PEER_FIELD_LIMIT)),
@@ -433,7 +478,7 @@ pub(super) async fn test(
     let connection = bounded_websocket_test(
         cx,
         budget.remaining(cx)?,
-        Connection::connect_with_policy(cx, url, protocol_policy, policy),
+        Connection::connect_with_policy(cx, url, bearer.as_ref(), protocol_policy, policy),
     )
     .await;
     let mut client = match connection {
@@ -595,6 +640,7 @@ where
 pub(super) async fn tasks(
     cx: &Cx,
     url: &str,
+    bearer_token_file: Option<&Path>,
     output: &TaskOutput,
     budget: TaskCommandBudget,
     action: &TaskAction,
@@ -604,8 +650,9 @@ pub(super) async fn tasks(
     let operation_budget = OperationBudget {
         deadline: budget.deadline,
     };
+    let bearer = read_websocket_bearer_token(url, bearer_token_file)?;
     let mut client =
-        Connection::connect(cx, url, CliProtocolPolicy::ModernOnly, operation_budget).await?;
+        Connection::connect(cx, url, bearer.as_ref(), CliProtocolPolicy::ModernOnly, operation_budget).await?;
     // Keep the connection outside the timeout future so cleanup still runs
     // when an in-flight RPC, output or subscription wait is abandoned.
     let acquisition = async {
@@ -812,6 +859,92 @@ where
                 })?;
             reconnect_ack_pending = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod bearer_tests {
+    use super::*;
+
+    fn token_file(contents: &[u8]) -> PathBuf {
+        use std::io::Write as _;
+        let identifier = fastmcp_core::draw_security_identifier().unwrap();
+        let suffix = identifier.as_bytes().iter()
+            .map(|byte| format!("{byte:02x}")).collect::<String>();
+        let path = std::env::temp_dir().join(format!("fastmcp-wss-bearer-{suffix}"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true).create_new(true).open(&path).unwrap();
+        file.write_all(contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn websocket_bearer_file_accepts_bounded_tokens_and_rejects_invalid_contents() {
+        for contents in [
+            b"Canary-09._~+/==".as_slice(),
+            b"Canary-09._~+/==\n".as_slice(),
+            b"Canary-09._~+/==\r\n".as_slice(),
+        ] {
+            let path = token_file(contents);
+            let token = read_websocket_bearer_token("wss://localhost/mcp", Some(&path))
+                .unwrap().unwrap();
+            let diagnostic = format!("{token:?}");
+            assert!(!diagnostic.contains("Canary"));
+            assert!(!diagnostic.contains(&path.display().to_string()));
+        }
+        for contents in [
+            Vec::new(), b"\n".to_vec(), b"Canary\ninjected".to_vec(),
+            b"Canary secret".to_vec(), b"Canary\xff".to_vec(),
+            b"Canary:injected".to_vec(), vec![b'a'; 16 * 1024 + 1],
+        ] {
+            let path = token_file(&contents);
+            let error = read_websocket_bearer_token("wss://localhost/mcp", Some(&path))
+                .unwrap_err();
+            assert!(!error.message.contains("Canary"));
+            assert!(!error.message.contains(&path.display().to_string()));
+        }
+    }
+
+    #[test]
+    fn websocket_bearer_rejects_unsafe_destination_before_reading_file() {
+        let missing = Path::new("/fastmcp-wss-credential-must-not-be-opened");
+        for endpoint in [
+            "ws://127.0.0.1:1/mcp",
+            "wss://user:password@localhost/mcp",
+            "wss://localhost/mcp#fragment",
+            "wss://localhost/mcp\r\nInjected: value",
+        ] {
+            let error = read_websocket_bearer_token(endpoint, Some(missing)).unwrap_err();
+            assert!(!error.message.contains("readable regular"));
+            assert!(!error.message.contains("password"));
+            assert!(!error.message.contains("Injected"));
+        }
+        assert!(read_websocket_bearer_token("ws://localhost/mcp", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn websocket_bearer_plaintext_connection_is_refused_before_contact() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("ws://{}/mcp", listener.local_addr().unwrap());
+        let token = WebSocketBearerToken::new("Canary-token".to_owned()).unwrap();
+        build_cli_runtime().unwrap().block_on(async {
+            let cx = Cx::current().unwrap();
+            let policy = fastmcp_client::RequestTimeoutPolicy::new(
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(2),
+            ).unwrap();
+            let result = Connection::connect_with_policy(
+                &cx, &endpoint, Some(&token), CliProtocolPolicy::ModernOnly, policy,
+            ).await;
+            let Err(error) = result else { panic!("plaintext bearer connection was admitted"); };
+            assert!(error.message.contains("wss://"));
+            assert!(!error.message.contains("Canary"));
+        });
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+        );
     }
 }
 
