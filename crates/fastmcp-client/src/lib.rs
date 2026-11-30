@@ -7476,7 +7476,16 @@ where
         let mut last_final_progress = None;
         let mut last_forwarded_progress = None;
         let mut extension_notifications = 0usize;
+        let mut yield_before_receive = false;
         loop {
+            // A readable peer can otherwise keep this future in one poll by
+            // sending live logs, filtered notifications, or reverse calls.
+            // Yield between admitted frames so sibling cancellation and timer
+            // work can run. An already received terminal response still wins
+            // below without an intervening suspension or another owner poll.
+            if std::mem::take(&mut yield_before_receive) {
+                asupersync::runtime::yield_now().await;
+            }
             self.expire_live_websocket_subscriptions().await?;
             if cx.checkpoint().is_err()
                 || cx
@@ -7570,6 +7579,7 @@ where
                 }
                 Err(error) => return Err(self.terminal_transport_error(cx, error).await),
             };
+            yield_before_receive = true;
             let received_at = cx.now();
             if let JsonRpcMessage::Response(response) = frame.message()
                 && response
@@ -7778,9 +7788,6 @@ where
                             progress
                         );
                     }
-                    // A continuously readable progress stream must still let
-                    // the caller's cancellation and runtime timers advance.
-                    asupersync::runtime::yield_now().await;
                     continue;
                 }
                 let retained_progress = self.final_progress_notifications.len();
@@ -38171,6 +38178,179 @@ exec sleep 2
                 .await
                 .expect("live modern progress bypasses an already-full unrelated queue");
             }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    fn websocket_modern_live_log_turn_probe(interrupt: bool) {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for floor in [Some("warning"), Some("error"), None] {
+                asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                    let (mut client, mut peer_io) =
+                        websocket_catalog_test_fixture(&cx, false).await;
+                    let mut parameters = serde_json::json!({
+                        "name": "work",
+                        "_meta": {"progressToken": "log-turn"}
+                    });
+                    if let Some(floor) = floor {
+                        parameters["_meta"][FINAL_LOG_LEVEL_META_KEY] =
+                            serde_json::json!(floor);
+                    }
+                    let parameters = client.with_modern_request_metadata(parameters).unwrap();
+                    let count = MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS + 32;
+                    for index in 0..count {
+                        write_server_text_frame(
+                            &mut peer_io,
+                            &format!(
+                                r#"{{"jsonrpc":"2.0","method":"notifications/message","params":{{"level":"warning","data":{{"index":{index}}}}}}}"#
+                            ),
+                        )
+                        .await;
+                    }
+                    let raw_result = r#"{"resultType":"complete","content":[],"exact":1.2300e+40}"#;
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(r#"{{"jsonrpc":"2.0","id":2,"result":{raw_result}}}"#),
+                    )
+                    .await;
+
+                    let delivered = Arc::new(AtomicUsize::new(0));
+                    let mut on_log = {
+                        let delivered = Arc::clone(&delivered);
+                        move |message: FinalLogMessageParams| {
+                            let index = delivered.fetch_add(1, Ordering::SeqCst);
+                            assert_eq!(message.data["index"], index);
+                        }
+                    };
+                    let mut on_progress = |_: FinalProgressNotificationParams| {
+                        panic!("a log frame must not acquire the progress callback");
+                    };
+                    let cancellation = McpRequestCancellation::new();
+                    let mut pending = Box::pin(
+                        client.request_with_raw_result_and_progress_and_logs(
+                            &cx,
+                            "tools/call",
+                            Some(parameters),
+                            &cancellation,
+                            &mut on_progress,
+                            &mut on_log,
+                        ),
+                    );
+                    let first = std::future::poll_fn(|task_cx| {
+                        Poll::Ready(pending.as_mut().poll(task_cx))
+                    })
+                    .await;
+                    assert!(
+                        first.is_pending(),
+                        "a fully buffered log burst must yield before its terminal response"
+                    );
+                    let expected_first = usize::from(floor == Some("warning"));
+                    assert_eq!(delivered.load(Ordering::SeqCst), expected_first);
+                    if interrupt {
+                        // Cancellation is requested by another owner after
+                        // the receive future yields, not by its log callback.
+                        cancellation.cancel();
+                        let error = pending.await.unwrap_err();
+                        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                        assert_eq!(delivered.load(Ordering::SeqCst), expected_first);
+                        assert_eq!(client.retired_requests.len(), 1);
+                    } else {
+                        let result = pending.await.unwrap();
+                        assert_eq!(result.raw_result.as_deref(), Some(raw_result));
+                        assert_eq!(
+                            delivered.load(Ordering::SeqCst),
+                            if floor == Some("warning") { count } else { 0 }
+                        );
+                        assert!(client.retired_requests.is_empty());
+                    }
+                    assert!(client.transient_request.is_none());
+                    assert!(client.take_final_server_notifications().is_empty());
+                    assert!(client.take_final_progress_notifications().is_empty());
+                    assert!(!client.is_closed());
+                    client.close(&cx).await.unwrap();
+
+                    let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                    receive_websocket_catalog_test_handshake(&mut peer, &cx, false).await;
+                    let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                        panic!("the log receive owner has exactly one admitted request");
+                    };
+                    assert_eq!(request.method, "tools/call");
+                    assert_eq!(request.id, Some(RequestId::Number(2)));
+                    if interrupt {
+                        let JsonRpcMessage::Request(control) = peer.recv(&cx).await.unwrap()
+                        else {
+                            panic!("cancellation must settle the committed log owner");
+                        };
+                        assert_eq!(control.method, "notifications/cancelled");
+                        assert!(control.id.is_none());
+                        assert_eq!(control.params.as_ref().unwrap()["requestId"], 2);
+                    }
+                    assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                })
+                .await
+                .expect("buffered log delivery and cancellation stay bounded");
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_modern_live_logs_yield_without_losing_or_retaining_messages() {
+        websocket_modern_live_log_turn_probe(false);
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_modern_live_logs_yield_to_external_cancellation() {
+        websocket_modern_live_log_turn_probe(true);
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_ready_terminal_response_does_not_yield_to_unrelated_work() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            let (mut client, mut peer_io) =
+                websocket_catalog_test_fixture(&cx, false).await;
+            let raw_result = r#"{"resultType":"complete","content":[],"exact":1.2300e+40}"#;
+            write_server_text_frame(
+                &mut peer_io,
+                &format!(r#"{{"jsonrpc":"2.0","id":2,"result":{raw_result}}}"#),
+            )
+            .await;
+            let parameters = client
+                .with_modern_request_metadata(serde_json::json!({"name": "work"}))
+                .unwrap();
+            let cancellation = McpRequestCancellation::new();
+            let mut on_progress = |_: FinalProgressNotificationParams| {
+                panic!("no progress precedes this terminal response");
+            };
+            let mut on_log = |_: FinalLogMessageParams| {
+                panic!("no log precedes this terminal response");
+            };
+            let mut pending = Box::pin(
+                client.request_with_raw_result_and_progress_and_logs(
+                    &cx,
+                    "tools/call",
+                    Some(parameters),
+                    &cancellation,
+                    &mut on_progress,
+                    &mut on_log,
+                ),
+            );
+            let first = std::future::poll_fn(|task_cx| {
+                Poll::Ready(pending.as_mut().poll(task_cx))
+            })
+            .await;
+            let Poll::Ready(result) = first else {
+                panic!("an already owned terminal response must not be delayed");
+            };
+            assert_eq!(result.unwrap().raw_result.as_deref(), Some(raw_result));
+            drop(pending);
+            assert!(client.transient_request.is_none());
+            assert!(client.retired_requests.is_empty());
+            client.close(&cx).await.unwrap();
         });
     }
 
