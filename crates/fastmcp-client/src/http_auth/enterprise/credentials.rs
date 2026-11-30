@@ -319,6 +319,18 @@ pub(super) struct PendingEnterpriseCredential {
 }
 
 impl PendingEnterpriseCredential {
+    /// Nonsecret provenance of the exact selected protected record. This does
+    /// not copy or retain the plaintext lease, nor extend its acquisition.
+    pub(super) fn provenance(&self) -> EnterpriseCredentialProvenance {
+        EnterpriseCredentialProvenance {
+            revision: self.generation.revision,
+            generation: self.generation.generation,
+            binding_digest: self.binding_digest,
+            store: Arc::clone(&self.store),
+            process: self.process,
+        }
+    }
+
     pub(super) fn valid_until(&self) -> Instant {
         self.generation.valid_until
     }
@@ -379,6 +391,13 @@ pub(super) struct EnterpriseCredentialLease {
 }
 
 impl EnterpriseCredentialLease {
+    pub(super) fn provenance(
+        &self,
+    ) -> Result<EnterpriseCredentialProvenance, EnterpriseCredentialError> {
+        self.check()?;
+        Ok(self.authority.provenance())
+    }
+
     pub(super) fn check(&self) -> Result<(), EnterpriseCredentialError> {
         self.authority.check()
     }
@@ -391,6 +410,72 @@ impl EnterpriseCredentialLease {
         self.check()?;
         std::str::from_utf8(&self.record.as_bytes()[RECORD_HEADER..])
             .map_err(|_| EnterpriseCredentialError::InvalidRecord)
+    }
+}
+
+/// Sealed evidence of a completed confidential acquisition. It owns no secret
+/// and grants no new read. A later IdP exchange must independently select the
+/// same binding, revision and generation before acquiring its own live lease.
+/// Completed assertion/bearer lifetimes do not inherit a past lease's deadline;
+/// process invalidation and source-store quarantine still invalidate this proof.
+pub(super) struct EnterpriseCredentialProvenance {
+    revision: PersistentBlobRevision,
+    generation: u64,
+    binding_digest: Sha256Digest,
+    store: Arc<PersistentBlobStore>,
+    process: ProcessBoundToken,
+}
+
+impl EnterpriseCredentialProvenance {
+    pub(super) const fn revision(&self) -> PersistentBlobRevision {
+        self.revision
+    }
+
+    pub(super) const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(super) const fn binding_digest(&self) -> Sha256Digest {
+        self.binding_digest
+    }
+
+    pub(super) fn check(&self) -> Result<(), EnterpriseCredentialError> {
+        self.process
+            .verify()
+            .map_err(|_| EnterpriseCredentialError::ProcessChanged)?;
+        if self.store.is_quarantined() {
+            return Err(EnterpriseCredentialError::StoreUnavailable);
+        }
+        Ok(())
+    }
+
+    pub(super) fn admit_binding(
+        &self,
+        profile: &EnterpriseProfile,
+        snapshot: &EnterpriseIdentitySnapshotKey,
+        role: EnterpriseCredentialRole,
+    ) -> Result<(), EnterpriseCredentialError> {
+        self.check()?;
+        let expected = EnterpriseCredentialBinding::new(profile.clone(), snapshot.clone(), role)?;
+        if self.binding_digest != expected.digest {
+            return Err(EnterpriseCredentialError::BindingMismatch);
+        }
+        Ok(())
+    }
+
+    pub(super) fn admit_selection(
+        &self,
+        selected: &Self,
+    ) -> Result<(), EnterpriseCredentialError> {
+        self.check()?;
+        selected.check()?;
+        if self.binding_digest != selected.binding_digest
+            || self.revision != selected.revision
+            || self.generation != selected.generation
+        {
+            return Err(EnterpriseCredentialError::BindingMismatch);
+        }
+        Ok(())
     }
 }
 

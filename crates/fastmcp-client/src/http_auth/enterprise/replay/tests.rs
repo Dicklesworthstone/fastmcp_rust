@@ -635,9 +635,24 @@ impl ExchangeReplayFixture {
         assertion: EnterpriseIdentityAssertion,
         now: SystemTime,
     ) -> Result<ReservedIdentityAssertion, IdentityAssertionReplayError> {
+        let selected_flow = assertion
+            .authorization_code_evidence()
+            .map_or_else(|| flow(10), |origin| origin.flow_evidence());
+        self.reserve_with_flow(cx, profile, assertion, selected_flow, now)
+            .await
+    }
+
+    pub(in crate::http_auth::enterprise) async fn reserve_with_flow(
+        &self,
+        cx: &Cx,
+        profile: &EnterpriseProfile,
+        assertion: EnterpriseIdentityAssertion,
+        flow: IdentityAssertionFlowEvidence,
+        now: SystemTime,
+    ) -> Result<ReservedIdentityAssertion, IdentityAssertionReplayError> {
         self.0
             .replay
-            .reserve(cx, profile, assertion, flow(10), now, deadline(cx))
+            .reserve(cx, profile, assertion, flow, now, deadline(cx))
             .await
     }
 

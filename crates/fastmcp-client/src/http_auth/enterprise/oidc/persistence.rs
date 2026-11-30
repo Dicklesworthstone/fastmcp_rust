@@ -281,6 +281,7 @@ impl OidcPendingFlowStore {
             browser_binding,
             launch,
             callback_receipt,
+            redemption_revision: None,
         })
     }
 }
@@ -465,6 +466,7 @@ pub(super) struct OidcFlowCustodyGuard {
     browser_binding: Arc<OidcBrowserFlowBinding>,
     launch: Option<OidcVerifiedBrowserLaunch>,
     callback_receipt: Option<[u8; 32]>,
+    redemption_revision: Option<PersistentBlobRevision>,
 }
 
 impl OidcFlowCustodyGuard {
@@ -510,17 +512,65 @@ impl OidcFlowCustodyGuard {
     /// The irreversible code boundary. No bytes reach serialization until the
     /// exact protected revision has become a secret-free consumed record.
     pub(super) async fn claim_code(
-        &self,
+        &mut self,
         cx: &Cx,
         revision: &PersistentBlobRevision,
         deadline: Time,
     ) -> Result<(), OidcPendingFlowError> {
         let launch = self.launch.as_ref().ok_or(OidcPendingFlowError::LaunchRequired)?;
-        if self.callback_receipt.is_none() {
+        if self.callback_receipt.is_none() || self.redemption_revision.is_some() {
             return Err(OidcPendingFlowError::InvalidRecord);
         }
         admit_launch_revision(launch, revision, 2)?;
-        self.consume(cx, revision, deadline).await
+        let deadline = self.deadline(cx, deadline)?;
+        let terminal = self.store.replace(
+            cx, revision, consumed_record(self.binding)?, deadline,
+        ).await.map_err(store_error)?;
+        check_runtime(cx)?;
+        self.check()?;
+        admit_launch_revision(launch, &terminal, 3)?;
+        // Only a known successful exact-revision CAS can become assertion
+        // evidence. Uncertain outcomes never regain the code or this receipt.
+        self.redemption_revision = Some(terminal);
+        Ok(())
+    }
+
+    /// Ends acquisition only after the sealed native driver has admitted the
+    /// response. The resulting guard retains no code, nonce, verifier, session
+    /// or temporary credential lease. Signed assertion/exchange deadlines then
+    /// govern use; the expired acquisition budget cannot become a new deadline.
+    pub(super) fn into_assertion_custody(
+        self,
+    ) -> Result<OidcAssertionCustody, OidcCodeFlowError> {
+        self.check()?;
+        let terminal_revision = self.redemption_revision
+            .ok_or(OidcCodeFlowError::PersistentCustodyUnavailable)?;
+        let launch = self.launch
+            .ok_or(OidcCodeFlowError::PersistentCustodyUnavailable)?;
+        let callback_receipt = self.callback_receipt
+            .ok_or(OidcCodeFlowError::PersistentCustodyUnavailable)?;
+        admit_launch_revision(&launch, &terminal_revision, 3)
+            .map_err(|_| OidcCodeFlowError::PersistentCustodyUnavailable)?;
+        let mut flow = b"fastmcp-oidc-assertion-origin-flow-v1".to_vec();
+        flow.extend_from_slice(&terminal_revision.namespace_digest());
+        flow.extend_from_slice(&terminal_revision.record_id());
+        let flow_id = digest(&flow, MAX_BINDING_BYTES)?;
+        let session_digest = digest(
+            self.browser_binding.session.as_str().as_bytes(), MAX_BROWSER_SESSION_BYTES,
+        )?;
+        let flow = super::super::replay::IdentityAssertionFlowEvidence::new(
+            flow_id, session_digest,
+        ).map_err(|_| OidcCodeFlowError::PersistentCustodyUnavailable)?;
+        Ok(OidcAssertionCustody {
+            store: self.store,
+            process: self.process,
+            snapshot: self.snapshot,
+            binding: self.binding,
+            terminal_revision,
+            launch,
+            callback_receipt,
+            flow,
+        })
     }
 
     async fn consume(
@@ -579,6 +629,40 @@ impl OidcFlowCustodyGuard {
                 result.map(Ok)
             }).await
         }).await
+    }
+}
+
+/// Nonsecret terminal origin retained by the assertion and all derived grants.
+/// Historical browser/configuration authority is sealed in the bound digests;
+/// reconstruction or policy rotation cannot substitute current configuration.
+pub(super) struct OidcAssertionCustody {
+    store: Arc<PersistentBlobStore>,
+    process: ProcessBoundToken,
+    pub(super) snapshot: EnterpriseIdentitySnapshotKey,
+    pub(super) binding: [u8; 32],
+    pub(super) terminal_revision: PersistentBlobRevision,
+    pub(super) launch: OidcVerifiedBrowserLaunch,
+    pub(super) callback_receipt: [u8; 32],
+    pub(super) flow: super::super::replay::IdentityAssertionFlowEvidence,
+}
+
+impl OidcAssertionCustody {
+    pub(super) fn check(&self) -> Result<(), OidcCodeFlowError> {
+        if self.store.is_quarantined() || self.process.verify().is_err() {
+            return Err(OidcCodeFlowError::PersistentCustodyUnavailable);
+        }
+        Ok(())
+    }
+
+    pub(super) fn admit_snapshot(
+        &self,
+        snapshot: &EnterpriseIdentitySnapshotKey,
+    ) -> Result<(), OidcCodeFlowError> {
+        self.check()?;
+        if snapshot != &self.snapshot {
+            return Err(OidcCodeFlowError::PersistentCustodyUnavailable);
+        }
+        Ok(())
     }
 }
 

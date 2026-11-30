@@ -9,10 +9,12 @@
 //! between the original verified OIDC identity and its returned signed ID-JAG.
 //! Provider-backed entry points acquire role-bound credentials from an exact
 //! protected blob revision and retain revocable custody through the exchange.
-//! This does not activate EMA or issue browser-flow or external
-//! identity/deployment attestations. Those trust boundaries remain additional
-//! requirements for the complete enterprise profile. Embeddings run
-//! synchronous signature admission on their caller-owned bounded CPU lane.
+//! Protected entry points retain sealed browser/code provenance through replay,
+//! both later exchanges and policy-owned HTTP credentials. Local codecs remain
+//! explicit components and cannot manufacture that provenance. Provider and
+//! identity/deployment qualification remain additional requirements for the
+//! complete enterprise profile. Embeddings run synchronous signature admission
+//! on their caller-owned bounded CPU lane.
 
 #[cfg(test)]
 pub(in crate::http_auth) mod tests;
@@ -42,13 +44,15 @@ use fastmcp_transport::{
 
 use super::credentials::{
     EnterpriseClientCredentialProvider, EnterpriseCredentialError, EnterpriseCredentialLease,
-    EnterpriseCredentialRole,
+    EnterpriseCredentialProvenance, EnterpriseCredentialRole,
 };
 use super::identity::{
     EnterpriseIdentityError, EnterpriseIdentitySnapshotKey, EnterpriseSubjectMappingTable,
     LocalEnterpriseSubjectId,
 };
-use super::oidc::{OidcCodeFlowError, OidcCodeGrant};
+use super::oidc::{
+    OidcAuthorizationCodeAssertionEvidence, OidcCodeFlowError, OidcCodeGrant,
+};
 use super::policy::{
     EnterpriseClientAuthentication, EnterpriseProfile, ID_JAG_TOKEN_TYPE, IdJagGrantedScopeSet,
     JWT_BEARER_GRANT, TOKEN_EXCHANGE_GRANT,
@@ -271,10 +275,63 @@ pub struct EnterpriseIdentityAssertion {
     profile: EnterpriseProfile,
     policy: EnterpriseResponsePolicy,
     received_at: SystemTime,
+    temporary_access_token_digest: [u8; 32],
+    authorization_code_evidence: Option<Arc<OidcAuthorizationCodeAssertionEvidence>>,
 }
 impl EnterpriseIdentityAssertion {
     pub fn identity(&self) -> &VerifiedOidcIdToken {
         &self.identity
+    }
+
+    /// Present only after the native protected browser/code/credential path.
+    /// Local semantic admission and local confidential codecs cannot mint it.
+    pub fn authorization_code_evidence(&self) -> Option<&OidcAuthorizationCodeAssertionEvidence> {
+        self.authorization_code_evidence.as_deref()
+    }
+
+    pub(super) const fn temporary_access_token_digest(&self) -> [u8; 32] {
+        self.temporary_access_token_digest
+    }
+
+    pub(super) fn attach_authorization_code_evidence(
+        &mut self,
+        evidence: OidcAuthorizationCodeAssertionEvidence,
+    ) -> Result<(), OidcCodeFlowError> {
+        if self.authorization_code_evidence.is_some() {
+            return Err(OidcCodeFlowError::PersistentCustodyUnavailable);
+        }
+        evidence.admit_assertion(
+            self.identity.compact_digest().as_bytes(), &self.temporary_access_token_digest,
+        )?;
+        self.authorization_code_evidence = Some(Arc::new(evidence));
+        self.check_assertion_binding()
+    }
+
+    pub(super) fn authorization_code_guard(
+        &self,
+    ) -> Option<Arc<OidcAuthorizationCodeAssertionEvidence>> {
+        self.authorization_code_evidence.as_ref().map(Arc::clone)
+    }
+
+    pub(super) fn take_authorization_code_evidence(
+        &mut self,
+    ) -> Option<Arc<OidcAuthorizationCodeAssertionEvidence>> {
+        self.authorization_code_evidence.take()
+    }
+
+    /// Check the exact retained token again at each consuming boundary. Cached
+    /// verified facts cannot license a different compact JWS with equal claims.
+    pub(super) fn check_assertion_binding(&self) -> Result<(), OidcCodeFlowError> {
+        let actual = fastmcp_core::crypto::sha256_bounded(
+            self.compact_assertion.as_str().as_bytes(), MAX_ENTERPRISE_EXCHANGE_RESPONSE_BYTES,
+        ).map_err(|_| OidcCodeFlowError::PersistentCustodyUnavailable)?;
+        if actual != self.identity.compact_digest() {
+            return Err(OidcCodeFlowError::PersistentCustodyUnavailable);
+        }
+        if let Some(evidence) = &self.authorization_code_evidence {
+            evidence.admit_assertion(actual.as_bytes(), &self.temporary_access_token_digest)?;
+        }
+        Ok(())
     }
 }
 
@@ -463,7 +520,11 @@ impl EnterpriseProfile {
         if identity.expires_at() <= received_at {
             return Err(EnterpriseResponseError::InvalidLifetime);
         }
-        // This temporary token never enters a bearer, refresh, cache or result owner.
+        let temporary_access_token_digest = fastmcp_core::crypto::sha256_bounded(
+            access.as_str().as_bytes(), MAX_ENTERPRISE_EXCHANGE_RESPONSE_BYTES,
+        ).map_err(|_| EnterpriseResponseError::InvalidResponse)?.into_bytes();
+        // Only this digest survives. The temporary token never enters a bearer,
+        // refresh, cache or result owner, including when at_hash is absent.
         drop(access);
         Ok(EnterpriseResponseOutcome::Success {
             value: EnterpriseIdentityAssertion {
@@ -472,6 +533,8 @@ impl EnterpriseProfile {
                 profile: self.clone(),
                 policy,
                 received_at,
+                temporary_access_token_digest,
+                authorization_code_evidence: None,
             },
             cache,
         })
@@ -662,7 +725,7 @@ fn bounded_expiry(
 const SUBJECT_TOKEN_TYPE_ID_TOKEN: &str = "urn:ietf:params:oauth:token-type:id_token";
 const MAX_ENTERPRISE_CLIENT_SECRET_BYTES: usize = 4_096;
 const MAX_ENTERPRISE_EXCHANGE_FORM_BYTES: usize = 32 * 1_024;
-const MAX_ENTERPRISE_EXCHANGE_RESPONSE_BYTES: usize = 64 * 1_024;
+pub(super) const MAX_ENTERPRISE_EXCHANGE_RESPONSE_BYTES: usize = 64 * 1_024;
 
 /// Bounded confidential client secret for one enterprise role (IdP or Resource AS).
 ///
@@ -803,6 +866,11 @@ pub struct EnterpriseExchangedIdJag {
 }
 
 impl EnterpriseExchangedIdJag {
+    /// The protected browser/code origin retained through durable reservation.
+    pub fn authorization_code_evidence(&self) -> Option<&OidcAuthorizationCodeAssertionEvidence> {
+        self.reservation.authorization_code_evidence()
+    }
+
     /// Original signed OIDC facts from the exact reserved assertion dispatched
     /// by stage one. No compact token, nonce or temporary access token survives.
     pub fn identity(&self) -> &VerifiedOidcIdToken {
@@ -889,6 +957,11 @@ pub struct EnterpriseBoundAccessToken {
 }
 
 impl EnterpriseBoundAccessToken {
+    /// The original protected acquisition evidence retained through both POSTs.
+    pub fn authorization_code_evidence(&self) -> Option<&OidcAuthorizationCodeAssertionEvidence> {
+        self.reservation.authorization_code_evidence()
+    }
+
     /// Inspects the admitted scope/resource/expiry metadata without exposing token bytes.
     #[must_use]
     pub fn response(&self) -> &EnterpriseAccessTokenResponse {
@@ -909,8 +982,10 @@ impl EnterpriseBoundAccessToken {
     /// overlay. Token and independently supplied metadata deadlines can only
     /// shorten the resulting lifetime. Policy rotation, revoke and owner drop
     /// invalidate every clone. The sealed exchange process/restore guard is
-    /// retained and checked before subsequent use. This binding does not attest the
-    /// separate browser, identity, or durable replay deployment boundaries.
+    /// retained and checked before subsequent use. This path requires the sealed
+    /// protected browser/code origin and its exact identity snapshot; locally
+    /// admitted assertions cannot activate the policy. External browser,
+    /// identity and durable replay deployment qualification remain independent.
     pub fn into_http_credential(
         self,
         policy: &super::http::EnterpriseHttpPolicy,
@@ -920,6 +995,8 @@ impl EnterpriseBoundAccessToken {
         use super::http::EnterpriseHttpPolicyError;
 
         policy.admit(&self.profile, self.subject_binding.snapshot())?;
+        self.reservation.admit_credential_snapshot(Some(self.subject_binding.snapshot()))
+            .map_err(|_| EnterpriseHttpPolicyError::CredentialUnavailable)?;
         let credential = self
             .into_guarded_bearer_credential(now_monotonic, received_at_wall)
             .map_err(|_| EnterpriseHttpPolicyError::CredentialUnavailable)?;
@@ -1044,11 +1121,11 @@ struct ExchangeDriverInner {
 /// The native HTTP codec and TLS stack's private transient buffers remain
 /// outside that limited ownership guarantee.
 ///
-/// This is a low-level transport component, not complete EMA activation. Raw
-/// secrets supplied here do not attest a confidential credential provider, and
-/// the required reservation's local flow identifiers do not attest browser
-/// acquisition. Store durability, credential custody, browser custody and
-/// deployment qualification remain independent trust boundaries.
+/// This is a transport component, not complete EMA activation. Protected
+/// entry points require and preserve native browser/code evidence; explicit
+/// local-secret APIs do not promote local correlation into that authority.
+/// Store durability, credential and browser adapter qualification, distinct
+/// assertion recovery and deployment identity remain independent boundaries.
 #[derive(Clone)]
 pub struct EnterpriseExchangeDriver {
     inner: Arc<ExchangeDriverInner>,
@@ -1219,6 +1296,7 @@ impl EnterpriseExchangeDriver {
                 &self.inner.profile,
                 EnterpriseCredentialRole::Idp,
                 deadline,
+                None,
                 || {
                     grant
                         .check_custody()
@@ -1267,7 +1345,7 @@ impl EnterpriseExchangeDriver {
         };
         let outcome = deadline.admit_response(&admitted, || {
             response_admission
-                .admit_token_response(
+                .admit_native_token_response(
                     EnterpriseTokenResponse {
                         status: response.status(),
                         headers: response.headers(),
@@ -1275,6 +1353,8 @@ impl EnterpriseExchangeDriver {
                     },
                     oidc_keys,
                     clock.wall_now()?,
+                    credential.provenance()?,
+                    response.provenance(),
                 )
                 .map_err(EnterpriseExchangeError::CodeFlowRejected)
         })?;
@@ -1326,9 +1406,11 @@ impl EnterpriseExchangeDriver {
         .await
     }
 
-    /// Exchanges a durably reserved identity using only the selected protected
-    /// IdP credential provider. Input/key/tenant admission precedes secret
-    /// acquisition; the replay guard stays live through acquisition and POST.
+    /// Exchanges a durably reserved identity from the protected browser/code
+    /// redeemer. Its snapshot and exact original IdP credential binding,
+    /// revision and generation must still match before any secret is read.
+    /// Input/key/tenant admission precedes acquisition; source-store and replay
+    /// guards stay live through acquisition, POST and response validation.
     #[allow(clippy::too_many_arguments)]
     pub async fn exchange_identity_for_id_jag_with_provider(
         &self,
@@ -1385,6 +1467,8 @@ impl EnterpriseExchangeDriver {
         let (assertion, reservation) = reserved
             .into_exchange(profile)
             .map_err(map_reservation_error)?;
+        reservation.admit_credential_snapshot(credentials.snapshot())
+            .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
         if assertion.profile != *profile
             || assertion.policy != self.inner.response_policy
             || id_jag_keys.issuer() != profile.idp_issuer()
@@ -1414,9 +1498,12 @@ impl EnterpriseExchangeDriver {
                 profile,
                 EnterpriseCredentialRole::Idp,
                 deadline,
+                reservation.idp_credential(),
                 || reservation.check().map_err(map_reservation_error),
             )
             .await?;
+        assertion.check_assertion_binding()
+            .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
         let scope_wire = profile.requested_scopes().as_wire_value();
         let mut fields: Vec<(&str, &str)> = vec![
             ("grant_type", TOKEN_EXCHANGE_GRANT),
@@ -1535,9 +1622,11 @@ impl EnterpriseExchangeDriver {
         .await
     }
 
-    /// Redeems the exact exchanged assertion using only a protected Resource-AS
-    /// credential. The required subject mapping is resolved before any provider
-    /// access and the provider must bind that same independently current snapshot.
+    /// Redeems the exact exchanged assertion using a protected Resource-AS
+    /// credential. The original protected browser/code snapshot must match the
+    /// independently current subject mapping and provider. Missing or changed
+    /// origin is refused before any provider read; both source-store and replay
+    /// guards remain attached through the resulting HTTP credential.
     pub async fn exchange_id_jag_for_access_token_with_provider(
         &self,
         cx: &Cx,
@@ -1592,6 +1681,12 @@ impl EnterpriseExchangeDriver {
             expires_at_monotonic,
         } = exchanged;
         reservation.check().map_err(map_reservation_error)?;
+        reservation.admit_credential_snapshot(credentials.snapshot())
+            .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
+        if let Some(origin) = reservation.authorization_code_evidence() {
+            origin.admit_snapshot(expected_snapshot)
+                .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
+        }
         if id_jag.profile != *profile || id_jag.policy != self.inner.response_policy {
             return Err(EnterpriseExchangeError::ResponseRejected(
                 EnterpriseResponseError::PolicyBindingMismatch,
@@ -1637,6 +1732,7 @@ impl EnterpriseExchangeDriver {
                 profile,
                 EnterpriseCredentialRole::ResourceAuthorizationServer,
                 deadline,
+                None,
                 || {
                     reservation.check().map_err(map_reservation_error)?;
                     subject_binding.check(clock.wall_now()?)
@@ -1794,12 +1890,20 @@ enum ExchangeCredentials<'a> {
 }
 
 impl<'a> ExchangeCredentials<'a> {
+    fn snapshot(&self) -> Option<&EnterpriseIdentitySnapshotKey> {
+        match self {
+            Self::Local(_) => None,
+            Self::Protected { expected_snapshot, .. } => Some(*expected_snapshot),
+        }
+    }
+
     async fn acquire(
         self,
         admitted: &Cx,
         profile: &EnterpriseProfile,
         role: EnterpriseCredentialRole,
         deadline: ExchangeDeadline,
+        original_credential: Option<&EnterpriseCredentialProvenance>,
         check_input: impl Fn() -> Result<(), EnterpriseExchangeError>,
     ) -> Result<(ExchangeCredential<'a>, ExchangeDeadline), EnterpriseExchangeError> {
         deadline.check(admitted)?;
@@ -1813,6 +1917,10 @@ impl<'a> ExchangeCredentials<'a> {
                 let selected = provider
                     .select(profile, expected_snapshot, role)
                     .map_err(EnterpriseExchangeError::CredentialRejected)?;
+                if let Some(original) = original_credential {
+                    original.admit_selection(&selected.provenance())
+                        .map_err(EnterpriseExchangeError::CredentialRejected)?;
+                }
                 let deadline = deadline.cap_until(admitted, selected.valid_until())?;
                 let lease = deadline
                     .run_with_credential(
@@ -1844,6 +1952,17 @@ enum ExchangeCredential<'a> {
 }
 
 impl ExchangeCredential<'_> {
+    fn provenance(
+        &self,
+    ) -> Result<Option<EnterpriseCredentialProvenance>, EnterpriseExchangeError> {
+        match self {
+            Self::Local(_) => Ok(None),
+            Self::Protected(lease) => lease.provenance()
+                .map(Some)
+                .map_err(EnterpriseExchangeError::CredentialRejected),
+        }
+    }
+
     fn as_str(&self) -> Result<&str, EnterpriseExchangeError> {
         match self {
             Self::Local(secret) => Ok(secret.as_str()),
