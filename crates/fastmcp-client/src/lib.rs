@@ -290,10 +290,11 @@ use fastmcp_protocol::extensions::{
 #[cfg(feature = "websocket-experimental")]
 use fastmcp_protocol::methods::Final2026EnvelopeKind;
 use fastmcp_protocol::methods::{
-    Final2026Peer, NOTIFICATIONS_CANCELLED, NOTIFICATIONS_MESSAGE, NOTIFICATIONS_PROGRESS,
-    NOTIFICATIONS_PROMPTS_LIST_CHANGED, NOTIFICATIONS_RESOURCES_LIST_CHANGED,
-    NOTIFICATIONS_RESOURCES_UPDATED, NOTIFICATIONS_ROOTS_LIST_CHANGED,
-    NOTIFICATIONS_TOOLS_LIST_CHANGED, final_2026_07_28_method,
+    Final2026Peer, Legacy2024Direction, Legacy2024EnvelopeKind, NOTIFICATIONS_CANCELLED,
+    NOTIFICATIONS_MESSAGE, NOTIFICATIONS_PROGRESS, NOTIFICATIONS_PROMPTS_LIST_CHANGED,
+    NOTIFICATIONS_RESOURCES_LIST_CHANGED, NOTIFICATIONS_RESOURCES_UPDATED,
+    NOTIFICATIONS_ROOTS_LIST_CHANGED, NOTIFICATIONS_TOOLS_LIST_CHANGED,
+    final_2026_07_28_method, legacy_2024_11_05_method,
 };
 use fastmcp_protocol::protocol_policy::MODERN_PROTOCOL_VERSION;
 #[cfg(feature = "tasks")]
@@ -20117,6 +20118,11 @@ impl StdioRequestExecutor {
     /// A completed handle is observed with [`Self::try_take_response`] after
     /// the owning [`Client`] drives ingress.
     ///
+    /// Exact-2024 executors validate known core request directions and envelopes,
+    /// and reject repeated initialization and modern core methods before
+    /// allocating an ID or writing a frame. Unknown private methods remain
+    /// available through this raw API.
+    ///
     /// A Modern2026 executor stamps the configured protocol version, client
     /// identity and capabilities. Caller metadata cannot replace those fields;
     /// other metadata, including progress tokens, remains request-local.
@@ -20270,6 +20276,7 @@ impl StdioRequestExecutor {
                 "Registered final extension methods require an admitted final extension API",
             ));
         }
+        self.admit_legacy_client_request(&method)?;
         let params = self.decorate_modern_request_parameters(params, metadata_policy)?;
         let id = next_stdio_request_id(&self.next_id)?;
         let id = i64::try_from(id).expect("client request ID allocator enforces the i64 bound");
@@ -20289,6 +20296,37 @@ impl StdioRequestExecutor {
             execution,
             require_result_source: false,
         })
+    }
+
+    fn admit_legacy_client_request(&self, method: &str) -> McpResult<()> {
+        if self.peer_era != ProtocolEra::Legacy2024 {
+            return Ok(());
+        }
+        let Some(definition) = legacy_2024_11_05_method(method) else {
+            if final_2026_07_28_method(method).is_some() {
+                return Err(McpError::invalid_params(
+                    "Modern core method cannot be sent over MCP 2024-11-05 stdio",
+                ));
+            }
+            // Preserve private methods on this raw API, while reserving known
+            // core names for their selected protocol era.
+            return Ok(());
+        };
+        if method == "initialize" {
+            return Err(McpError::invalid_params(
+                "Negotiated stdio requests cannot replay initialize",
+            ));
+        }
+        if !matches!(
+            definition.direction,
+            Legacy2024Direction::ClientToServer | Legacy2024Direction::Bidirectional
+        ) || definition.envelope != Legacy2024EnvelopeKind::Request
+        {
+            return Err(McpError::invalid_params(
+                "Stdio raw request method has the wrong direction or envelope in MCP 2024-11-05",
+            ));
+        }
+        Ok(())
     }
 
     /// Commits one admitted extension request without waiting for its result.
@@ -65580,6 +65618,81 @@ IFS= read -r second || exit 91
                     .is_err()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn negotiated_legacy_stdio_requests_reject_invalid_core_envelopes_before_contact() {
+        let script = r#"
+            id=2
+            while IFS= read -r request; do
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"observed":%s}}\n' "$id" "$request"
+                id=$((id + 1))
+            done
+        "#;
+        let mut client = make_shell_scripted_initialized_client(script, Duration::from_secs(1));
+        let cx = Cx::for_request();
+        let executor = client.multiplexed_stdio_executor().unwrap();
+        let cloned_executor = executor.clone();
+        assert!(client.is_initialized());
+        assert_eq!(client.peek_next_request_id(), 2);
+
+        for method in [
+            "initialize",
+            "sampling/createMessage",
+            "roots/list",
+            "notifications/initialized",
+            "notifications/roots/list_changed",
+            "notifications/progress",
+            "notifications/cancelled",
+            "notifications/resources/updated",
+            "server/discover",
+            "subscriptions/listen",
+        ] {
+            for through_client in [false, true] {
+                let result = if through_client {
+                    client.start_multiplexed_request(&cx, method, Some(serde_json::json!({})))
+                } else {
+                    cloned_executor.execute(&cx, method, Some(serde_json::json!({})))
+                };
+                let error = result.expect_err("invalid core request must fail before commitment");
+                assert_eq!(
+                    error.code,
+                    McpErrorCode::InvalidParams,
+                    "{method}, through_client={through_client}"
+                );
+                assert_eq!(client.peek_next_request_id(), 2);
+                assert!(executor.executor.pending_records().is_empty());
+                assert!(executor.executor.terminal_error().is_none());
+                assert!(client.is_initialized());
+                assert!(!client.transport_is_closed());
+            }
+        }
+
+        let mut ping = client
+            .start_multiplexed_request(&cx, "ping", Some(serde_json::json!({})))
+            .expect("local rejections leave valid legacy requests usable");
+        assert_eq!(ping.request_id(), &RequestId::Number(2));
+        let response = client.wait_multiplexed_request(&cx, &mut ping).unwrap();
+        let result = response.result.expect("the peer echoes its first wire frame");
+        assert_eq!(result["observed"]["method"], "ping");
+        assert_eq!(result["observed"]["id"], 2);
+
+        let parameters = serde_json::json!({"payload": "private"});
+        let mut private = cloned_executor
+            .execute(&cx, "com.example/private", Some(parameters.clone()))
+            .expect("the raw API retains unknown private methods");
+        assert_eq!(private.request_id(), &RequestId::Number(3));
+        let response = client.wait_multiplexed_request(&cx, &mut private).unwrap();
+        let result = response.result.expect("the peer echoes its second wire frame");
+        assert_eq!(result["observed"]["method"], "com.example/private");
+        assert_eq!(result["observed"]["id"], 3);
+        assert_eq!(result["observed"]["params"], parameters);
+        assert_eq!(client.peek_next_request_id(), 4);
+        assert!(executor.executor.pending_records().is_empty());
+        assert!(client.is_initialized());
+        client.close().expect("legacy admission probe cleanup");
     }
 
     #[cfg(unix)]
