@@ -2819,7 +2819,7 @@ impl Router {
             let Some(existing) = entry.matcher.as_ref() else {
                 continue;
             };
-            if reversible_templates_may_overlap(candidate, existing)? {
+            if candidate.may_overlap(existing) {
                 return Err(McpError::invalid_params(
                     "resource template collides with an admitted final resource template",
                 ));
@@ -7222,17 +7222,12 @@ impl Router {
 
         for (index, (left_uri, left)) in template_routes.iter().enumerate() {
             for (right_uri, right) in template_routes.iter().skip(index + 1) {
-                match reversible_templates_may_overlap(left, right) {
-                    Ok(true) => collisions.push(format!(
+                if left.may_overlap(right) {
+                    collisions.push(format!(
                         "Mount rejected because final resource template languages collide; left_template_key={}; right_template_key={}",
                         safe_log_label(left_uri),
                         safe_log_label(right_uri)
-                    )),
-                    Ok(false) => {}
-                    Err(_) => collisions.push(format!(
-                        "Mount rejected because a final resource template lost match admission; template_key={}",
-                        safe_log_label(left_uri)
-                    )),
+                    ));
                 }
             }
         }
@@ -8889,37 +8884,6 @@ fn resource_template_specificity(
         }
     }
     (literal_bytes, literal_parts, template.parts().len())
-}
-
-/// Returns whether two reversible template languages might intersect.
-///
-/// A literal prefix is emitted before any expression and therefore provides a
-/// byte-exact proof of disjointness when the prefixes disagree. When the
-/// prefixes are compatible, reject conservatively: an RFC 6570 capture can be
-/// omitted or can absorb following literals, so accepting without a full
-/// language-intersection proof would reintroduce dispatch-order authority.
-fn reversible_templates_may_overlap(
-    left: &ReversibleResourceTemplate,
-    right: &ReversibleResourceTemplate,
-) -> McpResult<bool> {
-    let left_prefix = reversible_template_leading_literal_prefix(left)?;
-    let right_prefix = reversible_template_leading_literal_prefix(right)?;
-    Ok(left_prefix.starts_with(&right_prefix) || right_prefix.starts_with(&left_prefix))
-}
-
-fn reversible_template_leading_literal_prefix(
-    matcher: &ReversibleResourceTemplate,
-) -> McpResult<String> {
-    let mut literal = String::new();
-    for part in matcher.template().parts() {
-        let UriTemplatePart::Literal(part) = part else {
-            break;
-        };
-        literal.push_str(part);
-    }
-    fastmcp_protocol::UriTemplate::parse(&literal)
-        .and_then(|template| template.expand(&fastmcp_protocol::TemplateValues::new()))
-        .map_err(|_| McpError::internal_error("admitted resource template lost literal prefix"))
 }
 
 // ============================================================================
@@ -22024,6 +21988,52 @@ mod router_tests {
             template_count,
             "rejected template admission cannot mutate the registered catalog"
         );
+    }
+
+    #[test]
+    fn final_resources_read_routes_shared_prefixes_by_mandatory_suffix() {
+        let mut router = Router::new();
+        let mut mounted = Router::new();
+        for (destination, suffix) in [(&mut router, "json"), (&mut mounted, "csv")] {
+            let template = format!("mcp://reports/{{name}}.{suffix}");
+            destination
+                .add_resource_with_behavior(
+                    RoutedTemplateResource::new(&template, suffix),
+                    crate::DuplicateBehavior::Replace,
+                )
+                .unwrap();
+        }
+        assert!(router.mount_resources(mounted, None).is_success());
+        router
+            .add_resource_with_behavior(
+                RoutedTemplateResource::new("mcp://reports/{name}.txt", "txt"),
+                crate::DuplicateBehavior::Replace,
+            )
+            .expect("disjoint suffixes also work at direct registration");
+        let error = router
+            .add_resource_with_behavior(
+                RoutedTemplateResource::new("mcp://reports/{name}.geo.json", "overlap"),
+                crate::DuplicateBehavior::Replace,
+            )
+            .expect_err("a .geo.json resource could also select the .json route");
+        assert_eq!(error.code, McpErrorCode::InvalidParams);
+        assert_eq!(router.resource_templates_count(), 3);
+
+        let cx = Cx::for_testing();
+        let state = SessionState::new();
+        let ctx = request_context(&cx, 29_100, Budget::INFINITE, &state);
+        for suffix in ["json", "csv", "txt"] {
+            let uri = format!("mcp://reports/archive.{suffix}.{suffix}");
+            let request =
+                template_catalog_request("resources/read", serde_json::json!({"uri": uri}));
+            let result = block_on(router.dispatch_stateless(&ctx, &request)).unwrap();
+            assert_eq!(result["contents"][0]["uri"], uri);
+            assert_eq!(result["contents"][0]["text"], format!("reader:{suffix}"));
+            let route = router
+                .resolve_resource_for_era(&uri, Some(ProtocolEra::Modern2026))
+                .unwrap();
+            assert_eq!(route.params["name"], format!("archive.{suffix}"));
+        }
     }
 
     #[test]
