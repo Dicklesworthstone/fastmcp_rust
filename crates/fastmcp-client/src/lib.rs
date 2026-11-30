@@ -7185,8 +7185,8 @@ where
     /// also retained in [`Self::take_final_progress_notifications`] or
     /// [`Self::take_legacy_notifications`]. Exact-2024 updates use the same
     /// typed progress view as stdio, without adding modern wire fields. Valid
-    /// matching duplicate or decreasing legacy updates are consumed without
-    /// delivery. Unrelated notifications keep their connection ownership.
+    /// matching duplicate or decreasing updates are consumed without delivery
+    /// in either era. Unrelated notifications keep their connection ownership.
     ///
     /// Cancellation before sending starts writes nothing. Interruption before
     /// send commitment makes the connection terminal because the request may
@@ -7703,20 +7703,20 @@ where
                     }
                     continue;
                 }
-                let legacy_live_progress = if callbacks.on_progress.is_some()
-                    && self.selected_protocol_era() == ProtocolEra::Legacy2024
+                let live_progress = if callbacks.on_progress.is_some()
                     && let Some(expected_key) = expected_progress_key.as_ref()
                     && let JsonRpcMessage::Request(notification) = frame.message()
                     && server_notification_kind(notification)
                         == Some(ServerNotificationKind::Progress)
                     && let Some(params) = notification.params.as_ref()
                     && let Some(object) = params.as_object()
-                    && object.keys().all(|member| {
-                        matches!(
-                            member.as_str(),
-                            "progressToken" | "progress" | "total" | "message" | "_meta"
-                        )
-                    })
+                    && (self.selected_protocol_era() == ProtocolEra::Modern2026
+                        || object.keys().all(|member| {
+                            matches!(
+                                member.as_str(),
+                                "progressToken" | "progress" | "total" | "message" | "_meta"
+                            )
+                        }))
                     && !["total", "message", "_meta"]
                         .iter()
                         .any(|member| object.get(*member).is_some_and(serde_json::Value::is_null))
@@ -7730,9 +7730,9 @@ where
                 } else {
                     None
                 };
-                if let Some(progress) = legacy_live_progress {
+                if let Some(progress) = live_progress {
                     // The live owner consumes matching updates before the
-                    // bounded legacy queue. Keep exact comparisons here: f64
+                    // bounded retained queue. Keep exact comparisons here: f64
                     // would collapse adjacent large integers and decimals.
                     if cx.checkpoint().is_err()
                         || cx
@@ -7774,7 +7774,7 @@ where
                         callbacks
                             .on_progress
                             .as_deref_mut()
-                            .expect("live legacy progress callback was selected")(
+                            .expect("live WebSocket progress callback was selected")(
                             progress
                         );
                     }
@@ -7790,7 +7790,8 @@ where
                 {
                     return Err(self.terminal_callback_error(cx, error).await);
                 }
-                if timeout_policy.resets_idle_on_matching_progress()
+                if callbacks.on_progress.is_none()
+                    && timeout_policy.resets_idle_on_matching_progress()
                     && let Some(expected_key) = expected_progress_key.as_ref()
                 {
                     let advances = if self.selected_protocol_era() == ProtocolEra::Modern2026 {
@@ -7815,8 +7816,7 @@ where
                         } else {
                             false
                         }
-                    } else if callbacks.on_progress.is_none()
-                        && let JsonRpcMessage::Request(notification) = frame.message()
+                    } else if let JsonRpcMessage::Request(notification) = frame.message()
                         && server_notification_kind(notification)
                             == Some(ServerNotificationKind::Progress)
                         && let Some(params) = notification.params.as_ref()
@@ -7832,28 +7832,6 @@ where
                     if advances {
                         idle_deadline = received_at + timeout_policy.idle_timeout();
                     }
-                }
-                if let Some(callback) = callbacks.on_progress.as_deref_mut()
-                    && self.final_progress_notifications.len() > retained_progress
-                    && let Some(expected_key) = expected_progress_key.as_ref()
-                    && let JsonRpcMessage::Request(notification) = frame.message()
-                    && let Some(params) = notification.params.as_ref()
-                    && !["total", "message", "_meta"]
-                        .iter()
-                        .any(|member| params.get(*member).is_some_and(serde_json::Value::is_null))
-                    && let Some(progress) = self.final_progress_notifications.back()
-                    && execution::progress_marker_key(&progress.progress_token).as_ref()
-                        == Some(expected_key)
-                    && last_forwarded_progress
-                        .as_ref()
-                        .is_none_or(|last| progress.progress.cmp(last).is_gt())
-                {
-                    last_forwarded_progress = Some(progress.progress.clone());
-                    let progress = self
-                        .final_progress_notifications
-                        .pop_back()
-                        .expect("matching progress was just admitted");
-                    callback(progress);
                 }
                 continue;
             };
@@ -37926,6 +37904,525 @@ exec sleep 2
                     &[],
                 )
                 .await;
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_modern_live_progress_bypasses_full_foreign_queue() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for with_logs in [false, true] {
+                asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                    let (mut client, mut peer_io) =
+                        websocket_catalog_test_fixture(&cx, false).await;
+                    for index in 0..MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS {
+                        write_server_text_frame(
+                            &mut peer_io,
+                            &format!(
+                                r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"foreign-{index}","progress":{index},"message":"retained-{index}"}}}}"#
+                            ),
+                        )
+                        .await;
+                    }
+                    write_server_text_frame(
+                        &mut peer_io,
+                        r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private"}}"#,
+                    )
+                    .await;
+                    let ordinary_parameters = client
+                        .with_modern_request_metadata(serde_json::json!({}))
+                        .unwrap();
+                    client
+                        .request_with_raw_result(
+                            &cx,
+                            "tools/list",
+                            Some(ordinary_parameters.clone()),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        client.final_progress_notifications.len(),
+                        MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS,
+                        "the foreign progress queue is full before this request starts"
+                    );
+                    let generation = client.tools_list_generation;
+                    let parameters = client
+                        .with_modern_request_metadata(serde_json::json!({
+                            "name": "work",
+                            "arguments": {"preserved": true},
+                            "_meta": {
+                                "progressToken": "modern-live",
+                                FINAL_LOG_LEVEL_META_KEY: "warning",
+                                "com.example/request": {"preserved": true}
+                            }
+                        }))
+                        .unwrap();
+                    let observed = Arc::new(Mutex::new(Vec::new()));
+                    let logs = Arc::new(Mutex::new(Vec::new()));
+                    let mut on_progress = {
+                        let observed = Arc::clone(&observed);
+                        move |progress: FinalProgressNotificationParams| {
+                            observed.lock().unwrap().push(progress);
+                        }
+                    };
+                    let mut on_log = {
+                        let logs = Arc::clone(&logs);
+                        move |message: FinalLogMessageParams| {
+                            logs.lock().unwrap().push(message);
+                        }
+                    };
+                    let cancellation = McpRequestCancellation::new();
+                    let mut pending = Box::pin(async {
+                        if with_logs {
+                            client
+                                .request_with_raw_result_and_progress_and_logs(
+                                    &cx,
+                                    "tools/call",
+                                    Some(parameters.clone()),
+                                    &cancellation,
+                                    &mut on_progress,
+                                    &mut on_log,
+                                )
+                                .await
+                        } else {
+                            client
+                                .request_with_raw_result_and_progress(
+                                    &cx,
+                                    "tools/call",
+                                    Some(parameters.clone()),
+                                    &cancellation,
+                                    &mut on_progress,
+                                )
+                                .await
+                        }
+                    });
+                    assert!(
+                        std::future::poll_fn(|task_cx| {
+                            Poll::Ready(pending.as_mut().poll(task_cx))
+                        })
+                        .await
+                        .is_pending()
+                    );
+                    for source in [
+                        r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}"#,
+                        r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","logger":"modern-peer","data":{"filtered":true}}}"#,
+                        r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"warning","logger":"modern-peer","data":{"exact":1.20e+4},"_meta":{"com.example/source":"preserved"},"com.example/open":true}}"#,
+                    ] {
+                        write_server_text_frame(&mut peer_io, source).await;
+                    }
+                    let mut exact_values = vec![
+                        "9007199254740992".to_owned(),
+                        "9007199254740993".to_owned(),
+                        "1.2300e+400".to_owned(),
+                    ];
+                    exact_values.extend((2..=80).map(|step| format!("{step}e400")));
+                    for (index, exact) in exact_values.iter().enumerate() {
+                        if index != 0 {
+                            for old in [exact_values[index - 1].as_str(), "0"] {
+                                write_server_text_frame(
+                                    &mut peer_io,
+                                    &format!(
+                                        r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"modern-live","progress":{old},"com.example/open":"nonincreasing"}}}}"#
+                                    ),
+                                )
+                                .await;
+                            }
+                        }
+                        write_server_text_frame(
+                            &mut peer_io,
+                            &format!(
+                                r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"modern-live","progress":{exact},"total":1.2300e500,"message":"step-{index}","_meta":{{"com.example/source":"preserved"}},"com.example/progress":{{"index":{index},"exact":1.2300e+5}}}}}}"#
+                            ),
+                        )
+                        .await;
+                        std::future::poll_fn(|task_cx| {
+                            assert!(
+                                pending.as_mut().poll(task_cx).is_pending(),
+                                "the peer withholds the result until callbacks have run"
+                            );
+                            let delivered = observed.lock().unwrap().len();
+                            assert!(delivered <= index + 1);
+                            if delivered == index + 1 {
+                                Poll::Ready(())
+                            } else {
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                    }
+                    assert!(exact_values.len() > MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS);
+                    assert_eq!(logs.lock().unwrap().len(), usize::from(with_logs));
+                    let raw_result = r#"{"resultType":"complete","content":[{"type":"text","text":"done"}],"opaque":1.20e+4}"#;
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(r#"{{"jsonrpc":"2.0","id":3,"result":{raw_result}}}"#),
+                    )
+                    .await;
+                    let result = pending.await.unwrap();
+                    assert_eq!(result.raw_result.as_deref(), Some(raw_result));
+                    assert_eq!(
+                        result.response.result.unwrap()["content"][0]["text"],
+                        "done"
+                    );
+                    {
+                        let observed = observed.lock().unwrap();
+                        assert_eq!(observed.len(), exact_values.len());
+                        for (index, progress) in observed.iter().enumerate() {
+                            assert_eq!(progress.progress.as_str(), exact_values[index]);
+                            assert_eq!(
+                                progress.total.as_ref().unwrap().as_str(),
+                                "1.2300e500"
+                            );
+                            let message = format!("step-{index}");
+                            assert_eq!(progress.message.as_deref(), Some(message.as_str()));
+                            let parameters = serde_json::to_value(progress).unwrap();
+                            assert_eq!(
+                                parameters["_meta"]["com.example/source"],
+                                "preserved"
+                            );
+                            assert_eq!(parameters["com.example/progress"]["index"], index);
+                            assert_eq!(
+                                parameters["com.example/progress"]["exact"],
+                                serde_json::from_str::<serde_json::Value>("1.2300e+5").unwrap()
+                            );
+                        }
+                    }
+                    if with_logs {
+                        let logs = logs.lock().unwrap();
+                        assert_eq!(logs[0].level, LoggingLevel::Warning);
+                        assert_eq!(logs[0].logger.as_deref(), Some("modern-peer"));
+                        assert_eq!(
+                            logs[0].data["exact"],
+                            serde_json::from_str::<serde_json::Value>("1.20e+4").unwrap()
+                        );
+                        let message = serde_json::to_value(&logs[0]).unwrap();
+                        assert_eq!(message["_meta"]["com.example/source"], "preserved");
+                        assert_eq!(message["com.example/open"], true);
+                    }
+                    assert_eq!(client.tools_list_generation, generation + 1);
+                    let server_notifications = client.take_final_server_notifications();
+                    assert!(matches!(
+                        server_notifications.first(),
+                        Some(ServerNotification::ToolsListChanged(_))
+                    ));
+                    assert_eq!(
+                        server_notifications
+                            .iter()
+                            .filter(|notification| {
+                                matches!(notification, ServerNotification::Message(_))
+                            })
+                            .count(),
+                        if with_logs { 0 } else { 2 },
+                        "log callbacks consume their messages while catalog ownership is unchanged"
+                    );
+                    assert_eq!(server_notifications.len(), if with_logs { 1 } else { 3 });
+                    assert_eq!(
+                        client.final_progress_notifications.len(),
+                        MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS
+                    );
+                    write_server_text_frame(
+                        &mut peer_io,
+                        r#"{"jsonrpc":"2.0","id":4,"result":{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private"}}"#,
+                    )
+                    .await;
+                    client
+                        .request_with_raw_result(
+                            &cx,
+                            "tools/list",
+                            Some(ordinary_parameters.clone()),
+                        )
+                        .await
+                        .expect("the connection is reusable while the foreign queue remains full");
+                    let retained = client.take_final_progress_notifications();
+                    assert_eq!(retained.len(), MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS);
+                    for (index, progress) in retained.iter().enumerate() {
+                        assert_eq!(progress.progress.as_str(), index.to_string());
+                        assert_eq!(
+                            serde_json::to_value(&progress.progress_token).unwrap(),
+                            serde_json::json!(format!("foreign-{index}"))
+                        );
+                        let message = format!("retained-{index}");
+                        assert_eq!(progress.message.as_deref(), Some(message.as_str()));
+                    }
+                    assert!(client.take_legacy_notifications().is_empty());
+                    assert!(client.transient_request.is_none());
+                    assert!(client.retired_requests.is_empty());
+                    assert!(!client.is_closed());
+                    client.close(&cx).await.unwrap();
+                    let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                    receive_websocket_catalog_test_handshake(&mut peer, &cx, false).await;
+                    for (method, id, expected) in [
+                        ("tools/list", 2, ordinary_parameters.clone()),
+                        ("tools/call", 3, parameters),
+                        ("tools/list", 4, ordinary_parameters),
+                    ] {
+                        let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap()
+                        else {
+                            panic!("only the three admitted requests reach the peer");
+                        };
+                        assert_eq!(request.method, method);
+                        assert_eq!(request.id, Some(RequestId::Number(id)));
+                        assert_eq!(request.params, Some(expected));
+                    }
+                    assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                })
+                .await
+                .expect("live modern progress bypasses an already-full unrelated queue");
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_modern_live_progress_malformed_matching_frames_remain_terminal() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for malformed in [
+                r#"{"progressToken":"modern-live","progress":"1"}"#,
+                r#"{"progressToken":"modern-live","total":10}"#,
+                r#"{"progressToken":"modern-live","progress":1,"total":[]}"#,
+                r#"{"progressToken":"modern-live","progress":1,"message":false}"#,
+                r#"{"progressToken":"modern-live","progress":1,"_meta":[]}"#,
+            ] {
+                asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                    let (mut client, mut peer_io) =
+                        websocket_catalog_test_fixture(&cx, false).await;
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{malformed}}}"#
+                        ),
+                    )
+                    .await;
+                    let parameters = client
+                        .with_modern_request_metadata(serde_json::json!({
+                            "name": "work",
+                            "_meta": {"progressToken": "modern-live"}
+                        }))
+                        .unwrap();
+                    let mut on_progress = |_: FinalProgressNotificationParams| {
+                        panic!("a malformed modern update never reaches the live callback");
+                    };
+                    let error = client
+                        .request_with_raw_result_and_progress(
+                            &cx,
+                            "tools/call",
+                            Some(parameters),
+                            &McpRequestCancellation::new(),
+                            &mut on_progress,
+                        )
+                        .await
+                        .expect_err("the ordinary modern notification decoder still rejects this");
+                    assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                    assert!(
+                        error
+                            .message
+                            .contains("WebSocket final server notification is invalid")
+                    );
+                    assert!(client.is_closed());
+                    assert!(client.close_settled);
+                    assert!(client.receiver.is_none());
+                    assert!(client.sender.try_lock().unwrap().is_none());
+                    assert!(client.transient_request.is_none());
+                    assert!(client.take_final_progress_notifications().is_empty());
+                    let next_id = client.next_id;
+                    assert!(
+                        client
+                            .request_with_raw_result(&cx, "tools/list", None)
+                            .await
+                            .is_err()
+                    );
+                    assert_eq!(client.next_id, next_id);
+                    let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                    receive_websocket_catalog_test_handshake(&mut peer, &cx, false).await;
+                    let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                        panic!("the owner request commits before invalid peer ingress");
+                    };
+                    assert_eq!(request.method, "tools/call");
+                    assert_eq!(request.id, Some(RequestId::Number(2)));
+                    assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                })
+                .await
+                .expect("invalid modern progress closes its native connection promptly");
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_modern_live_progress_null_members_retain_without_extending_idle() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for null_member in ["total", "message", "_meta"] {
+                asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                    let (mut client, peer_io) =
+                        websocket_catalog_test_fixture(&cx, false).await;
+                    let mut peer = cx
+                        .spawn(move |peer_cx| async move {
+                            let mut server = AsyncWsServerTransport::from_upgraded(peer_io);
+                            receive_websocket_catalog_test_handshake(
+                                &mut server,
+                                &peer_cx,
+                                false,
+                            )
+                            .await;
+                            let JsonRpcMessage::Request(request) =
+                                server.recv(&peer_cx).await.unwrap()
+                            else {
+                                panic!("the modern live progress owner must be a request");
+                            };
+                            assert_eq!(request.method, "tools/call");
+                            let id = request.id.unwrap();
+                            for value in 1..=3 {
+                                asupersync::time::sleep(
+                                    peer_cx.now(),
+                                    Duration::from_millis(100),
+                                )
+                                .await;
+                                let mut parameters = serde_json::json!({
+                                    "progressToken": "modern-live",
+                                    "progress": value,
+                                    "com.example/open": true
+                                });
+                                if value != 1 {
+                                    parameters[null_member] = serde_json::Value::Null;
+                                }
+                                server
+                                    .send(
+                                        &peer_cx,
+                                        &JsonRpcMessage::Request(JsonRpcRequest::notification(
+                                            NOTIFICATIONS_PROGRESS,
+                                            Some(parameters),
+                                        )),
+                                    )
+                                    .await
+                                    .unwrap();
+                            }
+                            asupersync::time::sleep(
+                                peer_cx.now(),
+                                Duration::from_millis(200),
+                            )
+                            .await;
+                            server
+                                .send(
+                                    &peer_cx,
+                                    &JsonRpcMessage::Response(JsonRpcResponse::success(
+                                        id.clone(),
+                                        serde_json::json!({
+                                            "resultType": "complete",
+                                            "content": []
+                                        }),
+                                    )),
+                                )
+                                .await
+                                .unwrap();
+                            let JsonRpcMessage::Request(cancellation) =
+                                server.recv(&peer_cx).await.unwrap()
+                            else {
+                                panic!("null-valued updates cannot prevent idle cancellation");
+                            };
+                            let CancellationWireMessage::Modern2026 { params, .. } =
+                                CancellationWireMessage::decode(
+                                    ProtocolEra::Modern2026,
+                                    CancellationSender::Client,
+                                    &cancellation,
+                                )
+                                .unwrap()
+                            else {
+                                panic!("the cancellation must retain the modern wire shape");
+                            };
+                            assert!(params.request_id.correlates_with(&id));
+                            let JsonRpcMessage::Request(next) =
+                                server.recv(&peer_cx).await.unwrap()
+                            else {
+                                panic!("timeout cleanup preserves the native connection");
+                            };
+                            assert_eq!(next.method, "tools/list");
+                            assert!(!next.id.as_ref().unwrap().correlates_with(&id));
+                            server
+                                .send(
+                                    &peer_cx,
+                                    &JsonRpcMessage::Response(JsonRpcResponse::success(
+                                        next.id.unwrap(),
+                                        async_modern_tools_list_result(),
+                                    )),
+                                )
+                                .await
+                                .unwrap();
+                            assert!(matches!(
+                                server.recv(&peer_cx).await,
+                                Err(TransportError::Closed)
+                            ));
+                        })
+                        .unwrap();
+                    client.request_timeout_policy = RequestTimeoutPolicy::new(
+                        Duration::from_millis(250),
+                        Duration::from_secs(2),
+                    )
+                    .unwrap();
+                    let parameters = client
+                        .with_modern_request_metadata(serde_json::json!({
+                            "name": "work",
+                            "_meta": {"progressToken": "modern-live"}
+                        }))
+                        .unwrap();
+                    let mut observed = Vec::new();
+                    let error = client
+                        .request_with_raw_result_and_progress(
+                            &cx,
+                            "tools/call",
+                            Some(parameters),
+                            &McpRequestCancellation::new(),
+                            &mut |progress| {
+                                observed.push(progress.progress.as_str().to_owned());
+                            },
+                        )
+                        .await
+                        .expect_err("only the first valid update may reset the idle deadline");
+                    assert_eq!(error.code, McpErrorCode::InternalError);
+                    assert_eq!(
+                        error.data,
+                        Some(serde_json::json!({"timeoutSource": "idle"}))
+                    );
+                    assert_eq!(observed, vec!["1"]);
+                    assert!(!client.is_closed());
+                    assert!(client.receiver.is_some());
+                    assert_eq!(client.retired_requests.len(), 1);
+                    client.request_timeout_policy = RequestTimeoutPolicy::default();
+                    let parameters = client
+                        .with_modern_request_metadata(serde_json::json!({}))
+                        .unwrap();
+                    let recovered = client
+                        .request_with_raw_result(&cx, "tools/list", Some(parameters))
+                        .await
+                        .expect("the late timed-out response cannot satisfy a new request");
+                    assert_eq!(
+                        recovered.response.result,
+                        Some(async_modern_tools_list_result())
+                    );
+                    let retained = client.take_final_progress_notifications();
+                    assert_eq!(retained.len(), 2);
+                    for (progress, expected) in retained.iter().zip(["2", "3"]) {
+                        assert_eq!(progress.progress.as_str(), expected);
+                        assert_eq!(
+                            serde_json::to_value(&progress.progress_token).unwrap(),
+                            serde_json::json!("modern-live")
+                        );
+                        assert_eq!(
+                            serde_json::to_value(progress).unwrap()["com.example/open"],
+                            true
+                        );
+                    }
+                    assert!(client.retired_requests.is_empty());
+                    assert!(client.transient_request.is_none());
+                    assert!(!cx.is_cancel_requested());
+                    client.close(&cx).await.unwrap();
+                    assert!(matches!(peer.join(&cx).await, Ok(())));
+                })
+                .await
+                .expect("null modern progress retains its bounded notification ownership");
             }
         });
     }
