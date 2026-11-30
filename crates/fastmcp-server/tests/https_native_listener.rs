@@ -1,9 +1,10 @@
 //! Public native HTTPS listener exercised over real, certificate-verified TLS.
 //!
-//! No proxy, injected HTTP response, disabled verifier, environment mutation or
-//! permanent trust-store change is used. The inlined identity is TEST ONLY and
-//! survives RCH's *.pem exclusion. All application calls reach the shipped
-//! Server::bind_secured_https and the ordinary authentication/dispatch path.
+//! HTTPS cases use no proxy, injected HTTP response, disabled verifier,
+//! environment mutation or permanent trust-store change. The inlined identity
+//! is TEST ONLY and survives RCH's *.pem exclusion. HTTPS application calls
+//! reach Server::bind_secured_https. The WebSocket module uses a transparent
+//! TLS front to exercise the native Upgrade authentication and MCP dispatcher.
 
 #![forbid(unsafe_code)]
 // bd-pf5n7: applied here although this target did NOT emit in the default-feature
@@ -2910,4 +2911,280 @@ fn https_native_async_cleanup_failure_cannot_report_quiescent_success() {
         assert_eq!(probe.counts(), (1, 1));
         assert!(cx.checkpoint().is_ok());
     });
+}
+
+#[cfg(all(feature = "proxy", feature = "websocket"))]
+mod authenticated_websocket {
+    use super::*;
+    use asupersync::net::TcpListener;
+    use fastmcp_client::{ClientBuilder, ClientProtocolPlan};
+    use fastmcp_server::WebSocketServerShutdown;
+    use fastmcp_transport::websocket::{AsyncWsClientTransport, WebSocketBearerToken};
+
+    struct NativeServer {
+        address: SocketAddr,
+        owner: Cx,
+        task: Option<TaskHandle<McpResult<WebSocketServerShutdown>>>,
+    }
+
+    impl NativeServer {
+        async fn start(cx: &Cx, probe: &Probe) -> Self {
+            let listener = Server::new("authenticated-native-wss", "1")
+                .protocol_policy(ProtocolPolicy::ModernOnly)
+                .unwrap()
+                .auth_provider(probe.clone())
+                .tool(probe.clone())
+                .build()
+                .bind_websocket(cx, "127.0.0.1:0")
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (ready, mut readiness) = asupersync::channel::oneshot::channel();
+            let task = cx
+                .spawn(move |server_cx| async move {
+                    let _ = ready.send_blocking(server_cx.clone());
+                    Box::pin(listener.serve(&server_cx)).await
+                })
+                .unwrap();
+            Self {
+                address,
+                owner: readiness.recv(cx).await.unwrap(),
+                task: Some(task),
+            }
+        }
+
+        async fn stop(mut self, cx: &Cx) {
+            self.owner
+                .cancel_with(CancelKind::User, Some("native WSS test complete"));
+            asupersync::time::timeout(cx.now(), EXCHANGE_TIMEOUT, async {
+                let shutdown = self.task.as_mut().unwrap().join(cx).await.unwrap().unwrap();
+                self.task = None;
+                if let WebSocketServerShutdown::Nonquiescent(shutdown) = shutdown {
+                    shutdown.settle(cx).await.unwrap();
+                }
+            })
+            .await
+            .expect("native WebSocket children settle within the test bound");
+            assert!(cx.checkpoint().is_ok());
+        }
+    }
+
+    impl Drop for NativeServer {
+        fn drop(&mut self) {
+            self.owner
+                .cancel_with(CancelKind::User, Some("native WSS server owner dropped"));
+        }
+    }
+
+    // The shipped WebSocket listener accepts TCP. This test front only
+    // terminates verified TLS and forwards unchanged bytes to that listener;
+    // the real server owns Upgrade authentication and every MCP response.
+    struct TlsFront {
+        address: SocketAddr,
+        owner: Cx,
+        task: Option<TaskHandle<Vec<Vec<u8>>>>,
+    }
+
+    impl TlsFront {
+        async fn start(cx: &Cx, upstream: SocketAddr, connections: usize) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let identity = acceptor();
+            let (ready, mut readiness) = asupersync::channel::oneshot::channel();
+            let task = cx
+                .spawn(move |front_cx| async move {
+                    let _ = ready.send_blocking(front_cx.clone());
+                    let mut observed = Vec::with_capacity(connections);
+                    for _ in 0..connections {
+                        let head = asupersync::time::timeout(
+                            front_cx.now(),
+                            EXCHANGE_TIMEOUT,
+                            async {
+                                let (tcp, _) = listener.accept().await.unwrap();
+                                let mut tls = identity.accept(tcp).await.unwrap();
+                                assert_eq!(
+                                    tls.alpn_protocol(),
+                                    Some(b"http/1.1".as_slice()),
+                                );
+                                let head = subscription_wire_prefix(&mut tls, b"\r\n\r\n").await;
+                                let mut plain = TcpStream::connect(upstream).await.unwrap();
+                                plain.write_all(&head).await.unwrap();
+                                plain.flush().await.unwrap();
+                                // Either peer may close without a TLS close-notify
+                                // after a rejected Upgrade or WebSocket close.
+                                let _ = Box::pin(asupersync::io::copy_bidirectional(
+                                    &mut tls,
+                                    &mut plain,
+                                ))
+                                .await;
+                                head
+                            },
+                        )
+                        .await
+                        .expect("TLS Upgrade and native MCP exchange remain bounded");
+                        observed.push(head);
+                    }
+                    observed
+                })
+                .unwrap();
+            Self {
+                address,
+                owner: readiness.recv(cx).await.unwrap(),
+                task: Some(task),
+            }
+        }
+
+        async fn finish(mut self, cx: &Cx) -> Vec<Vec<u8>> {
+            let observed = asupersync::time::timeout(
+                cx.now(),
+                EXCHANGE_TIMEOUT,
+                self.task.as_mut().unwrap().join(cx),
+            )
+            .await
+            .expect("the TLS front releases every accepted connection")
+            .unwrap();
+            self.task = None;
+            assert!(cx.checkpoint().is_ok());
+            observed
+        }
+    }
+
+    impl Drop for TlsFront {
+        fn drop(&mut self) {
+            self.owner
+                .cancel_with(CancelKind::User, Some("native WSS TLS front owner dropped"));
+        }
+    }
+
+    fn authorization_values(head: &[u8]) -> Vec<&str> {
+        std::str::from_utf8(head)
+            .unwrap()
+            .split("\r\n")
+            .skip(1)
+            .filter_map(|line| {
+                line.split_once(':')
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, value)| value.trim())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn native_wss_bearer_authenticates_mcp_and_rejects_same_peer_mismatch() {
+        run(|cx| async move {
+            let probe = Probe::new();
+            let server = NativeServer::start(&cx, &probe).await;
+            let front = TlsFront::start(&cx, server.address, 3).await;
+            let url = format!("wss://{}/mcp?fixture=authenticated-wss", front.address);
+            let trust = connector(true, vec![b"http/1.1".to_vec()]);
+
+            // The same TLS endpoint refuses both absent and altered credentials
+            // before a client can negotiate MCP or invoke application work.
+            let missing = AsyncWsClientTransport::connect_wss_with_connector(
+                &cx, &url, &trust,
+            )
+            .await;
+            assert!(missing.is_err());
+            assert_eq!(probe.counts(), (0, 0));
+
+            let wrong_token = WebSocketBearerToken::new(format!("{TOKEN}-altered")).unwrap();
+            let wrong = AsyncWsClientTransport::connect_wss_with_connector_and_bearer(
+                &cx, &url, &trust, &wrong_token,
+            )
+            .await;
+            let error = match wrong {
+                Err(error) => error,
+                Ok(_) => panic!("an altered bearer must not acquire a WebSocket transport"),
+            };
+            assert!(!error.to_string().contains(TOKEN));
+            assert!(!format!("{error:?}").contains(TOKEN));
+            assert_eq!(probe.counts(), (1, 0));
+
+            let token = WebSocketBearerToken::new(TOKEN.to_owned()).unwrap();
+            assert!(!format!("{token:?}").contains(TOKEN));
+            let transport = AsyncWsClientTransport::connect_wss_with_connector_and_bearer(
+                &cx, &url, &trust, &token,
+            )
+            .await
+            .unwrap();
+            let mut client = ClientBuilder::new()
+                .client_info("authenticated-native-wss-consumer", "1")
+                .protocol_plan(ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly))
+                .connect_websocket_with_cx(&cx, transport)
+                .await
+                .unwrap();
+            let arguments = json!({"echo": "WSS: 世界 + %2F"});
+            let result = client.call_tool(&cx, TOOL, arguments.clone()).await.unwrap();
+            let result: Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
+            let payload: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(payload, json!({"subject": SUBJECT, "arguments": arguments}));
+            assert_eq!(
+                probe.counts(),
+                (2, 1),
+                "one accepted Upgrade retains its principal through MCP negotiation and dispatch",
+            );
+            client.close(&cx).await.unwrap();
+            drop(client);
+
+            let observed = front.finish(&cx).await;
+            assert_eq!(observed.len(), 3, "no refused Upgrade is retried");
+            for head in &observed {
+                assert!(head.starts_with(b"GET /mcp?fixture=authenticated-wss HTTP/1.1\r\n"));
+            }
+            assert!(authorization_values(&observed[0]).is_empty());
+            assert_eq!(
+                authorization_values(&observed[1]),
+                vec![format!("Bearer {TOKEN}-altered")],
+            );
+            assert_eq!(
+                authorization_values(&observed[2]),
+                vec![format!("Bearer {TOKEN}")],
+            );
+            server.stop(&cx).await;
+            assert!(cx.checkpoint().is_ok());
+        });
+    }
+
+    #[test]
+    fn native_wss_bearer_keeps_default_certificate_verification() {
+        run(|cx| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let identity = acceptor();
+            let mut peer = cx
+                .spawn(move |peer_cx| async move {
+                    asupersync::time::timeout(peer_cx.now(), EXCHANGE_TIMEOUT, async {
+                        let (tcp, _) = listener.accept().await.unwrap();
+                        assert!(
+                            identity.accept(tcp).await.is_err(),
+                            "the default client must reject this private test CA",
+                        );
+                    })
+                    .await
+                    .expect("the rejected TLS handshake releases its peer");
+                })
+                .unwrap();
+            let token = WebSocketBearerToken::new(TOKEN.to_owned()).unwrap();
+            let connected = asupersync::time::timeout(
+                cx.now(),
+                EXCHANGE_TIMEOUT,
+                AsyncWsClientTransport::connect_wss_with_bearer(
+                    &cx,
+                    &format!("wss://{address}/mcp"),
+                    &token,
+                ),
+            )
+            .await
+            .expect("default trust rejection settles within the caller's test bound");
+            let error = match connected {
+                Err(error) => error,
+                Ok(_) => panic!("bearer authentication cannot bypass TLS verification"),
+            };
+            assert!(!error.to_string().contains(TOKEN));
+            assert!(!format!("{error:?}").contains(TOKEN));
+            peer.join(&cx).await.unwrap();
+            assert!(cx.checkpoint().is_ok());
+        });
+    }
 }

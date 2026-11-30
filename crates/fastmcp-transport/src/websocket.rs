@@ -125,6 +125,7 @@ use asupersync::{
             WebSocketRead, WebSocketWrite, WsConnectError, WsError, WsUrl,
         },
     },
+    security::SecretString,
     sync::{Mutex, Notify, OwnedMutexGuard},
     tls::{TlsConnector, TlsStream},
 };
@@ -137,6 +138,7 @@ use crate::{Codec, ReceivedTransportFrame, TransportError};
 use fastmcp_protocol::JsonRpcMessage;
 #[cfg(test)]
 use fastmcp_protocol::{JsonRpcRequest, JsonRpcResponse};
+use zeroize::Zeroizing;
 
 fn websocket_checkpoint(cx: &Cx) -> Result<(), TransportError> {
     cx.checkpoint().map_err(|error| {
@@ -317,6 +319,41 @@ const FASTMCP_WEBSOCKET_MAX_PENDING_WRITE_BYTES: usize =
 /// an attacker must not consume a full message allocation before it has passed
 /// the HTTP Upgrade gate.
 pub const FASTMCP_WEBSOCKET_MAX_HTTP_HEADER_SIZE: usize = 16 * 1024;
+
+/// A protected bearer credential for an explicitly selected `wss://` endpoint.
+///
+/// The owned token is wiped on drop and is never included in debug output.
+/// It can only be sent by the authenticated TLS connection methods; there is
+/// no cleartext or redirect fallback. Selecting the resource and obtaining or
+/// refreshing its credential remain the caller's responsibility.
+pub struct WebSocketBearerToken {
+    token: SecretString,
+}
+
+impl std::fmt::Debug for WebSocketBearerToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WebSocketBearerToken")
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl WebSocketBearerToken {
+    /// Takes custody of one bounded RFC 6750 bearer token without normalizing it.
+    ///
+    /// Uses the same `token68` grammar and
+    /// [`fastmcp_core::MAX_ACCESS_TOKEN_BYTES`] limit as HTTP authentication.
+    /// Empty, oversized, non-ASCII, whitespace, and misplaced padding are
+    /// rejected. Rejected owned inputs are protected before validation too.
+    pub fn new(token: String) -> Result<Self, TransportError> {
+        let token = SecretString::from_string(token);
+        if !fastmcp_core::AccessToken::is_valid_token68(token.as_str()) {
+            return Err(websocket_invalid_data("invalid WebSocket bearer token"));
+        }
+        Ok(Self { token })
+    }
+}
 
 fn fastmcp_websocket_config() -> WebSocketConfig {
     WebSocketConfig::default()
@@ -1278,6 +1315,26 @@ impl AsyncWsClientTransport<TlsStream<TcpStream>> {
         Self::connect_wss_with_connector(cx, url, &connector).await
     }
 
+    /// Connects to an authenticated `wss://` endpoint using WebPKI trust roots.
+    ///
+    /// Sends exactly one `Authorization: Bearer` header in the TLS-protected
+    /// Upgrade. The endpoint is validated before any connection; redirects,
+    /// cleartext URLs (including loopback), userinfo, and fragments are refused.
+    /// This operation does not acquire, refresh, or retry a rejected credential.
+    pub async fn connect_wss_with_bearer(
+        cx: &Cx,
+        url: &str,
+        bearer: &WebSocketBearerToken,
+    ) -> Result<Self, TransportError> {
+        validate_authenticated_websocket_url(url)?;
+        let connector = TlsConnector::builder()
+            .with_webpki_roots()
+            .alpn_protocols(vec![b"http/1.1".to_vec()])
+            .build()
+            .map_err(websocket_tls_error)?;
+        Self::connect_wss_with_connector_and_bearer(cx, url, &connector, bearer).await
+    }
+
     /// Connects to a `wss://` endpoint using an explicit asupersync TLS policy.
     ///
     /// # Cancellation boundary
@@ -1291,6 +1348,35 @@ impl AsyncWsClientTransport<TlsStream<TcpStream>> {
         cx: &Cx,
         url: &str,
         connector: &TlsConnector,
+    ) -> Result<Self, TransportError> {
+        Self::connect_wss_inner(cx, url, connector, None).await
+    }
+
+    /// Connects to an authenticated `wss://` endpoint with an explicit TLS policy.
+    ///
+    /// Private roots, pinning, and client certificates remain the connector's
+    /// responsibility. The caller's cancellation and deadline govern TCP, TLS,
+    /// and Upgrade just as in [`Self::connect_wss_with_connector`]. The complete
+    /// bounded Upgrade request is prepared before contact and its credential
+    /// buffer is wiped after writing, cancellation, or failure. A non-HTTP/1.1
+    /// ALPN selection is rejected before the credential is written.
+    pub async fn connect_wss_with_connector_and_bearer(
+        cx: &Cx,
+        url: &str,
+        connector: &TlsConnector,
+        bearer: &WebSocketBearerToken,
+    ) -> Result<Self, TransportError> {
+        validate_authenticated_websocket_url(url)?;
+        websocket_checkpoint(cx)?;
+        let upgrade = prepare_client_upgrade(cx, url, Some(bearer))?;
+        Self::connect_wss_inner(cx, url, connector, Some(upgrade)).await
+    }
+
+    async fn connect_wss_inner(
+        cx: &Cx,
+        url: &str,
+        connector: &TlsConnector,
+        upgrade: Option<PreparedClientUpgrade>,
     ) -> Result<Self, TransportError> {
         let parsed = WsUrl::parse(url).map_err(websocket_handshake_error)?;
         if !parsed.tls {
@@ -1313,8 +1399,105 @@ impl AsyncWsClientTransport<TlsStream<TcpStream>> {
         .await?
         .map_err(websocket_tls_error)?;
         websocket_checkpoint(cx)?;
-        client_upgrade(cx, url, tls).await
+        if let Some(upgrade) = upgrade {
+            if tls
+                .alpn_protocol()
+                .is_some_and(|protocol| protocol != b"http/1.1")
+            {
+                return Err(websocket_invalid_data(
+                    "authenticated WebSocket TLS did not select HTTP/1.1",
+                ));
+            }
+            await_with_caller_cx(cx, move |phase_cx| async move {
+                finish_client_upgrade(&phase_cx, upgrade, tls).await
+            })
+            .await?
+        } else {
+            client_upgrade(cx, url, tls).await
+        }
     }
+}
+
+fn validate_authenticated_websocket_url(url: &str) -> Result<(), TransportError> {
+    let invalid = || websocket_invalid_data("invalid authenticated wss:// endpoint");
+    if url.len() > FASTMCP_WEBSOCKET_MAX_HTTP_HEADER_SIZE
+        || url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        || url.contains('#')
+    {
+        return Err(invalid());
+    }
+    let authority = url
+        .strip_prefix("wss://")
+        .and_then(|rest| rest.split(['/', '?']).next())
+        .ok_or_else(invalid)?;
+    if authority.is_empty() || authority.contains('@') {
+        return Err(invalid());
+    }
+    let parsed = WsUrl::parse(url).map_err(|_| invalid())?;
+    if !parsed.tls {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+struct PreparedClientUpgrade {
+    handshake: ClientHandshake,
+    request: Zeroizing<Vec<u8>>,
+    authenticated: bool,
+}
+
+fn client_upgrade_handshake_error(authenticated: bool, error: HandshakeError) -> TransportError {
+    if authenticated {
+        // An untrusted peer can reflect Authorization in a malformed response.
+        // Do not return its header values or reason text through diagnostics.
+        websocket_invalid_data("authenticated WebSocket Upgrade was rejected")
+    } else {
+        websocket_handshake_error(error)
+    }
+}
+
+fn prepare_client_upgrade(
+    cx: &Cx,
+    url: &str,
+    bearer: Option<&WebSocketBearerToken>,
+) -> Result<PreparedClientUpgrade, TransportError> {
+    let authenticated = bearer.is_some();
+    let handshake = ClientHandshake::new(url, cx.entropy())
+        .map_err(|error| client_upgrade_handshake_error(authenticated, error))?;
+    let mut request = Zeroizing::new(handshake.request_bytes());
+    if let Some(bearer) = bearer {
+        const PREFIX: &[u8] = b"Authorization: Bearer ";
+        let extra = PREFIX.len() + bearer.token.as_str().len() + 2;
+        if !request.ends_with(b"\r\n\r\n")
+            || request
+                .len()
+                .checked_add(extra)
+                .is_none_or(|length| length > FASTMCP_WEBSOCKET_MAX_HTTP_HEADER_SIZE)
+        {
+            return Err(websocket_invalid_data(
+                "authenticated WebSocket Upgrade exceeds its header bound",
+            ));
+        }
+        // Reserve before copying any credential so allocation growth cannot
+        // leave an earlier unprotected credential allocation behind. Native
+        // handshake state itself never receives the Authorization header.
+        request.reserve(extra);
+        let final_line = request.len() - 2;
+        request.truncate(final_line);
+        request.extend_from_slice(PREFIX);
+        request.extend_from_slice(bearer.token.as_str().as_bytes());
+        request.extend_from_slice(b"\r\n\r\n");
+    }
+    if request.len() > FASTMCP_WEBSOCKET_MAX_HTTP_HEADER_SIZE {
+        return Err(websocket_invalid_data(
+            "WebSocket HTTP Upgrade headers exceed 16 KiB",
+        ));
+    }
+    Ok(PreparedClientUpgrade {
+        handshake,
+        request,
+        authenticated,
+    })
 }
 
 fn websocket_socket_address(url: &WsUrl) -> String {
@@ -1343,18 +1526,36 @@ where
 async fn client_upgrade_phase<IO>(
     cx: &Cx,
     url: &str,
+    io: IO,
+) -> Result<AsyncWsClientTransport<IO>, TransportError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let upgrade = prepare_client_upgrade(cx, url, None)?;
+    finish_client_upgrade(cx, upgrade, io).await
+}
+
+async fn finish_client_upgrade<IO>(
+    cx: &Cx,
+    upgrade: PreparedClientUpgrade,
     mut io: IO,
 ) -> Result<AsyncWsClientTransport<IO>, TransportError>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
-    let handshake = ClientHandshake::new(url, cx.entropy()).map_err(websocket_handshake_error)?;
-    write_all_with_checkpoint(cx, &mut io, &handshake.request_bytes()).await?;
-    let response_bytes = read_http_headers_with_checkpoint(cx, &mut io).await?;
-    let response = NativeHttpResponse::parse(&response_bytes).map_err(websocket_handshake_error)?;
+    let PreparedClientUpgrade {
+        handshake,
+        request,
+        authenticated,
+    } = upgrade;
+    write_all_with_checkpoint(cx, &mut io, &request).await?;
+    drop(request);
+    let response_bytes = Zeroizing::new(read_http_headers_with_checkpoint(cx, &mut io).await?);
+    let response = NativeHttpResponse::parse(&response_bytes)
+        .map_err(|error| client_upgrade_handshake_error(authenticated, error))?;
     handshake
         .validate_response(&response)
-        .map_err(websocket_handshake_error)?;
+        .map_err(|error| client_upgrade_handshake_error(authenticated, error))?;
     websocket_checkpoint(cx)?;
     Ok(AsyncWsClientTransport::from_upgraded_with_entropy(
         io,
@@ -4113,6 +4314,142 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::{Context, Poll};
     use std::thread;
+
+    #[test]
+    fn websocket_bearer_token_uses_bounded_token68_and_redacts_debug() {
+        let token = "private-credential.AZaz09-._~+/==";
+        let bearer = WebSocketBearerToken::new(token.to_owned()).unwrap();
+        assert_eq!(bearer.token.as_str(), token);
+        let debug = format!("{bearer:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains(token));
+
+        for invalid in [
+            "",
+            "=",
+            "a=b",
+            "Bearer private-credential",
+            "private-credential ",
+            "private-credential\r\nX-Injected: yes",
+            "private-credential雪",
+        ] {
+            let error = WebSocketBearerToken::new(invalid.to_owned()).unwrap_err();
+            assert!(!error.to_string().contains("private-credential"));
+        }
+        let exact = "a".repeat(fastmcp_core::MAX_ACCESS_TOKEN_BYTES);
+        assert!(WebSocketBearerToken::new(exact.clone()).is_ok());
+        assert!(WebSocketBearerToken::new(format!("{exact}a")).is_err());
+    }
+
+    #[test]
+    fn authenticated_upgrade_adds_one_bearer_header_without_altering_native_handshake() {
+        let cx = Cx::for_testing();
+        let token = "exact.AZaz09-._~+/==";
+        let bearer = WebSocketBearerToken::new(token.to_owned()).unwrap();
+        let upgrade = prepare_client_upgrade(
+            &cx,
+            "wss://example.test/mcp?opaque=%2f",
+            Some(&bearer),
+        )
+        .unwrap();
+        let text = std::str::from_utf8(&upgrade.request).unwrap();
+        let authorization = format!("Authorization: Bearer {token}\r\n");
+        assert_eq!(text.matches(&authorization).count(), 1);
+        assert_eq!(
+            text.lines()
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .count(),
+            1,
+        );
+        assert_eq!(
+            text.replacen(&authorization, "", 1).as_bytes(),
+            upgrade.handshake.request_bytes(),
+        );
+        let parsed = NativeHttpRequest::parse(&upgrade.request).unwrap();
+        let accepted = ServerHandshake::new().accept(&parsed).unwrap();
+        let response = NativeHttpResponse::parse(&accepted.response_bytes()).unwrap();
+        upgrade.handshake.validate_response(&response).unwrap();
+
+        let anonymous = prepare_client_upgrade(&cx, "wss://example.test/mcp", None).unwrap();
+        assert!(!std::str::from_utf8(&anonymous.request)
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("authorization:"));
+    }
+
+    #[test]
+    fn authenticated_upgrade_composition_enforces_exact_header_bound() {
+        let cx = Cx::for_testing();
+        let bearer = WebSocketBearerToken::new(
+            "a".repeat(fastmcp_core::MAX_ACCESS_TOKEN_BYTES),
+        )
+        .unwrap();
+        let prefix = "wss://example.test/";
+        let baseline = prepare_client_upgrade(&cx, prefix, Some(&bearer)).unwrap();
+        let padding = FASTMCP_WEBSOCKET_MAX_HTTP_HEADER_SIZE - baseline.request.len();
+        let exact = format!("{prefix}{}", "p".repeat(padding));
+        validate_authenticated_websocket_url(&exact).unwrap();
+        let prepared = prepare_client_upgrade(&cx, &exact, Some(&bearer)).unwrap();
+        assert_eq!(prepared.request.len(), FASTMCP_WEBSOCKET_MAX_HTTP_HEADER_SIZE);
+
+        let excessive = format!("{exact}p");
+        validate_authenticated_websocket_url(&excessive).unwrap();
+        assert!(prepare_client_upgrade(&cx, &excessive, Some(&bearer)).is_err());
+    }
+
+    #[test]
+    fn public_authenticated_wss_refuses_invalid_endpoint_before_contact() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            let bearer = WebSocketBearerToken::new("private-credential".to_owned()).unwrap();
+            let connector = TlsConnector::builder()
+                .with_webpki_roots()
+                .alpn_protocols(vec![b"http/1.1".to_vec()])
+                .build()
+                .unwrap();
+            for url in [
+                format!("ws://{address}/mcp"),
+                format!("wss://user@{address}/mcp"),
+                format!("wss://{address}/mcp#private-fragment"),
+                format!("wss://{address}/mcp?bad=one two"),
+                format!("wss://{address}/mcp\r\nX-Injected: yes"),
+            ] {
+                let result = asupersync::time::timeout(
+                    cx.now(),
+                    std::time::Duration::from_secs(1),
+                    AsyncWsClientTransport::connect_wss_with_connector_and_bearer(
+                        &cx, &url, &connector, &bearer,
+                    ),
+                )
+                .await
+                .expect("invalid endpoint must be refused before network I/O");
+                let error = result.err().expect("invalid endpoint must be rejected");
+                assert!(!error.to_string().contains("private-credential"));
+                assert!(!error.to_string().contains("private-fragment"));
+                assert!(matches!(
+                    listener.accept(),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn authenticated_upgrade_errors_do_not_echo_peer_response_values() {
+        let error = NativeHttpResponse::parse(
+            b"HTTP/1.1 private-credential Rejected\r\nContent-Length: 0\r\n\r\n",
+        )
+        .err()
+        .expect("malformed status must fail native response parsing");
+        let error = client_upgrade_handshake_error(true, error);
+        assert!(error.to_string().contains("authenticated WebSocket Upgrade was rejected"));
+        assert!(!error.to_string().contains("private-credential"));
+    }
 
     fn spawn_public_ws_peer(
         status_line: &'static str,
@@ -9311,3 +9648,4 @@ mod tests {
         }
     }
 }
+

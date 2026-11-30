@@ -950,7 +950,8 @@ pub mod transport {
 /// client wrappers and server lifecycle APIs.
 #[cfg(feature = "websocket-experimental")]
 pub use fastmcp_transport::websocket::{
-    AsyncWsClientTransport, AsyncWsServerTransport, WebSocketListener, WebSocketUpgradeAdmission,
+    AsyncWsClientTransport, AsyncWsServerTransport, WebSocketBearerToken, WebSocketListener,
+    WebSocketUpgradeAdmission,
 };
 pub use fastmcp_transport::{event_store, http, memory};
 
