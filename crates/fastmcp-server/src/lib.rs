@@ -5163,6 +5163,10 @@ const FINAL_TERMINAL_FAILED: u8 = 3;
 
 #[derive(Default)]
 struct FinalSubscriptionTerminalDelivery {
+    // Only native asynchronous writers select this path. Synchronous embedding
+    // adapters retain their bounded synchronous Task-store contract.
+    #[cfg(feature = "tasks")]
+    asynchronous_task_reads: bool,
     state: AtomicU8,
     completion_state: AtomicU8,
     // Cancellation claims both slots, while a response claims them in two
@@ -5183,6 +5187,35 @@ struct FinalSubscriptionTerminalDelivery {
 }
 
 impl FinalSubscriptionTerminalDelivery {
+    fn for_async_transport() -> Self {
+        Self {
+            #[cfg(feature = "tasks")]
+            asynchronous_task_reads: true,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(feature = "tasks")]
+    async fn allows_subscription_message_async(
+        &self,
+        message: &JsonRpcMessage,
+        validate_payload: bool,
+    ) -> bool {
+        let admission = self
+            .subscription_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(admission) = admission else {
+            return true;
+        };
+        if self.asynchronous_task_reads {
+            admission.allows_async(message, validate_payload).await
+        } else {
+            admission.allows(message)
+        }
+    }
+
     pub(crate) fn has_native_proxy_cleanup(&self) -> bool {
         self.native_proxy_cleanup.load(Ordering::Acquire)
     }
@@ -5577,6 +5610,82 @@ fn subscription_sse_message(event: &SseEvent) -> Option<JsonRpcMessage> {
         .ok()
 }
 
+/// Native writers consume their existing bounded mailbox on the request's
+/// asynchronous storage path. The synchronous public body adapter keeps its
+/// original contract. Superseded data is discarded before any bytes are sent.
+fn pop_async_guarded_sse_body_event<'a>(
+    response: &'a DualEraHttpSseResponse,
+    delivery: &'a FinalSubscriptionTerminalDelivery,
+) -> impl Future<Output = Result<Option<SseEvent>, DualEraHttpEndpointError>> + Send + 'a {
+    async move {
+        #[cfg(feature = "tasks")]
+        if delivery.asynchronous_task_reads {
+            loop {
+                let Some(event) = pop_sse_body_event(response)? else {
+                    return Ok(None);
+                };
+                if response.is_finished()
+                    && !response
+                        .cancellation()
+                        .request_cancellation()
+                        .is_peer_cancel_requested()
+                    && final_subscription_terminal_event(&event)
+                {
+                    delivery.mark_cancellation_enqueued();
+                    return Ok(Some(event));
+                }
+                let Some(message) = subscription_sse_message(&event) else {
+                    continue;
+                };
+                if delivery
+                    .allows_subscription_message_async(&message, true)
+                    .await
+                {
+                    return Ok(Some(event));
+                }
+            }
+        }
+        pop_guarded_sse_body_event(response, delivery)
+    }
+}
+
+/// Keep one storage validation pending until it settles, then poll the same
+/// write once. Backpressure invalidates that verdict before the next write
+/// poll. Payload equality is intentionally checked only before writing starts:
+/// a valid later status must not truncate a partially written earlier event.
+#[cfg(feature = "tasks")]
+async fn guard_async_task_subscription_write<F>(
+    admission: &FinalSubscriptionTransportAdmission,
+    message: &JsonRpcMessage,
+    write: F,
+) -> Result<(), ()>
+where
+    F: Future<Output = Result<(), ()>>,
+{
+    let mut write = std::pin::pin!(write);
+    let mut validation = std::pin::pin!(admission.allows_async(message, false));
+    let mut outcome = None;
+    std::future::poll_fn(|task| {
+        loop {
+            match validation.as_mut().poll(task) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(false) => return std::task::Poll::Ready(Err(())),
+                std::task::Poll::Ready(true) => {}
+            }
+            if let Some(result) = outcome.take() {
+                return std::task::Poll::Ready(result);
+            }
+            let polled = write.as_mut().poll(task);
+            validation.set(admission.allows_async(message, false));
+            match polled {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(result) => outcome = Some(result),
+            }
+        }
+    })
+    .await
+}
+
 /// A dequeue verdict cannot authorize a socket write resumed after backpressure.
 /// Parse once, retain the exact body admission, and recheck before every poll.
 /// Refusal after a partial write fails the body; it cannot fabricate a clean
@@ -5598,6 +5707,10 @@ where
         return write.await;
     };
     let message = subscription_sse_message(event).ok_or(())?;
+    #[cfg(feature = "tasks")]
+    if delivery.asynchronous_task_reads {
+        return guard_async_task_subscription_write(&admission, &message, write).await;
+    }
     let mut write = std::pin::pin!(write);
     std::future::poll_fn(|task| {
         if !admission.allows(&message) {
@@ -6217,6 +6330,42 @@ struct FinalSubscriptionTaskAdmission {
 
 #[cfg(feature = "tasks")]
 impl FinalSubscriptionTaskAdmission {
+    async fn allows_async(
+        &self,
+        context: &McpContext,
+        notification: &JsonRpcRequest,
+        validate_payload: bool,
+    ) -> Result<bool, ()> {
+        if notification.method != fastmcp_protocol::TASK_STATUS_NOTIFICATION {
+            return Ok(true);
+        }
+        let task_id = notification
+            .params
+            .as_ref()
+            .and_then(|params| params.get("taskId"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|task_id| fastmcp_protocol::FinalTaskId::parse(task_id).ok())
+            .ok_or(())?;
+        let admitted = self.tasks.get(&task_id).ok_or(())?;
+        if validate_payload {
+            let event = serde_json::to_value(notification)
+                .and_then(serde_json::from_value::<FinalTaskStatusNotification>)
+                .map_err(|_| ())?;
+            self.runtime
+                .notification_matches_task_access_async(context, admitted, &event)
+                .await
+                .map_err(|_| ())
+        } else if self
+            .runtime
+            .task_access_is_current_async(context, admitted)
+            .await
+        {
+            Ok(true)
+        } else {
+            Err(())
+        }
+    }
+
     fn allows(&self, context: &McpContext, notification: &JsonRpcRequest) -> bool {
         if notification.method != fastmcp_protocol::TASK_STATUS_NOTIFICATION {
             return true;
@@ -6255,6 +6404,44 @@ struct FinalSubscriptionTransportAdmission {
 
 impl FinalSubscriptionTransportAdmission {
     fn allows(&self, message: &JsonRpcMessage) -> bool {
+        self.allows_with_task_verdict(message, None)
+    }
+
+    #[cfg(feature = "tasks")]
+    async fn allows_async(&self, message: &JsonRpcMessage, validate_payload: bool) -> bool {
+        // Check the request/election before entering storage. A pending read
+        // retains no registry, queue, or election mutex and has the original
+        // caller's cancellation, deadline, and capability ceiling.
+        if !self.allows_with_task_verdict(message, Some(true)) {
+            return false;
+        }
+        if let JsonRpcMessage::Request(notification) = message
+            && let Some(admission) = &self.resources.task_access
+        {
+            match admission
+                .allows_async(&self.resources.context, notification, validate_payload)
+                .await
+            {
+                Ok(true) => {}
+                // A newer status can supersede a queued event before its
+                // first write without withdrawing this listener's authority.
+                Ok(false) => return false,
+                Err(()) => {
+                    self.refuse();
+                    return false;
+                }
+            }
+        }
+        self.allows_with_task_verdict(message, Some(true))
+    }
+
+    fn allows_with_task_verdict(
+        &self,
+        message: &JsonRpcMessage,
+        task_verdict: Option<bool>,
+    ) -> bool {
+        #[cfg(not(feature = "tasks"))]
+        let _ = task_verdict;
         let JsonRpcMessage::Request(notification) = message else {
             // Existing response/terminal elections own responses, including
             // admission errors that never established a subscription.
@@ -6333,7 +6520,9 @@ impl FinalSubscriptionTransportAdmission {
                 #[cfg(feature = "tasks")]
                 {
                     self.resources.task_access.as_ref().is_none_or(|admission| {
-                        admission.allows(&self.resources.context, notification)
+                        task_verdict.unwrap_or_else(|| {
+                            admission.allows(&self.resources.context, notification)
+                        })
                     })
                 }
                 #[cfg(not(feature = "tasks"))]
@@ -6342,22 +6531,26 @@ impl FinalSubscriptionTransportAdmission {
                 }
             };
         if !allowed {
-            self.refused.store(true, Ordering::Release);
-            if let Some(registry) = self.registry.upgrade() {
-                let entry = registry
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .entries
-                    .get(&self.registry_key)
-                    .filter(|entry| Arc::ptr_eq(&entry.election, &self.election))
-                    .cloned();
-                if let Some(entry) = entry {
-                    registry.retire_guarded_subscription(&entry);
-                }
-            }
+            self.refuse();
         }
         allowed
+    }
+
+    fn refuse(&self) {
+        self.refused.store(true, Ordering::Release);
+        if let Some(registry) = self.registry.upgrade() {
+            let entry = registry
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entries
+                .get(&self.registry_key)
+                .filter(|entry| Arc::ptr_eq(&entry.election, &self.election))
+                .cloned();
+            if let Some(entry) = entry {
+                registry.retire_guarded_subscription(&entry);
+            }
+        }
     }
 
     /// Only request-scoped progress and opted-in logs may omit subscription
@@ -16145,7 +16338,7 @@ async fn send_modern_sse_stream(
         cx.now(),
     );
     let request_cancellation = sender.request_cancellation();
-    let terminal_delivery = Arc::new(FinalSubscriptionTerminalDelivery::default());
+    let terminal_delivery = Arc::new(FinalSubscriptionTerminalDelivery::for_async_transport());
     // Every modern SSE representation waits for this request-owned election.
     // A durable subscription elects `Stream` only after its dynamic middleware
     // and admission acknowledgement succeed; ordinary requests elect after
@@ -16218,7 +16411,7 @@ async fn send_modern_sse_stream(
             if terminal_delivery.is_settled() {
                 return Err(());
             }
-            match pop_guarded_sse_body_event(&response, &terminal_delivery) {
+            match pop_async_guarded_sse_body_event(&response, &terminal_delivery).await {
                 Ok(Some(event)) => {
                     let terminal_control =
                         response.is_finished() && final_subscription_terminal_event(&event);
@@ -20435,15 +20628,25 @@ impl Server {
                 .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?
                 .unwrap_or_default()
             {
-                let metadata = runtime.admit_task_for_request(
+                let metadata = runtime.admit_task_for_request_async(
                     request_ctx,
                     &task_id,
                     TaskAccessAction::Listen,
-                )?;
+                ).await?;
                 admitted_tasks.insert(task_id, metadata);
             }
             let admitted_tasks = Arc::new(admitted_tasks);
             task_access_revalidation = Some((runtime.clone(), Arc::clone(&admitted_tasks)));
+            if terminal_delivery
+                .as_ref()
+                .is_some_and(|delivery| delivery.asynchronous_task_reads)
+            {
+                // Native transports already own a bounded outbox. Enqueue
+                // without performing storage I/O inside the producer callback;
+                // the owning writer admits the payload and current authority
+                // asynchronously immediately before its actual write.
+                notification_sender
+            } else {
             let runtime = runtime.clone();
             let task_context = request_ctx.clone();
             let task_cancellation = request_cancellation.clone();
@@ -20472,6 +20675,7 @@ impl Server {
                 notification_sender(notification);
             });
             guarded
+            }
         } else {
             notification_sender
         };
@@ -20635,11 +20839,10 @@ impl Server {
                     "Task subscriptions require the caller's timer driver",
                 ));
             }
-            if !admitted
-                .values()
-                .all(|metadata| runtime.task_access_is_current(request_ctx, metadata))
-            {
-                return Err(McpError::invalid_params("Task not found"));
+            for metadata in admitted.values() {
+                if !runtime.task_access_is_current_async(request_ctx, metadata).await {
+                    return Err(McpError::invalid_params("Task not found"));
+                }
             }
         }
         let lease = self.final_subscriptions.open_with_resource_bindings(
@@ -20677,12 +20880,16 @@ impl Server {
                 if request_ctx.cx().now() >= task_access_check_at {
                     task_access_check_at =
                         request_ctx.cx().now().saturating_add_nanos(1_000_000_000);
-                    if let Some((runtime, admitted)) = task_access_revalidation.as_ref()
-                        && !admitted
-                            .values()
-                            .all(|metadata| runtime.task_access_is_current(request_ctx, metadata))
-                    {
-                        request_cancellation.cancel();
+                    if let Some((runtime, admitted)) = task_access_revalidation.as_ref() {
+                        for metadata in admitted.values() {
+                            if !runtime
+                                .task_access_is_current_async(request_ctx, metadata)
+                                .await
+                            {
+                                request_cancellation.cancel();
+                                break;
+                            }
+                        }
                     }
                 }
                 if request_cancellation.is_cancel_requested() {

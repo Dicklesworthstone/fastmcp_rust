@@ -28,19 +28,17 @@ use super::{
 use crate::{
     AuthDispatchCustody, DualEraHttpEndpointError, DualEraHttpSseResponse,
     FinalSubscriptionTerminalDelivery, Framed, HttpListenerShutdown, HttpNativeConnectionAdmission,
-    HttpSseKeepalive,
-    InboundRequestContext, InboundRequestTransport, JsonRpcRequest, LiveModernHttpSession,
-    LiveModernHttpSessionRegistry, ModernSseDispatchElection, ModernSseOutcomeGate,
-    NativeHttp1Codec, OwnedModernHttpDispatch, Server, ServerHttpEndpoint, ServerHttpEndpointError,
-    TransportAuthorization, admit_modern_http_post, await_modern_sse_dispatch_election,
-    close_detached_modern_http_session,
+    HttpSseKeepalive, InboundRequestContext, InboundRequestTransport, JsonRpcRequest,
+    LiveModernHttpSession, LiveModernHttpSessionRegistry, ModernSseDispatchElection,
+    ModernSseOutcomeGate, NativeHttp1Codec, OwnedModernHttpDispatch, Server, ServerHttpEndpoint,
+    ServerHttpEndpointError, TransportAuthorization, admit_modern_http_post,
+    await_modern_sse_dispatch_election, close_detached_modern_http_session,
     dispatch_modern_http_request_with_cancellation_and_transport_authorization,
     final_subscription_terminal_event, final_subscription_terminal_response_event, finish_sse_body,
     guard_http_sse_keepalive, guard_subscription_sse_write, h1_request_to_transport,
-    h1_transport_authorization,
-    http_endpoint_error_response, http_endpoint_response_to_static, http_request_accepts_sse,
-    native_http1_codec, next_live_modern_http_response_body_generation,
-    next_modern_http_stream_generation, pop_guarded_sse_body_event, request_id_to_u64,
+    h1_transport_authorization, http_endpoint_error_response, http_endpoint_response_to_static,
+    http_request_accepts_sse, native_http1_codec, next_live_modern_http_response_body_generation,
+    next_modern_http_stream_generation, pop_async_guarded_sse_body_event, request_id_to_u64,
     send_h1_bad_request_response, send_h1_response, spawn_modern_sse_dispatch, sse_response_head,
 };
 
@@ -792,7 +790,7 @@ async fn sse(
     }
     let sender = response.sender();
     let cancellation = sender.request_cancellation();
-    let terminal = Arc::new(FinalSubscriptionTerminalDelivery::default());
+    let terminal = Arc::new(FinalSubscriptionTerminalDelivery::for_async_transport());
     let mut keepalive = HttpSseKeepalive::new(
         &server.http_config,
         request.method == "subscriptions/listen",
@@ -877,7 +875,7 @@ async fn sse(
             if terminal.is_settled() {
                 return Err(());
             }
-            match pop_guarded_sse_body_event(&response, &terminal) {
+            match pop_async_guarded_sse_body_event(&response, &terminal).await {
                 Ok(Some(event)) => {
                     let control =
                         response.is_finished() && final_subscription_terminal_event(&event);

@@ -317,11 +317,26 @@ impl OutputFrame {
     /// Provider admission survives the outbox and is checked outside its lock
     /// before every write poll. A frame may have waited behind another request
     /// or a partially completed socket write since the registry approved it.
+    #[cfg(not(feature = "tasks"))]
     fn provider_allows_write(&self) -> bool {
         self.owner
             .as_ref()
             .and_then(|owner| owner.subscription_terminal.as_ref())
             .is_none_or(|delivery| delivery.allows_subscription_message(&self.message))
+    }
+
+    #[cfg(feature = "tasks")]
+    async fn provider_allows_write_async(&self, validate_payload: bool) -> bool {
+        let Some(delivery) = self
+            .owner
+            .as_ref()
+            .and_then(|owner| owner.subscription_terminal.as_ref())
+        else {
+            return true;
+        };
+        delivery
+            .allows_subscription_message_async(&self.message, validate_payload)
+            .await
     }
 
     fn terminal_delivery(&self) -> Option<&FinalSubscriptionTerminalDelivery> {
@@ -964,6 +979,8 @@ async fn send_frame<W: ConnectionWriter>(
     #[cfg(feature = "legacy-2024-11-05")] observe_legacy_deadline: bool,
 ) -> WriteAttempt {
     let mut sending = pin!(writer.send(cx, &frame.message));
+    #[cfg(feature = "tasks")]
+    let mut provider_check = pin!(frame.provider_allows_write_async(true));
     let cancellation = frame
         .owner
         .as_ref()
@@ -990,6 +1007,7 @@ async fn send_frame<W: ConnectionWriter>(
         // Do not run a provider callback under OutputQueue's lock. On refusal
         // this drops the pending send; the writer's existing partial-frame
         // poison closes the connection if any bytes were already committed.
+        #[cfg(not(feature = "tasks"))]
         if !frame.provider_allows_write() {
             return Poll::Ready(WriteAttempt::Complete(Ok(())));
         }
@@ -1035,6 +1053,19 @@ async fn send_frame<W: ConnectionWriter>(
         };
         if timed_out || cx.now() >= output.write_deadline(write_deadline) {
             return Poll::Ready(WriteAttempt::Complete(Err(TransportError::Timeout)));
+        }
+        #[cfg(feature = "tasks")]
+        {
+            // Retain one pending storage read; neither polling a silent backend
+            // nor output backpressure can restart it. A completed verdict owns
+            // only this one I/O poll. The original write timeout above also
+            // bounds storage admission while this frame owns the writer.
+            match provider_check.as_mut().poll(task) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(false) => return Poll::Ready(WriteAttempt::Complete(Ok(()))),
+                Poll::Ready(true) => {}
+            }
+            provider_check.set(frame.provider_allows_write_async(false));
         }
         if terminal_control {
             // Retain the caller's absolute ceiling even while masking its
@@ -1372,7 +1403,7 @@ fn prepare_request(
     let owner = Arc::new(OutputOwner {
         log_level: lifetime.server.final_request_log_level(&request),
         subscription_terminal: (request.method == SUBSCRIPTIONS_LISTEN)
-            .then(|| Arc::new(FinalSubscriptionTerminalDelivery::default())),
+            .then(|| Arc::new(FinalSubscriptionTerminalDelivery::for_async_transport())),
         reservation,
         #[cfg(feature = "legacy-2024-11-05")]
         legacy: None,

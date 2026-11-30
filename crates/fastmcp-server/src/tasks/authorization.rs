@@ -5,7 +5,7 @@
 //! persistent backend needs its own protected durable authorization contract.
 
 use super::{
-    Arc, AssertUnwindSafe, FinalTaskId, FinalTaskRuntime, FinalTaskSnapshot,
+    Arc, AssertUnwindSafe, CallerContextFuture, FinalTaskId, FinalTaskRuntime, FinalTaskSnapshot,
     FinalTaskStatusNotification, McpContext, McpError, McpResult, Sha256Digest, TaskProcessGuard,
     Weak, catch_unwind, final_tasks_match_exactly, task_request_principal,
 };
@@ -567,81 +567,192 @@ impl FinalTaskRuntime {
             })
     }
 
+    /// Authorizes redacted Task metadata without synchronously opening storage.
+    /// The caller owns every poll, cancellation signal and effective deadline.
+    pub(crate) fn admit_task_for_request_async<'a>(
+        &'a self,
+        ctx: &'a McpContext,
+        task_id: &'a FinalTaskId,
+        action: TaskAccessAction,
+    ) -> impl Future<Output = McpResult<FinalTaskAccessMetadata>> + Send + 'a {
+        CallerContextFuture::new(ctx.cx(), async move {
+            ensure_current_task_authentication(ctx)?;
+            let metadata = super::control::await_control_read(
+                ctx,
+                self.store
+                    .get_task_access_metadata_with_context(ctx, task_id),
+                || ensure_current_task_authentication(ctx),
+            )
+            .await?
+            .ok_or_else(task_access_denied)?;
+            if metadata.task_id() != task_id
+                || metadata.generation() == 0
+                || metadata.creation_generation() == 0
+                || metadata.creation_generation() > metadata.generation()
+                || metadata.authenticated_principal() != task_request_principal(ctx)?
+            {
+                return Err(task_access_denied());
+            }
+            self.authorize_original_operation(ctx, action, metadata.original_operation())?;
+            ensure_current_task_authentication(ctx)?;
+            Ok(metadata)
+        })
+    }
+
+    /// Rechecks one subscription's immutable owner and Task incarnation using
+    /// the asynchronous backend. A newer state is allowed only in that same
+    /// incarnation and original operation.
+    pub(crate) fn task_access_is_current_async<'a>(
+        &'a self,
+        ctx: &'a McpContext,
+        admitted: &'a FinalTaskAccessMetadata,
+    ) -> impl Future<Output = bool> + Send + 'a {
+        CallerContextFuture::new(ctx.cx(), async move {
+            self.admit_task_for_request_async(ctx, admitted.task_id(), TaskAccessAction::Listen)
+                .await
+                .is_ok_and(|current| {
+                    current.authenticated_principal() == admitted.authenticated_principal()
+                        && current.original_operation() == admitted.original_operation()
+                        && current.creation_generation() == admitted.creation_generation()
+                        && current.generation() >= admitted.generation()
+                })
+        })
+    }
+
+    /// Checks a queued event immediately before delivery without asking the
+    /// backend to perform synchronous I/O. Authorization precedes the payload
+    /// read and is repeated after every awaited read; the event must still be
+    /// the exact retained state of the originally admitted Task incarnation.
+    pub(crate) fn notification_matches_task_access_async<'a>(
+        &'a self,
+        ctx: &'a McpContext,
+        admitted: &'a FinalTaskAccessMetadata,
+        notification: &'a FinalTaskStatusNotification,
+    ) -> impl Future<Output = McpResult<bool>> + Send + 'a {
+        CallerContextFuture::new(ctx.cx(), async move {
+            if notification.params.task.base().task_id != *admitted.task_id() {
+                return Ok(false);
+            }
+            let metadata = self
+                .admit_task_for_request_async(ctx, admitted.task_id(), TaskAccessAction::Listen)
+                .await?;
+            if metadata.authenticated_principal() != admitted.authenticated_principal()
+                || metadata.original_operation() != admitted.original_operation()
+                || metadata.creation_generation() != admitted.creation_generation()
+                || metadata.generation() < admitted.generation()
+            {
+                return Err(task_access_denied());
+            }
+            let current = super::control::await_control_read(
+                ctx,
+                self.store
+                    .get_task_snapshot_with_context(ctx, admitted.task_id()),
+                || {
+                    self.authorize_original_operation(
+                        ctx,
+                        TaskAccessAction::Listen,
+                        metadata.original_operation(),
+                    )
+                },
+            )
+            .await?
+            .ok_or_else(task_access_denied)?;
+            if !metadata.admits_snapshot(&current) {
+                return Err(task_access_denied());
+            }
+            let current = self
+                .validate_loaded_task_snapshot(current, Some(admitted.task_id()))
+                .map_err(|_| task_access_denied())?;
+            self.authorize_original_operation(
+                ctx,
+                TaskAccessAction::Listen,
+                current.original_operation(),
+            )?;
+            final_tasks_match_exactly(current.task(), &notification.params.task)
+                .map_err(|_| task_access_denied())
+        })
+    }
+
     /// Keeps an upstream read alive while current local Task grants are
     /// rechecked. Reconstructing the future after a timer tick could lose an
     /// admitted frame or repeat transport work, so it is pinned exactly once.
     #[cfg(feature = "proxy")]
-    pub(crate) async fn guard_task_subscription_operation<T>(
-        &self,
-        cx: &Cx,
-        ctx: &McpContext,
-        admitted: &BTreeMap<FinalTaskId, FinalTaskAccessMetadata>,
-        cancellation: &fastmcp_core::McpRequestCancellation,
-        operation: impl Future<Output = McpResult<T>>,
-    ) -> McpResult<T> {
-        let mut operation = std::pin::pin!(operation);
-        let mut cancelled = std::pin::pin!(cancellation.cancelled());
-        let mut timer = std::pin::pin!(asupersync::time::Sleep::new(cx.now()));
-        std::future::poll_fn(|poll| {
-            if cancellation.is_cancel_requested()
-                || cancelled.as_mut().poll(poll).is_ready()
-                || ctx.ensure_live().is_err()
-            {
-                return std::task::Poll::Ready(Err(McpError::request_cancelled()));
-            }
-            if !cx.capabilities().time
-                || cx.timer_driver().is_none()
-                || Cx::current().is_some_and(|current| !current.capabilities().time)
-            {
-                cancellation.cancel();
-                return std::task::Poll::Ready(Err(McpError::request_cancelled()));
-            }
-            if let Some(deadline) = ctx.budget().deadline
-                && deadline < timer.deadline()
-            {
-                timer.as_mut().get_mut().reset(deadline);
-            }
-            let check = {
-                let _current = Cx::set_current(Some(cx.clone()));
-                timer.as_mut().poll(poll).is_ready()
-            };
-            if check {
-                if !admitted
-                    .values()
-                    .all(|metadata| self.task_access_is_current(ctx, metadata))
-                {
+    pub(crate) fn guard_task_subscription_operation<'a, T: 'a>(
+        &'a self,
+        cx: &'a Cx,
+        ctx: &'a McpContext,
+        admitted: &'a BTreeMap<FinalTaskId, FinalTaskAccessMetadata>,
+        cancellation: &'a fastmcp_core::McpRequestCancellation,
+        operation: impl Future<Output = McpResult<T>> + 'a,
+    ) -> impl Future<Output = McpResult<T>> + 'a {
+        CallerContextFuture::new(cx, async move {
+            let mut operation = std::pin::pin!(operation);
+            let mut cancelled = std::pin::pin!(cancellation.cancelled());
+            let mut caller_cancelled = std::pin::pin!(ctx.request_cancelled());
+            let mut deadline = std::pin::pin!(ctx.request_deadline_elapsed());
+            let mut completed = None;
+            loop {
+                // Keep each asynchronous check alive across suspension. Neither
+                // timer ticks nor authority checks reconstruct the upstream read.
+                let mut check = std::pin::pin!(async {
+                    for metadata in admitted.values() {
+                        if !self.task_access_is_current_async(ctx, metadata).await {
+                            return false;
+                        }
+                    }
+                    true
+                });
+                let authorized = std::future::poll_fn(|poll| {
+                    if cancellation.is_cancel_requested()
+                        || cancelled.as_mut().poll(poll).is_ready()
+                        || caller_cancelled.as_mut().poll(poll).is_ready()
+                        || ctx.ensure_live().is_err()
+                        || !cx.capabilities().time
+                        || cx.timer_driver().is_none()
+                        || Cx::current().is_none_or(|current| {
+                            !current.capabilities().time || current.timer_driver().is_none()
+                        })
+                    {
+                        return std::task::Poll::Ready(false);
+                    }
+                    if deadline.as_mut().poll(poll).is_ready() {
+                        return std::task::Poll::Ready(false);
+                    }
+                    check.as_mut().poll(poll)
+                })
+                .await;
+                if !authorized {
                     cancellation.cancel();
-                    return std::task::Poll::Ready(Err(McpError::request_cancelled()));
+                    return Err(McpError::request_cancelled());
+                }
+                // A completed upstream frame is held until its fresh check
+                // succeeds. Never poll an already completed operation again.
+                if let Some(result) = completed.take() {
+                    return result;
                 }
                 let next = cx.now().saturating_add_nanos(1_000_000_000);
-                timer.as_mut().get_mut().reset(
-                    ctx.budget()
-                        .deadline
-                        .map_or(next, |deadline| deadline.min(next)),
-                );
-                // Register the next revalidation before yielding to a read
-                // which might otherwise never wake this request again.
-                let _current = Cx::set_current(Some(cx.clone()));
-                let _ = timer.as_mut().poll(poll);
-            }
-            match operation.as_mut().poll(poll) {
-                std::task::Poll::Ready(result) => {
+                let mut timer = std::pin::pin!(asupersync::time::Sleep::new(next));
+                completed = std::future::poll_fn(|poll| {
                     if cancellation.is_cancel_requested()
+                        || cancelled.as_mut().poll(poll).is_ready()
+                        || caller_cancelled.as_mut().poll(poll).is_ready()
                         || ctx.ensure_live().is_err()
-                        || !admitted
-                            .values()
-                            .all(|metadata| self.task_access_is_current(ctx, metadata))
+                        || Cx::current().is_none_or(|current| {
+                            !current.capabilities().time || current.timer_driver().is_none()
+                        })
+                        || deadline.as_mut().poll(poll).is_ready()
                     {
                         cancellation.cancel();
-                        std::task::Poll::Ready(Err(McpError::request_cancelled()))
-                    } else {
-                        std::task::Poll::Ready(result)
+                        return std::task::Poll::Ready(Some(Err(McpError::request_cancelled())));
                     }
-                }
-                std::task::Poll::Pending => std::task::Poll::Pending,
+                    if timer.as_mut().poll(poll).is_ready() {
+                        return std::task::Poll::Ready(None);
+                    }
+                    operation.as_mut().poll(poll).map(Some)
+                })
+                .await;
             }
         })
-        .await
     }
 }
 
@@ -2046,6 +2157,22 @@ mod tests {
         task_id: &FinalTaskId,
         request_id: i64,
     ) -> TaskHttpOutbox {
+        task_http_outbox_with_delivery(
+            endpoint,
+            cx,
+            task_id,
+            request_id,
+            Arc::new(crate::FinalSubscriptionTerminalDelivery::default()),
+        )
+    }
+
+    fn task_http_outbox_with_delivery(
+        endpoint: &crate::ServerHttpEndpoint,
+        cx: &Cx,
+        task_id: &FinalTaskId,
+        request_id: i64,
+        delivery: Arc<crate::FinalSubscriptionTerminalDelivery>,
+    ) -> TaskHttpOutbox {
         // `with_state` for the same reason as the `context()` helper above:
         // two outbox tests call `outbox.context.disable_tool(..)` as setup and
         // assert it succeeded, and that returns `false` without session state.
@@ -2089,7 +2216,6 @@ mod tests {
         let sender = inner.sender();
         let cancellation = sender.request_cancellation();
         context = context.with_request_cancellation(cancellation.clone());
-        let delivery = Arc::new(crate::FinalSubscriptionTerminalDelivery::default());
         delivery.subscription_request.store(true, Ordering::Release);
         let sender_cx = cx.clone();
         let notifications: crate::NotificationSender = Arc::new(move |notification| {
@@ -3354,5 +3480,726 @@ mod tests {
         assert!(!text.contains("sensitive-tool"));
         assert!(!text.contains("same-owner"));
         assert!(!text.contains(id.as_str()));
+    }
+
+    struct AsyncSubscriptionStore {
+        inner: Arc<ProbeStore>,
+        block_metadata: AtomicBool,
+        block_payload: AtomicBool,
+        replace_incarnation: AtomicBool,
+        require_no_spawn: AtomicBool,
+    }
+
+    impl FinalTaskStore for AsyncSubscriptionStore {
+        fn get_task_access_metadata_with_context<'a>(
+            &'a self,
+            _: &'a McpContext,
+            id: &'a FinalTaskId,
+        ) -> FinalTaskStoreFuture<'a, Option<FinalTaskAccessMetadata>> {
+            Box::pin(async move {
+                self.inner.metadata_reads.fetch_add(1, Ordering::SeqCst);
+                std::future::poll_fn(|_| {
+                    if self.require_no_spawn.load(Ordering::SeqCst) {
+                        assert!(!Cx::current().unwrap().capabilities().spawn);
+                    }
+                    if self.block_metadata.load(Ordering::SeqCst) {
+                        std::task::Poll::Pending
+                    } else {
+                        std::task::Poll::Ready(())
+                    }
+                })
+                .await;
+                Ok(self.inner.inner.get_task_access_metadata(id)?.map(|metadata| {
+                    if self.replace_incarnation.load(Ordering::SeqCst) {
+                        FinalTaskAccessMetadata::new(
+                            id.clone(),
+                            metadata.generation() + 1,
+                            metadata.creation_generation() + 1,
+                            metadata.authenticated_principal(),
+                            metadata.original_operation().cloned(),
+                        )
+                    } else {
+                        metadata
+                    }
+                }))
+            })
+        }
+
+        fn get_task_snapshot_with_context<'a>(
+            &'a self,
+            _: &'a McpContext,
+            id: &'a FinalTaskId,
+        ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+            Box::pin(async move {
+                self.inner.payload_reads.fetch_add(1, Ordering::SeqCst);
+                std::future::poll_fn(|_| {
+                    if self.block_payload.load(Ordering::SeqCst) {
+                        std::task::Poll::Pending
+                    } else {
+                        std::task::Poll::Ready(())
+                    }
+                })
+                .await;
+                self.inner.inner.get_task_snapshot(id)
+            })
+        }
+
+        fn get_task_access_metadata(
+            &self,
+            _: &FinalTaskId,
+        ) -> McpResult<Option<FinalTaskAccessMetadata>> {
+            panic!("Task subscription must not synchronously read access metadata")
+        }
+
+        fn get_task(&self, _: &FinalTaskId) -> McpResult<Option<FinalTask>> {
+            panic!("Task subscription must not synchronously read a payload")
+        }
+
+        fn get_task_snapshot(&self, _: &FinalTaskId) -> McpResult<Option<FinalTaskSnapshot>> {
+            panic!("Task subscription must not synchronously read a snapshot")
+        }
+
+        fn create_task(
+            &self,
+            task: FinalTask,
+            notification: FinalTaskStatusNotification,
+        ) -> McpResult<()> {
+            self.inner.inner.create_task(task, notification)
+        }
+
+        fn replace_task(
+            &self,
+            task: FinalTask,
+            notification: FinalTaskStatusNotification,
+        ) -> McpResult<()> {
+            self.inner.inner.replace_task(task, notification)
+        }
+
+        fn replace_task_if_current(
+            &self,
+            expected: &FinalTaskSnapshot,
+            task: FinalTask,
+            notification: FinalTaskStatusNotification,
+        ) -> McpResult<bool> {
+            self.inner.inner.replace_task_if_current(expected, task, notification)
+        }
+
+        fn request_cancellation(&self, id: &FinalTaskId) -> McpResult<()> {
+            self.inner.inner.request_cancellation(id)
+        }
+
+        fn request_cancellation_if_current(&self, expected: &FinalTaskSnapshot) -> McpResult<bool> {
+            self.inner.inner.request_cancellation_if_current(expected)
+        }
+
+        fn is_cancellation_requested(&self, id: &FinalTaskId) -> McpResult<bool> {
+            self.inner.inner.is_cancellation_requested(id)
+        }
+
+        fn retention_clock_now(&self) -> Instant {
+            self.inner.inner.retention_clock_now()
+        }
+
+        fn task_retention_deadline_if_current(
+            &self,
+            id: &FinalTaskId,
+            generation: u64,
+        ) -> McpResult<Option<FinalTaskRetentionDeadline>> {
+            self.inner.inner.task_retention_deadline_if_current(id, generation)
+        }
+    }
+
+    fn async_subscription_fixture() -> (
+        Arc<AsyncSubscriptionStore>,
+        FinalTaskRuntime,
+        FinalTaskId,
+        Arc<()>,
+    ) {
+        let (inner, _, id, registration) = fixture();
+        let store = Arc::new(AsyncSubscriptionStore {
+            inner,
+            block_metadata: AtomicBool::new(false),
+            block_payload: AtomicBool::new(false),
+            replace_incarnation: AtomicBool::new(false),
+            require_no_spawn: AtomicBool::new(false),
+        });
+        let runtime = FinalTaskRuntime::new(
+            store.clone(),
+            FinalTaskRuntimeConfig::new(60_000, None).unwrap(),
+            Arc::new(|_| {}),
+        );
+        runtime.install_access_authorizer(Arc::new(policy())).unwrap();
+        (store, runtime, id, registration)
+    }
+
+    #[test]
+    fn task_subscription_async_store_admits_and_checks_current_events() {
+        let (store, runtime, id, _registration) = async_subscription_fixture();
+        let caller = context(&["invoke", "manage", "sensitive"]);
+        let admitted = ready_task_control(runtime.admit_task_for_request_async(
+            &caller,
+            &id,
+            TaskAccessAction::Listen,
+        ))
+        .unwrap();
+        assert_eq!(store.inner.payload_reads.load(Ordering::SeqCst), 0);
+        let event = store.inner.inner.latest_notification(&id).unwrap();
+        assert!(ready_task_control(runtime.notification_matches_task_access_async(
+            &caller,
+            &admitted,
+            &event,
+        ))
+        .unwrap());
+        let mut newer = event.params.task.clone();
+        match &mut newer {
+            FinalTask::Working(base) => base.status_message = Some("new state".to_owned()),
+            _ => panic!("fixture must be working"),
+        }
+        store
+            .inner
+            .inner
+            .replace_task(newer.clone(), final_task_notification(&newer))
+            .unwrap();
+        assert!(!ready_task_control(runtime.notification_matches_task_access_async(
+            &caller,
+            &admitted,
+            &event,
+        ))
+        .unwrap());
+        assert!(ready_task_control(runtime.notification_matches_task_access_async(
+            &caller,
+            &admitted,
+            &final_task_notification(&newer),
+        ))
+        .unwrap());
+    }
+
+    #[test]
+    fn task_subscription_async_store_rejects_reused_incarnation_before_payload() {
+        let (store, runtime, id, _registration) = async_subscription_fixture();
+        let caller = context(&["invoke", "manage", "sensitive"]);
+        let admitted = ready_task_control(runtime.admit_task_for_request_async(
+            &caller,
+            &id,
+            TaskAccessAction::Listen,
+        ))
+        .unwrap();
+        store.replace_incarnation.store(true, Ordering::SeqCst);
+        let event = store.inner.inner.latest_notification(&id).unwrap();
+        let error = ready_task_control(runtime.notification_matches_task_access_async(
+            &caller,
+            &admitted,
+            &event,
+        ))
+        .unwrap_err();
+        assert_eq!(error.message, "Task not found");
+        assert_eq!(store.inner.payload_reads.load(Ordering::SeqCst), 0);
+        let mut current = std::pin::pin!(runtime.task_access_is_current_async(&caller, &admitted));
+        assert!(matches!(
+            current.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())),
+            std::task::Poll::Ready(false),
+        ));
+    }
+
+    #[test]
+    fn task_subscription_async_store_cancels_pending_metadata_read() {
+        let (store, runtime, id, _registration) = async_subscription_fixture();
+        let caller = context(&["invoke", "manage", "sensitive"]);
+        store.block_metadata.store(true, Ordering::SeqCst);
+        let mut pending = std::pin::pin!(runtime.admit_task_for_request_async(
+            &caller,
+            &id,
+            TaskAccessAction::Listen,
+        ));
+        let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut poll).is_pending());
+        assert!(caller.request_cancellation().cancel());
+        let std::task::Poll::Ready(Err(error)) = pending.as_mut().poll(&mut poll) else {
+            panic!("request cancellation must abandon a pending metadata read");
+        };
+        assert_eq!(error.code, McpError::request_cancelled().code);
+        assert_eq!(store.inner.metadata_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(store.inner.payload_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn task_subscription_async_store_rechecks_revocation_during_payload_wait() {
+        let (store, runtime, id, _registration) = async_subscription_fixture();
+        let caller = context(&["invoke", "manage", "sensitive"]);
+        let policy = Arc::new(RevocablePolicy(AtomicBool::new(false)));
+        runtime.install_access_authorizer(policy.clone()).unwrap();
+        let admitted = ready_task_control(runtime.admit_task_for_request_async(
+            &caller,
+            &id,
+            TaskAccessAction::Listen,
+        ))
+        .unwrap();
+        let event = store.inner.inner.latest_notification(&id).unwrap();
+        store.block_payload.store(true, Ordering::SeqCst);
+        let mut pending = std::pin::pin!(runtime.notification_matches_task_access_async(
+            &caller,
+            &admitted,
+            &event,
+        ));
+        let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut poll).is_pending());
+        policy.0.store(true, Ordering::SeqCst);
+        let std::task::Poll::Ready(Err(error)) = pending.as_mut().poll(&mut poll) else {
+            panic!("revoked policy must prevent delivery while the payload read is pending");
+        };
+        assert_eq!(error.message, "Task not found");
+        assert_eq!(store.inner.payload_reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn task_subscription_async_store_refuses_revoked_authentication_before_read() {
+        let (store, runtime, id, _registration) = async_subscription_fixture();
+        let revocation = fastmcp_core::McpRequestCancellation::new();
+        let facts = context(&["invoke", "manage", "sensitive"])
+            .auth()
+            .unwrap()
+            .with_verification_cancellation(revocation.clone());
+        let caller = McpContext::new(Cx::for_testing(), 7).with_auth(facts);
+        assert!(revocation.cancel());
+        let error = ready_task_control(runtime.admit_task_for_request_async(
+            &caller,
+            &id,
+            TaskAccessAction::Listen,
+        ))
+        .unwrap_err();
+        assert_eq!(error.message, "Task not found");
+        assert_eq!(store.inner.metadata_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(store.inner.payload_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn task_subscription_async_store_retains_the_constructing_hosts_restrictions() {
+        use asupersync::cx::cap::{CapSet, CapSetRuntimeMask};
+        let (store, runtime, id, _registration) = async_subscription_fixture();
+        let caller = context(&["invoke", "manage", "sensitive"]);
+        let admitted = ready_task_control(runtime.admit_task_for_request_async(
+            &caller,
+            &id,
+            TaskAccessAction::Listen,
+        ))
+        .unwrap();
+        store.require_no_spawn.store(true, Ordering::SeqCst);
+        store.block_metadata.store(true, Ordering::SeqCst);
+        let mut checking = {
+            let _restriction = Cx::push_restriction(CapSet::<false, true, true, true, true>::MASK);
+            Box::pin(runtime.task_access_is_current_async(&caller, &admitted))
+        };
+        let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(checking.as_mut().poll(&mut poll).is_pending());
+        store.block_metadata.store(false, Ordering::SeqCst);
+        assert!(matches!(checking.as_mut().poll(&mut poll), std::task::Poll::Ready(true)));
+    }
+
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn task_subscription_async_guard_retains_completed_upstream_until_revalidated() {
+        for revoke in [false, true] {
+            let (store, runtime, id, _registration) = async_subscription_fixture();
+            let executor = subscription_executor();
+            let caller = McpContext::new(
+                executor.request_cx_with_budget(asupersync::Budget::INFINITE),
+                81,
+            )
+            .with_auth(context(&["invoke", "manage", "sensitive"]).auth().unwrap());
+            let policy = Arc::new(RevocablePolicy(AtomicBool::new(false)));
+            runtime.install_access_authorizer(policy.clone()).unwrap();
+            let admitted = BTreeMap::from([(
+                id.clone(),
+                ready_task_control(runtime.admit_task_for_request_async(
+                    &caller,
+                    &id,
+                    TaskAccessAction::Listen,
+                ))
+                .unwrap(),
+            )]);
+            let cancellation = fastmcp_core::McpRequestCancellation::new();
+            let upstream_ready = AtomicBool::new(false);
+            let upstream_polls = AtomicUsize::new(0);
+            let upstream = std::future::poll_fn(|_| {
+                upstream_polls.fetch_add(1, Ordering::SeqCst);
+                if upstream_ready.load(Ordering::SeqCst) {
+                    std::task::Poll::Ready(Ok(37_u32))
+                } else {
+                    std::task::Poll::Pending
+                }
+            });
+            store.block_metadata.store(true, Ordering::SeqCst);
+            let mut operation = Box::pin(runtime.guard_task_subscription_operation(
+                caller.cx(),
+                &caller,
+                &admitted,
+                &cancellation,
+                upstream,
+            ));
+            let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(operation.as_mut().poll(&mut poll).is_pending());
+            assert_eq!(upstream_polls.load(Ordering::SeqCst), 0);
+            store.block_metadata.store(false, Ordering::SeqCst);
+            assert!(operation.as_mut().poll(&mut poll).is_pending());
+            assert_eq!(upstream_polls.load(Ordering::SeqCst), 1);
+            upstream_ready.store(true, Ordering::SeqCst);
+            store.block_metadata.store(true, Ordering::SeqCst);
+            assert!(operation.as_mut().poll(&mut poll).is_pending());
+            assert_eq!(upstream_polls.load(Ordering::SeqCst), 2);
+            policy.0.store(revoke, Ordering::SeqCst);
+            store.block_metadata.store(false, Ordering::SeqCst);
+            let std::task::Poll::Ready(result) = operation.as_mut().poll(&mut poll) else {
+                panic!("completed authority read must settle the retained upstream result");
+            };
+            if revoke {
+                assert_eq!(result.unwrap_err().code, McpError::request_cancelled().code);
+                assert!(cancellation.is_cancel_requested());
+            } else {
+                assert_eq!(result.unwrap(), 37);
+                assert!(!cancellation.is_cancel_requested());
+            }
+            assert_eq!(upstream_polls.load(Ordering::SeqCst), 2);
+            drop(operation);
+            assert!(executor.shutdown_timeout(StdDuration::from_secs(2)));
+        }
+    }
+
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn task_subscription_async_guard_cancels_while_authority_store_is_silent() {
+        let (store, runtime, id, _registration) = async_subscription_fixture();
+        let executor = subscription_executor();
+        let caller = McpContext::new(
+            executor.request_cx_with_budget(asupersync::Budget::INFINITE),
+            82,
+        )
+        .with_auth(context(&["invoke", "manage", "sensitive"]).auth().unwrap());
+        let metadata = ready_task_control(runtime.admit_task_for_request_async(
+            &caller,
+            &id,
+            TaskAccessAction::Listen,
+        ))
+        .unwrap();
+        let admitted = BTreeMap::from([(id, metadata)]);
+        let cancellation = fastmcp_core::McpRequestCancellation::new();
+        let upstream_polls = AtomicUsize::new(0);
+        let upstream = std::future::poll_fn(|_| {
+            upstream_polls.fetch_add(1, Ordering::SeqCst);
+            std::task::Poll::Ready(Ok(()))
+        });
+        store.block_metadata.store(true, Ordering::SeqCst);
+        let mut operation = Box::pin(runtime.guard_task_subscription_operation(
+            caller.cx(),
+            &caller,
+            &admitted,
+            &cancellation,
+            upstream,
+        ));
+        let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(operation.as_mut().poll(&mut poll).is_pending());
+        assert!(cancellation.cancel());
+        let std::task::Poll::Ready(Err(error)) = operation.as_mut().poll(&mut poll) else {
+            panic!("listener cancellation cannot wait for authority storage");
+        };
+        assert_eq!(error.code, McpError::request_cancelled().code);
+        assert_eq!(upstream_polls.load(Ordering::SeqCst), 0);
+        assert!(!caller.cx().is_cancel_requested());
+        drop(operation);
+        assert!(executor.shutdown_timeout(StdDuration::from_secs(2)));
+    }
+
+    fn ready_subscription_future<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => panic!("an unblocked subscription operation must settle"),
+        }
+    }
+
+    fn async_task_http_outbox(
+        endpoint: &crate::ServerHttpEndpoint,
+        cx: &Cx,
+        task_id: &FinalTaskId,
+        request_id: i64,
+    ) -> TaskHttpOutbox {
+        task_http_outbox_with_delivery(
+            endpoint,
+            cx,
+            task_id,
+            request_id,
+            Arc::new(crate::FinalSubscriptionTerminalDelivery::for_async_transport()),
+        )
+    }
+
+    fn change_async_subscription_status(
+        store: &AsyncSubscriptionStore,
+        id: &FinalTaskId,
+        message: &str,
+    ) -> FinalTaskStatusNotification {
+        let mut task = store.inner.inner.get_task(id).unwrap().unwrap();
+        match &mut task {
+            FinalTask::Working(base) => base.status_message = Some(message.to_owned()),
+            _ => panic!("fixture must retain a working Task"),
+        }
+        let event = final_task_notification(&task);
+        store.inner.inner.replace_task(task, event.clone()).unwrap();
+        event
+    }
+
+    #[test]
+    fn task_subscription_native_http_async_store_dequeues_current_events_without_sync_io() {
+        let (store, runtime, id, _registration) = async_subscription_fixture();
+        let executor = subscription_executor();
+        let cx = executor.request_cx_with_budget(asupersync::Budget::INFINITE);
+        let endpoint = crate::Server::new("async-task-sse-outbox", "1")
+            .final_tasks(runtime)
+            .unwrap()
+            .test_http_endpoint("http://legacy.test")
+            .unwrap();
+        let outbox = async_task_http_outbox(&endpoint, &cx, &id, 91);
+        let original = store.inner.inner.latest_notification(&id).unwrap();
+        let principal = task_request_principal(&outbox.context).unwrap();
+        let metadata_reads = store.inner.metadata_reads.load(Ordering::SeqCst);
+        assert_eq!(store.inner.payload_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            endpoint.server.final_subscriptions.publish_owned_task(original.clone(), principal).unwrap(),
+            1,
+        );
+        assert_eq!(
+            store.inner.metadata_reads.load(Ordering::SeqCst),
+            metadata_reads,
+            "producer callbacks only enqueue; they cannot perform backend reads",
+        );
+        assert_eq!(store.inner.payload_reads.load(Ordering::SeqCst), 0);
+        let first = ready_subscription_future(crate::pop_async_guarded_sse_body_event(
+            &outbox.response.inner,
+            &outbox.response.terminal_delivery,
+        ))
+        .unwrap()
+        .unwrap();
+        let fastmcp_protocol::JsonRpcMessage::Request(first) =
+            crate::subscription_sse_message(&first).unwrap()
+        else {
+            panic!("the native SSE mailbox must deliver the Task notification");
+        };
+        assert_eq!(first.method, fastmcp_protocol::TASK_STATUS_NOTIFICATION);
+        assert_eq!(
+            first.params.as_ref().unwrap()["_meta"][crate::FINAL_SUBSCRIPTION_ID_META_KEY],
+            serde_json::json!(91),
+        );
+        let decoded: FinalTaskStatusNotification =
+            serde_json::from_value(serde_json::to_value(&first).unwrap()).unwrap();
+        assert!(final_tasks_match_exactly(&decoded.params.task, &original.params.task).unwrap());
+
+        let latest = change_async_subscription_status(&store, &id, "current-state");
+        assert_eq!(
+            endpoint.server.final_subscriptions.publish_owned_task(original, principal).unwrap(),
+            1,
+        );
+        assert_eq!(
+            endpoint.server.final_subscriptions.publish_owned_task(latest.clone(), principal).unwrap(),
+            1,
+        );
+        let next = ready_subscription_future(crate::pop_async_guarded_sse_body_event(
+            &outbox.response.inner,
+            &outbox.response.terminal_delivery,
+        ))
+        .unwrap()
+        .unwrap();
+        let fastmcp_protocol::JsonRpcMessage::Request(next) =
+            crate::subscription_sse_message(&next).unwrap()
+        else {
+            panic!("the current notification follows suppression of its superseded predecessor");
+        };
+        let decoded: FinalTaskStatusNotification =
+            serde_json::from_value(serde_json::to_value(next).unwrap()).unwrap();
+        assert!(final_tasks_match_exactly(&decoded.params.task, &latest.params.task).unwrap());
+        assert!(!outbox.response.request_cancellation.is_cancel_requested());
+        assert!(ready_subscription_future(crate::pop_async_guarded_sse_body_event(
+            &outbox.response.inner,
+            &outbox.response.terminal_delivery,
+        ))
+        .unwrap()
+        .is_none());
+
+        assert_eq!(
+            endpoint.server.final_subscriptions.publish_owned_task(latest, principal).unwrap(),
+            1,
+        );
+        store.block_payload.store(true, Ordering::SeqCst);
+        let mut pending = Box::pin(crate::pop_async_guarded_sse_body_event(
+            &outbox.response.inner,
+            &outbox.response.terminal_delivery,
+        ));
+        let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut poll).is_pending());
+        let retained_metadata_reads = store.inner.metadata_reads.load(Ordering::SeqCst);
+        let retained_payload_reads = store.inner.payload_reads.load(Ordering::SeqCst);
+        assert!(pending.as_mut().poll(&mut poll).is_pending());
+        assert_eq!(store.inner.metadata_reads.load(Ordering::SeqCst), retained_metadata_reads);
+        assert_eq!(store.inner.payload_reads.load(Ordering::SeqCst), retained_payload_reads);
+        store.block_payload.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            pending.as_mut().poll(&mut poll),
+            std::task::Poll::Ready(Ok(Some(_))),
+        ));
+        drop(pending);
+        drop(outbox);
+        assert!(executor.shutdown_timeout(StdDuration::from_secs(2)));
+    }
+
+    #[test]
+    fn task_subscription_native_http_async_rejection_retires_only_its_request() {
+        for cancel in [false, true] {
+            let (store, runtime, id, _registration) = async_subscription_fixture();
+            let executor = subscription_executor();
+            let cx = executor.request_cx_with_budget(asupersync::Budget::INFINITE);
+            let endpoint = crate::Server::new("async-task-sse-isolation", "1")
+                .final_tasks(runtime)
+                .unwrap()
+                .test_http_endpoint("http://legacy.test")
+                .unwrap();
+            let target = async_task_http_outbox(&endpoint, &cx, &id, 92);
+            let sibling = async_task_http_outbox(&endpoint, &cx, &id, 93);
+            let notification = store.inner.inner.latest_notification(&id).unwrap();
+            let principal = task_request_principal(&target.context).unwrap();
+            assert_eq!(
+                endpoint.server.final_subscriptions.publish_owned_task(notification, principal).unwrap(),
+                2,
+            );
+            store.block_payload.store(true, Ordering::SeqCst);
+            let mut pending = Box::pin(crate::pop_async_guarded_sse_body_event(
+                &target.response.inner,
+                &target.response.terminal_delivery,
+            ));
+            let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(pending.as_mut().poll(&mut poll).is_pending());
+            if cancel {
+                assert!(target.response.request_cancellation.cancel());
+            } else {
+                assert!(target.context.disable_tool("sensitive-tool"));
+            }
+            let std::task::Poll::Ready(result) = pending.as_mut().poll(&mut poll) else {
+                panic!("lost authority must release a suspended payload read");
+            };
+            if let Ok(Some(event)) = result {
+                assert!(!matches!(
+                    crate::subscription_sse_message(&event),
+                    Some(fastmcp_protocol::JsonRpcMessage::Request(notification))
+                        if notification.method == fastmcp_protocol::TASK_STATUS_NOTIFICATION
+                ));
+            }
+            assert!(target.response.request_cancellation.is_cancel_requested());
+            assert!(!sibling.response.request_cancellation.is_cancel_requested());
+            assert!(!cx.is_cancel_requested());
+            drop(pending);
+            store.block_payload.store(false, Ordering::SeqCst);
+            let event = ready_subscription_future(crate::pop_async_guarded_sse_body_event(
+                &sibling.response.inner,
+                &sibling.response.terminal_delivery,
+            ))
+            .unwrap()
+            .unwrap();
+            assert!(matches!(
+                crate::subscription_sse_message(&event),
+                Some(fastmcp_protocol::JsonRpcMessage::Request(notification))
+                    if notification.method == fastmcp_protocol::TASK_STATUS_NOTIFICATION
+            ));
+            drop(target);
+            assert_eq!(
+                endpoint.server.final_subscriptions.inner.lock().unwrap().entries.len(),
+                1,
+            );
+            drop(sibling);
+            assert!(endpoint.server.final_subscriptions.inner.lock().unwrap().entries.is_empty());
+            assert!(executor.shutdown_timeout(StdDuration::from_secs(2)));
+        }
+    }
+
+    #[test]
+    fn task_subscription_native_http_write_revalidates_async_store_after_backpressure() {
+        for change in 0..4 {
+            let (store, runtime, id, _registration) = async_subscription_fixture();
+            let executor = subscription_executor();
+            let cx = executor.request_cx_with_budget(asupersync::Budget::INFINITE);
+            let endpoint = crate::Server::new("async-task-sse-write", "1")
+                .final_tasks(runtime)
+                .unwrap()
+                .test_http_endpoint("http://legacy.test")
+                .unwrap();
+            let outbox = async_task_http_outbox(&endpoint, &cx, &id, 94);
+            let principal = task_request_principal(&outbox.context).unwrap();
+            assert_eq!(
+                endpoint.server.final_subscriptions.publish_owned_task(
+                    store.inner.inner.latest_notification(&id).unwrap(),
+                    principal,
+                ).unwrap(),
+                1,
+            );
+            let event = ready_subscription_future(crate::pop_async_guarded_sse_body_event(
+                &outbox.response.inner,
+                &outbox.response.terminal_delivery,
+            ))
+            .unwrap()
+            .unwrap();
+            let write_ready = AtomicBool::new(false);
+            let write_polls = AtomicUsize::new(0);
+            let write = std::future::poll_fn(|_| {
+                write_polls.fetch_add(1, Ordering::SeqCst);
+                if write_ready.load(Ordering::SeqCst) {
+                    std::task::Poll::Ready(Ok(()))
+                } else {
+                    std::task::Poll::Pending
+                }
+            });
+            let mut pending = Box::pin(crate::guard_subscription_sse_write(
+                &outbox.response.terminal_delivery,
+                &event,
+                write,
+            ));
+            let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(pending.as_mut().poll(&mut poll).is_pending());
+            assert_eq!(write_polls.load(Ordering::SeqCst), 1);
+            store.block_metadata.store(true, Ordering::SeqCst);
+            assert!(pending.as_mut().poll(&mut poll).is_pending());
+            let metadata_reads = store.inner.metadata_reads.load(Ordering::SeqCst);
+            assert!(pending.as_mut().poll(&mut poll).is_pending());
+            assert_eq!(store.inner.metadata_reads.load(Ordering::SeqCst), metadata_reads);
+            assert_eq!(write_polls.load(Ordering::SeqCst), 1);
+            match change {
+                0 => {
+                    change_async_subscription_status(&store, &id, "newer-valid-state");
+                }
+                1 => assert!(outbox.context.disable_tool("sensitive-tool")),
+                2 => store.replace_incarnation.store(true, Ordering::SeqCst),
+                3 => assert!(outbox.response.request_cancellation.cancel()),
+                _ => unreachable!(),
+            }
+            write_ready.store(true, Ordering::SeqCst);
+            store.block_metadata.store(false, Ordering::SeqCst);
+            let std::task::Poll::Ready(result) = pending.as_mut().poll(&mut poll) else {
+                panic!("resumed authorization must settle or reject the native write");
+            };
+            if change == 0 {
+                assert_eq!(result, Ok(()));
+                assert_eq!(write_polls.load(Ordering::SeqCst), 2);
+                assert!(!outbox.response.request_cancellation.is_cancel_requested());
+            } else {
+                assert_eq!(result, Err(()));
+                assert_eq!(
+                    write_polls.load(Ordering::SeqCst),
+                    1,
+                    "revocation, a recreated Task, or cancellation forbids another write poll",
+                );
+                assert!(outbox.response.request_cancellation.is_cancel_requested());
+            }
+            assert!(!cx.is_cancel_requested());
+            drop(pending);
+            drop(outbox);
+            assert!(executor.shutdown_timeout(StdDuration::from_secs(2)));
+        }
     }
 }
