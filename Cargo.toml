@@ -76,7 +76,7 @@ glob = { version = "=0.3.4" }
 console = { version = "=0.16.6" }
 
 # Configuration file parsing
-toml = { version = "=1.2.2" }
+toml = { version = "=1.2.3" }
 dirs = { version = "=7.0.0" }
 
 # FND-01 foundation pins (exact feature surfaces)
@@ -105,7 +105,7 @@ cap-fs-ext = { version = "=4.0.3", default-features = false, features = ["std"] 
 regex = { version = "=1.13.2" }
 
 # CLI argument parsing
-clap = { version = "=4.6.9", features = ["derive", "env", "wrap_help"] }
+clap = { version = "=4.6.10", features = ["derive", "env", "wrap_help"] }
 
 # Testing
 trybuild = { version = "=1.0.125", default-features = false }
