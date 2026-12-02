@@ -1,6 +1,72 @@
 # Dependency Upgrade Log
 
-**Date:** 2026-11-29 | **Project:** fastmcp_rust | **Language:** Rust
+**Date:** 2026-12-02 | **Project:** fastmcp_rust | **Language:** Rust
+
+## 2026-12-02 nightly pin and registry patches
+
+The supported compiler is now the channel manifest dated 2026-12-02:
+`rustc 1.102.0-nightly (852931e6d 2026-12-01)`, commit
+`852931e6d0b2fc1b2f3f353f1f004b77cc02409f`, host `aarch64-apple-darwin`,
+LLVM 23.1.6. `rust-toolchain.toml` pins `nightly-2026-12-02` with the same
+minimal profile, rustfmt, clippy, and the five existing targets. Workspace
+`rust-version` stays `"1.100"`; that field is Cargo's lower bound, and
+`CURRENT_ORDINARY_RUST_VERSION` stays equal to it. Historical measurement
+rows, CHANGELOG entries, the FND-01 evidence policy (still
+`nightly-2026-07-11`), and `.github/workflows/` were not rewritten.
+`SUPERSEDED_CAMPAIGN_TOOLCHAINS` stays `nightly-2026-07-11` and
+`nightly-2026-08-20`.
+
+Direct registry pins were compared with crates.io `max_stable_version`.
+`sha2` 0.11.3 (2026-11-30, MSRV 1.88, checksum
+`820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c`) replaces
+`=0.11.1`. 0.11.2 is yanked. 0.11.3 is backend fixes only (big-endian
+aarch64 SHA-2/SHA-3, an explicit aarch64-sha2 compile error, and riscv zknh
+unrolling). Default features stay off. `trybuild` 1.0.126 (2026-11-30, MSRV
+1.88, checksum `d932f611d53bd71afb08d2776f4cc9cac7903aabe5263a3dded47198f6a84194`)
+replaces `=1.0.125`. Its optional `diff` feature stays off. The trybuild UI
+suite was not executed in this pass.
+
+`notify` is already `=9.0.0` from `ef5de31d`. Its lock edge has no `tokio`
+dependency; the optional tokio feature is not enabled. The CLI watcher passes
+`Config` by value into `RecommendedWatcher::new` and uses `Watcher::watch`.
+`serde_yaml` `0.9.34+deprecated` and `toml` `1.2.3+spec-1.1.0` are metadata
+labels, not newer semver. Every other exact direct pin was already at its
+max stable release, including `asupersync =0.7.0`. Evidence-probe manifests
+were left alone. `serde_yml` was not substituted for `serde_yaml`.
+
+`cargo update` then moved only compatible transitive packages:
+`allocator-api2` 0.2.22, `anyhow` 1.0.105, `cc` 1.12.0, `crc32fast` 1.5.6,
+`find-msvc-tools` 0.1.16, `fs-set-times` 0.20.4, `io-extras` 0.19.1,
+`io-lifetimes` 3.0.2, `ipnet` 2.12.3, `litrs` 1.1.0, `lru` 0.19.2,
+`plist` 1.10.5, `sysinfo` 0.40.5, `toml_edit` 0.25.21, `windows-sys` 0.101.0
+(replacing 0.59 and 0.60), `winx` 0.36.5, `zerocopy` 0.8.66,
+`zerocopy-derive` 0.8.66, and `zlib-rs` 0.6.9. Workspace `tokio` stays
+1.54.1, and its only lock reverse dependency is still `wasm-bindgen-futures`.
+
+Validation on this machine: `rustc +nightly-2026-12-02 -vV` reports
+`1.102.0-nightly (852931e6d 2026-12-01)`. The std-only
+`banned_dependency_fence` tests, compiled with that rustc and run against the
+updated lock, passed 8/8, including the live lock admission. `cargo check -p
+fastmcp-core --locked --offline` with that toolchain's cargo and rustc finished
+in 43.70s and checked `sha2 v0.11.3`. RCH did not admit the check: workers
+still preflight `nightly-2026-12-02` as missing even after
+`rch workers sync-toolchain vmi1153651` reported an install, and several
+workers are under the 21 GiB disk-headroom floor. An offline
+`cargo check -p fastmcp-cli` then failed only because `fs-set-times` 0.20.4
+was not in the local registry cache. The same check with network allowed
+finished in 5.59s after a one-line repair in
+`crates/fastmcp-protocol/src/schema.rs`: `validate_schema_dialect_checks`
+had left its work-limit closure unclosed, which was already on `a99731ba`
+and is unrelated to `sha2` or `trybuild`. No workspace test suite, trybuild
+UI run, or DSR qualification is claimed. The new rustfmt would reformat
+existing sources; that sweep was not applied.
+
+`cargo audit` 0.22.0 against this lock reported one vulnerability,
+RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3 via `asupersync` → `nkeys` →
+`ed25519-dalek`; fix is `>=5.1.0`). This refresh does not take it:
+`asupersync` stays `=0.7.0` and owns that edge. Four allowed unmaintained
+warnings were already present (`bincode`, `chrono`, `unsafe-libyaml`,
+`yaml-rust`). `sha2` 0.11.3 and `trybuild` 1.0.126 added no advisory.
 
 ## 2026-11-29 asupersync 0.7 adoption
 

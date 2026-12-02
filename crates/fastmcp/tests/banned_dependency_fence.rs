@@ -12,7 +12,7 @@
 //! its target is gated behind `required-features = ["testing-lab"]`; the
 //! manifest stanza declaring it says in its own words "This binary is not part
 //! of the default product test gate"; and the contract it validates is frozen on
-//! nightly-2026-07-11 while the workspace pins nightly-2026-08-25. Four
+//! nightly-2026-07-11 while the workspace pins nightly-2026-12-02. Four
 //! default-gate targets read `Cargo.lock` and all four check something else --
 //! asupersync's pin, the `test-internals` feature, shipped `block_on` counts, a
 //! trybuild fixture. So nothing in the path every batch verification runs would

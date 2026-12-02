@@ -50,7 +50,7 @@ pub const SOURCE_ID_AUTH: &str = "fnd-01-auth-standards";
 pub const PROFILE: &str = "core-candidate";
 pub const TARGET: &str = "x86_64-unknown-linux-gnu";
 pub const FEATURES: &str = "fastmcp-xtask default only";
-pub const TOOLCHAIN: &str = "nightly-2026-08-25";
+pub const TOOLCHAIN: &str = "nightly-2026-12-02";
 pub const A_CONSUMER: &str = "bd-mcp-fnd-02-integration-8s4k";
 
 /// The four ordered A subcases, in their frozen order.

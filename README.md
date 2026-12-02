@@ -14,7 +14,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/License-MIT%20with%20rider-blue.svg" alt="MIT License with rider">
-  <img src="https://img.shields.io/badge/rust-nightly--2026--08--25-orange.svg" alt="Rust Version">
+  <img src="https://img.shields.io/badge/rust-nightly--2026--12--02-orange.svg" alt="Rust Version">
   <img src="https://img.shields.io/badge/edition-2024-purple.svg" alt="Rust Edition">
   <img src="https://img.shields.io/badge/MCP%202026--07--28-under%20implementation-yellow.svg" alt="MCP status">
 </p>
@@ -594,7 +594,7 @@ This project includes an [`AGENTS.md`](AGENTS.md) file with guidelines for AI co
 - **Porting methodology:** Extract spec from legacy → implement from spec → never translate line-by-line
 - **Runtime:** Uses [asupersync](https://github.com/Dicklesworthstone/asupersync) exclusively; Tokio and Tokio-based adapters are unsupported
 - **Unsafe code:** Forbidden (`#![forbid(unsafe_code)]`)
-- **Toolchain:** Rust 2024 edition; pinned `nightly-2026-08-25` / rustc 1.100.0-nightly (`rust-version = "1.100"`)
+- **Toolchain:** Rust 2024 edition; pinned `nightly-2026-12-02` / rustc 1.102.0-nightly (`rust-version = "1.100"`)
 - **MCP 2026-07-28 support is under implementation and remains unverified.**
 - **Aggregate MCP 2026-07-28 support is not claimed by FND-01.**
 - **The root compatibility `PROTOCOL_VERSION` is `2024-11-05`; the modern facade's `modern::PROTOCOL_VERSION` is `2026-07-28`. Neither is proof of negotiated 2026-07-28 support.**
@@ -1041,8 +1041,8 @@ tar -xJf <asset>
 ### CLI via Cargo (optional)
 
 ```bash
-rustup toolchain install nightly-2026-08-25
-cargo +nightly-2026-08-25 install fastmcp-cli --version 0.14.0 --locked
+rustup toolchain install nightly-2026-12-02
+cargo +nightly-2026-12-02 install fastmcp-cli --version 0.14.0 --locked
 ```
 
 ### Completing prompt and resource-template arguments (current source tree)
@@ -1596,7 +1596,7 @@ before testing begins use `fastmcp.cli.error/v2`. Failed tests return a nonzero
 exit status; use `--verbose` for detailed text output.
 
 **Requirements:**
-- Rust nightly-2026-08-25 (see `rust-toolchain.toml`) for Edition 2024. The last FND-01 evidence snapshot still records `nightly-2026-07-11` until that harness is re-attested.
+- Rust nightly-2026-12-02 (see `rust-toolchain.toml`) for Edition 2024. The last FND-01 evidence snapshot still records `nightly-2026-07-11` until that harness is re-attested.
 
 ### Test native WebSocket connectivity (current source tree)
 
@@ -3712,7 +3712,7 @@ fn commit_revision(
 
 | Limitation | Details |
 |------------|---------|
-| **Pinned Nightly Required** | The project contract pins `nightly-2026-08-25`; do not substitute a different toolchain merely because it supports Edition 2024 |
+| **Pinned Nightly Required** | The project contract pins `nightly-2026-12-02`; do not substitute a different toolchain merely because it supports Edition 2024 |
 | **Protocol Modernization** | The root compatibility `PROTOCOL_VERSION` remains `2024-11-05`; the modern facade's `modern::PROTOCOL_VERSION` is `2026-07-28`. MCP 2026-07-28 implementation and verification are incomplete |
 | **Poll-quota accounting is scoped to framework operations** | `McpContext::checkpoint` keeps a clone-shared request debit counter. The synchronous client `RequestExecutor` also consumes a finite poll budget during `execute`, `drive`, and `wait`, sharing it across nested control maintenance and every frame of a `wait`. Exhausting this local ledger stops that call without cancelling the caller's shared `Cx` or unrelated request owners. This operation-admission limit also applies inside `Cx::masked`; runtime cancellation and deadline delivery retain the original mask semantics. An already exhausted raw budget retains the runtime's existing cancellation behavior. Separate executor calls start separate budget snapshots; this is not a global quota across calls or a bound inside an arbitrary blocking transport. Other APIs that checkpoint only a raw `Cx` still reject an already exhausted quota without consuming a positive one: asupersync 0.6.2 exposes that budget as a read-only `Copy` snapshot. Deadline and explicit cancellation remain effective at their documented boundaries |
 | **Runtime-context migration** | Library client constructors and returning/custom transport runners require a caller-owned `Cx`. The process-owning CLI and `Server::run_stdio_with_cx` install the ambient context at their top-level runtime boundary; `test-internals` is confined to test-only dependencies and the facade's opt-in `testing-lab` feature |

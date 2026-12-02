@@ -867,7 +867,7 @@ mod trust_std {
         sha256(&output)
     }
 
-    pub const CURRENT_ORDINARY_TOOLCHAIN: &str = "nightly-2026-08-25";
+    pub const CURRENT_ORDINARY_TOOLCHAIN: &str = "nightly-2026-12-02";
     pub const CURRENT_ORDINARY_RUST_VERSION: &str = "1.100";
 
     const CURRENT_ORDINARY_CARGO_CANDIDATES: &[&str] = &["{pinned-toolchain-bin}/cargo-rch-real"];
@@ -20545,7 +20545,7 @@ mod ordinary {
     const SUPERSEDED_CAMPAIGN_TOOLCHAINS: [&str; 2] = ["nightly-2026-07-11", "nightly-2026-08-20"];
     const EXACT_RUST_TOOLCHAIN_TOML: &str = concat!(
         "[toolchain]\n",
-        "channel = \"nightly-2026-08-25\"\n",
+        "channel = \"nightly-2026-12-02\"\n",
         "profile = \"minimal\"\n",
         "components = [\"rustfmt\", \"clippy\"]\n",
         "targets = [\"aarch64-apple-darwin\", \"aarch64-unknown-linux-gnu\", ",
@@ -33999,7 +33999,7 @@ activate = 1\n";
 
     fn dated_nightly_tokens<'a>(value: &'a str, subject: &str) -> VResult<Vec<&'a str>> {
         const PREFIX: &str = "nightly-";
-        const TOKEN_BYTES: usize = "nightly-2026-08-25".len();
+        const TOKEN_BYTES: usize = "nightly-2026-12-02".len();
         let mut tokens = Vec::new();
         let mut remainder = value;
         while let Some(offset) = remainder.find(PREFIX) {
@@ -50523,10 +50523,11 @@ activate = 1\n";
     // TOOLCHAIN_WORKSPACE_INPUT_PROVENANCE anchored at a7109f65, whose blobs are
     // the PRE-repair 7_224/99_964 — so properties 2 and 3 of that table both
     // failed, which is precisely the state it exists to make visible. The
-    // anchors now name b5b1cc91, the latest mover of both paths, whose blobs
-    // equal these attested bytes exactly. rust-toolchain.toml's anchor was
-    // already its latest mover and stayed put; it is the control on both halves.
-    // Whoever re-attests these next: move the anchor in the same commit.
+    // anchors then named b5b1cc91, the latest mover of both paths at that
+    // repair. The 2026-12-02 pin refresh replaced the three byte rows above.
+    // The producing commit cannot name itself, so
+    // TOOLCHAIN_WORKSPACE_INPUT_PROVENANCE moves in the following commit and
+    // is not claimed equal to these bytes until that commit exists.
     //
     // THE FINDING THIS REPAIR DOES NOT ADDRESS, recorded so the third rot is
     // not a surprise: these two rows measure PROJECT-AUTHORED MUTABLE files
@@ -50535,9 +50536,9 @@ activate = 1\n";
     // evidence; a derived binding or a coupling to the pin-refresh task is the
     // fix, and neither is in scope here. Tracked on bd-wo55t.
     const TOOLCHAIN_WORKSPACE_INPUTS: [(&str, u64, &str); 3] = [
-        ("Cargo.toml", 7_475, "a261ab74fe196608a43d48dfc2c9aca51e8c0ce83eccff574bd57956553dd201"),
-        ("Cargo.lock", 100_009, "3baf2693e4b84e1ba0f7d31e597c0499f50cc04be6f783e24663d8125c10a2fb"),
-        ("rust-toolchain.toml", 239, "aa154c66183237823589b4f2a52f9142355387860e22decda21e260e3e003d13"),
+        ("Cargo.toml", 7_823, "d7e5ec56a8a3ea19afa59ccb35fc3343e30a15a99bc95413a530005731ced90f"),
+        ("Cargo.lock", 98_621, "9fbe1140257194ef70e86549bc5c84d34157c4958ca9217cd25d05df62296948"),
+        ("rust-toolchain.toml", 239, "7af6db4900c5f1088f589b9b93630fe920dd46f5407a1bdd27f61ed62887b5fa"),
     ];
     /// bd-veqqv: MACHINE-CHECKED PROVENANCE for `TOOLCHAIN_WORKSPACE_INPUTS`.
     ///
@@ -52062,7 +52063,7 @@ activate = 1\n";
     #[test]
     fn reality_proof_positive_executable_toolchain_contracts_match_checked_in_pin() {
         let identity = canonical_campaign_proof_identity().verified();
-        assert_eq!(identity.toolchain, "nightly-2026-08-25");
+        assert_eq!(identity.toolchain, "nightly-2026-12-02");
         assert_eq!(identity.rust_version, "1.100");
         // The subject is a frozen fixture, not `.beads/issues.jsonl`. The live
         // file is campaign-mutable and the extractor skips closed and tombstone
@@ -52196,7 +52197,7 @@ activate = 1\n";
     #[test]
     fn fnd_01_toolchain_and_workflow_action_identities_are_closed() {
         assert_eq!(EXACT_RUST_TOOLCHAIN_TOML.len(), 239);
-        assert_eq!(lower_hex(&sha256(EXACT_RUST_TOOLCHAIN_TOML.as_bytes())), "aa154c66183237823589b4f2a52f9142355387860e22decda21e260e3e003d13",);
+        assert_eq!(lower_hex(&sha256(EXACT_RUST_TOOLCHAIN_TOML.as_bytes())), "7af6db4900c5f1088f589b9b93630fe920dd46f5407a1bdd27f61ed62887b5fa",);
         assert!(is_exact_rust_toolchain_document(EXACT_RUST_TOOLCHAIN_TOML.as_bytes(),));
         let toolchain_mutations = [
             EXACT_RUST_TOOLCHAIN_TOML.replace('\n', "\r\n"),
@@ -52204,7 +52205,7 @@ activate = 1\n";
             format!("{EXACT_RUST_TOOLCHAIN_TOML}\n"),
             format!("# comment\n{EXACT_RUST_TOOLCHAIN_TOML}"),
             format!("\u{feff}{EXACT_RUST_TOOLCHAIN_TOML}"),
-            EXACT_RUST_TOOLCHAIN_TOML.replacen("channel = \"nightly-2026-08-25\"\nprofile = \"minimal\"", "profile = \"minimal\"\nchannel = \"nightly-2026-08-25\"", 1),
+            EXACT_RUST_TOOLCHAIN_TOML.replacen("channel = \"nightly-2026-12-02\"\nprofile = \"minimal\"", "profile = \"minimal\"\nchannel = \"nightly-2026-12-02\"", 1),
             EXACT_RUST_TOOLCHAIN_TOML.replacen("profile = \"minimal\"", "profile  = \"minimal\"", 1),
             EXACT_RUST_TOOLCHAIN_TOML.replacen("\"aarch64-apple-darwin\", \"aarch64-unknown-linux-gnu\"", "\"aarch64-unknown-linux-gnu\", \"aarch64-apple-darwin\"", 1),
         ];
@@ -55175,7 +55176,7 @@ original = "value"
         let accepted = validate_toolchain_asupersync_contract(&root, &files, &policy, &document).verified();
         assert_eq!(accepted.0, "0.4.9");
         assert_eq!(accepted.1, "nightly-2026-08-20");
-        assert_eq!(canonical_campaign_proof_identity().verified().toolchain, "nightly-2026-08-25",);
+        assert_eq!(canonical_campaign_proof_identity().verified().toolchain, "nightly-2026-12-02",);
         assert_eq!(accepted.2, "8ccaced09f209becc9c732ff86e5ec3373cc4b45e3ccd80c1cfb06bbabd88807");
     }
 
@@ -61896,7 +61897,7 @@ fn fallible(value: Option<u8>) {
         let repository_root = PathBuf::from("/repo/fastmcp_rust");
         let bootstrap_environment = BootstrapEnvironment {
             authoring_marker: "FND01AUTHORv2:fixture".to_owned(),
-            closed_path: "/toolchains/nightly-2026-08-25/bin:/usr/bin:/bin".to_owned(),
+            closed_path: "/toolchains/nightly-2026-12-02/bin:/usr/bin:/bin".to_owned(),
             integration_seal: None,
             producer_outer_record_path: None,
             attester_outer_record_path: None,
@@ -61909,7 +61910,7 @@ fn fallible(value: Option<u8>) {
             ordinary_sealed_nonzero_digest(0x61),
             [0; 32],
             ordinary_sealed_nonzero_digest(0x62),
-            "/toolchains/nightly-2026-08-25/bin/cargo-rch-real",
+            "/toolchains/nightly-2026-12-02/bin/cargo-rch-real",
             bootstrap_environment,
         )?;
         let package_root = ordinary_role_absolute_path(&repository_root, "integration-producer", run_id, "bootstrap-control-package")?;
@@ -62572,10 +62573,10 @@ fn fallible(value: Option<u8>) {
         assert_eq!(rejected, 15, "exact parser semantic-negative floor");
 
         let current_rustc = b"rustc 1.100.0-nightly (e7769602a 2026-08-24)\nbinary: rustc\ncommit-hash: e7769602aca3770e8d8ea55716becb22e839a579\ncommit-date: 2026-08-24\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.0-nightly\nLLVM version: 23.1.0\n";
-        validate_version_stream_for_role("rustc", "rustc-vv-current-1.100", "/fixture/toolchains/nightly-2026-08-25/bin/rustc", current_rustc).expect("current Ordinary rustc parser positive");
+        validate_version_stream_for_role("rustc", "rustc-vv-current-1.100", "/fixture/toolchains/nightly-2026-12-02/bin/rustc", current_rustc).expect("current Ordinary rustc parser positive");
         let changed_current_rustc = ordinary_probe_replace_once_same_length(current_rustc, b"e7769602aca3770e8d8ea55716becb22e839a579", b"e7769602aca3770e8d8ea55716becb22e839a578");
         assert_eq!(current_rustc.iter().zip(&changed_current_rustc).filter(|(left, right)| left != right).count(), 1, "current Ordinary rustc negative differs by one commit byte");
-        let current_error = validate_version_stream_for_role("rustc", "rustc-vv-current-1.100", "/fixture/toolchains/nightly-2026-08-25/bin/rustc", &changed_current_rustc)
+        let current_error = validate_version_stream_for_role("rustc", "rustc-vv-current-1.100", "/fixture/toolchains/nightly-2026-12-02/bin/rustc", &changed_current_rustc)
             .expect_err("current Ordinary rustc commit drift must fail closed");
         assert_eq!(current_error.code(), "E_PHASE_B_TOOL_VERSION");
         assert_eq!(current_error.detail(), "rustc-vv-current-1.100|rustc: exact-line[2]",);
@@ -62591,14 +62592,14 @@ fn fallible(value: Option<u8>) {
                 validate_version_stream_for_role("rustc", parser_id, "/fixture/toolchains/epoch-mismatch/bin/rustc", raw).expect_err("historical and current rustc epochs must not cross-admit");
             assert_eq!(error.code(), "E_PHASE_B_TOOL_VERSION");
         }
-        validate_version_stream_for_role("rustc", "rustc-vv-current-1.100", "/fixture/toolchains/nightly-2026-08-25/bin/rustc", current_rustc).expect("current Ordinary rustc pristine reacceptance");
+        validate_version_stream_for_role("rustc", "rustc-vv-current-1.100", "/fixture/toolchains/nightly-2026-12-02/bin/rustc", current_rustc).expect("current Ordinary rustc pristine reacceptance");
 
         let current_cargo = b"cargo 1.100.0-nightly (e8cb624d5 2026-08-22)\nrelease: 1.100.0-nightly\ncommit-hash: e8cb624d5701824f46a2ec5873cfd59ee3d2f66c\ncommit-date: 2026-08-22\nhost: x86_64-unknown-linux-gnu\nlibgit2: 1.9.6 (sys:0.21.0 vendored)\nlibcurl: 8.21.0-DEV (sys:0.4.90+curl-8.21.0 vendored ssl:OpenSSL/3.6.3)\nssl: OpenSSL 3.6.3 9 Jun 2026\nos: Ubuntu 26.4.0 (resolute) [unknown bitness]\n";
-        validate_version_stream_for_role("cargo", "cargo-vv-current-1.100", "/fixture/toolchains/nightly-2026-08-25/bin/cargo-rch-real", current_cargo)
+        validate_version_stream_for_role("cargo", "cargo-vv-current-1.100", "/fixture/toolchains/nightly-2026-12-02/bin/cargo-rch-real", current_cargo)
             .expect("current Ordinary Cargo parser positive");
         let changed_current_cargo = ordinary_probe_replace_once_same_length(current_cargo, b"os: Ubuntu 26.4.0 (resolute) [unknown bitness]", b"os: Ubuntu 26.4.0 (resolute) [unknowo bitness]");
         assert_eq!(current_cargo.iter().zip(&changed_current_cargo).filter(|(left, right)| left != right).count(), 1, "current Ordinary Cargo negative differs by one bitness byte");
-        let changed_cargo_error = validate_version_stream_for_role("cargo", "cargo-vv-current-1.100", "/fixture/toolchains/nightly-2026-08-25/bin/cargo-rch-real", &changed_current_cargo)
+        let changed_cargo_error = validate_version_stream_for_role("cargo", "cargo-vv-current-1.100", "/fixture/toolchains/nightly-2026-12-02/bin/cargo-rch-real", &changed_current_cargo)
             .expect_err("current Ordinary Cargo OS drift must fail closed");
         assert_eq!(changed_cargo_error.code(), "E_PHASE_B_TOOL_VERSION");
         let actual_line = b"os: Ubuntu 26.4.0 (resolute) [unknowo bitness]";
@@ -62613,7 +62614,7 @@ fn fallible(value: Option<u8>) {
                 encode_lower_hex(&trust_sha256(expected_line).expect("expected Cargo line digest")),
             ),
         );
-        validate_version_stream_for_role("cargo", "cargo-vv-current-1.100", "/fixture/toolchains/nightly-2026-08-25/bin/cargo-rch-real", current_cargo)
+        validate_version_stream_for_role("cargo", "cargo-vv-current-1.100", "/fixture/toolchains/nightly-2026-12-02/bin/cargo-rch-real", current_cargo)
             .expect("current Ordinary Cargo pristine reacceptance");
 
         let current_descriptors = super::trust_std::current_ordinary_native_tool_descriptors();
@@ -65334,7 +65335,7 @@ fn fallible(value: Option<u8>) {
         let marker = live_authoring_marker_text(&repository_root);
         let environment = BootstrapEnvironment {
             authoring_marker: marker,
-            closed_path: "/toolchains/nightly-2026-08-25/bin:/usr/bin:/bin".to_owned(),
+            closed_path: "/toolchains/nightly-2026-12-02/bin:/usr/bin:/bin".to_owned(),
             integration_seal: None,
             producer_outer_record_path: None,
             attester_outer_record_path: None,
@@ -65357,7 +65358,7 @@ fn fallible(value: Option<u8>) {
         let marker = live_authoring_marker_text(&repository_root);
         let environment = BootstrapEnvironment {
             authoring_marker: marker,
-            closed_path: "/toolchains/nightly-2026-08-25/bin:/usr/bin:/bin".to_owned(),
+            closed_path: "/toolchains/nightly-2026-12-02/bin:/usr/bin:/bin".to_owned(),
             integration_seal: None,
             producer_outer_record_path: None,
             attester_outer_record_path: None,
@@ -65462,7 +65463,7 @@ fn fallible(value: Option<u8>) {
         assert_eq!(pure.registry_byte_length, ORDINARY_NATIVE_TOOL_REGISTRY_BYTES);
         assert_eq!(lower_hex(&pure.registry_sha256), ORDINARY_NATIVE_TOOL_REGISTRY_SHA256,);
         assert_eq!(super::trust_std::NATIVE_TOOL_DESCRIPTORS.len(), ORDINARY_NATIVE_TOOL_COUNT,);
-        ordinary_closed_path_toolchain_authority("/toolchains/nightly-2026-08-25/bin:/usr/bin:/bin").expect("pure closed PATH grammar");
+        ordinary_closed_path_toolchain_authority("/toolchains/nightly-2026-12-02/bin:/usr/bin:/bin").expect("pure closed PATH grammar");
         let env_digest = ordinary_environment_set_digest();
         assert_ne!(env_digest, [0; 32], "environment_set digest must be nonzero");
         let control = ordinary_control_ledger_expectation_authority(BootstrapMode::Produce, "0123456789abcdef0123456789abcdef", env_digest).expect("pure ControlLedgerExpectation field join");
@@ -65481,7 +65482,7 @@ fn fallible(value: Option<u8>) {
         let repository_root = PathBuf::from("/repo/fastmcp_rust");
         let bootstrap_environment = BootstrapEnvironment {
             authoring_marker: "FND01AUTHORv2:fixture".to_owned(),
-            closed_path: "/toolchains/nightly-2026-08-25/bin:/usr/bin:/bin".to_owned(),
+            closed_path: "/toolchains/nightly-2026-12-02/bin:/usr/bin:/bin".to_owned(),
             integration_seal: None,
             producer_outer_record_path: None,
             attester_outer_record_path: None,
@@ -65494,7 +65495,7 @@ fn fallible(value: Option<u8>) {
             ordinary_sealed_nonzero_digest(0x61),
             [0; 32],
             ordinary_sealed_nonzero_digest(0x62),
-            "/toolchains/nightly-2026-08-25/bin/cargo-rch-real",
+            "/toolchains/nightly-2026-12-02/bin/cargo-rch-real",
             bootstrap_environment.clone(),
         )
         .expect("Produce sealed full-field join");
@@ -65511,7 +65512,7 @@ fn fallible(value: Option<u8>) {
         assert!(expectation.supply_bundle.path.ends_with("/supply-bundle.bin"));
         assert_ne!(expectation.tool_set_sha256, [0; 32]);
         assert_eq!(expectation.environment_set_sha256, env_digest);
-        assert_eq!(expectation.cargo_executable, "/toolchains/nightly-2026-08-25/bin/cargo-rch-real");
+        assert_eq!(expectation.cargo_executable, "/toolchains/nightly-2026-12-02/bin/cargo-rch-real");
         assert!(!expectation.build_environment.is_empty());
         assert!(expectation.selected_executable.path.ends_with("/debug/fnd_01_evidence_harness"));
         assert_eq!(expectation.target_snapshot.path, expectation.selected_executable.path.rsplit_once("/debug/").expect("selected under target").0);
@@ -65520,7 +65521,7 @@ fn fallible(value: Option<u8>) {
         let attest_control = ordinary_control_ledger_expectation_authority(BootstrapMode::Attest, run_id, env_digest).expect("attest pure control");
         let attest_env = BootstrapEnvironment {
             authoring_marker: "FND01AUTHORv2:fixture".to_owned(),
-            closed_path: "/toolchains/nightly-2026-08-25/bin:/usr/bin:/bin".to_owned(),
+            closed_path: "/toolchains/nightly-2026-12-02/bin:/usr/bin:/bin".to_owned(),
             integration_seal: Some("FND01SEALv1:fixture".to_owned()),
             producer_outer_record_path: Some(format!(".fnd01-run/controller/{run_id}/producer-outer.bin")),
             attester_outer_record_path: None,
@@ -65533,7 +65534,7 @@ fn fallible(value: Option<u8>) {
             ordinary_sealed_nonzero_digest(0x71),
             ordinary_sealed_nonzero_digest(0x72),
             ordinary_sealed_nonzero_digest(0x73),
-            "/toolchains/nightly-2026-08-25/bin/cargo-rch-real",
+            "/toolchains/nightly-2026-12-02/bin/cargo-rch-real",
             attest_env,
         )
         .expect("Attest sealed full-field join");
@@ -65547,7 +65548,7 @@ fn fallible(value: Option<u8>) {
             ordinary_sealed_nonzero_digest(1),
             [0; 32],
             ordinary_sealed_nonzero_digest(2),
-            "/toolchains/nightly-2026-08-25/bin/cargo-rch-real",
+            "/toolchains/nightly-2026-12-02/bin/cargo-rch-real",
             bootstrap_environment.clone(),
         )
         .expect_err("Gate cannot seal ordinary expectation");
@@ -65560,7 +65561,7 @@ fn fallible(value: Option<u8>) {
             ordinary_sealed_nonzero_digest(1),
             [0; 32],
             [0; 32],
-            "/toolchains/nightly-2026-08-25/bin/cargo-rch-real",
+            "/toolchains/nightly-2026-12-02/bin/cargo-rch-real",
             bootstrap_environment.clone(),
         )
         .expect_err("zero tool_set must fail closed");
@@ -65572,7 +65573,7 @@ fn fallible(value: Option<u8>) {
             ordinary_sealed_nonzero_digest(1),
             [0; 32],
             ordinary_sealed_nonzero_digest(2),
-            "/toolchains/nightly-2026-08-25/bin/cargo",
+            "/toolchains/nightly-2026-12-02/bin/cargo",
             bootstrap_environment.clone(),
         )
         .expect_err("current orchestration wrapper must not satisfy the real Cargo authority");
@@ -65585,12 +65586,12 @@ fn fallible(value: Option<u8>) {
                 ordinary_sealed_nonzero_digest(1),
                 [0; 32],
                 ordinary_sealed_nonzero_digest(2),
-                "/toolchains/nightly-2026-08-25/bin/cargo-rch-real",
+                "/toolchains/nightly-2026-12-02/bin/cargo-rch-real",
                 bootstrap_environment.clone(),
             )
             .expect("real Cargo pristine sealed-ledger reacceptance")
             .cargo_executable,
-            "/toolchains/nightly-2026-08-25/bin/cargo-rch-real",
+            "/toolchains/nightly-2026-12-02/bin/cargo-rch-real",
         );
         let relative_cargo = ordinary_sealed_control_ledger_expectation_join(
             BootstrapMode::Produce,
@@ -65649,7 +65650,7 @@ fn fallible(value: Option<u8>) {
         assert_eq!(control.handoff_argv_arity, ORDINARY_HANDOFF_ARGV_ARITY);
         assert_eq!(control.role, "integration-producer");
         assert_ne!(control.process_id, 0);
-        ordinary_closed_path_toolchain_authority("/toolchains/nightly-2026-08-25/bin:/usr/bin:/bin").expect("B-R3 pure closed PATH");
+        ordinary_closed_path_toolchain_authority("/toolchains/nightly-2026-12-02/bin:/usr/bin:/bin").expect("B-R3 pure closed PATH");
         assert_eq!(OrdinaryFailureSite::PreLedgerAuthority.route().stage().as_str(), "authority",);
     }
 
@@ -65977,7 +65978,7 @@ fn fallible(value: Option<u8>) {
             };
             let environment = BootstrapEnvironment {
                 authoring_marker: live_authoring_marker_text(&fresh_root),
-                closed_path: "/toolchains/nightly-2026-08-25/bin:/usr/bin:/bin".to_owned(),
+                closed_path: "/toolchains/nightly-2026-12-02/bin:/usr/bin:/bin".to_owned(),
                 integration_seal: None,
                 producer_outer_record_path: None,
                 attester_outer_record_path: None,
@@ -66024,7 +66025,7 @@ fn fallible(value: Option<u8>) {
             };
             let environment = BootstrapEnvironment {
                 authoring_marker: live_authoring_marker_text(&repository_root),
-                closed_path: "/toolchains/nightly-2026-08-25/bin:/usr/bin:/bin".to_owned(),
+                closed_path: "/toolchains/nightly-2026-12-02/bin:/usr/bin:/bin".to_owned(),
                 integration_seal: None,
                 producer_outer_record_path: None,
                 attester_outer_record_path: None,
@@ -66045,7 +66046,7 @@ fn fallible(value: Option<u8>) {
         let pure = ordinary_reprobe_dual_path_pure_authority().expect("pure dual-path must pass before live half");
         assert_eq!(pure.native_tool_count, ORDINARY_NATIVE_TOOL_COUNT);
         let repository_root = repository_root();
-        let result = ordinary_reprobe_tool_set_shared(&repository_root, BootstrapMode::Produce, "0123456789abcdef0123456789abcdef", "/toolchains/nightly-2026-08-25/bin:/usr/bin:/bin");
+        let result = ordinary_reprobe_tool_set_shared(&repository_root, BootstrapMode::Produce, "0123456789abcdef0123456789abcdef", "/toolchains/nightly-2026-12-02/bin:/usr/bin:/bin");
         match result {
             Ok(reprobe) => {
                 assert_ne!(reprobe.tool_set_sha256, [0; 32]);

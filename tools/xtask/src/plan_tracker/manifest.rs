@@ -149,7 +149,7 @@ mod tests {
             profile: "core-candidate".to_owned(),
             target: "x86_64-unknown-linux-gnu".to_owned(),
             features: "fastmcp-xtask default only".to_owned(),
-            toolchain: "nightly-2026-08-25".to_owned(),
+            toolchain: "nightly-2026-12-02".to_owned(),
             source_tree_sha256: source_tree_digest(&bindings),
             source_bindings: bindings,
             trace_row_count: 1,
