@@ -6,6 +6,8 @@
 mod memory;
 use memory::PreparedProxyMemoryRequest;
 pub use memory::ProxyMemoryClient;
+#[cfg(feature = "tasks")]
+use memory::{PreparedProxyMemoryTaskListener, PreparedProxyMemoryTaskRequest};
 
 #[cfg(feature = "websocket")]
 mod websocket;
@@ -286,6 +288,7 @@ enum ProxyFinalTaskRequestKind {
         operation: ProxyFinalTaskOperation,
         maximum_response_bytes: usize,
     },
+    Memory(PreparedProxyMemoryTaskRequest),
     #[cfg(feature = "websocket")]
     WebSocket(PreparedProxyWebSocketTaskRequest),
 }
@@ -312,6 +315,9 @@ impl ProxyFinalTaskRequest {
                 operation,
                 maximum_response_bytes,
             } => (client, request_id, operation, maximum_response_bytes),
+            ProxyFinalTaskRequestKind::Memory(request) => {
+                return request.execute(ctx, on_progress).await;
+            }
             #[cfg(feature = "websocket")]
             ProxyFinalTaskRequestKind::WebSocket(request) => return request.execute(ctx, on_progress).await,
         };
@@ -509,6 +515,7 @@ enum ProxyFinalTaskListenerRequestKind {
         notifications: SubscriptionFilter,
         limits: SseLimits,
     },
+    Memory(PreparedProxyMemoryTaskListener),
     #[cfg(feature = "websocket")]
     WebSocket(PreparedProxyWebSocketTaskListener),
 }
@@ -520,6 +527,7 @@ impl ProxyFinalTaskListenerRequest {
             ProxyFinalTaskListenerRequestKind::Http { client, request_id, notifications, limits } => {
                 (client, request_id, notifications, limits)
             }
+            ProxyFinalTaskListenerRequestKind::Memory(request) => return request.open(ctx).await,
             #[cfg(feature = "websocket")]
             ProxyFinalTaskListenerRequestKind::WebSocket(request) => return request.open(ctx).await,
         };
@@ -843,14 +851,12 @@ pub trait ProxyFinalTaskListener: Send {
 
     /// Identifies bounded native control cleanup owned by this listener.
     #[doc(hidden)]
-    #[cfg(feature = "websocket")]
     fn native_cleanup(&self) -> Option<ProxyNativeCatalogCleanup> {
         None
     }
 
     /// Finishes native work retained across downstream event deliveries.
     #[doc(hidden)]
-    #[cfg(feature = "websocket")]
     fn finish_native_cleanup(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
     }
@@ -858,25 +864,14 @@ pub trait ProxyFinalTaskListener: Send {
 
 #[cfg(feature = "tasks")]
 fn task_listener_has_native_cleanup(listener: &dyn ProxyFinalTaskListener) -> bool {
-    #[cfg(feature = "websocket")]
-    {
-        listener.native_cleanup().is_some()
-    }
-    #[cfg(not(feature = "websocket"))]
-    {
-        let _ = listener;
-        false
-    }
+    listener.native_cleanup().is_some()
 }
 
 #[cfg(feature = "tasks")]
 pub(crate) async fn finish_proxy_task_listener(listener: &mut dyn ProxyFinalTaskListener) {
-    #[cfg(feature = "websocket")]
     if listener.native_cleanup().is_some() {
         listener.finish_native_cleanup().await;
     }
-    #[cfg(not(feature = "websocket"))]
-    let _ = listener;
 }
 
 /// One live upstream catalog `subscriptions/listen` owned by a downstream
@@ -914,7 +909,7 @@ pub trait ProxyCatalogListener: Send {
 /// This is deliberately unavailable to arbitrary backend futures. Wrappers
 /// may only propagate a receipt belonging to an actual native listener.
 #[doc(hidden)]
-#[cfg(feature = "websocket")]
+#[cfg(any(feature = "websocket", feature = "tasks"))]
 #[derive(Clone, Copy)]
 pub struct ProxyNativeCatalogCleanup {
     _private: (),
@@ -1561,6 +1556,16 @@ pub trait ProxyBackend: Send {
     /// this sealed request owner.
     #[doc(hidden)]
     fn prepare_native_memory_request(&mut self) -> McpResult<Option<PreparedProxyMemoryRequest>> {
+        Ok(None)
+    }
+
+    /// Prepares a native memory or asynchronous stdio core call with official
+    /// Tasks enabled, including resumed tools/call outcomes.
+    #[doc(hidden)]
+    #[cfg(feature = "tasks")]
+    fn prepare_native_memory_tasks_core_request(
+        &mut self,
+    ) -> McpResult<Option<PreparedProxyMemoryRequest>> {
         Ok(None)
     }
 
@@ -5402,7 +5407,7 @@ type ProxyCatalogCleanupFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 #[derive(Default)]
 struct ProxyCatalogCleanup {
     futures: Vec<Option<ProxyCatalogCleanupFuture>>,
-    #[cfg(feature = "websocket")]
+    #[cfg(any(feature = "websocket", feature = "tasks"))]
     native_cleanup: Option<ProxyNativeCatalogCleanup>,
 }
 
@@ -5465,7 +5470,7 @@ impl ProxyCatalogCleanup {
         })
         .await;
         self.futures.clear();
-        #[cfg(feature = "websocket")]
+        #[cfg(any(feature = "websocket", feature = "tasks"))]
         {
             self.native_cleanup = None;
         }
@@ -6110,7 +6115,16 @@ impl AdmittedProxyFinalTaskListener {
 
     fn terminate(&mut self) {
         self.phase = ProxyFinalTaskListenerPhase::Terminated;
-        self.inner = None;
+        // Preserve a native receive owner until the server's asynchronous
+        // epilogue finishes its selected cancellation control. Arbitrary
+        // backends still drop immediately on refusal or terminal completion.
+        if self
+            .inner
+            .as_ref()
+            .is_none_or(|inner| inner.native_cleanup().is_none())
+        {
+            self.inner = None;
+        }
         self.pending = None;
         self.pending_handles.clear();
     }
@@ -6308,17 +6322,16 @@ impl AdmittedProxyFinalTaskListener {
 
 #[cfg(feature = "tasks")]
 impl ProxyFinalTaskListener for AdmittedProxyFinalTaskListener {
-    #[cfg(feature = "websocket")]
     fn native_cleanup(&self) -> Option<ProxyNativeCatalogCleanup> {
         self.inner.as_ref().and_then(|inner| inner.native_cleanup())
     }
 
-    #[cfg(feature = "websocket")]
     fn finish_native_cleanup(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {
             if let Some(inner) = self.inner.as_mut() {
                 finish_proxy_task_listener(inner.as_mut()).await;
             }
+            self.inner = None;
             self.terminate();
         })
     }
@@ -6376,7 +6389,6 @@ impl Drop for ProxyFinalTaskListenerOwner {
 struct ProxyFinalTaskListenTurn {
     future: ProxyFinalTaskListenFuture,
     cancellation: fastmcp_core::McpRequestCancellation,
-    #[cfg(feature = "websocket")]
     native_cleanup: Option<ProxyNativeCatalogCleanup>,
 }
 
@@ -6386,7 +6398,6 @@ impl ProxyFinalTaskListenTurn {
         let cancellation = owner.cancellation.clone();
         let owned_cancellation = cancellation.clone();
         let owned_cx = cx.clone();
-        #[cfg(feature = "websocket")]
         let native_cleanup = owner.listener.native_cleanup();
         Self {
             future: Box::pin(async move {
@@ -6394,16 +6405,12 @@ impl ProxyFinalTaskListenTurn {
                 (owner, event)
             }),
             cancellation,
-            #[cfg(feature = "websocket")]
             native_cleanup,
         }
     }
 
     fn has_native_cleanup(&self) -> bool {
-        #[cfg(feature = "websocket")]
-        { self.native_cleanup.is_some() }
-        #[cfg(not(feature = "websocket"))]
-        { false }
+        self.native_cleanup.is_some()
     }
 
     fn poll(&mut self, task_cx: &mut std::task::Context<'_>) -> Poll<(ProxyFinalTaskListenerOwner, McpResult<ProxyFinalTaskListenerEvent>)> {
@@ -6421,8 +6428,7 @@ impl ProxyCatalogCleanup {
         for turn in std::mem::take(turns).into_iter().flatten() {
             turn.cancellation.cancel();
             if turn.has_native_cleanup() {
-                #[cfg(feature = "websocket")]
-                { self.native_cleanup = self.native_cleanup.or(turn.native_cleanup); }
+                self.native_cleanup = self.native_cleanup.or(turn.native_cleanup);
                 self.futures.push(Some(Box::pin(async move {
                     let (mut owner, _) = turn.future.await;
                     finish_proxy_task_listener(owner.listener.as_mut()).await;
@@ -6432,8 +6438,7 @@ impl ProxyCatalogCleanup {
         for mut owner in std::mem::take(listeners).into_iter().flatten() {
             owner.cancellation.cancel();
             if task_listener_has_native_cleanup(owner.listener.as_ref()) {
-                #[cfg(feature = "websocket")]
-                { self.native_cleanup = self.native_cleanup.or(owner.listener.native_cleanup()); }
+                self.native_cleanup = self.native_cleanup.or(owner.listener.native_cleanup());
                 self.futures.push(Some(Box::pin(async move {
                     finish_proxy_task_listener(owner.listener.as_mut()).await;
                 })));
@@ -6591,14 +6596,12 @@ impl MultiplexedProxyFinalTaskListener {
 
 #[cfg(feature = "tasks")]
 impl ProxyFinalTaskListener for MultiplexedProxyFinalTaskListener {
-    #[cfg(feature = "websocket")]
     fn native_cleanup(&self) -> Option<ProxyNativeCatalogCleanup> {
         self.cleanup.native_cleanup
             .or_else(|| self.listeners.iter().flatten().find_map(|owner| owner.listener.native_cleanup()))
             .or_else(|| self.turns.iter().flatten().find_map(|turn| turn.native_cleanup))
     }
 
-    #[cfg(feature = "websocket")]
     fn finish_native_cleanup(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(self.terminate())
     }
@@ -8339,7 +8342,8 @@ fn relayed_task_filter(
 
 /// Immutable adapter selected for one independently configured upstream leg.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProxyUpstreamAdapter {    /// MCP 2026-07-28 over the upstream stdio adapter.
+pub enum ProxyUpstreamAdapter {
+    /// MCP 2026-07-28 over the upstream stdio adapter.
     ModernStdio,
     /// MCP 2026-07-28 over an owned asynchronous memory endpoint.
     ModernMemory,
@@ -8362,15 +8366,15 @@ pub enum ProxyUpstreamAdapter {    /// MCP 2026-07-28 over the upstream stdio ad
 #[cfg(feature = "tasks")]
 fn proxy_adapter_supports_final_tasks(adapter: ProxyUpstreamAdapter) -> bool {
     match adapter {
-        ProxyUpstreamAdapter::ModernHttp | ProxyUpstreamAdapter::ModernStdio => true,
+        ProxyUpstreamAdapter::ModernHttp
+        | ProxyUpstreamAdapter::ModernStdio
+        | ProxyUpstreamAdapter::ModernMemory
+        | ProxyUpstreamAdapter::ModernAsyncStdio => true,
         #[cfg(feature = "websocket")]
         ProxyUpstreamAdapter::ModernWebSocket => true,
         #[cfg(feature = "websocket")]
         ProxyUpstreamAdapter::LegacyWebSocket => false,
-        ProxyUpstreamAdapter::LegacyStdio
-        | ProxyUpstreamAdapter::LegacyHttpSse
-        | ProxyUpstreamAdapter::ModernMemory
-        | ProxyUpstreamAdapter::ModernAsyncStdio => false,
+        ProxyUpstreamAdapter::LegacyStdio | ProxyUpstreamAdapter::LegacyHttpSse => false,
     }
 }
 
@@ -12250,8 +12254,11 @@ impl ProxyClient {
     /// typed protocol representation. Clones serialize access to the same
     /// connection; no worker, reader task or runtime is created.
     ///
-    /// This adapter is core-only: it does not relay Tasks, extensions or
-    /// subscriptions. Closed clients and clients with an outstanding request,
+    /// Tasks relay additionally requires the native client's explicit Tasks
+    /// opt-in, complete upstream discovery and a positive gateway retention
+    /// ceiling. Task subscriptions share bounded receive turns with calls.
+    /// Other extension methods and catalog subscriptions are not relayed.
+    /// Closed clients and clients with an outstanding request,
     /// subscription, retained handle or cancellation cleanup are rejected.
     /// The immutable binding records the actual native transport, including
     /// an [`fastmcp_client::AsyncStdioClient`] supplied through its type alias.
@@ -13940,10 +13947,10 @@ impl ProxyClient {
         } else {
             serde_json::json!({"name": name, "arguments": arguments.clone()})
         };
-        #[cfg(all(feature = "websocket", feature = "tasks"))]
+        #[cfg(feature = "tasks")]
         if tasks_negotiated
             && let Some(result) = self
-                .try_native_websocket_tasks_core_request(ctx, parameters.clone())
+                .try_native_tasks_core_request(ctx, parameters.clone())
                 .await?
         {
             return Ok(result);
@@ -14011,14 +14018,21 @@ impl ProxyClient {
         Ok(result)
     }
 
-    #[cfg(all(feature = "websocket", feature = "tasks"))]
-    async fn try_native_websocket_tasks_core_request(
+    #[cfg(feature = "tasks")]
+    async fn try_native_tasks_core_request(
         &self,
         ctx: &McpContext,
         mut parameters: serde_json::Value,
     ) -> McpResult<Option<CoreResult>> {
-        let Some(prepared) = self.with_backend(|backend| {
-            backend.prepare_native_websocket_tasks_core_request()
+        let Some(execution) = self.with_backend(|backend| {
+            if let Some(prepared) = backend.prepare_native_memory_tasks_core_request()? {
+                return Ok(Some(prepared.into_execution()));
+            }
+            #[cfg(feature = "websocket")]
+            if let Some(prepared) = backend.prepare_native_websocket_tasks_core_request()? {
+                return Ok(Some(prepared.into_execution()));
+            }
+            Ok(None)
         })? else {
             return Ok(None);
         };
@@ -14038,10 +14052,7 @@ impl ProxyClient {
                 progress_error = Some(error);
             }
         };
-        let result = prepared
-            .into_execution()
-            .execute(ctx, request, &mut forward_progress)
-            .await?;
+        let result = execution.execute(ctx, request, &mut forward_progress).await?;
         let result = self.admit_upstream_result("tools/call", result)?;
         if !final_result_retains_task(&result) {
             if let Some(error) = progress_error {

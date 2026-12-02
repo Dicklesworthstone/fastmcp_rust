@@ -739,12 +739,34 @@ impl MemoryClient {
     ) -> McpResult<MemoryRequestExecution> {
         self.ensure_open()?;
         checkpoint(cx, cancellation)?;
-        let mut parameters = self.parameters_with_tasks(parameters, false)?;
+        let parameters =
+            self.parameters_for_proxy(parameters, implementation, capabilities, false)?;
+        self.execute_prepared_core(
+            cx,
+            cancellation,
+            method,
+            parameters,
+            self.timeout_policy,
+            false,
+            None,
+        )
+        .await
+    }
+
+    fn parameters_for_proxy(
+        &self,
+        parameters: Value,
+        implementation: &fastmcp_protocol::common_types::Implementation,
+        capabilities: &ClientCapabilities,
+        advertise_tasks: bool,
+    ) -> McpResult<Value> {
+        let mut parameters = self.parameters_with_tasks(parameters, advertise_tasks)?;
         let mut forwarded = self.session.client_capabilities().clone();
         forwarded.sampling = capabilities.sampling.clone();
         forwarded.elicitation = capabilities.elicitation.clone();
         forwarded.roots = capabilities.roots.clone();
-        forwarded.extensions = None;
+        forwarded.extensions = advertise_tasks
+            .then(|| BTreeMap::from([(TASKS_EXTENSION_NAME.to_owned(), serde_json::json!({}))]));
         let metadata = parameters
             .get_mut("_meta")
             .and_then(Value::as_object_mut)
@@ -757,16 +779,66 @@ impl MemoryClient {
             fastmcp_protocol::FINAL_CLIENT_CAPABILITIES_META_KEY.to_owned(),
             serde_json::to_value(forwarded).map_err(McpError::from)?,
         );
-        self.execute_prepared_core(
-            cx,
-            cancellation,
-            method,
+        Ok(parameters)
+    }
+
+    /// Admits explicit gateway metadata without accepting its extension claims
+    /// as local activation. The caller has already admitted the operation's
+    /// Tasks profile when `advertise_tasks` is true.
+    fn parameters_with_proxy_metadata(
+        &self,
+        mut parameters: Value,
+        mut metadata: FinalRequestMeta,
+        advertise_tasks: bool,
+    ) -> McpResult<Value> {
+        if metadata.protocol_version != MODERN_PROTOCOL_VERSION {
+            return Err(McpError::invalid_params(
+                "Memory proxy metadata requires the selected modern protocol",
+            ));
+        }
+        let extensions = metadata.client_capabilities.extensions.as_ref();
+        if extensions.is_some_and(|extensions| {
+            extensions.iter().any(|(name, settings)| {
+                !advertise_tasks
+                    || name != TASKS_EXTENSION_NAME
+                    || !settings.as_object().is_some_and(serde_json::Map::is_empty)
+            })
+        }) || (advertise_tasks
+            && extensions.is_none_or(|extensions| !extensions.contains_key(TASKS_EXTENSION_NAME)))
+        {
+            return Err(McpError::invalid_params(
+                "Memory proxy metadata may advertise only its admitted Tasks profile",
+            ));
+        }
+        metadata.additional_metadata.retain(|key, _| {
+            key == "progressToken" || key == fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY
+        });
+        if let Some(marker) = metadata.additional_metadata.get("progressToken") {
+            serde_json::from_value::<fastmcp_protocol::ProgressMarker>(marker.clone())
+                .map_err(|_| McpError::invalid_params("Invalid Memory proxy progress token"))?;
+        }
+        if let Some(level) = metadata
+            .additional_metadata
+            .get(fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY)
+        {
+            serde_json::from_value::<crate::LoggingLevel>(level.clone())
+                .map_err(|_| McpError::invalid_params("Invalid Memory proxy log level"))?;
+        }
+        let implementation = metadata
+            .client_info
+            .clone()
+            .unwrap_or_else(|| self.session.modern_client_implementation());
+        let encoded = serde_json::to_value(&metadata).map_err(McpError::from)?;
+        parameters
+            .as_object_mut()
+            .ok_or_else(|| McpError::invalid_params("Memory proxy parameters must be an object"))?
+            .insert("_meta".to_owned(), encoded);
+        self.parameters_for_proxy(
             parameters,
-            self.timeout_policy,
-            false,
-            None,
+            &implementation,
+            &metadata.client_capabilities,
+            advertise_tasks,
         )
-        .await
     }
 
     /// Starts one ordinary typed core operation. The returned handle owns an
@@ -802,7 +874,13 @@ impl MemoryClient {
         timeout_policy: RequestTimeoutPolicy,
     ) -> McpResult<MemoryRequestExecution> {
         self.execute_core_admitted(
-            cx, cancellation, method, parameters, timeout_policy, false, None,
+            cx,
+            cancellation,
+            method,
+            parameters,
+            timeout_policy,
+            false,
+            None,
         )
         .await
     }
@@ -925,10 +1003,8 @@ impl MemoryClient {
                 )?
             };
             if let Some(mut inner) = committed {
-                self.flush_staged_checked(
-                    cx, cancellation, deadline, &mut || Ok(()), publication,
-                )
-                .await?;
+                self.flush_staged_checked(cx, cancellation, deadline, &mut || Ok(()), publication)
+                    .await?;
                 if deferred {
                     self.executor.confirm_external_commit(&mut inner)?;
                 }
@@ -1309,6 +1385,17 @@ impl MemoryClient {
         cancellation: &McpRequestCancellation,
         execution: &mut MemoryExtensionExecution,
     ) -> McpResult<Option<MemoryExtensionEvent>> {
+        self.next_extension_event_observed(cx, cancellation, execution, None)
+            .await
+    }
+
+    async fn next_extension_event_observed(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        execution: &mut MemoryExtensionExecution,
+        mut on_notification: Option<&mut (dyn FnMut(JsonRpcRequest) -> McpResult<()> + Send)>,
+    ) -> McpResult<Option<MemoryExtensionEvent>> {
         self.ensure_extension_owner(execution)?;
         if execution.finished {
             return Ok(None);
@@ -1329,6 +1416,11 @@ impl MemoryClient {
                 execution.finished = true;
                 let _ = self.executor.try_take_response(&mut execution.inner);
                 return Err(error);
+            }
+            if let Some(observer) = on_notification.as_mut() {
+                for notification in self.take_server_notifications() {
+                    observer(notification)?;
+                }
             }
             if let Some(notification) = execution.notifications.pop_front() {
                 return Ok(Some(MemoryExtensionEvent::Notification(notification)));
@@ -2357,7 +2449,9 @@ mod tests {
                 (6, json!({}), None),
             ] {
                 if id == 3 {
-                    client.set_log_level_typed(crate::LoggingLevel::Warning).unwrap();
+                    client
+                        .set_log_level_typed(crate::LoggingLevel::Warning)
+                        .unwrap();
                 } else if id == 6 {
                     client.clear_log_level();
                 }

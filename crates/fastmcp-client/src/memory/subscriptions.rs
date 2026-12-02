@@ -716,6 +716,42 @@ impl MemoryClient {
         notifications: impl Into<SubscriptionListenRequest>,
         timeout_policy: SubscriptionTimeoutPolicy,
     ) -> McpResult<MemorySubscriptionExecution> {
+        self.subscribe_admitted(cx, cancellation, notifications, timeout_policy, None)
+            .await
+    }
+
+    /// Opens a listener with admitted request-local gateway metadata.
+    ///
+    /// Identity, reverse capabilities and log preferences apply only to this
+    /// listener. Local protocol and trace policy remain authoritative. Task ID
+    /// filters require explicit negotiated Tasks and its empty-settings
+    /// advertisement; other extension claims are rejected before publication.
+    pub async fn subscribe_with_metadata(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        notifications: impl Into<SubscriptionListenRequest>,
+        timeout_policy: SubscriptionTimeoutPolicy,
+        metadata: FinalRequestMeta,
+    ) -> McpResult<MemorySubscriptionExecution> {
+        self.subscribe_admitted(
+            cx,
+            cancellation,
+            notifications,
+            timeout_policy,
+            Some(metadata),
+        )
+        .await
+    }
+
+    async fn subscribe_admitted(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        notifications: impl Into<SubscriptionListenRequest>,
+        timeout_policy: SubscriptionTimeoutPolicy,
+        metadata: Option<FinalRequestMeta>,
+    ) -> McpResult<MemorySubscriptionExecution> {
         self.ensure_open()?;
         checkpoint(cx, cancellation)?;
         timeout_policy.validate()?;
@@ -742,10 +778,13 @@ impl MemoryClient {
         self.subscriptions.discard_failed_events();
         maintenance?;
         self.subscriptions.ensure_capacity()?;
-        let parameters = self.parameters_with_tasks(
-            serde_json::json!({ "notifications": requested }),
-            advertise_tasks,
-        )?;
+        let parameters = serde_json::json!({ "notifications": requested });
+        let parameters = match metadata {
+            Some(metadata) => {
+                self.parameters_with_proxy_metadata(parameters, metadata, advertise_tasks)?
+            }
+            None => self.parameters_with_tasks(parameters, advertise_tasks)?,
+        };
         let request = CoreRequest::decode(
             ProtocolEra::Modern2026,
             "subscriptions/listen",
@@ -842,7 +881,39 @@ impl MemoryClient {
         cancellation: &McpRequestCancellation,
         execution: &mut MemorySubscriptionExecution,
     ) -> McpResult<Option<MemorySubscriptionEvent>> {
+        self.next_subscription_event_inner(cx, cancellation, execution, false)
+            .await
+    }
+
+    /// Performs at most one bounded receive turn for this listener.
+    ///
+    /// Returns an already queued event immediately; otherwise drives one frame
+    /// or the native checkpoint interval and yields `None` if no event is ready.
+    /// A pending listener remains active, retaining its original deadlines and
+    /// any partial byte-stream input. This lets a shared owner release its lock
+    /// between turns so sibling Task updates, reads and cancellation can run.
+    /// Peer completion is still reported once as `Terminal`; subsequent calls
+    /// also return `None`. Use the terminal event to distinguish completion
+    /// from a quiet turn.
+    pub async fn poll_subscription_event(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        execution: &mut MemorySubscriptionExecution,
+    ) -> McpResult<Option<MemorySubscriptionEvent>> {
+        self.next_subscription_event_inner(cx, cancellation, execution, true)
+            .await
+    }
+
+    async fn next_subscription_event_inner(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        execution: &mut MemorySubscriptionExecution,
+        single_turn: bool,
+    ) -> McpResult<Option<MemorySubscriptionEvent>> {
         self.ensure_subscription_owner(execution)?;
+        let mut drove_once = false;
         loop {
             let maintenance = self.executor.poll_timeouts_at(cx, Instant::now());
             self.subscriptions.discard_failed_events();
@@ -866,6 +937,10 @@ impl MemoryClient {
             }
             maintenance?;
             self.ensure_open()?;
+            if single_turn && drove_once {
+                return Ok(None);
+            }
+            drove_once = true;
             if let Err(error) = self.drive_once(cx, cancellation).await {
                 if lock(&execution.state).inner.terminal_reason().is_some() {
                     continue;
@@ -1130,6 +1205,240 @@ mod tests {
             Some(MemoryRequestEvent::Result(result))
                 if matches!(*result, CoreResult::Final(FinalCoreResult::ToolsList { .. })),
         ));
+    }
+
+    #[test]
+    fn memory_subscription_bounded_poll_yields_silent_listener_to_siblings() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected(&cx).await;
+            let token = McpRequestCancellation::new();
+            let mut metadata = FinalRequestMeta::new(ClientCapabilities::default());
+            metadata.client_info = Some(
+                serde_json::from_value(json!({
+                    "name": "listener-caller", "version": "3",
+                }))
+                .unwrap(),
+            );
+            metadata
+                .additional_metadata
+                .insert(SUBSCRIPTION_ID.to_owned(), json!(999));
+            let mut owner = client
+                .subscribe_with_metadata(
+                    &cx,
+                    &token,
+                    tools_filter(),
+                    SubscriptionTimeoutPolicy::default(),
+                    metadata,
+                )
+                .await
+                .unwrap();
+            let request = receive(&cx, &mut peer, "subscriptions/listen").await;
+            assert_eq!(request.id, Some(RequestId::Number(2)));
+            let parameters = request.params.unwrap();
+            assert_eq!(
+                parameters["_meta"]["io.modelcontextprotocol/clientInfo"]["name"],
+                "listener-caller"
+            );
+            assert!(parameters["_meta"].get(SUBSCRIPTION_ID).is_none());
+            assert!(
+                asupersync::time::timeout(
+                    cx.now(),
+                    Duration::from_millis(500),
+                    client.poll_subscription_event(&cx, &token, &mut owner),
+                )
+                .await
+                .expect("a silent listener yields its receive turn")
+                .unwrap()
+                .is_none()
+            );
+            assert!(owner.accepted_filter().is_none());
+            assert!(owner.terminal_result().is_none());
+            assert!(!token.is_cancel_requested());
+            assert_eq!(client.executor.pending_records().len(), 1);
+
+            ordinary_survives(&cx, &mut client, &mut peer).await;
+            peer.send_async(&cx, &acknowledgement(2, json!({"toolsListChanged": true})))
+                .await
+                .unwrap();
+            assert!(matches!(
+                client
+                    .poll_subscription_event(&cx, &token, &mut owner)
+                    .await
+                    .unwrap(),
+                Some(MemorySubscriptionEvent::Acknowledged { .. })
+            ));
+            assert!(
+                client
+                    .poll_subscription_event(&cx, &token, &mut owner)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            peer.send_async(
+                &cx,
+                &response(
+                    2,
+                    json!({
+                        "resultType": "complete", "_meta": {(SUBSCRIPTION_ID): 2},
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                client
+                    .poll_subscription_event(&cx, &token, &mut owner)
+                    .await
+                    .unwrap(),
+                Some(MemorySubscriptionEvent::Terminal)
+            ));
+            assert!(owner.terminal_result().is_some());
+            assert!(
+                client
+                    .poll_subscription_event(&cx, &token, &mut owner)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            client.close(&cx).unwrap();
+        });
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
+    fn memory_tasks_subscription_bounded_turn_allows_metadata_update_and_terminal_event() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected_tasks(&cx).await;
+            let token = McpRequestCancellation::new();
+            let mut metadata = FinalRequestMeta::new(ClientCapabilities {
+                roots: Some(Default::default()),
+                extensions: Some(BTreeMap::from([(
+                    TASKS_EXTENSION_NAME.to_owned(),
+                    json!({}),
+                )])),
+                ..ClientCapabilities::default()
+            });
+            metadata.client_info = Some(
+                serde_json::from_value(json!({
+                    "name": "task-listener-caller", "version": "3",
+                }))
+                .unwrap(),
+            );
+            let filter: SubscriptionFilter =
+                serde_json::from_value(json!({"taskIds": ["task-a"]})).unwrap();
+            let mut owner = client
+                .subscribe_with_metadata(
+                    &cx,
+                    &token,
+                    filter,
+                    SubscriptionTimeoutPolicy::default(),
+                    metadata.clone(),
+                )
+                .await
+                .unwrap();
+            let wire = receive(&cx, &mut peer, "subscriptions/listen").await;
+            let parameters = wire.params.unwrap();
+            assert_eq!(
+                parameters["_meta"]["io.modelcontextprotocol/clientInfo"]["name"],
+                "task-listener-caller"
+            );
+            assert_eq!(
+                parameters["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"],
+                json!({(TASKS_EXTENSION_NAME): {}})
+            );
+            peer.send_async(&cx, &acknowledgement(2, json!({"taskIds": ["task-a"]})))
+                .await
+                .unwrap();
+            assert!(matches!(
+                client
+                    .poll_subscription_event(&cx, &token, &mut owner)
+                    .await
+                    .unwrap(),
+                Some(MemorySubscriptionEvent::Acknowledged { .. })
+            ));
+            let snapshot = json!({
+                "taskId": "task-a", "status": "input_required",
+                "createdAt": "2026-07-28T12:00:00Z", "lastUpdatedAt": "2026-07-28T12:00:00Z",
+                "ttlMs": null, "inputRequests": {"roots": {"method": "roots/list"}},
+            });
+            peer.send_async(
+                &cx,
+                &notification("notifications/tasks", 2, snapshot.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                client
+                    .poll_subscription_event(&cx, &token, &mut owner)
+                    .await
+                    .unwrap(),
+                Some(MemorySubscriptionEvent::Task(_))
+            ));
+            assert!(
+                client
+                    .poll_subscription_event(&cx, &token, &mut owner)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            // The quiet watch must release the shared client so the input
+            // operation required to produce its next event can be published.
+            peer.send_async(&cx, &response(3, json!({"resultType": "complete"})))
+                .await
+                .unwrap();
+            client
+                .update_task_final_with_metadata(
+                    &cx,
+                    &token,
+                    &serde_json::from_value(snapshot).unwrap(),
+                    serde_json::from_value(json!({"roots": {"roots": []}})).unwrap(),
+                    metadata,
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+            let update = receive(&cx, &mut peer, "tasks/update").await;
+            assert_eq!(update.id, Some(RequestId::Number(3)));
+            let parameters = update.params.unwrap();
+            assert_eq!(parameters["taskId"], "task-a");
+            assert_eq!(
+                parameters["_meta"]["io.modelcontextprotocol/clientInfo"]["name"],
+                "task-listener-caller"
+            );
+            peer.send_async(&cx, &completed_task_event(2, 1))
+                .await
+                .unwrap();
+            assert!(
+                matches!(client.poll_subscription_event(&cx, &token, &mut owner).await.unwrap(), Some(MemorySubscriptionEvent::Task(event)) if matches!(event.params.task, crate::FinalTask::Completed { .. }))
+            );
+            peer.send_async(
+                &cx,
+                &response(
+                    2,
+                    json!({
+                        "resultType": "complete", "_meta": {(SUBSCRIPTION_ID): 2},
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                client
+                    .poll_subscription_event(&cx, &token, &mut owner)
+                    .await
+                    .unwrap(),
+                Some(MemorySubscriptionEvent::Terminal)
+            ));
+            assert!(
+                client
+                    .poll_subscription_event(&cx, &token, &mut owner)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            client.close(&cx).unwrap();
+        });
     }
 
     #[test]

@@ -3,6 +3,11 @@
 //! One asynchronous mutex owns the receive driver. Route preparation only
 //! clones that owner; I/O and cancellation cleanup run on the request's Cx.
 
+#[cfg(feature = "tasks")]
+mod tasks;
+#[cfg(feature = "tasks")]
+pub use tasks::{PreparedProxyMemoryTaskListener, PreparedProxyMemoryTaskRequest};
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -41,10 +46,16 @@ use crate::handler::BoxFuture;
 ///
 /// Clones serialize their receive turns. Cancellation flushes the retired
 /// request's control before releasing the connection, or closes the transport
-/// if bounded cleanup fails. Dropping an active proxy future also closes the
-/// transport; no detached owner remains. A cancelled mutex waiter has no wire
-/// effects. Tasks, extension methods and subscriptions are not relayed by this
-/// core-only adapter and cannot be activated by downstream metadata.
+/// if bounded cleanup fails. Dropping an active core or control future also
+/// closes the transport; no detached owner remains. Dropping a Task listener
+/// queues only its own cancellation for the next receive turn; the gateway's
+/// async epilogue flushes it without cancelling sibling listeners. A cancelled
+/// mutex waiter has no wire effects. Ordinary core requests never advertise
+/// extensions. Tasks additionally
+/// require the native client's explicit Tasks policy, admitted upstream discovery,
+/// and the gateway's positive retention contract. Task listeners release receive
+/// custody between bounded turns; unrelated extensions and catalog subscriptions
+/// remain unavailable.
 #[derive(Clone)]
 pub struct ProxyMemoryClient {
     client: Arc<Mutex<MemoryClient>>,
@@ -52,6 +63,8 @@ pub struct ProxyMemoryClient {
     client_implementation: Implementation,
     client_capabilities: ClientCapabilities,
     instructions: Option<String>,
+    #[cfg(feature = "tasks")]
+    tasks_active: bool,
 }
 
 impl std::fmt::Debug for ProxyMemoryClient {
@@ -86,12 +99,16 @@ impl ProxyMemoryClient {
         let mut client_capabilities = session.client_capabilities().clone();
         client_capabilities.extensions = None;
         let instructions = session.instructions().map(str::to_owned);
+        #[cfg(feature = "tasks")]
+        let tasks_active = client.tasks_active();
         Ok(Self {
             client: Arc::new(Mutex::new(client)),
             discovery,
             client_implementation,
             client_capabilities,
             instructions,
+            #[cfg(feature = "tasks")]
+            tasks_active,
         })
     }
 
@@ -102,24 +119,50 @@ impl ProxyMemoryClient {
             .map_err(memory_lock_error)?;
         client.close(cx)
     }
+
+    fn request_metadata(&self, ctx: &McpContext) -> McpResult<FinalRequestMeta> {
+        let mut capabilities =
+            inbound_client_capabilities(ctx).unwrap_or_else(|| self.client_capabilities.clone());
+        capabilities.extensions = None;
+        let mut metadata = FinalRequestMeta::new(capabilities);
+        metadata.client_info = Some(
+            inbound_identity_implementation(ctx)
+                .unwrap_or_else(|| self.client_implementation.clone()),
+        );
+        if let Some(marker) = ctx.progress_marker() {
+            metadata
+                .additional_metadata
+                .insert("progressToken".to_owned(), marker.clone());
+        }
+        if let Some(level) = inbound_logging_level(ctx) {
+            metadata.additional_metadata.insert(
+                FINAL_LOG_LEVEL_META_KEY.to_owned(),
+                serde_json::to_value(level).map_err(McpError::from)?,
+            );
+        }
+        Ok(metadata)
+    }
 }
 
 /// Sealed proof that native cancellation cleanup retains connection custody.
 #[doc(hidden)]
 pub struct PreparedProxyMemoryRequest {
     backend: ProxyMemoryClient,
+    allow_tasks: bool,
 }
 
 impl PreparedProxyMemoryRequest {
     pub(super) fn into_execution(self) -> Box<dyn ProxyAsyncRequest> {
         Box::new(MemoryCoreRequest {
             backend: self.backend,
+            allow_tasks: self.allow_tasks,
         })
     }
 }
 
 struct MemoryCoreRequest {
     backend: ProxyMemoryClient,
+    allow_tasks: bool,
 }
 
 /// Dropped futures cannot leave an unobserved remote execution alive on an
@@ -173,6 +216,11 @@ impl ProxyAsyncRequest for MemoryCoreRequest {
                 ));
             }
             let method = request.method();
+            if self.allow_tasks && method != "tools/call" {
+                return Err(McpError::invalid_request(
+                    "Proxy memory Tasks may only produce a Task from tools/call",
+                ));
+            }
             let mut parameters = request
                 .encode_params()
                 .map_err(|error| {
@@ -181,24 +229,25 @@ impl ProxyAsyncRequest for MemoryCoreRequest {
                     ))
                 })?
                 .ok_or_else(|| McpError::invalid_params("Proxy memory request needs parameters"))?;
-            let implementation = inbound_identity_implementation(ctx)
-                .unwrap_or_else(|| self.backend.client_implementation.clone());
-            let mut capabilities = inbound_client_capabilities(ctx)
-                .unwrap_or_else(|| self.backend.client_capabilities.clone());
-            capabilities.extensions = None;
-            let mut metadata = FinalRequestMeta::new(capabilities.clone());
-            metadata.client_info = Some(implementation.clone());
-            if let Some(marker) = ctx.progress_marker() {
-                metadata
-                    .additional_metadata
-                    .insert("progressToken".to_owned(), marker.clone());
-            }
-            if let Some(level) = inbound_logging_level(ctx) {
-                metadata.additional_metadata.insert(
-                    FINAL_LOG_LEVEL_META_KEY.to_owned(),
-                    serde_json::to_value(level).map_err(McpError::from)?,
-                );
-            }
+            let metadata = if self.allow_tasks {
+                #[cfg(feature = "tasks")]
+                {
+                    self.backend.task_request_metadata(ctx)?
+                }
+                #[cfg(not(feature = "tasks"))]
+                {
+                    return Err(McpError::invalid_request(
+                        "Proxy memory Tasks require the Tasks feature",
+                    ));
+                }
+            } else {
+                self.backend.request_metadata(ctx)?
+            };
+            let implementation = metadata
+                .client_info
+                .clone()
+                .expect("proxy metadata always includes an admitted implementation");
+            let capabilities = metadata.client_capabilities.clone();
             parameters
                 .as_object_mut()
                 .ok_or_else(|| {
@@ -225,10 +274,19 @@ impl ProxyAsyncRequest for MemoryCoreRequest {
             // the identity of the next downstream caller.
             let _ = turn.client.take_server_notifications();
             let cancellation = McpRequestCancellation::new();
-            let result = drive_native_request(ctx, &cancellation, async {
-                let mut execution = turn.client.execute_core_for_proxy(
-                    ctx.cx(), &cancellation, method, parameters, &implementation, &capabilities,
-                ).await?;
+            let result = drive_native_request_with_priority(ctx, &cancellation, async {
+                let mut execution = if self.allow_tasks {
+                    #[cfg(feature = "tasks")]
+                    { turn.client.execute_task_core_for_proxy(
+                        ctx.cx(), &cancellation, parameters, &implementation, &capabilities,
+                    ).await? }
+                    #[cfg(not(feature = "tasks"))]
+                    { return Err(McpError::invalid_request("Proxy memory Tasks require the Tasks feature")); }
+                } else {
+                    turn.client.execute_core_for_proxy(
+                        ctx.cx(), &cancellation, method, parameters, &implementation, &capabilities,
+                    ).await?
+                };
                 loop {
                     let mut log_error = None;
                     let event = turn.client.next_event_with_server_notifications(
@@ -267,7 +325,14 @@ impl ProxyAsyncRequest for MemoryCoreRequest {
                         )),
                     }
                 }
-            }).await;
+            }, |result| self.allow_tasks && result.as_ref().is_ok_and(super::final_result_retains_task), None).await;
+            if result.as_ref().is_ok_and(super::final_result_retains_task) {
+                // A received creation receipt must reach the gateway registry
+                // even when its caller stopped in the same receive turn. It
+                // is the only authority to map or clean up the committed Task.
+                turn.retired = true;
+                return result;
+            }
             // The execution has dropped before cleanup, so its cancellation is
             // already elected. A stopped caller's Cx is never replaced or widened.
             let cleanup = turn.client.flush_deferred_controls(ctx.cx()).await;
@@ -289,24 +354,55 @@ impl ProxyAsyncRequest for MemoryCoreRequest {
 
 /// Signal the native driver's token without dropping the future that owns
 /// its committed frame. Managed request deadlines retain their original cause.
+#[cfg(feature = "tasks")]
 async fn drive_native_request<T>(
     ctx: &McpContext,
     cancellation: &McpRequestCancellation,
     operation: impl Future<Output = McpResult<T>>,
 ) -> McpResult<T> {
+    drive_native_request_with_priority(ctx, cancellation, operation, |_| false, None).await
+}
+
+async fn drive_native_request_with_priority<T>(
+    ctx: &McpContext,
+    cancellation: &McpRequestCancellation,
+    operation: impl Future<Output = McpResult<T>>,
+    keep_committed_result: impl Fn(&McpResult<T>) -> bool,
+    additional_cancellation: Option<&McpRequestCancellation>,
+) -> McpResult<T> {
     let mut operation = std::pin::pin!(operation);
     let request_cancellation = ctx.request_cancellation();
     let mut cancelled = std::pin::pin!(request_cancellation.cancelled());
+    let mut additional_cancelled =
+        additional_cancellation.map(|signal| Box::pin(signal.cancelled()));
     let mut timer = ProxyPollTimer::new(ctx.cx());
     let mut failure = None;
     std::future::poll_fn(|task_cx| {
         if failure.is_none()
-            && (ctx.ensure_live().is_err() || cancelled.as_mut().poll(task_cx).is_ready())
+            && (ctx.ensure_live().is_err()
+                || cancelled.as_mut().poll(task_cx).is_ready()
+                || additional_cancelled
+                    .as_mut()
+                    .is_some_and(|signal| signal.as_mut().poll(task_cx).is_ready()))
         {
             failure = Some(McpError::request_cancelled());
             cancellation.cancel();
         }
         if let Poll::Ready(result) = operation.as_mut().poll(task_cx) {
+            if keep_committed_result(&result) {
+                return Poll::Ready(result);
+            }
+            // Cancellation can become visible while the native operation is
+            // polled. Only an already-committed Task receipt outranks it.
+            if failure.is_none()
+                && (ctx.ensure_live().is_err()
+                    || cancelled.as_mut().poll(task_cx).is_ready()
+                    || additional_cancelled
+                        .as_mut()
+                        .is_some_and(|signal| signal.as_mut().poll(task_cx).is_ready()))
+            {
+                failure = Some(McpError::request_cancelled());
+            }
             return Poll::Ready(match (result, failure.take()) {
                 (Err(error), _) if error.code != McpErrorCode::RequestCancelled => Err(error),
                 (_, Some(error)) => Err(error),
@@ -345,6 +441,50 @@ impl ProxyBackend for ProxyMemoryClient {
     fn prepare_native_memory_request(&mut self) -> McpResult<Option<PreparedProxyMemoryRequest>> {
         Ok(Some(PreparedProxyMemoryRequest {
             backend: self.clone(),
+            allow_tasks: false,
+        }))
+    }
+
+    #[cfg(feature = "tasks")]
+    fn prepare_native_memory_tasks_core_request(
+        &mut self,
+    ) -> McpResult<Option<PreparedProxyMemoryRequest>> {
+        self.require_tasks_relay()?;
+        Ok(Some(PreparedProxyMemoryRequest {
+            backend: self.clone(),
+            allow_tasks: true,
+        }))
+    }
+
+    #[cfg(feature = "tasks")]
+    fn supports_final_tasks_relay(&mut self) -> McpResult<bool> {
+        Ok(self.require_tasks_relay().is_ok())
+    }
+
+    #[cfg(feature = "tasks")]
+    fn start_final_task_request(
+        &mut self,
+        operation: super::ProxyFinalTaskOperation,
+    ) -> McpResult<Option<super::ProxyFinalTaskRequest>> {
+        self.require_tasks_relay()?;
+        Ok(Some(super::ProxyFinalTaskRequest {
+            kind: super::ProxyFinalTaskRequestKind::Memory(PreparedProxyMemoryTaskRequest::new(
+                self.clone(),
+                operation,
+            )),
+        }))
+    }
+
+    #[cfg(feature = "tasks")]
+    fn start_final_task_listener(
+        &mut self,
+        notifications: fastmcp_protocol::SubscriptionFilter,
+    ) -> McpResult<Option<super::ProxyFinalTaskListenerRequest>> {
+        self.require_tasks_relay()?;
+        Ok(Some(super::ProxyFinalTaskListenerRequest {
+            kind: super::ProxyFinalTaskListenerRequestKind::Memory(
+                PreparedProxyMemoryTaskListener::new(self.clone(), notifications),
+            ),
         }))
     }
 

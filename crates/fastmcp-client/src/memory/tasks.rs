@@ -19,7 +19,9 @@ use fastmcp_protocol::extensions::{
 };
 use fastmcp_protocol::tasks_extension::{TASK_CANCEL, TASK_GET, TASK_UPDATE};
 use fastmcp_protocol::{
-    CoreResult, ExtensionId, FinalCoreResult, InputRequiredResult, ServerDiscoverResult,
+    ClientCapabilities, CoreResult, ExtensionId, FinalCoreResult, FinalLogMessageParams,
+    FinalRequestMeta, InputRequiredResult, JsonRpcRequest, ServerDiscoverResult,
+    ServerNotification,
 };
 use serde_json::Value;
 
@@ -202,6 +204,38 @@ impl MemoryClient {
             "tools/call",
             serde_json::json!({"name": name, "arguments": arguments}),
             timeout_policy,
+            true,
+            None,
+        )
+        .await
+    }
+
+    /// Starts one Task-capable gateway tool request with admitted caller authority.
+    ///
+    /// The full tool parameters, including MRTR state and input responses, are
+    /// retained. Only the locally negotiated Tasks profile is advertised;
+    /// identity and reverse capabilities apply to this request without changing
+    /// the connection. Local protocol selection and trace context remain
+    /// authoritative. This method does not invoke reverse handlers or retry.
+    pub async fn execute_task_core_for_proxy(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        parameters: Value,
+        implementation: &fastmcp_protocol::common_types::Implementation,
+        capabilities: &ClientCapabilities,
+    ) -> McpResult<MemoryRequestExecution> {
+        self.ensure_open()?;
+        checkpoint(cx, cancellation)?;
+        self.require_tasks()?;
+        let parameters =
+            self.parameters_for_proxy(parameters, implementation, capabilities, true)?;
+        self.execute_prepared_core(
+            cx,
+            cancellation,
+            "tools/call",
+            parameters,
+            self.timeout_policy,
             true,
             None,
         )
@@ -441,6 +475,98 @@ impl MemoryClient {
         .await
     }
 
+    /// Reads one exact Task with request-local gateway metadata and live logs.
+    ///
+    /// Metadata must select the final protocol and the negotiated empty Tasks
+    /// settings. Identity and reverse capabilities are not retained in the
+    /// connection. The host must hold exclusive custody before associating
+    /// identifier-free logs with this request and discard any earlier logs.
+    pub async fn get_task_final_with_metadata(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        task_id: FinalTaskId,
+        metadata: FinalRequestMeta,
+        on_log: &mut (dyn FnMut(FinalLogMessageParams) + Send),
+    ) -> McpResult<FinalGetTaskResult> {
+        let result: FinalGetTaskResult = self
+            .request_task_checked_with_metadata(
+                cx,
+                cancellation,
+                TASK_GET,
+                serde_json::json!({"taskId": task_id.as_str()}),
+                Some(metadata),
+                Some(on_log),
+                || Ok(()),
+            )
+            .await?;
+        if result.task.base().task_id != task_id {
+            return Err(McpError::invalid_request(
+                "Memory tasks/get response taskId does not match its request",
+            ));
+        }
+        Ok(result)
+    }
+
+    /// Updates an input-required Task with request-local metadata and live logs.
+    ///
+    /// The retained phase and response kinds are checked before admission.
+    /// Finite retention is checked again after waiting for publication capacity,
+    /// including native byte-stream flushes. An uncertain update is not retried.
+    /// Log association requires the same exclusive custody as the metadata read.
+    pub async fn update_task_final_with_metadata(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        task: &FinalTask,
+        input_responses: FinalTaskInputResponses,
+        metadata: FinalRequestMeta,
+        on_log: &mut (dyn FnMut(FinalLogMessageParams) + Send),
+    ) -> McpResult<FinalUpdateTaskResult> {
+        self.ensure_open()?;
+        checkpoint(cx, cancellation)?;
+        self.require_tasks()?;
+        crate::task_wait::admit_task_input(task, &input_responses)?;
+        let responses = serde_json::to_value(input_responses).map_err(|_| {
+            McpError::invalid_params("Memory Tasks input responses could not be encoded")
+        })?;
+        self.request_task_checked_with_metadata(
+            cx,
+            cancellation,
+            TASK_UPDATE,
+            serde_json::json!({"taskId": task.base().task_id.as_str(), "inputResponses": responses}),
+            Some(metadata),
+            Some(on_log),
+            || crate::task_wait::admit_input_retention(task),
+        )
+        .await
+    }
+
+    /// Cancels one Task with request-local metadata and live requested logs.
+    ///
+    /// The complete acknowledgement is retained without changing session
+    /// identity or implying that the Task has reached a terminal state. Log
+    /// association requires the same exclusive custody as the metadata read.
+    pub async fn cancel_task_final_with_metadata(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        task_id: FinalTaskId,
+        metadata: FinalRequestMeta,
+        on_log: &mut (dyn FnMut(FinalLogMessageParams) + Send),
+    ) -> McpResult<FinalCancelTaskResult> {
+        self.request_task_checked_with_metadata(
+            cx,
+            cancellation,
+            TASK_CANCEL,
+            serde_json::json!({"taskId": task_id.as_str()}),
+            Some(metadata),
+            Some(on_log),
+            || Ok(()),
+        )
+        .await
+    }
+
     fn require_tasks(&self) -> McpResult<&MemoryTaskRuntime> {
         self.tasks
             .as_ref()
@@ -467,10 +593,39 @@ impl MemoryClient {
         parameters: Value,
         before_send: F,
     ) -> McpResult<R> {
+        self.request_task_checked_with_metadata(
+            cx,
+            cancellation,
+            method,
+            parameters,
+            None,
+            None,
+            before_send,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn request_task_checked_with_metadata<
+        R: serde::de::DeserializeOwned,
+        F: FnMut() -> McpResult<()>,
+    >(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        method: &str,
+        parameters: Value,
+        metadata: Option<FinalRequestMeta>,
+        mut on_log: Option<&mut (dyn FnMut(FinalLogMessageParams) + Send)>,
+        before_send: F,
+    ) -> McpResult<R> {
         self.ensure_open()?;
         checkpoint(cx, cancellation)?;
         let admission = self.require_tasks()?.admit_request(method)?;
-        let parameters = self.parameters_with_tasks(parameters, true)?;
+        let parameters = match metadata {
+            Some(metadata) => self.parameters_with_proxy_metadata(parameters, metadata, true)?,
+            None => self.parameters_with_tasks(parameters, true)?,
+        };
         let mut execution = self
             .execute_admitted_extension_checked(
                 cx,
@@ -482,9 +637,33 @@ impl MemoryClient {
                 before_send,
             )
             .await?;
+        let observe_logs = on_log.is_some();
+        let mut observe = |notification: JsonRpcRequest| -> McpResult<()> {
+            if notification.method == "notifications/message" {
+                match ServerNotification::decode(&notification) {
+                    Ok(ServerNotification::Message(message)) => {
+                        if let Some(on_log) = on_log.as_mut() {
+                            on_log(message);
+                        }
+                    }
+                    _ => {
+                        return Err(McpError::invalid_request(
+                            "Memory Tasks received an invalid log notification",
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        };
         loop {
+            let observer: Option<&mut (dyn FnMut(JsonRpcRequest) -> McpResult<()> + Send)> =
+                if observe_logs {
+                    Some(&mut observe)
+                } else {
+                    None
+                };
             match self
-                .next_extension_event(cx, cancellation, &mut execution)
+                .next_extension_event_observed(cx, cancellation, &mut execution, observer)
                 .await?
             {
                 Some(MemoryExtensionEvent::Notification(_)) => {}
@@ -657,6 +836,465 @@ mod tests {
             "7.30e-2".to_owned(),
         ));
         value
+    }
+
+    fn proxy_metadata() -> FinalRequestMeta {
+        let mut metadata = FinalRequestMeta::new(ClientCapabilities {
+            roots: Some(Default::default()),
+            extensions: Some(BTreeMap::from([(TASKS.to_owned(), json!({}))])),
+            ..ClientCapabilities::default()
+        });
+        metadata.client_info = Some(
+            serde_json::from_value(json!({"name": "downstream-caller", "version": "7"})).unwrap(),
+        );
+        metadata.additional_metadata.insert(
+            fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY.to_owned(),
+            json!("info"),
+        );
+        metadata
+    }
+
+    fn input_task() -> FinalTask {
+        serde_json::from_value(json!({
+            "taskId": "proxy-task", "status": "input_required",
+            "createdAt": "2026-07-28T12:00:00Z", "lastUpdatedAt": "2026-07-28T12:00:00Z",
+            "ttlMs": null, "inputRequests": {"roots": {"method": "roots/list"}},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn memory_tasks_proxy_creation_preserves_mrtr_authority_and_elected_receipt() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected(&cx).await;
+            let configured = serde_json::to_value(client.session.client_capabilities()).unwrap();
+            let metadata = proxy_metadata();
+            let mut capabilities = metadata.client_capabilities;
+            capabilities
+                .extensions
+                .as_mut()
+                .unwrap()
+                .insert("com.example/unadmitted".to_owned(), json!({}));
+            let parameters = json!({
+                "name": "interactive", "arguments": {"receipt": "résumé 東京"},
+                "requestState": "opaque-continuation", "inputResponses": {"roots": {"roots": []}},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2024-11-05",
+                    "io.modelcontextprotocol/clientCapabilities": {"sampling": {}},
+                    "io.modelcontextprotocol/logLevel": "info",
+                },
+            });
+            let cancellation = McpRequestCancellation::new();
+            let mut execution = client
+                .execute_task_core_for_proxy(
+                    &cx,
+                    &cancellation,
+                    parameters.clone(),
+                    metadata.client_info.as_ref().unwrap(),
+                    &capabilities,
+                )
+                .await
+                .unwrap();
+            let wire = receive(&cx, &mut peer, "tools/call", Some(2)).await;
+            let observed = wire.params.unwrap();
+            for member in ["name", "arguments", "requestState", "inputResponses"] {
+                assert_eq!(observed[member], parameters[member]);
+            }
+            let meta = &observed["_meta"];
+            assert_eq!(
+                meta["io.modelcontextprotocol/protocolVersion"],
+                "2026-07-28"
+            );
+            assert_eq!(
+                meta["io.modelcontextprotocol/clientInfo"]["name"],
+                "downstream-caller"
+            );
+            assert_eq!(
+                meta["io.modelcontextprotocol/clientCapabilities"]["roots"],
+                json!({})
+            );
+            assert!(
+                meta["io.modelcontextprotocol/clientCapabilities"]
+                    .get("sampling")
+                    .is_none()
+            );
+            assert_eq!(
+                meta["io.modelcontextprotocol/clientCapabilities"]["extensions"],
+                json!({(TASKS): {}})
+            );
+
+            peer.send_async(&cx, &response(2, task_receipt()))
+                .await
+                .unwrap();
+            client.drive_once(&cx, &cancellation).await.unwrap();
+            cancellation.cancel();
+            let Some(MemoryRequestEvent::Result(result)) = client
+                .next_event(&cx, &cancellation, &mut execution)
+                .await
+                .unwrap()
+            else {
+                panic!("an admitted creation receipt must survive waiter cancellation");
+            };
+            let CoreResult::Final(FinalCoreResult::ToolsCallTask { result }) = *result else {
+                panic!("the explicit gateway execution must admit Tasks");
+            };
+            assert_eq!(
+                result.task.base().task_id.as_str(),
+                "memory-created-after-input"
+            );
+            assert!(serde_json::to_string(&result).unwrap().contains("7.30e-2"));
+            assert_eq!(
+                serde_json::to_value(client.session.client_capabilities()).unwrap(),
+                configured
+            );
+
+            let live = McpRequestCancellation::new();
+            let mut ordinary = client
+                .execute_core_for_proxy(
+                    &cx,
+                    &live,
+                    "tools/call",
+                    json!({"name": "ordinary", "arguments": {}}),
+                    metadata.client_info.as_ref().unwrap(),
+                    &capabilities,
+                )
+                .await
+                .unwrap();
+            let ordinary_wire = receive(&cx, &mut peer, "tools/call", Some(3)).await;
+            assert!(ordinary_wire.params.unwrap()["_meta"]["io.modelcontextprotocol/clientCapabilities"].get("extensions").is_none());
+            peer.send_async(
+                &cx,
+                &response(3, json!({"resultType": "complete", "content": []})),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                client.next_event(&cx, &live, &mut ordinary).await.unwrap(),
+                Some(MemoryRequestEvent::Result(_))
+            ));
+            client.close(&cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_tasks_proxy_lifecycle_streams_logs_and_preserves_exact_results() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected(&cx).await;
+            let logged = Arc::new(AtomicUsize::new(0));
+            let peer_logged = Arc::clone(&logged);
+            let mut server = cx
+                .spawn(move |peer_cx| async move {
+                    for (index, method) in
+                        [TASK_GET, TASK_UPDATE, TASK_CANCEL].into_iter().enumerate()
+                    {
+                        let id = i64::try_from(index).unwrap() + 2;
+                        let request = receive(&peer_cx, &mut peer, method, Some(id)).await;
+                        let parameters = request.params.unwrap();
+                        assert_eq!(parameters["taskId"], "proxy-task");
+                        let meta = &parameters["_meta"];
+                        assert_eq!(
+                            meta["io.modelcontextprotocol/clientInfo"]["name"],
+                            "downstream-caller"
+                        );
+                        assert_eq!(
+                            meta["io.modelcontextprotocol/clientCapabilities"]["roots"],
+                            json!({})
+                        );
+                        assert_eq!(
+                            meta["io.modelcontextprotocol/clientCapabilities"]["extensions"],
+                            json!({(TASKS): {}})
+                        );
+                        assert_eq!(meta[fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY], "info");
+                        assert!(meta.get("io.modelcontextprotocol/subscriptionId").is_none());
+                        assert!(meta.get("com.example/unadmitted").is_none());
+                        if method == TASK_UPDATE {
+                            assert_eq!(
+                                parameters["inputResponses"],
+                                json!({"roots": {"roots": []}})
+                            );
+                        }
+                        peer.send_async(
+                            &peer_cx,
+                            &JsonRpcMessage::Request(JsonRpcRequest::notification(
+                                "notifications/message",
+                                Some(json!({"level": "info", "data": method})),
+                            )),
+                        )
+                        .await
+                        .unwrap();
+                        while peer_logged.load(Ordering::Acquire) <= index {
+                            asupersync::runtime::yield_now().await;
+                        }
+                        let mut result = if method == TASK_GET {
+                            serde_json::to_value(input_task()).unwrap()
+                        } else {
+                            json!({})
+                        };
+                        result["resultType"] = json!("complete");
+                        result["_meta"] = json!({"com.example/receipt": method});
+                        result["exact"] = Value::Number(serde_json::Number::from_string_unchecked(
+                            "7.30e-2".to_owned(),
+                        ));
+                        peer.send_async(&peer_cx, &response(id, result))
+                            .await
+                            .unwrap();
+                    }
+                    let request = receive(&peer_cx, &mut peer, TASK_GET, Some(5)).await;
+                    assert_tasks_metadata(&request);
+                    assert!(
+                        request.params.unwrap()["_meta"]
+                            .get(fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY)
+                            .is_none()
+                    );
+                    peer.send_async(&peer_cx, &response(5, snapshot("proxy-task")))
+                        .await
+                        .unwrap();
+                    peer
+                })
+                .unwrap();
+            let token = McpRequestCancellation::new();
+            let mut metadata = proxy_metadata();
+            metadata.additional_metadata.insert(
+                "io.modelcontextprotocol/subscriptionId".to_owned(),
+                json!(999),
+            );
+            metadata
+                .additional_metadata
+                .insert("com.example/unadmitted".to_owned(), json!(true));
+            let task_id = FinalTaskId::parse("proxy-task").unwrap();
+            let mut on_log = |message: FinalLogMessageParams| {
+                let index = logged.fetch_add(1, Ordering::AcqRel);
+                assert_eq!(
+                    message.data,
+                    json!([TASK_GET, TASK_UPDATE, TASK_CANCEL][index])
+                );
+            };
+            let read = client
+                .get_task_final_with_metadata(
+                    &cx,
+                    &token,
+                    task_id.clone(),
+                    metadata.clone(),
+                    &mut on_log,
+                )
+                .await
+                .unwrap();
+            let updated = client
+                .update_task_final_with_metadata(
+                    &cx,
+                    &token,
+                    &read.task,
+                    serde_json::from_value(json!({"roots": {"roots": []}})).unwrap(),
+                    metadata.clone(),
+                    &mut on_log,
+                )
+                .await
+                .unwrap();
+            let cancelled = client
+                .cancel_task_final_with_metadata(
+                    &cx,
+                    &token,
+                    task_id.clone(),
+                    metadata,
+                    &mut on_log,
+                )
+                .await
+                .unwrap();
+            for result in [
+                serde_json::to_string(&read).unwrap(),
+                serde_json::to_string(&updated).unwrap(),
+                serde_json::to_string(&cancelled).unwrap(),
+            ] {
+                assert!(result.contains("7.30e-2"));
+                assert!(result.contains("com.example/receipt"));
+            }
+            assert_eq!(logged.load(Ordering::Acquire), 3);
+            assert!(client.take_server_notifications().is_empty());
+            client.get_task_final(&cx, &token, task_id).await.unwrap();
+            let _peer = server.join(&cx).await.unwrap();
+            client.close(&cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_tasks_proxy_metadata_rejects_invalid_authority_before_publication() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected(&cx).await;
+            let task = input_task();
+            let token = McpRequestCancellation::new();
+            for defect in [
+                "version", "missing", "settings", "foreign", "progress", "log",
+            ] {
+                let mut metadata = proxy_metadata();
+                match defect {
+                    "version" => metadata.protocol_version = "2024-11-05".to_owned(),
+                    "missing" => metadata.client_capabilities.extensions = None,
+                    "settings" => {
+                        metadata
+                            .client_capabilities
+                            .extensions
+                            .as_mut()
+                            .unwrap()
+                            .insert(TASKS.to_owned(), json!({"unsupported": true}));
+                    }
+                    "foreign" => {
+                        metadata
+                            .client_capabilities
+                            .extensions
+                            .as_mut()
+                            .unwrap()
+                            .insert("com.example/unadmitted".to_owned(), json!({}));
+                    }
+                    "progress" => {
+                        metadata
+                            .additional_metadata
+                            .insert("progressToken".to_owned(), json!([]));
+                    }
+                    _ => {
+                        metadata.additional_metadata.insert(
+                            fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY.to_owned(),
+                            json!("verbose"),
+                        );
+                    }
+                }
+                assert_eq!(
+                    client
+                        .get_task_final_with_metadata(
+                            &cx,
+                            &token,
+                            task.base().task_id.clone(),
+                            metadata.clone(),
+                            &mut |_| {}
+                        )
+                        .await
+                        .unwrap_err()
+                        .code,
+                    McpErrorCode::InvalidParams,
+                    "{defect}"
+                );
+                assert_eq!(
+                    client
+                        .update_task_final_with_metadata(
+                            &cx,
+                            &token,
+                            &task,
+                            serde_json::from_value(json!({"roots": {"roots": []}})).unwrap(),
+                            metadata.clone(),
+                            &mut |_| {}
+                        )
+                        .await
+                        .unwrap_err()
+                        .code,
+                    McpErrorCode::InvalidParams,
+                    "{defect}"
+                );
+                assert_eq!(
+                    client
+                        .cancel_task_final_with_metadata(
+                            &cx,
+                            &token,
+                            task.base().task_id.clone(),
+                            metadata.clone(),
+                            &mut |_| {}
+                        )
+                        .await
+                        .unwrap_err()
+                        .code,
+                    McpErrorCode::InvalidParams,
+                    "{defect}"
+                );
+                let filter: fastmcp_protocol::SubscriptionFilter =
+                    serde_json::from_value(json!({"taskIds": ["proxy-task"]})).unwrap();
+                assert_eq!(
+                    client
+                        .subscribe_with_metadata(
+                            &cx,
+                            &token,
+                            filter,
+                            crate::SubscriptionTimeoutPolicy::default(),
+                            metadata
+                        )
+                        .await
+                        .unwrap_err()
+                        .code,
+                    McpErrorCode::InvalidParams,
+                    "{defect}"
+                );
+                assert_eq!(client.next_id, 2, "{defect}");
+                assert!(client.executor.pending_records().is_empty());
+            }
+            let mut ordinary = client
+                .execute_core(&cx, &token, "tools/list", json!({}))
+                .await
+                .unwrap();
+            receive(&cx, &mut peer, "tools/list", Some(2)).await;
+            peer.send_async(&cx, &response(2, tools())).await.unwrap();
+            assert!(matches!(
+                client.next_event(&cx, &token, &mut ordinary).await.unwrap(),
+                Some(MemoryRequestEvent::Result(_))
+            ));
+            client.close(&cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_tasks_proxy_update_rechecks_retention_after_capacity_wait() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected(&cx).await;
+            let token = McpRequestCancellation::new();
+            let mut sibling = client
+                .execute_core(&cx, &token, "tools/list", json!({}))
+                .await
+                .unwrap();
+            let expires = u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap()
+                + 150;
+            let task: FinalTask = serde_json::from_value(json!({
+                "taskId": "expiring-proxy-input", "status": "input_required",
+                "createdAt": "1970-01-01T00:00:00Z", "lastUpdatedAt": "1970-01-01T00:00:00Z",
+                "ttlMs": expires, "inputRequests": {"roots": {"method": "roots/list"}},
+            }))
+            .unwrap();
+            let mut on_log = |_| {};
+            let mut update = Box::pin(client.update_task_final_with_metadata(
+                &cx,
+                &token,
+                &task,
+                serde_json::from_value(json!({"roots": {"roots": []}})).unwrap(),
+                proxy_metadata(),
+                &mut on_log,
+            ));
+            assert!(
+                poll_fn(|context| Poll::Ready(update.as_mut().poll(context)))
+                    .await
+                    .is_pending()
+            );
+            asupersync::time::sleep(cx.now(), Duration::from_millis(200)).await;
+            receive(&cx, &mut peer, "tools/list", Some(2)).await;
+            assert_eq!(update.await.unwrap_err().code, McpErrorCode::InvalidRequest);
+            assert_eq!(client.next_id, 3);
+            peer.send_async(&cx, &response(2, tools())).await.unwrap();
+            assert!(matches!(
+                client.next_event(&cx, &token, &mut sibling).await.unwrap(),
+                Some(MemoryRequestEvent::Result(_))
+            ));
+            let mut next = client
+                .execute_core(&cx, &token, "tools/list", json!({}))
+                .await
+                .unwrap();
+            receive(&cx, &mut peer, "tools/list", Some(3)).await;
+            peer.send_async(&cx, &response(3, tools())).await.unwrap();
+            assert!(matches!(
+                client.next_event(&cx, &token, &mut next).await.unwrap(),
+                Some(MemoryRequestEvent::Result(_))
+            ));
+            client.close(&cx).unwrap();
+        });
     }
 
     #[test]
@@ -1203,14 +1841,13 @@ mod tests {
             for create_task in [false, true] {
                 let installed_calls = Arc::new(AtomicUsize::new(0));
                 let observed_installed = Arc::clone(&installed_calls);
-                let handlers = ReverseRequestHandlers::new().with_modern_roots_list(
-                    move |_, _, _| {
+                let handlers =
+                    ReverseRequestHandlers::new().with_modern_roots_list(move |_, _, _| {
                         observed_installed.fetch_add(1, Ordering::AcqRel);
                         Box::pin(async {
                             Ok(crate::FinalEmbeddedRootsListResult { roots: Vec::new() })
                         })
-                    },
-                );
+                    });
                 let (mut client, mut peer) = connected_with(
                     &cx,
                     MemoryClient::builder(info())
@@ -1271,13 +1908,7 @@ mod tests {
                             let mut value = task_receipt();
                             value["resultType"] = json!("complete");
                             value["content"] = json!([]);
-                            for key in [
-                                "taskId",
-                                "status",
-                                "createdAt",
-                                "lastUpdatedAt",
-                                "ttlMs",
-                            ] {
+                            for key in ["taskId", "status", "createdAt", "lastUpdatedAt", "ttlMs"] {
                                 value.as_object_mut().unwrap().remove(key);
                             }
                             value

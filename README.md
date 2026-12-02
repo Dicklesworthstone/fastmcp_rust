@@ -1371,8 +1371,19 @@ forwards tools, resources, resource templates, prompts, and completion,
 including exact results, `input_required` continuations, progress, and requested
 logs. Requests share one cancellation-aware receive owner; cancellation flushes
 the request's control within a bounded cleanup interval, and abandoning an
-active proxy future retires the connection. This adapter currently provides
-the modern core; Tasks, extension methods, and subscriptions are not relayed.
+active core or control future retires the connection. This adapter provides
+the modern core and, with `tasks`, the official Tasks relay. Select
+`MemoryClient::builder(client_info).with_tasks()` before discovery and configure
+a positive `ProxyTaskRetentionPolicy` on the proxy. Complete upstream Tasks
+discovery is required before the gateway advertises the extension. Task
+creation, get/update/cancel, resumed `input_required` calls, and status
+subscriptions retain the gateway's existing route, caller, and tool authority.
+Task listeners release the shared receive lock between bounded turns so a
+silent subscription cannot prevent a sibling update or cancellation. Dropping a
+listener queues only its own cancellation for the next receive turn; the
+gateway's async epilogue flushes it while preserving sibling listeners. Native
+cancellation cleanup also works with the `proxy-tasks` feature alone.
+Other extension methods and catalog subscriptions are not relayed.
 
 With `proxy` and `websocket-experimental` enabled, an idle modern WebSocket
 client can also become a proxy upstream:
