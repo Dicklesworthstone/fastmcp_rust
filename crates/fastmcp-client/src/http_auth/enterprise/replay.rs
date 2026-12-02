@@ -43,7 +43,7 @@ use fastmcp_core::runtime::{ProcessBoundToken, ProcessGenerationGuard};
 use fastmcp_protocol::jose::enterprise::{MAX_ENTERPRISE_CLOCK_SKEW, VerifiedOidcIdToken};
 
 use super::credentials::EnterpriseCredentialProvenance;
-use super::identity::EnterpriseIdentitySnapshotKey;
+use super::identity::{EnterpriseIdentitySnapshotKey, profile_digest};
 use super::oidc::{OidcAuthorizationCodeAssertionEvidence, OidcCodeFlowError};
 use super::policy::EnterpriseProfile;
 use super::response::EnterpriseIdentityAssertion;
@@ -58,7 +58,6 @@ pub use fastmcp_core::restore as restore_authority;
 pub const MAX_ASSERTION_RESERVATION_DURATION: Duration = Duration::from_secs(30);
 /// Includes calls awaiting the MAC provider, authority, or atomic store.
 pub const MAX_PENDING_ASSERTION_RESERVATIONS: usize = 64;
-const MAX_PROFILE_BINDING_BYTES: usize = 128 * 1024;
 const MAX_RECORD_BYTES: usize = 8 * 1024;
 const MAX_STORE_ID_BYTES: usize = 256;
 const MAX_STORE_ADAPTER_BYTES: usize = 128;
@@ -424,6 +423,12 @@ impl IdentityAssertionReplay {
         if self.restore.is_quarantined() {
             return Err(IdentityAssertionReplayError::RestoreUnavailable);
         }
+        // A reservation is irreversible. Refuse a stale or substituted profile
+        // before deriving aliases or touching the durable use store, rather
+        // than burning the assertion and discovering the mismatch at exchange.
+        if !assertion.matches_profile(profile) {
+            return Err(IdentityAssertionReplayError::InvalidAssertion);
+        }
         assertion.check_assertion_binding()
             .map_err(|_| IdentityAssertionReplayError::InvalidAssertion)?;
         let origin = assertion.authorization_code_guard();
@@ -610,7 +615,10 @@ impl ReservedIdentityAssertion {
             authorization_code_evidence: self.assertion.take_authorization_code_evidence(),
         };
         guard.check()?;
-        if self.evidence.profile_digest != profile_digest(profile)? {
+        if self.evidence.profile_digest
+            != profile_digest(profile)
+                .map_err(|_| IdentityAssertionReplayError::InvalidConfiguration)?
+        {
             return Err(IdentityAssertionReplayError::InvalidAssertion);
         }
         Ok((self.assertion, guard))
@@ -719,52 +727,11 @@ fn evidence(
         idp_registration_generation: profile.idp_registration_generation(),
         policy_generation: profile.policy_generation(),
         oidc_key_generation: profile.oidc_key_generation(),
-        profile_digest: profile_digest(profile)?,
+        profile_digest: profile_digest(profile)
+            .map_err(|_| IdentityAssertionReplayError::InvalidConfiguration)?,
         assertion_expires_at: identity.expires_at(),
         retain_until,
     })
-}
-
-fn profile_digest(
-    profile: &EnterpriseProfile,
-) -> Result<Sha256Digest, IdentityAssertionReplayError> {
-    let mut bytes = b"FMCPIAPF\x01".to_vec();
-    for field in [
-        profile.idp_issuer(),
-        profile.idp_token_endpoint(),
-        profile.idp_authorization_endpoint(),
-        profile.idp_client_id(),
-        profile.idp_authentication().as_str(),
-        profile.resource_as_issuer(),
-        profile.resource_as_token_endpoint(),
-        profile.resource_as_client_id(),
-        profile.resource_as_authentication().as_str(),
-        profile.resource().as_str(),
-        profile.oidc_jwks_uri(),
-        profile.id_jag_jwks_uri(),
-    ] {
-        put_field(&mut bytes, field.as_bytes(), MAX_PROFILE_BINDING_BYTES)?;
-    }
-    bytes.extend_from_slice(&(profile.requested_scopes().as_slice().len() as u32).to_be_bytes());
-    for scope in profile.requested_scopes().as_slice() {
-        put_field(&mut bytes, scope.as_bytes(), MAX_PROFILE_BINDING_BYTES)?;
-    }
-    for generation in [
-        profile.oidc_key_generation(),
-        profile.id_jag_key_generation(),
-        profile.id_jag_policy_generation(),
-        profile.policy_generation(),
-        profile.idp_metadata_generation(),
-        profile.resource_as_metadata_generation(),
-        profile.idp_registration_generation(),
-        profile.resource_as_registration_generation(),
-        profile.aggregate_registration_generation(),
-    ] {
-        bytes.extend_from_slice(&generation.to_be_bytes());
-    }
-    bytes.push(u8::from(profile.permits_oidc_openid()));
-    sha256_bounded(&bytes, MAX_PROFILE_BINDING_BYTES)
-        .map_err(|_| IdentityAssertionReplayError::InvalidConfiguration)
 }
 
 fn record_digest(

@@ -283,6 +283,13 @@ impl EnterpriseIdentityAssertion {
         &self.identity
     }
 
+    /// Replay admission must retain the complete profile that admitted this
+    /// assertion. Equal issuer/client/key facts do not authorize a different
+    /// deployment, registration, document set or scope allowance.
+    pub(super) fn matches_profile(&self, profile: &EnterpriseProfile) -> bool {
+        self.profile == *profile
+    }
+
     /// Present only after the native protected browser/code/credential path.
     /// Local semantic admission and local confidential codecs cannot mint it.
     pub fn authorization_code_evidence(&self) -> Option<&OidcAuthorizationCodeAssertionEvidence> {
