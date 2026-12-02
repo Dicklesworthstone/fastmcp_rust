@@ -215,6 +215,9 @@ fn protocol_authentication_cancellation_and_redirect_errors_are_not_recovery_sig
         OAuthSessionError::Http(ModernHttpExecutorError::ResponseBodyReadFailed)
     )));
     assert!(recoverable_transport_failure(&ManagedCoreError::Session(
+        OAuthSessionError::Http(ModernHttpExecutorError::ResponseBodyInterrupted)
+    )));
+    assert!(recoverable_transport_failure(&ManagedCoreError::Session(
         OAuthSessionError::Http(ModernHttpExecutorError::Transport(ClientError::HttpError(
             HttpError::Io(std::io::ErrorKind::UnexpectedEof.into())
         )))

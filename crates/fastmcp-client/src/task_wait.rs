@@ -224,6 +224,9 @@ impl FinalTaskDrivePolicy {
     /// five seconds, never shortening the latest server polling minimum. The
     /// original deadline, retention and cancellation continue to apply.
     ///
+    /// Confirmed interruptions of collected JSON bodies can also be recovered;
+    /// partial bytes are discarded. Malformed or ambiguous framing and HTTP
+    /// refusals remain terminal, even when the refusal body is interrupted.
     /// HTTP status, TLS, authentication and protocol errors are not retried.
     /// Opening or reopening a subscription, invoking a Host callback, submitting
     /// input and requesting cancellation are never replayed. After a read
@@ -3082,13 +3085,18 @@ pub(crate) fn transient_http_poll_error(error: &HttpClientError) -> bool {
     use std::io::ErrorKind;
 
     let HttpClientError::Connection(ClientHttpConnectionError::Modern(
-        ModernHttpClientError::Executor(
-            ModernHttpExecutorError::Transport(cause)
-            | ModernHttpExecutorError::DispatchUncertain(cause),
-        ),
+        ModernHttpClientError::Executor(error),
     )) = error
     else {
         return false;
+    };
+    let cause = match error {
+        ModernHttpExecutorError::ResponseBodyInterrupted => return true,
+        ModernHttpExecutorError::Transport(cause)
+        | ModernHttpExecutorError::DispatchUncertain(cause) => cause,
+        // In particular, ResponseBodyReadFailed still includes malformed or
+        // ambiguous chunk framing and cannot authorize another read.
+        _ => return false,
     };
     match cause {
         ClientError::ConnectError(e)

@@ -2166,8 +2166,13 @@ the original deadline and retention limit, respect the latest server polling
 minimum, and back off from 100 ms to at most five seconds. A successful read
 resets the backoff but does not replenish the invocation's retry allowance.
 The driver must reconcile with a successful read before answering new input.
-HTTP status, TLS, authentication, and protocol errors remain terminal errors;
-callbacks, input updates, and remote cancellation are never retried.
+The same read recovery handles confirmed interruptions while collecting a
+finite JSON response, including a connection closing before its declared
+`Content-Length`. Partial response bytes are discarded. Malformed or ambiguous
+framing remains terminal, and a truncated error body preserves an already
+admitted HTTP refusal. HTTP status, TLS, authentication, and protocol errors
+remain terminal errors; callbacks, input updates, and remote cancellation are
+never retried. Incremental SSE keeps its existing watch recovery behavior.
 
 Keep the same driver when continuing a Task. Its lifetime input ledger prevents
 an already answered input key from invoking a callback again, including after

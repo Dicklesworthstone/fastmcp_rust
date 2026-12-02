@@ -1727,9 +1727,9 @@ async fn negative_04_compressed_response(cx: &Cx) {
     assert!(
         matches!(
             refusal,
-            ModernHttpExecutorError::ResponseBodyReadFailed | ModernHttpExecutorError::Transport(_)
+            ModernHttpExecutorError::ResponseBodyInterrupted
         ),
-        "a truncated body must reach a typed body-read failure, saw {refusal:?}"
+        "a truncated fixed-length body must retain its confirmed interruption, saw {refusal:?}"
     );
     // Unchanged state: the same lane still delivers a complete body verbatim
     // after the truncated one failed, so the refusal closed only its own

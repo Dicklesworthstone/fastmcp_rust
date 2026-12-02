@@ -491,6 +491,7 @@ pub(crate) fn recovery_http_interruption(error: &ModernHttpExecutorError) -> boo
     matches!(
         error,
         ModernHttpExecutorError::ResponseBodyReadFailed
+            | ModernHttpExecutorError::ResponseBodyInterrupted
             | ModernHttpExecutorError::Transport(
                 ClientError::Io(_) | ClientError::HttpError(HttpError::Io(_))
             )

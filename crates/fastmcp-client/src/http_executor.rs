@@ -1203,7 +1203,8 @@ pub struct ModernHttpBody {
     inner: Option<ClientIncomingBody<ModernHttpIo>>,
     deadline: HttpResponseDeadline,
     // The public body error deliberately elides HTTP decoder details. Retain
-    // just the disposition needed by a caller-owned, read-only Task watch.
+    // just the disposition needed by read-only Task observation and finite
+    // collectors, without turning ambiguous framing errors into retry advice.
     interrupted: bool,
 }
 
@@ -1535,6 +1536,9 @@ impl ModernHttpResponseStream {
     /// Cancellation wins while the native body is pending: dropping the
     /// response stream then closes the request-owned body instead of waiting
     /// for a peer frame or cancelling sibling HTTP requests.
+    /// A confirmed early EOF or connection interruption is reported separately
+    /// from malformed or ambiguous HTTP framing. Neither outcome returns
+    /// partially collected bytes or authorizes replay of the original request.
     pub async fn read_to_end_with_cancellation(
         self,
         cx: &Cx,
@@ -1573,7 +1577,15 @@ impl ModernHttpResponseStream {
             let Some(frame) = frame else {
                 break;
             };
-            let Some(mut data) = frame?.into_data() else {
+            let frame = match frame {
+                Err(ModernHttpExecutorError::ResponseBodyReadFailed)
+                    if response.body.interrupted =>
+                {
+                    return Err(ModernHttpExecutorError::ResponseBodyInterrupted);
+                }
+                other => other?,
+            };
+            let Some(mut data) = frame.into_data() else {
                 continue;
             };
 
@@ -2844,6 +2856,7 @@ fn modern_http_execution_error_reason(
         }
         ModernHttpExecutorError::Transport(_)
         | ModernHttpExecutorError::DispatchUncertain(_)
+        | ModernHttpExecutorError::ResponseBodyInterrupted
         | ModernHttpExecutorError::ResponseBodyReadFailed => {
             ExecutionTerminalReason::ConnectionLost
         }
@@ -4890,6 +4903,10 @@ pub enum ModernHttpExecutorError {
     },
     /// The native response body could not be decoded while being consumed.
     ResponseBodyReadFailed,
+    /// A finite native response body ended early or lost its connection after
+    /// the head was admitted. Partial bytes are discarded. This classification
+    /// alone never authorizes replay of a request that may have had effects.
+    ResponseBodyInterrupted,
     /// A peer reflected the request's bearer credential into a JSON-RPC error.
     /// The error payload is withheld so diagnostics cannot reproduce the token.
     CredentialInPeerError,
@@ -4972,6 +4989,9 @@ impl fmt::Display for ModernHttpExecutorError {
             }
             Self::ResponseBodyReadFailed => {
                 formatter.write_str("modern MCP response body could not be read")
+            }
+            Self::ResponseBodyInterrupted => {
+                formatter.write_str("modern MCP response body was interrupted")
             }
             Self::CredentialInPeerError => formatter
                 .write_str("modern MCP peer error disclosed a bearer credential; payload withheld"),
@@ -9408,7 +9428,21 @@ async fn read_typed_http_jsonrpc_response(
     let body = response
         .read_to_end(cx, maximum_response_bytes)
         .await
-        .map_err(ModernHttpClientError::Executor)?;
+        .map_err(|error| {
+            // The admitted refusal remains authoritative even when its JSON
+            // error payload ends early. A lost error body cannot authorize
+            // another observation request.
+            if matches!(&error, ModernHttpExecutorError::ResponseBodyInterrupted)
+                && metadata.kind() == ModernHttpResponseKind::HttpFailure
+            {
+                ModernHttpClientError::UnexpectedHttpResponse {
+                    status: metadata.status(),
+                    kind: metadata.kind(),
+                }
+            } else {
+                ModernHttpClientError::Executor(error)
+            }
+        })?;
     admit_typed_http_jsonrpc_response(&metadata, &body, expected_id, maximum_response_bytes)
         .map_err(|error| typed_http_response_error(error, task_method))
 }

@@ -493,7 +493,7 @@ impl ClientCredentialsTaskCall {
                             let frame = stream
                                 .next_event(cx)
                                 .await
-                                .map_err(|error| json_body_error(&self.decoder, error))?
+                                .map_err(|error| sse_body_error(&self.decoder, error))?
                                 .ok_or(ManagedTasksError::MissingTerminal)?;
                             let event = decode_record(
                                 &self.decoder,
@@ -535,11 +535,24 @@ impl ClientCredentialsTaskCall {
 
 fn json_body_error(decoder: &Decoder, error: ModernHttpExecutorError) -> ManagedTasksError {
     // The response head has already been admitted. This is the native body's
-    // read/framing failure, not a JSON validation failure or an authorization
-    // refusal. Preserve it only for a read-only Get. Updates, cancellation and
-    // task-creating calls must not acquire retry authority from a lost reply.
+    // confirmed interruption, not ambiguous framing, JSON validation or an
+    // authorization refusal. Preserve it only for a read-only Get. Updates,
+    // cancellation and task-creating calls must not acquire retry authority
+    // from a lost reply.
     // Limits, timeouts, credential reflection and opaque transport errors keep
     // their existing terminal classification; do not expand this to all errors.
+    if matches!(decoder, Decoder::Get(_))
+        && matches!(error, ModernHttpExecutorError::ResponseBodyInterrupted)
+    {
+        ManagedTasksError::MissingTerminal
+    } else {
+        ManagedTasksError::InvalidResponse
+    }
+}
+
+fn sse_body_error(decoder: &Decoder, error: ModernHttpExecutorError) -> ManagedTasksError {
+    // Incremental SSE keeps its established interruption classification.
+    // The new finite JSON distinction must not alter that separate lane.
     if matches!(decoder, Decoder::Get(_))
         && matches!(error, ModernHttpExecutorError::ResponseBodyReadFailed)
     {
@@ -1387,7 +1400,7 @@ mod tests {
         assert!(matches!(
             json_body_error(
                 &Decoder::Get(id()),
-                ModernHttpExecutorError::ResponseBodyReadFailed
+                ModernHttpExecutorError::ResponseBodyInterrupted
             ),
             ManagedTasksError::MissingTerminal
         ));
@@ -1397,11 +1410,12 @@ mod tests {
         });
         for decoder in [&Decoder::Update, &Decoder::Cancel, &tool.decoder] {
             assert!(matches!(
-                json_body_error(decoder, ModernHttpExecutorError::ResponseBodyReadFailed),
+                json_body_error(decoder, ModernHttpExecutorError::ResponseBodyInterrupted),
                 ManagedTasksError::InvalidResponse
             ));
         }
         for error in [
+            ModernHttpExecutorError::ResponseBodyReadFailed,
             ModernHttpExecutorError::Cancelled,
             ModernHttpExecutorError::InvalidTimeoutPolicy,
             ModernHttpExecutorError::ResponseBodyTooLarge { maximum_bytes: 1 },
@@ -1411,6 +1425,27 @@ mod tests {
         ] {
             assert!(matches!(
                 json_body_error(&Decoder::Get(id()), error),
+                ManagedTasksError::InvalidResponse
+            ));
+        }
+    }
+
+    #[test]
+    fn incremental_sse_keeps_existing_observation_interruption() {
+        assert!(matches!(
+            sse_body_error(
+                &Decoder::Get(id()),
+                ModernHttpExecutorError::ResponseBodyReadFailed,
+            ),
+            ManagedTasksError::MissingTerminal
+        ));
+        let tool = prepared(ManagedTaskRequest::CallTool {
+            name: "effect".to_owned(),
+            arguments: None,
+        });
+        for decoder in [&Decoder::Update, &Decoder::Cancel, &tool.decoder] {
+            assert!(matches!(
+                sse_body_error(decoder, ModernHttpExecutorError::ResponseBodyReadFailed),
                 ManagedTasksError::InvalidResponse
             ));
         }

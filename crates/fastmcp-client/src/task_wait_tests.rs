@@ -870,8 +870,16 @@ mod memory {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BodyFailure {
+    Truncated,
+    MalformedChunk,
+    TruncatedHttpFailure(u16),
+}
+
 struct Reply {
     task: Option<Value>,
+    body_failure: Option<BodyFailure>,
     minimum_delay: Duration,
     hold: Duration,
     cancel: Option<McpRequestCancellation>,
@@ -881,6 +889,7 @@ impl Reply {
     fn disconnect(minimum_ms: u64) -> Self {
         Self {
             task: None,
+            body_failure: None,
             minimum_delay: Duration::from_millis(minimum_ms),
             hold: Duration::ZERO,
             cancel: None,
@@ -890,6 +899,17 @@ impl Reply {
     fn new(task: Value, minimum_ms: u64) -> Self {
         Self {
             task: Some(task),
+            body_failure: None,
+            minimum_delay: Duration::from_millis(minimum_ms),
+            hold: Duration::ZERO,
+            cancel: None,
+        }
+    }
+
+    fn body_failure(failure: BodyFailure, minimum_ms: u64) -> Self {
+        Self {
+            task: None,
+            body_failure: Some(failure),
             minimum_delay: Duration::from_millis(minimum_ms),
             hold: Duration::ZERO,
             cancel: None,
@@ -1080,6 +1100,47 @@ fn peer(initial: Value, replies: Vec<Reply>) -> (String, JoinHandle<Vec<Duration
                 if reply.hold.is_zero() {
                     result.unwrap();
                 }
+            }
+            if let Some(failure) = reply.body_failure {
+                let body = serde_json::to_vec(&match failure {
+                    BodyFailure::TruncatedHttpFailure(_) => json!({
+                        "jsonrpc": "2.0",
+                        "id": 3 + index as u64,
+                        "error": {"code": -32600, "message": "refused"}
+                    }),
+                    _ => response(3 + index as u64, task("completed", None)),
+                })
+                .unwrap();
+                let partial = &body[..body.len() - 1];
+                match failure {
+                    BodyFailure::Truncated => {
+                        write!(
+                            poll,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                        ).unwrap();
+                        poll.write_all(partial).unwrap();
+                    }
+                    BodyFailure::MalformedChunk => {
+                        write!(
+                            poll,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                            partial.len(),
+                        ).unwrap();
+                        poll.write_all(partial).unwrap();
+                        poll.write_all(b"\r\nnot-hex\r\n").unwrap();
+                    }
+                    BodyFailure::TruncatedHttpFailure(status) => {
+                        write!(
+                            poll,
+                            "HTTP/1.1 {status} Task refusal\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                        )
+                        .unwrap();
+                        poll.write_all(partial).unwrap();
+                    }
+                }
+                poll.flush().unwrap();
             }
             sent = Instant::now();
         }
@@ -1328,6 +1389,86 @@ fn run_http_driver_reads(
 }
 
 #[test]
+fn public_http_task_read_recovery_preserves_http_failure_after_body_interruption() {
+    use crate::http_executor::{
+        ClientHttpConnectionError, ModernHttpClientError, ModernHttpResponseKind,
+    };
+
+    for status in [400, 404] {
+        for automatic_driver in [false, true] {
+            let (target, peer) = peer(
+                task("working", Some(120)),
+                vec![Reply::body_failure(
+                    BodyFailure::TruncatedHttpFailure(status),
+                    120,
+                )],
+            );
+            RuntimeBuilder::current_thread()
+                .with_reactor(create_reactor().unwrap())
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let cx = Cx::current().unwrap();
+                    let mut client = HttpClient::connect(
+                        &cx,
+                        plan(&target),
+                        ClientInfo {
+                            name: "task-body-refusal".to_owned(),
+                            version: "1".to_owned(),
+                        },
+                        ClientCapabilities::default(),
+                    )
+                    .await
+                    .unwrap();
+                    let mut handle = client
+                        .attach_final_task(&cx, FinalTaskId::parse("wait-task").unwrap())
+                        .await
+                        .unwrap();
+                    let before = serde_json::to_vec(handle.task()).unwrap();
+                    let cancellation = McpRequestCancellation::new();
+                    let (outcome, retained) = if automatic_driver {
+                        let mut driver = handle.into_driver(
+                            FinalTaskDrivePolicy::new(policy(5000, 3, 1), 1, 4, 4096, 8192)
+                                .unwrap()
+                                .with_http_poll_recovery(2),
+                        );
+                        let outcome = driver.drive(&cx, &mut client, &cancellation).await;
+                        (outcome, driver.task().clone())
+                    } else {
+                        let outcome = handle
+                            .wait_with_http_recovery(
+                                &cx,
+                                &mut client,
+                                &cancellation,
+                                policy(5000, 3, 1),
+                                2,
+                            )
+                            .await;
+                        (outcome, handle.task().clone())
+                    };
+                    let error = outcome.expect_err("an HTTP refusal cannot authorize another read");
+                    assert!(matches!(
+                        &error,
+                        HttpClientError::Connection(ClientHttpConnectionError::Modern(
+                            ModernHttpClientError::UnexpectedHttpResponse {
+                                status: actual,
+                                kind: ModernHttpResponseKind::HttpFailure,
+                            }
+                        )) if *actual == status
+                    ));
+                    assert!(!transient_http_poll_error(&error));
+                    assert_eq!(serde_json::to_vec(&retained).unwrap(), before);
+                    assert!(cx.checkpoint().is_ok());
+                    // The peer requires this sibling immediately after the
+                    // one failed read, even with recovery allowance left.
+                    client.list_tools(&cx, None).await.unwrap();
+                });
+            peer.join().unwrap();
+        }
+    }
+}
+
+#[test]
 fn public_http_task_driver_recovers_transient_reads_and_retains_terminal_data() {
     for (status, outcome) in [
         ("completed", FinalTaskWaitOutcome::Completed),
@@ -1395,6 +1536,56 @@ fn public_http_task_driver_recovery_rejects_protocol_and_identity_errors() {
             serde_json::to_vec(&retained).unwrap(),
             serde_json::to_vec(&snapshot(&task("working", Some(120)))).unwrap(),
             "an invalid peer snapshot cannot replace retained state or authorize a retry",
+        );
+    }
+}
+
+fn run_http_task_body_failure(failure: BodyFailure, automatic_driver: bool) -> FinalTask {
+    let recoverable = matches!(failure, BodyFailure::Truncated);
+    let mut replies = vec![Reply::body_failure(failure, 120)];
+    if recoverable {
+        replies.push(Reply::new(task("completed", None), 120));
+    }
+    let expected = if recoverable {
+        Ok(FinalTaskWaitOutcome::Completed)
+    } else {
+        Err(())
+    };
+    if automatic_driver {
+        run_http_driver_reads(replies, policy(5000, 3, 1), 2, expected)
+    } else {
+        run_http_wait(
+            task("working", Some(120)),
+            replies,
+            policy(5000, 3, 1),
+            McpRequestCancellation::new(),
+            None,
+            Some(2),
+            expected,
+        ).0
+    }
+}
+
+#[test]
+fn public_http_task_read_recovery_handles_confirmed_mid_body_disconnects() {
+    for automatic_driver in [false, true] {
+        let retained = run_http_task_body_failure(BodyFailure::Truncated, automatic_driver);
+        assert_eq!(
+            serde_json::to_vec(&retained).unwrap(),
+            serde_json::to_vec(&snapshot(&task("completed", None))).unwrap(),
+            "the recovered complete result must replace only the prior intact snapshot",
+        );
+    }
+}
+
+#[test]
+fn public_http_task_read_recovery_does_not_retry_malformed_chunk_bodies() {
+    for automatic_driver in [false, true] {
+        let retained = run_http_task_body_failure(BodyFailure::MalformedChunk, automatic_driver);
+        assert_eq!(
+            serde_json::to_vec(&retained).unwrap(),
+            serde_json::to_vec(&snapshot(&task("working", Some(120)))).unwrap(),
+            "framing errors must preserve the last snapshot and stop before another read",
         );
     }
 }
