@@ -58,6 +58,34 @@ use crate::{
     transport_error_to_mcp,
 };
 
+/// Admission retained while a native asynchronous writer publishes one frame.
+/// The prepared request owns its correlation slot, but its response clocks do
+/// not start until the writer reports a complete, flushed frame.
+pub(crate) enum ExternalExecutionPolicy {
+    Request(RequestTimeoutPolicy),
+    Extension(RequestTimeoutPolicy, ClientExtensionResultAdmission),
+    Subscription(SubscriptionTimeoutPolicy),
+}
+
+/// Exact queue ownership retained across a native asynchronous control write.
+pub(crate) enum PreparedExternalControl {
+    Cancellation {
+        request_id: RequestId,
+        generation: u64,
+        message: JsonRpcMessage,
+    },
+    Rejection(Arc<JsonRpcMessage>),
+}
+
+impl PreparedExternalControl {
+    pub(crate) fn message(&self) -> &JsonRpcMessage {
+        match self {
+            Self::Cancellation { message, .. } => message,
+            Self::Rejection(message) => message.as_ref(),
+        }
+    }
+}
+
 /// Bounded compatibility diagnostic for a peer's final cache TTL.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FinalCacheTtlDiagnostic {
@@ -1428,7 +1456,7 @@ struct ExecutorState<T> {
     deferred_cancellations: VecDeque<PendingCancellationControl>,
     // Opposite-direction request IDs do not own a client execution. Keep
     // their external-driver responses separate from cancellation receipts.
-    deferred_rejections: VecDeque<JsonRpcMessage>,
+    deferred_rejections: VecDeque<Arc<JsonRpcMessage>>,
     #[cfg(feature = "tasks")]
     task_subscriptions: HashMap<(RequestId, u64), TaskSubscription>,
     #[cfg(feature = "tasks")]
@@ -1575,7 +1603,7 @@ impl<T> ExecutorState<T> {
             self.fail_all(error.clone(), ExecutionTerminalReason::ConnectionLost);
             return Err(error);
         }
-        self.deferred_rejections.push_back(rejection);
+        self.deferred_rejections.push_back(Arc::new(rejection));
         Ok(())
     }
 
@@ -1997,6 +2025,202 @@ where
             None,
             |_, _, message| commit(message).map_err(TransportSendError::Uncertain),
         )
+    }
+
+    /// Reserves an external request before its asynchronous frame write.
+    ///
+    /// `stage` stores exactly one bounded message in the connection-owned
+    /// writer. It is not publication. The driver must call
+    /// `confirm_external_commit` after a successful flush. An abandoned
+    /// uncommitted owner releases its slot without emitting cancellation;
+    /// abandoning a partial write must additionally fail the connection.
+    pub(crate) fn prepare_external(
+        &self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        request: Request,
+        policy: ExternalExecutionPolicy,
+        stage: impl FnOnce(&JsonRpcMessage) -> Result<(), TransportError>,
+    ) -> McpResult<Option<RequestExecution<T>>> {
+        if !self.state.borrow().external_writes {
+            return Err(McpError::invalid_request(
+                "Executor does not own external writes",
+            ));
+        }
+        let (timeout_policy, admission) = match policy {
+            ExternalExecutionPolicy::Request(policy) => {
+                policy.validate()?;
+                (ExecutionTimeoutPolicy::Request(policy), None)
+            }
+            ExternalExecutionPolicy::Extension(policy, admission) => {
+                policy.validate()?;
+                admission.validate_request(self.protocol_era(), &request.method)?;
+                (ExecutionTimeoutPolicy::Request(policy), Some(admission))
+            }
+            ExternalExecutionPolicy::Subscription(policy) => {
+                policy.validate()?;
+                if self.protocol_era() != ProtocolEra::Modern2026
+                    || request.method != SUBSCRIPTIONS_LISTEN
+                {
+                    return Err(McpError::invalid_params(
+                        "External subscription execution requires modern subscriptions/listen",
+                    ));
+                }
+                CoreRequest::decode(
+                    ProtocolEra::Modern2026,
+                    &request.method,
+                    request.params.as_ref(),
+                )
+                .map_err(|_| McpError::invalid_params("Invalid modern subscription request"))?;
+                (
+                    ExecutionTimeoutPolicy::Subscription {
+                        policy,
+                        retained_absolute_deadline: None,
+                    },
+                    None,
+                )
+            }
+        };
+        self.execute_with_commit_mode(
+            cx,
+            request,
+            timeout_policy,
+            Some(cancellation.clone()),
+            admission,
+            false,
+            |_, _, message| stage(message).map_err(TransportSendError::Uncertain),
+        )
+    }
+
+    /// Arms the reserved request's clocks at the actual frame commitment.
+    /// A response already received while flushing remains the first terminal.
+    pub(crate) fn confirm_external_commit(
+        &self,
+        execution: &mut RequestExecution<T>,
+    ) -> McpResult<()> {
+        execution.ensure_owner(&self.state)?;
+        let key = execution.request_id.correlation_key().map_err(|_| {
+            McpError::invalid_params("External commitment requires a valid request ID")
+        })?;
+        let mut state = self.state.borrow_mut();
+        if let Some(error) = &state.terminal_error {
+            return Err(error.clone());
+        }
+        let Some(pending) = state.pending.get_mut(&key) else {
+            // Ingress stays live during a backpressured flush. A peer can
+            // finish its response after seeing the complete line but before
+            // the local writer's flush future completes.
+            return Ok(());
+        };
+        if pending.record.execution_generation != execution.generation
+            || pending.record.send_committed
+        {
+            return Err(McpError::invalid_request(
+                "External request frame was already committed",
+            ));
+        }
+        let committed_at = Instant::now();
+        let absolute = committed_at
+            .checked_add(pending.timeout_policy.absolute_timeout())
+            .ok_or_else(|| {
+                McpError::internal_error("Client absolute deadline exceeds clock range")
+            })?;
+        pending.record.absolute_deadline = pending
+            .timeout_policy
+            .retained_absolute_deadline()
+            .map_or(absolute, |retained| absolute.min(retained));
+        pending.record.idle_deadline = committed_at
+            .checked_add(pending.timeout_policy.idle_timeout())
+            .ok_or_else(|| McpError::internal_error("Client idle deadline exceeds clock range"))?
+            .min(pending.record.absolute_deadline);
+        pending.record.send_committed = true;
+        #[cfg(unix)]
+        if matches!(
+            pending.timeout_policy,
+            ExecutionTimeoutPolicy::Subscription { .. }
+        ) {
+            execution.subscription_lifetime = Some(Arc::new(SubscriptionLifetime {
+                caller: pending.caller.clone(),
+                request_cancellation: pending.request_cancellation.clone(),
+                absolute_deadline: pending.record.absolute_deadline,
+            }));
+        }
+        Ok(())
+    }
+
+    /// Clones the bounded front control without claiming a successful write.
+    /// Only a completed frame may consume it via `commit_external_control`.
+    pub(crate) fn next_external_control(&self) -> McpResult<Option<PreparedExternalControl>> {
+        let state = self.state.borrow();
+        if !state.external_writes {
+            return Err(McpError::invalid_request(
+                "Executor does not own external writes",
+            ));
+        }
+        if let Some(error) = &state.terminal_error {
+            return Err(error.clone());
+        }
+        Ok(state
+            .deferred_cancellations
+            .front()
+            .map(|control| PreparedExternalControl::Cancellation {
+                request_id: control.request_id.clone(),
+                generation: control.generation,
+                message: control.message.clone(),
+            })
+            .or_else(|| {
+                state
+                    .deferred_rejections
+                    .front()
+                    .cloned()
+                    .map(PreparedExternalControl::Rejection)
+            }))
+    }
+
+    /// Confirms the exact queue entry written before another ingress turn
+    /// could add higher-priority work to the other control queue.
+    pub(crate) fn confirm_external_control(
+        &self,
+        control: PreparedExternalControl,
+    ) -> McpResult<()> {
+        let mut state = self.state.borrow_mut();
+        if let Some(error) = &state.terminal_error {
+            return Err(error.clone());
+        }
+        match control {
+            PreparedExternalControl::Cancellation {
+                request_id,
+                generation,
+                ..
+            } => {
+                let exact = state.deferred_cancellations.front().is_some_and(|front| {
+                    front.request_id == request_id && front.generation == generation
+                });
+                if !exact {
+                    return Err(McpError::internal_error(
+                        "Native control lost its cancellation owner",
+                    ));
+                }
+                state.deferred_cancellations.pop_front();
+                if let Some(record) = state.terminal_records.get_mut(&(request_id, generation)) {
+                    record.cancellation_transport_attempts =
+                        record.cancellation_transport_attempts.saturating_add(1);
+                }
+            }
+            PreparedExternalControl::Rejection(message) => {
+                if !state
+                    .deferred_rejections
+                    .front()
+                    .is_some_and(|front| Arc::ptr_eq(front, &message))
+                {
+                    return Err(McpError::internal_error(
+                        "Native control lost its rejection owner",
+                    ));
+                }
+                state.deferred_rejections.pop_front();
+            }
+        }
+        Ok(())
     }
 
     /// Publishes one already-admitted modern notification without allocating a
@@ -2444,6 +2668,27 @@ where
         extension_result: Option<ClientExtensionResultAdmission>,
         commit: impl FnOnce(&mut T, &Cx, &JsonRpcMessage) -> Result<(), TransportSendError>,
     ) -> McpResult<Option<RequestExecution<T>>> {
+        self.execute_with_commit_mode(
+            cx,
+            request,
+            timeout_policy,
+            request_cancellation,
+            extension_result,
+            true,
+            commit,
+        )
+    }
+
+    fn execute_with_commit_mode(
+        &self,
+        cx: &Cx,
+        request: Request,
+        timeout_policy: ExecutionTimeoutPolicy,
+        request_cancellation: Option<McpRequestCancellation>,
+        extension_result: Option<ClientExtensionResultAdmission>,
+        send_committed: bool,
+        commit: impl FnOnce(&mut T, &Cx, &JsonRpcMessage) -> Result<(), TransportSendError>,
+    ) -> McpResult<Option<RequestExecution<T>>> {
         timeout_policy.check_retained_lifetime()?;
         let turn = ExecutionTurn::new(cx);
         let cx = &turn;
@@ -2574,8 +2819,9 @@ where
             .map_or(absolute_deadline, |retained| absolute_deadline.min(retained));
         let owner_dropped = OwnerDropped::new();
         #[cfg(unix)]
-        let subscription_lifetime =
-            matches!(timeout_policy, ExecutionTimeoutPolicy::Subscription { .. }).then(|| {
+        let subscription_lifetime = (send_committed
+            && matches!(timeout_policy, ExecutionTimeoutPolicy::Subscription { .. }))
+        .then(|| {
                 Arc::new(SubscriptionLifetime {
                     caller: cx.cx.clone(),
                     request_cancellation: request_cancellation.clone(),
@@ -2592,7 +2838,7 @@ where
                     request_id: request_id.clone(),
                     execution_generation: generation,
                     request_state: ExecutionTerminalState::Pending,
-                    send_committed: true,
+                    send_committed,
                     idle_deadline,
                     absolute_deadline,
                     terminal_state: ExecutionTerminalState::Pending,
@@ -4245,6 +4491,39 @@ where
         let Some(pending) = state.pending.get(&correlation_key) else {
             return Ok(None);
         };
+        if !pending.record.send_committed {
+            // This path also handles a prepared owner's Drop that could not
+            // obtain the state lock. It never published a complete request:
+            // release the reservation without a wire cancellation, tombstone,
+            // or observer event. A native partial-write guard independently
+            // terminates the connection if the abandoned writer accepted bytes.
+            let pending = state
+                .pending
+                .remove(&correlation_key)
+                .expect("prepared owner exists");
+            let key = (
+                pending.record.request_id,
+                pending.record.execution_generation,
+            );
+            state.stream_notifications.remove(&key);
+            #[cfg(feature = "tasks")]
+            state.task_subscriptions.remove(&key);
+            state.retain_terminal(
+                key,
+                ExecutionTerminalRecord {
+                    terminal_state: ExecutionTerminalState::Cancelled,
+                    terminal_reason: reason,
+                    final_delivered: false,
+                    cancellation_committed: false,
+                    cancellation_transport_attempts: 0,
+                    local_cancellation_event: false,
+                    waiter_release: true,
+                    tombstone: false,
+                },
+                ExecutionOutcome::Failure(McpError::request_cancelled()),
+            );
+            return Ok(None);
+        }
         // MCP forbids client cancellation of initialize. A local owner still
         // transitions to cancellation, but no peer notification is emitted.
         let notify_peer = notify_peer && pending.method != INITIALIZE;
@@ -4705,6 +4984,10 @@ where
         let expired = state
             .pending
             .values()
+            // The native writer owns cancellation and its separate finite
+            // admission bound until the complete frame has been flushed.
+            // Sending a cancellation before that frame would corrupt ordering.
+            .filter(|pending| pending.record.send_committed)
             .filter_map(|pending| {
                 // A frame may be driven by a sibling or by connection-owned
                 // ingress. Always reconcile the original caller before that
@@ -5305,6 +5588,13 @@ impl<T> Drop for RequestExecution<T> {
         state
             .stream_notifications
             .remove(&(self.request_id.clone(), self.generation));
+        if !pending.record.send_committed {
+            // An async publication abandoned before commitment has no peer
+            // request to cancel. The writer's partial-frame guard separately
+            // terminates the connection if it accepted any bytes.
+            state.release_terminal(&key);
+            return;
+        }
         let now = Instant::now();
         let expires_at = now.checked_add(self.tombstone_retention).unwrap_or(now);
         state.tombstones.insert(
@@ -7985,6 +8275,46 @@ mod tests {
             Some(i32::from(McpErrorCode::MethodNotFound))
         );
         assert_eq!(error.message, "Method not found");
+    }
+
+    #[test]
+    fn prepared_external_drop_under_state_contention_releases_without_cancellation() {
+        let cx = Cx::for_testing();
+        let cancellation = McpRequestCancellation::new();
+        let executor = RequestExecutor::with_external_driver(
+            ScriptedTransport::new([]),
+            ProtocolEra::Modern2026,
+        );
+        let prepared = executor
+            .prepare_external(
+                &cx,
+                &cancellation,
+                request(1),
+                ExternalExecutionPolicy::Request(RequestTimeoutPolicy::default()),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        let state = executor.state.borrow_mut();
+        drop(prepared);
+        drop(state);
+        assert!(!executor.has_external_controls(&cx).unwrap());
+        assert!(executor.pending_records().is_empty());
+        assert!(executor.terminal_records().is_empty());
+        assert!(executor.take_cancellation_events().is_empty());
+        assert!(executor.state.borrow().tombstones.is_empty());
+        let mut reuse = executor
+            .prepare_external(
+                &cx,
+                &cancellation,
+                request(1),
+                ExternalExecutionPolicy::Request(RequestTimeoutPolicy::default()),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        executor.confirm_external_commit(&mut reuse).unwrap();
+        assert!(executor.pending_records()[0].send_committed);
     }
 
     #[test]

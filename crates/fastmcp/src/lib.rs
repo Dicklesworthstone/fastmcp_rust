@@ -288,6 +288,33 @@ pub mod client {
     /// MCP Apps client APIs are available only with the Apps extension.
     #[cfg(all(feature = "apps", feature = "websocket-experimental"))]
     pub use crate::McpAppsWebSocketClientWirePolicy;
+    #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+    pub use crate::WebSocketTaskSubscriptionOwner;
+    pub use crate::{
+        AsyncStdioClient, AsyncStdioClientBuilder, AsyncStdioExtensionEvent,
+        AsyncStdioExtensionExecution, AsyncStdioRequestEvent, AsyncStdioRequestExecution,
+        AsyncStdioSubscriptionEvent, AsyncStdioSubscriptionExecution, BoundedListPage,
+        CachePartitionKey, CancellationRequested, Client, ClientBuilder, ClientHttpConnection,
+        ClientHttpConnectionError, ClientHttpNegotiation, ClientHttpNegotiationDecision,
+        ClientHttpNegotiationError, ClientHttpNegotiationState, ClientHttpResponse,
+        ClientProtocolPlan, ClientProtocolPlanError, ClientSession, CollectedCatalog,
+        CompletionContext, CompletionParams, CompletionReference, DEFAULT_FINAL_CACHE_CAPACITY,
+        DEFAULT_FINAL_CACHE_MAX_BYTES, ExecutionTerminalReason, ExecutionTerminalRecord,
+        ExecutionTerminalState, FinalCacheGeneration, FinalCacheInsert, FinalCacheKey,
+        FinalCacheLookup, FinalCacheMiss, FinalCacheResultSet, FinalCacheStats,
+        FinalCacheTtlDiagnostic, FinalResultCache, HttpClient, HttpClientError,
+        HttpSubscriptionListener, HttpSubscriptionRecoveryError, HttpSubscriptionRecoveryPolicy,
+        HttpSubscriptionWatch, HttpSubscriptionWatchEvent, ListPageLimits,
+        MAX_FINAL_CACHE_CAPACITY, MAX_FINAL_CACHE_MAX_BYTES, MAX_HTTP_EXECUTION_REQUEST_BYTES,
+        MAX_HTTP_IN_FLIGHT_EXECUTIONS, MAX_HTTP_RETAINED_EXECUTION_BYTES, MemoryClient,
+        MemoryClientBuilder, MemoryExtensionEvent, MemoryExtensionExecution, MemoryRequestEvent,
+        MemoryRequestExecution, MemorySubscriptionEvent, MemorySubscriptionExecution,
+        OpaquePagination, PaginationBounds, PendingRequestRecord, ProgressCallback, Request,
+        RequestExecution, RequestExecutor, RequestTimeoutPolicy, RequestTimeoutSource,
+        ReverseRequest, ReverseRequestCancellation, StdioRequestExecution, StdioRequestExecutor,
+        StdioSubscriptionEvent, SubscriptionFilter, SubscriptionListenCollector,
+        SubscriptionTimeoutPolicy,
+    };
     pub use crate::{
         BearerBindingError, BoundBearerCredential, ConfigError, ConfigLoader, HttpEndpointConfig,
         HttpEndpointConfigError, MAX_MODERN_HTTP_PROBE_BODY_BYTES, MODERN_MCP_ACCEPT,
@@ -302,34 +329,12 @@ pub mod client {
         ModernHttpSubscriptionTermination, ServerConfig, SseEndOfStream, SseLimits, SseParseError,
         claude_desktop_config_path, default_config_paths, validate_response_head,
     };
-    pub use crate::{
-        BoundedListPage, CachePartitionKey, CancellationRequested, Client, ClientBuilder,
-        ClientHttpConnection, ClientHttpConnectionError, ClientHttpNegotiation,
-        ClientHttpNegotiationDecision, ClientHttpNegotiationError, ClientHttpNegotiationState,
-        ClientHttpResponse, ClientProtocolPlan, ClientProtocolPlanError, ClientSession,
-        CollectedCatalog, CompletionContext, CompletionParams, CompletionReference,
-        DEFAULT_FINAL_CACHE_CAPACITY, DEFAULT_FINAL_CACHE_MAX_BYTES, ExecutionTerminalReason,
-        ExecutionTerminalRecord, ExecutionTerminalState, FinalCacheGeneration, FinalCacheInsert,
-        FinalCacheKey, FinalCacheLookup, FinalCacheMiss, FinalCacheResultSet, FinalCacheStats,
-        FinalCacheTtlDiagnostic, FinalResultCache, HttpClient, HttpClientError,
-        HttpSubscriptionListener, HttpSubscriptionRecoveryError, HttpSubscriptionRecoveryPolicy,
-        HttpSubscriptionWatch, HttpSubscriptionWatchEvent, ListPageLimits, MAX_FINAL_CACHE_CAPACITY,
-        MAX_FINAL_CACHE_MAX_BYTES, MAX_HTTP_EXECUTION_REQUEST_BYTES, MAX_HTTP_IN_FLIGHT_EXECUTIONS,
-        MAX_HTTP_RETAINED_EXECUTION_BYTES, MemoryClient, MemoryClientBuilder, MemoryExtensionEvent,
-        MemoryExtensionExecution, MemoryRequestEvent, MemoryRequestExecution,
-        MemorySubscriptionEvent, MemorySubscriptionExecution, OpaquePagination, PaginationBounds,
-        PendingRequestRecord, ProgressCallback, Request, RequestExecution, RequestExecutor,
-        RequestTimeoutPolicy, RequestTimeoutSource, ReverseRequest, ReverseRequestCancellation,
-        StdioRequestExecution, StdioRequestExecutor, StdioSubscriptionEvent, SubscriptionFilter,
-        SubscriptionListenCollector, SubscriptionTimeoutPolicy,
-    };
     #[cfg(feature = "tasks")]
     pub use crate::{
         FinalTask, FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
-        FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
-        FinalTaskStatusNotification, FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch,
-        FinalTaskWatchEvent, FinalToolCallOutcome, FinalUpdateTaskResult,
-        StdioTaskSubscriptionEvent,
+        FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses, FinalTaskStatusNotification,
+        FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch, FinalTaskWatchEvent,
+        FinalToolCallOutcome, FinalUpdateTaskResult, StdioTaskSubscriptionEvent,
     };
     /// Exact-2024 client staging is present only with the legacy adapter.
     #[cfg(feature = "legacy-2024-11-05")]
@@ -358,8 +363,6 @@ pub mod client {
     };
     #[cfg(feature = "websocket-experimental")]
     pub use crate::{WebSocketCatalogSubscriptionOwner, WebSocketResponse};
-    #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
-    pub use crate::WebSocketTaskSubscriptionOwner;
     #[cfg(feature = "apps")]
     pub use fastmcp_client::mcp_apps;
     pub use fastmcp_client::{http_auth, http_executor, mcp_config, sse};
@@ -1164,28 +1167,30 @@ pub use fastmcp_server::{caching, oauth, oidc, rate_limiting, transform};
 pub use fastmcp_server::ResourceSubscriptionMatcher;
 
 // Re-export client types
+#[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+pub use fastmcp_client::WebSocketTaskSubscriptionOwner;
 pub use fastmcp_client::{
-    BoundedListPage, CachePartitionKey, CancellationRequested, Client, ClientBuilder,
-    ClientHttpConnection, ClientHttpConnectionError, ClientHttpNegotiation,
-    ClientHttpNegotiationDecision, ClientHttpNegotiationError, ClientHttpNegotiationState,
-    ClientHttpResponse, ClientProtocolPlan, ClientProtocolPlanError, ClientSession,
-    CollectedCatalog, CompletionContext, CompletionParams, CompletionReference,
-    DEFAULT_FINAL_CACHE_CAPACITY, DEFAULT_FINAL_CACHE_MAX_BYTES, ExecutionTerminalReason,
-    ExecutionTerminalRecord, ExecutionTerminalState, FinalCacheGeneration, FinalCacheInsert,
-    FinalCacheKey, FinalCacheLookup, FinalCacheMiss, FinalCacheResultSet, FinalCacheStats,
-    FinalCacheTtlDiagnostic, FinalResultCache, HttpClient, HttpClientError,
+    AsyncStdioClient, AsyncStdioClientBuilder, AsyncStdioExtensionEvent,
+    AsyncStdioExtensionExecution, AsyncStdioRequestEvent, AsyncStdioRequestExecution,
+    AsyncStdioSubscriptionEvent, AsyncStdioSubscriptionExecution, BoundedListPage,
+    CachePartitionKey, CancellationRequested, Client, ClientBuilder, ClientHttpConnection,
+    ClientHttpConnectionError, ClientHttpNegotiation, ClientHttpNegotiationDecision,
+    ClientHttpNegotiationError, ClientHttpNegotiationState, ClientHttpResponse, ClientProtocolPlan,
+    ClientProtocolPlanError, ClientSession, CollectedCatalog, CompletionContext, CompletionParams,
+    CompletionReference, DEFAULT_FINAL_CACHE_CAPACITY, DEFAULT_FINAL_CACHE_MAX_BYTES,
+    ExecutionTerminalReason, ExecutionTerminalRecord, ExecutionTerminalState, FinalCacheGeneration,
+    FinalCacheInsert, FinalCacheKey, FinalCacheLookup, FinalCacheMiss, FinalCacheResultSet,
+    FinalCacheStats, FinalCacheTtlDiagnostic, FinalResultCache, HttpClient, HttpClientError,
     HttpSubscriptionListener, HttpSubscriptionRecoveryError, HttpSubscriptionRecoveryPolicy,
     HttpSubscriptionWatch, HttpSubscriptionWatchEvent, ListPageLimits, MAX_FINAL_CACHE_CAPACITY,
-    MAX_FINAL_CACHE_MAX_BYTES,
-    MAX_HTTP_EXECUTION_REQUEST_BYTES, MAX_HTTP_IN_FLIGHT_EXECUTIONS,
+    MAX_FINAL_CACHE_MAX_BYTES, MAX_HTTP_EXECUTION_REQUEST_BYTES, MAX_HTTP_IN_FLIGHT_EXECUTIONS,
     MAX_HTTP_RETAINED_EXECUTION_BYTES, MemoryClient, MemoryClientBuilder, MemoryExtensionEvent,
     MemoryExtensionExecution, MemoryRequestEvent, MemoryRequestExecution, MemorySubscriptionEvent,
     MemorySubscriptionExecution, MrtrResponderFuture, OpaquePagination, PaginationBounds,
-    PendingRequestRecord,
-    ProgressCallback, Request, RequestExecution, RequestExecutor, RequestTimeoutPolicy,
-    RequestTimeoutSource, ReverseRequest, ReverseRequestCancellation, StdioRequestExecution,
-    StdioRequestExecutor, StdioSubscriptionEvent, SubscriptionFilter, SubscriptionListenCollector,
-    SubscriptionTimeoutPolicy,
+    PendingRequestRecord, ProgressCallback, Request, RequestExecution, RequestExecutor,
+    RequestTimeoutPolicy, RequestTimeoutSource, ReverseRequest, ReverseRequestCancellation,
+    StdioRequestExecution, StdioRequestExecutor, StdioSubscriptionEvent, SubscriptionFilter,
+    SubscriptionListenCollector, SubscriptionTimeoutPolicy,
 };
 pub use fastmcp_client::{ResourceSubscriptionRelations, SubscriptionListenRequest};
 #[cfg(unix)]
@@ -1195,8 +1200,6 @@ pub use fastmcp_client::{
 };
 #[cfg(feature = "websocket-experimental")]
 pub use fastmcp_client::{WebSocketCatalogSubscriptionOwner, WebSocketClient, WebSocketResponse};
-#[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
-pub use fastmcp_client::WebSocketTaskSubscriptionOwner;
 
 #[cfg(feature = "tasks")]
 pub use fastmcp_client::FinalTaskStreamWatch;
@@ -3522,23 +3525,25 @@ pub mod modern {
     };
     pub use fastmcp_client::sse::SseLimits;
     pub use fastmcp_client::{
-        BoundedListPage, CachePartitionKey, CompletionContext, CompletionParams,
-        CompletionReference, DEFAULT_FINAL_CACHE_CAPACITY, DEFAULT_FINAL_CACHE_MAX_BYTES,
-        ExecutionTerminalReason, ExecutionTerminalRecord, ExecutionTerminalState,
-        FinalCacheGeneration, FinalCacheInsert, FinalCacheKey, FinalCacheLookup, FinalCacheMiss,
-        FinalCacheResultSet, FinalCacheStats, FinalCacheTtlDiagnostic, FinalResultCache,
-        HttpClientError, HttpSubscriptionListener, HttpSubscriptionRecoveryError,
-        HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatch, HttpSubscriptionWatchEvent,
-        ListPageLimits, MAX_FINAL_CACHE_CAPACITY,
+        AsyncStdioClient, AsyncStdioClientBuilder, AsyncStdioExtensionEvent,
+        AsyncStdioExtensionExecution, AsyncStdioRequestEvent, AsyncStdioRequestExecution,
+        AsyncStdioSubscriptionEvent, AsyncStdioSubscriptionExecution, BoundedListPage,
+        CachePartitionKey, CompletionContext, CompletionParams, CompletionReference,
+        DEFAULT_FINAL_CACHE_CAPACITY, DEFAULT_FINAL_CACHE_MAX_BYTES, ExecutionTerminalReason,
+        ExecutionTerminalRecord, ExecutionTerminalState, FinalCacheGeneration, FinalCacheInsert,
+        FinalCacheKey, FinalCacheLookup, FinalCacheMiss, FinalCacheResultSet, FinalCacheStats,
+        FinalCacheTtlDiagnostic, FinalResultCache, HttpClientError, HttpSubscriptionListener,
+        HttpSubscriptionRecoveryError, HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatch,
+        HttpSubscriptionWatchEvent, ListPageLimits, MAX_FINAL_CACHE_CAPACITY,
         MAX_FINAL_CACHE_MAX_BYTES, MAX_HTTP_EXECUTION_REQUEST_BYTES, MAX_HTTP_IN_FLIGHT_EXECUTIONS,
         MAX_HTTP_RETAINED_EXECUTION_BYTES, MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_INPUT_RESPONSES,
         MAX_MRTR_TOTAL_INPUT_RESPONSES, MemoryClient, MemoryClientBuilder, MemoryExtensionEvent,
         MemoryExtensionExecution, MemoryRequestEvent, MemoryRequestExecution,
-        MemorySubscriptionEvent, MemorySubscriptionExecution, MrtrInputResponses, MrtrResponderFuture,
-        OpaquePagination,
-        PaginationBounds, PendingRequestRecord, ProgressCallback, RequestTimeoutPolicy,
-        RequestTimeoutSource, ReverseRequestHandlers, StdioSubscriptionEvent, SubscriptionFilter,
-        SubscriptionListenCollector, SubscriptionTimeoutPolicy,
+        MemorySubscriptionEvent, MemorySubscriptionExecution, MrtrInputResponses,
+        MrtrResponderFuture, OpaquePagination, PaginationBounds, PendingRequestRecord,
+        ProgressCallback, RequestTimeoutPolicy, RequestTimeoutSource, ReverseRequestHandlers,
+        StdioSubscriptionEvent, SubscriptionFilter, SubscriptionListenCollector,
+        SubscriptionTimeoutPolicy,
     };
     #[cfg(unix)]
     pub use fastmcp_client::{
@@ -14812,6 +14817,14 @@ pub mod prelude {
         AccessToken,
         AdmittedSchema,
         ArgTransform,
+        AsyncStdioClient,
+        AsyncStdioClientBuilder,
+        AsyncStdioExtensionEvent,
+        AsyncStdioExtensionExecution,
+        AsyncStdioRequestEvent,
+        AsyncStdioRequestExecution,
+        AsyncStdioSubscriptionEvent,
+        AsyncStdioSubscriptionExecution,
         AuthContext,
         BoundHttpServer,
         // Client
@@ -15046,11 +15059,11 @@ pub mod prelude {
     #[cfg(feature = "tasks")]
     pub use crate::{
         ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
-        FinalTask, FinalTaskAcceptedInput, FinalTaskAccessMetadata, FinalTaskCallToolResult,
-        FinalTaskApplicationControlAdmission, FinalTaskRequestControlAdmission,
-        FinalTaskCreationAdmission, FinalTaskExecutionBudget, FinalTaskExecutionLimits,
-        FinalTaskHandle, FinalTaskId, FinalTaskInitialWork, FinalTaskInputResponses,
-        FinalTaskNotificationEmitter, FinalTaskOperation, FinalTaskRetentionAdmission,
+        FinalTask, FinalTaskAcceptedInput, FinalTaskAccessMetadata,
+        FinalTaskApplicationControlAdmission, FinalTaskCallToolResult, FinalTaskCreationAdmission,
+        FinalTaskExecutionBudget, FinalTaskExecutionLimits, FinalTaskHandle, FinalTaskId,
+        FinalTaskInitialWork, FinalTaskInputResponses, FinalTaskNotificationEmitter,
+        FinalTaskOperation, FinalTaskRequestControlAdmission, FinalTaskRetentionAdmission,
         FinalTaskRetentionAuthority, FinalTaskRetentionDeadline, FinalTaskRuntime,
         FinalTaskRuntimeConfig, FinalTaskSnapshot, FinalTaskStatusNotification, FinalTaskStore,
         FinalTaskStoreFuture, FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff,

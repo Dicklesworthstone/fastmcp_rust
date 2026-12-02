@@ -1,0 +1,776 @@
+//! Public native-client calls against controllable asynchronous byte handles.
+//! No process, reactor, blocking pool, helper thread, or private runtime is used.
+
+use super::*;
+use asupersync::io::ReadBuf;
+use asupersync::runtime::RuntimeBuilder;
+use std::io;
+use std::sync::Mutex;
+use std::task::{Context, Waker};
+
+#[derive(Default)]
+struct Wire {
+    input: VecDeque<u8>,
+    output: Vec<u8>,
+    read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
+    write_budget: Option<usize>,
+    hold_flush: bool,
+    read_dropped: bool,
+    write_dropped: bool,
+}
+
+#[derive(Clone, Default)]
+struct Peer(Arc<Mutex<Wire>>);
+
+struct Reader(Peer);
+struct Writer(Peer);
+
+impl Peer {
+    fn input(&self, source: &str) {
+        let wake = {
+            let mut wire = self.0.lock().unwrap();
+            wire.input.extend(source.bytes());
+            wire.read_waker.take()
+        };
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+    }
+
+    fn result(&self, id: i64, result: Value) {
+        self.input(&format!(
+            "{}\n",
+            serde_json::json!({"jsonrpc":"2.0", "id":id, "result":result}),
+        ));
+    }
+
+    fn resume(&self) {
+        let wake = {
+            let mut wire = self.0.lock().unwrap();
+            wire.write_budget = None;
+            wire.hold_flush = false;
+            wire.write_waker.take()
+        };
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+    }
+
+    fn messages(&self) -> Vec<JsonRpcMessage> {
+        let bytes = self.0.lock().unwrap().output.clone();
+        std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+impl AsyncRead for Reader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        task: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut wire = self.0.0.lock().unwrap();
+        if wire.input.is_empty() {
+            wire.read_waker = Some(task.waker().clone());
+            return Poll::Pending;
+        }
+        let count = buffer.remaining().min(wire.input.len());
+        let bytes: Vec<_> = wire.input.drain(..count).collect();
+        buffer.put_slice(&bytes);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().read_dropped = true;
+    }
+}
+
+impl AsyncWrite for Writer {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        task: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let mut wire = self.0.0.lock().unwrap();
+        if wire.write_budget == Some(0) {
+            wire.write_waker = Some(task.waker().clone());
+            return Poll::Pending;
+        }
+        let count = wire
+            .write_budget
+            .map_or(buffer.len(), |budget| budget.min(buffer.len()));
+        wire.output.extend_from_slice(&buffer[..count]);
+        if let Some(budget) = &mut wire.write_budget {
+            *budget -= count;
+        }
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut wire = self.0.0.lock().unwrap();
+        if wire.hold_flush {
+            wire.write_waker = Some(task.waker().clone());
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().write_dropped = true;
+    }
+}
+
+fn run<F: Future<Output = ()>>(test: impl FnOnce(Cx) -> F) {
+    let runtime = RuntimeBuilder::current_thread()
+        .blocking_threads(0, 0)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let cx = Cx::current().unwrap();
+        assert!(cx.blocking_pool_handle().is_none());
+        asupersync::time::timeout(cx.now(), Duration::from_secs(5), test(cx))
+            .await
+            .expect("native client must remain on the caller's bounded runtime");
+    });
+    assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+}
+
+fn builder() -> AsyncStdioClientBuilder {
+    AsyncStdioClient::builder(ClientInfo {
+        name: "native-client".to_owned(),
+        version: "1".to_owned(),
+    })
+}
+
+fn assert_send<F: Future + Send>(future: F) -> F {
+    future
+}
+
+async fn connect(cx: &Cx) -> (AsyncStdioClient, Peer) {
+    connect_with(cx, builder(), serde_json::json!({})).await
+}
+
+async fn connect_with(
+    cx: &Cx,
+    builder: AsyncStdioClientBuilder,
+    capabilities: Value,
+) -> (AsyncStdioClient, Peer) {
+    let peer = Peer::default();
+    peer.result(
+        1,
+        serde_json::json!({
+            "resultType":"complete", "supportedVersions":["2026-07-28"],
+            "capabilities":capabilities, "ttlMs":0, "cacheScope":"private"
+        }),
+    );
+    let client =
+        assert_send(builder.connect_stdio_io(cx, Reader(peer.clone()), Writer(peer.clone())))
+            .await
+            .unwrap();
+    let JsonRpcMessage::Request(discover) = &peer.messages()[0] else {
+        panic!("connect must publish discovery");
+    };
+    assert_eq!(discover.method, "server/discover");
+    assert_eq!(discover.id, Some(RequestId::Number(1)));
+    assert_eq!(
+        discover.params.as_ref().unwrap()["_meta"]["io.modelcontextprotocol/clientInfo"]["name"],
+        "native-client",
+    );
+    (client, peer)
+}
+
+async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    poll_fn(|task| Poll::Ready(future.as_mut().poll(task))).await
+}
+
+async fn final_result(
+    cx: &Cx,
+    client: &mut AsyncStdioClient,
+    execution: &mut AsyncStdioRequestExecution,
+) -> CoreResult {
+    loop {
+        match client
+            .next_event(cx, &McpRequestCancellation::new(), execution)
+            .await
+            .unwrap()
+        {
+            Some(AsyncStdioRequestEvent::Result(result)) => return *result,
+            Some(AsyncStdioRequestEvent::Notification(_)) => {}
+            None => panic!("execution ended without a result"),
+        }
+    }
+}
+
+fn tools() -> Value {
+    serde_json::json!({"resultType":"complete", "tools":[], "ttlMs":0, "cacheScope":"private"})
+}
+
+#[test]
+fn async_stdio_client_multiplexes_exact_results_progress_and_subscriptions() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let mut subscription = client
+            .subscribe(&cx, &live, crate::SubscriptionFilter::default())
+            .await
+            .unwrap();
+        let mut first = client
+            .execute_core(
+                &cx,
+                &live,
+                "tools/call",
+                serde_json::json!({
+                    "name":"first", "arguments":{}, "_meta":{"progressToken":"native-work"}
+                }),
+            )
+            .await
+            .unwrap();
+        let mut second = client
+            .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(subscription.request_id(), &RequestId::Number(2));
+        assert_eq!(first.request_id(), &RequestId::Number(3));
+        assert_eq!(second.request_id(), &RequestId::Number(4));
+        peer.input(concat!(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"notifications\":{},\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":2}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"native-work\",\"progress\":9007199254740993}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"resultType\":\"complete\",\"tools\":[],\"ttlMs\":0,\"cacheScope\":\"private\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"resultType\":\"complete\",\"content\":[],\"com.example/exact\":7.30e-2}}\n",
+        ));
+        assert!(matches!(
+            client.next_event(&cx, &live, &mut first).await.unwrap(),
+            Some(AsyncStdioRequestEvent::Notification(_))
+        ));
+        assert!(
+            final_result(&cx, &mut client, &mut first)
+                .await
+                .encode()
+                .unwrap()
+                .contains("7.30e-2")
+        );
+        assert!(matches!(
+            final_result(&cx, &mut client, &mut second).await,
+            CoreResult::Final(FinalCoreResult::ToolsList { .. })
+        ));
+        assert!(matches!(
+            client
+                .next_subscription_event(&cx, &live, &mut subscription)
+                .await
+                .unwrap(),
+            Some(AsyncStdioSubscriptionEvent::Acknowledged { .. })
+        ));
+        client.close(&cx).unwrap();
+        let wire = peer.0.lock().unwrap();
+        assert!(wire.read_dropped && wire.write_dropped);
+    });
+}
+
+#[test]
+fn async_stdio_client_unsent_cancel_and_drop_preserve_sibling_and_next_request() {
+    run(|cx| async move {
+        for cancel in [false, true] {
+            let (mut client, peer) = connect(&cx).await;
+            let live = McpRequestCancellation::new();
+            let mut sibling = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            let before = peer.0.lock().unwrap().output.len();
+            peer.0.lock().unwrap().write_budget = Some(0);
+            let token = McpRequestCancellation::new();
+            let mut unsent =
+                Box::pin(client.execute_core(&cx, &token, "tools/list", serde_json::json!({})));
+            assert!(poll_once(unsent.as_mut()).await.is_pending());
+            if cancel {
+                token.cancel();
+                assert_eq!(
+                    unsent.await.unwrap_err().code,
+                    McpErrorCode::RequestCancelled
+                );
+            } else {
+                drop(unsent);
+            }
+            assert_eq!(peer.0.lock().unwrap().output.len(), before);
+            assert!(!peer.0.lock().unwrap().write_dropped);
+            assert_eq!(client.executor.pending_records().len(), 1);
+            assert_eq!(
+                client.executor.pending_records()[0].request_id,
+                *sibling.request_id()
+            );
+            peer.resume();
+            peer.result(2, tools());
+            final_result(&cx, &mut client, &mut sibling).await;
+            peer.result(3, tools());
+            client.list_tools(&cx, &live, None).await.unwrap();
+            assert_eq!(
+                peer.messages().len(),
+                3,
+                "unsent work must emit no cancellation or stale frame"
+            );
+        }
+    });
+}
+
+#[test]
+fn async_stdio_client_partial_write_drop_fails_siblings_without_appending_another_frame() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let mut sibling = client
+            .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+            .await
+            .unwrap();
+        let before = peer.0.lock().unwrap().output.len();
+        peer.0.lock().unwrap().write_budget = Some(7);
+        let mut sending =
+            Box::pin(client.execute_core(&cx, &live, "tools/list", serde_json::json!({})));
+        assert!(poll_once(sending.as_mut()).await.is_pending());
+        assert_eq!(peer.0.lock().unwrap().output.len(), before + 7);
+        drop(sending);
+        assert!(peer.0.lock().unwrap().write_dropped);
+        assert!(client.next_event(&cx, &live, &mut sibling).await.is_err());
+        peer.resume();
+        assert!(
+            client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .is_err()
+        );
+        assert_eq!(peer.0.lock().unwrap().output.len(), before + 7);
+        client.close(&cx).unwrap();
+        assert!(peer.0.lock().unwrap().read_dropped);
+    });
+}
+
+#[test]
+fn async_stdio_client_dropped_receive_retains_partial_exact_response() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let mut request = client
+            .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+            .await
+            .unwrap();
+        peer.input(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"resultType\":\"complete\",\"tools\":[",
+        );
+        let mut waiting = Box::pin(client.next_event(&cx, &live, &mut request));
+        assert!(poll_once(waiting.as_mut()).await.is_pending());
+        drop(waiting);
+        peer.input("],\"ttlMs\":0,\"cacheScope\":\"private\",\"com.example/exact\":1.0000e+03}}\n");
+        assert!(
+            final_result(&cx, &mut client, &mut request)
+                .await
+                .encode()
+                .unwrap()
+                .contains("1.0000e+03")
+        );
+        assert_eq!(peer.messages().len(), 2);
+    });
+}
+
+#[test]
+fn async_stdio_client_early_result_and_progress_survive_uncommitted_flush() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let executor = client.executor.clone();
+        peer.0.lock().unwrap().hold_flush = true;
+        let mut sending = Box::pin(client.execute_core_with_timeout_policy(
+            &cx,
+            &live,
+            "tools/call",
+            serde_json::json!({
+                "name":"early", "arguments":{}, "_meta":{"progressToken":"early-progress"}
+            }),
+            RequestTimeoutPolicy::new(Duration::from_millis(1), Duration::from_millis(2)).unwrap(),
+        ));
+        assert!(poll_once(sending.as_mut()).await.is_pending());
+        assert!(!executor.pending_records()[0].send_committed);
+        executor
+            .poll_timeouts_at(&cx, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            executor.pending_records().len(),
+            1,
+            "response clocks must remain unarmed during publication"
+        );
+        peer.input(concat!(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"early-progress\",\"progress\":1}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"resultType\":\"complete\",\"content\":[]}}\n",
+        ));
+        assert!(poll_once(sending.as_mut()).await.is_pending());
+        assert!(executor.pending_records().is_empty());
+        peer.resume();
+        let mut request = sending.await.unwrap();
+        assert!(matches!(
+            client.next_event(&cx, &live, &mut request).await.unwrap(),
+            Some(AsyncStdioRequestEvent::Notification(_))
+        ));
+        final_result(&cx, &mut client, &mut request).await;
+        assert_eq!(peer.messages().len(), 2);
+    });
+}
+
+#[test]
+fn async_stdio_client_acknowledgement_during_flush_keeps_post_commit_subscription_lifetime() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let executor = client.executor.clone();
+        peer.0.lock().unwrap().hold_flush = true;
+        let policy =
+            crate::SubscriptionTimeoutPolicy::new(Duration::from_secs(1), Duration::from_secs(2))
+                .unwrap();
+        let mut sending = Box::pin(client.subscribe_with_timeout_policy(
+            &cx,
+            &live,
+            crate::SubscriptionFilter::default(),
+            policy,
+        ));
+        assert!(poll_once(sending.as_mut()).await.is_pending());
+        executor
+            .poll_timeouts_at(&cx, Instant::now() + Duration::from_secs(3))
+            .unwrap();
+        assert!(!executor.pending_records()[0].send_committed);
+        peer.input("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"notifications\":{},\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":2}}}\n");
+        assert!(poll_once(sending.as_mut()).await.is_pending());
+        let before_commit = Instant::now();
+        peer.resume();
+        let mut subscription = sending.await.unwrap();
+        let record = executor.pending_records().pop().unwrap();
+        assert!(record.send_committed);
+        assert!(record.absolute_deadline >= before_commit + policy.absolute_timeout());
+        assert!(matches!(
+            client
+                .next_subscription_event(&cx, &live, &mut subscription)
+                .await
+                .unwrap(),
+            Some(AsyncStdioSubscriptionEvent::Acknowledged { .. })
+        ));
+    });
+}
+
+#[test]
+fn async_stdio_client_stalled_rejection_keeps_new_cancellation_queued() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let mut sibling = client
+            .execute_core_with_timeout_policy(
+                &cx,
+                &live,
+                "tools/list",
+                serde_json::json!({}),
+                RequestTimeoutPolicy::new(Duration::from_secs(1), Duration::from_secs(2)).unwrap(),
+            )
+            .await
+            .unwrap();
+        peer.input("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"roots/list\",\"params\":{}}\n");
+        client.drive_once(&cx, &live).await.unwrap();
+        let executor = client.executor.clone();
+        peer.0.lock().unwrap().hold_flush = true;
+        let mut flushing =
+            Box::pin(client.flush_controls(&cx, &live, Instant::now() + Duration::from_secs(5)));
+        assert!(poll_once(flushing.as_mut()).await.is_pending());
+        executor
+            .poll_timeouts_at(&cx, Instant::now() + Duration::from_secs(3))
+            .unwrap();
+        peer.resume();
+        flushing.await.unwrap();
+        let messages = peer.messages();
+        assert_eq!(messages.len(), 4);
+        assert!(
+            matches!(&messages[2], JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(99)) && response.error.is_some())
+        );
+        assert!(
+            matches!(&messages[3], JsonRpcMessage::Request(request) if request.method == "notifications/cancelled" && request.params.as_ref().unwrap()["requestId"] == 2)
+        );
+        assert!(!executor.has_external_controls(&cx).unwrap());
+        assert_eq!(
+            executor.terminal_records()[0].cancellation_transport_attempts,
+            1
+        );
+        assert!(client.next_event(&cx, &live, &mut sibling).await.is_err());
+    });
+}
+
+#[test]
+fn async_stdio_client_partial_control_survives_dropped_wait_and_yields_selected_result() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let mut request =
+            assert_send(client.execute_core(&cx, &live, "tools/list", serde_json::json!({})))
+                .await
+                .unwrap();
+        peer.input("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"roots/list\",\"params\":{}}\n");
+        client.drive_once(&cx, &live).await.unwrap();
+        let before = peer.0.lock().unwrap().output.len();
+        peer.0.lock().unwrap().write_budget = Some(7);
+        let mut waiting = Box::pin(client.next_event(&cx, &live, &mut request));
+        assert!(poll_once(waiting.as_mut()).await.is_pending());
+        assert_eq!(peer.0.lock().unwrap().output.len(), before + 7);
+        drop(waiting);
+        assert!(!peer.0.lock().unwrap().write_dropped);
+        peer.result(2, tools());
+        let result = asupersync::time::timeout(
+            cx.now(),
+            Duration::from_millis(200),
+            client.next_event(&cx, &live, &mut request),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(result, Some(AsyncStdioRequestEvent::Result(_))));
+        assert_eq!(peer.0.lock().unwrap().output.len(), before + 7);
+        assert!(!peer.0.lock().unwrap().write_dropped);
+        peer.resume();
+        peer.result(3, tools());
+        client.list_tools(&cx, &live, None).await.unwrap();
+        let messages = peer.messages();
+        assert_eq!(messages.len(), 4);
+        assert!(
+            matches!(&messages[2], JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(99)))
+        );
+        assert!(
+            matches!(&messages[3], JsonRpcMessage::Request(request) if request.id == Some(RequestId::Number(3)))
+        );
+    });
+}
+
+#[test]
+fn async_stdio_client_selected_timeout_is_not_hidden_by_partial_control() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let mut request = client
+            .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+            .await
+            .unwrap();
+        peer.input("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"roots/list\",\"params\":{}}\n");
+        client.drive_once(&cx, &live).await.unwrap();
+        let executor = client.executor.clone();
+        let expires = executor.pending_records()[0].absolute_deadline;
+        peer.0.lock().unwrap().write_budget = Some(7);
+        let mut waiting = Box::pin(client.next_event(&cx, &live, &mut request));
+        assert!(poll_once(waiting.as_mut()).await.is_pending());
+        executor.poll_timeouts_at(&cx, expires).unwrap();
+        assert!(
+            asupersync::time::timeout(cx.now(), Duration::from_millis(200), waiting)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(!peer.0.lock().unwrap().write_dropped);
+        peer.resume();
+        peer.result(3, tools());
+        client.list_tools(&cx, &live, None).await.unwrap();
+        let messages = peer.messages();
+        assert_eq!(messages.len(), 5);
+        assert!(
+            matches!(&messages[2], JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(99)))
+        );
+        assert!(
+            matches!(&messages[3], JsonRpcMessage::Request(request) if request.method == "notifications/cancelled" && request.params.as_ref().unwrap()["requestId"] == 2)
+        );
+        assert!(
+            matches!(&messages[4], JsonRpcMessage::Request(request) if request.id == Some(RequestId::Number(3)))
+        );
+    });
+}
+
+#[test]
+fn async_stdio_client_stopped_unsent_control_attempt_does_not_cancel_new_waiter() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let mut request = client
+            .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+            .await
+            .unwrap();
+        peer.input("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"roots/list\",\"params\":{}}\n");
+        client.drive_once(&cx, &live).await.unwrap();
+        let before = peer.0.lock().unwrap().output.len();
+        peer.0.lock().unwrap().write_budget = Some(0);
+        let stopped = McpRequestCancellation::new();
+        let mut waiting = Box::pin(client.next_event(&cx, &stopped, &mut request));
+        assert!(poll_once(waiting.as_mut()).await.is_pending());
+        drop(waiting);
+        stopped.cancel();
+        peer.result(2, tools());
+        peer.resume();
+        assert!(matches!(
+            client.next_event(&cx, &live, &mut request).await.unwrap(),
+            Some(AsyncStdioRequestEvent::Result(_))
+        ));
+        assert!(!peer.0.lock().unwrap().write_dropped);
+        let messages = peer.messages();
+        assert_eq!(messages.len(), 3);
+        assert!(peer.0.lock().unwrap().output.len() > before);
+        assert!(
+            matches!(&messages[2], JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(99)))
+        );
+    });
+}
+
+#[test]
+fn async_stdio_client_retained_control_deadline_fails_connection_without_canceling_later_waiter() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let mut request = client
+            .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+            .await
+            .unwrap();
+        peer.input("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"roots/list\",\"params\":{}}\n");
+        client.drive_once(&cx, &live).await.unwrap();
+        let before = peer.0.lock().unwrap().output.len();
+        peer.0.lock().unwrap().write_budget = Some(0);
+        let mut flushing =
+            Box::pin(client.flush_controls(&cx, &live, Instant::now() + Duration::from_millis(50)));
+        assert!(poll_once(flushing.as_mut()).await.is_pending());
+        drop(flushing);
+        asupersync::time::sleep(cx.now(), Duration::from_millis(75)).await;
+        // This new wait must observe the retained control's original deadline,
+        // not start another 30-second bound or receive somebody else's cancel.
+        let error = asupersync::time::timeout(
+            cx.now(),
+            Duration::from_millis(200),
+            client.next_event(&cx, &live, &mut request),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InternalError);
+        assert!(client.executor.pending_records().is_empty());
+        assert!(client.take_cancellation_events().is_empty());
+        assert_eq!(peer.0.lock().unwrap().output.len(), before);
+        assert!(peer.0.lock().unwrap().write_dropped);
+        assert!(peer.0.lock().unwrap().read_dropped);
+        peer.resume();
+        assert!(
+            client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .is_err()
+        );
+        assert_eq!(peer.0.lock().unwrap().output.len(), before);
+        assert!(!live.is_cancel_requested());
+    });
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn async_stdio_client_task_update_rechecks_retention_before_each_native_write() {
+    run(|cx| async move {
+        for partial in [false, true] {
+            let (mut client, peer) = connect_with(
+                &cx,
+                builder().with_tasks(),
+                serde_json::json!({
+                    "extensions":{"io.modelcontextprotocol/tasks":{}}
+                }),
+            )
+            .await;
+            let live = McpRequestCancellation::new();
+            let mut sibling = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            let expires = u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap()
+                + 150;
+            // Epoch creation plus a finite TTL gives this snapshot a precise
+            // near-future expiry without rounding a formatted wall timestamp.
+            let task: crate::FinalTask = serde_json::from_value(serde_json::json!({
+                "taskId":"expiring-native-input", "status":"input_required",
+                "createdAt":"1970-01-01T00:00:00Z", "lastUpdatedAt":"1970-01-01T00:00:00Z",
+                "ttlMs":expires, "inputRequests":{"roots":{"method":"roots/list"}}
+            }))
+            .unwrap();
+            let responses =
+                serde_json::from_value(serde_json::json!({"roots":{"roots":[]}})).unwrap();
+            let before = peer.0.lock().unwrap().output.len();
+            peer.0.lock().unwrap().write_budget = Some(if partial { 7 } else { 0 });
+            let mut update = Box::pin(client.update_task_final(&cx, &live, &task, responses));
+            assert!(poll_once(update.as_mut()).await.is_pending());
+            asupersync::time::sleep(cx.now(), Duration::from_millis(200)).await;
+            peer.resume();
+            assert_eq!(update.await.unwrap_err().code, McpErrorCode::InvalidRequest);
+            assert_eq!(
+                peer.0.lock().unwrap().output.len(),
+                before + if partial { 7 } else { 0 }
+            );
+            if partial {
+                assert!(peer.0.lock().unwrap().write_dropped);
+                assert!(client.next_event(&cx, &live, &mut sibling).await.is_err());
+            } else {
+                assert!(!peer.0.lock().unwrap().write_dropped);
+                peer.result(2, tools());
+                final_result(&cx, &mut client, &mut sibling).await;
+                peer.result(3, tools());
+                client.list_tools(&cx, &live, None).await.unwrap();
+                assert_eq!(peer.messages().len(), 3);
+            }
+        }
+    });
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn async_stdio_client_tasks_creation_and_poll_use_the_shared_typed_lifecycle() {
+    run(|cx| async move {
+        let (mut client, peer) = connect_with(
+            &cx,
+            builder().with_tasks(),
+            serde_json::json!({
+                "extensions":{"io.modelcontextprotocol/tasks":{}}
+            }),
+        )
+        .await;
+        assert!(client.tasks_active());
+        let live = McpRequestCancellation::new();
+        peer.result(2, serde_json::json!({
+            "resultType":"task", "taskId":"native-task", "status":"working",
+            "createdAt":"2026-07-28T12:00:00Z", "lastUpdatedAt":"2026-07-28T12:00:00Z", "ttlMs":60000
+        }));
+        let outcome = client
+            .call_tool_final_outcome(&cx, &live, "work", serde_json::json!({}))
+            .await
+            .unwrap();
+        let crate::FinalToolCallOutcome::Task(task) = outcome else {
+            panic!("expected a durable task");
+        };
+        peer.result(3, serde_json::json!({
+            "resultType":"complete", "taskId":"native-task", "status":"working",
+            "createdAt":"2026-07-28T12:00:00Z", "lastUpdatedAt":"2026-07-28T12:00:00Z", "ttlMs":60000
+        }));
+        client
+            .get_task_final(&cx, &live, task.task.base().task_id.clone())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&peer.messages()[2], JsonRpcMessage::Request(request) if request.method == "tasks/get")
+        );
+    });
+}

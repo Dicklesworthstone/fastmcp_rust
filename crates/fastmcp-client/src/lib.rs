@@ -136,20 +136,22 @@ pub use execution::{
 };
 pub use fastmcp_core::{CanonicalHttpUrl, OutboundTraceDecision};
 pub use fastmcp_protocol::common_types::LoggingLevel;
+#[cfg(feature = "apps")]
+pub use fastmcp_protocol::extensions::McpAppsClientSettings;
+#[cfg(feature = "websocket-experimental")]
+pub use fastmcp_transport::websocket::AsyncWsClientTransport;
 pub use http_subscription::{
     HttpSubscriptionRecoveryError, HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatch,
     HttpSubscriptionWatchEvent,
 };
 #[cfg(feature = "apps")]
-pub use fastmcp_protocol::extensions::McpAppsClientSettings;
-#[cfg(feature = "websocket-experimental")]
-pub use fastmcp_transport::websocket::AsyncWsClientTransport;
-#[cfg(feature = "apps")]
 pub use memory::McpAppsMemoryClientWirePolicy;
 pub use memory::{
-    MemoryClient, MemoryClientBuilder, MemoryExtensionEvent, MemoryExtensionExecution,
-    MemoryRequestEvent, MemoryRequestExecution, MemorySubscriptionEvent,
-    MemorySubscriptionExecution,
+    AsyncStdioClient, AsyncStdioClientBuilder, AsyncStdioExtensionEvent,
+    AsyncStdioExtensionExecution, AsyncStdioRequestEvent, AsyncStdioRequestExecution,
+    AsyncStdioSubscriptionEvent, AsyncStdioSubscriptionExecution, MemoryClient,
+    MemoryClientBuilder, MemoryExtensionEvent, MemoryExtensionExecution, MemoryRequestEvent,
+    MemoryRequestExecution, MemorySubscriptionEvent, MemorySubscriptionExecution,
 };
 #[cfg(unix)]
 pub use stdio_restart::{
