@@ -5555,7 +5555,7 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(task_id) = next_in_memory_final_task_recovery_id(
-            state.initial_work.keys(),
+            &state.initial_work,
             after_task_id,
             |task_id| {
                 matches!(state.tasks.get(task_id), Some(FinalTask::Working(_)))
@@ -5752,7 +5752,7 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(task_id) = next_in_memory_final_task_recovery_id(
-            state.accepted_inputs.keys(),
+            &state.accepted_inputs,
             after_task_id,
             |task_id| {
                 matches!(state.tasks.get(task_id), Some(FinalTask::Working(_)))
@@ -6449,21 +6449,30 @@ fn next_in_memory_final_task_dispatch_fence(state: &mut InMemoryFinalTaskState) 
     Ok(fence)
 }
 
-fn next_in_memory_final_task_recovery_id<'a>(
-    task_ids: impl Iterator<Item = &'a FinalTaskId>,
+fn next_in_memory_final_task_recovery_id<T>(
+    tasks: &BTreeMap<FinalTaskId, T>,
     after_task_id: Option<&FinalTaskId>,
     mut eligible: impl FnMut(&FinalTaskId) -> bool,
 ) -> Option<FinalTaskId> {
-    let task_ids = task_ids.collect::<Vec<_>>();
-    after_task_id
-        .and_then(|after_task_id| {
-            task_ids
-                .iter()
-                .copied()
-                .find(|task_id| *task_id > after_task_id && eligible(task_id))
-        })
-        .or_else(|| task_ids.into_iter().find(|task_id| eligible(task_id)))
-        .cloned()
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+
+    // Seek to the cursor in the ordered index instead of allocating and
+    // rescanning the entire pending backlog for every candidate. The wrapped
+    // prefix includes the cursor itself, but never revisits the rejected
+    // suffix. Eligibility reads remain under the caller's state/admission locks.
+    let candidate = if let Some(after_task_id) = after_task_id {
+        tasks
+            .range::<FinalTaskId, _>((Excluded(after_task_id), Unbounded))
+            .find(|(task_id, _)| eligible(task_id))
+            .or_else(|| {
+                tasks
+                    .range::<FinalTaskId, _>((Unbounded, Included(after_task_id)))
+                    .find(|(task_id, _)| eligible(task_id))
+            })
+    } else {
+        tasks.iter().find(|(task_id, _)| eligible(task_id))
+    };
+    candidate.map(|(task_id, _)| task_id.clone())
 }
 
 /// Records cancellation at the same durable linearization point as handoff
@@ -15286,6 +15295,108 @@ mod tests {
         }
     }
 
+    mod recovery_cursor_tests {
+        use super::*;
+
+        fn index() -> BTreeMap<FinalTaskId, ()> {
+            ["cursor-a", "cursor-c", "cursor-e"]
+                .into_iter()
+                .map(|id| (FinalTaskId::parse(id).unwrap(), ()))
+                .collect()
+        }
+
+        #[test]
+        fn task_02_recovery_cursor_starts_after_exact_or_missing_key() {
+            let tasks = index();
+            for (cursor, expected) in [
+                (None, "cursor-a"),
+                (Some("cursor-0"), "cursor-a"),
+                (Some("cursor-a"), "cursor-c"),
+                (Some("cursor-b"), "cursor-c"),
+                (Some("cursor-c"), "cursor-e"),
+                (Some("cursor-e"), "cursor-a"),
+                (Some("cursor-z"), "cursor-a"),
+            ] {
+                let cursor = cursor.map(|id| FinalTaskId::parse(id).unwrap());
+                let mut examined = Vec::new();
+                let selected = next_in_memory_final_task_recovery_id(
+                    &tasks,
+                    cursor.as_ref(),
+                    |id| {
+                        examined.push(id.as_str().to_owned());
+                        true
+                    },
+                );
+                assert_eq!(selected.unwrap().as_str(), expected);
+                assert_eq!(examined, [expected]);
+            }
+
+            let cursor = FinalTaskId::parse("cursor-c").unwrap();
+            assert!(
+                next_in_memory_final_task_recovery_id(
+                    &BTreeMap::<FinalTaskId, ()>::new(),
+                    Some(&cursor),
+                    |_| panic!("an empty index has no candidate"),
+                )
+                .is_none()
+            );
+        }
+
+        #[test]
+        fn task_02_recovery_cursor_wraps_once_without_rechecking_rejected_suffix() {
+            let tasks = index();
+            let cursor = FinalTaskId::parse("cursor-c").unwrap();
+            for admit_cursor in [true, false] {
+                let mut examined = Vec::new();
+                let selected = next_in_memory_final_task_recovery_id(
+                    &tasks,
+                    Some(&cursor),
+                    |id| {
+                        examined.push(id.as_str().to_owned());
+                        admit_cursor && id == &cursor
+                    },
+                );
+                assert_eq!(selected, admit_cursor.then(|| cursor.clone()));
+                assert_eq!(examined, ["cursor-e", "cursor-a", "cursor-c"]);
+                assert_eq!(tasks, index(), "discovery never consumes queued work");
+            }
+        }
+
+        #[test]
+        fn task_02_recovery_cursor_large_backlog_stops_at_first_eligible_candidate() {
+            let tasks: BTreeMap<_, _> = (0..4_096)
+                .map(|number| {
+                    (
+                        FinalTaskId::parse(format!("cursor-{number:05}")).unwrap(),
+                        (),
+                    )
+                })
+                .collect();
+            let cursor = FinalTaskId::parse("cursor-04090").unwrap();
+            let mut examined = 0;
+            let selected = next_in_memory_final_task_recovery_id(
+                &tasks,
+                Some(&cursor),
+                |_| {
+                    examined += 1;
+                    true
+                },
+            );
+            assert_eq!(selected.unwrap().as_str(), "cursor-04091");
+            assert_eq!(examined, 1);
+
+            examined = 0;
+            assert!(
+                next_in_memory_final_task_recovery_id(&tasks, Some(&cursor), |_| {
+                    examined += 1;
+                    false
+                })
+                .is_none()
+            );
+            assert_eq!(examined, tasks.len(), "each rejected key is visited once");
+        }
+    }
+
     mod execution_capacity_tests {
         use super::*;
 
@@ -16120,6 +16231,88 @@ mod tests {
                         .attempts(),
                     1
                 );
+            }
+        }
+
+        #[test]
+        fn task_02_recovery_cursor_initial_and_resumed_skip_saturated_owner_without_mutation() {
+            for resumed in [false, true] {
+                let (store, _clock) = clock_store(3, 3, 1);
+                let principal = Some(Sha256Digest::from_bytes([1; 32]));
+                let first = insert(&store, "cursor-a-active", principal);
+                let waiting = insert(&store, "cursor-m-waiting", principal);
+                let other = insert(
+                    &store,
+                    "cursor-z-other",
+                    Some(Sha256Digest::from_bytes([2; 32])),
+                );
+                if resumed {
+                    let runtime = runtime(&store);
+                    let inputs = serde_json::from_value(serde_json::json!({
+                        "roots": {"roots": []}
+                    }))
+                    .unwrap();
+                    for task in [&waiting, &other] {
+                        let id = &task.task().base().task_id;
+                        runtime.require_input(id, final_roots_request(), None).unwrap();
+                        runtime.update_task(id, &inputs).unwrap();
+                    }
+                }
+                let first_claim = store
+                    .take_initial_work_handoff_for_owner_if_current(&first, "cursor-worker")
+                    .unwrap()
+                    .unwrap();
+                let retained_state = || {
+                    let state = store.state.lock().unwrap();
+                    (
+                        serde_json::to_value(&state.tasks).unwrap(),
+                        state.generations.clone(),
+                        state.initial_work.clone(),
+                        serde_json::to_value(&state.accepted_inputs).unwrap(),
+                        state.execution_budgets.clone(),
+                        state.cancellation_requests.clone(),
+                        state.next_generation,
+                        state.next_dispatch_fence,
+                        state.payload_accounting.total,
+                        state.payload_accounting.reserved,
+                    )
+                };
+                let before = retained_state();
+                let next = |cursor| {
+                    if resumed {
+                        store.next_accepted_input_snapshot_after(cursor)
+                    } else {
+                        store.next_initial_work_snapshot_after(cursor)
+                    }
+                    .unwrap()
+                    .unwrap()
+                };
+                for cursor in [
+                    None,
+                    Some(&waiting.task().base().task_id),
+                    Some(&other.task().base().task_id),
+                ] {
+                    assert_eq!(next(cursor).task().base().task_id, other.task().base().task_id);
+                    assert_eq!(retained_state(), before);
+                    assert_eq!(store.active_task_count(), 1);
+                }
+                assert!(
+                    store
+                        .restore_initial_work_for_owner_if_current(
+                            &first_claim.task_id,
+                            first_claim.generation,
+                            "cursor-worker",
+                            None,
+                            first_claim.work_descriptor.clone(),
+                        )
+                        .unwrap()
+                );
+                assert_eq!(
+                    next(Some(&first.task().base().task_id)).task().base().task_id,
+                    waiting.task().base().task_id,
+                    "releasing only the owner's slot makes the same queued task eligible"
+                );
+                assert_eq!(store.active_task_count(), 0, "discovery never claims a slot");
             }
         }
 
