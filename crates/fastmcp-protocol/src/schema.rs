@@ -1389,11 +1389,13 @@ fn validate_schema_dialect_checks<'a>(
         let mut context = ValidationContext::new(root_schema, true);
         context.patterns = Some(patterns);
         context.remaining_work = remaining_work;
-        let mut charge = || {if context.consume_work() {
+        let mut charge = || {
+            if context.consume_work() {
                 Ok(())
             } else {
                 Err("schema meta-validation work limit exceeded")
-            };
+            }
+        };
         let meta_schema =
             find_local_schema_resource_with_charge(root_schema, check.dialect, &mut charge)
                 .map_err(|reason| SchemaAdmissionError::new(&check.path, reason))?
