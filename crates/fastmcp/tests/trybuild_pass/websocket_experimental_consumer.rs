@@ -64,6 +64,18 @@ async fn composes_actual_async_websocket_client(cx: &Cx) -> McpResult<()> {
     modern_client.set_final_result_cache_enabled(false);
     modern_client.clear_final_result_cache();
 
+    // An application can review input_required itself and submit its answer
+    // on this same open client without invoking installed reverse handlers.
+    let cancellation = fastmcp_rust::McpRequestCancellation::new();
+    let _: fastmcp_rust::modern::FinalCoreResult = modern_client
+        .request_final_core_with_cancellation(
+            cx,
+            &cancellation,
+            "tools/call",
+            fastmcp_rust::json!({"name": "review-required", "arguments": {}}),
+        )
+        .await?;
+
     #[cfg(feature = "tasks")]
     {
         let cancellation = fastmcp_rust::McpRequestCancellation::new();

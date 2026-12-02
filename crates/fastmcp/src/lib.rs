@@ -4448,6 +4448,29 @@ pub mod modern {
             self.inner.request_with_raw_result(cx, method, params).await
         }
 
+        /// Sends one typed modern core request under caller-owned cancellation.
+        ///
+        /// Returns `input_required` for manual review without invoking installed
+        /// reverse handlers or issuing a continuation automatically. Keep this
+        /// connection open and submit explicit `inputResponses` and
+        /// `requestState` through the same client; the native server cancels
+        /// retained input state when its original connection closes.
+        /// Continuations bypass the result cache and are never replayed.
+        pub async fn request_final_core_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            method: &str,
+            parameters: JsonValue,
+        ) -> McpResult<FinalCoreResult>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .request_final_core_with_cancellation(cx, cancellation, method, parameters)
+                .await
+        }
+
         /// Completes a prompt or resource-template argument through the
         /// pinned MCP 2026-07-28 WebSocket connection.
         pub async fn complete(

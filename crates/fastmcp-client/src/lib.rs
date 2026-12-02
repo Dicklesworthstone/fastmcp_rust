@@ -6603,6 +6603,8 @@ where
     close_state: Arc<Mutex<WebSocketCloseState>>,
     /// Modern request-only `io.modelcontextprotocol/logLevel`.
     final_log_level: Option<LoggingLevel>,
+    /// Exact-2024 session floor admitted by a successful `logging/setLevel`.
+    legacy_log_level: Option<LoggingLevel>,
 }
 
 #[cfg(feature = "websocket-experimental")]
@@ -6910,6 +6912,7 @@ where
                 close_settled: false,
                 close_state: Arc::new(Mutex::new(WebSocketCloseState::default())),
                 final_log_level: None,
+                legacy_log_level: None,
             })
         })
         .await
@@ -7223,15 +7226,16 @@ where
         .await
     }
 
-    /// Sends one modern request with live progress and log callbacks.
+    /// Sends one request with live progress and log callbacks in either era.
     ///
     /// Progress follows [`Self::request_with_raw_result_and_progress`]. Log
     /// notifications are validated and consumed as they arrive, retaining
     /// their JSON data and open members without filling the connection queue.
-    /// The log callback runs only when this request's metadata selects a
-    /// `io.modelcontextprotocol/logLevel` and the message meets that floor.
+    /// Modern log callbacks use this request's `io.modelcontextprotocol/logLevel`
+    /// metadata. Exact-2024 callbacks use the last successfully acknowledged
+    /// `logging/setLevel` on this connection. The message must meet that floor.
     /// Valid unrequested or lower-severity logs are consumed without delivery.
-    /// Delivered logs are not repeated by [`Self::take_final_server_notifications`].
+    /// Delivered logs are not repeated by either era's notification queue.
     /// Catalog, resource, and subscription notifications retain their existing
     /// owners and are never passed to either callback.
     ///
@@ -7278,11 +7282,6 @@ where
         }
         if self.closed {
             return Err(McpError::internal_error("WebSocket client is closed"));
-        }
-        if on_log.is_some() && self.selected_protocol_era() != ProtocolEra::Modern2026 {
-            return Err(McpError::invalid_request(
-                "Live WebSocket log callbacks require the modern protocol era",
-            ));
         }
         if self.selected_protocol_era() == ProtocolEra::Legacy2024
             && let Some(metadata) = params.as_ref().and_then(|params| params.get("_meta"))
@@ -7381,6 +7380,24 @@ where
         }
         let timeout_policy = self.request_timeout_policy;
         timeout_policy.validate()?;
+        let legacy_log_level_update = if self.selected_protocol_era() == ProtocolEra::Legacy2024
+            && request.method == "logging/setLevel"
+        {
+            match CoreRequest::decode(
+                ProtocolEra::Legacy2024,
+                &request.method,
+                request.params.as_ref(),
+            )
+            .map_err(|_| McpError::invalid_params("Invalid legacy logging/setLevel parameters"))?
+            {
+                CoreRequest::Legacy(LegacyCoreRequest::SetLogLevel(parameters)) => {
+                    Some(parameters.level)
+                }
+                _ => unreachable!("exact logging/setLevel selects its legacy request"),
+            }
+        } else {
+            None
+        };
         let log_rank = |level: LoggingLevel| match level {
             LoggingLevel::Debug => 1,
             LoggingLevel::Info => 2,
@@ -7391,13 +7408,19 @@ where
             LoggingLevel::Alert => 7,
             LoggingLevel::Emergency => 8,
         };
-        let minimum_log_rank = request
-            .params
-            .as_ref()
-            .and_then(|params| params.get("_meta"))
-            .and_then(|meta| meta.get(FINAL_LOG_LEVEL_META_KEY))
-            .and_then(|level| serde_json::from_value::<LoggingLevel>(level.clone()).ok())
-            .map(log_rank);
+        let minimum_log_rank = match self.selected_protocol_era() {
+            ProtocolEra::Modern2026 => request
+                .params
+                .as_ref()
+                .and_then(|params| params.get("_meta"))
+                .and_then(|meta| meta.get(FINAL_LOG_LEVEL_META_KEY))
+                .and_then(|level| serde_json::from_value::<LoggingLevel>(level.clone()).ok())
+                .map(log_rank),
+            ProtocolEra::Legacy2024 if legacy_log_level_update.is_none() => {
+                self.legacy_log_level.map(log_rank)
+            }
+            ProtocolEra::Legacy2024 => None,
+        };
         let expected_progress_key = request
             .params
             .as_ref()
@@ -7428,6 +7451,11 @@ where
                 .absolute
                 .min(cx.now() + deadline.saturating_duration_since(Instant::now()));
         }
+        // A dropped or interrupted session change has no admitted outcome.
+        // Suppress live logs until another exact acknowledgement restores an
+        // authoritative floor; a rejected RPC can retain the previous floor.
+        let previous_legacy_log_level =
+            legacy_log_level_update.and_then(|_| self.legacy_log_level.take());
         let sent = {
             let message = JsonRpcMessage::Request(request);
             let mut send = std::pin::pin!(WebSocketOwnedSend::new(
@@ -7600,6 +7628,34 @@ where
                 self.finish_websocket_request(&id);
                 let response = response.clone();
                 let raw_result = raw_result_from_admitted_response(&response, frame, "WebSocket")?;
+                if let Some(level) = legacy_log_level_update {
+                    if response.error.is_some() {
+                        self.legacy_log_level = previous_legacy_log_level;
+                    } else {
+                        let request = CoreRequest::Legacy(LegacyCoreRequest::SetLogLevel(
+                            SetLogLevelParams { level },
+                        ));
+                        let admitted = response.result.as_ref().is_some_and(|result| {
+                            matches!(
+                                decode_core_result_from_source(
+                                    &request,
+                                    result,
+                                    raw_result.as_deref(),
+                                ),
+                                Ok(CoreResult::Legacy(LegacyCoreResult::SetLogLevel(_)))
+                            )
+                        });
+                        if !admitted {
+                            return Err(self
+                                .close_after_protocol_error(
+                                    cx,
+                                    "WebSocket logging/setLevel acknowledgement is invalid",
+                                )
+                                .await);
+                        }
+                        self.legacy_log_level = Some(final_log_level(level));
+                    }
+                }
                 if let Err(error) = self.drain_completed_reverse_callbacks() {
                     return Err(self.terminal_callback_error(cx, error).await);
                 }
@@ -7674,21 +7730,42 @@ where
                     continue;
                 }
                 if callbacks.on_log.is_some()
-                    && self.selected_protocol_era() == ProtocolEra::Modern2026
                     && let JsonRpcMessage::Request(notification) = frame.message()
                     && notification.method == NOTIFICATIONS_MESSAGE
                 {
                     // Live logs have no retained-queue owner. Admit the same
-                    // server union first, then decode its own raw parameters
-                    // directly so a Value round trip cannot respell log data.
+                    // shared log payload after its exact era's wire checks,
+                    // then decode its own raw parameters directly so a Value
+                    // round trip cannot respell log data.
                     // No catalog or subscription notification enters this path.
                     let admitted = (|| -> McpResult<FinalLogMessageParams> {
+                        if self.selected_protocol_era() == ProtocolEra::Legacy2024 {
+                            validate_legacy_2024_11_05_method_params(
+                                NOTIFICATIONS_MESSAGE,
+                                notification.params.as_ref(),
+                            )
+                            .map_err(|_| {
+                                McpError::invalid_request(
+                                    "WebSocket legacy log parameters are invalid",
+                                )
+                            })?;
+                            if notification
+                                .params
+                                .as_ref()
+                                .and_then(|params| params.get("_meta"))
+                                .is_some_and(|metadata| !metadata.is_object())
+                            {
+                                return Err(McpError::invalid_request(
+                                    "WebSocket legacy log metadata must be an object",
+                                ));
+                            }
+                        }
                         let raw = raw_notification_params_from_frame(frame.source())?;
                         let decoded =
                             decode_final_server_notification(notification, raw.as_deref())
                                 .map_err(|error| {
                                     McpError::invalid_request(format!(
-                                        "WebSocket final server notification is invalid: {error}"
+                                        "WebSocket log notification is invalid: {error}"
                                     ))
                                 })?;
                         let ServerNotification::Message(message) = decoded else {
@@ -7697,7 +7774,7 @@ where
                         match raw {
                             Some(raw) => serde_json::from_str(&raw).map_err(|_| {
                                 McpError::invalid_request(
-                                    "WebSocket final log parameters are invalid",
+                                    "WebSocket log parameters are invalid",
                                 )
                             }),
                             None => Ok(message),
@@ -9299,6 +9376,10 @@ where
 
     /// Sends exact-2024 `logging/setLevel` on this WebSocket session.
     ///
+    /// A valid acknowledgement activates this floor for subsequent live log
+    /// callbacks. Raw `logging/setLevel` requests update the same session state.
+    /// An interrupted change suppresses callbacks until another acknowledgement.
+    ///
     /// Modern sessions must use [`Self::set_log_level_typed`] instead.
     pub async fn set_legacy_log_level(&mut self, cx: &Cx, level: LogLevel) -> McpResult<()>
     where
@@ -9712,6 +9793,42 @@ where
             serde_json::json!({ "name": name, "arguments": arguments }),
         )
         .await
+    }
+
+    /// Sends one typed modern core request without automatically answering peer input.
+    ///
+    /// Parameters retain explicit `inputResponses`, `requestState`, and
+    /// request-local core capability metadata. The connection supplies its
+    /// protocol and client identity; the full method contract is validated
+    /// before a request ID is allocated. A returned `input_required` result is
+    /// left for the caller to review, even when reverse handlers are installed.
+    /// Continuations bypass the result cache and are never retried or replayed.
+    ///
+    /// Keep this connection open while reviewing input and send the explicit
+    /// continuation through this same client. The native server binds retained
+    /// state to the connection and cancels it when that connection closes.
+    /// Each call uses the configured response deadline and bounded cancellation
+    /// settlement. Exact-2024 sessions reject before allocating an ID or sending.
+    pub async fn request_final_core_with_cancellation(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        method: &str,
+        parameters: serde_json::Value,
+    ) -> McpResult<FinalCoreResult>
+    where
+        IO: Send + 'static,
+    {
+        self.require_modern(method)?;
+        match self
+            .request_core_verb_with_cancellation(cx, cancellation, method, parameters)
+            .await?
+        {
+            CoreResult::Final(result) => Ok(result),
+            _ => Err(McpError::internal_error(
+                "Modern WebSocket client received a non-final core result",
+            )),
+        }
     }
 
     async fn request_core_verb_with_cancellation(
@@ -37660,7 +37777,7 @@ exec sleep 2
 
     #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
     #[test]
-    fn websocket_legacy_live_progress_refuses_bad_metadata_and_combined_logs_before_contact() {
+    fn websocket_legacy_live_progress_refuses_bad_metadata_before_contact() {
         run_test(|| async {
             let cx = Cx::current().unwrap();
             asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
@@ -37705,23 +37822,8 @@ exec sleep 2
                     assert!(!client.is_closed());
                 }
                 let mut on_log = |_: FinalLogMessageParams| {
-                    panic!("legacy progress does not authorize modern log callbacks");
+                    panic!("a callback alone does not activate legacy logging");
                 };
-                let error = client
-                    .request_with_raw_result_and_progress_and_logs(
-                        &cx,
-                        "tools/list",
-                        Some(serde_json::json!({"_meta": {"progressToken": "admitted"}})),
-                        &cancellation,
-                        &mut on_progress,
-                        &mut on_log,
-                    )
-                    .await
-                    .expect_err("the combined modern callback API still refuses legacy");
-                assert_eq!(error.code, McpErrorCode::InvalidRequest);
-                assert_eq!(client.next_id, next_id);
-                assert_eq!(client.final_result_cache_stats(), cache_stats);
-                assert!(client.transient_request.is_none());
                 assert_eq!(observed.load(Ordering::SeqCst), 0);
                 let admitted = [
                     serde_json::json!({}),
@@ -37743,12 +37845,13 @@ exec sleep 2
                     )
                     .await;
                     let result = client
-                        .request_with_raw_result_and_progress(
+                        .request_with_raw_result_and_progress_and_logs(
                             &cx,
                             "tools/list",
                             Some(parameters.clone()),
                             &cancellation,
                             &mut on_progress,
+                            &mut on_log,
                         )
                         .await
                         .expect("local refusals preserve the negotiated connection");
@@ -38457,36 +38560,98 @@ exec sleep 2
     }
 
     #[cfg(feature = "websocket-experimental")]
-    fn websocket_modern_live_log_turn_probe(interrupt: bool) {
+    async fn websocket_live_log_test_fixture(
+        cx: &Cx,
+        legacy: bool,
+    ) -> (
+        WebSocketClient<asupersync::net::tcp::VirtualTcpStream>,
+        asupersync::net::tcp::VirtualTcpStream,
+    ) {
+        if !legacy {
+            return websocket_catalog_test_fixture(cx, false).await;
+        }
+        let (client_io, mut peer_io) = async_websocket_pair();
+        write_server_text_frame(
+            &mut peer_io,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":true},"resources":{"subscribe":true},"logging":{}},"serverInfo":{"name":"log-peer","version":"1"}}}"#,
+        )
+        .await;
+        let client = ClientBuilder::new()
+            .protocol_plan(ClientProtocolPlan::websocket(ProtocolPolicy::LegacyOnly))
+            .client_info("catalog-client", "7")
+            .connect_websocket_with_cx(cx, AsyncWsClientTransport::from_upgraded(client_io))
+            .await
+            .expect("the legacy peer advertises its session logging capability");
+        (client, peer_io)
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    fn websocket_live_log_turn_probe(legacy: bool, interrupt: bool) {
         run_test(|| async {
             let cx = Cx::current().unwrap();
             for floor in [Some("warning"), Some("error"), None] {
                 asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
                     let (mut client, mut peer_io) =
-                        websocket_catalog_test_fixture(&cx, false).await;
+                        websocket_live_log_test_fixture(&cx, legacy).await;
+                    let cancellation = McpRequestCancellation::new();
+                    let mut on_progress = |_: FinalProgressNotificationParams| {
+                        panic!("a log frame must not acquire the progress callback");
+                    };
+                    let request_id = if legacy
+                        && let Some(floor) = floor
+                    {
+                        write_server_text_frame(
+                            &mut peer_io,
+                            r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
+                        )
+                        .await;
+                        client
+                            .request_with_raw_result_and_progress(
+                                &cx,
+                                "logging/setLevel",
+                                Some(serde_json::json!({"level": floor})),
+                                &cancellation,
+                                &mut on_progress,
+                            )
+                            .await
+                            .expect("the raw setter admits the exact legacy session floor");
+                        3
+                    } else {
+                        2
+                    };
                     let mut parameters = serde_json::json!({
                         "name": "work",
                         "_meta": {"progressToken": "log-turn"}
                     });
-                    if let Some(floor) = floor {
+                    if !legacy
+                        && let Some(floor) = floor
+                    {
                         parameters["_meta"][FINAL_LOG_LEVEL_META_KEY] =
                             serde_json::json!(floor);
                     }
-                    let parameters = client.with_modern_request_metadata(parameters).unwrap();
+                    let parameters = if legacy {
+                        parameters
+                    } else {
+                        client.with_modern_request_metadata(parameters).unwrap()
+                    };
                     let count = MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS + 32;
                     for index in 0..count {
                         write_server_text_frame(
                             &mut peer_io,
                             &format!(
-                                r#"{{"jsonrpc":"2.0","method":"notifications/message","params":{{"level":"warning","data":{{"index":{index}}}}}}}"#
+                                r#"{{"jsonrpc":"2.0","method":"notifications/message","params":{{"level":"warning","logger":"live-peer","data":{{"index":{index},"exact":1.20e+4}},"_meta":{{"com.example/source":"preserved"}},"com.example/open":true}}}}"#
                             ),
                         )
                         .await;
                     }
-                    let raw_result = r#"{"resultType":"complete","content":[],"exact":1.2300e+40}"#;
+                    let raw_result = if legacy {
+                        r#"{"content":[],"exact":1.2300e+40}"#
+                    } else {
+                        r#"{"resultType":"complete","content":[],"exact":1.2300e+40}"#
+                    };
                     write_server_text_frame(
                         &mut peer_io,
-                        &format!(r#"{{"jsonrpc":"2.0","id":2,"result":{raw_result}}}"#),
+                        &format!(r#"{{"jsonrpc":"2.0","id":{request_id},"result":{raw_result}}}"#),
                     )
                     .await;
 
@@ -38496,17 +38661,18 @@ exec sleep 2
                         move |message: FinalLogMessageParams| {
                             let index = delivered.fetch_add(1, Ordering::SeqCst);
                             assert_eq!(message.data["index"], index);
+                            assert_eq!(message.logger.as_deref(), Some("live-peer"));
+                            assert_eq!(message.data["exact"].to_string(), "1.20e+4");
+                            let message = serde_json::to_value(message).unwrap();
+                            assert_eq!(message["_meta"]["com.example/source"], "preserved");
+                            assert_eq!(message["com.example/open"], true);
                         }
                     };
-                    let mut on_progress = |_: FinalProgressNotificationParams| {
-                        panic!("a log frame must not acquire the progress callback");
-                    };
-                    let cancellation = McpRequestCancellation::new();
                     let mut pending = Box::pin(
                         client.request_with_raw_result_and_progress_and_logs(
                             &cx,
                             "tools/call",
-                            Some(parameters),
+                            Some(parameters.clone()),
                             &cancellation,
                             &mut on_progress,
                             &mut on_log,
@@ -38542,16 +38708,32 @@ exec sleep 2
                     assert!(client.transient_request.is_none());
                     assert!(client.take_final_server_notifications().is_empty());
                     assert!(client.take_final_progress_notifications().is_empty());
+                    assert!(client.take_legacy_notifications().is_empty());
                     assert!(!client.is_closed());
                     client.close(&cx).await.unwrap();
 
                     let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
-                    receive_websocket_catalog_test_handshake(&mut peer, &cx, false).await;
+                    receive_websocket_catalog_test_handshake(&mut peer, &cx, legacy).await;
+                    if legacy
+                        && let Some(floor) = floor
+                    {
+                        let JsonRpcMessage::Request(set_level) = peer.recv(&cx).await.unwrap()
+                        else {
+                            panic!("the legacy log floor requires one explicit wire request");
+                        };
+                        assert_eq!(set_level.method, "logging/setLevel");
+                        assert_eq!(set_level.id, Some(RequestId::Number(2)));
+                        assert_eq!(
+                            set_level.params,
+                            Some(serde_json::json!({"level": floor}))
+                        );
+                    }
                     let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
                         panic!("the log receive owner has exactly one admitted request");
                     };
                     assert_eq!(request.method, "tools/call");
-                    assert_eq!(request.id, Some(RequestId::Number(2)));
+                    assert_eq!(request.id, Some(RequestId::Number(request_id)));
+                    assert_eq!(request.params, Some(parameters));
                     if interrupt {
                         let JsonRpcMessage::Request(control) = peer.recv(&cx).await.unwrap()
                         else {
@@ -38559,7 +38741,7 @@ exec sleep 2
                         };
                         assert_eq!(control.method, "notifications/cancelled");
                         assert!(control.id.is_none());
-                        assert_eq!(control.params.as_ref().unwrap()["requestId"], 2);
+                        assert_eq!(control.params.as_ref().unwrap()["requestId"], request_id);
                     }
                     assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
                 })
@@ -38572,13 +38754,348 @@ exec sleep 2
     #[cfg(feature = "websocket-experimental")]
     #[test]
     fn websocket_modern_live_logs_yield_without_losing_or_retaining_messages() {
-        websocket_modern_live_log_turn_probe(false);
+        websocket_live_log_turn_probe(false, false);
     }
 
     #[cfg(feature = "websocket-experimental")]
     #[test]
     fn websocket_modern_live_logs_yield_to_external_cancellation() {
-        websocket_modern_live_log_turn_probe(true);
+        websocket_live_log_turn_probe(false, true);
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_logs_yield_without_losing_or_retaining_messages() {
+        websocket_live_log_turn_probe(true, false);
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_logs_yield_to_external_cancellation() {
+        websocket_live_log_turn_probe(true, true);
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_logs_preserve_rejected_floor_and_other_notification_owners() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) = websocket_live_log_test_fixture(&cx, true).await;
+                write_server_text_frame(
+                    &mut peer_io,
+                    r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
+                )
+                .await;
+                client
+                    .set_legacy_log_level(&cx, LogLevel::Warning)
+                    .await
+                    .unwrap();
+                // Session logs can precede the policy-change ACK. They must
+                // neither fill the retained queue nor borrow the old floor
+                // to invoke this pending change's callback.
+                for _ in 0..MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS + 32 {
+                    write_server_text_frame(
+                        &mut peer_io,
+                        r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"warning","data":"before-ack"}}"#,
+                    )
+                    .await;
+                }
+                write_server_text_frame(
+                    &mut peer_io,
+                    r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"level refused"}}"#,
+                )
+                .await;
+                let rejected = client
+                    .request_with_raw_result_and_progress_and_logs(
+                        &cx,
+                        "logging/setLevel",
+                        Some(serde_json::json!({"level": "debug"})),
+                        &McpRequestCancellation::new(),
+                        &mut |_| panic!("a policy change has no progress owner"),
+                        &mut |_| panic!("a pending policy change cannot deliver session logs"),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(rejected.response.error.unwrap().code.as_i32(), Some(-32602));
+                assert!(client.take_legacy_notifications().is_empty());
+                for source in [
+                    r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"filtered"}}"#,
+                    r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}"#,
+                    r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"warning","data":"delivered"}}"#,
+                    r#"{"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"resource://retained"}}"#,
+                    r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"foreign","progress":1}}"#,
+                    r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"live-policy","progress":1}}"#,
+                    r#"{"jsonrpc":"2.0","id":4,"result":{"content":[]}}"#,
+                ] {
+                    write_server_text_frame(&mut peer_io, source).await;
+                }
+                let mut logs = Vec::new();
+                let mut progress = Vec::new();
+                let mut on_log = |message: FinalLogMessageParams| logs.push(message);
+                let mut on_progress = |message: FinalProgressNotificationParams| {
+                    progress.push(message);
+                };
+                client
+                    .request_with_raw_result_and_progress_and_logs(
+                        &cx,
+                        "tools/call",
+                        Some(serde_json::json!({
+                            "name": "work",
+                            "_meta": {"progressToken": "live-policy"}
+                        })),
+                        &McpRequestCancellation::new(),
+                        &mut on_progress,
+                        &mut on_log,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(logs.len(), 1);
+                assert_eq!(logs[0].level, LoggingLevel::Warning);
+                assert_eq!(logs[0].data, "delivered");
+                assert_eq!(progress.len(), 1);
+                let retained = client.take_legacy_notifications();
+                assert_eq!(
+                    retained
+                        .iter()
+                        .map(|notification| notification.method.as_str())
+                        .collect::<Vec<_>>(),
+                    vec![
+                        NOTIFICATIONS_TOOLS_LIST_CHANGED,
+                        NOTIFICATIONS_RESOURCES_UPDATED,
+                        NOTIFICATIONS_PROGRESS,
+                    ],
+                );
+                assert!(client.take_final_server_notifications().is_empty());
+                assert!(client.take_final_progress_notifications().is_empty());
+                assert!(!client.is_closed());
+                client.close(&cx).await.unwrap();
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                receive_websocket_catalog_test_handshake(&mut peer, &cx, true).await;
+                for (id, method) in [
+                    (2, "logging/setLevel"),
+                    (3, "logging/setLevel"),
+                    (4, "tools/call"),
+                ] {
+                    let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                        panic!("the exact legacy request reaches the peer");
+                    };
+                    assert_eq!(request.method, method);
+                    assert_eq!(request.id, Some(RequestId::Number(id)));
+                }
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            })
+            .await
+            .expect("rejected level changes preserve the previously acknowledged log floor");
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_logs_reject_malformed_wire_even_without_a_floor() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for enabled in [false, true] {
+                for malformed in [
+                    r#"{"level":"verbose","data":null}"#,
+                    r#"{"level":"warning"}"#,
+                    r#"{"level":"warning","logger":null,"data":null}"#,
+                    r#"{"level":"warning","data":null,"_meta":[]}"#,
+                    r#"{"level":"warning","data":null,"_meta":null}"#,
+                    r#"{"level":"warning","data":null,"_meta":{"io.modelcontextprotocol/logLevel":"warning"}}"#,
+                ] {
+                    asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                        let (mut client, mut peer_io) =
+                            websocket_live_log_test_fixture(&cx, true).await;
+                        if enabled {
+                            write_server_text_frame(
+                                &mut peer_io,
+                                r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
+                            )
+                            .await;
+                            client
+                                .set_legacy_log_level(&cx, LogLevel::Warning)
+                                .await
+                                .unwrap();
+                        }
+                        write_server_text_frame(
+                            &mut peer_io,
+                            &format!(r#"{{"jsonrpc":"2.0","method":"notifications/message","params":{malformed}}}"#),
+                        )
+                        .await;
+                        let mut on_log = |_: FinalLogMessageParams| {
+                            panic!("invalid legacy log data cannot reach the callback");
+                        };
+                        let mut on_progress = |_: FinalProgressNotificationParams| {
+                            panic!("invalid log data cannot acquire progress ownership");
+                        };
+                        let error = client
+                            .request_with_raw_result_and_progress_and_logs(
+                                &cx,
+                                "tools/call",
+                                Some(serde_json::json!({"name": "work"})),
+                                &McpRequestCancellation::new(),
+                                &mut on_progress,
+                                &mut on_log,
+                            )
+                            .await
+                            .unwrap_err();
+                        assert_eq!(error.code, McpErrorCode::InvalidRequest, "{malformed}");
+                        assert!(client.is_closed());
+                        assert!(client.take_legacy_notifications().is_empty());
+                        assert!(client.take_final_server_notifications().is_empty());
+                    })
+                    .await
+                    .expect("malformed live logs settle their connection owner");
+                }
+            }
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_logs_require_an_exact_set_level_acknowledgement() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for malformed in [
+                "[]",
+                "null",
+                r#"{"resultType":"complete"}"#,
+                r#"{"level":"warning"}"#,
+            ] {
+                asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                    let (mut client, mut peer_io) = websocket_live_log_test_fixture(&cx, true).await;
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(r#"{{"jsonrpc":"2.0","id":2,"result":{malformed}}}"#),
+                    )
+                    .await;
+                    let error = client
+                        .set_legacy_log_level(&cx, LogLevel::Warning)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InvalidRequest, "{malformed}");
+                    assert!(client.is_closed());
+                    assert!(client.legacy_log_level.is_none());
+                    assert!(client.transient_request.is_none());
+                })
+                .await
+                .expect("only an exact legacy EmptyResult can activate session logging");
+            }
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_logs_ignore_late_set_level_acknowledgements_after_drop() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) = websocket_live_log_test_fixture(&cx, true).await;
+                write_server_text_frame(
+                    &mut peer_io,
+                    r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
+                )
+                .await;
+                client
+                    .set_legacy_log_level(&cx, LogLevel::Warning)
+                    .await
+                    .unwrap();
+                let mut pending = Box::pin(client.set_legacy_log_level(&cx, LogLevel::Debug));
+                assert!(
+                    std::future::poll_fn(|task_cx| {
+                        Poll::Ready(pending.as_mut().poll(task_cx))
+                    })
+                    .await
+                    .is_pending()
+                );
+                drop(pending);
+                assert!(client.legacy_log_level.is_none());
+                for source in [
+                    r#"{"jsonrpc":"2.0","id":3,"result":{}}"#,
+                    r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"warning","data":"late"}}"#,
+                    r#"{"jsonrpc":"2.0","id":4,"result":{"content":[]}}"#,
+                ] {
+                    write_server_text_frame(&mut peer_io, source).await;
+                }
+                let mut logs = Vec::new();
+                let mut on_progress = |_: FinalProgressNotificationParams| {
+                    panic!("the peer sends no progress");
+                };
+                let cancellation = McpRequestCancellation::new();
+                client
+                    .request_with_raw_result_and_progress_and_logs(
+                        &cx,
+                        "tools/call",
+                        Some(serde_json::json!({"name": "work"})),
+                        &cancellation,
+                        &mut on_progress,
+                        &mut |message| logs.push(message),
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    logs.is_empty(),
+                    "an abandoned setter cannot acquire a later request's log callback"
+                );
+                assert!(client.retired_requests.is_empty());
+                assert!(client.legacy_log_level.is_none());
+                write_server_text_frame(
+                    &mut peer_io,
+                    r#"{"jsonrpc":"2.0","id":5,"result":{}}"#,
+                )
+                .await;
+                client
+                    .set_legacy_log_level(&cx, LogLevel::Debug)
+                    .await
+                    .unwrap();
+                for source in [
+                    r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"warning","data":"restored"}}"#,
+                    r#"{"jsonrpc":"2.0","id":6,"result":{"content":[]}}"#,
+                ] {
+                    write_server_text_frame(&mut peer_io, source).await;
+                }
+                client
+                    .request_with_raw_result_and_progress_and_logs(
+                        &cx,
+                        "tools/call",
+                        Some(serde_json::json!({"name": "work"})),
+                        &cancellation,
+                        &mut on_progress,
+                        &mut |message| logs.push(message),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(logs.len(), 1);
+                assert_eq!(logs[0].data, "restored");
+                assert!(client.take_legacy_notifications().is_empty());
+                assert!(client.transient_request.is_none());
+                assert!(!client.is_closed());
+                client.close(&cx).await.unwrap();
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                receive_websocket_catalog_test_handshake(&mut peer, &cx, true).await;
+                for (id, method) in [
+                    (Some(2), "logging/setLevel"),
+                    (Some(3), "logging/setLevel"),
+                    (None, "notifications/cancelled"),
+                    (Some(4), "tools/call"),
+                    (Some(5), "logging/setLevel"),
+                    (Some(6), "tools/call"),
+                ] {
+                    let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                        panic!("every log session change retains its exact wire owner");
+                    };
+                    assert_eq!(request.method, method);
+                    assert_eq!(request.id, id.map(RequestId::Number));
+                    if id.is_none() {
+                        assert_eq!(request.params.as_ref().unwrap()["requestId"], 3);
+                    }
+                }
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            })
+            .await
+            .expect("a fresh acknowledgement alone restores an interrupted logging policy");
+        });
     }
 
     #[cfg(feature = "websocket-experimental")]
@@ -42276,6 +42793,202 @@ exec sleep 2
                 assert!(!cx.is_cancel_requested());
                 peer.join(&cx).await.unwrap();
             }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_manual_core_preserves_input_and_resumes_on_the_same_connection() {
+        run_test(|| async {
+            let cx = Cx::current().expect("test runtime installs caller context");
+            for (method, parameters) in [
+                (
+                    "tools/call",
+                    serde_json::json!({"name": "review", "arguments": {"text": "résumé 東京"}}),
+                ),
+                (
+                    "resources/read",
+                    serde_json::json!({"uri": "config://review"}),
+                ),
+                (
+                    "prompts/get",
+                    serde_json::json!({"name": "review", "arguments": {"text": "résumé 東京"}}),
+                ),
+            ] {
+                let (client_io, mut peer_io) = async_websocket_pair();
+                write_server_text_frame(&mut peer_io, &raw_modern_discovery_source("1")).await;
+                let callbacks = Arc::new(AtomicUsize::new(0));
+                let mut client = ClientBuilder::new()
+                    .protocol_plan(ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly))
+                    .reverse_request_handlers(installed_mrtr_counting_roots_handler(&callbacks))
+                    .request_timeout_policy(
+                        RequestTimeoutPolicy::from_application_timeout_ms(1_000).unwrap(),
+                    )
+                    .connect_websocket_with_cx(
+                        &cx,
+                        AsyncWsClientTransport::from_upgraded(client_io),
+                    )
+                    .await
+                    .unwrap();
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                let JsonRpcMessage::Request(discovery) = peer.recv(&cx).await.unwrap() else {
+                    panic!("expected discovery before manual input");
+                };
+                assert_eq!(discovery.method, "server/discover");
+                peer.send(
+                    &cx,
+                    &JsonRpcMessage::Response(JsonRpcResponse::success(
+                        RequestId::Number(2),
+                        installed_mrtr_roots_result(1, "review-state"),
+                    )),
+                )
+                .await
+                .unwrap();
+                let cancellation = McpRequestCancellation::new();
+                let result = client
+                    .request_final_core_with_cancellation(
+                        &cx,
+                        &cancellation,
+                        method,
+                        parameters.clone(),
+                    )
+                    .await
+                    .expect("manual input must return without invoking the installed handler");
+                let input = match result {
+                    FinalCoreResult::ToolsCallInputRequired { result, .. }
+                    | FinalCoreResult::ResourcesReadInputRequired { result, .. }
+                    | FinalCoreResult::PromptsGetInputRequired { result, .. } => result,
+                    other => panic!("expected typed input_required, got {other:?}"),
+                };
+                assert_eq!(input.request_state(), Some("review-state"));
+                assert_eq!(input.input_requests().unwrap().members()[0].name, "root-0");
+                assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+                assert_eq!(client.next_id, 3, "no automatic continuation was allocated");
+                let JsonRpcMessage::Request(first) = peer.recv(&cx).await.unwrap() else {
+                    panic!("expected the original request");
+                };
+                assert_eq!(first.method, method);
+                assert_eq!(first.id, Some(RequestId::Number(2)));
+                let first_params = first.params.unwrap();
+                assert!(first_params.get("requestState").is_none());
+                assert!(first_params.get("inputResponses").is_none());
+                assert_eq!(
+                    first_params["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["roots"],
+                    serde_json::json!({}),
+                );
+
+                let responses = serde_json::json!({
+                    "root-0": {"roots": [{"uri": "file:///reviewed"}]},
+                });
+                let mut continuation = parameters.clone();
+                continuation["requestState"] = input.request_state().unwrap().into();
+                continuation["inputResponses"] = responses.clone();
+
+                // One malformed metadata member cannot spend the reviewed
+                // continuation or allocate an ID. A cancelled caller has the
+                // same no-contact boundary, and neither poisons this socket.
+                let mut malformed = continuation.clone();
+                malformed["_meta"] = serde_json::Value::Null;
+                let error = client
+                    .request_final_core_with_cancellation(&cx, &cancellation, method, malformed)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                let cancelled = McpRequestCancellation::new();
+                cancelled.cancel();
+                let error = client
+                    .request_final_core_with_cancellation(
+                        &cx,
+                        &cancelled,
+                        method,
+                        continuation.clone(),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                assert_eq!(client.next_id, 3);
+                assert!(client.transient_request.is_none());
+                assert!(client.retired_requests.is_empty());
+                assert!(!client.closed);
+
+                peer.send(
+                    &cx,
+                    &JsonRpcMessage::Response(JsonRpcResponse::success(
+                        RequestId::Number(3),
+                        mrtr_budget_terminal_result(method),
+                    )),
+                )
+                .await
+                .unwrap();
+                let complete = client
+                    .request_final_core_with_cancellation(&cx, &cancellation, method, continuation)
+                    .await
+                    .expect("the caller's reviewed answer resumes on this same socket");
+                assert!(matches!(
+                    (method, complete),
+                    ("tools/call", FinalCoreResult::ToolsCall { .. })
+                        | ("resources/read", FinalCoreResult::ResourcesRead { .. })
+                        | ("prompts/get", FinalCoreResult::PromptsGet { .. })
+                ));
+                let JsonRpcMessage::Request(resumed) = peer.recv(&cx).await.unwrap() else {
+                    panic!("expected exactly one caller-authorized continuation");
+                };
+                assert_eq!(resumed.method, method);
+                assert_eq!(resumed.id, Some(RequestId::Number(3)));
+                let resumed_params = resumed.params.unwrap();
+                assert_eq!(resumed_params["requestState"], "review-state");
+                assert_eq!(resumed_params["inputResponses"], responses);
+                for field in ["name", "uri", "arguments", "_meta"] {
+                    assert_eq!(resumed_params.get(field), first_params.get(field));
+                }
+                assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+                assert_eq!(client.next_id, 4);
+                assert!(!cx.is_cancel_requested());
+                client.close(&cx).await.unwrap();
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            }
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_manual_core_rejects_legacy_before_allocating_or_sending() {
+        run_test(|| async {
+            let cx = Cx::current().expect("test runtime installs caller context");
+            let (client_io, mut peer_io) = async_websocket_pair();
+            write_server_text_frame(
+                &mut peer_io,
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"manual-legacy","version":"1"}}}"#,
+            )
+            .await;
+            let mut client = ClientBuilder::new()
+                .protocol_plan(ClientProtocolPlan::websocket(ProtocolPolicy::LegacyOnly))
+                .connect_websocket_with_cx(&cx, AsyncWsClientTransport::from_upgraded(client_io))
+                .await
+                .unwrap();
+            let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+            for method in ["initialize", "notifications/initialized"] {
+                let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                    panic!("expected exact-2024 initialization");
+                };
+                assert_eq!(request.method, method);
+            }
+            let next_id = client.next_id;
+            let error = client
+                .request_final_core_with_cancellation(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    "tools/list",
+                    serde_json::json!({}),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidParams);
+            assert_eq!(client.next_id, next_id);
+            assert!(client.transient_request.is_none());
+            assert!(!client.closed);
+            client.close(&cx).await.unwrap();
+            assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
         });
     }
 
