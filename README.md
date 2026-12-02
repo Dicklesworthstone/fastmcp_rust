@@ -1133,10 +1133,56 @@ repeated operation and caller.
 
 Both files must be readable regular files without duplicate JSON members.
 The saved result is limited to 6 MiB and answers to 1 MiB. `--json` preserves
-unredacted result content, including continuation state. Resume files and manual
-input capabilities require an explicit HTTP endpoint with `modern-only` policy;
-they cannot be used with Auto negotiation, legacy routes, or a newly spawned
-stdio server. Timeouts and peer errors exit nonzero without replaying the action.
+unredacted result content, including continuation state. Saved resume files
+require an explicit HTTP endpoint with `modern-only` policy; they cannot be
+used with Auto negotiation, legacy routes, or a newly spawned stdio server.
+Without `--interactive-input`, input capabilities have the same HTTP-only
+restriction. Timeouts and peer errors exit nonzero without replaying the action.
+
+### Interactive CLI input on the same connection (current source tree, Unix)
+
+Add `--interactive-input` to `call`, `read`, or `prompt` to review and answer
+modern input requests while retaining the same stdio child or HTTP client:
+
+```bash
+fastmcp call publish-report \
+  --server ./my-mcp-server --protocol-policy modern-only \
+  --input-capability elicitation-form --interactive-input \
+  --arguments-file arguments.json --timeout 120 --json
+```
+
+The CLI opens its controlling terminal before contacting the server. Each
+round displays the configured server, operation, and complete input requests
+as escaped JSON. Type one JSON object keyed by every request ID, then press
+Enter to submit it. For an approval form, an answer might be
+`{"approval":{"action":"accept","content":{"approved":true}}}`. Use
+`{"approval":{"action":"decline"}}` or `{"approval":{"action":"cancel"}}`
+to answer that elicitation without content, or `/cancel` to stop the entire
+operation without sending another continuation.
+
+Answers must cover the complete current batch and match each request's type.
+Form answers are checked against the requested schema and cannot include
+unrequested fields. Invalid answers can be corrected before anything is sent.
+The command must own the terminal's foreground process group, with canonical
+line editing and visible echo enabled. Pending input is flushed after each
+new review so a pasted answer cannot silently approve a later round. The
+complete escaped review must fit within 64 KiB.
+Prompts use the terminal, while stdout remains available for the final result.
+
+Select only the capabilities you intend to answer: `elicitation-form`, `roots`,
+or `sampling`. Roots and sampling use manually supplied typed JSON; the CLI
+does not scan directories or call a model. Live URL elicitation requires a
+transaction policy that this command does not yet provide, so
+`elicitation-url` is refused before contact in interactive mode.
+
+The SDK retains opaque continuation state, preserves the original operation
+and deadline, assigns fresh request IDs, and enforces cumulative round and
+byte limits. Time spent reviewing input consumes the original `--timeout`.
+Cancellation and signals close the retained operation and its owned process.
+Interactive mode requires `modern-only` and an attached Unix controlling
+terminal; it cannot be combined with saved resume files, Tasks, completion,
+WebSocket, or legacy negotiation. If no suitable controlling terminal is
+available, this mode fails before spawning a server or opening a connection.
 
 ### Client request deadlines (current source tree)
 

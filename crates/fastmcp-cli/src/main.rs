@@ -26,6 +26,8 @@
 #![forbid(unsafe_code)]
 #![recursion_limit = "256"]
 
+#[cfg(unix)]
+mod interactive_input;
 #[cfg(feature = "tasks")]
 mod task_poll;
 #[cfg(feature = "websocket-experimental")]
@@ -1070,10 +1072,18 @@ struct OperationConnection {
     /// Protocol-policy selection for this connection.
     #[arg(long, value_enum, default_value_t = CliProtocolPolicy::default())]
     protocol_policy: CliProtocolPolicy,
-    /// Manual embedded input capability (repeatable); requires modern-only HTTP.
-    /// Requests are emitted for review, never resolved automatically.
+    /// Embedded input capability (repeatable). Requires modern-only HTTP,
+    /// or same-process stdio with --interactive-input.
     #[arg(long, value_enum)]
     input_capability: Vec<OperationInputCapability>,
+    /// Review live input requests on the Unix controlling terminal and submit
+    /// typed JSON answers with Enter. Requires modern-only, explicit input
+    /// capabilities, and stdio or HTTP. /cancel stops the operation.
+    #[arg(long, requires = "input_capability", conflicts_with_all = [
+        "resume_result_file", "input_responses_file", "websocket_url",
+        "legacy_sse_url", "legacy_message_url",
+    ])]
+    interactive_input: bool,
     /// Resume from a saved input_required result JSON file (at most 6 MiB).
     /// Repeat the original endpoint, operation, target, arguments, and capabilities.
     #[arg(long, value_name = "PATH", requires = "input_responses_file")]
@@ -7085,6 +7095,32 @@ fn read_operation_arguments(
 /// A fresh stdio process cannot own another process's continuation state, and
 /// an Auto connection must never carry that state into a different wire era.
 fn validate_operation_input_policy(connection: &OperationConnection) -> McpResult<()> {
+    if connection.interactive_input {
+        if connection
+            .input_capability
+            .iter()
+            .any(|capability| matches!(capability, OperationInputCapability::ElicitationUrl))
+        {
+            return Err(fastmcp_core::McpError::invalid_params(
+                "--interactive-input supports form elicitation, roots and manually supplied sampling; URL elicitation requires a transaction URL policy and remains available only through explicit HTTP resume files",
+            ));
+        }
+        if !cfg!(unix)
+            || connection.protocol_policy != CliProtocolPolicy::ModernOnly
+            || connection.input_capability.is_empty()
+            || (connection.server.is_some() == connection.http_url.is_some())
+            || connection.websocket_url.is_some()
+            || connection.legacy_sse_url.is_some()
+            || connection.legacy_message_url.is_some()
+            || connection.resume_result_file.is_some()
+            || connection.input_responses_file.is_some()
+        {
+            return Err(fastmcp_core::McpError::invalid_params(
+                "--interactive-input requires Unix, --protocol-policy modern-only, explicit --input-capability selections, and exactly one --server or --http-url, without saved resume files",
+            ));
+        }
+        return Ok(());
+    }
     let has_manual_input = !connection.input_capability.is_empty()
         || connection.resume_result_file.is_some()
         || connection.input_responses_file.is_some();
@@ -7318,6 +7354,7 @@ async fn cmd_operation(
     }
     if let CoreOperation::Complete(completion) = operation {
         if !connection.input_capability.is_empty()
+            || connection.interactive_input
             || connection.resume_result_file.is_some()
             || connection.input_responses_file.is_some()
         {
@@ -7345,6 +7382,7 @@ async fn cmd_operation(
             || !matches!(operation, CoreOperation::Call(_))
             || connection.protocol_policy != CliProtocolPolicy::ModernOnly
             || !connection.input_capability.is_empty()
+            || connection.interactive_input
             || connection.resume_result_file.is_some()
             || connection.input_responses_file.is_some())
     {
@@ -7460,13 +7498,19 @@ async fn stdio_operation(
     budget: OperationBudget,
     mode: CallTaskMode,
 ) -> McpResult<Option<fastmcp_protocol::CoreResult>> {
+    let mut interaction = connection
+        .interactive_input
+        .then(|| interactive_input::Session::open(cx, connection, method, &parameters, budget))
+        .transpose()?;
+    let cancellation = fastmcp_core::McpRequestCancellation::new();
     let remaining = budget.remaining(cx)?;
     let args = connection
         .server_arg
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>();
-    let mut client = client_builder_for_protocol_policy(connection.protocol_policy)?
+    let builder = client_builder_for_protocol_policy(connection.protocol_policy)?
+        .capabilities(operation_input_capabilities(&connection.input_capability))
         .owned_process_group(true)
         // Keep a non-Auto handshake in the first-use future below, so the
         // caller retains the client for explicit cleanup if that future expires.
@@ -7478,16 +7522,28 @@ async fn stdio_operation(
             std::time::Duration::ZERO,
             remaining.min(std::time::Duration::from_secs(120)),
         )?
-        .request_timeout_policy(OperationBudget::request_policy(remaining)?)
-        .connect_stdio_with_cx(cx, server, &args)
-        .await
-        .map_err(|error| {
-            operation_failure(error, "could not establish the stdio MCP connection")
-        })?;
+        .request_timeout_policy(OperationBudget::request_policy(remaining)?);
+    let connect = async {
+        builder
+            .connect_stdio_with_cx(cx, server, &args)
+            .await
+            .map_err(|error| {
+                operation_failure(error, "could not establish the stdio MCP connection")
+            })
+    };
+    let mut client = match interaction.as_mut() {
+        Some(interaction) => interaction.wait(cx, &cancellation, connect).await?,
+        None => connect.await?,
+    };
     let acquisition = async {
         let remaining = budget.remaining(cx)?;
         client.set_request_timeout_policy(OperationBudget::request_policy(remaining)?)?;
-        let cancellation = fastmcp_core::McpRequestCancellation::new();
+        if let Some(interaction) = interaction.as_mut() {
+            return interaction
+                .stdio_operation(cx, &mut client, &cancellation, method, parameters)
+                .await
+                .map(Some);
+        }
         #[cfg(feature = "tasks")]
         if mode != CallTaskMode::Core {
             return Box::pin(task_aware_stdio_tool_call(
@@ -7539,6 +7595,12 @@ async fn http_operation(
     budget: OperationBudget,
     mode: CallTaskMode,
 ) -> McpResult<Option<fastmcp_protocol::CoreResult>> {
+    #[cfg(unix)]
+    let mut interaction = connection
+        .interactive_input
+        .then(|| interactive_input::Session::open(cx, connection, method, &parameters, budget))
+        .transpose()?;
+    let cancellation = fastmcp_core::McpRequestCancellation::new();
     let plan = http_inspect_protocol_plan(
         connection.http_url.as_deref(),
         connection.legacy_sse_url.as_deref(),
@@ -7548,7 +7610,7 @@ async fn http_operation(
     let builder = http_client_builder(plan, connection.bearer_token_file.as_deref())?
         .capabilities(operation_input_capabilities(&connection.input_capability));
     let remaining = budget.remaining(cx)?;
-    let mut client = asupersync::time::timeout(
+    let connect = asupersync::time::timeout(
         cx.now(),
         remaining,
         Box::pin(
@@ -7556,14 +7618,32 @@ async fn http_operation(
                 .request_timeout_policy(OperationBudget::request_policy(remaining)?)
                 .connect_http_client_with_cx(cx),
         ),
-    )
-    .await
-    .map_err(|_| OperationBudget::timeout_error())?
-    .map_err(|_| {
-        fastmcp_core::McpError::internal_error("could not establish the HTTP MCP connection")
-    })?;
+    );
+    let connect = async {
+        connect
+            .await
+            .map_err(|_| OperationBudget::timeout_error())?
+            .map_err(|_| {
+                fastmcp_core::McpError::internal_error(
+                    "could not establish the HTTP MCP connection",
+                )
+            })
+    };
+    #[cfg(unix)]
+    let mut client = match interaction.as_mut() {
+        Some(interaction) => interaction.wait(cx, &cancellation, connect).await?,
+        None => connect.await?,
+    };
+    #[cfg(not(unix))]
+    let mut client = connect.await?;
     let remaining = budget.remaining(cx)?;
-    let cancellation = fastmcp_core::McpRequestCancellation::new();
+    #[cfg(unix)]
+    if let Some(interaction) = interaction.as_mut() {
+        return interaction
+            .http_operation(cx, &mut client, &cancellation, method, parameters)
+            .await
+            .map(Some);
+    }
     #[cfg(feature = "tasks")]
     if mode != CallTaskMode::Core {
         return Box::pin(task_aware_http_tool_call(

@@ -5403,6 +5403,231 @@ done
     }
 }
 
+#[cfg(unix)]
+mod interactive_input_admission {
+    use super::*;
+
+    /// These invalid combinations must fail before terminal admission as well
+    /// as before spawning or connecting. A headless error would otherwise mask
+    /// a missing policy check when this suite runs without a controlling tty.
+    fn assert_refused_before_contact(
+        operation: &[&str],
+        policy: &str,
+        options: &[&str],
+        transports: &[&str],
+        expected_diagnostics: &[&str],
+    ) {
+        let root = TestTempDir::new("interactive-admission");
+        let marker = root.join("unapproved-server-start");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        for transport in transports {
+            let mut command = Command::new(get_binary_path());
+            command
+                .args(operation)
+                .args([
+                    "--interactive-input",
+                    "--protocol-policy",
+                    policy,
+                    "--timeout",
+                    "1",
+                    "--json",
+                ])
+                .args(options)
+                .stdin(Stdio::null())
+                .env("FASTMCP_CHECK_FOR_UPDATES", "0")
+                .env("NO_COLOR", "1");
+            match *transport {
+                "stdio" => {
+                    command
+                        .args([
+                            "--server",
+                            "/bin/sh",
+                            "--server-arg=-c",
+                            "--server-arg",
+                            "printf started > \"$1\"",
+                            "--server-arg=interactive-admission",
+                            "--server-arg",
+                        ])
+                        .arg(&marker);
+                }
+                "http" => {
+                    command
+                        .arg("--http-url")
+                        .arg(format!("http://{address}/mcp"));
+                }
+                "websocket" => {
+                    command
+                        .arg("--websocket-url")
+                        .arg(format!("ws://{address}/mcp"));
+                }
+                "legacy-sse" => {
+                    command
+                        .arg("--legacy-sse-url")
+                        .arg(format!("http://{address}/events"))
+                        .arg("--legacy-message-url")
+                        .arg(format!("http://{address}/messages"));
+                }
+                _ => panic!("unknown admission fixture transport"),
+            }
+            let output = run_with_deadline(command, Duration::from_secs(5))
+                .expect("invalid interactive input admission must settle without peer work");
+            let diagnostics = format!("{}{}", stdout_str(&output), stderr_str(&output));
+            assert!(!output.status.success(), "{transport}: {diagnostics}");
+            assert!(
+                expected_diagnostics
+                    .iter()
+                    .any(|expected| diagnostics.contains(*expected)),
+                "{transport} must reject the selected policy or argument: {diagnostics}",
+            );
+            assert!(
+                !diagnostics.contains("controlling terminal")
+                    && !diagnostics.contains("could not establish"),
+                "{transport} reached terminal or connection admission before rejecting its arguments: {diagnostics}",
+            );
+            assert!(
+                !marker.exists(),
+                "invalid interactive options spawned their server"
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "invalid interactive options contacted their configured endpoint",
+            );
+        }
+    }
+
+    #[test]
+    fn interactive_input_requires_explicit_capabilities_and_the_modern_protocol() {
+        assert_refused_before_contact(
+            &["call", "review"],
+            "modern-only",
+            &[],
+            &["stdio", "http"],
+            &["--input-capability"],
+        );
+        for policy in ["auto", "legacy-only"] {
+            assert_refused_before_contact(
+                &["call", "review"],
+                policy,
+                &["--input-capability", "roots"],
+                &["stdio", "http"],
+                &["--protocol-policy modern-only", "FeatureUnavailable"],
+            );
+        }
+        assert_refused_before_contact(
+            &["call", "review"],
+            "modern-only",
+            &["--input-capability", "roots"],
+            &["websocket", "legacy-sse"],
+            &[
+                "cannot be used with",
+                "exactly one --server or --http-url",
+                "FeatureUnavailable",
+            ],
+        );
+    }
+
+    #[test]
+    fn interactive_input_refuses_saved_continuations_and_live_url_capabilities() {
+        for files in [
+            vec!["--resume-result-file", "/not-read/interactive-result"],
+            vec!["--input-responses-file", "/not-read/interactive-responses"],
+            vec![
+                "--resume-result-file",
+                "/not-read/interactive-result",
+                "--input-responses-file",
+                "/not-read/interactive-responses",
+            ],
+        ] {
+            let mut options = vec!["--input-capability", "roots"];
+            options.extend(files);
+            assert_refused_before_contact(
+                &["call", "review"],
+                "modern-only",
+                &options,
+                &["stdio", "http"],
+                &[
+                    "cannot be used with",
+                    "without saved resume files",
+                    "required arguments",
+                ],
+            );
+        }
+        for options in [
+            vec!["--input-capability", "elicitation-url"],
+            vec![
+                "--input-capability",
+                "roots",
+                "--input-capability",
+                "elicitation-url",
+            ],
+        ] {
+            assert_refused_before_contact(
+                &["call", "review"],
+                "modern-only",
+                &options,
+                &["stdio", "http"],
+                &["URL elicitation requires a transaction URL policy"],
+            );
+        }
+    }
+
+    #[test]
+    fn interactive_input_cannot_join_task_creation_or_completion_commands() {
+        for task_flag in ["--wait", "--accept-task"] {
+            assert_refused_before_contact(
+                &["call", "review", task_flag],
+                "modern-only",
+                &["--input-capability", "roots"],
+                &["stdio", "http"],
+                &["without manual input capabilities", "FeatureUnavailable"],
+            );
+        }
+        assert_refused_before_contact(
+            &[
+                "complete",
+                "--prompt",
+                "review",
+                "--argument",
+                "label",
+                "--value",
+                "a",
+            ],
+            "modern-only",
+            &["--input-capability", "roots"],
+            &["stdio", "http"],
+            &["completion does not accept input capabilities"],
+        );
+    }
+
+    #[test]
+    fn interactive_input_rejects_ambiguous_arguments_before_opening_a_terminal() {
+        for arguments in ["{", r#"{"label":"first","label":"second"}"#, "[]"] {
+            assert_refused_before_contact(
+                &["call", "review"],
+                "modern-only",
+                &["--input-capability", "roots", "--arguments", arguments],
+                &["stdio", "http"],
+                &["arguments must be one JSON object"],
+            );
+        }
+        assert_refused_before_contact(
+            &["prompt", "review"],
+            "modern-only",
+            &[
+                "--input-capability",
+                "roots",
+                "--arguments",
+                r#"{"name":1}"#,
+            ],
+            &["stdio", "http"],
+            &["prompt arguments must be a JSON object with string values"],
+        );
+    }
+}
+
 // Exercise call --wait through the public binary: creation and observation must
 // share the connection's request-ID allocator and exactly one tool dispatch.
 #[cfg(all(unix, feature = "tasks"))]
