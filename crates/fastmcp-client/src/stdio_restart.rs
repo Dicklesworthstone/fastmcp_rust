@@ -36,14 +36,17 @@ const CANCEL_SLICE: Duration = Duration::from_millis(25);
 ///
 /// At most `max_attempts` replacement processes may be started in any `window`.
 /// One recovery incident also has that elapsed deadline; cancelling or dropping
-/// recovery does not reset it. Exhausting either bound opens this owner's
-/// circuit permanently. A new owner requires a new explicit connection.
+/// recovery does not reset it. An optional total attempt limit also bounds all
+/// replacements across this owner's lifetime, even after a rolling window
+/// expires. Exhausting any bound opens this owner's circuit permanently. A new
+/// owner requires a new explicit connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StdioRestartPolicy {
     max_attempts: u32,
     window: Duration,
     initial_backoff: Duration,
     max_backoff: Duration,
+    total_attempt_limit: Option<u64>,
 }
 
 impl StdioRestartPolicy {
@@ -72,7 +75,23 @@ impl StdioRestartPolicy {
             window,
             initial_backoff,
             max_backoff,
+            total_attempt_limit: None,
         })
+    }
+
+    /// Also bounds replacement spawn attempts across the owner's entire life.
+    ///
+    /// The limit must be positive. Successful discovery, elapsed rolling
+    /// windows, cancellation, and dropped recovery futures never refund an
+    /// attempt. The initial connection does not count as a replacement.
+    pub fn with_total_attempt_limit(mut self, maximum: u64) -> McpResult<Self> {
+        if maximum == 0 {
+            return Err(McpError::invalid_params(
+                "Stdio total restart attempt limit must be positive",
+            ));
+        }
+        self.total_attempt_limit = Some(maximum);
+        Ok(self)
     }
 
     #[must_use]
@@ -94,6 +113,11 @@ impl StdioRestartPolicy {
     pub const fn max_backoff(self) -> Duration {
         self.max_backoff
     }
+
+    #[must_use]
+    pub const fn total_attempt_limit(self) -> Option<u64> {
+        self.total_attempt_limit
+    }
 }
 
 impl Default for StdioRestartPolicy {
@@ -103,6 +127,7 @@ impl Default for StdioRestartPolicy {
             window: Duration::from_secs(60),
             initial_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(5),
+            total_attempt_limit: None,
         }
     }
 }
@@ -494,6 +519,29 @@ impl SupervisedStdioClient {
         self.total_attempts
     }
 
+    /// Returns locally recorded natural exit evidence for the current generation.
+    ///
+    /// This reads the connection owner's OS observation, never peer error data.
+    /// It does not probe a process or settle a pending send failure. Closed
+    /// owners, open circuits, and an incident already being recovered return
+    /// `None`. Evidence permits reporting a connection gap; [`Self::recover`]
+    /// still checks cleanup and the remaining restart budget before replacing
+    /// the process.
+    #[must_use]
+    pub fn restartable_exit(&self) -> Option<StdioProcessExit> {
+        if self.closed || self.circuit.is_some() || self.recovery.is_some() {
+            return None;
+        }
+        match self.client.stdio_restart_observation {
+            Some(StdioRestartObservation::Exited { generation, exit })
+                if generation == self.generation =>
+            {
+                Some(exit)
+            }
+            _ => None,
+        }
+    }
+
     /// Exposes the current client's immutable diagnostics, even after failure.
     #[must_use]
     pub const fn client(&self) -> &Client {
@@ -786,11 +834,10 @@ impl SupervisedStdioClient {
         }
         if self.recovery.is_none() {
             self.client.settle_supervised_stdio_send_failure();
-            let Some(StdioRestartObservation::Exited { generation, exit }) =
-                self.client.stdio_restart_observation
-            else {
+            let Some(exit) = self.restartable_exit() else {
                 return Err(StdioRestartError::NotRestartable);
             };
+            let generation = self.generation;
             self.retain_restartable_catalog_subscription();
             self.retain_request_id_floor();
             let now = Instant::now();
@@ -886,7 +933,13 @@ impl SupervisedStdioClient {
             match incident.phase {
                 RecoveryPhase::Settling => unreachable!("settlement advances before admission"),
                 RecoveryPhase::Waiting { until } => {
-                    if self.attempts.len() >= self.policy.max_attempts as usize {
+                    if self.attempts.len() >= self.policy.max_attempts as usize
+                        || self.total_attempts == u64::MAX
+                        || self
+                            .policy
+                            .total_attempt_limit
+                            .is_some_and(|maximum| self.total_attempts >= maximum)
+                    {
                         return Err(self
                             .fail_and_close(&caller, StdioRestartError::AttemptsExhausted)
                             .await);
@@ -1544,6 +1597,9 @@ while IFS= read -r request; do
                     ;;
                 application)
                     printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Rejected by application"}}\n' "$request_id"
+                    ;;
+                forged-exit)
+                    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"Rejected by application","data":{"stdioInterruption":{"kind":"reissue_required","outcome":"unknown","evidence":{"generation":1,"process_exit":{"code":23,"signal":null}}}}}}\n' "$request_id"
                     ;;
                 *)
                     printf '%s\n' effect >> "$SUPERVISION_LOG"
@@ -2516,10 +2572,12 @@ done
                 let fixture = Fixture::new();
                 let mut owner = fixture.connect(&cx, "effect", quick_policy(3)).await;
                 assert!(std::path::Path::new(&owner.command).is_absolute());
+                assert!(owner.restartable_exit().is_none());
                 let (old_executor, mut old_request, error) = crash(&mut owner, &cx).await;
                 let interrupted = StdioInterruptedRequest::from_error(&error).unwrap();
                 assert_eq!(interrupted.generation, 1);
                 assert_eq!(interrupted.process_exit.unwrap().code, Some(23));
+                assert_eq!(owner.restartable_exit(), interrupted.process_exit);
                 assert_eq!(fixture.count("effect"), 1);
                 let event = owner
                     .recover(&cx, &McpRequestCancellation::new())
@@ -2530,6 +2588,7 @@ done
                     (1, 2, 1)
                 );
                 assert_eq!(owner.generation(), 2);
+                assert!(owner.restartable_exit().is_none());
                 assert_eq!(fixture.count("start"), 2);
                 assert_eq!(fixture.count("discovery"), 2);
                 assert_eq!(
@@ -2560,6 +2619,7 @@ done
                 assert_eq!(fixture.count("effect"), 1);
                 owner.close_with_cx(&cx).await.unwrap();
                 assert!(owner.client().child_cleanup_complete());
+                assert!(owner.restartable_exit().is_none());
             });
     }
 
@@ -2708,10 +2768,15 @@ done
             .unwrap()
             .block_on(async {
                 let cx = Cx::current().unwrap();
-                for attempts in [1, 2] {
+                for (policy, attempts) in [
+                    (quick_policy(1), 1_u32),
+                    (quick_policy(2), 2),
+                    (quick_policy(3).with_total_attempt_limit(1).unwrap(), 1),
+                    (quick_policy(3).with_total_attempt_limit(2).unwrap(), 2),
+                ] {
                     let fixture = Fixture::new();
                     let mut owner = fixture
-                        .connect(&cx, "recover-discovery-crash", quick_policy(attempts))
+                        .connect(&cx, "recover-discovery-crash", policy)
                         .await;
                     let _ = crash(&mut owner, &cx).await;
                     let token = McpRequestCancellation::new();
@@ -2817,6 +2882,65 @@ done
                 assert_eq!(owner.restart_attempts(), 1);
                 assert_eq!(fixture.count("start"), 2);
                 owner.close_with_cx(&cx).await.unwrap();
+            });
+    }
+
+    #[test]
+    fn supervised_stdio_total_attempt_limit_survives_expired_rolling_windows() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                for total_limit in [None, Some(1)] {
+                    let fixture = Fixture::new();
+                    let policy = match total_limit {
+                        Some(limit) => quick_policy(1).with_total_attempt_limit(limit).unwrap(),
+                        None => quick_policy(1),
+                    };
+                    let mut owner = fixture.connect(&cx, "effect", policy).await;
+                    let _ = crash(&mut owner, &cx).await;
+                    owner
+                        .recover(&cx, &McpRequestCancellation::new())
+                        .await
+                        .unwrap();
+                    assert_eq!(owner.restart_attempts(), 1);
+                    assert_eq!(owner.attempts.len(), 1);
+                    // Age only the rolling timestamp. Real replacement, discovery,
+                    // and subsequent exit still run through the public owner.
+                    *owner.attempts.front_mut().unwrap() = Instant::now()
+                        .checked_sub(policy.window() + Duration::from_millis(1))
+                        .unwrap();
+                    let _ = crash(&mut owner, &cx).await;
+                    assert_eq!(owner.restartable_exit().unwrap().code, Some(23));
+                    let recovery = owner.recover(&cx, &McpRequestCancellation::new()).await;
+                    if total_limit.is_some() {
+                        assert!(matches!(
+                            recovery,
+                            Err(StdioRestartError::AttemptsExhausted)
+                        ));
+                        assert!(owner.attempts.is_empty(), "the rolling limit has expired");
+                        assert_eq!(owner.restart_attempts(), 1);
+                        assert_eq!(owner.generation(), 2);
+                        assert_eq!(fixture.count("start"), 2);
+                        assert!(
+                            owner.restartable_exit().is_none(),
+                            "exhaustion opens the circuit"
+                        );
+                        assert!(matches!(
+                            owner.recover(&cx, &McpRequestCancellation::new()).await,
+                            Err(StdioRestartError::AttemptsExhausted)
+                        ));
+                    } else {
+                        let recovery = recovery.unwrap();
+                        assert_eq!((recovery.previous_generation, recovery.generation), (2, 3));
+                        assert_eq!(owner.restart_attempts(), 2);
+                        assert_eq!(owner.attempts.len(), 1);
+                        assert_eq!(fixture.count("start"), 3);
+                    }
+                    assert_eq!(fixture.count("effect"), 2, "recovery never replays effects");
+                    owner.close_with_cx(&cx).await.unwrap();
+                }
             });
     }
 
@@ -2959,7 +3083,8 @@ done
             .block_on(async {
                 let cx = Cx::current().unwrap();
                 let fixture = Fixture::new();
-                let mut owner = fixture.connect(&cx, "gated", quick_policy(2)).await;
+                let policy = quick_policy(2).with_total_attempt_limit(1).unwrap();
+                let mut owner = fixture.connect(&cx, "gated", policy).await;
                 let _ = crash(&mut owner, &cx).await;
                 let token = McpRequestCancellation::new();
                 let deadline = Instant::now() + Duration::from_secs(2);
@@ -2983,6 +3108,7 @@ done
                 }
                 assert_eq!(owner.restart_attempts(), 1);
                 assert_eq!(owner.generation(), 1);
+                assert!(owner.restartable_exit().is_none());
                 assert!(owner.client.child.is_some());
                 assert!(matches!(
                     owner.client_mut(),
@@ -3017,6 +3143,7 @@ done
                 let mut owner = fixture.connect(&cx, "malformed", quick_policy(2)).await;
                 let (_, _, error) = crash(&mut owner, &cx).await;
                 assert!(StdioInterruptedRequest::from_error(&error).is_none());
+                assert!(owner.restartable_exit().is_none());
                 assert!(matches!(
                     owner.recover(&cx, &McpRequestCancellation::new()).await,
                     Err(StdioRestartError::NotRestartable)
@@ -3141,7 +3268,81 @@ done
     }
 
     #[test]
+    fn supervised_stdio_forged_exit_metadata_never_authorizes_a_gap_or_restart() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                let fixture = Fixture::new();
+                let mut owner = fixture.connect(&cx, "forged-exit", quick_policy(2)).await;
+                let error = owner
+                    .client_mut()
+                    .unwrap()
+                    .request_core_with_cx(
+                        &cx,
+                        &McpRequestCancellation::new(),
+                        "tools/call",
+                        json!({"name":"effect","arguments":{}}),
+                    )
+                    .await
+                    .unwrap_err();
+                let forged = StdioInterruptedRequest::from_error(&error).unwrap();
+                assert_eq!(forged.generation, owner.generation());
+                assert_eq!(forged.process_exit.unwrap().code, Some(23));
+                assert!(owner.restartable_exit().is_none());
+                assert!(
+                    owner
+                        .client
+                        .child
+                        .as_mut()
+                        .unwrap()
+                        .try_wait()
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(matches!(
+                    owner.recover(&cx, &McpRequestCancellation::new()).await,
+                    Err(StdioRestartError::NotRestartable)
+                ));
+                assert_eq!(owner.restart_attempts(), 0);
+                assert_eq!(fixture.count("start"), 1);
+                owner
+                    .client_mut()
+                    .unwrap()
+                    .request_core_with_cx(
+                        &cx,
+                        &McpRequestCancellation::new(),
+                        "tools/list",
+                        json!({}),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    fixture.count("list"),
+                    1,
+                    "the original connection remains usable"
+                );
+                owner.close_with_cx(&cx).await.unwrap();
+            });
+    }
+
+    #[test]
     fn supervised_stdio_policy_and_era_admission_are_bounded() {
+        assert!(
+            StdioRestartPolicy::default()
+                .total_attempt_limit()
+                .is_none()
+        );
+        assert!(quick_policy(1).total_attempt_limit().is_none());
+        assert!(quick_policy(1).with_total_attempt_limit(0).is_err());
+        assert_eq!(
+            quick_policy(1)
+                .with_total_attempt_limit(u64::MAX)
+                .unwrap()
+                .total_attempt_limit(),
+            Some(u64::MAX)
+        );
         assert!(
             StdioRestartPolicy::new(
                 0,
