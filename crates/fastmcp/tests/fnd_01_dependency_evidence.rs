@@ -50572,9 +50572,9 @@ activate = 1\n";
     /// ruling. This mechanism must not become the route by which a pin move is
     /// sanctioned.
     const TOOLCHAIN_WORKSPACE_INPUT_PROVENANCE: [(&str, &str); 3] = [
-        ("Cargo.toml", "b5b1cc91c3ff562fbee50e63d8181366a9af4108"),
-        ("Cargo.lock", "b5b1cc91c3ff562fbee50e63d8181366a9af4108"),
-        ("rust-toolchain.toml", "6a7e856662ce8607fb35b9f5670cef9ffbecc203"),
+        ("Cargo.toml", "a1b146fec0e7f11ae7d50cd63f1e4df987c78e35"),
+        ("Cargo.lock", "a1b146fec0e7f11ae7d50cd63f1e4df987c78e35"),
+        ("rust-toolchain.toml", "a1b146fec0e7f11ae7d50cd63f1e4df987c78e35"),
     ];
 
     /// bd-veqqv, PARTIAL AND SAYING SO: the half of the interlock that is
