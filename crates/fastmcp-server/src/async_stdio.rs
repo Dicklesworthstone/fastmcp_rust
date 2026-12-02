@@ -16,6 +16,7 @@ use std::task::Poll;
 use asupersync::io::{AsyncRead, AsyncWrite};
 use asupersync::sync::Notify;
 use asupersync::time::Sleep;
+use fastmcp_core::runtime::{CallerContextFuture, with_caller_context};
 use fastmcp_transport::memory::{MemoryRecvHalf, MemorySendHalf, MemoryTransport};
 use fastmcp_transport::{
     AsyncStdioRecvHalf, AsyncStdioSendHalf, AsyncStdioTransport, ReceivedTransportFrame,
@@ -34,6 +35,12 @@ const DOCUMENT_BYTES: usize = 10 * 1024 * 1024;
 const SUBSCRIPTION_LIFETIME: Duration = Duration::from_hours(1);
 #[cfg(feature = "tasks")]
 const TASK_SERVICE_HEALTH_INTERVAL: Duration = Duration::from_millis(100);
+
+fn native_timer_available(cx: &Cx) -> bool {
+    cx.capabilities().time
+        && Cx::current().is_none_or(|host| host.capabilities().time)
+        && cx.timer_driver().is_some()
+}
 
 type RequestWork = Pin<Box<dyn Future<Output = McpResult<()>> + Send>>;
 type ReadWork<R> =
@@ -515,15 +522,22 @@ where
 {
     /// Serves with the same admission, cancellation, and drain contract as
     /// [`Server::serve_stdio_io`]. The caller owns the runtime and endpoints.
-    pub async fn serve(mut self, cx: &Cx) -> McpResult<()> {
-        let (server, reader, writer) = self.parts.take().expect("one owned stdio connection");
-        let result = server
-            .serve_stdio_io_with_output(cx, reader, writer, Arc::clone(&self.output))
-            .await;
-        if result.is_err() {
-            self.output.record_failure(false);
-        }
-        result
+    pub async fn serve(self, cx: &Cx) -> McpResult<()> {
+        // Retain the host's initial and subsequently narrowed capabilities
+        // through startup, dispatch and endpoint destruction. The explicit
+        // caller still owns identity, cancellation, budget and runtime drivers.
+        CallerContextFuture::new(cx, async move {
+            let mut bound = self;
+            let (server, reader, writer) = bound.parts.take().expect("one owned stdio connection");
+            let result = server
+                .serve_stdio_io_with_output(cx, reader, writer, Arc::clone(&bound.output))
+                .await;
+            if result.is_err() {
+                bound.output.record_failure(false);
+            }
+            result
+        })
+        .await
     }
 }
 
@@ -1287,16 +1301,16 @@ where
         {
             return Poll::Ready(());
         }
-        let _cleanup = Cx::set_current(Some(cleanup_cx.clone()));
-        if cleanup_cx.now() >= deadline
-            || cleanup_cx.masked(|| timeout.as_mut().poll(task)).is_ready()
-        {
+        let expired = with_caller_context(cleanup_cx, || {
+            cleanup_cx.now() >= deadline
+                || cleanup_cx.masked(|| timeout.as_mut().poll(task)).is_ready()
+        });
+        if expired {
             return Poll::Ready(());
         }
         // Mask only the cleanup timer. Request authority stays cancelled and
         // its original deadline still prevents new application effects.
-        let _request = Cx::set_current(Some(request_cx.clone()));
-        dispatch.as_mut().poll(task).map(|_| ())
+        with_caller_context(request_cx, || dispatch.as_mut().poll(task).map(|_| ()))
     })
     .await;
     selected
@@ -1492,17 +1506,20 @@ fn prepare_request(
                 .budget()
                 .deadline
                 .map(|deadline| Box::pin(Sleep::new(deadline)));
-            let mut dispatch = Box::pin(Arc::clone(&server).dispatch_with_protocol_policy_owned(
-                ProtocolPolicy::ModernOnly,
-                &inbound,
-                request,
-                raw_params.map(Arc::<str>::from),
-                Some(receipt),
-                None,
-                None,
-                dispatch_cancellation.clone(),
-                owner.subscription_terminal.clone(),
-                notifications,
+            let mut dispatch = Box::pin(CallerContextFuture::new(
+                &request_cx,
+                Arc::clone(&server).dispatch_with_protocol_policy_owned(
+                    ProtocolPolicy::ModernOnly,
+                    &inbound,
+                    request,
+                    raw_params.map(Arc::<str>::from),
+                    Some(receipt),
+                    None,
+                    None,
+                    dispatch_cancellation.clone(),
+                    owner.subscription_terminal.clone(),
+                    notifications,
+                ),
             ));
             let mut progress = ModernDispatchProgress {
                 admitted: owner
@@ -1512,8 +1529,7 @@ fn prepare_request(
                     == ModernDispatchStart::Ready,
                 ..ModernDispatchProgress::default()
             };
-            let selected = poll_fn(|task| {
-                let _caller = Cx::set_current(Some(request_cx.clone()));
+            let selected = poll_fn(|task| with_caller_context(&request_cx, || {
                 if !progress.admitted || owner.cancelled() || caller.checkpoint().is_err() {
                     dispatch_cancellation.cancel();
                     interrupted = true;
@@ -1545,7 +1561,7 @@ fn prepare_request(
                 let response = dispatch.as_mut().poll(task);
                 progress.completed = response.is_ready();
                 response
-            })
+            }))
             .await;
             if interrupted {
                 finish_native_proxy_subscription_dispatch(
@@ -2159,18 +2175,20 @@ impl Legacy2024Handler for NativeLegacyHandler {
                 let mut deadline = budget
                     .deadline
                     .map(|deadline| Box::pin(Sleep::new(deadline)));
-                let mut dispatch = pin!(self.server.dispatch_legacy_2024(
+                let mut dispatch = pin!(CallerContextFuture::new(
                     &request_cx,
-                    self.session_id,
-                    &self.principal,
-                    Some(&runtime),
-                    Some(cancellation.clone()),
-                    &request,
-                    Some(current.authentication.as_ref()),
-                    None,
+                    self.server.dispatch_legacy_2024(
+                        &request_cx,
+                        self.session_id,
+                        &self.principal,
+                        Some(&runtime),
+                        Some(cancellation.clone()),
+                        &request,
+                        Some(current.authentication.as_ref()),
+                        None,
+                    ),
                 ));
-                poll_fn(|task| {
-                    let _caller = Cx::set_current(Some(request_cx.clone()));
+                poll_fn(|task| with_caller_context(&request_cx, || {
                     if self.cx.checkpoint().is_err()
                         || cancellation.is_cancel_requested()
                         || cancelled.as_mut().poll(task).is_ready()
@@ -2191,7 +2209,7 @@ impl Legacy2024Handler for NativeLegacyHandler {
                         )));
                     }
                     dispatch.as_mut().poll(task)
-                })
+                }))
                 .await
             };
             // The dispatch future and its reverse-request guards were dropped
@@ -2896,11 +2914,11 @@ impl Server {
             ));
         }
         cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
-        if cx.timer_driver().is_none() {
+        if !native_timer_available(cx) {
             return Err(server_run_error(
                 "startup",
                 "timer",
-                "Async stdio requires the caller's timer driver",
+                "Async stdio requires the caller's time capability and timer driver",
             ));
         }
         #[cfg(feature = "console")]
@@ -2994,6 +3012,10 @@ impl Server {
     /// Returns policy, missing-timer, startup, protocol-direction, transport,
     /// output-capacity, task-service, or graceful-drain failures to the caller.
     pub async fn serve_memory(self, cx: &Cx, transport: MemoryTransport) -> McpResult<()> {
+        CallerContextFuture::new(cx, self.serve_memory_on_caller(cx, transport)).await
+    }
+
+    async fn serve_memory_on_caller(self, cx: &Cx, transport: MemoryTransport) -> McpResult<()> {
         #[cfg(not(feature = "legacy-2024-11-05"))]
         if self.protocol_policy != ProtocolPolicy::ModernOnly {
             return Err(server_run_error(
@@ -3003,11 +3025,11 @@ impl Server {
             ));
         }
         cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
-        if cx.timer_driver().is_none() {
+        if !native_timer_available(cx) {
             return Err(server_run_error(
                 "startup",
                 "timer",
-                "Async memory serving requires the caller's timer driver",
+                "Async memory serving requires the caller's time capability and timer driver",
             ));
         }
         #[cfg(feature = "console")]
@@ -3080,11 +3102,11 @@ impl Server {
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
-        if cx.timer_driver().is_none() {
+        if !native_timer_available(cx) {
             return Err(server_run_error(
                 "startup",
                 "timer",
-                "Native WebSocket serving requires the caller's timer driver",
+                "Native WebSocket serving requires the caller's time capability and timer driver",
             ));
         }
         let (reader, writer) = transport.into_split();
@@ -3108,6 +3130,31 @@ impl Server {
     }
 
     async fn serve_modern_connection<R: ConnectionReader, W: ConnectionWriter>(
+        server: Arc<Self>,
+        cx: &Cx,
+        reader: R,
+        writer: W,
+        binding: ConnectionBinding,
+        output: Arc<OutputQueue>,
+        #[cfg(feature = "tasks")] hosted_tasks: Option<&tasks::HostedTaskService>,
+    ) -> (McpResult<()>, bool) {
+        CallerContextFuture::new(
+            cx,
+            Self::serve_modern_connection_on_caller(
+                server,
+                cx,
+                reader,
+                writer,
+                binding,
+                output,
+                #[cfg(feature = "tasks")]
+                hosted_tasks,
+            ),
+        )
+        .await
+    }
+
+    async fn serve_modern_connection_on_caller<R: ConnectionReader, W: ConnectionWriter>(
         server: Arc<Self>,
         cx: &Cx,
         reader: R,
@@ -3192,10 +3239,20 @@ impl Server {
                 break;
             }
             let mut changed = pin!(lifetime.output.changed.notified());
-            let event = poll_fn(|task| {
-                let _caller = Cx::set_current(Some(cx.clone()));
+            let event = poll_fn(|task| with_caller_context(cx, || {
                 let _ = changed.as_mut().poll(task);
                 if !stopping {
+                    // Sleep may otherwise fall back to an ambient clock when
+                    // a resumed host scope hides the caller's timer. Losing
+                    // time authority stops admission and begins owned cleanup;
+                    // it never authorizes a fresh timer or broader context.
+                    if !native_timer_available(cx) {
+                        return Poll::Ready(Event::Stop(Some(server_run_error(
+                            "dispatch",
+                            "timer",
+                            "Native connection lost its caller's time capability or timer driver",
+                        ))));
+                    }
                     if let Some(kind) = lifetime.output.failure() {
                         return Poll::Ready(Event::Stop(Some(server_run_error(
                             "send",
@@ -3260,7 +3317,7 @@ impl Server {
                     return Poll::Ready(Event::Output);
                 }
                 Poll::Pending
-            })
+            }))
             .await;
             let mut stop = false;
             match event {
@@ -3502,16 +3559,30 @@ impl Server {
             asupersync::runtime::yield_now().await;
         }
         if let Some(mut writer) = available_writer {
-            let mut closing = pin!(asupersync::time::timeout(
-                cx.now(),
-                STDIO_OUTPUT_COMMIT_TIMEOUT,
-                writer.close(cx),
-            ));
-            let close = poll_fn(|task| {
-                let _caller = Cx::set_current(Some(cx.clone()));
-                closing.as_mut().poll(task)
-            })
-            .await;
+            let denied_time = || {
+                TransportError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Native connection close requires the caller's time capability and timer",
+                ))
+            };
+            let close = if native_timer_available(cx) {
+                let mut closing = pin!(asupersync::time::timeout(
+                    cx.now(),
+                    STDIO_OUTPUT_COMMIT_TIMEOUT,
+                    writer.close(cx),
+                ));
+                poll_fn(|task| {
+                    with_caller_context(cx, || {
+                        if !native_timer_available(cx) {
+                            return Poll::Ready(Ok(Err(denied_time())));
+                        }
+                        closing.as_mut().poll(task)
+                    })
+                })
+                .await
+            } else {
+                Ok(Err(denied_time()))
+            };
             match close {
                 Ok(Ok(())) => {}
                 Ok(Err(failure)) => {
@@ -4850,6 +4921,430 @@ mod tests {
     impl Drop for ProbeWriter {
         fn drop(&mut self) {
             self.0.0.lock().unwrap().writer_dropped = true;
+        }
+    }
+
+    mod caller_authority_tests {
+        use super::*;
+        use asupersync::cx::cap::{CapMask, CapSet, CapSetRuntimeMask};
+
+        const ALL: u8 = 0b1_1111;
+        const SPAWN_AND_TIME: u8 = 0b0_0011;
+
+        fn row(cx: &Cx) -> u8 {
+            let caps = cx.capabilities();
+            u8::from(caps.spawn)
+                | (u8::from(caps.time) << 1)
+                | (u8::from(caps.entropy) << 2)
+                | (u8::from(caps.io) << 3)
+                | (u8::from(caps.remote) << 4)
+        }
+
+        #[derive(Default)]
+        struct Observations(Mutex<Vec<(&'static str, u8)>>);
+
+        impl Observations {
+            fn current(&self, stage: &'static str) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((stage, row(&Cx::current().expect("owned caller context"))));
+            }
+
+            fn assert_ceiling(&self, expected: u8, required: &[&str]) {
+                let observations = self.0.lock().unwrap();
+                for (stage, actual) in observations.iter() {
+                    assert_eq!(*actual, expected, "authority widened during {stage}");
+                }
+                for required in required {
+                    assert!(
+                        observations.iter().any(|(stage, _)| stage == required),
+                        "the public serve path never reached {required}: {observations:?}",
+                    );
+                }
+            }
+        }
+
+        struct ObservedReader(ProbeReader, Arc<Observations>);
+
+        impl AsyncRead for ObservedReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                task: &mut Context<'_>,
+                output: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.1.current("read");
+                Pin::new(&mut self.0).poll_read(task, output)
+            }
+        }
+
+        impl Drop for ObservedReader {
+            fn drop(&mut self) {
+                self.1.current("reader_drop");
+            }
+        }
+
+        struct ObservedWriter(ProbeWriter, Arc<Observations>);
+
+        impl AsyncWrite for ObservedWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                task: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.1.current("write");
+                Pin::new(&mut self.0).poll_write(task, bytes)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                task: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.1.current("flush");
+                Pin::new(&mut self.0).poll_flush(task)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                task: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.1.current("shutdown");
+                Pin::new(&mut self.0).poll_shutdown(task)
+            }
+        }
+
+        impl Drop for ObservedWriter {
+            fn drop(&mut self) {
+                self.1.current("writer_drop");
+            }
+        }
+
+        struct ObservedHandler<'a, T> {
+            work: BoxFuture<'a, fastmcp_core::McpOutcome<T>>,
+            caller: Cx,
+            observations: Arc<Observations>,
+        }
+
+        impl<T> ObservedHandler<'_, T> {
+            fn observe(&self, stage: &'static str) {
+                assert_eq!(
+                    Cx::current().unwrap().region_id(),
+                    self.caller.region_id(),
+                    "handler {stage} must retain its request region, including destruction",
+                );
+                self.observations.current(stage);
+            }
+        }
+
+        impl<T> Future for ObservedHandler<'_, T> {
+            type Output = fastmcp_core::McpOutcome<T>;
+
+            fn poll(mut self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Self::Output> {
+                self.observe("handler_poll");
+                self.work.as_mut().poll(task)
+            }
+        }
+
+        impl<T> Drop for ObservedHandler<'_, T> {
+            fn drop(&mut self) {
+                self.observe("handler_drop");
+            }
+        }
+
+        struct ObservedTool(ProbeTool, Arc<Observations>);
+
+        impl ToolHandler for ObservedTool {
+            fn definition(&self) -> Tool {
+                self.0.definition()
+            }
+
+            fn execution_mode(&self) -> ToolExecutionMode {
+                ToolExecutionMode::Async
+            }
+
+            fn call(&self, _: &McpContext, _: serde_json::Value) -> McpResult<Vec<Content>> {
+                panic!("native dispatch must use the asynchronous handler")
+            }
+
+            fn call_async<'a>(
+                &'a self,
+                ctx: &'a McpContext,
+                arguments: serde_json::Value,
+            ) -> BoxFuture<'a, fastmcp_core::McpOutcome<Vec<Content>>> {
+                self.1
+                    .0
+                    .lock()
+                    .unwrap()
+                    .push(("handler_context", row(ctx.cx())));
+                Box::pin(ObservedHandler {
+                    work: self.0.call_async(ctx, arguments),
+                    caller: ctx.cx().clone(),
+                    observations: Arc::clone(&self.1),
+                })
+            }
+
+            fn call_final_outcome_async<'a>(
+                &'a self,
+                ctx: &'a McpContext,
+                arguments: serde_json::Value,
+            ) -> BoxFuture<'a, fastmcp_core::McpOutcome<crate::FinalToolOutcome>> {
+                self.1
+                    .0
+                    .lock()
+                    .unwrap()
+                    .push(("handler_context", row(ctx.cx())));
+                Box::pin(ObservedHandler {
+                    work: self.0.call_final_outcome_async(ctx, arguments),
+                    caller: ctx.cx().clone(),
+                    observations: Arc::clone(&self.1),
+                })
+            }
+        }
+
+        fn observed_server(gate: &Arc<Gate>, observations: &Arc<Observations>) -> Server {
+            Server::new("caller-authority", "1")
+                .protocol_policy(ProtocolPolicy::ModernOnly)
+                .unwrap()
+                .tool(ObservedTool(
+                    ProbeTool(Arc::clone(gate)),
+                    Arc::clone(observations),
+                ))
+                .build()
+        }
+
+        async fn poll_restricted<F: Future>(
+            mut serving: Pin<&mut F>,
+            ceiling: CapMask,
+        ) -> Poll<F::Output> {
+            poll_fn(|task| {
+                // Restriction guards are poll-local: the runtime and siblings
+                // must never inherit a guard across this helper's suspension.
+                let _restriction = Cx::push_restriction(ceiling);
+                Poll::Ready(serving.as_mut().poll(task))
+            })
+            .await
+        }
+
+        async fn drive_until<F: Future<Output = McpResult<()>>>(
+            cx: &Cx,
+            mut serving: Pin<&mut F>,
+            ready: impl Fn() -> bool,
+        ) {
+            asupersync::time::timeout(
+                cx.now(),
+                Duration::from_secs(3),
+                poll_fn(|task| {
+                    assert!(
+                        serving.as_mut().poll(task).is_pending(),
+                        "server stopped before the expected peer observation",
+                    );
+                    if ready() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }),
+            )
+            .await
+            .expect("public native serve must make progress");
+        }
+
+        async fn healthy_sibling(cx: &Cx) {
+            assert_eq!(row(&Cx::current().unwrap()), ALL);
+            assert!(cx.checkpoint().is_ok());
+            let gate = Arc::new(Gate::default());
+            let observations = Arc::new(Observations::default());
+            let io = Arc::new(IoProbe::default());
+            io.allow(usize::MAX);
+            io.feed(&encoded(&call(99, false)));
+            let mut serving = Box::pin(observed_server(&gate, &observations).serve_stdio_io(
+                cx,
+                ObservedReader(ProbeReader(Arc::clone(&io)), Arc::clone(&observations)),
+                ObservedWriter(ProbeWriter(Arc::clone(&io)), Arc::clone(&observations)),
+            ));
+            drive_until(cx, serving.as_mut(), || io.response(99).is_some()).await;
+            assert!(io.response(99).unwrap().error.is_none());
+            io.eof();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(3), serving)
+                .await
+                .unwrap()
+                .unwrap();
+            observations.assert_ceiling(ALL, &["handler_poll", "handler_drop", "writer_drop"]);
+        }
+
+        #[test]
+        fn native_serve_stdio_retains_initial_and_resumed_host_ceiling() {
+            for attenuate_after_suspension in [false, true] {
+                run(|cx| async move {
+                    let gate = Arc::new(Gate::default());
+                    let observations = Arc::new(Observations::default());
+                    let io = Arc::new(IoProbe::default());
+                    io.allow(usize::MAX);
+                    let mut serving =
+                        Box::pin(observed_server(&gate, &observations).serve_stdio_io(
+                            &cx,
+                            ObservedReader(ProbeReader(Arc::clone(&io)), Arc::clone(&observations)),
+                            ObservedWriter(ProbeWriter(Arc::clone(&io)), Arc::clone(&observations)),
+                        ));
+                    if attenuate_after_suspension {
+                        assert!(
+                            poll_restricted(serving.as_mut(), CapMask::all())
+                                .await
+                                .is_pending()
+                        );
+                        observations.0.lock().unwrap().clear();
+                    }
+                    assert!(
+                        poll_restricted(
+                            serving.as_mut(),
+                            CapSet::<true, true, false, false, false>::MASK,
+                        )
+                        .await
+                        .is_pending(),
+                    );
+                    // The host guard has gone away. The connection must keep
+                    // the restriction while dispatching and closing later.
+                    assert_eq!(row(&Cx::current().unwrap()), ALL);
+                    io.feed(&encoded(&call(1, false)));
+                    drive_until(&cx, serving.as_mut(), || io.response(1).is_some()).await;
+                    assert!(io.response(1).unwrap().error.is_none());
+                    io.eof();
+                    asupersync::time::timeout(cx.now(), Duration::from_secs(3), serving)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    observations.assert_ceiling(
+                        SPAWN_AND_TIME,
+                        &[
+                            "read",
+                            "write",
+                            "handler_context",
+                            "handler_poll",
+                            "handler_drop",
+                            "reader_drop",
+                            "writer_drop",
+                        ],
+                    );
+                    healthy_sibling(&cx).await;
+                });
+            }
+        }
+
+        #[test]
+        fn native_serve_stdio_cancellation_drops_handler_under_its_narrow_request_owner() {
+            run(|cx| async move {
+                let gate = Arc::new(Gate::default());
+                let observations = Arc::new(Observations::default());
+                let io = Arc::new(IoProbe::default());
+                io.allow(usize::MAX);
+                io.feed(&encoded(&call(1, true)));
+                let mut serving = Box::pin(observed_server(&gate, &observations).serve_stdio_io(
+                    &cx,
+                    ObservedReader(ProbeReader(Arc::clone(&io)), Arc::clone(&observations)),
+                    ObservedWriter(ProbeWriter(Arc::clone(&io)), Arc::clone(&observations)),
+                ));
+                assert!(
+                    poll_restricted(
+                        serving.as_mut(),
+                        CapSet::<true, true, false, false, false>::MASK
+                    )
+                    .await
+                    .is_pending(),
+                );
+                drive_until(&cx, serving.as_mut(), || {
+                    gate.entered.load(Ordering::Acquire) == 1
+                })
+                .await;
+                // Cancellation arrives from an unrestricted host after the
+                // handler has suspended in its admitted narrow child region.
+                io.feed(&encoded(&cancel(1)));
+                drive_until(&cx, serving.as_mut(), || {
+                    gate.dropped.load(Ordering::Acquire) == 1
+                })
+                .await;
+                io.feed(&encoded(&call(2, false)));
+                drive_until(&cx, serving.as_mut(), || io.response(2).is_some()).await;
+                assert!(io.response(2).unwrap().error.is_none());
+                io.eof();
+                asupersync::time::timeout(cx.now(), Duration::from_secs(3), serving)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                observations
+                    .assert_ceiling(SPAWN_AND_TIME, &["handler_drop", "write", "writer_drop"]);
+                assert_eq!(gate.entered.load(Ordering::Acquire), 2);
+                assert_eq!(gate.dropped.load(Ordering::Acquire), 2);
+                healthy_sibling(&cx).await;
+            });
+        }
+
+        #[test]
+        fn native_serve_stdio_time_revocation_stops_ingress_and_settles_pending_work() {
+            for revoke_after_dispatch in [false, true] {
+                run(|cx| async move {
+                    let gate = Arc::new(Gate::default());
+                    let observations = Arc::new(Observations::default());
+                    let handler_observations = Arc::new(Observations::default());
+                    let io = Arc::new(IoProbe::default());
+                    io.allow(usize::MAX);
+                    io.feed(&encoded(&call(1, true)));
+                    let mut serving = Box::pin(
+                        observed_server(&gate, &handler_observations).serve_stdio_io(
+                            &cx,
+                            ObservedReader(ProbeReader(Arc::clone(&io)), Arc::clone(&observations)),
+                            ObservedWriter(ProbeWriter(Arc::clone(&io)), Arc::clone(&observations)),
+                        ),
+                    );
+                    if revoke_after_dispatch {
+                        drive_until(&cx, serving.as_mut(), || {
+                            gate.entered.load(Ordering::Acquire) == 1
+                        })
+                        .await;
+                        observations.0.lock().unwrap().clear();
+                    }
+                    let reads_before = io.0.lock().unwrap().reads;
+                    let result = match poll_restricted(
+                        serving.as_mut(),
+                        CapSet::<true, false, true, true, true>::MASK,
+                    )
+                    .await
+                    {
+                        Poll::Ready(result) => result,
+                        Poll::Pending => asupersync::time::timeout(
+                            cx.now(),
+                            Duration::from_secs(3),
+                            serving.as_mut(),
+                        )
+                        .await
+                        .expect("time revocation must settle admitted request work"),
+                    };
+                    assert!(
+                        result.is_err(),
+                        "denied time cannot fall back to another timer"
+                    );
+                    assert_eq!(io.0.lock().unwrap().reads, reads_before);
+                    assert_eq!(io.0.lock().unwrap().writes, 0);
+                    assert_eq!(
+                        gate.entered.load(Ordering::Acquire),
+                        usize::from(revoke_after_dispatch)
+                    );
+                    assert_eq!(
+                        gate.dropped.load(Ordering::Acquire),
+                        usize::from(revoke_after_dispatch)
+                    );
+                    drop(serving);
+                    observations.assert_ceiling(ALL & !2, &["reader_drop", "writer_drop"]);
+                    // Already admitted runtime children retain their own
+                    // authority; revoking the connection's timer cancels and
+                    // joins them without replacing their request identities.
+                    if revoke_after_dispatch {
+                        handler_observations.assert_ceiling(ALL, &["handler_poll", "handler_drop"]);
+                    } else {
+                        assert!(handler_observations.0.lock().unwrap().is_empty());
+                    }
+                    healthy_sibling(&cx).await;
+                });
+            }
         }
     }
 
