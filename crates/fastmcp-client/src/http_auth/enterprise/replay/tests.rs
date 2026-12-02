@@ -683,6 +683,10 @@ impl ExchangeReplayFixture {
         Self(Harness::new(cx))
     }
 
+    pub(in crate::http_auth::enterprise) fn owner(&self) -> &IdentityAssertionReplay {
+        &self.0.replay
+    }
+
     pub(in crate::http_auth::enterprise) async fn reserve(
         &self,
         cx: &Cx,

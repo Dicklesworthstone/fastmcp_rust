@@ -1051,6 +1051,409 @@ async fn protected_exchange_provider(
     (provider, revision)
 }
 
+/// All inputs come from the existing protected-store/browser fixtures. The
+/// composed API receives no raw token, client secret or synthetic flow proof.
+struct HttpAuthorizationFixture {
+    selected: EnterpriseProfile,
+    mappings: EnterpriseSubjectMappingTable,
+    policy: Arc<EnterpriseHttpPolicy>,
+    idp: Arc<EnterpriseClientCredentialProvider>,
+    resource_as: Arc<EnterpriseClientCredentialProvider>,
+    idp_store: CredentialStoreFixture,
+    resource_store: CredentialStoreFixture,
+    flow_store: CredentialStoreFixture,
+    replay: ExchangeReplayFixture,
+    oidc_keys: OidcVerificationKeys,
+    id_jag_keys: IdJagVerificationKeys,
+    grant: Option<OidcCodeGrant>,
+    nonce: String,
+}
+
+impl HttpAuthorizationFixture {
+    async fn new(cx: &Cx) -> Self {
+        let selected = profile(&["read", "write"]);
+        let mappings = subject_mappings(&selected);
+        let idp_store = CredentialStoreFixture::new(cx).await;
+        let resource_store = CredentialStoreFixture::new(cx).await;
+        let (idp, _) = protected_exchange_provider(
+            cx, &idp_store, &selected, mappings.snapshot(),
+            EnterpriseCredentialRole::Idp, "composed-idp-secret",
+        ).await;
+        let (resource_as, _) = protected_exchange_provider(
+            cx, &resource_store, &selected, mappings.snapshot(),
+            EnterpriseCredentialRole::ResourceAuthorizationServer, "composed-resource-secret",
+        ).await;
+        let (flow_store, grant, nonce) = browser_grant_for_exchange(
+            cx, selected.clone(), EnterpriseResponsePolicy::default(), mappings.snapshot(),
+        ).await;
+        let metadata_deadline = Instant::now() + Duration::from_secs(60);
+        let policy = EnterpriseHttpPolicy::new(
+            selected.clone(), mappings.snapshot().clone(), metadata_deadline, metadata_deadline,
+        ).unwrap();
+        let (oidc_keys, id_jag_keys) = keys();
+        Self {
+            selected, mappings, policy: Arc::new(policy), idp: Arc::new(idp),
+            resource_as: Arc::new(resource_as), idp_store, resource_store, flow_store,
+            replay: ExchangeReplayFixture::new(cx), oidc_keys, id_jag_keys,
+            grant: Some(grant), nonce,
+        }
+    }
+
+    fn authorization(&self, cx: &Cx) -> EnterpriseHttpAuthorization<'_> {
+        EnterpriseHttpAuthorization {
+            idp_credentials: &self.idp,
+            resource_as_credentials: &self.resource_as,
+            replay: self.replay.owner(),
+            oidc_keys: &self.oidc_keys,
+            id_jag_keys: &self.id_jag_keys,
+            subject_mappings: &self.mappings,
+            http_policy: &self.policy,
+            idp_tenant: TenantExpectation::SingleTenant,
+            resource_tenant: ResourceTenantExpectation::SingleTenant,
+            deadline: cx.now().saturating_add_nanos(30_000_000_000),
+        }
+    }
+
+    fn responses(&self) -> Vec<Result<GuardedHttpFetchResponse, GuardedHttpFetchError>> {
+        let fetcher = test_fetcher();
+        vec![
+            Ok(ok_exchange_response("idp.example", fetcher.root_identity(),
+                signed_oidc_body_with_nonce(json!({
+                    "access_token": "temporary-access", "token_type": "Bearer",
+                    "scope": "openid", "id_token": fixtures()["oidc"],
+                }), &self.nonce))),
+            Ok(ok_exchange_response("idp.example", fetcher.root_identity(),
+                serde_json::to_vec(&jag_body()).unwrap())),
+            Ok(ok_exchange_response("as.example", fetcher.root_identity(),
+                serde_json::to_vec(&access_body()).unwrap())),
+        ]
+    }
+}
+
+#[test]
+fn enterprise_http_authorization_composes_protected_code_to_policy_credential() {
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let mut fixture = HttpAuthorizationFixture::new(&cx).await;
+        let original = fixture.grant.as_ref().unwrap().persistent_revision().unwrap();
+        let poster = ScriptedExchangePoster::new(fixture.responses());
+        let (driver, _) = driver_with_poster(fixture.selected.clone(), Arc::clone(&poster));
+        let grant = fixture.grant.take().unwrap();
+        let result = driver.authorize_http_with_provider(
+            &cx, grant, fixture.authorization(&cx), now(),
+        ).await.unwrap();
+        assert_eq!(result.stage, EnterpriseAuthorizationStage::AccessToken);
+        let credential: BoundBearerCredential = success(result.outcome);
+        assert_eq!(credential.resource().as_str(), "https://mcp.example/mcp");
+        assert!(!credential.is_revoked());
+        assert!(credential.expires_at().unwrap() <= fixture.policy.metadata_valid_until());
+        let request = enterprise_raw_request(
+            credential.resource().as_str(), enterprise_http_request_body(json!({})), &credential,
+        );
+        assert!(request.headers().iter().any(|(name, value)|
+            name == "Authorization" && value == "Bearer final-opaque-token"));
+        let undeclared = enterprise_raw_request(
+            credential.resource().as_str(),
+            enterprise_http_request_body(json!({"unsupported": true})), &credential,
+        );
+        assert!(!undeclared.headers().iter().any(|(name, _)| name == "Authorization"));
+        let wrong_resource = enterprise_raw_request(
+            "https://other.example/mcp", enterprise_http_request_body(json!({})), &credential,
+        );
+        assert!(!wrong_resource.headers().iter().any(|(name, _)| name == "Authorization"));
+        let posted = poster.take_recorded();
+        assert_eq!(posted.len(), 3);
+        assert_eq!(posted.iter().map(|post| post.host.as_str()).collect::<Vec<_>>(),
+            ["idp.example", "idp.example", "as.example"]);
+        assert!(posted[0].body.contains("grant_type=authorization_code"));
+        assert!(posted[1].body.contains(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange"));
+        assert!(posted[2].body.contains(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer"));
+        assert_eq!(fixture.idp_store.read_count(), 2);
+        assert_eq!(fixture.resource_store.read_count(), 1);
+        assert_eq!(fixture.replay.reserved_aliases(), 2);
+        assert_eq!(fixture.flow_store.current_revision(original.record_id()).generation(),
+            original.generation() + 1);
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+        fixture.policy.revoke();
+        assert!(credential.is_revoked());
+        let revoked = enterprise_raw_request(
+            credential.resource().as_str(), enterprise_http_request_body(json!({})), &credential,
+        );
+        assert!(!revoked.headers().iter().any(|(name, _)| name == "Authorization"));
+    });
+}
+
+#[test]
+fn enterprise_http_authorization_denial_and_step_up_stop_later_dispatch() {
+    for (index, step_up) in [(0, false), (1, false), (1, true), (2, false)] {
+        run_exchange_async(async {
+            let cx = Cx::current().unwrap();
+            let mut fixture = HttpAuthorizationFixture::new(&cx).await;
+            let mut responses = fixture.responses();
+            let response = responses[index].as_mut().unwrap();
+            response.status = 400;
+            response.body = serde_json::to_vec(&if step_up {
+                json!({"error": "insufficient_user_authentication", "max_age": 30})
+            } else {
+                json!({"error": "invalid_grant"})
+            }).unwrap();
+            responses.truncate(index + 1);
+            let poster = ScriptedExchangePoster::new(responses);
+            let (driver, _) = driver_with_poster(fixture.selected.clone(), Arc::clone(&poster));
+            let grant = fixture.grant.take().unwrap();
+            let result = driver.authorize_http_with_provider(
+                &cx, grant, fixture.authorization(&cx), now(),
+            ).await.unwrap();
+            assert_eq!(result.stage, [
+                EnterpriseAuthorizationStage::OidcCode,
+                EnterpriseAuthorizationStage::IdJag,
+                EnterpriseAuthorizationStage::AccessToken,
+            ][index]);
+            if step_up {
+                assert!(matches!(result.outcome, EnterpriseResponseOutcome::StepUpRequired { .. }));
+            } else {
+                assert!(matches!(result.outcome, EnterpriseResponseOutcome::Denied { .. }));
+            }
+            assert_eq!(poster.take_recorded().len(), index + 1);
+            assert_eq!(fixture.idp_store.read_count(), (index + 1).min(2));
+            assert_eq!(fixture.resource_store.read_count(), usize::from(index == 2));
+            assert_eq!(fixture.replay.reserved_aliases(), if index == 0 { 0 } else { 2 });
+            assert!(!driver.inner.busy.load(Ordering::Acquire));
+        });
+    }
+}
+
+#[test]
+fn enterprise_http_authorization_rejects_policy_drift_before_effects() {
+    for mode in 0..8 {
+        run_exchange_async(async {
+            let cx = Cx::current().unwrap();
+            let mut fixture = HttpAuthorizationFixture::new(&cx).await;
+            let original = fixture.grant.as_ref().unwrap().persistent_revision().unwrap();
+            let metadata_deadline = Instant::now() + Duration::from_secs(60);
+            let other_policy = EnterpriseHttpPolicy::new(
+                profile(&["read"]), fixture.mappings.snapshot().clone(),
+                metadata_deadline, metadata_deadline,
+            ).unwrap();
+            let mut other_configuration = subject_configuration(&fixture.selected);
+            other_configuration.snapshot.generation += 1;
+            let other_mappings = EnterpriseSubjectMappingTable::from_trusted_configuration(
+                &fixture.selected, other_configuration, vec![subject_mapping()], now(),
+            ).unwrap();
+            let jwks = serde_json::to_vec(&fixtures()["jwks"]).unwrap();
+            let other_oidc_keys = OidcVerificationKeys::from_trusted_jwks(
+                "https://idp.example", 22, &jwks,
+            ).unwrap();
+            let other_id_jag_keys = IdJagVerificationKeys::from_trusted_jwks(
+                "https://idp.example", 21, &jwks,
+            ).unwrap();
+            let grant = if mode == 3 {
+                grant_for_exchange(fixture.selected.clone(), EnterpriseResponsePolicy::default(), 0x33)
+            } else {
+                fixture.grant.take().unwrap()
+            };
+            let mut authorization = fixture.authorization(&cx);
+            match mode {
+                0 => fixture.policy.revoke(),
+                1 => authorization.resource_as_credentials = &fixture.idp,
+                2 => authorization.http_policy = &other_policy,
+                3 => {},
+                4 => authorization.deadline = Time::MAX,
+                5 => authorization.subject_mappings = &other_mappings,
+                6 => authorization.oidc_keys = &other_oidc_keys,
+                7 => authorization.id_jag_keys = &other_id_jag_keys,
+                _ => unreachable!(),
+            }
+            let poster = ScriptedExchangePoster::new(vec![]);
+            let (driver, _) = driver_with_poster(fixture.selected.clone(), Arc::clone(&poster));
+            assert!(driver.authorize_http_with_provider(&cx, grant, authorization, now()).await.is_err());
+            assert!(poster.take_recorded().is_empty());
+            assert_eq!(fixture.idp_store.read_count(), 0);
+            assert_eq!(fixture.resource_store.read_count(), 0);
+            assert_eq!(fixture.replay.reserved_aliases(), 0);
+            assert_eq!(fixture.flow_store.current_revision(original.record_id()), original);
+            assert!(!driver.inner.busy.load(Ordering::Acquire));
+        });
+    }
+}
+
+#[test]
+fn enterprise_http_authorization_ready_provider_cannot_outlive_authority() {
+    // The valid provider result and signed responses are unchanged. Only a
+    // terminal event during the Ready-returning read differs from success.
+    for mode in 0..3 {
+        let clock = Arc::new(asupersync::time::VirtualClock::new());
+        let timer = asupersync::time::TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .with_timer_driver(timer).build().unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            let mut fixture = HttpAuthorizationFixture::new(&cx).await;
+            let original = fixture.grant.as_ref().unwrap().persistent_revision().unwrap();
+            match mode {
+                0 => {
+                    let policy = Arc::clone(&fixture.policy);
+                    fixture.idp_store.run_on_next_read(move || policy.revoke());
+                }
+                1 => {
+                    let resource_as = Arc::clone(&fixture.resource_as);
+                    fixture.idp_store.run_on_next_read(move || resource_as.revoke());
+                }
+                2 => {
+                    let clock = Arc::clone(&clock);
+                    fixture.idp_store.run_on_next_read(move || { clock.advance(2_000_000_000); });
+                }
+                _ => unreachable!(),
+            }
+            let poster = ScriptedExchangePoster::new(fixture.responses());
+            let (driver, _) = driver_with_poster(fixture.selected.clone(), Arc::clone(&poster));
+            let grant = fixture.grant.take().unwrap();
+            let mut authorization = fixture.authorization(&cx);
+            authorization.deadline = cx.now().saturating_add_nanos(1_000_000_000);
+            let error = driver.authorize_http_with_provider(&cx, grant, authorization, now())
+                .await.err().expect("terminal authority must stop same-poll code redemption");
+            assert_eq!(error, match mode {
+                0 => EnterpriseExchangeError::AuthorizationPolicyRejected(EnterpriseHttpPolicyError::Revoked),
+                1 => EnterpriseExchangeError::CredentialRejected(EnterpriseCredentialError::Revoked),
+                2 => EnterpriseExchangeError::TimedOut,
+                _ => unreachable!(),
+            });
+            assert_eq!(fixture.idp_store.read_count(), 1);
+            assert_eq!(fixture.resource_store.read_count(), 0);
+            assert!(poster.take_recorded().is_empty());
+            assert_eq!(fixture.replay.reserved_aliases(), 0);
+            assert_eq!(fixture.flow_store.current_revision(original.record_id()), original);
+            assert!(!driver.inner.busy.load(Ordering::Acquire));
+        });
+    }
+}
+
+#[test]
+fn enterprise_http_authorization_keeps_original_deadline_across_ready_stages() {
+    struct AdvancingPoster {
+        inner: Arc<ScriptedExchangePoster>,
+        clock: Arc<asupersync::time::VirtualClock>,
+    }
+    impl ExchangePoster for AdvancingPoster {
+        fn post<'a>(
+            &'a self, cx: &'a Cx, url: &'a GuardedHttpsUrl,
+            request: &'a GuardedHttpRequest, lifetime: Arc<dyn Send + Sync>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<GuardedHttpFetchResponse, GuardedHttpFetchError>> + Send + 'a>> {
+            Box::pin(async move {
+                let response = self.inner.post(cx, url, request, lifetime).await?;
+                self.clock.advance(2_000_000_000);
+                Ok(response)
+            })
+        }
+    }
+    for expired in [false, true] {
+        let clock = Arc::new(asupersync::time::VirtualClock::new());
+        let timer = asupersync::time::TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .with_timer_driver(timer).build().unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            let mut fixture = HttpAuthorizationFixture::new(&cx).await;
+            let poster = ScriptedExchangePoster::new(fixture.responses());
+            let (mut driver, _) = driver_with_poster(fixture.selected.clone(), Arc::clone(&poster));
+            Arc::get_mut(&mut driver.inner).unwrap().test_post = Some(Arc::new(AdvancingPoster {
+                inner: Arc::clone(&poster), clock: Arc::clone(&clock),
+            }));
+            let grant = fixture.grant.take().unwrap();
+            let mut authorization = fixture.authorization(&cx);
+            authorization.deadline = cx.now().saturating_add_nanos(
+                if expired { 3_000_000_000 } else { 7_000_000_000 },
+            );
+            let result = driver.authorize_http_with_provider(&cx, grant, authorization, now()).await;
+            if expired {
+                assert_eq!(result.err(), Some(EnterpriseExchangeError::TimedOut));
+            } else {
+                let outcome = result.unwrap();
+                assert_eq!(outcome.stage, EnterpriseAuthorizationStage::AccessToken);
+                let _credential: BoundBearerCredential = success(outcome.outcome);
+            }
+            assert_eq!(poster.take_recorded().len(), if expired { 2 } else { 3 });
+            assert_eq!(fixture.idp_store.read_count(), 2);
+            assert_eq!(fixture.resource_store.read_count(), usize::from(!expired));
+            assert_eq!(fixture.replay.reserved_aliases(), 2);
+            assert!(!driver.inner.busy.load(Ordering::Acquire));
+        });
+    }
+}
+
+#[test]
+fn enterprise_http_authorization_cancellation_and_deadline_stop_pending_flow() {
+    for parked_post in [false, true] {
+        for mode in 0..4 {
+            let clock = Arc::new(asupersync::time::VirtualClock::new());
+            let timer = asupersync::time::TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+                .with_timer_driver(timer).build().unwrap();
+            let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+            runtime.block_on(async {
+                let mut fixture = HttpAuthorizationFixture::new(&cx).await;
+                let original = fixture.grant.as_ref().unwrap().persistent_revision().unwrap();
+                let gate = (!parked_post).then(|| fixture.idp_store.pause_next_read());
+                let poster = ScriptedExchangePoster::new(vec![]);
+                let parked = Arc::new(ParkedCodePoster {
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                    held_lifetime: std::sync::Mutex::new(None),
+                });
+                let (mut driver, _) = driver_with_poster(fixture.selected.clone(), Arc::clone(&poster));
+                if parked_post {
+                    Arc::get_mut(&mut driver.inner).unwrap().test_post = Some(parked.clone());
+                }
+                let grant = fixture.grant.take().unwrap();
+                let mut authorization = fixture.authorization(&cx);
+                authorization.deadline = cx.now().saturating_add_nanos(1_000_000_000);
+                let error = {
+                    let mut pending = std::pin::pin!(driver.authorize_http_with_provider(
+                        &cx, grant, authorization, now(),
+                    ));
+                    poll_fn(|task| {
+                        assert!(pending.as_mut().poll(task).is_pending());
+                        Poll::Ready(())
+                    }).await;
+                    assert_eq!(fixture.idp_store.read_count(), 1);
+                    assert_eq!(parked.calls.load(Ordering::SeqCst), usize::from(parked_post));
+                    match mode {
+                        0 => { cx.set_cancel_requested(true); },
+                        1 => { clock.advance(2_000_000_000); },
+                        2 => fixture.policy.revoke(),
+                        3 => fixture.resource_as.revoke(),
+                        _ => unreachable!(),
+                    }
+                    poll_fn(|task| match pending.as_mut().poll(task) {
+                        Poll::Ready(result) => Poll::Ready(result),
+                        Poll::Pending => panic!("terminal flow must not wait for provider/socket readiness"),
+                    }).await.err().expect("terminal flow must fail")
+                };
+                assert_eq!(error, match mode {
+                    0 => EnterpriseExchangeError::Cancelled,
+                    1 => EnterpriseExchangeError::TimedOut,
+                    2 => EnterpriseExchangeError::AuthorizationPolicyRejected(EnterpriseHttpPolicyError::Revoked),
+                    3 => EnterpriseExchangeError::CredentialRejected(EnterpriseCredentialError::Revoked),
+                    _ => unreachable!(),
+                });
+                if let Some(gate) = gate { gate.release(); }
+                assert!(poster.take_recorded().is_empty());
+                assert_eq!(fixture.resource_store.read_count(), 0);
+                assert_eq!(fixture.replay.reserved_aliases(), 0);
+                assert_eq!(fixture.flow_store.current_revision(original.record_id()).generation(),
+                    original.generation() + u64::from(parked_post));
+                assert_eq!(driver.inner.busy.load(Ordering::Acquire), parked_post);
+                drop(parked.held_lifetime.lock().unwrap().take());
+                assert!(!driver.inner.busy.load(Ordering::Acquire));
+            });
+        }
+    }
+}
+
 /// Keeps the real browser store and independently provisioned IdP credential
 /// available for lifetime, substitution and quarantine tests.
 struct ProtectedOriginFixture {

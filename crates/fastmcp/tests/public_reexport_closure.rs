@@ -988,8 +988,9 @@ fn facade_modern_server_binds_secured_http_with_readiness_and_drain_positive_and
 #[test]
 fn facade_exposes_enterprise_exchange_driver_types() {
     use fastmcp_rust::http_auth::enterprise::response::{
-        EnterpriseBoundAccessToken, EnterpriseClientSecret, EnterpriseExchangeDriver,
-        EnterpriseExchangeError, EnterpriseExchangeObservation,
+        EnterpriseAuthorizationStage, EnterpriseBoundAccessToken, EnterpriseClientSecret,
+        EnterpriseExchangeDriver, EnterpriseExchangeError, EnterpriseExchangeObservation,
+        EnterpriseHttpAuthorization, EnterpriseHttpAuthorizationOutcome,
     };
 
     let secret = EnterpriseClientSecret::try_new("facade-enterprise-secret")
@@ -1007,6 +1008,9 @@ fn facade_exposes_enterprise_exchange_driver_types() {
     let _: Option<EnterpriseExchangeDriver> = None;
     let _: Option<EnterpriseBoundAccessToken> = None;
     let _: Option<EnterpriseExchangeObservation> = None;
+    let _: Option<EnterpriseAuthorizationStage> = None;
+    let _: Option<EnterpriseHttpAuthorization<'_>> = None;
+    let _: Option<EnterpriseHttpAuthorizationOutcome> = None;
 }
 
 /// Live consumer-position proof that `fastmcp_rust::modern::ServerBuilder`
