@@ -333,6 +333,8 @@ pub mod client {
     pub use crate::{
         FinalTask, FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
         FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses, FinalTaskStatusNotification,
+        FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
+        FinalTaskSubmissionState,
         FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch, FinalTaskWatchEvent,
         FinalToolCallOutcome, FinalUpdateTaskResult, StdioTaskSubscriptionEvent,
     };
@@ -1207,6 +1209,8 @@ pub use fastmcp_client::FinalTaskStreamWatch;
 pub use fastmcp_client::{
     FinalTask, FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
     FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
+    FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
+    FinalTaskSubmissionState,
     FinalTaskStatusNotification, FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch,
     FinalTaskWatchEvent, FinalToolCallOutcome, FinalUpdateTaskResult, StdioTaskSubscriptionEvent,
 };
@@ -3774,6 +3778,8 @@ pub mod modern {
     pub use fastmcp_client::{
         FinalTask, FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
         FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
+        FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
+        FinalTaskSubmissionState,
         FinalTaskStatusNotification, FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch,
         FinalTaskWatchEvent, FinalToolCallOutcome, FinalUpdateTaskResult,
     };
@@ -15067,6 +15073,8 @@ pub mod prelude {
         FinalTaskRetentionAuthority, FinalTaskRetentionDeadline, FinalTaskRuntime,
         FinalTaskRuntimeConfig, FinalTaskSnapshot, FinalTaskStatusNotification, FinalTaskStore,
         FinalTaskStoreFuture, FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff,
+        FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
+        FinalTaskSubmissionState,
         FinalTaskWatch, FinalTaskWatchEvent, FinalTaskWorkDescriptor, FinalTaskWorkerAdmission,
         FinalToolCallOutcome, FinalUpdateTaskResult, InMemoryFinalTaskStore,
         OFFICIAL_TASKS_RESULT_DISCRIMINATOR, OfficialTasksNegotiationResolver, TASK_UPDATE,

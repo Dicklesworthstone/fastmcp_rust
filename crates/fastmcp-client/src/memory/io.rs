@@ -11,6 +11,8 @@ use super::{
 };
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Instant;
 
@@ -30,6 +32,22 @@ use crate::execution::PreparedExternalControl;
 
 type NativeReader = AsyncStdioRecvHalf<Box<dyn AsyncRead + Unpin + Send>>;
 type NativeWriter = AsyncStdioSendHalf<Box<dyn AsyncWrite + Unpin + Send>>;
+
+/// One application publication's evidence, independent of response ownership.
+/// A poisoned native write is uncertain; it never proves remote rollback.
+#[derive(Clone, Default)]
+pub(super) struct PublicationObservation(Arc<AtomicBool>);
+
+impl PublicationObservation {
+    pub(super) fn mark_published(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    #[cfg(feature = "tasks")]
+    pub(super) fn may_have_published(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 pub(super) enum ClientReceiver {
     Memory(MemoryRecvHalf),
@@ -174,6 +192,7 @@ impl ClientSender {
         cancellation: &McpRequestCancellation,
         deadline: Instant,
         before_send: &mut F,
+        publication: Option<&PublicationObservation>,
     ) -> McpResult<()>
     where
         F: FnMut() -> McpResult<()>,
@@ -193,6 +212,7 @@ impl ClientSender {
             deadline,
             &message,
             before_send,
+            publication,
         )
         .await
     }
@@ -264,6 +284,7 @@ impl ClientSender {
                     writer: &mut owned_writer,
                     executor: retained_executor,
                     complete: false,
+                    publication: None,
                 };
                 let result = async {
                     let mut sending = pin!(guard.writer.send_async(&origin, &message));
@@ -379,6 +400,7 @@ impl ClientSender {
         deadline: Instant,
         message: &JsonRpcMessage,
         before_send: &mut F,
+        publication: Option<&PublicationObservation>,
     ) -> McpResult<()>
     where
         F: FnMut() -> McpResult<()>,
@@ -398,6 +420,7 @@ impl ClientSender {
             writer,
             executor: executor.clone(),
             complete: false,
+            publication,
         };
         let result = {
             // Retain this future across ingress and timer turns. Recreating
@@ -464,10 +487,19 @@ struct WriteGuard<'a> {
     writer: &'a mut NativeWriter,
     executor: MemoryExecutor,
     complete: bool,
+    publication: Option<&'a PublicationObservation>,
 }
 
 impl Drop for WriteGuard<'_> {
     fn drop(&mut self) {
+        // The transport's inner write future drops first. A zero-byte wait
+        // leaves it usable; a partial frame poisons it. A successful flush is
+        // publication even if a later correlation/receipt step fails.
+        if (self.complete || self.writer.is_closed())
+            && let Some(publication) = self.publication
+        {
+            publication.mark_published();
+        }
         if !self.complete && self.writer.is_closed() {
             self.executor.fail_connection(McpError::internal_error(
                 "Native client connection closed during frame publication",

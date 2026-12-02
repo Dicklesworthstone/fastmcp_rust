@@ -86,6 +86,11 @@ pub type AsyncStdioSubscriptionEvent = MemorySubscriptionEvent;
 
 #[cfg(feature = "tasks")]
 mod tasks;
+#[cfg(feature = "tasks")]
+pub use tasks::{
+    FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
+    FinalTaskSubmissionState,
+};
 
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(20);
 const SEND_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -712,8 +717,10 @@ impl MemoryClient {
         parameters: Value,
         timeout_policy: RequestTimeoutPolicy,
     ) -> McpResult<MemoryRequestExecution> {
-        self.execute_core_admitted(cx, cancellation, method, parameters, timeout_policy, false)
-            .await
+        self.execute_core_admitted(
+            cx, cancellation, method, parameters, timeout_policy, false, None,
+        )
+        .await
     }
 
     async fn execute_core_admitted(
@@ -724,6 +731,7 @@ impl MemoryClient {
         parameters: Value,
         timeout_policy: RequestTimeoutPolicy,
         allow_tasks: bool,
+        publication: Option<&io::PublicationObservation>,
     ) -> McpResult<MemoryRequestExecution> {
         self.ensure_open()?;
         checkpoint(cx, cancellation)?;
@@ -794,11 +802,20 @@ impl MemoryClient {
                     cancellation,
                     wire.clone(),
                     timeout_policy,
-                    |message| permit.send(message),
+                    |message| {
+                        permit.send(message)?;
+                        if let Some(publication) = publication {
+                            publication.mark_published();
+                        }
+                        Ok(())
+                    },
                 )?
             };
             if let Some(mut inner) = committed {
-                self.flush_staged(cx, cancellation, deadline).await?;
+                self.flush_staged_checked(
+                    cx, cancellation, deadline, &mut || Ok(()), publication,
+                )
+                .await?;
                 if deferred {
                     self.executor.confirm_external_commit(&mut inner)?;
                 }
@@ -976,7 +993,7 @@ impl MemoryClient {
                 )?
             };
             if let Some(mut inner) = committed {
-                self.flush_staged_checked(cx, cancellation, deadline, &mut before_send)
+                self.flush_staged_checked(cx, cancellation, deadline, &mut before_send, None)
                     .await?;
                 if deferred {
                     self.executor.confirm_external_commit(&mut inner)?;
@@ -1694,7 +1711,7 @@ impl MemoryClient {
         cancellation: &McpRequestCancellation,
         deadline: Instant,
     ) -> McpResult<()> {
-        self.flush_staged_checked(cx, cancellation, deadline, &mut || Ok(()))
+        self.flush_staged_checked(cx, cancellation, deadline, &mut || Ok(()), None)
             .await
     }
 
@@ -1704,6 +1721,7 @@ impl MemoryClient {
         cancellation: &McpRequestCancellation,
         deadline: Instant,
         before_send: &mut F,
+        publication: Option<&io::PublicationObservation>,
     ) -> McpResult<()>
     where
         F: FnMut() -> McpResult<()>,
@@ -1717,6 +1735,7 @@ impl MemoryClient {
                 cancellation,
                 deadline,
                 before_send,
+                publication,
             )
             .await
     }

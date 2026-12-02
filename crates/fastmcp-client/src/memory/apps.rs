@@ -165,6 +165,7 @@ impl MemoryClient {
                 parameters,
                 self.timeout_policy,
                 allow_tasks,
+                None,
             )
             .await?;
         loop {

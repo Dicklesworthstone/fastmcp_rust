@@ -146,6 +146,11 @@ pub use http_subscription::{
 };
 #[cfg(feature = "apps")]
 pub use memory::McpAppsMemoryClientWirePolicy;
+#[cfg(feature = "tasks")]
+pub use memory::{
+    FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
+    FinalTaskSubmissionState,
+};
 pub use memory::{
     AsyncStdioClient, AsyncStdioClientBuilder, AsyncStdioExtensionEvent,
     AsyncStdioExtensionExecution, AsyncStdioRequestEvent, AsyncStdioRequestExecution,

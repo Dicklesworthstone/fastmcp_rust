@@ -35,6 +35,12 @@ use crate::{
     mrtr_operation_deadline,
 };
 
+mod submission;
+pub use submission::{
+    FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
+    FinalTaskSubmissionState,
+};
+
 #[derive(Debug)]
 pub(super) struct MemoryTaskRuntime {
     runtime: Arc<ClientExtensionRuntime>,
@@ -197,6 +203,7 @@ impl MemoryClient {
             serde_json::json!({"name": name, "arguments": arguments}),
             timeout_policy,
             true,
+            None,
         )
         .await
     }
@@ -522,6 +529,8 @@ mod tests {
     use super::*;
 
     const TASKS: &str = "io.modelcontextprotocol/tasks";
+
+    mod submission_tests;
 
     fn run<F: Future<Output = ()>>(test: impl FnOnce(Cx) -> F) {
         let runtime = RuntimeBuilder::current_thread()

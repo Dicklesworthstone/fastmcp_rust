@@ -372,6 +372,7 @@ impl MemoryClient {
                             parameters,
                             self.timeout_policy,
                             true,
+                            None,
                         )
                         .await?;
                     loop {

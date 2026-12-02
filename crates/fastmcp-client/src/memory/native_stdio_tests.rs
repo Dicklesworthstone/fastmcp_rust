@@ -8,6 +8,9 @@ use std::io;
 use std::sync::Mutex;
 use std::task::{Context, Waker};
 
+#[cfg(feature = "tasks")]
+mod task_submission;
+
 #[derive(Default)]
 struct Wire {
     input: VecDeque<u8>,
