@@ -7772,6 +7772,7 @@ pub struct FinalTaskRuntimeConfig {
     poll_interval_ms: Option<u64>,
     admission: TaskServiceAdmissionLimits,
     recovery_timeout: StdDuration,
+    initial_recovery_read_limit: usize,
 }
 
 impl FinalTaskRuntimeConfig {
@@ -7779,6 +7780,12 @@ impl FinalTaskRuntimeConfig {
     pub const DEFAULT_RECOVERY_TIMEOUT: StdDuration = StdDuration::from_secs(5 * 60);
     /// Hard elapsed ceiling for one recovery scan/refill cycle (thirty minutes).
     pub const MAX_RECOVERY_TIMEOUT: StdDuration = StdDuration::from_secs(30 * 60);
+    /// Default total index reads before a Task service publishes readiness.
+    /// This admits a full default in-memory store, including wrap/empty probes
+    /// and a second visit to every record if it expires during the scan.
+    pub const DEFAULT_INITIAL_RECOVERY_READ_LIMIT: usize = 4_096;
+    /// Hard total initial-recovery index-read ceiling.
+    pub const MAX_INITIAL_RECOVERY_READ_LIMIT: usize = 10_000;
 
     /// Creates a final Tasks policy with a required finite retention duration.
     pub fn new(ttl_ms: u64, poll_interval_ms: Option<u64>) -> McpResult<Self> {
@@ -7803,6 +7810,7 @@ impl FinalTaskRuntimeConfig {
             poll_interval_ms,
             admission: TaskServiceAdmissionLimits::default(),
             recovery_timeout: Self::DEFAULT_RECOVERY_TIMEOUT,
+            initial_recovery_read_limit: Self::DEFAULT_INITIAL_RECOVERY_READ_LIMIT,
         })
     }
 
@@ -7822,6 +7830,7 @@ impl FinalTaskRuntimeConfig {
             poll_interval_ms,
             admission: TaskServiceAdmissionLimits::default(),
             recovery_timeout: Self::DEFAULT_RECOVERY_TIMEOUT,
+            initial_recovery_read_limit: Self::DEFAULT_INITIAL_RECOVERY_READ_LIMIT,
         })
     }
 
@@ -7908,6 +7917,36 @@ impl FinalTaskRuntimeConfig {
     #[must_use]
     pub const fn recovery_timeout(&self) -> StdDuration {
         self.recovery_timeout
+    }
+
+    /// Bounds the initial recovery barrier's total backend index reads.
+    ///
+    /// Every service invocation validates one cursor pass over both initial
+    /// work and accepted input, then reconciles execution-expiry candidates
+    /// until that index reports empty. Only then can it publish readiness and
+    /// accept new Tasks. Empty/wraparound probes count toward this limit, so
+    /// even an empty store requires three reads. The default is 4,096 and the
+    /// hard maximum is 10,000. All reads and expiry transitions also share the
+    /// absolute [`Self::with_recovery_timeout`] deadline.
+    ///
+    /// Startup never waits for worker capacity or invokes application work.
+    /// Concurrent changes remain subject to ordinary fenced recovery scans.
+    /// An incomplete, failed or oversized initial pass keeps admission closed;
+    /// it does not claim rollback of expiry transitions already committed.
+    pub fn with_initial_recovery_read_limit(mut self, limit: usize) -> McpResult<Self> {
+        if !(3..=Self::MAX_INITIAL_RECOVERY_READ_LIMIT).contains(&limit) {
+            return Err(McpError::invalid_params(
+                "Invalid Task initial recovery read limit",
+            ));
+        }
+        self.initial_recovery_read_limit = limit;
+        Ok(self)
+    }
+
+    /// Returns the total index-read bound for each service startup.
+    #[must_use]
+    pub const fn initial_recovery_read_limit(&self) -> usize {
+        self.initial_recovery_read_limit
     }
 
     /// Returns the configured presence-aware TTL for locally created Tasks.
@@ -8765,8 +8804,8 @@ impl FinalTaskRuntime {
     /// the runner rescans the store's accepted-input handoffs after every
     /// wakeup and when it starts, so the store rather than this process-local
     /// signal remains authoritative for recovery. Installation alone is not a
-    /// ready creation authority; readiness begins only when
-    /// `runner.run_service` is polled.
+    /// ready creation authority; readiness begins only after a polled
+    /// `runner.run_service` completes its bounded initial recovery barrier.
     pub fn install_task_service(
         &self,
         queue_capacity: usize,
@@ -10597,9 +10636,9 @@ impl FinalTaskRuntime {
         })
     }
 
-    /// Elects readiness only for a runner that has already passed its entry
-    /// checkpoint, returning the live lease that keeps the exact generation
-    /// eligible for task creation.
+    /// Elects readiness only for a runner that has passed its entry checkpoint
+    /// and initial recovery barrier, returning the live lease that keeps the
+    /// exact generation eligible for task creation.
     fn mark_task_service_ready(
         &self,
         service_id: u64,
@@ -10775,7 +10814,11 @@ impl AuthorizedTaskServiceRunner {
     /// Runs recovery and bounded wakeup handling while retaining this
     /// caller-owned service runner.
     ///
-    /// The durable store is scanned before the first wait and after every
+    /// Before publishing readiness, each invocation validates the initial and
+    /// input recovery indexes and reconciles the execution-expiry backlog
+    /// within its configured read/deadline bounds. This startup barrier does
+    /// not claim work, wait for worker capacity, or invoke the application.
+    /// The durable store is then scanned before the first wait and after every
     /// wakeup. A queue-full or missed synchronous signal therefore delays
     /// recovery but cannot erase a committed handoff. If the application
     /// supervisor returns an error, the exact current handoff is restored
@@ -10833,6 +10876,13 @@ impl AuthorizedTaskServiceRunner {
         cx.checkpoint()
             .map_err(|error| McpError::internal_error(error.to_string()))?;
         self.runtime.store.execution_limits()?;
+        if let Err(error) = self.runtime.prepare_initial_recovery(cx).await {
+            if cx.checkpoint().is_err() {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        final_task_service_caller(cx)?;
         // A pre-cancelled runner must never publish readiness, even briefly.
         // The returned lease remains alive across every await in this run and
         // revokes its exact generation on normal exit, cancellation, or drop.
@@ -12107,7 +12157,7 @@ impl FinalTaskHandoffExecutor {
 /// Wakeup-queue capacity of a Task service installed through
 /// [`crate::ServerBuilder::task_supervisor`].
 pub(crate) const HOSTED_TASK_SERVICE_QUEUE_CAPACITY: usize = 64;
-/// How long a serve path waits for its hosted Task service to become ready.
+/// Scheduling allowance around the configured initial-recovery deadline.
 pub(crate) const HOSTED_TASK_SERVICE_STARTUP_BOUND: StdDuration = StdDuration::from_secs(2);
 /// Grace period before settlement records a deadline failure. The service
 /// remains owned until it exits, including in a nonquiescent listener handle.
@@ -12297,7 +12347,7 @@ impl HostedTaskService {
     }
 
     async fn ready(&mut self, cx: &Cx) -> McpResult<()> {
-        let deadline = cx.now() + HOSTED_TASK_SERVICE_STARTUP_BOUND;
+        let deadline = cx.now() + self.startup_bound();
         while self.not_ready()? {
             cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
             asupersync::time::timeout_at(
@@ -12311,7 +12361,7 @@ impl HostedTaskService {
     }
 
     fn ready_blocking(&mut self) -> McpResult<()> {
-        let deadline = Instant::now() + HOSTED_TASK_SERVICE_STARTUP_BOUND;
+        let deadline = Instant::now() + self.startup_bound();
         while self.not_ready()? {
             if Instant::now() >= deadline {
                 return Err(hosted_task_service_not_ready());
@@ -12319,6 +12369,13 @@ impl HostedTaskService {
             std::thread::sleep(HOSTED_TASK_SERVICE_POLL);
         }
         Ok(())
+    }
+
+    fn startup_bound(&self) -> StdDuration {
+        // Recovery owns its deadline once the service starts polling. A
+        // hosted serve must allow that configured scan to finish, including
+        // when durable storage takes longer than the scheduling allowance.
+        self.runtime.config.recovery_timeout + HOSTED_TASK_SERVICE_STARTUP_BOUND
     }
 
     /// Observes actual retirement once, preserving its result on later polls.

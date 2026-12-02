@@ -11,6 +11,8 @@ use std::task::Poll;
 
 const RECOVERY_CHECKPOINT_INTERVAL: StdDuration = StdDuration::from_millis(25);
 const RECOVERY_DEADLINE_EXCEEDED: &str = "Task recovery cycle exceeded its deadline";
+const INITIAL_RECOVERY_READ_LIMIT_EXCEEDED: &str =
+    "Task initial recovery exceeded its index-read limit";
 
 /// One absolute bound shared by a scan/refill batch. Progress through store
 /// pages, lost comparisons and both handoff kinds never renews this deadline.
@@ -18,6 +20,36 @@ const RECOVERY_DEADLINE_EXCEEDED: &str = "Task recovery cycle exceeded its deadl
 #[derive(Clone, Copy)]
 pub(super) struct TaskRecoveryCycle {
     deadline: asupersync::Time,
+}
+
+/// Startup retains at most one candidate and one cursor. Every index call,
+/// including a final empty/wraparound probe, consumes the same finite budget.
+struct InitialRecoveryReads {
+    used: usize,
+    limit: usize,
+}
+
+impl InitialRecoveryReads {
+    async fn admit(&mut self, cx: &Cx, cycle: &TaskRecoveryCycle) -> McpResult<()> {
+        cycle.checkpoint(cx)?;
+        if self.used == self.limit {
+            return Err(McpError::internal_error(
+                INITIAL_RECOVERY_READ_LIMIT_EXCEEDED,
+            ));
+        }
+        if self.used != 0
+            && self
+                .used
+                .is_multiple_of(MAX_FINAL_TASK_RECOVERY_HANDOFFS_PER_SCAN)
+        {
+            // Ready storage must not monopolize its caller's executor while a
+            // large preexisting backlog is checked before service admission.
+            asupersync::runtime::yield_now().await;
+            cycle.checkpoint(cx)?;
+        }
+        self.used += 1;
+        Ok(())
+    }
 }
 
 impl TaskRecoveryCycle {
@@ -787,6 +819,110 @@ impl<'a> NotificationCaller<'a> {
 }
 
 impl FinalTaskRuntime {
+    /// Establishes the store's recovery boundary before this service can
+    /// accept new Tasks. Discovery consumes no execution slot and releases no
+    /// application descriptor. Concurrent claim/index changes are still
+    /// resolved by the ordinary recovery loop and its exact fenced claims.
+    pub(super) fn prepare_initial_recovery<'a>(
+        &'a self,
+        cx: &'a Cx,
+    ) -> impl Future<Output = McpResult<()>> + Send + 'a {
+        CallerContextFuture::new(cx, async move {
+            let cycle = TaskRecoveryCycle::new(cx, self.config.recovery_timeout);
+            cycle
+                .run(cx, async {
+                    let mut reads = InitialRecoveryReads {
+                        used: 0,
+                        limit: self.config.initial_recovery_read_limit,
+                    };
+                    for kind in [FinalTaskRecoveryKind::Initial, FinalTaskRecoveryKind::Resumed] {
+                        let mut after = None;
+                        loop {
+                            reads.admit(cx, &cycle).await?;
+                            let operation = match kind {
+                                FinalTaskRecoveryKind::Initial => self
+                                    .store
+                                    .next_initial_work_snapshot_after_with_cx(cx, after.as_ref()),
+                                FinalTaskRecoveryKind::Resumed => self
+                                    .store
+                                    .next_accepted_input_snapshot_after_with_cx(cx, after.as_ref()),
+                            };
+                            let Some(candidate) = await_recovery_store_in_cycle(
+                                cx,
+                                Some(&cycle),
+                                operation,
+                                false,
+                            )
+                            .await?
+                            else {
+                                break;
+                            };
+                            let candidate = self.validate_loaded_task_snapshot(candidate, None)?;
+                            if !matches!(candidate.task(), FinalTask::Working(_)) {
+                                return Err(McpError::internal_error(
+                                    "Final task store returned a non-working recovery candidate",
+                                ));
+                            }
+                            let task_id = candidate.task().base().task_id.clone();
+                            // The store contract returns ascending IDs and
+                            // wraps after its last currently eligible record.
+                            // A wrapped ID completes this pass; retaining the
+                            // whole corpus would unnecessarily pin Task data.
+                            if after.as_ref().is_some_and(|previous| &task_id <= previous) {
+                                break;
+                            }
+                            after = Some(task_id);
+                        }
+                    }
+
+                    // Reconcile after discovery too: elapsed scan time can
+                    // make previously live Tasks expire. A normal runtime
+                    // maintenance batch may stop after 64 rows or a lost CAS;
+                    // startup must observe an actually empty expiry index.
+                    let mut previous_expiry = None;
+                    loop {
+                        reads.admit(cx, &cycle).await?;
+                        let Some(candidate) = await_recovery_store_in_cycle(
+                            cx,
+                            Some(&cycle),
+                            self.store.next_expired_execution_snapshot_with_cx(cx),
+                            false,
+                        )
+                        .await?
+                        else {
+                            break;
+                        };
+                        let candidate = self.validate_loaded_task_snapshot(candidate, None)?;
+                        if !matches!(
+                            candidate.task(),
+                            FinalTask::Working(_) | FinalTask::InputRequired { .. }
+                        ) {
+                            return Err(McpError::internal_error(
+                                "Final task store returned a terminal execution-expiry candidate",
+                            ));
+                        }
+                        let identity = (
+                            candidate.task().base().task_id.clone(),
+                            candidate.generation(),
+                        );
+                        if previous_expiry.as_ref() == Some(&identity) {
+                            return Err(McpError::internal_error(
+                                "Task initial recovery could not reconcile the execution-expiry index",
+                            ));
+                        }
+                        previous_expiry = Some(identity);
+                        // A lost comparison is not proof that reconciliation
+                        // finished. Read the authoritative index again. A
+                        // committed expiry stays committed on any later fault.
+                        let _ = self.expire_execution_snapshot_in_cycle(cx, &candidate, Some(&cycle))
+                            .await?;
+                    }
+                    cycle.checkpoint(cx)
+                })
+                .await
+        })
+    }
+
     /// Reads a Task for a trusted embedding application using its caller's storage hooks.
     ///
     /// Like [`Self::get_task`], this may read protected Tasks and does not
