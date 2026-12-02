@@ -17457,7 +17457,7 @@ claim_ceiling = "online population of the fresh acquisition Cargo home; no retai
                     "libgit2: 1.9.6 (sys:0.21.0 vendored)",
                     "libcurl: 8.21.0-DEV (sys:0.4.90+curl-8.21.0 vendored ssl:OpenSSL/3.6.3)",
                     "ssl: OpenSSL 3.6.3 9 Jun 2026",
-                    "os: Ubuntu 26.4.0 (resolute) [unknown bitness]",
+                    "os: Ubuntu 26.4.0 (resolute) [64-bit]",
                 ],
                 tool_id,
             ),
@@ -17600,7 +17600,7 @@ claim_ceiling = "online population of the fresh acquisition Cargo home; no retai
                     "libgit2: 1.9.4 (sys:0.21.0 vendored)",
                     "libcurl: 8.21.0-DEV (sys:0.4.90+curl-8.21.0 vendored ssl:OpenSSL/3.6.3)",
                     "ssl: OpenSSL 3.6.3 9 Jun 2026",
-                    "os: Ubuntu 25.10.0 (questing) [unknown bitness]",
+                    "os: Ubuntu 25.10.0 (questing) [64-bit]",
                 ],
                 tool_id,
             ),
@@ -61924,7 +61924,12 @@ fn fallible(value: Option<u8>) {
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     const ORDINARY_PROBE_RUSTC_B64: &str = "cnVzdGMgMS45OS4wLW5pZ2h0bHkgKDM3NWIxNDMxYiAyMDI2LTA3LTEwKQpiaW5hcnk6IHJ1c3RjCmNvbW1pdC1oYXNoOiAzNzViMTQzMWI3ZDg5ZDFjMmUyYmMxNjhjMDExODQ4YWUxMmI3ZDE0CmNvbW1pdC1kYXRlOiAyMDI2LTA3LTEwCmhvc3Q6IHg4Nl82NC11bmtub3duLWxpbnV4LWdudQpyZWxlYXNlOiAxLjk5LjAtbmlnaHRseQpMTFZNIHZlcnNpb246IDIyLjEuOAo=";
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-    const ORDINARY_PROBE_CARGO_B64: &str = "Y2FyZ28gMS45OS4wLW5pZ2h0bHkgKDU5ODAwNDY2YyAyMDI2LTA3LTA3KQpyZWxlYXNlOiAxLjk5LjAtbmlnaHRseQpjb21taXQtaGFzaDogNTk4MDA0NjZjNWM0MWM0NDRkMjY0YjEwMTBiNGQ1N2U4NWE3MTE3Zgpjb21taXQtZGF0ZTogMjAyNi0wNy0wNwpob3N0OiB4ODZfNjQtdW5rbm93bi1saW51eC1nbnUKbGliZ2l0MjogMS45LjQgKHN5czowLjIxLjAgdmVuZG9yZWQpCmxpYmN1cmw6IDguMjEuMC1ERVYgKHN5czowLjQuOTArY3VybC04LjIxLjAgdmVuZG9yZWQgc3NsOk9wZW5TU0wvMy42LjMpCnNzbDogT3BlblNTTCAzLjYuMyA5IEp1biAyMDI2Cm9zOiBVYnVudHUgMjUuMTAuMCAocXVlc3RpbmcpIFt1bmtub3duIGJpdG5lc3NdCg==";
+    // Frozen cargo -Vv capture whose os line is `[unknown bitness]`.
+    // os_info prints that token when getconf is absent, so these bytes are the
+    // absence attack and must not satisfy the pin.
+    const ORDINARY_PROBE_CARGO_UNKNOWN_BITNESS_B64: &str = "Y2FyZ28gMS45OS4wLW5pZ2h0bHkgKDU5ODAwNDY2YyAyMDI2LTA3LTA3KQpyZWxlYXNlOiAxLjk5LjAtbmlnaHRseQpjb21taXQtaGFzaDogNTk4MDA0NjZjNWM0MWM0NDRkMjY0YjEwMTBiNGQ1N2U4NWE3MTE3Zgpjb21taXQtZGF0ZTogMjAyNi0wNy0wNwpob3N0OiB4ODZfNjQtdW5rbm93bi1saW51eC1nbnUKbGliZ2l0MjogMS45LjQgKHN5czowLjIxLjAgdmVuZG9yZWQpCmxpYmN1cmw6IDguMjEuMC1ERVYgKHN5czowLjQuOTArY3VybC04LjIxLjAgdmVuZG9yZWQgc3NsOk9wZW5TU0wvMy42LjMpCnNzbDogT3BlblNTTCAzLjYuMyA5IEp1biAyMDI2Cm9zOiBVYnVudHUgMjUuMTAuMCAocXVlc3RpbmcpIFt1bmtub3duIGJpdG5lc3NdCg==";
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    const ORDINARY_PROBE_CARGO_B64: &str = "Y2FyZ28gMS45OS4wLW5pZ2h0bHkgKDU5ODAwNDY2YyAyMDI2LTA3LTA3KQpyZWxlYXNlOiAxLjk5LjAtbmlnaHRseQpjb21taXQtaGFzaDogNTk4MDA0NjZjNWM0MWM0NDRkMjY0YjEwMTBiNGQ1N2U4NWE3MTE3Zgpjb21taXQtZGF0ZTogMjAyNi0wNy0wNwpob3N0OiB4ODZfNjQtdW5rbm93bi1saW51eC1nbnUKbGliZ2l0MjogMS45LjQgKHN5czowLjIxLjAgdmVuZG9yZWQpCmxpYmN1cmw6IDguMjEuMC1ERVYgKHN5czowLjQuOTArY3VybC04LjIxLjAgdmVuZG9yZWQgc3NsOk9wZW5TU0wvMy42LjMpCnNzbDogT3BlblNTTCAzLjYuMyA5IEp1biAyMDI2Cm9zOiBVYnVudHUgMjUuMTAuMCAocXVlc3RpbmcpIFs2NC1iaXRdCg==";
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     const ORDINARY_PROBE_RUSTDOC_B64: &str = "cnVzdGRvYyAxLjk5LjAtbmlnaHRseSAoMzc1YjE0MzFiIDIwMjYtMDctMTApCg==";
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -62048,7 +62053,7 @@ fn fallible(value: Option<u8>) {
                 argv_tail: &["-Vv"],
                 selected_stream: "stdout",
                 raw_base64: ORDINARY_PROBE_CARGO_B64,
-                raw_sha256: "411c44317aa49193ad47d8cae8efac0235ca303ee4d5f2e86b47627bbf96c506",
+                raw_sha256: "78f83b1e627fe99b59727532ff02920b103aa24d57bf23e4839d94eb2f8e64c0",
             },
             OrdinaryToolProbeFixture {
                 tool_id: "rustdoc",
@@ -62457,7 +62462,7 @@ fn fallible(value: Option<u8>) {
     fn ordinary_parser_semantic_negative(parser_id: &str, raw: &[u8]) -> Vec<u8> {
         let (needle, replacement): (&[u8], &[u8]) = match parser_id {
             "rustc-vv-pinned-1.99" => (b"LLVM version: 22.1.8", b"LLVM version: 22.1.9"),
-            "cargo-vv-pinned-1.99" => (b"unknown bitness", b"unknown bigness"),
+            "cargo-vv-pinned-1.99" => (b"64-bit", b"65-bit"),
             "rustdoc-pinned-1.99" => (b"375b1431b", b"375b1431c"),
             "rustfmt-pinned-nightly" => (b"rustfmt 1.9.0-nightly", b"rustfmt 1.9.1-nightly"),
             "clippy-pinned-nightly" => (b"clippy 0.1.99", b"clippy 0.1.98"),
@@ -62594,16 +62599,16 @@ fn fallible(value: Option<u8>) {
         }
         validate_version_stream_for_role("rustc", "rustc-vv-current-1.100", "/fixture/toolchains/nightly-2026-12-02/bin/rustc", current_rustc).expect("current Ordinary rustc pristine reacceptance");
 
-        let current_cargo = b"cargo 1.100.0-nightly (e8cb624d5 2026-08-22)\nrelease: 1.100.0-nightly\ncommit-hash: e8cb624d5701824f46a2ec5873cfd59ee3d2f66c\ncommit-date: 2026-08-22\nhost: x86_64-unknown-linux-gnu\nlibgit2: 1.9.6 (sys:0.21.0 vendored)\nlibcurl: 8.21.0-DEV (sys:0.4.90+curl-8.21.0 vendored ssl:OpenSSL/3.6.3)\nssl: OpenSSL 3.6.3 9 Jun 2026\nos: Ubuntu 26.4.0 (resolute) [unknown bitness]\n";
+        let current_cargo = b"cargo 1.100.0-nightly (e8cb624d5 2026-08-22)\nrelease: 1.100.0-nightly\ncommit-hash: e8cb624d5701824f46a2ec5873cfd59ee3d2f66c\ncommit-date: 2026-08-22\nhost: x86_64-unknown-linux-gnu\nlibgit2: 1.9.6 (sys:0.21.0 vendored)\nlibcurl: 8.21.0-DEV (sys:0.4.90+curl-8.21.0 vendored ssl:OpenSSL/3.6.3)\nssl: OpenSSL 3.6.3 9 Jun 2026\nos: Ubuntu 26.4.0 (resolute) [64-bit]\n";
         validate_version_stream_for_role("cargo", "cargo-vv-current-1.100", "/fixture/toolchains/nightly-2026-12-02/bin/cargo-rch-real", current_cargo)
             .expect("current Ordinary Cargo parser positive");
-        let changed_current_cargo = ordinary_probe_replace_once_same_length(current_cargo, b"os: Ubuntu 26.4.0 (resolute) [unknown bitness]", b"os: Ubuntu 26.4.0 (resolute) [unknowo bitness]");
+        let changed_current_cargo = ordinary_probe_replace_once_same_length(current_cargo, b"[64-bit]", b"[65-bit]");
         assert_eq!(current_cargo.iter().zip(&changed_current_cargo).filter(|(left, right)| left != right).count(), 1, "current Ordinary Cargo negative differs by one bitness byte");
         let changed_cargo_error = validate_version_stream_for_role("cargo", "cargo-vv-current-1.100", "/fixture/toolchains/nightly-2026-12-02/bin/cargo-rch-real", &changed_current_cargo)
             .expect_err("current Ordinary Cargo OS drift must fail closed");
         assert_eq!(changed_cargo_error.code(), "E_PHASE_B_TOOL_VERSION");
-        let actual_line = b"os: Ubuntu 26.4.0 (resolute) [unknowo bitness]";
-        let expected_line = b"os: Ubuntu 26.4.0 (resolute) [unknown bitness]";
+        let actual_line = b"os: Ubuntu 26.4.0 (resolute) [65-bit]";
+        let expected_line = b"os: Ubuntu 26.4.0 (resolute) [64-bit]";
         assert_eq!(
             changed_cargo_error.detail(),
             format!(
@@ -62616,6 +62621,26 @@ fn fallible(value: Option<u8>) {
         );
         validate_version_stream_for_role("cargo", "cargo-vv-current-1.100", "/fixture/toolchains/nightly-2026-12-02/bin/cargo-rch-real", current_cargo)
             .expect("current Ordinary Cargo pristine reacceptance");
+        let current_absent = b"cargo 1.100.0-nightly (e8cb624d5 2026-08-22)\nrelease: 1.100.0-nightly\ncommit-hash: e8cb624d5701824f46a2ec5873cfd59ee3d2f66c\ncommit-date: 2026-08-22\nhost: x86_64-unknown-linux-gnu\nlibgit2: 1.9.6 (sys:0.21.0 vendored)\nlibcurl: 8.21.0-DEV (sys:0.4.90+curl-8.21.0 vendored ssl:OpenSSL/3.6.3)\nssl: OpenSSL 3.6.3 9 Jun 2026\nos: Ubuntu 26.4.0 (resolute) [unknown bitness]\n";
+        let current_absent_error = validate_version_stream_for_role("cargo", "cargo-vv-current-1.100", "/fixture/toolchains/nightly-2026-12-02/bin/cargo-rch-real", current_absent)
+            .expect_err("missing getconf must not satisfy the current Cargo os line");
+        assert_eq!(current_absent_error.code(), "E_PHASE_B_TOOL_VERSION");
+        assert!(current_absent_error.detail().contains("exact-line[8]"), "{}", current_absent_error.detail());
+        let historical_absent = ordinary_probe_decode_base64(ORDINARY_PROBE_CARGO_UNKNOWN_BITNESS_B64);
+        assert_eq!(
+            encode_lower_hex(&trust_sha256(&historical_absent).expect("historical absent-bitness digest")),
+            "411c44317aa49193ad47d8cae8efac0235ca303ee4d5f2e86b47627bbf96c506",
+            "historical absent-bitness cargo capture stays byte-frozen",
+        );
+        let historical_absent_error = validate_version_stream_for_role(
+            "cargo",
+            "cargo-vv-pinned-1.99",
+            "/fixture/toolchains/nightly-2026-07-11/bin/cargo",
+            &historical_absent,
+        )
+        .expect_err("missing getconf must not satisfy the pinned Cargo os line");
+        assert_eq!(historical_absent_error.code(), "E_PHASE_B_TOOL_VERSION");
+        assert!(historical_absent_error.detail().contains("exact-line[8]"), "{}", historical_absent_error.detail());
 
         let current_descriptors = super::trust_std::current_ordinary_native_tool_descriptors();
         assert_eq!(super::trust_std::NATIVE_TOOL_DESCRIPTORS[1].candidates, &["{pinned-toolchain-bin}/cargo"], "historical Cargo evidence keeps the toolchain entry-point candidate");
