@@ -15,6 +15,8 @@ use fastmcp_transport::websocket::{AsyncWsClientTransport, WebSocketBearerToken}
 
 use super::*;
 
+mod legacy_watch;
+
 pub(super) enum Connection {
     Plain(Box<WebSocketClient<TcpStream>>),
     Tls(Box<WebSocketClient<TlsStream<TcpStream>>>),
@@ -225,9 +227,9 @@ fn session_capabilities(session: &fastmcp_client::ClientSession) -> McpResult<In
     }
 }
 
-/// One core subscription owns this connection until explicit bounded close.
-/// The shared SDK listener validates subscription IDs and the accepted filter;
-/// a gap never opens another socket or replays a listen request.
+/// One watch owns this connection until explicit bounded close. Modern
+/// listeners validate their request-owned filter; legacy observation retains
+/// the initialized connection and acknowledged resource subscriptions.
 pub(super) async fn watch(
     cx: &Cx,
     url: &str,
@@ -245,7 +247,7 @@ pub(super) async fn watch(
                 cx,
                 url,
                 bearer.as_ref(),
-                CliProtocolPolicy::ModernOnly,
+                options.protocol_policy,
                 budget,
             ),
         )
@@ -273,6 +275,9 @@ async fn execute_watch<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    if client.selected_protocol_era() == fastmcp_protocol::protocol_policy::ProtocolEra::Legacy2024 {
+        return legacy_watch::execute(cx, client, filter, control, output).await;
+    }
     control
         .wait(cx, async {
             client.open_subscriptions_listener(cx, filter).await.map_err(|error| {

@@ -1165,7 +1165,7 @@ struct CompletionArguments {
     context_file: Option<PathBuf>,
 }
 
-/// A bounded modern core subscription; every transport uses the same filter.
+/// Bounded catalog and resource observation on one selected transport.
 #[derive(clap::Args)]
 struct WatchArguments {
     /// Stdio server executable (Unix only); choose one explicit transport.
@@ -1183,7 +1183,7 @@ struct WatchArguments {
     /// Read a bearer token from a regular file (at most 16 KiB); HTTPS or WSS only.
     #[arg(long, value_name = "PATH")]
     bearer_token_file: Option<PathBuf>,
-    /// Core subscriptions require modern-only; Auto and legacy-only are refused.
+    /// HTTP and stdio require modern-only. WebSocket also supports Auto and legacy-only.
     #[arg(long, value_enum, default_value_t = CliProtocolPolicy::ModernOnly)]
     protocol_policy: CliProtocolPolicy,
     /// Watch changes to the tool catalog.
@@ -1199,7 +1199,7 @@ struct WatchArguments {
     /// The URI is sent unchanged; the CLI never fetches it independently.
     #[arg(long, value_name = "URI")]
     resource: Vec<String>,
-    /// Maximum notifications after acknowledgement; both are emitted immediately.
+    /// Maximum selected notifications after acknowledgement or local legacy readiness.
     #[arg(long, default_value_t = 100,
         value_parser = clap::value_parser!(u64).range(1..=10_000))]
     max_events: u64,
@@ -1215,7 +1215,7 @@ struct WatchArguments {
     #[arg(long, default_value_t = 30,
         value_parser = clap::value_parser!(u64).range(1..=900))]
     timeout: u64,
-    /// Emit acknowledgement, notification, recovery, and ended JSON lines.
+    /// Emit acknowledgement/readiness, notification, recovery, and ended JSON lines.
     /// Admitted notification content is unredacted in this mode.
     #[arg(long)]
     json: bool,
@@ -1223,9 +1223,11 @@ struct WatchArguments {
 
 impl WatchArguments {
     fn filter(&self) -> McpResult<fastmcp_protocol::SubscriptionFilter> {
-        if self.protocol_policy != CliProtocolPolicy::ModernOnly {
+        if self.protocol_policy != CliProtocolPolicy::ModernOnly
+            && self.websocket_url.is_none()
+        {
             return Err(fastmcp_core::McpError::invalid_params(
-                "watch requires --protocol-policy modern-only",
+                "Auto and legacy-only watch require an explicit --websocket-url",
             ));
         }
         if usize::from(self.server.is_some())
@@ -8193,6 +8195,7 @@ enum WatchEnd {
 
 struct WatchOutput {
     json: bool,
+    protocol_version: &'static str,
     maximum_events: u64,
     events: u64,
     acknowledged: bool,
@@ -8203,6 +8206,7 @@ impl WatchOutput {
     fn new(watch: &WatchArguments) -> Self {
         Self {
             json: watch.json,
+            protocol_version: "2026-07-28",
             maximum_events: watch.max_events,
             events: 0,
             acknowledged: false,
@@ -8229,6 +8233,7 @@ impl WatchOutput {
                 }
                 write_watch_record(
                     self.json,
+                    self.protocol_version,
                     "acknowledged",
                     &serde_json::json!({"notifications": filter}),
                     remaining,
@@ -8261,7 +8266,9 @@ impl WatchOutput {
                     serde_json::from_str(&wire).map_err(|_| {
                         fastmcp_core::McpError::internal_error("could not encode watch notification")
                     })?;
-                write_watch_record(self.json, "notification", data, remaining)?;
+                write_watch_record(
+                    self.json, self.protocol_version, "notification", data, remaining,
+                )?;
                 self.events += 1;
                 watch_remaining(cx, budget)?;
                 if self.events >= self.maximum_events {
@@ -8281,6 +8288,56 @@ impl WatchOutput {
         Ok(None)
     }
 
+    /// Legacy catalog notifications are connection-scoped; this record describes
+    /// local readiness after capability checks and resource-control responses.
+    #[cfg(feature = "websocket-experimental")]
+    fn legacy_ready(
+        &mut self,
+        cx: &Cx,
+        budget: OperationBudget,
+        filter: &fastmcp_protocol::SubscriptionFilter,
+    ) -> McpResult<()> {
+        if self.acknowledged {
+            return Err(fastmcp_core::McpError::invalid_request(
+                "watch is already observing a connection",
+            ));
+        }
+        self.protocol_version = "2024-11-05";
+        write_watch_record(
+            self.json,
+            self.protocol_version,
+            "ready",
+            &serde_json::json!({"source": "local", "notifications": filter}),
+            watch_remaining(cx, budget)?,
+        )?;
+        self.acknowledged = true;
+        Ok(())
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    fn observe_legacy(
+        &mut self,
+        cx: &Cx,
+        budget: OperationBudget,
+        notification: &fastmcp_protocol::JsonRpcRequest,
+    ) -> McpResult<Option<WatchEnd>> {
+        if !self.acknowledged || self.recovering || self.protocol_version != "2024-11-05" {
+            return Err(fastmcp_core::McpError::invalid_request(
+                "legacy watch received a notification before local readiness",
+            ));
+        }
+        write_watch_record(
+            self.json,
+            self.protocol_version,
+            "notification",
+            notification,
+            watch_remaining(cx, budget)?,
+        )?;
+        self.events += 1;
+        watch_remaining(cx, budget)?;
+        Ok((self.events >= self.maximum_events).then_some(WatchEnd::EventLimit))
+    }
+
     fn observation_gap(
         &mut self,
         cx: &Cx,
@@ -8295,6 +8352,7 @@ impl WatchOutput {
         }
         write_watch_record(
             self.json,
+            self.protocol_version,
             "observation-gap",
             &serde_json::json!({
                 "previousRequestId": previous_request_id,
@@ -8323,6 +8381,7 @@ impl WatchOutput {
         }
         write_watch_record(
             self.json,
+            self.protocol_version,
             "recovered",
             &serde_json::json!({
                 "previousRequestId": previous_request_id,
@@ -8346,6 +8405,7 @@ impl WatchOutput {
         };
         write_watch_record(
             self.json,
+            self.protocol_version,
             "ended",
             &serde_json::json!({"reason": reason, "events": self.events}),
             std::time::Duration::from_millis(250),
@@ -8355,6 +8415,7 @@ impl WatchOutput {
 
 fn render_watch_record<T: Serialize + ?Sized>(
     json: bool,
+    protocol_version: &'static str,
     event: &str,
     data: &T,
 ) -> McpResult<String> {
@@ -8370,7 +8431,7 @@ fn render_watch_record<T: Serialize + ?Sized>(
         serde_json::to_string(&WatchRecord {
             schema: "fastmcp.cli.watch/v1",
             event,
-            protocol_version: "2026-07-28",
+            protocol_version,
             data,
         })
     } else {
@@ -8383,18 +8444,19 @@ fn render_watch_record<T: Serialize + ?Sized>(
                 ))
             })
             .and_then(|preview| serde_json::to_string(&preview))
-            .map(|preview| format!("{event} (MCP 2026-07-28): {preview}"))
+            .map(|preview| format!("{event} (MCP {protocol_version}): {preview}"))
     }
     .map_err(|_| fastmcp_core::McpError::internal_error("could not render watch output"))
 }
 
 fn write_watch_record<T: Serialize + ?Sized>(
     json: bool,
+    protocol_version: &'static str,
     event: &str,
     data: &T,
     remaining: std::time::Duration,
 ) -> McpResult<()> {
-    let output = render_watch_record(json, event, data)?;
+    let output = render_watch_record(json, protocol_version, event, data)?;
     let total_bytes = output.len().saturating_add(1);
     if total_bytes > CLI_OUTPUT_MAX_BYTES {
         return Err(output_too_large("MCP watch event", total_bytes));

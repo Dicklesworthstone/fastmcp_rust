@@ -5,6 +5,9 @@
 use super::*;
 use serde_json::{Value, json};
 
+#[cfg(feature = "legacy-2024-11-05")]
+mod legacy_watch;
+
 struct Fixture {
     root: TestTempDir,
     endpoint: String,

@@ -1542,11 +1542,12 @@ locally; peer-supplied error metadata cannot impersonate local diagnostics.
 
 ### Watch catalog and resource changes (current source tree, Unix)
 
-`fastmcp watch` streams modern tool, resource, and prompt catalog changes, plus
+`fastmcp watch` streams tool, resource, and prompt catalog changes, plus
 updates for exact resource URIs. Select a stdio server with `--server`, an HTTP
 endpoint with `--http-url`, or an experimental WebSocket endpoint with
-`--websocket-url`. The command uses `modern-only` and emits each admitted
-acknowledgement and notification immediately.
+`--websocket-url`. The default policy is `modern-only`; stdio and HTTP require
+that policy. Each admitted acknowledgement and selected notification is emitted
+immediately.
 
 ```bash
 cargo run -p fastmcp-cli -- watch \
@@ -1586,6 +1587,28 @@ constructing a new one is an explicit new observation decision.
 
 The sealed `modern::HttpClient` facade exposes the same constructor. Drive its
 watch with `client.next_recovering_subscription_event(cx, &mut watch).await`.
+
+With `websocket-experimental` and `legacy-2024-11-05`, WebSocket watch also
+accepts `--protocol-policy legacy-only` or `auto`:
+
+```bash
+cargo run -p fastmcp-cli --features websocket-experimental,legacy-2024-11-05 -- watch \
+  --websocket-url ws://127.0.0.1:8080/mcp --protocol-policy legacy-only \
+  --tools --resource 'file:///workspace/notes.md' \
+  --timeout 120 --max-events 100 --json
+```
+
+For a negotiated exact-2024 peer, the CLI validates every selected capability
+before sending any resource subscription, then waits for each subscription's
+strict acknowledgement. It emits a local `ready` record, with
+`data.source: "local"`, before receiving idle notifications on that same
+connection. Readiness describes local setup; legacy catalog observation has no
+modern subscription acknowledgement. Every output record carries
+`protocolVersion: "2024-11-05"`. Only selected catalog categories and exact
+resource URI matches count toward `--max-events`; other valid notifications
+still consume the original timeout. A closed or malformed stream before the
+event limit reports incomplete observation. WebSocket watch closes its
+connection on exit and does not reconnect after observation begins.
 
 ### Caller-owned modern stdio workflows (current source tree, Unix)
 
