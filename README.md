@@ -1615,6 +1615,39 @@ stream nor an acknowledgement resets `--max-events`. JSON lines use
 completion ends with an `ended` record; timeout or failed recovery returns a
 nonzero exit status without claiming complete observation.
 
+For a stdio server, enable bounded process replacement with
+`--restart-attempts` (1–8; the default is 0):
+
+```bash
+cargo run -p fastmcp-cli -- watch \
+  --server /path/to/mcp-server \
+  --tools --resources --resource 'file:///workspace/notes.md' \
+  --restart-attempts 3 --timeout 120 --max-events 100 --json
+```
+
+This option requires `--server`. After an acknowledged listener loses its
+process, locally observed natural exit evidence can authorize a replacement.
+The supervisor preserves the original executable, environment, working
+directory, and filters, performs fresh discovery, and requires a fresh
+subscription acknowledgement. Stdio `observation-gap` and `recovered` records
+include the previous request ID and process generation; `recovered` also
+identifies the new request and generation. Refresh affected data after a gap,
+because recovery cannot reconstruct notifications that were missed.
+
+The restart limit applies to the whole command, including replacement
+processes that exit before acknowledging. Failed provisional starts consume
+attempts without producing a `recovered` record. Every generation shares the
+original timeout and notification count. The CLI never replays ordinary RPCs,
+and malformed protocol data, EOF from a still-live process, and completed
+subscriptions do not authorize replacement. Every retained process group is
+closed when the command finishes, times out, or receives a termination signal.
+
+SDK callers can add the same lifetime bound with
+`StdioRestartPolicy::with_total_attempt_limit`, independently of its rolling
+window. `SupervisedStdioClient::restartable_exit` exposes locally recorded exit
+evidence for reporting a gap; `recover` still enforces cleanup, cancellation,
+and the remaining restart budget before replacing a process.
+
 Library callers can construct an `HttpSubscriptionWatch` with
 `HttpClient::watch_subscriptions_recovering` and a finite
 `HttpSubscriptionRecoveryPolicy`. Drive it through `next_event` on the same

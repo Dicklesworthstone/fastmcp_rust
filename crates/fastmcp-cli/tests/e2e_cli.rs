@@ -6691,7 +6691,11 @@ def log(value):
     with open(log_path, 'a', encoding='utf-8') as target:
         target.write(json.dumps(value, separators=(',', ':')) + '\n')
 
-log({'kind': 'started', 'pid': os.getpid()})
+generation = 1
+if transport == 'stdio' and pathlib.Path(log_path).exists():
+    generation += sum(1 for line in pathlib.Path(log_path).read_text().splitlines()
+                      if json.loads(line).get('kind') == 'started')
+log({'kind': 'started', 'pid': os.getpid(), 'pgid': os.getpgrp(), 'generation': generation})
 
 def discovery(request):
     return {'jsonrpc': '2.0', 'id': request['id'], 'result': {
@@ -6699,6 +6703,19 @@ def discovery(request):
         'capabilities': {}, 'ttlMs': 0, 'cacheScope': 'private',
         '_meta': {'io.modelcontextprotocol/serverInfo': {
             'name': 'watch-peer', 'version': '1'}}}}
+
+def exit_after_committed_frames():
+    parent = os.getpid()
+    if os.fork() == 0:
+        # Keep the pipe open until the direct child has exited. This makes
+        # local process-exit evidence precede EOF; the live-EOF negative does
+        # not use this witness. The holder stays in the same owned group.
+        while os.getppid() == parent:
+            time.sleep(0.001)
+        time.sleep(0.025)
+        os._exit(0)
+    log({'kind': 'closed', 'pid': parent, 'generation': generation})
+    os._exit(0)
 
 def stream(request, attempt=1):
     request_id = request['id']
@@ -6708,7 +6725,7 @@ def stream(request, attempt=1):
     elif mode == 'widened':
         accepted = dict(accepted)
         accepted['resourceSubscriptions'] = [resource_uri + '-foreign']
-    wrong_ack = mode == 'foreign_ack' or (mode == 'recovery_wrong_ack' and attempt > 1)
+    wrong_ack = mode == 'foreign_ack' or (mode in ['recovery_wrong_ack', 'restart_wrong_ack'] and attempt > 1)
     owner = request_id + 100 if wrong_ack else request_id
     acknowledgement = {'jsonrpc': '2.0',
         'method': 'notifications/subscriptions/acknowledged',
@@ -6722,6 +6739,14 @@ def stream(request, attempt=1):
     if mode == 'before_ack':
         return [tool]
     frames = [acknowledgement]
+    if mode.startswith('restart_'):
+        if mode == 'restart_no_ack' and attempt > 1:
+            return []
+        if attempt == 1 or mode in ['restart_exhaust', 'restart_live_eof']:
+            return frames + [tool]
+        if mode in ['restart_wrong_ack', 'restart_silent', 'restart_deadline']:
+            return frames
+        return frames + [event('notifications/resources/updated', resource_uri)]
     if mode.startswith('recovery_'):
         if attempt == 1:
             return frames + [tool]
@@ -6754,17 +6779,33 @@ def stream(request, attempt=1):
 if transport == 'stdio':
     for line in sys.stdin:
         request = json.loads(line)
-        log({'kind': 'request', 'request': request})
+        log({'kind': 'request', 'request': request, 'generation': generation})
         if request['method'] == 'server/discover':
             print(json.dumps(discovery(request)), flush=True)
         elif request['method'] == 'subscriptions/listen':
-            for frame in stream(request):
+            for frame in stream(request, generation):
                 print(json.dumps(frame), flush=True)
+            if mode == 'restart_deadline' and generation > 1:
+                # An incorrectly renewed two-second budget would admit this
+                # second notification and falsely succeed at --max-events 2.
+                time.sleep(1.0)
+                print(json.dumps({'jsonrpc': '2.0',
+                    'method': 'notifications/resources/updated',
+                    'params': {'uri': resource_uri,
+                        '_meta': {subscription_key: request['id']}}}), flush=True)
+            if mode == 'restart_live_eof':
+                os.close(1)
+                time.sleep(8)
+                break
+            if mode.startswith('restart_') and (generation == 1 or mode in ['restart_exhaust', 'restart_no_ack']):
+                if mode in ['restart_silent', 'restart_deadline']:
+                    time.sleep(1.4)
+                exit_after_committed_frames()
             if mode == 'disconnect':
                 break
         elif request['method'] != 'notifications/cancelled':
             raise RuntimeError('unexpected request')
-    log({'kind': 'closed'})
+    log({'kind': 'closed', 'pid': os.getpid(), 'generation': generation})
 else:
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -6951,9 +6992,9 @@ else:
                 std::thread::sleep(PROCESS_POLL_INTERVAL);
             }
             if self.endpoint.is_none() {
-                let pid = u32::try_from(self.records()[0]["pid"].as_u64().unwrap()).unwrap();
+                let pgid = u32::try_from(self.records()[0]["pgid"].as_u64().unwrap()).unwrap();
                 assert!(
-                    !process_group_has_live_member(pid).unwrap(),
+                    !process_group_has_live_member(pgid).unwrap(),
                     "watch left a live subprocess group",
                 );
             }
@@ -6989,6 +7030,26 @@ else:
                 );
             }
         }
+
+        fn assert_stdio_generations_closed(&self, expected: usize) {
+            assert!(self.endpoint.is_none());
+            let started = Instant::now();
+            loop {
+                let processes = self.records().into_iter()
+                    .filter(|record| record["kind"] == "started")
+                    .collect::<Vec<_>>();
+                assert!(processes.len() <= expected, "watch exceeded its subprocess budget");
+                if processes.len() == expected && processes.iter().all(|process| {
+                    let pgid = u32::try_from(process["pgid"].as_u64().unwrap()).unwrap();
+                    !process_group_has_live_member(pgid).unwrap()
+                }) {
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(3),
+                    "watch did not close every owned subprocess generation");
+                std::thread::sleep(PROCESS_POLL_INTERVAL);
+            }
+        }
     }
 
     fn output(peer: &Peer, max_events: u64, timeout: u64, json: bool) -> Output {
@@ -7001,6 +7062,39 @@ else:
         command.arg("--reconnect-attempts").arg(attempts.to_string());
         run_with_deadline(command, Duration::from_secs(12))
             .unwrap_or_else(|error| panic!("recovering watch exceeded its outer deadline: {error:?}"))
+    }
+
+    fn restarting_output(peer: &Peer, attempts: u32, max_events: u64, timeout: u64) -> Output {
+        let mut command = peer.command(max_events, timeout, true);
+        command.arg("--restart-attempts").arg(attempts.to_string());
+        run_with_deadline(command, Duration::from_secs(12))
+            .unwrap_or_else(|error| panic!("supervised watch exceeded its outer deadline: {error:?}"))
+    }
+
+    fn stdio_subscriptions(peer: &Peer, expected: usize) -> Vec<Value> {
+        assert!(peer.endpoint.is_none());
+        let requests = peer.requests();
+        let discoveries = requests.iter()
+            .filter(|request| request["method"] == "server/discover")
+            .count();
+        assert_eq!(discoveries, expected, "every process must negotiate a fresh connection");
+        let subscriptions = requests.iter()
+            .filter(|request| request["method"] == "subscriptions/listen")
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(subscriptions.len(), expected);
+        for request in &subscriptions {
+            assert_eq!(request["params"], subscriptions[0]["params"],
+                "process replacement must retain the requested filters and metadata");
+        }
+        let ordinary = requests.iter().filter(|request| request.get("id").is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(ordinary.len(), expected * 2, "recovery must not replay an application request");
+        for (index, request) in ordinary.iter().enumerate() {
+            assert!(ordinary[..index].iter().all(|previous| previous["id"] != request["id"]),
+                "discovery and listeners must use fresh IDs across process generations");
+        }
+        subscriptions
     }
 
     fn subscriptions(peer: &Peer, expected: usize) -> Vec<Value> {
@@ -7122,6 +7216,94 @@ else:
     }
 
     #[test]
+    fn cli_core_watch_stdio_restart_preserves_filters_ids_and_cumulative_event_limit() {
+        let peer = Peer::start("restart_success", false);
+        let output = restarting_output(&peer, 2, 2, 8);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        let records = records(&output);
+        assert_eq!(records.iter().map(|record| record["event"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+            ["acknowledged", "notification", "observation-gap", "recovered", "notification", "ended"]);
+        let subscriptions = stdio_subscriptions(&peer, 2);
+        assert_eq!(records[2]["data"]["previousRequestId"], subscriptions[0]["id"]);
+        assert_eq!(records[2]["data"]["previousGeneration"], 1);
+        assert_eq!(records[2]["data"]["restartAttempt"], 1);
+        assert_eq!(records[2]["data"]["resyncRequired"], true);
+        assert_eq!(records[3]["data"]["previousRequestId"], subscriptions[0]["id"]);
+        assert_eq!(records[3]["data"]["requestId"], subscriptions[1]["id"]);
+        assert_eq!(records[3]["data"]["previousGeneration"], 1);
+        assert_eq!(records[3]["data"]["generation"], 2);
+        assert_eq!(records[3]["data"]["restartAttempt"], 1);
+        assert_eq!(records[3]["data"]["recoveryAttempts"], 1);
+        assert_eq!(records[3]["data"]["notifications"], subscriptions[1]["params"]["notifications"]);
+        assert_eq!(records[3]["data"]["resyncRequired"], true);
+        assert_eq!(records[4]["data"]["params"]["uri"], peer.uri);
+        assert_eq!(records[5]["data"], json!({"reason": "max_events", "events": 2}));
+        peer.assert_stdio_generations_closed(2);
+    }
+
+    #[test]
+    fn cli_core_watch_stdio_restart_is_opt_in_and_never_reopens_completed_observation() {
+        let interrupted = Peer::start("restart_success", false);
+        let output = output(&interrupted, 2, 5, true);
+        assert!(!output.status.success());
+        assert_eq!(records(&output).iter().map(|record| record["event"].as_str().unwrap())
+            .collect::<Vec<_>>(), ["acknowledged", "notification"]);
+        stdio_subscriptions(&interrupted, 1);
+        interrupted.assert_stdio_generations_closed(1);
+
+        let completed = Peer::start("complete", false);
+        let output = restarting_output(&completed, 2, 10, 5);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        assert!(records(&output).iter().all(|record| !matches!(record["event"].as_str(),
+            Some("observation-gap" | "recovered"))));
+        stdio_subscriptions(&completed, 1);
+        completed.assert_stdio_generations_closed(1);
+    }
+
+    #[test]
+    fn cli_core_watch_stdio_restart_refuses_protocol_errors_and_eof_from_a_live_process() {
+        for mode in ["foreign_ack", "widened", "before_ack", "wrong_filter", "wrong_resource",
+            "restart_live_eof", "restart_wrong_ack"] {
+            let peer = Peer::start(mode, false);
+            let output = restarting_output(&peer, 3, 10, 5);
+            assert!(!output.status.success(), "{mode} must stop the observation");
+            assert!(records(&output).iter().all(|record| !matches!(record["event"].as_str(),
+                Some("recovered" | "ended"))), "{mode} must not claim a recovered observation");
+            let generations = if mode == "restart_wrong_ack" { 2 } else { 1 };
+            stdio_subscriptions(&peer, generations);
+            peer.assert_stdio_generations_closed(generations);
+            assert!(!stderr_str(&output).contains("watch-peer-secret"));
+        }
+    }
+
+    #[test]
+    fn cli_core_watch_stdio_restart_exhaustion_and_original_timeout_are_terminal() {
+        for mode in ["restart_exhaust", "restart_no_ack"] {
+            let peer = Peer::start(mode, false);
+            let output = restarting_output(&peer, 2, 10, 8);
+            assert!(!output.status.success(), "{mode} must exhaust the finite restart budget");
+            let records = records(&output);
+            assert!(records.iter().all(|record| record["event"] != "ended"));
+            assert_eq!(records.iter().filter(|record| record["event"] == "recovered").count(),
+                if mode == "restart_exhaust" { 2 } else { 0 });
+            stdio_subscriptions(&peer, 3);
+            peer.assert_stdio_generations_closed(3);
+        }
+
+        let silent = Peer::start("restart_deadline", false);
+        let started = Instant::now();
+        let output = restarting_output(&silent, 8, 2, 2);
+        assert!(!output.status.success());
+        assert!(stderr_str(&output).contains("--timeout"), "{}", stderr_str(&output));
+        assert!(records(&output).iter().all(|record| record["event"] != "ended"));
+        assert!(started.elapsed() < Duration::from_secs(5),
+            "watch timeout and owned child cleanup must stay bounded");
+        stdio_subscriptions(&silent, 2);
+        silent.assert_stdio_generations_closed(2);
+    }
+
+    #[test]
     fn cli_core_watch_http_recovery_is_explicit_and_does_not_reopen_completed_streams() {
         let interrupted = Peer::start("recovery_success", true);
         let output = output(&interrupted, 2, 5, true);
@@ -7231,30 +7413,42 @@ else:
 
     #[test]
     fn cli_core_watch_sigterm_settles_an_open_subscription_without_claiming_completion() {
-        let peer = Peer::start("silent", false);
-        let stdout = peer.root.join("watch.stdout");
-        let stderr = peer.root.join("watch.stderr");
-        let mut command = peer.command(10, 15, true);
-        command.stdout(std::fs::File::create(&stdout).unwrap())
-            .stderr(std::fs::File::create(&stderr).unwrap());
-        let mut process = ProcessGroupGuard::spawn(&mut command);
-        let started = Instant::now();
-        loop {
-            if std::fs::read_to_string(&stdout).unwrap_or_default().contains("\"event\":\"acknowledged\"") {
-                break;
+        for (mode, restart, awaited_event, expected_records) in [
+            ("silent", false, "acknowledged", 1),
+            ("restart_silent", true, "recovered", 4),
+        ] {
+            let peer = Peer::start(mode, false);
+            let stdout = peer.root.join("watch.stdout");
+            let stderr = peer.root.join("watch.stderr");
+            let mut command = peer.command(10, 15, true);
+            if restart {
+                command.args(["--restart-attempts", "2"]);
             }
-            assert!(started.elapsed() < Duration::from_secs(5), "watch did not acknowledge");
-            std::thread::sleep(PROCESS_POLL_INTERVAL);
+            command.stdout(std::fs::File::create(&stdout).unwrap())
+                .stderr(std::fs::File::create(&stderr).unwrap());
+            let mut process = ProcessGroupGuard::spawn(&mut command);
+            let started = Instant::now();
+            let marker = format!("\"event\":\"{awaited_event}\"");
+            loop {
+                if std::fs::read_to_string(&stdout).unwrap_or_default().contains(&marker) {
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(5),
+                    "watch did not reach {awaited_event}");
+                std::thread::sleep(PROCESS_POLL_INTERVAL);
+            }
+            let pid = process.child_mut().id().to_string();
+            assert!(Command::new("/bin/kill").args(["-TERM", "--", &pid]).status().unwrap().success());
+            let status = process.wait_until(Duration::from_secs(8))
+                .expect("signal cleanup must be bounded");
+            assert!(!status.success());
+            let stdout = std::fs::read_to_string(stdout).unwrap();
+            assert_eq!(stdout.lines().count(), expected_records);
+            assert!(!stdout.contains("\"event\":\"ended\""));
+            let generations = if restart { 2 } else { 1 };
+            stdio_subscriptions(&peer, generations);
+            peer.assert_stdio_generations_closed(generations);
         }
-        let pid = process.child_mut().id().to_string();
-        assert!(Command::new("/bin/kill").args(["-TERM", "--", &pid]).status().unwrap().success());
-        let status = process.wait_until(Duration::from_secs(8)).expect("signal cleanup must be bounded");
-        assert!(!status.success());
-        let stdout = std::fs::read_to_string(stdout).unwrap();
-        assert_eq!(stdout.lines().count(), 1);
-        assert!(!stdout.contains("\"event\":\"ended\""));
-        peer.assert_closed();
-        peer.assert_one_subscription();
     }
 
     #[test]
@@ -7293,6 +7487,7 @@ else:
             vec!["--tools", "--max-events", "0"],
             vec!["--tools", "--timeout", "0"],
             vec!["--tools", "--reconnect-attempts", "9"],
+            vec!["--tools", "--restart-attempts", "9"],
         ] {
             let mut command = Command::new(get_binary_path());
             command.arg("watch")
@@ -7323,6 +7518,15 @@ else:
         assert!(!output.status.success());
         assert!(stderr_str(&output).contains("--http-url"));
         assert!(!marker.exists(), "HTTP recovery must be refused before spawning stdio");
+
+        let mut command = Command::new(get_binary_path());
+        command.arg("watch").arg("--http-url").arg(&endpoint)
+            .args(["--tools", "--restart-attempts", "1"]);
+        let output = run_with_deadline(command, Duration::from_secs(5)).unwrap();
+        assert!(!output.status.success());
+        assert!(stderr_str(&output).contains("--server"));
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock,
+            "stdio supervision must be refused before contacting an HTTP endpoint");
     }
 }
 

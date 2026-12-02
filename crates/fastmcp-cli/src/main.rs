@@ -1209,6 +1209,13 @@ struct WatchArguments {
     #[arg(long, default_value_t = 0,
         value_parser = clap::value_parser!(u32).range(0..=8))]
     reconnect_attempts: u32,
+    /// Restart an exited stdio server at most this many times across the whole
+    /// watch. Requires --server and a previously acknowledged subscription.
+    /// Recovery reports an observation gap and shares the original --timeout;
+    /// missed notifications and ordinary requests are never replayed.
+    #[arg(long, default_value_t = 0,
+        value_parser = clap::value_parser!(u32).range(0..=8))]
+    restart_attempts: u32,
     /// Total connection and observation budget in seconds; idle bounds may end sooner.
     /// Ordinary stdout pipes have a separate write bound of at most 250ms.
     /// Bounded subprocess or socket cleanup may finish after this deadline.
@@ -1247,6 +1254,11 @@ impl WatchArguments {
         if self.reconnect_attempts > 8 || (self.reconnect_attempts > 0 && self.http_url.is_none()) {
             return Err(fastmcp_core::McpError::invalid_params(
                 "--reconnect-attempts requires --http-url and a value between 0 and 8",
+            ));
+        }
+        if self.restart_attempts > 8 || (self.restart_attempts > 0 && self.server.is_none()) {
+            return Err(fastmcp_core::McpError::invalid_params(
+                "--restart-attempts requires --server and a value between 0 and 8",
             ));
         }
         if !(1..=10_000).contains(&self.max_events) || !(1..=900).contains(&self.timeout) {
@@ -8396,6 +8408,75 @@ impl WatchOutput {
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn stdio_observation_gap(
+        &mut self,
+        cx: &Cx,
+        budget: OperationBudget,
+        previous_request_id: &fastmcp_protocol::RequestId,
+        previous_generation: u64,
+        restart_attempt: u64,
+    ) -> McpResult<()> {
+        if !self.acknowledged || self.recovering {
+            return Err(fastmcp_core::McpError::invalid_request(
+                "watch recovery did not follow an acknowledged stream",
+            ));
+        }
+        write_watch_record(
+            self.json,
+            self.protocol_version,
+            "observation-gap",
+            &serde_json::json!({
+                "previousRequestId": previous_request_id,
+                "previousGeneration": previous_generation,
+                "restartAttempt": restart_attempt,
+                "resyncRequired": true,
+            }),
+            watch_remaining(cx, budget)?,
+        )?;
+        self.recovering = true;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn stdio_recovered(
+        &mut self,
+        cx: &Cx,
+        budget: OperationBudget,
+        recovery: &fastmcp_client::StdioRecovery,
+        restart_attempt: u64,
+        accepted_filter: &fastmcp_protocol::SubscriptionFilter,
+    ) -> McpResult<()> {
+        if !self.recovering {
+            return Err(fastmcp_core::McpError::invalid_request(
+                "watch received recovery without an observation gap",
+            ));
+        }
+        let subscription = recovery.catalog_subscription.as_ref().ok_or_else(|| {
+            fastmcp_core::McpError::invalid_request(
+                "watch stdio recovery did not restore its subscription; observation is incomplete",
+            )
+        })?;
+        write_watch_record(
+            self.json,
+            self.protocol_version,
+            "recovered",
+            &serde_json::json!({
+                "previousRequestId": subscription.previous_subscription_id,
+                "requestId": subscription.subscription_id,
+                "previousGeneration": recovery.previous_generation,
+                "generation": recovery.generation,
+                "restartAttempt": restart_attempt,
+                "recoveryAttempts": recovery.attempts,
+                "notifications": accepted_filter,
+                "resyncRequired": true,
+            }),
+            watch_remaining(cx, budget)?,
+        )?;
+        self.recovering = false;
+        Ok(())
+    }
+
     /// Emit the local summary only after successful transport cleanup. This
     /// bounded settlement publishes no new protocol work after the deadline.
     fn finish(&self, end: WatchEnd) -> McpResult<()> {
@@ -8532,7 +8613,6 @@ async fn stdio_watch(
     output: &mut WatchOutput,
 ) -> McpResult<WatchEnd> {
     let remaining = watch_remaining(cx, control.budget)?;
-    let args = watch.server_arg.iter().map(String::as_str).collect::<Vec<_>>();
     let builder = client_builder_for_protocol_policy(CliProtocolPolicy::ModernOnly)?
         .owned_process_group(true)
         .auto_initialize(true)
@@ -8542,6 +8622,10 @@ async fn stdio_watch(
             remaining.min(std::time::Duration::from_secs(120)),
         )?
         .request_timeout_policy(OperationBudget::request_policy(remaining)?);
+    if watch.restart_attempts > 0 {
+        return stdio_watch_supervised(cx, watch, builder, server, filter, control, output).await;
+    }
+    let args = watch.server_arg.iter().map(String::as_str).collect::<Vec<_>>();
     let mut client = control
         .wait(cx, async {
             builder.connect_stdio_with_cx(cx, server, &args).await.map_err(|error| {
@@ -8585,6 +8669,197 @@ async fn stdio_watch(
         cancelled.and(closed)
     })
     .await
+}
+
+#[cfg(unix)]
+async fn stdio_watch_supervised(
+    cx: &Cx,
+    watch: &WatchArguments,
+    builder: ClientBuilder,
+    server: &str,
+    filter: fastmcp_protocol::SubscriptionFilter,
+    control: &mut WatchControl,
+    output: &mut WatchOutput,
+) -> McpResult<WatchEnd> {
+    use fastmcp_client::{StdioRestartPolicy, StdioSubscriptionEvent, SubscriptionTimeoutPolicy};
+    use std::time::Duration;
+
+    let window = watch_remaining(cx, control.budget)?.min(Duration::from_secs(300));
+    let policy = StdioRestartPolicy::new(
+        watch.restart_attempts,
+        window,
+        Duration::from_millis(100).min(window),
+        Duration::from_secs(1).min(window),
+    )?
+    .with_total_attempt_limit(u64::from(watch.restart_attempts))?;
+    let args = watch
+        .server_arg
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let mut owner = control
+        .wait(cx, async {
+            builder
+                .connect_supervised_stdio_with_cx(cx, server, &args, policy)
+                .await
+                .map_err(|error| {
+                    stdio_watch_failure(
+                        error,
+                        "could not establish the supervised watch connection",
+                    )
+                })
+        })
+        .await?;
+    let cancellation = fastmcp_core::McpRequestCancellation::new();
+    let acquisition = async {
+        let remaining = watch_remaining(cx, control.budget)?;
+        let lifetime = SubscriptionTimeoutPolicy::new(
+            SubscriptionTimeoutPolicy::default()
+                .idle_timeout()
+                .min(remaining),
+            remaining,
+        )?;
+        let mut request_id = control
+            .wait(cx, async {
+                owner
+                    .open_subscriptions_listener(cx, &cancellation, filter, lifetime)
+                    .await
+                    .map_err(|error| {
+                        stdio_watch_failure(error, "could not open the supervised watch subscription")
+                    })
+            })
+            .await?;
+        loop {
+            // Preserve the supervisor's typed result separately from timeout
+            // and signal errors. Peer-provided diagnostic data grants no
+            // authority to restart a subprocess.
+            let observed = control
+                .wait(cx, async {
+                    Ok(owner
+                        .next_subscription_event_with_cx(cx, &cancellation)
+                        .await)
+                })
+                .await?;
+            watch_remaining(cx, control.budget)?;
+            match observed {
+                Ok(event) => {
+                    if let Some(end) = output.observe(cx, control.budget, event)? {
+                        return Ok(end);
+                    }
+                }
+                Err(error) => {
+                    if !output.acknowledged
+                        || output.recovering
+                        || owner.restartable_exit().is_none()
+                    {
+                        return Err(stdio_watch_failure(
+                            error,
+                            "watch stdio subscription failed; no restart was attempted",
+                        ));
+                    }
+                    if owner.restart_attempts() >= u64::from(watch.restart_attempts) {
+                        return Err(fastmcp_core::McpError::invalid_request(
+                            "watch exhausted --restart-attempts; observation is incomplete",
+                        ));
+                    }
+                    let previous_generation = owner.generation();
+                    output.stdio_observation_gap(
+                        cx,
+                        control.budget,
+                        &request_id,
+                        previous_generation,
+                        owner.restart_attempts() + 1,
+                    )?;
+                    let recovery = control
+                        .wait(cx, async {
+                            owner.recover(cx, &cancellation).await.map_err(|error| {
+                                stdio_watch_failure(
+                                    error,
+                                    "watch stdio recovery stopped; observation is incomplete",
+                                )
+                            })
+                        })
+                        .await?;
+                    let restored = recovery.catalog_subscription.as_ref().ok_or_else(|| {
+                        fastmcp_core::McpError::invalid_request(
+                            "watch stdio recovery did not restore its subscription; observation is incomplete",
+                        )
+                    })?;
+                    if recovery.previous_generation != previous_generation
+                        || !restored.previous_subscription_id.correlates_with(&request_id)
+                    {
+                        return Err(fastmcp_core::McpError::invalid_request(
+                            "watch stdio recovery changed its subscription owner",
+                        ));
+                    }
+                    // Recovery already admitted this fresh acknowledgement.
+                    // Consume the queued event exactly once and publish it as
+                    // recovered, keeping the original event counter intact.
+                    let acknowledgement = control
+                        .wait(cx, async {
+                            owner
+                                .next_subscription_event_with_cx(cx, &cancellation)
+                                .await
+                                .map_err(|error| {
+                                    stdio_watch_failure(
+                                        error,
+                                        "watch stdio recovery lost its acknowledgement; observation is incomplete",
+                                    )
+                                })
+                        })
+                        .await?;
+                    let StdioSubscriptionEvent::Acknowledged(accepted_filter) = acknowledgement else {
+                        return Err(fastmcp_core::McpError::invalid_request(
+                            "watch stdio recovery did not acknowledge its replacement listener",
+                        ));
+                    };
+                    output.stdio_recovered(
+                        cx,
+                        control.budget,
+                        &recovery,
+                        owner.restart_attempts(),
+                        &accepted_filter,
+                    )?;
+                    request_id = restored.subscription_id.clone();
+                }
+            }
+        }
+    }
+    .await;
+    finish_inspect_acquisition_async(acquisition, async {
+        // A failed or interrupted recovery may retain a provisional child or
+        // an open circuit. In those states the listener cannot be addressed,
+        // but explicit close must still settle the retained process owner.
+        let cancelled = if owner.client_mut().is_ok() {
+            owner.cancel_live_catalog_subscription(cx).map_err(|error| {
+                stdio_watch_failure(error, "watch cancellation could not be committed")
+            })
+        } else {
+            Ok(())
+        };
+        let closed = owner
+            .close_with_cx(cx)
+            .await
+            .map_err(|error| operation_failure(error, "watch subprocess cleanup failed"));
+        cancelled.and(closed)
+    })
+    .await
+}
+
+#[cfg(unix)]
+fn stdio_watch_failure(
+    error: fastmcp_client::StdioRestartError,
+    message: &'static str,
+) -> fastmcp_core::McpError {
+    use fastmcp_client::StdioRestartError;
+    match error {
+        StdioRestartError::Configuration(error)
+        | StdioRestartError::Connection(error)
+        | StdioRestartError::Cleanup(error)
+        | StdioRestartError::Subscription(error) => operation_failure(error, message),
+        StdioRestartError::Cancelled => fastmcp_core::McpError::request_cancelled(),
+        _ => fastmcp_core::McpError::invalid_request(message),
+    }
 }
 
 async fn http_watch(
