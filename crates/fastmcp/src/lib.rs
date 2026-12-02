@@ -14019,6 +14019,27 @@ pub mod legacy_2024 {
             self.inner.take_legacy_notification()
         }
 
+        /// Receives one exact-2024 notification without sending an ordinary request.
+        ///
+        /// Returns `None` after a 20 ms idle receive turn. Cancellation or a
+        /// dropped poll preserves the connection and any partial peer frame.
+        /// Installed reverse handlers are driven by the same caller-owned turn;
+        /// admitted reverse replies retain their separate bounded control write.
+        pub async fn poll_server_notification(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+        ) -> McpResult<Option<ServerNotification>>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .poll_legacy_notification(cx, Some(cancellation))
+                .await?
+                .map(|notification| ServerNotification::decode(&notification))
+                .transpose()
+        }
+
         /// Pops and direction-checks one typed exact-2024 server notification.
         pub fn take_server_notification(&mut self) -> McpResult<Option<ServerNotification>> {
             self.inner

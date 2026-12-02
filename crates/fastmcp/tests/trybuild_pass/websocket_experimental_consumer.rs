@@ -114,11 +114,15 @@ async fn composes_actual_async_websocket_client(cx: &Cx) -> McpResult<()> {
         let legacy_transport = AsyncWsClientTransport::connect(cx, "ws://127.0.0.1:9002/mcp")
             .await
             .map_err(|error| McpError::internal_error(error.to_string()))?;
-        let legacy_client = fastmcp_rust::legacy_2024::ClientBuilder::new()
+        let mut legacy_client = fastmcp_rust::legacy_2024::ClientBuilder::new()
             .connect_websocket_with_cx(cx, legacy_transport)
             .await?;
         let _ = legacy_client.protocol_policy();
         let _ = legacy_client.protocol_version();
+        let cancellation = fastmcp_rust::McpRequestCancellation::new();
+        let _: Option<fastmcp_rust::legacy_2024::ServerNotification> = legacy_client
+            .poll_server_notification(cx, &cancellation)
+            .await?;
 
         let mut auto_client = fastmcp_rust::auto::ClientBuilder::new()
             .connect_websocket_auto_with_cx(cx, move |_| async move {

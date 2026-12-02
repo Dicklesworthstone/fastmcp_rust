@@ -7152,6 +7152,209 @@ where
         self.legacy_server_notifications.drain(..).collect()
     }
 
+    /// Receives one exact-2024 server notification without sending a request.
+    ///
+    /// Retained notifications are delivered first. Otherwise this drives the
+    /// sole native reader for at most 20 milliseconds of waiting for ingress,
+    /// returning `None` so a shared owner can release its connection lock.
+    /// Partial frames survive a turn timeout or a dropped receive future.
+    /// Caller cancellation stops the receive without ending subscriptions or
+    /// sending a synthetic cancellation request. Modern connections reject
+    /// this operation before reading or writing the transport.
+    ///
+    /// Configured exact-2024 reverse callbacks retain their connection owner.
+    /// Immediate reverse replies and already-owned cleanup finish under their
+    /// native bounds; the receive-turn limit never truncates a control write.
+    /// A stalled or interrupted reply makes the connection terminal. Reading
+    /// ingress requires the caller's own timer driver and time capability.
+    pub async fn poll_legacy_notification(
+        &mut self,
+        cx: &Cx,
+        cancellation: Option<&McpRequestCancellation>,
+    ) -> McpResult<Option<JsonRpcRequest>>
+    where
+        IO: Send + 'static,
+    {
+        if self.selected_protocol_era() != ProtocolEra::Legacy2024 {
+            return Err(McpError::invalid_params(
+                "Idle legacy notifications require MCP 2024-11-05",
+            ));
+        }
+        fastmcp_core::runtime::CallerContextFuture::new(cx, async {
+            if cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                || cx.is_cancel_requested()
+            {
+                return Err(McpError::request_cancelled());
+            }
+            Self::legacy_notification_caller()?;
+            let turn_deadline = cx
+                .now()
+                .saturating_add_nanos(WEBSOCKET_CANCELLED_RECV_POLL_NANOS);
+            if cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                || cx.checkpoint().is_err()
+                || cx.budget().deadline.is_some_and(|deadline| cx.now() >= deadline)
+            {
+                return Err(McpError::request_cancelled());
+            }
+            if self.closed {
+                return Err(McpError::internal_error("WebSocket client is closed"));
+            }
+            self.settle_abandoned_websocket_request().await?;
+            loop {
+                Self::legacy_notification_caller()?;
+                if cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                    || cx.checkpoint().is_err()
+                    || cx.budget().deadline.is_some_and(|deadline| cx.now() >= deadline)
+                {
+                    return Err(McpError::request_cancelled());
+                }
+                if let Err(error) = self.drain_completed_reverse_callbacks() {
+                    return Err(self.terminal_callback_error(cx, error).await);
+                }
+                if let Some(notification) = self.legacy_server_notifications.pop_front() {
+                    if notification.jsonrpc != JSONRPC_VERSION
+                        || !is_legacy_server_notification_method(&notification)
+                        || validate_legacy_2024_11_05_method_params(
+                            &notification.method,
+                            notification.params.as_ref(),
+                        )
+                        .is_err()
+                    {
+                        return Err(self
+                            .close_after_protocol_error(
+                                cx,
+                                "WebSocket exact-2024 server notification is not admitted",
+                            )
+                            .await);
+                    }
+                    return Ok(Some(notification));
+                }
+                if cx.now() >= turn_deadline {
+                    return Ok(None);
+                }
+                let receive_deadline = cx
+                    .budget()
+                    .deadline
+                    .map_or(turn_deadline, |deadline| deadline.min(turn_deadline));
+                let received = Self::wait_legacy_notification_turn(
+                    receive_deadline,
+                    self.recv_with_callback_terminal(cx, cancellation),
+                )
+                .await?;
+                let Some(received) = received else {
+                    continue;
+                };
+                let frame = match received {
+                    Ok(frame) => frame,
+                    Err(TransportError::Cancelled)
+                        if cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                            || cx.checkpoint().is_err() =>
+                    {
+                        return Err(McpError::request_cancelled());
+                    }
+                    Err(_) if self.reverse_callback_pool.terminal_error().is_some() => {
+                        return Err(self
+                            .terminal_callback_error(
+                                cx,
+                                self.reverse_callback_pool
+                                    .terminal_error()
+                                    .expect("terminal callback error was observed"),
+                            )
+                            .await);
+                    }
+                    Err(error) => return Err(self.terminal_transport_error(cx, error).await),
+                };
+                match frame.message() {
+                    JsonRpcMessage::Response(response) => {
+                        if !self.discard_retired_websocket_response(response) {
+                            return Err(self
+                                .close_after_protocol_error(
+                                    cx,
+                                    "WebSocket idle legacy receive has no owner for this response",
+                                )
+                                .await);
+                        }
+                    }
+                    JsonRpcMessage::Request(_) => {
+                        let received_at = cx.now();
+                        let reply_deadline = received_at
+                            .saturating_add_nanos(WEBSOCKET_CANCELLATION_CONTROL_SEND_TIMEOUT_NANOS);
+                        let reply_deadline = cx
+                            .budget()
+                            .deadline
+                            .map_or(reply_deadline, |deadline| deadline.min(reply_deadline));
+                        let handled = Self::wait_legacy_notification_turn(
+                            reply_deadline,
+                            self.handle_unsolicited_websocket_request(cx, &frame, received_at),
+                        )
+                        .await;
+                        let result = match handled {
+                            Ok(Some(result)) => result,
+                            Ok(None) if cx.budget().deadline.is_some_and(|deadline| cx.now() >= deadline) => {
+                                Err(McpError::request_cancelled())
+                            }
+                            Ok(None) => Err(McpError::internal_error(
+                                "WebSocket idle legacy reverse reply timed out",
+                            )),
+                            Err(error) => Err(error),
+                        };
+                        if let Err(error) = result {
+                            return Err(self.terminal_callback_error(cx, error).await);
+                        }
+                    }
+                }
+                // A peer can keep reverse requests or retired responses ready.
+                // Yield between frames so caller cancellation and time advance.
+                asupersync::runtime::yield_now().await;
+            }
+        })
+        .await
+    }
+
+    async fn wait_legacy_notification_turn<F>(
+        deadline: asupersync::types::Time,
+        future: F,
+    ) -> McpResult<Option<F::Output>>
+    where
+        F: Future,
+    {
+        use std::task::Poll;
+
+        let mut bounded = std::pin::pin!(asupersync::time::timeout_at(deadline, future));
+        std::future::poll_fn(|task_cx| {
+            // Check before polling the native receive's own cancellation timer:
+            // neither it nor this turn may borrow an ambient fallback clock.
+            let caller = match Self::legacy_notification_caller() {
+                Ok(caller) => caller,
+                Err(error) => return Poll::Ready(Err(error)),
+            };
+            if caller.now() >= deadline {
+                return Poll::Ready(Ok(None));
+            }
+            match bounded.as_mut().poll(task_cx) {
+                Poll::Ready(Ok(output)) => Poll::Ready(Ok(Some(output))),
+                Poll::Ready(Err(_)) => Poll::Ready(Ok(None)),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await
+    }
+
+    fn legacy_notification_caller() -> McpResult<Cx> {
+        let caller = Cx::current().expect("legacy notification caller is installed");
+        if !caller.capabilities().time {
+            return Err(McpError::internal_error(
+                "WebSocket idle legacy receive requires caller time capability",
+            ));
+        }
+        if caller.timer_driver().is_none() {
+            return Err(McpError::internal_error(
+                "WebSocket idle legacy receive requires caller timer driver",
+            ));
+        }
+        Ok(caller)
+    }
+
     /// Sends one admitted client request and retains the exact peer result source.
     ///
     /// The frozen negotiated era admits the method, direction, envelope, and
@@ -9486,13 +9689,15 @@ where
                 "{method} is only for MCP 2024-11-05"
             )));
         }
-        let received = self
-            .request_with_raw_result(cx, method, Some(parameters))
-            .await?;
-        if let Some(error) = received.response.error {
-            return Err(json_rpc_error_to_mcp(error));
+        match (method, self.request_selected_core(cx, method, parameters).await?) {
+            ("resources/subscribe", CoreResult::Legacy(LegacyCoreResult::ResourcesSubscribe(_)))
+            | ("resources/unsubscribe", CoreResult::Legacy(LegacyCoreResult::ResourcesUnsubscribe(_))) => {
+                Ok(())
+            }
+            _ => Err(McpError::invalid_request(
+                "WebSocket exact-2024 subscription acknowledgement has the wrong result shape",
+            )),
         }
-        Ok(())
     }
 
     /// Lists one page of resources through the negotiated WebSocket era.
@@ -32832,6 +33037,8 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    mod websocket_legacy_notifications;
     #[cfg(feature = "legacy-2024-11-05")]
     use crate::http_executor::ModernHttpConnectOutcome;
     use fastmcp_core::block_on;
