@@ -1056,11 +1056,9 @@ impl ClientBuilder {
 
         self.validate_feature_configuration()?;
         self.timeout_policy.validate()?;
-        if self.protocol_plan.policy() != ProtocolPolicy::ModernOnly
-            || self.protocol_plan.http_endpoints().is_some()
-        {
+        if self.protocol_plan.http_endpoints().is_some() {
             return Err(McpError::invalid_params(
-                "Supervised stdio requires an explicit ModernOnly stdio protocol plan",
+                "Supervised stdio requires a stdio protocol plan",
             ));
         }
         self.validate_reverse_callback_configuration(&self.protocol_plan)?;
@@ -1171,24 +1169,48 @@ impl ClientBuilder {
         command: &str,
         args: &[&str],
         deadline: Instant,
+        legacy_fallback: bool,
     ) -> McpResult<Client> {
-        match self.try_connect_with_protocol_plan(
+        let (builder, plan) = if legacy_fallback {
+            if self.protocol_plan.policy() != ProtocolPolicy::Auto {
+                return Err(McpError::internal_error(
+                    "Only an Auto stdio supervisor can select a legacy fallback",
+                ));
+            }
+            (
+                self.legacy_builder_with_reverse_handlers(),
+                ClientProtocolPlan::stdio(ProtocolPolicy::LegacyOnly),
+            )
+        } else {
+            match self.protocol_plan.policy() {
+                ProtocolPolicy::Auto => (
+                    self.modern_stdio_probe_builder(),
+                    ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
+                ),
+                ProtocolPolicy::LegacyOnly => (
+                    self.legacy_builder_with_reverse_handlers(),
+                    self.protocol_plan.clone(),
+                ),
+                ProtocolPolicy::ModernOnly => (self.clone(), self.protocol_plan.clone()),
+            }
+        };
+        match builder.try_connect_with_protocol_plan(
             command,
             args,
             cx,
-            self.protocol_plan.clone(),
+            plan,
             true,
             false,
             ConnectionRetryDeadline(Some(deadline)),
         )? {
             StdioConnectionAttempt::Connected(client) => Ok(*client),
             StdioConnectionAttempt::Fallback(_) => {
-                unreachable!("a deferred ModernOnly spawn cannot select legacy fallback")
+                unreachable!("a deferred supervised spawn cannot select legacy fallback")
             }
         }
     }
 
-    /// Performs the one bounded stdio attempt used by fixed-plan constructors.
+/// Performs the one bounded stdio attempt used by fixed-plan constructors.
     ///
     /// This deliberately does not implement retry waiting. Public configurable
     /// retry users go through [`Self::connect_stdio_with_cx`] so every delay is

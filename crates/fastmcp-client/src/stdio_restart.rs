@@ -1,10 +1,11 @@
-//! Explicit, bounded recovery of an owned modern stdio subprocess.
+//! Explicit, bounded recovery of an owned stdio subprocess.
 //!
-//! Recovery replaces a settled connection and repeats discovery. Explicitly
-//! configured catalog subscriptions are re-established with fresh IDs and a
-//! visible observation gap. It never repeats an application RPC or transfers a
-//! request handle between generations. Applications must reconcile effects
-//! before choosing to reissue.
+//! Recovery replaces a settled connection and negotiates its original protocol
+//! policy again. Auto probes and their fresh legacy fallbacks share the same
+//! recovery limits. Explicitly configured modern catalog subscriptions are
+//! re-established on modern replacements with fresh IDs and a visible gap.
+//! It never repeats an application RPC or transfers a request handle between
+//! generations. Applications must reconcile effects before choosing to reissue.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -23,8 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::execution::SubscriptionLifetime;
 use crate::{
-    Client, ClientBuilder, StdioSubscriptionEvent, SubscriptionListenRequest,
-    SubscriptionTimeoutPolicy, is_cleanup_unverified,
+    Client, ClientBuilder, ProtocolEra, ProtocolPolicy, StdioSubscriptionEvent,
+    SubscriptionListenRequest, SubscriptionTimeoutPolicy, is_cleanup_unverified,
 };
 
 const MAX_ATTEMPTS: u32 = 8;
@@ -35,6 +36,7 @@ const CANCEL_SLICE: Duration = Duration::from_millis(25);
 /// Validated finite restart limits for one supervised connection.
 ///
 /// At most `max_attempts` replacement processes may be started in any `window`.
+/// Each Auto probe and its fresh legacy fallback consumes a separate attempt.
 /// One recovery incident also has that elapsed deadline; cancelling or dropping
 /// recovery does not reset it. An optional total attempt limit also bounds all
 /// replacements across this owner's lifetime, even after a rolling window
@@ -256,8 +258,8 @@ pub struct StdioSubscriptionRecovery {
     pub subscription_id: RequestId,
 }
 
-/// Emitted only after a new subprocess completes fresh modern discovery and
-/// any configured catalog listener receives a valid acknowledgement.
+/// Emitted only after a new subprocess completes fresh protocol selection and
+/// any restorable modern catalog listener receives a valid acknowledgement.
 /// All handles and subscriptions from `previous_generation` remain terminal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StdioRecovery {
@@ -265,8 +267,15 @@ pub struct StdioRecovery {
     pub generation: u64,
     pub process_exit: StdioProcessExit,
     pub attempts: u32,
+    pub previous_protocol_era: ProtocolEra,
+    pub protocol_era: ProtocolEra,
     /// A fresh listener, with an explicit gap requiring application resync.
     pub catalog_subscription: Option<StdioSubscriptionRecovery>,
+    /// A formerly live modern listener that cannot be reissued because Auto
+    /// selected exact-2024 on this replacement. Its original ID stays terminal;
+    /// the caller must choose a legacy resource subscription or refresh path.
+    /// Cancelled or expired listeners are not reported as unavailable.
+    pub unavailable_catalog_subscription: Option<RequestId>,
 }
 
 impl StdioRecovery {
@@ -333,14 +342,20 @@ impl std::error::Error for StdioRestartError {}
 #[derive(Clone, Copy, Debug)]
 enum RecoveryPhase {
     Settling,
-    Waiting { until: Instant },
+    Waiting {
+        until: Instant,
+    },
     Initializing,
+    /// An eligible Auto signal is retained before cleanup's first suspension.
+    /// No legacy process may be spawned until that probe is fully settled.
+    FallingBack,
     Restoring,
 }
 
 #[derive(Debug)]
 struct RecoveryIncident {
     previous_generation: u64,
+    previous_protocol_era: ProtocolEra,
     exit: StdioProcessExit,
     deadline: Instant,
     attempts: u32,
@@ -358,11 +373,13 @@ struct ConfiguredCatalogSubscription {
 
 /// A caller-owned Unix subprocess connection with explicit crash recovery.
 ///
-/// Configure [`ClientBuilder`] with an explicit `ModernOnly` stdio plan, then
-/// use [`Self::client_mut`] for ordinary operations. After a naturally observed
+/// Configure [`ClientBuilder`] with a stdio protocol plan, then use
+/// [`Self::client_mut`] for ordinary operations. After a naturally observed
 /// child exit interrupts an operation, [`Self::recover`] settles the old scope,
 /// waits with bounded exponential jitter, spawns from frozen configuration and
-/// performs fresh discovery. It never retries the interrupted operation.
+/// performs fresh selection under the original policy. `Auto` repeats isolated
+/// modern discovery and only its eligible fallback starts a fresh legacy child;
+/// `LegacyOnly` sends initialize first. It never retries the interrupted operation.
 ///
 /// Command resolution, cwd and the complete Unicode environment are frozen at
 /// construction. This freezes configuration, not executable file contents.
@@ -370,8 +387,9 @@ struct ConfiguredCatalogSubscription {
 /// is cancelled or dropped. Explicitly close it to report cleanup failures.
 /// [`Self::open_subscriptions_listener`] opts one catalog/resource listener into
 /// recovery. Recovery acknowledges a fresh listener before publishing the new
-/// generation and reports the observation gap. Legacy/Auto selection and Tasks
-/// listener recovery are not provided.
+/// generation and reports the observation gap. A legacy replacement retires a
+/// modern listener and reports it in [`StdioRecovery::unavailable_catalog_subscription`].
+/// Legacy resource subscriptions and Tasks listeners are not automatically reissued.
 ///
 /// ```no_run
 /// use fastmcp_client::{
@@ -436,8 +454,10 @@ impl fmt::Debug for SupervisedStdioClient {
 }
 
 impl SupervisedStdioClient {
-    /// Connects one eagerly initialized generation. Initial startup is a single
-    /// attempt; the restart policy is used only after an observed connection loss.
+    /// Connects one eagerly initialized generation. Initial startup permits one
+    /// selected-policy attempt, including Auto's single eligible fresh fallback,
+    /// within the initial elapsed window. Replacement attempt accounting starts
+    /// only after an observed connection loss.
     pub async fn connect(
         cx: &Cx,
         builder: ClientBuilder,
@@ -463,7 +483,7 @@ impl SupervisedStdioClient {
             seed.copy_from_slice(&random.as_bytes()[..8]);
             let deadline = bounded_deadline(&caller, policy.window);
             let client = builder
-                .spawn_supervised_stdio(&caller, &command, args, deadline)
+                .spawn_supervised_stdio(&caller, &command, args, deadline, false)
                 .map_err(StdioRestartError::Connection)?;
             let mut owner = Self {
                 builder,
@@ -482,14 +502,38 @@ impl SupervisedStdioClient {
                 circuit: None,
                 closed: false,
             };
-            let initialized = owner
-                .client
-                .ensure_initialized_with_cancellation_until(&caller, None, Some(deadline))
-                .await;
-            if let Err(error) = initialized {
-                return Err(owner
-                    .fail_and_close(&caller, StdioRestartError::Connection(error))
-                    .await);
+            loop {
+                match owner.initialize_candidate(&caller, None, deadline).await {
+                    Ok(Some(_)) => {
+                        if let Err(error) = owner.client.close_with_cx(&caller).await {
+                            return Err(StdioRestartError::Cleanup(error));
+                        }
+                        if !owner.cleanly_settled() {
+                            return Err(StdioRestartError::Cleanup(McpError::internal_error(
+                                "Auto stdio probe is not settled",
+                            )));
+                        }
+                        let caller = admit_caller(&caller, None)?;
+                        if Instant::now() >= deadline {
+                            return Err(StdioRestartError::WindowExpired);
+                        }
+                        owner.retain_request_id_floor();
+                        let fallback = owner
+                            .builder
+                            .spawn_supervised_stdio(&caller, &owner.command, args, deadline, true)
+                            .map_err(StdioRestartError::Connection)?;
+                        fallback
+                            .next_id
+                            .fetch_max(owner.request_id_floor, Ordering::SeqCst);
+                        owner.client = fallback;
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        return Err(owner
+                            .fail_and_close(&caller, StdioRestartError::Connection(error))
+                            .await);
+                    }
+                }
             }
             if caller.checkpoint().is_err() || Instant::now() >= deadline {
                 let error = if caller.checkpoint().is_err() {
@@ -504,6 +548,34 @@ impl SupervisedStdioClient {
             Ok(owner)
         })
         .await
+    }
+
+    /// Uses the same exact first-probe classifier as ordinary Auto connect.
+    /// A successful selection restores the frozen origin policy; each candidate
+    /// otherwise retains its own selected-era plan and callback configuration.
+    async fn initialize_candidate(
+        &mut self,
+        cx: &Cx,
+        cancellation: Option<&McpRequestCancellation>,
+        deadline: Instant,
+    ) -> McpResult<Option<crate::AutoStdioFallbackSignal>> {
+        let auto_probe = self.builder.selected_protocol_plan().policy() == ProtocolPolicy::Auto
+            && self.client.protocol_policy() == ProtocolPolicy::ModernOnly;
+        let selection = if auto_probe {
+            self.client
+                .initialize_yielding_until(cx, true, cancellation, Some(deadline))
+                .await?
+        } else {
+            self.client
+                .ensure_initialized_with_cancellation_until(cx, cancellation, Some(deadline))
+                .await?;
+            None
+        };
+        if selection.is_none() {
+            self.client
+                .set_protocol_plan_after_selection(self.builder.selected_protocol_plan().clone());
+        }
+        Ok(selection)
     }
 
     /// Returns the committed generation, starting at one. It changes only after
@@ -852,6 +924,10 @@ impl SupervisedStdioClient {
             // cancelling recovery must not manufacture fresh elapsed windows.
             self.recovery = Some(RecoveryIncident {
                 previous_generation: generation,
+                previous_protocol_era: self
+                    .client
+                    .selected_protocol_era()
+                    .expect("an active supervised generation has selected an era"),
                 exit,
                 deadline: bounded_deadline(cx, self.policy.window),
                 attempts: 0,
@@ -868,7 +944,7 @@ impl SupervisedStdioClient {
                 .phase;
             // Settlement runs before cancellation can return. The old client
             // remains owned if an interrupted close needs a later explicit close.
-            if matches!(phase, RecoveryPhase::Settling) {
+            if matches!(phase, RecoveryPhase::Settling | RecoveryPhase::FallingBack) {
                 if let Err(error) = self.client.close_with_cx(cx).await {
                     let error = StdioRestartError::Cleanup(error);
                     self.circuit = Some(error.clone());
@@ -876,12 +952,14 @@ impl SupervisedStdioClient {
                 }
                 if !self.cleanly_settled() {
                     let error = StdioRestartError::Cleanup(McpError::internal_error(
-                        "Previous stdio generation is not settled",
+                        "Previous stdio process is not settled",
                     ));
                     self.circuit = Some(error.clone());
                     return Err(error);
                 }
-                self.schedule_backoff();
+                if matches!(phase, RecoveryPhase::Settling) {
+                    self.schedule_backoff();
+                }
             }
             if matches!(
                 phase,
@@ -932,7 +1010,7 @@ impl SupervisedStdioClient {
             }
             match incident.phase {
                 RecoveryPhase::Settling => unreachable!("settlement advances before admission"),
-                RecoveryPhase::Waiting { until } => {
+                phase @ (RecoveryPhase::Waiting { .. } | RecoveryPhase::FallingBack) => {
                     if self.attempts.len() >= self.policy.max_attempts as usize
                         || self.total_attempts == u64::MAX
                         || self
@@ -944,7 +1022,13 @@ impl SupervisedStdioClient {
                             .fail_and_close(&caller, StdioRestartError::AttemptsExhausted)
                             .await);
                     }
-                    let remaining = until.saturating_duration_since(Instant::now());
+                    let legacy_fallback = matches!(phase, RecoveryPhase::FallingBack);
+                    let remaining = match phase {
+                        RecoveryPhase::Waiting { until } => {
+                            until.saturating_duration_since(Instant::now())
+                        }
+                        _ => Duration::ZERO,
+                    };
                     if !remaining.is_zero() {
                         let delay = remaining
                             .min(CANCEL_SLICE)
@@ -962,6 +1046,7 @@ impl SupervisedStdioClient {
                         &self.command,
                         &args,
                         deadline,
+                        legacy_fallback,
                     ) {
                         Ok(mut client) => {
                             // Store ownership and phase before the handshake's
@@ -990,15 +1075,21 @@ impl SupervisedStdioClient {
                 RecoveryPhase::Initializing => {
                     let deadline = incident.deadline;
                     match self
-                        .client
-                        .ensure_initialized_with_cancellation_until(
-                            &caller,
-                            Some(cancellation),
-                            Some(deadline),
-                        )
+                        .initialize_candidate(&caller, Some(cancellation), deadline)
                         .await
                     {
-                        Ok(()) => {
+                        Ok(Some(_)) => {
+                            // Retain the exact classifier outcome before the
+                            // probe cleanup can suspend. Resuming recovery may
+                            // finish this cleanup but cannot probe on this PID
+                            // again or refund its attempt/deadline.
+                            self.recovery
+                                .as_mut()
+                                .expect("recovery incident retained")
+                                .phase = RecoveryPhase::FallingBack;
+                            continue;
+                        }
+                        Ok(None) => {
                             if cancellation.is_cancel_requested() || caller.checkpoint().is_err() {
                                 // Do not expose a fully initialized provisional
                                 // executor under the previous generation when
@@ -1035,6 +1126,9 @@ impl SupervisedStdioClient {
                                         StdioRestartError::Subscription(error),
                                     )
                                     .await);
+                            }
+                            if self.client.selected_protocol_era() != Some(ProtocolEra::Modern2026) {
+                                return self.publish_recovery(&caller, cancellation, None).await;
                             }
                             if let Some(configured) = &self.catalog_subscription {
                                 if let Err(error) =
@@ -1278,7 +1372,7 @@ impl SupervisedStdioClient {
             self.schedule_backoff();
             return Err(StdioRestartError::Cancelled);
         }
-        if catalog_subscription.is_some() {
+        if self.catalog_subscription.is_some() {
             match self.retire_stopped_catalog_subscription(cx) {
                 Ok(true) => catalog_subscription = None,
                 Ok(false) => {}
@@ -1307,6 +1401,17 @@ impl SupervisedStdioClient {
                 .fail_and_close(cx, StdioRestartError::AttemptsExhausted)
                 .await);
         };
+        let protocol_era = self
+            .client
+            .selected_protocol_era()
+            .expect("a completed supervised handshake has selected an era");
+        let unavailable_catalog_subscription = if protocol_era == ProtocolEra::Legacy2024 {
+            self.catalog_subscription
+                .take()
+                .map(|configured| configured.request_id)
+        } else {
+            None
+        };
         if let Some(restored) = &catalog_subscription {
             let configured = self
                 .catalog_subscription
@@ -1323,7 +1428,10 @@ impl SupervisedStdioClient {
             generation,
             process_exit: incident.exit,
             attempts: incident.attempts,
+            previous_protocol_era: incident.previous_protocol_era,
+            protocol_era,
             catalog_subscription,
+            unavailable_catalog_subscription,
         })
     }
 
@@ -1379,7 +1487,7 @@ impl SupervisedStdioClient {
 }
 
 impl ClientBuilder {
-    /// Connects an explicitly supervised ModernOnly Unix stdio session.
+    /// Connects a Unix stdio session with bounded, policy-preserving recovery.
     pub async fn connect_supervised_stdio_with_cx(
         self,
         cx: &Cx,
@@ -1464,6 +1572,9 @@ async fn wait_slice(
     })
     .await
 }
+
+#[cfg(all(test, feature = "legacy-2024-11-05"))]
+mod negotiation_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3372,6 +3483,9 @@ done
         );
         for policy in [ProtocolPolicy::Auto, ProtocolPolicy::LegacyOnly] {
             let builder = ClientBuilder::new().protocol_plan(ClientProtocolPlan::stdio(policy));
+            #[cfg(feature = "legacy-2024-11-05")]
+            assert!(builder.freeze_stdio_restart("sh").is_ok());
+            #[cfg(not(feature = "legacy-2024-11-05"))]
             assert!(builder.freeze_stdio_restart("sh").is_err());
         }
         let policy = quick_policy(3);
