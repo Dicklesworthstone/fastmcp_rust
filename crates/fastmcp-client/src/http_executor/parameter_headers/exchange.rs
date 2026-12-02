@@ -6,17 +6,15 @@ use asupersync::Cx;
 use fastmcp_core::{McpError, McpRequestCancellation};
 use fastmcp_protocol::http_headers::ParameterHeaderBinding;
 use fastmcp_protocol::protocol_policy::ProtocolEra;
-use fastmcp_protocol::{CoreResult, FINAL_CLIENT_CAPABILITIES_META_KEY, FinalCoreResult};
+use fastmcp_protocol::{CoreResult, FINAL_CLIENT_CAPABILITIES_META_KEY};
 use serde_json::{Value, json};
 
 use super::{ReviewedToolHeaders, ToolHeaderDispatchError};
 use crate::{
-    ClientHttpConnectionError, FinalCacheResultSet, HttpClient, HttpClientError,
-    MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES, ModernHttpClientError,
-    mrtr_input_required_for_method, mrtr_retry_parameters, wait_for_http_operation,
+    ClientHttpConnectionError, HttpClient, HttpClientError, MAX_MRTR_CONTINUATION_ROUNDS,
+    MAX_MRTR_TOTAL_INPUT_RESPONSES, ModernHttpClientError, mrtr_input_required_for_method,
+    mrtr_retry_parameters, wait_for_http_operation,
 };
-
-const MAX_REVIEWED_HEADER_REFRESH_PAGES: usize = 64;
 
 fn header_error(error: ToolHeaderDispatchError) -> HttpClientError {
     HttpClientError::Connection(ClientHttpConnectionError::Modern(
@@ -68,8 +66,11 @@ impl HttpClient {
     ///
     /// Exactly one correlated, canonical HTTP 400 HeaderMismatch refusal may
     /// refresh the tool schema and retry, across the ENTIRE logical exchange.
-    /// Refresh bypasses the tools cache, visits at most 64 pages, and re-reviews
-    /// every binding while preserving the approved HTTPS/loopback boundary.
+    /// Refresh bypasses the tools cache and admits the complete catalog under
+    /// shared page/item/byte/cursor/time bounds, including at most 64 pages.
+    /// Cache scope and local generation must remain unchanged, and tool names
+    /// must be unique, before any binding is re-reviewed. Review preserves the
+    /// approved HTTPS/loopback boundary.
     /// Other errors and a second refusal are never replayed. A changed schema
     /// does not replace the caller's plan; the owner still owns catalog policy.
     ///
@@ -174,7 +175,7 @@ impl HttpClient {
                 )) if !repair_used => {
                     repair_used = true;
                     refreshed = Some(
-                        self.refresh_reviewed_tool_headers(cx, cancellation, reviewed, review)
+                        self.refreshed_parameter_headers(cx, cancellation, reviewed, review)
                             .await?,
                     );
                     continue;
@@ -217,62 +218,6 @@ impl HttpClient {
             parameters = mrtr_retry_parameters(original.clone(), input_required, responses)?;
         }
     }
-
-    async fn refresh_reviewed_tool_headers(
-        &mut self,
-        cx: &Cx,
-        cancellation: Option<&McpRequestCancellation>,
-        reviewed: &ReviewedToolHeaders,
-        review: &dyn Fn(&ParameterHeaderBinding) -> bool,
-    ) -> Result<ReviewedToolHeaders, HttpClientError> {
-        checkpoint(cx, cancellation)?;
-        self.final_result_cache
-            .invalidate_result_set(&FinalCacheResultSet::Tools);
-        let mut cursor = None;
-        for _ in 0..MAX_REVIEWED_HEADER_REFRESH_PAGES {
-            checkpoint(cx, cancellation)?;
-            let parameters = match cursor.take() {
-                Some(cursor) => json!({"cursor":cursor}),
-                None => json!({}),
-            };
-            // Never reuse any cached page after a pre-dispatch schema refusal.
-            let (result, _) = self
-                .request_final_core_with_cache_policy(
-                    cx,
-                    cancellation,
-                    "tools/list",
-                    parameters,
-                    None,
-                    false,
-                )
-                .await?;
-            checkpoint(cx, cancellation)?;
-            let CoreResult::Final(FinalCoreResult::ToolsList { result, .. }) = result else {
-                return Err(McpError::invalid_request(
-                    "Parameter-header refresh requires a final tools/list result",
-                )
-                .into());
-            };
-            let payload = result.payload;
-            if let Some(tool) = payload
-                .tools
-                .into_iter()
-                .find(|tool| tool.name == reviewed.tool_name())
-            {
-                return reviewed
-                    .re_review(tool.input_schema, review)
-                    .map_err(header_error);
-            }
-            cursor = payload.next_cursor;
-            if cursor.is_none() {
-                break;
-            }
-        }
-        Err(McpError::invalid_params(
-            "Reviewed tool was not found within the header-refresh page limit",
-        )
-        .into())
-    }
 }
 
 #[cfg(test)]
@@ -291,13 +236,18 @@ mod tests {
     use asupersync::time::{TimerDriverHandle, VirtualClock};
     use fastmcp_core::{CanonicalHttpUrl, McpErrorCode};
     use fastmcp_protocol::{
-        ClientCapabilities, DiscoveryCacheHints, HEADER_MISMATCH_ERROR_CODE,
+        ClientCapabilities, DiscoveryCacheHints, FinalCoreResult, HEADER_MISMATCH_ERROR_CODE,
         HEADER_MISMATCH_MESSAGE, ServerBehavior, ServerBehaviorRegistry,
         ServerDiscoverCapabilities, ServerDiscoverResult, ServerInfo,
     };
 
     use super::*;
-    use crate::{ClientBuilder, ClientProtocolPlan, ProtocolPolicy, ReverseRequestHandlers};
+    use crate::{
+        ClientBuilder, ClientProtocolPlan, MAX_PAGINATION_CURSOR_BYTES,
+        PAGINATION_BYTE_LIMIT_ERROR, PAGINATION_CURSOR_LIMIT_ERROR, PAGINATION_DEADLINE_ERROR,
+        PAGINATION_ITEM_LIMIT_ERROR, PAGINATION_PAGE_LIMIT_ERROR, PaginationBudget,
+        PaginationLimits, ProtocolPolicy, ReverseRequestHandlers,
+    };
 
     fn schema(field: &str) -> Value {
         json!({"type":"object","properties":{
@@ -350,6 +300,7 @@ mod tests {
         status: u16,
         payload: Result<Value, Value>,
         wrong_id: bool,
+        list_changed: bool,
     }
 
     fn result(method: &'static str, payload: Value) -> Reply {
@@ -358,6 +309,7 @@ mod tests {
             status: 200,
             payload: Ok(payload),
             wrong_id: false,
+            list_changed: false,
         }
     }
 
@@ -370,17 +322,29 @@ mod tests {
                 "message":HEADER_MISMATCH_MESSAGE
             })),
             wrong_id: false,
+            list_changed: false,
         }
     }
 
     fn catalog() -> Reply {
-        result(
-            "tools/list",
-            json!({
-                "resultType":"complete", "ttlMs":0, "cacheScope":"private",
-                "tools":[{"name":"lookup", "inputSchema":schema("Region")}]
-            }),
-        )
+        let mut page = catalog_page(
+            "private",
+            None,
+            json!([{"name":"lookup", "inputSchema":schema("Region")}]),
+        );
+        page.payload.as_mut().unwrap()["ttlMs"] = json!(0);
+        page
+    }
+
+    fn catalog_page(scope: &str, cursor: Option<&str>, tools: Value) -> Reply {
+        let mut payload = json!({
+            "resultType":"complete", "ttlMs":60_000, "cacheScope":scope,
+            "tools":tools
+        });
+        if let Some(cursor) = cursor {
+            payload["nextCursor"] = json!(cursor);
+        }
+        result("tools/list", payload)
     }
 
     fn input_required() -> Reply {
@@ -505,6 +469,7 @@ mod tests {
                         status: 500,
                         payload: Err(json!({"code":-32603,"message":"unexpected extra request"})),
                         wrong_id: false,
+                        list_changed: false,
                     });
                     // Keep accepting unexpected traffic so a forbidden retry
                     // is captured, rather than hidden by a closed listener.
@@ -521,10 +486,20 @@ mod tests {
                         Ok(payload) => json!({"jsonrpc":"2.0","id":id,"result":payload}),
                         Err(error) => json!({"jsonrpc":"2.0","id":id,"error":error}),
                     };
-                    let body = serde_json::to_vec(&envelope).unwrap();
+                    let (content_type, body) = if reply.list_changed {
+                        (
+                            "text/event-stream",
+                            format!(
+                                "data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}}\n\ndata: {envelope}\n\n"
+                            )
+                            .into_bytes(),
+                        )
+                    } else {
+                        ("application/json", serde_json::to_vec(&envelope).unwrap())
+                    };
                     write!(stream,
-                        "HTTP/1.1 {} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        reply.status, body.len()
+                        "HTTP/1.1 {} Test\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        reply.status, body.len(),
                     ).unwrap();
                     stream.write_all(&body).unwrap();
                 }
@@ -643,6 +618,345 @@ mod tests {
             .filter_map(|line| line.split_once(':'))
             .find(|(name, _)| name.eq_ignore_ascii_case(field))
             .map(|(_, value)| value.trim().to_owned())
+    }
+
+    fn exercise_catalog_repair(
+        replies: Vec<Reply>,
+        follow_inputs: bool,
+        expected_pages: usize,
+    ) -> (Result<CoreResult, HttpClientError>, Vec<Captured>, usize) {
+        let peer = Peer::start(replies);
+        let reviewed = ReviewedToolHeaders::new_for_loopback_http(
+            peer.endpoint.clone(),
+            "lookup",
+            schema("OldRegion"),
+            |_| true,
+        )
+        .unwrap();
+        let reviews = AtomicUsize::new(0);
+        let runtime = RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .blocking_threads(0, 2)
+            .build()
+            .unwrap();
+        let outcome = runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            let handlers = ReverseRequestHandlers::new().with_modern_roots_list(|_, _, _| {
+                Box::pin(async { Ok(serde_json::from_value(json!({"roots":[]})).unwrap()) })
+            });
+            let mut client = connect_client(&peer, &cx, handlers).await;
+            let review = |binding: &ParameterHeaderBinding| {
+                assert_eq!(binding.header_name(), "Mcp-Param-Region");
+                assert_eq!(
+                    peer.captured
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|request| request.body["method"] == "tools/list")
+                        .count(),
+                    expected_pages,
+                    "review must wait for the complete catalog"
+                );
+                reviews.fetch_add(1, Ordering::SeqCst);
+                true
+            };
+            let arguments = json!({"region":"east","bodyOnly":"private"});
+            let outcome = if follow_inputs {
+                client
+                    .call_tool_with_reviewed_headers(&cx, arguments, &reviewed, &review)
+                    .await
+            } else {
+                client
+                    .call_tool_with_parameter_headers(&cx, "lookup", arguments, &reviewed, &review)
+                    .await
+            };
+            assert_eq!(client.final_result_cache_stats().hits, 0);
+            outcome
+        });
+        assert_eq!(reviewed.bindings()[0].header_name(), "Mcp-Param-OldRegion");
+        assert_eq!(reviewed.resource(), &peer.endpoint);
+        assert_eq!(reviewed.tool_name(), "lookup");
+        (outcome, peer.finish(), reviews.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn live_loopback_parameter_header_refresh_admits_complete_catalog_in_both_apis() {
+        for follow_inputs in [false, true] {
+            for scope in ["private", "public"] {
+                let mut replies = vec![
+                    mismatch(),
+                    catalog_page(
+                        scope,
+                        Some(""),
+                        json!([{"name":"lookup", "inputSchema":schema("Region")}]),
+                    ),
+                    catalog_page(scope, Some(""), json!([])),
+                    catalog_page(scope, None, json!([{"name":"sibling", "inputSchema":{}}])),
+                ];
+                if follow_inputs {
+                    replies.push(input_required());
+                }
+                replies.push(complete());
+                let (outcome, captured, reviews) =
+                    exercise_catalog_repair(replies, follow_inputs, 3);
+                assert!(matches!(
+                    outcome,
+                    Ok(CoreResult::Final(FinalCoreResult::ToolsCall { .. }))
+                ));
+                assert_eq!(reviews, 1);
+                let pages: Vec<_> = captured
+                    .iter()
+                    .filter(|request| request.body["method"] == "tools/list")
+                    .collect();
+                assert_eq!(pages.len(), 3);
+                assert!(pages[0].body["params"].get("cursor").is_none());
+                for page in &pages[1..] {
+                    assert_eq!(page.body["params"]["cursor"], "");
+                }
+                let calls: Vec<_> = captured
+                    .iter()
+                    .filter(|request| request.body["method"] == "tools/call")
+                    .collect();
+                assert_eq!(calls.len(), 2 + usize::from(follow_inputs));
+                assert_eq!(
+                    mirrored(calls[0], "Mcp-Param-OldRegion").as_deref(),
+                    Some("east")
+                );
+                assert_eq!(mirrored(calls[0], "Mcp-Param-Region"), None);
+                for call in &calls[1..] {
+                    assert_eq!(mirrored(call, "Mcp-Param-Region").as_deref(), Some("east"));
+                    assert_eq!(mirrored(call, "Mcp-Param-OldRegion"), None);
+                    assert_eq!(
+                        call.body["params"]["arguments"],
+                        json!({"region":"east","bodyOnly":"private"})
+                    );
+                }
+                if follow_inputs {
+                    assert_eq!(
+                        calls[2].body["params"]["inputResponses"]["roots"]["roots"],
+                        json!([])
+                    );
+                }
+                let ids: HashSet<_> = captured
+                    .iter()
+                    .map(|request| request.body["id"].to_string())
+                    .collect();
+                assert_eq!(ids.len(), captured.len());
+            }
+        }
+    }
+
+    #[test]
+    fn live_loopback_parameter_header_refresh_rejects_catalog_changes_before_review_in_both_apis() {
+        for follow_inputs in [false, true] {
+            for change in [
+                "scope",
+                "generation",
+                "selected_duplicate",
+                "sibling_duplicate",
+            ] {
+                let name = match change {
+                    "selected_duplicate" => "lookup",
+                    "sibling_duplicate" => "sibling",
+                    _ => "tail",
+                };
+                let mut tail = catalog_page(
+                    if change == "scope" {
+                        "public"
+                    } else {
+                        "private"
+                    },
+                    None,
+                    json!([{"name":name, "inputSchema":schema("Unreviewed")}]),
+                );
+                tail.list_changed = change == "generation";
+                let (outcome, captured, reviews) = exercise_catalog_repair(
+                    vec![
+                        mismatch(),
+                        catalog_page(
+                            "private",
+                            Some("tail"),
+                            json!([
+                                {"name":"lookup", "inputSchema":schema("Region")},
+                                {"name":"sibling", "inputSchema":{}}
+                            ]),
+                        ),
+                        tail,
+                    ],
+                    follow_inputs,
+                    2,
+                );
+                let Err(HttpClientError::CoreResult(error)) = outcome else {
+                    panic!("{change} must reject catalog admission");
+                };
+                assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                assert_eq!(
+                    error.message,
+                    if change.ends_with("duplicate") {
+                        "Parameter-header refresh catalog contains duplicate tool names"
+                    } else {
+                        "Parameter-header refresh catalog changed during pagination"
+                    }
+                );
+                assert_eq!(reviews, 0, "{change} must not reach disclosure review");
+                assert_eq!(captured.len(), 4);
+                assert_eq!(captured[1].body["method"], "tools/call");
+                assert_eq!(
+                    mirrored(&captured[1], "Mcp-Param-OldRegion").as_deref(),
+                    Some("east")
+                );
+                for request in &captured[2..] {
+                    assert_eq!(request.body["method"], "tools/list");
+                    assert_eq!(mirrored(request, "Mcp-Param-Region"), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_loopback_parameter_header_refresh_bounds_pages_and_cursors_in_both_apis() {
+        for follow_inputs in [false, true] {
+            for bound in ["pages", "cursor"] {
+                let cursor = if bound == "cursor" {
+                    "x".repeat(MAX_PAGINATION_CURSOR_BYTES + 1)
+                } else {
+                    "repeated".to_owned()
+                };
+                let expected_pages = if bound == "pages" { 64 } else { 1 };
+                let mut replies = vec![
+                    mismatch(),
+                    catalog_page(
+                        "private",
+                        Some(&cursor),
+                        json!([{"name":"lookup", "inputSchema":schema("Region")}]),
+                    ),
+                ];
+                for _ in 1..expected_pages {
+                    replies.push(catalog_page("private", Some(&cursor), json!([])));
+                }
+                let (outcome, captured, reviews) =
+                    exercise_catalog_repair(replies, follow_inputs, expected_pages);
+                let Err(HttpClientError::CoreResult(error)) = outcome else {
+                    panic!("{bound} limit must reject the complete catalog");
+                };
+                assert_eq!(
+                    error.message,
+                    if bound == "pages" {
+                        PAGINATION_PAGE_LIMIT_ERROR
+                    } else {
+                        PAGINATION_CURSOR_LIMIT_ERROR
+                    }
+                );
+                assert_eq!(reviews, 0);
+                assert_eq!(captured.len(), expected_pages + 2);
+                assert_eq!(
+                    captured
+                        .iter()
+                        .filter(|request| request.body["method"] == "tools/call")
+                        .count(),
+                    1,
+                    "a bounded refresh sends no tool retry"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn live_loopback_parameter_header_refresh_shares_item_byte_and_deadline_budgets() {
+        for bound in ["admitted", "items", "bytes", "deadline"] {
+            let mut first = catalog_page(
+                "private",
+                Some("tail"),
+                json!([{"name":"lookup", "inputSchema":schema("Region")}]),
+            );
+            let mut tail = catalog_page(
+                "private",
+                None,
+                json!([{"name":"sibling", "inputSchema":{}}]),
+            );
+            first.payload.as_mut().unwrap()["ttlMs"] = json!(0);
+            let tail_payload = tail.payload.as_mut().unwrap();
+            tail_payload["ttlMs"] = json!(0);
+            // Open result members count too; neither page alone exhausts the
+            // byte limit, while their combined payload must be rejected.
+            tail_payload["vendorLarge"] = json!("x".repeat(350));
+            let first_bytes = first.payload.as_ref().unwrap().to_string().len();
+            let tail_bytes = tail.payload.as_ref().unwrap().to_string().len();
+            assert!(first_bytes <= 512 && tail_bytes <= 512);
+            assert!(first_bytes + tail_bytes > 512);
+            let expected_pages = if bound == "deadline" { 0 } else { 2 };
+            let peer = Peer::start(if bound == "deadline" {
+                Vec::new()
+            } else {
+                vec![first, tail]
+            });
+            let reviewed = ReviewedToolHeaders::new_for_loopback_http(
+                peer.endpoint.clone(),
+                "lookup",
+                schema("OldRegion"),
+                |_| true,
+            )
+            .unwrap();
+            let reviews = AtomicUsize::new(0);
+            let runtime = RuntimeBuilder::current_thread()
+                .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+                .blocking_threads(0, 2)
+                .build()
+                .unwrap();
+            let outcome = runtime.block_on(async {
+                let cx = Cx::current().unwrap();
+                let mut client = connect_client(&peer, &cx, ReverseRequestHandlers::new()).await;
+                client.set_final_result_cache_enabled(false);
+                let mut budget = PaginationBudget::with_limits(PaginationLimits {
+                    pages: 2,
+                    items: if bound == "items" { 1 } else { 2 },
+                    serialized_bytes: if bound == "bytes" { 512 } else { 1_024 },
+                    cursor_bytes: 4,
+                });
+                if bound == "deadline" {
+                    budget.deadline = Instant::now();
+                }
+                client
+                    .refreshed_parameter_headers_with_budget(
+                        &cx,
+                        None,
+                        &reviewed,
+                        &|binding| {
+                            assert_eq!(binding.header_name(), "Mcp-Param-Region");
+                            assert_eq!(peer.captured.lock().unwrap().len(), 3);
+                            reviews.fetch_add(1, Ordering::SeqCst);
+                            true
+                        },
+                        budget,
+                    )
+                    .await
+            });
+            if bound == "admitted" {
+                let replacement = outcome.expect("a bounded complete catalog can be reviewed");
+                assert_eq!(replacement.bindings()[0].header_name(), "Mcp-Param-Region");
+                assert_eq!(reviews.load(Ordering::SeqCst), 1);
+            } else {
+                let Err(HttpClientError::CoreResult(error)) = outcome else {
+                    panic!("{bound} must stop the shared refresh before review");
+                };
+                assert_eq!(
+                    error.message,
+                    match bound {
+                        "items" => PAGINATION_ITEM_LIMIT_ERROR,
+                        "bytes" => PAGINATION_BYTE_LIMIT_ERROR,
+                        "deadline" => PAGINATION_DEADLINE_ERROR,
+                        _ => unreachable!(),
+                    }
+                );
+                assert_eq!(reviews.load(Ordering::SeqCst), 0);
+            }
+            assert_eq!(reviewed.bindings()[0].header_name(), "Mcp-Param-OldRegion");
+            let captured = peer.finish();
+            assert_eq!(captured.len(), expected_pages + 1);
+            for request in &captured[1..] {
+                assert_eq!(request.body["method"], "tools/list");
+            }
+        }
     }
 
     #[test]

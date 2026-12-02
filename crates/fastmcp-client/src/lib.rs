@@ -19030,8 +19030,10 @@ impl HttpClient {
     /// produced. If `review` refuses a binding of the refreshed schema, no
     /// retry is sent. An `input_required` result is returned, not followed.
     /// Every refreshed catalog page comes from the peer, including when its
-    /// cursor repeats a previously cacheable page. Page/item/byte bounds apply,
-    /// and one absolute timeout covers the initial call, refresh and retry.
+    /// cursor repeats a previously cacheable page. The complete catalog must
+    /// retain one cache scope and local generation and contain unique tool
+    /// names before review runs. Page/item/byte/cursor bounds apply, and one
+    /// absolute timeout covers the initial call, refresh and retry.
     /// The explicit caller owns that timeout and must supply a timer driver
     /// and effective time capability whenever the operation waits.
     pub async fn call_tool_with_parameter_headers(
@@ -19074,7 +19076,7 @@ impl HttpClient {
                     outcome => return outcome,
                 }
                 let refreshed = self
-                    .refreshed_parameter_headers(cx, reviewed, review)
+                    .refreshed_parameter_headers(cx, None, reviewed, review)
                     .await?;
                 self.request_final_core_with_optional_cancellation(
                     cx,
@@ -19093,63 +19095,156 @@ impl HttpClient {
     async fn refreshed_parameter_headers(
         &mut self,
         cx: &Cx,
+        cancellation: Option<&McpRequestCancellation>,
         reviewed: &http_executor::parameter_headers::ReviewedToolHeaders,
         review: &dyn Fn(&fastmcp_protocol::http_headers::ParameterHeaderBinding) -> bool,
     ) -> Result<http_executor::parameter_headers::ReviewedToolHeaders, HttpClientError> {
         const MAX_REFRESH_PAGES: usize = 64;
-        self.final_result_cache
-            .invalidate_result_set(&FinalCacheResultSet::Tools);
         let mut budget = PaginationBudget::for_request(self.request_timeout_policy);
         budget.limits.pages = MAX_REFRESH_PAGES;
-        let mut cursor: Option<String> = None;
-        loop {
-            budget.begin_page()?;
-            let parameters = match cursor.take() {
-                Some(cursor) => serde_json::json!({"cursor":cursor}),
-                None => serde_json::json!({}),
-            };
-            let (result, _) = self
-                .request_final_core_with_cache_policy(
-                    cx,
-                    None,
-                    "tools/list",
-                    parameters,
-                    None,
-                    false,
-                )
-                .await?;
-            let (items, next_cursor) = catalog_page("tools/list", &result)?;
-            budget.account_core_page(&result, items)?;
-            cursor = budget.admit_next_cursor(next_cursor)?;
-            let CoreResult::Final(FinalCoreResult::ToolsList { result, .. }) = result else {
-                return Err(HttpClientError::CoreResult(McpError::invalid_request(
-                    "Parameter-header refresh requires a final tools/list result",
-                )));
-            };
-            let payload = result.payload;
-            if let Some(tool) = payload
-                .tools
-                .into_iter()
-                .find(|tool| tool.name == reviewed.tool_name())
-            {
-                return reviewed
-                    .re_review(tool.input_schema, review)
-                    .map_err(|error| {
-                        HttpClientError::Connection(ClientHttpConnectionError::Modern(
-                            ModernHttpClientError::ParameterHeaders(error),
-                        ))
-                    });
-            }
-            if cursor.is_none() {
-                break;
-            }
+        self.refreshed_parameter_headers_with_budget(cx, cancellation, reviewed, review, budget)
+            .await
+    }
+
+    /// Shares full-catalog admission between one-round and MRTR header repair.
+    async fn refreshed_parameter_headers_with_budget(
+        &mut self,
+        cx: &Cx,
+        cancellation: Option<&McpRequestCancellation>,
+        reviewed: &http_executor::parameter_headers::ReviewedToolHeaders,
+        review: &dyn Fn(&fastmcp_protocol::http_headers::ParameterHeaderBinding) -> bool,
+        mut budget: PaginationBudget,
+    ) -> Result<http_executor::parameter_headers::ReviewedToolHeaders, HttpClientError> {
+        if cx.checkpoint().is_err()
+            || cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+        {
+            return Err(McpError::request_cancelled().into());
         }
-        Err(HttpClientError::CoreResult(McpError::invalid_params(
-            format!(
-                "Tool '{}' is not listed after refreshing tools/list",
-                reviewed.tool_name()
-            ),
-        )))
+        budget.check_deadline()?;
+        let runtime_now = cx.now();
+        let wall_now = Instant::now();
+        let remaining = budget.deadline.saturating_duration_since(wall_now);
+        let remaining = cx.budget().deadline.map_or(remaining, |deadline| {
+            remaining.min(Duration::from_nanos(deadline.duration_since(runtime_now)))
+        });
+        budget.deadline = budget.deadline.min(wall_now + remaining);
+        let deadline = runtime_now
+            .saturating_add_nanos(u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX));
+        // The public call's original absolute deadline still encloses this
+        // refresh. Also bound a pending page by the traversal's own deadline.
+        wait_for_http_operation(
+            cx,
+            cancellation,
+            deadline,
+            PAGINATION_DEADLINE_ERROR,
+            async {
+                self.final_result_cache
+                    .invalidate_result_set(&FinalCacheResultSet::Tools);
+                let mut cursor: Option<String> = None;
+                let mut baseline = None;
+                let mut names = std::collections::HashSet::new();
+                let mut schema = None;
+                loop {
+                    if cx.checkpoint().is_err()
+                        || cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                    {
+                        return Err(McpError::request_cancelled().into());
+                    }
+                    budget.begin_page()?;
+                    let parameters = match cursor.take() {
+                        Some(cursor) => serde_json::json!({"cursor":cursor}),
+                        None => serde_json::json!({}),
+                    };
+                    // A repeated opaque cursor is another network request, never
+                    // permission to reuse a page from before the schema refusal.
+                    let (result, state) = self
+                        .request_final_core_with_cache_policy(
+                            cx,
+                            cancellation,
+                            "tools/list",
+                            parameters,
+                            None,
+                            false,
+                        )
+                        .await?;
+                    if cx.checkpoint().is_err()
+                        || cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                    {
+                        return Err(McpError::request_cancelled().into());
+                    }
+                    let (items, next_cursor) = catalog_page("tools/list", &result)?;
+                    budget.account_core_page(&result, items)?;
+                    cursor = budget.admit_next_cursor(next_cursor)?;
+                    let CoreResult::Final(FinalCoreResult::ToolsList { result, .. }) = result
+                    else {
+                        return Err(McpError::invalid_request(
+                            "Parameter-header refresh requires a final tools/list result",
+                        )
+                        .into());
+                    };
+                    let state = state.ok_or_else(|| {
+                        McpError::invalid_request(
+                            "Parameter-header refresh requires a final catalog cache identity",
+                        )
+                    })?;
+                    let identity = (state.generation, state.scope);
+                    if state.generation
+                        != self
+                            .final_result_cache
+                            .begin_fetch(&FinalCacheResultSet::Tools)
+                        || state.miss == Some(FinalCacheMiss::Invalidated)
+                        || baseline.is_some_and(|previous| previous != identity)
+                    {
+                        self.final_result_cache
+                            .invalidate_result_set(&FinalCacheResultSet::Tools);
+                        return Err(McpError::invalid_request(
+                            "Parameter-header refresh catalog changed during pagination",
+                        )
+                        .into());
+                    }
+                    baseline.get_or_insert(identity);
+                    for tool in result.payload.tools {
+                        let selected = tool.name == reviewed.tool_name();
+                        // Match managed catalog admission: duplicate siblings are
+                        // invalid too, even when the selected schema is identical.
+                        if !names.insert(tool.name) {
+                            return Err(McpError::invalid_request(
+                                "Parameter-header refresh catalog contains duplicate tool names",
+                            )
+                            .into());
+                        }
+                        if selected {
+                            schema = Some(tool.input_schema);
+                        }
+                    }
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                budget.check_deadline()?;
+                let schema = schema.ok_or_else(|| {
+                    McpError::invalid_params(format!(
+                        "Tool '{}' is not listed after refreshing tools/list",
+                        reviewed.tool_name()
+                    ))
+                })?;
+                // No binding is reviewed until later pages can no longer make the
+                // selected definition ambiguous or change its catalog identity.
+                let refreshed = reviewed.re_review(schema, review).map_err(|error| {
+                    HttpClientError::Connection(ClientHttpConnectionError::Modern(
+                        ModernHttpClientError::ParameterHeaders(error),
+                    ))
+                });
+                if cx.checkpoint().is_err()
+                    || cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                {
+                    return Err(McpError::request_cancelled().into());
+                }
+                budget.check_deadline()?;
+                refreshed
+            },
+        )
+        .await
     }
 
     /// Calls one tool under a caller-owned cancellation domain.
