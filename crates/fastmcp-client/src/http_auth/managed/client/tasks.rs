@@ -3,6 +3,7 @@
 //! Returned values contain no connection, token, or running response owner.
 //! Task identity is opaque data; the upstream must authorize every later action.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -13,9 +14,10 @@ use serde_json::Value;
 
 use super::{Call, CallResult, ManagedHttpClient, ManagedHttpClientError};
 use crate::{
-    ClientHttpConnectionError, FinalCancelTaskResult, FinalGetTaskResult, FinalTask, FinalTaskId,
-    FinalTaskInputResponses, FinalToolCallOutcome, FinalUpdateTaskResult, HttpClient,
-    HttpClientError, ModernHttpSubscriptionTermination,
+    ClientHttpConnectionError, FinalCancelTaskResult, FinalGetTaskResult, FinalTask,
+    FinalTaskCancellationHandle, FinalTaskDrivePolicy, FinalTaskDriver, FinalTaskHandle,
+    FinalTaskId, FinalTaskInputResponses, FinalTaskWaitOutcome, FinalToolCallOutcome,
+    FinalUpdateTaskResult, HttpClient, HttpClientError, ModernHttpSubscriptionTermination,
 };
 
 mod listen;
@@ -71,6 +73,10 @@ pub(super) enum TaskCall<'a> {
         max_inputs: usize,
         max_payload_bytes: usize,
     },
+    Drive {
+        driver: &'a mut FinalTaskDriver,
+        owner: &'a Arc<()>,
+    },
 }
 
 pub(super) enum TaskResult {
@@ -79,6 +85,65 @@ pub(super) enum TaskResult {
     Update(FinalUpdateTaskResult),
     Cancel(FinalCancelTaskResult),
     Listen(Option<Box<ModernHttpSubscriptionTermination>>),
+    Drive(FinalTaskWaitOutcome),
+}
+
+/// Reusable automatic Task custody belonging to one managed HTTP client.
+///
+/// Obtain this owner through [`ManagedHttpClient::attach_final_task_driver`].
+/// Driving explicitly authorizes the client's configured Host input callbacks.
+/// Acknowledged input fingerprints, uncertain-input state and the explicit
+/// remote-cancellation signal survive later invocations and credential renewal.
+/// Neither the native connection nor a credential escapes the managed guard.
+/// This owner cannot be cloned or transferred to another managed client, even
+/// one sharing the same login. It provides no persistence or crash recovery.
+pub struct ManagedFinalTaskDriver {
+    driver: FinalTaskDriver,
+    owner: Arc<()>,
+}
+
+impl ManagedFinalTaskDriver {
+    /// Last snapshot published after the managed session and credential guards
+    /// completed successfully. Errors and abandoned invocations keep this value.
+    #[must_use]
+    pub fn task(&self) -> &FinalTask {
+        self.driver.task()
+    }
+
+    #[must_use]
+    pub fn task_id(&self) -> &FinalTaskId {
+        self.driver.task_id()
+    }
+
+    /// Explicitly request one remote cancellation while this owner is driven.
+    /// Local cancellation and dropping an invocation never send tasks/cancel.
+    #[must_use]
+    pub fn cancellation_handle(&self) -> FinalTaskCancellationHandle {
+        self.driver.cancellation_handle()
+    }
+
+    /// An interrupted callback or uncertain input update requires manual
+    /// reconciliation. Further automatic driving will not repeat those effects.
+    #[must_use]
+    pub fn input_resolution_interrupted(&self) -> bool {
+        self.driver.input_resolution_interrupted()
+    }
+}
+
+// The engine must retain effect custody even when the enclosing credential
+// guard refuses publication. Only snapshots roll back: answered keys and
+// cancellation/update uncertainty are never undone by an error or abandonment.
+struct ManagedDriverOperation<'a> {
+    driver: &'a mut FinalTaskDriver,
+    original: Option<FinalTask>,
+}
+
+impl Drop for ManagedDriverOperation<'_> {
+    fn drop(&mut self) {
+        if let Some(task) = self.original.take() {
+            self.driver.restore_managed_snapshot(task);
+        }
+    }
 }
 
 fn admit_input(
@@ -241,6 +306,11 @@ impl TaskCall<'_> {
                 ))
                 .await
             }
+            Self::Drive { driver, owner } => {
+                Box::pin(driver.drive_managed_http(cx, client, cancellation, owner, id))
+                    .await
+                    .map(TaskResult::Drive)
+            }
         }
     }
 }
@@ -292,6 +362,110 @@ impl ManagedHttpClient {
             | CallResult::Extension(_)
             | CallResult::ExtensionAdmission(_)
             | CallResult::ExtensionNotification => Err(ManagedHttpClientError::InvalidPolicy),
+        }
+    }
+
+    /// Attaches a reusable automatic Task owner after one authenticated get.
+    /// No input callback, update, cancellation or creating call runs here.
+    /// The selected client instance, login and exact configured MCP resource
+    /// own this driver; a matching Task ID alone cannot transfer that custody.
+    pub async fn attach_final_task_driver(
+        &mut self,
+        cx: &Cx,
+        task_id: FinalTaskId,
+        policy: FinalTaskDrivePolicy,
+    ) -> Result<ManagedFinalTaskDriver, ManagedHttpClientError> {
+        self.attach_final_task_driver_with_cancellation(
+            cx,
+            &McpRequestCancellation::new(),
+            task_id,
+            policy,
+        )
+        .await
+    }
+
+    /// The attachment shares the caller's cancellation domain and the managed
+    /// acquisition/discovery deadline. Failure returns no partially bound owner.
+    pub async fn attach_final_task_driver_with_cancellation(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        task_id: FinalTaskId,
+        policy: FinalTaskDrivePolicy,
+    ) -> Result<ManagedFinalTaskDriver, ManagedHttpClientError> {
+        let result = self
+            .get_task_final_with_cancellation(cx, cancellation, task_id)
+            .await?;
+        Ok(ManagedFinalTaskDriver {
+            driver: FinalTaskHandle::attached(result.task, &self.task_owner).into_driver(policy),
+            owner: Arc::clone(&self.task_owner),
+        })
+    }
+
+    /// Drives an attached Task through configured Host input, updates and reads.
+    ///
+    /// One current credential and the original managed operation deadline cover
+    /// acquisition, discovery, every callback, update, read and explicit remote
+    /// cancellation. Task retention and the driver's finite policy apply too.
+    /// Credential renewal occurs only before the invocation. Its fresh discovery
+    /// fixes current capability admission; an authoritative get with that
+    /// credential precedes every new input batch on a later invocation.
+    ///
+    /// Input fingerprints survive reconnects and credential generations of this
+    /// same client. They authorize no effect: the current request must still pass
+    /// negotiated Tasks/input admission and server authorization. Another client
+    /// is refused before credential acquisition, even with the same login.
+    ///
+    /// A failed or abandoned operation withholds newly received snapshots while
+    /// preserving acknowledged inputs and uncertain callback/update custody.
+    /// An uncertain input batch requires explicit manual reconciliation through
+    /// the lower-level Task APIs. Neither calls nor updates are retried. Optional
+    /// HTTP read recovery uses the driver's existing bounded policy. A later
+    /// explicit invocation starts a new observation budget, never a new ledger.
+    pub async fn drive_task_final(
+        &mut self,
+        cx: &Cx,
+        driver: &mut ManagedFinalTaskDriver,
+    ) -> Result<FinalTaskWaitOutcome, ManagedHttpClientError> {
+        self.drive_task_final_with_cancellation(cx, &McpRequestCancellation::new(), driver)
+            .await
+    }
+
+    /// Local cancellation stops this invocation and its callbacks without
+    /// cancelling the remote Task or closing a sibling client's shared login.
+    /// Use the driver's explicit cancellation handle for remote cancellation.
+    pub async fn drive_task_final_with_cancellation(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        driver: &mut ManagedFinalTaskDriver,
+    ) -> Result<FinalTaskWaitOutcome, ManagedHttpClientError> {
+        if !Arc::ptr_eq(&driver.owner, &self.task_owner) {
+            return Err(ManagedHttpClientError::TaskDriverOwnerMismatch);
+        }
+        self.admit_tasks(cx, cancellation)?;
+        let owner = Arc::clone(&self.task_owner);
+        let original = driver.driver.task().clone();
+        let mut operation = ManagedDriverOperation {
+            driver: &mut driver.driver,
+            original: Some(original),
+        };
+        let result = self
+            .perform_task(
+                cx,
+                cancellation,
+                TaskCall::Drive {
+                    driver: &mut *operation.driver,
+                    owner: &owner,
+                },
+            )
+            .await?;
+        match result {
+            TaskResult::Drive(outcome) => {
+                operation.original = None;
+                Ok(outcome)
+            }
+            _ => Err(ManagedHttpClientError::InvalidPolicy),
         }
     }
 

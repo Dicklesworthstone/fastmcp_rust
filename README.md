@@ -2192,6 +2192,38 @@ the driver from opening a second one. Clean cancellation or dropping the driver
 retires its exact listener while preserving independently owned catalog
 listeners; a broken transport still follows its normal connection-failure rules.
 
+### Managed OAuth Task driving (current source tree, optional)
+
+With `tasks` enabled, `http_auth::managed::client::ManagedHttpClient` exposes
+`attach_final_task_driver` and `drive_task_final`. Enable Tasks on the client,
+install the Host input callbacks, and attach a Task ID with a finite
+`FinalTaskDrivePolicy`. Attachment performs one authenticated `tasks/get` and
+returns a `ManagedFinalTaskDriver`; driving resolves new roots, sampling, and
+elicitation inputs through those callbacks, submits their responses, and polls
+for completion. Both methods also have `_with_cancellation` variants.
+
+Keep the same driver and managed client when continuing the Task. Its answered
+input ledger and cancellation state survive later invocations and credential
+renewal. Every invocation uses the managed session's credential acquisition,
+discovery, callback guards, and absolute operation deadline. Renewal refreshes
+discovery before any Task action, and a fresh authoritative read precedes new
+input callbacks. A driver belongs to its original client instance; another
+client is refused before credential acquisition, even if it shares the login.
+
+`driver.task()` exposes only a snapshot released after the managed credential
+guards succeed. A failed or abandoned invocation withholds newly received Task
+data while preserving acknowledged inputs and uncertain effects. An interrupted
+callback or uncertain update requires explicit reconciliation through the
+lower-level Task APIs; subsequent automatic driving cannot replay that input.
+The policy's optional HTTP read recovery applies to bounded `tasks/get` retries.
+The driver never retries a creating call, input update, or remote cancellation.
+
+Use `driver.cancellation_handle().request()` to request one remote cancellation
+when driving next. Ordinary local cancellation stops observation and callbacks
+without cancelling the remote Task or closing another client's shared login.
+This reusable owner uses HTTP polling and remains in process; subscription
+watching and protected restart storage retain their separate APIs.
+
 ### Authenticated HTTP clients (current source tree)
 
 The SDK accepts a caller-acquired bearer credential bound to one exact HTTPS

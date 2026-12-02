@@ -352,6 +352,37 @@ impl FinalTaskDriver {
         .await
     }
 
+    // Only the managed facade may use its stable owner in place of a cached
+    // native connection's identity. The facade keeps this complete operation
+    // inside the selected session/credential and callback guards. A fresh read
+    // must authorize new input after every acquisition or connection renewal.
+    pub(crate) async fn drive_managed_http(
+        &mut self,
+        cx: &Cx,
+        client: &mut HttpClient,
+        cancellation: &McpRequestCancellation,
+        owner: &std::sync::Arc<()>,
+        request_id: RequestId,
+    ) -> Result<FinalTaskWaitOutcome, HttpClientError> {
+        self.handle.ensure_task_owner(owner)?;
+        self.reconcile_before_input = true;
+        drive_task(
+            self,
+            cx,
+            &mut HttpTaskInputTransport::with_reserved_id(client, request_id),
+            cancellation,
+        )
+        .await
+    }
+
+    // A managed guard can reject after the engine has admitted a snapshot.
+    // Withhold that newly received payload while preserving every input/effect
+    // fingerprint and uncertainty latch. No failed operation grants replay.
+    pub(crate) fn restore_managed_snapshot(&mut self, task: FinalTask) {
+        self.handle.task = task;
+        self.reconcile_before_input = true;
+    }
+
     /// Drives through the existing stdio dispatcher and installed callbacks.
     /// It creates no competing reader or callback task.
     #[cfg(unix)]

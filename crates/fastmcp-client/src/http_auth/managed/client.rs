@@ -44,6 +44,8 @@ mod tasks;
 pub(crate) use tasks::{
     HttpTaskInputTransport, TaskInputTransport, resolve_snapshot_with_transport,
 };
+#[cfg(feature = "tasks")]
+pub use tasks::ManagedFinalTaskDriver;
 
 /// Sanitized high-level failures. The original session error remains available
 /// for typed handling, but formatting never includes transport or peer data.
@@ -63,6 +65,9 @@ pub enum ManagedHttpClientError {
     InvalidCatalogCursor,
     /// A peer cursor exceeded the local retention bound or fresh custody failed.
     CatalogCursorUnavailable,
+    /// An automatic Task owner cannot move between managed client instances.
+    #[cfg(feature = "tasks")]
+    TaskDriverOwnerMismatch,
 }
 
 impl fmt::Debug for ManagedHttpClientError {
@@ -89,6 +94,10 @@ impl fmt::Debug for ManagedHttpClientError {
             Self::CatalogCursorUnavailable => {
                 f.write_str("ManagedHttpClientError::CatalogCursorUnavailable")
             }
+            #[cfg(feature = "tasks")]
+            Self::TaskDriverOwnerMismatch => {
+                f.write_str("ManagedHttpClientError::TaskDriverOwnerMismatch")
+            }
         }
     }
 }
@@ -111,6 +120,8 @@ impl fmt::Display for ManagedHttpClientError {
             Self::CatalogCursorUnavailable => {
                 "catalog continuation could not be retained within local bounds"
             }
+            #[cfg(feature = "tasks")]
+            Self::TaskDriverOwnerMismatch => "Task driver belongs to a different managed client",
         })
     }
 }
@@ -235,6 +246,10 @@ pub struct ManagedHttpClient {
     closed: bool,
     #[cfg(feature = "tasks")]
     tasks_enabled: bool,
+    // Unlike a cached native connection, this custody survives credential
+    // renewal. It never transfers to another client, even one sharing a login.
+    #[cfg(feature = "tasks")]
+    task_owner: std::sync::Arc<()>,
 }
 
 impl fmt::Debug for ManagedHttpClient {
@@ -287,6 +302,8 @@ impl ManagedHttpClient {
             closed: false,
             #[cfg(feature = "tasks")]
             tasks_enabled: false,
+            #[cfg(feature = "tasks")]
+            task_owner: std::sync::Arc::new(()),
         })
     }
 

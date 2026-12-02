@@ -369,6 +369,13 @@ impl<'client> HttpTaskInputTransport<'client> {
         }
     }
 
+    pub(crate) fn with_reserved_id(client: &'client mut HttpClient, request_id: RequestId) -> Self {
+        Self {
+            client,
+            request_id: Some(request_id),
+        }
+    }
+
     /// Shares the same connection and allocator with a caller-owned listener.
     pub(crate) fn client_mut(&mut self) -> &mut HttpClient {
         self.client

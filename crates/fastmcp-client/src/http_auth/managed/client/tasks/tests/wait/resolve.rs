@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::{
     ElicitResult, FinalCreateMessageResult, FinalEmbeddedRootsListResult, ReverseRequestHandlers,
 };
+use crate::{
+    FinalTaskCancellationState, FinalTaskDrivePolicy, FinalTaskWaitOutcome, FinalTaskWaitPolicy,
+};
 use fastmcp_protocol::tasks_extension::TaskInputRequests;
 
 const INPUT_BYTES: usize = 64 * 1024;
@@ -68,6 +71,468 @@ async fn updated(peer: &Peer, expected: Value) -> Value {
     )
     .await;
     request
+}
+
+fn drive_policy(polls: usize) -> FinalTaskDrivePolicy {
+    FinalTaskDrivePolicy::new(
+        FinalTaskWaitPolicy::new(Duration::from_secs(10), polls, Duration::from_millis(1)).unwrap(),
+        2,
+        8,
+        INPUT_BYTES,
+        INPUT_BYTES,
+    )
+    .unwrap()
+}
+
+async fn attach_driver(
+    cx: &Cx,
+    peer: &Peer,
+    client: &mut ManagedHttpClient,
+    initial: Value,
+    polls: usize,
+) -> ManagedFinalTaskDriver {
+    let (driver, ()) = Box::pin(pair(
+        client.attach_final_task_driver(cx, id(), drive_policy(polls)),
+        async {
+            peer.discovery("access-one", true).await;
+            peer.rpc("tasks/get", "access-one", initial, false).await;
+        },
+    ))
+    .await;
+    driver.unwrap()
+}
+
+#[test]
+fn managed_task_driver_resolves_once_and_publishes_exact_terminal_state() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let peer = Peer::new().await;
+        let session = peer.login(&cx).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut client = client(&peer, session.clone(), roots(Arc::clone(&calls)));
+        let mut driver = attach_driver(
+            &cx,
+            &peer,
+            &mut client,
+            task("input_required", "complete"),
+            4,
+        )
+        .await;
+        let mut complete = task("completed", "complete");
+        complete["result"]["opaque"] = json!({"nested":[1, true, null, "retained"]});
+        let expected = task_snapshot(complete.clone());
+        let (outcome, ()) = Box::pin(pair(client.drive_task_final(&cx, &mut driver), async {
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            // Attachment is not the current invocation's authorization to
+            // disclose inputs. Its first read must still precede the callback.
+            get_inputs(&peer, json!({"roots":{"method":"roots/list"}})).await;
+            updated(&peer, json!({"roots":{"roots":[]}})).await;
+            get_inputs(&peer, json!({"roots":{"method":"roots/list"}})).await;
+            peer.rpc("tasks/get", "access-one", complete, false).await;
+        }))
+        .await;
+        assert_eq!(outcome.unwrap(), FinalTaskWaitOutcome::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!driver.input_resolution_interrupted());
+        assert_eq!(
+            serde_json::to_vec(driver.task()).unwrap(),
+            serde_json::to_vec(&expected).unwrap(),
+        );
+        assert_eq!(driver.task_id(), &id());
+        assert_eq!(
+            client.drive_task_final(&cx, &mut driver).await.unwrap(),
+            FinalTaskWaitOutcome::Completed,
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(session.check(&cx, &McpRequestCancellation::new()).is_ok());
+        peer.no_more(&cx).await;
+    });
+}
+
+#[test]
+fn managed_task_driver_retains_answered_keys_across_credential_renewal() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let peer = Peer::new().await;
+        let session = peer.login(&cx).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut client = client(&peer, session.clone(), roots(Arc::clone(&calls)));
+        let mut driver = attach_driver(
+            &cx,
+            &peer,
+            &mut client,
+            task("input_required", "complete"),
+            1,
+        )
+        .await;
+        let (first, ()) = Box::pin(pair(client.drive_task_final(&cx, &mut driver), async {
+            get_inputs(&peer, json!({"roots":{"method":"roots/list"}})).await;
+            updated(&peer, json!({"roots":{"roots":[]}})).await;
+        }))
+        .await;
+        assert_eq!(first.unwrap(), FinalTaskWaitOutcome::PollLimitReached);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        renew(&session);
+        let (second, ()) = Box::pin(pair(client.drive_task_final(&cx, &mut driver), async {
+            peer.token(true).await;
+            peer.discovery("access-two", true).await;
+            peer.rpc(
+                "tasks/get",
+                "access-two",
+                task("input_required", "complete"),
+                false,
+            )
+            .await;
+        }))
+        .await;
+        assert_eq!(second.unwrap(), FinalTaskWaitOutcome::PollLimitReached);
+        assert_eq!(client.cached_credential_generation(), Some(2));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let (third, ()) = Box::pin(pair(client.drive_task_final(&cx, &mut driver), async {
+            peer.rpc(
+                "tasks/get",
+                "access-two",
+                task("completed", "complete"),
+                false,
+            )
+            .await;
+        }))
+        .await;
+        assert_eq!(third.unwrap(), FinalTaskWaitOutcome::Completed);
+        assert!(!driver.input_resolution_interrupted());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        peer.no_more(&cx).await;
+    });
+}
+
+#[test]
+fn managed_task_driver_renewal_requires_current_tasks_admission() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let peer = Peer::new().await;
+        let session = peer.login(&cx).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut client = client(&peer, session.clone(), roots(Arc::clone(&calls)));
+        let mut driver = attach_driver(
+            &cx,
+            &peer,
+            &mut client,
+            task("input_required", "complete"),
+            2,
+        )
+        .await;
+        let before = serde_json::to_vec(driver.task()).unwrap();
+        renew(&session);
+        let (outcome, ()) = Box::pin(pair(client.drive_task_final(&cx, &mut driver), async {
+            peer.token(true).await;
+            peer.discovery("access-two", false).await;
+            peer.no_more(&cx).await;
+        }))
+        .await;
+        assert!(matches!(
+            outcome,
+            Err(ManagedHttpClientError::Request { .. })
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(serde_json::to_vec(driver.task()).unwrap(), before);
+        assert!(!driver.input_resolution_interrupted());
+        assert_eq!(client.cached_credential_generation(), None);
+        assert!(session.check(&cx, &McpRequestCancellation::new()).is_ok());
+    });
+}
+
+#[test]
+fn managed_task_driver_refuses_another_client_before_credential_acquisition() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let peer = Peer::new().await;
+        let session = peer.login(&cx).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut owner = client(&peer, session.clone(), roots(Arc::clone(&calls)));
+        let mut other = client(&peer, session.clone(), roots(Arc::clone(&calls)));
+        let mut driver = attach_driver(
+            &cx,
+            &peer,
+            &mut owner,
+            task("input_required", "complete"),
+            2,
+        )
+        .await;
+        let before = serde_json::to_vec(driver.task()).unwrap();
+        renew(&session);
+        assert!(matches!(
+            other.drive_task_final(&cx, &mut driver).await,
+            Err(ManagedHttpClientError::TaskDriverOwnerMismatch)
+        ));
+        assert_eq!(other.cached_credential_generation(), None);
+        assert_eq!(owner.cached_credential_generation(), Some(1));
+        assert_eq!(serde_json::to_vec(driver.task()).unwrap(), before);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!driver.input_resolution_interrupted());
+        // Renewal is due, so even acquiring the shared login would contact
+        // the token endpoint. A failed owner check must leave it untouched.
+        peer.no_more(&cx).await;
+    });
+}
+
+#[test]
+fn managed_task_driver_lost_update_ack_keeps_custody_and_withholds_new_snapshot() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let peer = Peer::new().await;
+        let session = peer.login(&cx).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut client = client(&peer, session.clone(), roots(Arc::clone(&calls)));
+        let mut driver =
+            attach_driver(&cx, &peer, &mut client, task("working", "complete"), 4).await;
+        let before = serde_json::to_vec(driver.task()).unwrap();
+        let (first, ()) = Box::pin(pair(client.drive_task_final(&cx, &mut driver), async {
+            get_inputs(&peer, json!({"roots":{"method":"roots/list"}})).await;
+            let (stream, request) = peer.request("tasks/update", "access-one").await;
+            assert_eq!(
+                request["params"]["inputResponses"],
+                json!({"roots":{"roots":[]}})
+            );
+            drop(stream);
+        }))
+        .await;
+        assert!(first.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(driver.input_resolution_interrupted());
+        assert_eq!(serde_json::to_vec(driver.task()).unwrap(), before);
+        assert_eq!(client.cached_credential_generation(), None);
+        let (second, ()) = Box::pin(pair(client.drive_task_final(&cx, &mut driver), async {
+            peer.discovery("access-one", true).await;
+            peer.no_more(&cx).await;
+        }))
+        .await;
+        assert!(matches!(
+            second,
+            Err(ManagedHttpClientError::Request { .. })
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(driver.input_resolution_interrupted());
+        assert_eq!(serde_json::to_vec(driver.task()).unwrap(), before);
+        assert!(session.check(&cx, &McpRequestCancellation::new()).is_ok());
+    });
+}
+
+#[test]
+fn managed_task_driver_cancellation_after_ack_preserves_answered_keys() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let peer = Peer::new().await;
+        let session = peer.login(&cx).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut client = client(&peer, session.clone(), roots(Arc::clone(&calls)));
+        let mut driver =
+            attach_driver(&cx, &peer, &mut client, task("working", "complete"), 4).await;
+        let before = serde_json::to_vec(driver.task()).unwrap();
+        let cancellation = McpRequestCancellation::new();
+        let (first, ()) = Box::pin(pair(
+            client.drive_task_final_with_cancellation(&cx, &cancellation, &mut driver),
+            async {
+                get_inputs(&peer, json!({"roots":{"method":"roots/list"}})).await;
+                updated(&peer, json!({"roots":{"roots":[]}})).await;
+                // Starting the next observation proves the update ACK reached
+                // the engine and settled its input ledger before cancellation.
+                let (stream, _) = peer.request("tasks/get", "access-one").await;
+                cancellation.cancel();
+                drop(stream);
+            },
+        ))
+        .await;
+        assert!(matches!(first, Err(ManagedHttpClientError::Session(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!driver.input_resolution_interrupted());
+        assert_eq!(serde_json::to_vec(driver.task()).unwrap(), before);
+        assert_eq!(client.cached_credential_generation(), None);
+        let (second, ()) = Box::pin(pair(client.drive_task_final(&cx, &mut driver), async {
+            peer.discovery("access-one", true).await;
+            get_inputs(&peer, json!({"roots":{"method":"roots/list"}})).await;
+            peer.rpc(
+                "tasks/get",
+                "access-one",
+                task("completed", "complete"),
+                false,
+            )
+            .await;
+        }))
+        .await;
+        assert_eq!(second.unwrap(), FinalTaskWaitOutcome::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!driver.input_resolution_interrupted());
+        assert!(session.check(&cx, &McpRequestCancellation::new()).is_ok());
+        peer.no_more(&cx).await;
+    });
+}
+
+#[test]
+fn managed_task_driver_cancellation_logout_and_revocation_withhold_callback_update() {
+    for cause in 0..3 {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let snapshot = session.credential(&cx).await.unwrap();
+            let credential = snapshot.credential().clone();
+            let cancellation = McpRequestCancellation::new();
+            let signal = cancellation.clone();
+            let login = session.clone();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&calls);
+            let handlers = ReverseRequestHandlers::new().with_modern_roots_list(move |_, _, _| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                match cause {
+                    0 => {
+                        signal.cancel();
+                    }
+                    1 => login.close(),
+                    _ => credential.revoke(),
+                }
+                Box::pin(async { Ok(FinalEmbeddedRootsListResult { roots: vec![] }) })
+            });
+            let mut client = client(&peer, session.clone(), handlers);
+            let mut driver =
+                attach_driver(&cx, &peer, &mut client, task("working", "complete"), 4).await;
+            let before = serde_json::to_vec(driver.task()).unwrap();
+            let (outcome, ()) = Box::pin(pair(
+                client.drive_task_final_with_cancellation(&cx, &cancellation, &mut driver),
+                async {
+                    get_inputs(&peer, json!({"roots":{"method":"roots/list"}})).await;
+                    peer.no_more(&cx).await;
+                },
+            ))
+            .await;
+            assert!(matches!(outcome, Err(ManagedHttpClientError::Session(_))));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(driver.input_resolution_interrupted());
+            assert_eq!(serde_json::to_vec(driver.task()).unwrap(), before);
+            assert_eq!(client.cached_credential_generation(), None);
+            assert!(!cx.is_cancel_requested());
+            if cause == 0 {
+                assert!(session.check(&cx, &McpRequestCancellation::new()).is_ok());
+            }
+        });
+    }
+}
+
+#[test]
+fn managed_task_driver_abandonment_retains_uncertain_callback_custody() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let peer = Peer::new().await;
+        let session = peer.login(&cx).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let disposed = Arc::clone(&drops);
+        let (entered, mut receipt) = asupersync::channel::oneshot::channel::<()>();
+        let entered = std::sync::Mutex::new(Some(entered));
+        let handlers = ReverseRequestHandlers::new().with_modern_roots_list(move |_, local, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let owner = ExpiringInput {
+                cancellation: local,
+                drops: Arc::clone(&disposed),
+            };
+            entered
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send_blocking(())
+                .unwrap();
+            Box::pin(async move {
+                let _owner = owner;
+                std::future::pending().await
+            })
+        });
+        let mut client = client(&peer, session.clone(), handlers);
+        let mut driver =
+            attach_driver(&cx, &peer, &mut client, task("working", "complete"), 4).await;
+        let before = serde_json::to_vec(driver.task()).unwrap();
+        {
+            let mut operation = Box::pin(client.drive_task_final(&cx, &mut driver));
+            let mut server = Box::pin(async {
+                get_inputs(&peer, json!({"roots":{"method":"roots/list"}})).await;
+                receipt.recv(&cx).await.unwrap();
+            });
+            poll_fn(|task| {
+                assert!(operation.as_mut().poll(task).is_pending());
+                server.as_mut().poll(task)
+            })
+            .await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(driver.input_resolution_interrupted());
+        assert_eq!(serde_json::to_vec(driver.task()).unwrap(), before);
+        assert_eq!(client.cached_credential_generation(), None);
+        assert!(session.check(&cx, &McpRequestCancellation::new()).is_ok());
+        assert!(!cx.is_cancel_requested());
+        peer.no_more(&cx).await;
+    });
+}
+
+#[test]
+fn managed_task_driver_remote_cancellation_retains_acknowledged_or_uncertain_delivery() {
+    for acknowledge in [true, false] {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut client = client(&peer, session.clone(), roots(Arc::clone(&calls)));
+            let mut driver =
+                attach_driver(&cx, &peer, &mut client, task("working", "complete"), 4).await;
+            let before = serde_json::to_vec(driver.task()).unwrap();
+            let control = driver.cancellation_handle();
+            control.request();
+            let (outcome, ()) = Box::pin(pair(client.drive_task_final(&cx, &mut driver), async {
+                let (mut stream, request) = peer.request("tasks/cancel", "access-one").await;
+                assert_eq!(request["params"]["taskId"], "task-1");
+                if acknowledge {
+                    reply(
+                        &mut stream,
+                        json!({"jsonrpc":"2.0","id":request["id"],
+                            "result":{"resultType":"complete"}}),
+                        false,
+                    )
+                    .await;
+                }
+            }))
+            .await;
+            if acknowledge {
+                assert_eq!(
+                    outcome.unwrap(),
+                    FinalTaskWaitOutcome::CancellationRequested
+                );
+                assert_eq!(control.state(), FinalTaskCancellationState::Acknowledged);
+                assert_eq!(
+                    client.drive_task_final(&cx, &mut driver).await.unwrap(),
+                    FinalTaskWaitOutcome::CancellationRequested,
+                );
+            } else {
+                assert!(outcome.is_err());
+                assert_eq!(control.state(), FinalTaskCancellationState::Unconfirmed);
+                let (again, ()) =
+                    Box::pin(pair(client.drive_task_final(&cx, &mut driver), async {
+                        peer.discovery("access-one", true).await;
+                        peer.no_more(&cx).await;
+                    }))
+                    .await;
+                assert_eq!(
+                    again.unwrap(),
+                    FinalTaskWaitOutcome::CancellationUnconfirmed
+                );
+            }
+            assert_eq!(serde_json::to_vec(driver.task()).unwrap(), before);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!driver.input_resolution_interrupted());
+            assert!(session.check(&cx, &McpRequestCancellation::new()).is_ok());
+            peer.no_more(&cx).await;
+        });
+    }
 }
 
 #[test]
