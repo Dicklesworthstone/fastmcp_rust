@@ -168,7 +168,7 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     pub(super) fn task_request_metadata(&self, ctx: &McpContext) -> McpResult<FinalRequestMeta> {
-        crate::proxy::discovery_admits_final_tasks_relay(&self.discovery)?;
+        crate::proxy::discovery_admits_final_tasks_relay(self.modern_discovery()?)?;
         let mut metadata = self.request_metadata(ctx)?;
         metadata.client_capabilities.extensions = Some(std::collections::BTreeMap::from([(
             fastmcp_protocol::TASKS_EXTENSION.to_owned(),

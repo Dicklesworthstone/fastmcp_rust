@@ -5036,6 +5036,8 @@ impl ProxyCatalogRoute {
             ProxyUpstreamAdapter::ModernHttp | ProxyUpstreamAdapter::ModernStdio => true,
             #[cfg(feature = "websocket")]
             ProxyUpstreamAdapter::ModernWebSocket => true,
+            #[cfg(feature = "websocket")]
+            ProxyUpstreamAdapter::LegacyWebSocket => false,
             ProxyUpstreamAdapter::LegacyStdio | ProxyUpstreamAdapter::LegacyHttpSse => false,
         };
         if self.client.upstream_binding() == Some(self.binding)
@@ -8303,6 +8305,9 @@ pub enum ProxyUpstreamAdapter {
     /// MCP 2026-07-28 over an already-negotiated native WebSocket connection.
     #[cfg(feature = "websocket")]
     ModernWebSocket,
+    /// Exact MCP 2024-11-05 over an already-negotiated native WebSocket connection.
+    #[cfg(feature = "websocket")]
+    LegacyWebSocket,
     /// Exact MCP 2024-11-05 advertised-POST plus SSE transport.
     LegacyHttpSse,
 }
@@ -8313,6 +8318,8 @@ fn proxy_adapter_supports_final_tasks(adapter: ProxyUpstreamAdapter) -> bool {
         ProxyUpstreamAdapter::ModernHttp | ProxyUpstreamAdapter::ModernStdio => true,
         #[cfg(feature = "websocket")]
         ProxyUpstreamAdapter::ModernWebSocket => true,
+        #[cfg(feature = "websocket")]
+        ProxyUpstreamAdapter::LegacyWebSocket => false,
         ProxyUpstreamAdapter::LegacyStdio | ProxyUpstreamAdapter::LegacyHttpSse => false,
     }
 }
@@ -8342,10 +8349,12 @@ impl ProxyUpstreamBinding {
     /// Returns whether this immutable binding selected the exact-2024 adapter.
     #[must_use]
     pub const fn uses_legacy_adapter(self) -> bool {
-        matches!(
-            self.adapter,
-            ProxyUpstreamAdapter::LegacyStdio | ProxyUpstreamAdapter::LegacyHttpSse
-        )
+        match self.adapter {
+            ProxyUpstreamAdapter::LegacyStdio | ProxyUpstreamAdapter::LegacyHttpSse => true,
+            #[cfg(feature = "websocket")]
+            ProxyUpstreamAdapter::LegacyWebSocket => true,
+            _ => false,
+        }
     }
 
     /// Returns whether this immutable binding selected an HTTP adapter.
@@ -12169,10 +12178,11 @@ impl ProxyClient {
         Self::from_backend_with_upstream_binding(client, binding, &upstream_protocol_version)
     }
 
-    /// Uses an already-negotiated modern WebSocket as one independent upstream.
+    /// Uses an already-negotiated WebSocket as one independent upstream.
     ///
     /// The selected era and policy come from the actual client handshake. This
-    /// operation never renegotiates, downgrades, or projects a legacy catalog.
+    /// operation never renegotiates or downgrades. Exact-2024 catalogs and
+    /// requests retain their legacy wire models and configured reverse handlers.
     /// Use [`Self::catalog_typed_with_cx`] and asynchronous proxy handlers; the
     /// backend runs exclusively on the caller's context and owns the sole
     /// receive driver. Core request results and MRTR continuations retain their
@@ -12187,14 +12197,13 @@ impl ProxyClient {
     where
         IO: asupersync::io::AsyncRead + asupersync::io::AsyncWrite + Unpin + Send + 'static,
     {
-        if client.selected_protocol_era() != ProtocolEra::Modern2026 {
-            return Err(McpError::invalid_request(
-                "WebSocket proxy upstream requires the modern protocol era",
-            ));
-        }
+        let era = client.selected_protocol_era();
         let binding = ProxyUpstreamBinding {
-            era: ProtocolEra::Modern2026,
-            adapter: ProxyUpstreamAdapter::ModernWebSocket,
+            era,
+            adapter: match era {
+                ProtocolEra::Modern2026 => ProxyUpstreamAdapter::ModernWebSocket,
+                ProtocolEra::Legacy2024 => ProxyUpstreamAdapter::LegacyWebSocket,
+            },
             policy: client.session().protocol_plan().policy(),
             configuration_generation,
         };
@@ -12202,7 +12211,7 @@ impl ProxyClient {
         Self::from_backend_with_upstream_binding(
             backend,
             binding,
-            ProtocolEra::Modern2026.version().as_str(),
+            era.version().as_str(),
         )
     }
 
@@ -12931,6 +12940,12 @@ impl ProxyClient {
         method: &str,
         parameters: serde_json::Value,
     ) -> McpResult<Option<CoreResult>> {
+        if let Some(result) = self
+            .try_custom_async_request(ctx, method, parameters.clone())
+            .await?
+        {
+            return Ok(Some(result));
+        }
         if let Some(prepared) = self.with_backend(|backend| {
             backend.prepare_legacy_http_start(ctx, method, parameters.clone())
         })? {
@@ -13237,7 +13252,18 @@ impl ProxyClient {
         params: CompletionParams,
     ) -> McpResult<CoreResult> {
         ctx.checkpoint()?;
-        let parameters = serde_json::to_value(&params).map_err(McpError::from)?;
+        // The legacy parameter schema is open, so a generic typed decode
+        // would otherwise discard modern completion context or prompt title.
+        let era = self
+            .upstream_binding
+            .map(|binding| binding.era())
+            .or(self.observed_protocol_era()?);
+        let parameters = if era == Some(ProtocolEra::Legacy2024) {
+            serde_json::to_value(params.into_legacy()?)
+        } else {
+            serde_json::to_value(&params)
+        }
+        .map_err(McpError::from)?;
         if let Some(result) = self
             .try_final_mrtr_request(
                 ctx,

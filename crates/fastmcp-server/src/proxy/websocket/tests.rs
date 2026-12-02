@@ -1,5 +1,7 @@
 //! Native cancellation writes must outlive an individual downstream wait.
 
+#[cfg(feature = "legacy-2024-11-05")]
+mod legacy;
 #[cfg(feature = "tasks")]
 mod tasks;
 

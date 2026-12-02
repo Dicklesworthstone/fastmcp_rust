@@ -1313,6 +1313,19 @@ caller and authorized tool, including when an input-required call later creates
 a Task. `ProxyClient::from_websocket` exposes the same adapter for callers using
 the lower-level native client.
 
+With `proxy-legacy` and `websocket-experimental`, `ProxyClient::from_websocket`
+also accepts an exact MCP 2024-11-05 connection, including one selected by Auto.
+Its asynchronous APIs forward legacy catalogs, tool calls, resource reads,
+prompts, completion, logging controls, and resource subscribe/unsubscribe.
+Configured roots and sampling handlers stay attached to the upstream connection.
+Live progress and logs retain native cancellation and do not fill the retained
+notification queue. Resource updates received during requests use the proxy's
+acknowledged URI mapping.
+Logging changes are acknowledged before the associated request runs. Legacy
+identity and capabilities remain those negotiated during initialization.
+Modern completion-only fields are rejected before sending. This legacy adapter
+does not provide Tasks or a background catalog listener.
+
 Task subscription acknowledgement and event waits honor the opening operation's
 deadline and cancellation together with the listener owner's cancellation.
 Cancellation finishes the native control write before releasing the connection
@@ -1362,6 +1375,20 @@ core result for ordinary catalog and invocation traffic. HTTP and WebSocket
 caller-owned cancellation domain for those ordinary verbs.
 Exact MCP 2024-11-05 HTTP+SSE clients use `Client::sse_with_cx` when the GET
 event stream and POST message endpoints are already known.
+
+For caller-managed modern WebSocket input, the native and `modern` clients expose
+`request_final_core_with_cancellation`. It sends one typed request, preserves
+explicit `inputResponses` and `requestState`, and returns `input_required` without
+invoking installed input handlers or automatically sending a continuation. Keep
+the same connection open while reviewing the input, then send the answers through
+that client. Native WebSocket continuation state expires when its connection
+closes, so it cannot be resumed by a new CLI invocation.
+
+The native `request_with_raw_result_and_progress_and_logs` callback API also
+supports exact-2024 connections. Legacy log delivery uses the last successfully
+acknowledged `logging/setLevel` floor. An interrupted change suppresses delivery
+until a new acknowledgement; a late response cannot activate another request's
+logs. Filtered logs are consumed without being retained.
 
 With `websocket-experimental`, high-level modern WebSocket catalog calls and
 initial resource reads reuse complete results while their peer TTL remains

@@ -1,4 +1,4 @@
-//! Native modern WebSocket requests for a composed proxy.
+//! Native selected-era WebSocket requests for a composed proxy.
 //!
 //! The connection has one receive owner. Prepared requests only clone its
 //! async mutex; they acquire it on the caller's runtime after the proxy route
@@ -12,9 +12,9 @@ mod tests;
 #[cfg(feature = "tasks")]
 pub use tasks::{PreparedProxyWebSocketTaskListener, PreparedProxyWebSocketTaskRequest};
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::task::Poll;
 
 use asupersync::Cx;
@@ -22,7 +22,7 @@ use asupersync::io::{AsyncRead, AsyncWrite};
 use asupersync::sync::{LockError, Mutex, OwnedMutexGuard};
 use fastmcp_client::{StdioSubscriptionEvent, WebSocketCatalogSubscriptionOwner, WebSocketClient};
 use fastmcp_core::{McpContext, McpError, McpErrorCode, McpRequestCancellation, McpResult};
-use fastmcp_protocol::common_types::Implementation;
+use fastmcp_protocol::common_types::{ExactNonNegativeJsonNumber, Implementation};
 use fastmcp_protocol::protocol_policy::ProtocolEra;
 use fastmcp_protocol::{
     ClientCapabilities, Content, CoreRequest, CoreResult, FINAL_LOG_LEVEL_META_KEY,
@@ -40,18 +40,21 @@ use super::{
 };
 use crate::handler::BoxFuture;
 
-/// A modern WebSocket upstream owned by a proxy route.
+/// A selected-era WebSocket upstream owned by a proxy route.
 ///
 /// Construct this from an already negotiated [`WebSocketClient`], or use
 /// [`super::ProxyClient::from_websocket`]. Catalogs and requests execute through
-/// the proxy's asynchronous APIs and retain final protocol models, including
-/// open result members and `input_required` outcomes.
+/// the proxy's asynchronous APIs and retain the negotiated protocol models,
+/// including final open result members and `input_required` outcomes. An
+/// exact-2024 connection retains its initialize capabilities and its already
+/// configured sampling/roots callbacks; it never acquires modern metadata.
 ///
 /// Clones share one connection and serialize its receive turns with a
-/// cancellation-aware mutex. Per-request identity, capabilities, logging, and
-/// progress metadata are reconstructed from the current [`McpContext`]; they
-/// never mutate the shared client session. Catalog and resource subscriptions
-/// share bounded receive turns with ordinary requests; dropping their owner
+/// cancellation-aware mutex. Modern request identity, capabilities, logging,
+/// and progress metadata come from the current [`McpContext`]. Exact-2024
+/// identity and capabilities remain frozen by initialize, and its logging
+/// controls execute under the same receive lock as the request. Modern catalog
+/// and resource subscriptions share bounded receive turns; dropping their owner
 /// retires only that listen before the connection's next operation. This
 /// adapter relays Tasks only when the upstream admits the full official
 /// extension and the gateway configures a positive Task retention ceiling.
@@ -60,10 +63,35 @@ where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
     client: Arc<Mutex<WebSocketClient<IO>>>,
-    discovery: Arc<ServerDiscoverResult>,
+    peer: WebSocketPeer,
     client_implementation: Implementation,
     client_capabilities: ClientCapabilities,
     instructions: Option<String>,
+    legacy_resource_updates: Arc<StdMutex<BTreeSet<String>>>,
+}
+
+#[derive(Clone)]
+enum WebSocketPeer {
+    Modern(Arc<ServerDiscoverResult>),
+    Legacy {
+        capabilities: fastmcp_protocol::ServerCapabilities,
+    },
+}
+
+impl WebSocketPeer {
+    const fn era(&self) -> ProtocolEra {
+        match self {
+            Self::Modern(_) => ProtocolEra::Modern2026,
+            Self::Legacy { .. } => ProtocolEra::Legacy2024,
+        }
+    }
+
+    fn implementation(&self) -> Option<&Implementation> {
+        match self {
+            Self::Modern(discovery) => discovery.implementation(),
+            Self::Legacy { .. } => None,
+        }
+    }
 }
 
 impl<IO> Clone for ProxyWebSocketClient<IO>
@@ -73,10 +101,11 @@ where
     fn clone(&self) -> Self {
         Self {
             client: Arc::clone(&self.client),
-            discovery: Arc::clone(&self.discovery),
+            peer: self.peer.clone(),
             client_implementation: self.client_implementation.clone(),
             client_capabilities: self.client_capabilities.clone(),
             instructions: self.instructions.clone(),
+            legacy_resource_updates: Arc::clone(&self.legacy_resource_updates),
         }
     }
 }
@@ -88,8 +117,8 @@ where
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ProxyWebSocketClient")
-            .field("era", &ProtocolEra::Modern2026)
-            .field("implementation", &self.discovery.implementation())
+            .field("era", &self.peer.era())
+            .field("implementation", &self.peer.implementation())
             .finish_non_exhaustive()
     }
 }
@@ -98,19 +127,15 @@ impl<IO> ProxyWebSocketClient<IO>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    /// Takes ownership of a successfully negotiated modern connection.
+    /// Takes ownership of a successfully negotiated connection.
     ///
-    /// Exact-2024, closed, and occupied connections are rejected. Finish any
+    /// Closed and occupied connections are rejected. Finish any
     /// earlier request or subscription before transferring its ownership. The
-    /// retained discovery snapshot determines catalog and completion
-    /// availability; missing discovery is an error rather than an empty
-    /// upstream catalog.
+    /// retained discover/initialize snapshot determines catalog and completion
+    /// availability. Exact-2024 resource subscriptions and logging controls
+    /// are available only through asynchronous request execution; modern Tasks
+    /// and catalog listeners remain gated to the modern era.
     pub fn new(client: WebSocketClient<IO>) -> McpResult<Self> {
-        if client.selected_protocol_era() != ProtocolEra::Modern2026 {
-            return Err(McpError::invalid_request(
-                "Proxy WebSocket upstream requires MCP 2026-07-28",
-            ));
-        }
         if client.is_closed() {
             return Err(McpError::invalid_request(
                 "Proxy WebSocket upstream connection is closed",
@@ -122,9 +147,18 @@ where
             ));
         }
         let session = client.session();
-        let discovery = session.server_discovery().cloned().ok_or_else(|| {
-            McpError::invalid_request("Proxy WebSocket upstream has no modern discovery snapshot")
-        })?;
+        let peer = match client.selected_protocol_era() {
+            ProtocolEra::Modern2026 => WebSocketPeer::Modern(Arc::new(
+                session.server_discovery().cloned().ok_or_else(|| {
+                    McpError::invalid_request(
+                        "Proxy WebSocket upstream has no modern discovery snapshot",
+                    )
+                })?,
+            )),
+            ProtocolEra::Legacy2024 => WebSocketPeer::Legacy {
+                capabilities: session.server_capabilities().clone(),
+            },
+        };
         let client_implementation = session.modern_client_implementation();
         let mut client_capabilities = session.client_capabilities().clone();
         // This adapter owns core requests and catalog subscriptions. A locally
@@ -133,11 +167,41 @@ where
         let instructions = session.instructions().map(str::to_owned);
         Ok(Self {
             client: Arc::new(Mutex::new(client)),
-            discovery: Arc::new(discovery),
+            peer,
             client_implementation,
             client_capabilities,
             instructions,
+            legacy_resource_updates: Arc::new(StdMutex::new(BTreeSet::new())),
         })
+    }
+
+    fn modern_discovery(&self) -> McpResult<&ServerDiscoverResult> {
+        match &self.peer {
+            WebSocketPeer::Modern(discovery) => Ok(discovery),
+            WebSocketPeer::Legacy { .. } => Err(McpError::invalid_request(
+                "Proxy WebSocket operation requires MCP 2026-07-28",
+            )),
+        }
+    }
+
+    fn retain_legacy_resource_updates(&self, client: &mut WebSocketClient<IO>) -> McpResult<()> {
+        let notifications = client.take_legacy_notifications();
+        let mut updates = self.legacy_resource_updates.lock().map_err(|_| {
+            McpError::internal_error("Proxy WebSocket resource update lock is unavailable")
+        })?;
+        for notification in notifications {
+            if let Some(uri) = super::resource_updated_uri_from_legacy_notification(&notification) {
+                if updates.len() >= fastmcp_client::MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS
+                    && !updates.contains(&uri)
+                {
+                    return Err(McpError::invalid_request(
+                        "Proxy WebSocket resource update queue is full",
+                    ));
+                }
+                updates.insert(uri);
+            }
+        }
+        Ok(())
     }
 
     /// Closes the shared upstream connection on the caller's runtime.
@@ -341,8 +405,47 @@ where
             // owner and must never be replayed into this caller's context.
             let _ = client.take_final_server_notifications();
             let _ = client.take_final_progress_notifications();
+            self.backend.retain_legacy_resource_updates(&mut client)?;
             let cancellation = McpRequestCancellation::new();
             let mut forward_log = |message| relay_upstream_log_message(ctx, &message);
+            let legacy = self.backend.peer.era() == ProtocolEra::Legacy2024;
+            if legacy
+                && matches!(&self.backend.peer, WebSocketPeer::Legacy { capabilities }
+                    if capabilities.logging.is_some())
+                && request.method() != "logging/setLevel"
+                && let Some(level) = inbound_logging_level(ctx)
+            {
+                // Exact-2024 logging is connection state. Set the current
+                // caller's floor while holding the sole receive owner so a
+                // sibling request cannot interleave another policy change.
+                let response = drive_native_request(
+                    ctx,
+                    &cancellation,
+                    client.request_with_raw_result_and_progress_and_logs(
+                        ctx.cx(),
+                        "logging/setLevel",
+                        Some(serde_json::json!({"level": level})),
+                        &cancellation,
+                        &mut |_| {},
+                        &mut |_| {},
+                    ),
+                )
+                .await?;
+                if let Some(error) = response.response.error.as_ref() {
+                    return Err(websocket_upstream_rpc_error("logging/setLevel", error));
+                }
+                self.backend.retain_legacy_resource_updates(&mut client)?;
+            }
+            let mut progress_error = None;
+            let mut forward_progress = |progress| {
+                if legacy {
+                    if progress_error.is_none() {
+                        progress_error = forward_legacy_progress(ctx, progress).err();
+                    }
+                } else {
+                    on_progress(progress);
+                }
+            };
             let outcome = drive_native_request_with_priority(
                 ctx,
                 &cancellation,
@@ -351,7 +454,7 @@ where
                     request.method(),
                     parameters,
                     &cancellation,
-                    on_progress,
+                    &mut forward_progress,
                     &mut forward_log,
                 ),
                 |outcome| {
@@ -373,12 +476,17 @@ where
             // steal a catalog or resource update from its downstream request.
             let _ = client.take_final_server_notifications();
             let _ = client.take_final_progress_notifications();
+            let notifications = self.backend.retain_legacy_resource_updates(&mut client);
             drop(client);
 
             // Preserve native cancellation cleanup failures before consulting
             // the caller's cancellation again. A lost cancellation write must
             // not be disguised as an ordinary cancelled request.
             let response = outcome?;
+            notifications?;
+            if let Some(error) = progress_error {
+                return Err(error);
+            }
             if let Some(error) = response.response.error.as_ref() {
                 return Err(websocket_upstream_rpc_error(request.method(), error));
             }
@@ -432,13 +540,13 @@ where
         request: CoreRequest,
         allow_tasks: bool,
     ) -> McpResult<(CoreRequest, Option<serde_json::Value>)> {
-        if request.era() != ProtocolEra::Modern2026 {
+        if request.era() != self.peer.era() {
             return Err(McpError::invalid_request(
-                "Proxy WebSocket request contradicts the selected modern era",
+                "Proxy WebSocket request contradicts the selected protocol era",
             ));
         }
         let method = request.method();
-        if !matches!(
+        let core_method = matches!(
             method,
             "tools/list"
                 | "resources/list"
@@ -448,7 +556,13 @@ where
                 | "resources/read"
                 | "prompts/get"
                 | "completion/complete"
-        ) {
+        );
+        let legacy_control = self.peer.era() == ProtocolEra::Legacy2024
+            && matches!(
+                method,
+                "resources/subscribe" | "resources/unsubscribe" | "logging/setLevel" | "ping"
+            );
+        if !core_method && !legacy_control {
             return Err(McpError::invalid_request(
                 "Proxy WebSocket upstream does not implement this core method",
             ));
@@ -456,6 +570,21 @@ where
         let mut parameters = request.encode_params().map_err(|error| {
             McpError::invalid_params(format!("Proxy WebSocket parameters are invalid: {error}"))
         })?;
+        if self.peer.era() == ProtocolEra::Legacy2024 {
+            if allow_tasks {
+                return Err(McpError::invalid_request(
+                    "Proxy WebSocket Tasks require MCP 2026-07-28",
+                ));
+            }
+            // Exact-2024 typed catalog/control models do not retain _meta.
+            // Restore only the downstream progress marker after validating the
+            // selected-era request, never the modern reserved metadata set.
+            if let Some(marker) = ctx.progress_marker() {
+                let value = parameters.get_or_insert_with(|| serde_json::json!({}));
+                super::overlay_legacy_progress_token(value, marker)?;
+            }
+            return Ok((request, parameters));
+        }
         let object = parameters
             .as_mut()
             .and_then(serde_json::Value::as_object_mut)
@@ -491,11 +620,18 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     fn async_protocol_era(&self) -> Option<ProtocolEra> {
-        Some(ProtocolEra::Modern2026)
+        Some(self.peer.era())
     }
 
     fn supports_catalog_method(&self, method: &str) -> McpResult<bool> {
-        discovery_supports_final_capability(&self.discovery, catalog_capability(method)?)
+        match &self.peer {
+            WebSocketPeer::Modern(discovery) => {
+                discovery_supports_final_capability(discovery, catalog_capability(method)?)
+            }
+            WebSocketPeer::Legacy { capabilities } => {
+                super::legacy_supports_catalog(capabilities, method)
+            }
+        }
     }
 
     fn prepare_native_websocket_request(
@@ -513,7 +649,7 @@ where
     fn prepare_native_websocket_tasks_core_request(
         &mut self,
     ) -> McpResult<Option<PreparedProxyWebSocketRequest>> {
-        super::discovery_admits_final_tasks_relay(&self.discovery)?;
+        super::discovery_admits_final_tasks_relay(self.modern_discovery()?)?;
         Ok(Some(PreparedProxyWebSocketRequest {
             execution: Box::new(WebSocketCoreRequest {
                 backend: self.clone(),
@@ -524,7 +660,9 @@ where
 
     #[cfg(feature = "tasks")]
     fn supports_final_tasks_relay(&mut self) -> McpResult<bool> {
-        Ok(super::discovery_admits_final_tasks_relay(&self.discovery).is_ok())
+        Ok(self.modern_discovery().is_ok_and(|discovery| {
+            super::discovery_admits_final_tasks_relay(discovery).is_ok()
+        }))
     }
 
     #[cfg(feature = "tasks")]
@@ -532,7 +670,7 @@ where
         &mut self,
         operation: super::ProxyFinalTaskOperation,
     ) -> McpResult<Option<super::ProxyFinalTaskRequest>> {
-        super::discovery_admits_final_tasks_relay(&self.discovery)?;
+        super::discovery_admits_final_tasks_relay(self.modern_discovery()?)?;
         Ok(Some(super::ProxyFinalTaskRequest {
             kind: super::ProxyFinalTaskRequestKind::WebSocket(
                 PreparedProxyWebSocketTaskRequest::new(self.clone(), operation),
@@ -545,7 +683,7 @@ where
         &mut self,
         notifications: SubscriptionFilter,
     ) -> McpResult<Option<super::ProxyFinalTaskListenerRequest>> {
-        super::discovery_admits_final_tasks_relay(&self.discovery)?;
+        super::discovery_admits_final_tasks_relay(self.modern_discovery()?)?;
         Ok(Some(super::ProxyFinalTaskListenerRequest {
             kind: super::ProxyFinalTaskListenerRequestKind::WebSocket(
                 PreparedProxyWebSocketTaskListener::new(self.clone(), notifications),
@@ -554,13 +692,14 @@ where
     }
 
     fn supports_catalog_listener(&mut self) -> McpResult<bool> {
-        Ok(true)
+        Ok(self.peer.era() == ProtocolEra::Modern2026)
     }
 
     fn prepare_native_websocket_catalog_listener(
         &mut self,
         notifications: SubscriptionFilter,
     ) -> McpResult<Option<PreparedProxyWebSocketCatalogListener>> {
+        self.modern_discovery()?;
         Ok(Some(PreparedProxyWebSocketCatalogListener {
             opening: Box::new(WebSocketCatalogRequest {
                 backend: self.clone(),
@@ -570,7 +709,10 @@ where
     }
 
     fn supports_completion(&mut self) -> McpResult<bool> {
-        discovery_supports_final_completion(&self.discovery)
+        match &self.peer {
+            WebSocketPeer::Modern(discovery) => discovery_supports_final_completion(discovery),
+            WebSocketPeer::Legacy { capabilities } => Ok(capabilities.completions.is_some()),
+        }
     }
 
     fn upstream_instructions(&self) -> McpResult<Option<String>> {
@@ -578,7 +720,29 @@ where
     }
 
     fn upstream_implementation(&self) -> McpResult<Option<Implementation>> {
-        Ok(self.discovery.implementation().cloned())
+        Ok(self.peer.implementation().cloned())
+    }
+
+    fn subscribe_resource(&mut self, _uri: &str) -> McpResult<()> {
+        Err(websocket_requires_async())
+    }
+
+    fn unsubscribe_resource(&mut self, _uri: &str) -> McpResult<()> {
+        Err(websocket_requires_async())
+    }
+
+    fn set_log_level(&mut self, _level: fastmcp_protocol::LoggingLevel) -> McpResult<()> {
+        Err(websocket_requires_async())
+    }
+
+    fn take_legacy_peer_notifications(&mut self) -> McpResult<super::ProxyLegacyPeerNotifications> {
+        let mut updates = self.legacy_resource_updates.lock().map_err(|_| {
+            McpError::internal_error("Proxy WebSocket resource update lock is unavailable")
+        })?;
+        Ok(super::ProxyLegacyPeerNotifications {
+            updated_uris: std::mem::take(&mut *updates).into_iter().collect(),
+            ..super::ProxyLegacyPeerNotifications::default()
+        })
     }
 
     fn list_tools(&mut self) -> McpResult<Vec<Tool>> {
@@ -627,6 +791,43 @@ fn websocket_requires_async() -> McpError {
     McpError::invalid_request(
         "Native WebSocket proxy requests require the asynchronous ProxyClient APIs",
     )
+}
+
+fn forward_legacy_progress(
+    ctx: &McpContext,
+    progress: FinalProgressNotificationParams,
+) -> McpResult<()> {
+    if ctx.is_final_request_surface() {
+        return super::forward_final_progress_to_context(ctx, progress);
+    }
+    // The native request already admitted this exact marker and monotonically
+    // increasing progress. Legacy notification senders use their finite-f64
+    // callback; their exact-final callback intentionally emits nothing. Admit
+    // that projection only when its JSON encoding retains the exact value.
+    let finite = |value: &ExactNonNegativeJsonNumber| {
+        let projected = value
+            .as_str()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| McpError::invalid_request("Legacy proxy progress is not finite"))?;
+        let encoded = serde_json::Number::from_f64(projected)
+            .and_then(|number| ExactNonNegativeJsonNumber::try_from_number(number).ok())
+            .ok_or_else(|| McpError::invalid_request("Legacy proxy progress is not finite"))?;
+        if &encoded != value {
+            return Err(McpError::invalid_request(
+                "Legacy proxy progress cannot be represented without rounding",
+            ));
+        }
+        Ok(projected)
+    };
+    let value = finite(&progress.progress)?;
+    if let Some(total) = progress.total.as_ref() {
+        ctx.report_progress_with_total(value, finite(total)?, progress.message.as_deref());
+    } else {
+        ctx.report_progress(value, progress.message.as_deref());
+    }
+    Ok(())
 }
 
 fn websocket_lock_error(error: LockError) -> McpError {
