@@ -312,7 +312,8 @@ pub mod client {
         ExecutionTerminalRecord, ExecutionTerminalState, FinalCacheGeneration, FinalCacheInsert,
         FinalCacheKey, FinalCacheLookup, FinalCacheMiss, FinalCacheResultSet, FinalCacheStats,
         FinalCacheTtlDiagnostic, FinalResultCache, HttpClient, HttpClientError,
-        HttpSubscriptionListener, ListPageLimits, MAX_FINAL_CACHE_CAPACITY,
+        HttpSubscriptionListener, HttpSubscriptionRecoveryError, HttpSubscriptionRecoveryPolicy,
+        HttpSubscriptionWatch, HttpSubscriptionWatchEvent, ListPageLimits, MAX_FINAL_CACHE_CAPACITY,
         MAX_FINAL_CACHE_MAX_BYTES, MAX_HTTP_EXECUTION_REQUEST_BYTES, MAX_HTTP_IN_FLIGHT_EXECUTIONS,
         MAX_HTTP_RETAINED_EXECUTION_BYTES, MemoryClient, MemoryClientBuilder, MemoryExtensionEvent,
         MemoryExtensionExecution, MemoryRequestEvent, MemoryRequestExecution,
@@ -1173,7 +1174,9 @@ pub use fastmcp_client::{
     ExecutionTerminalRecord, ExecutionTerminalState, FinalCacheGeneration, FinalCacheInsert,
     FinalCacheKey, FinalCacheLookup, FinalCacheMiss, FinalCacheResultSet, FinalCacheStats,
     FinalCacheTtlDiagnostic, FinalResultCache, HttpClient, HttpClientError,
-    HttpSubscriptionListener, ListPageLimits, MAX_FINAL_CACHE_CAPACITY, MAX_FINAL_CACHE_MAX_BYTES,
+    HttpSubscriptionListener, HttpSubscriptionRecoveryError, HttpSubscriptionRecoveryPolicy,
+    HttpSubscriptionWatch, HttpSubscriptionWatchEvent, ListPageLimits, MAX_FINAL_CACHE_CAPACITY,
+    MAX_FINAL_CACHE_MAX_BYTES,
     MAX_HTTP_EXECUTION_REQUEST_BYTES, MAX_HTTP_IN_FLIGHT_EXECUTIONS,
     MAX_HTTP_RETAINED_EXECUTION_BYTES, MemoryClient, MemoryClientBuilder, MemoryExtensionEvent,
     MemoryExtensionExecution, MemoryRequestEvent, MemoryRequestExecution, MemorySubscriptionEvent,
@@ -1308,7 +1311,9 @@ pub mod auto {
         ClientHttpNegotiationDecision, ClientHttpNegotiationError, ClientHttpNegotiationState,
         ClientHttpResponse, ClientProtocolPlan, ClientProtocolPlanError, ClientSession,
         CollectedCatalog, CompletionContext, CompletionParams, CompletionReference, HttpClient,
-        HttpClientError, HttpSubscriptionListener, MAX_HTTP_EXECUTION_REQUEST_BYTES,
+        HttpClientError, HttpSubscriptionListener, HttpSubscriptionRecoveryError,
+        HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatch, HttpSubscriptionWatchEvent,
+        MAX_HTTP_EXECUTION_REQUEST_BYTES,
         MAX_HTTP_IN_FLIGHT_EXECUTIONS, MAX_HTTP_RETAINED_EXECUTION_BYTES, MrtrInputResponses,
         MrtrResponderFuture,
         Request, RequestExecution, RequestExecutor, ReverseRequest, ReverseRequestCancellation,
@@ -3522,7 +3527,9 @@ pub mod modern {
         ExecutionTerminalReason, ExecutionTerminalRecord, ExecutionTerminalState,
         FinalCacheGeneration, FinalCacheInsert, FinalCacheKey, FinalCacheLookup, FinalCacheMiss,
         FinalCacheResultSet, FinalCacheStats, FinalCacheTtlDiagnostic, FinalResultCache,
-        HttpClientError, HttpSubscriptionListener, ListPageLimits, MAX_FINAL_CACHE_CAPACITY,
+        HttpClientError, HttpSubscriptionListener, HttpSubscriptionRecoveryError,
+        HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatch, HttpSubscriptionWatchEvent,
+        ListPageLimits, MAX_FINAL_CACHE_CAPACITY,
         MAX_FINAL_CACHE_MAX_BYTES, MAX_HTTP_EXECUTION_REQUEST_BYTES, MAX_HTTP_IN_FLIGHT_EXECUTIONS,
         MAX_HTTP_RETAINED_EXECUTION_BYTES, MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_INPUT_RESPONSES,
         MAX_MRTR_TOTAL_INPUT_RESPONSES, MemoryClient, MemoryClientBuilder, MemoryExtensionEvent,
@@ -9426,6 +9433,29 @@ pub mod modern {
                 .await
         }
 
+        /// Creates a caller-owned catalog observer with bounded, explicit
+        /// recovery. Each replacement receives a fresh ACK and reports its
+        /// observation gap; the original lifetime cannot be renewed.
+        pub fn watch_subscriptions_recovering(
+            &mut self,
+            cx: &Cx,
+            notifications: impl Into<SubscriptionListenRequest>,
+            limits: SseLimits,
+            policy: HttpSubscriptionRecoveryPolicy,
+        ) -> Result<HttpSubscriptionWatch, HttpSubscriptionRecoveryError> {
+            self.inner
+                .watch_subscriptions_recovering(cx, notifications, limits, policy)
+        }
+
+        /// Drives a recovering observer without exposing the sealed connection.
+        pub async fn next_recovering_subscription_event(
+            &mut self,
+            cx: &Cx,
+            watch: &mut HttpSubscriptionWatch,
+        ) -> Result<Option<HttpSubscriptionWatchEvent>, HttpSubscriptionRecoveryError> {
+            watch.next_event(cx, &mut self.inner).await
+        }
+
         /// Starts an incremental HTTP catalog listener on this client.
         ///
         /// Catalog listen refuses `taskIds`. Use
@@ -14838,6 +14868,10 @@ pub mod prelude {
         HttpShutdownSettlement,
         HttpStatus,
         HttpSubscriptionListener,
+        HttpSubscriptionRecoveryError,
+        HttpSubscriptionRecoveryPolicy,
+        HttpSubscriptionWatch,
+        HttpSubscriptionWatchEvent,
         // Server
         InboundRequestContext,
         InboundRequestTransport,

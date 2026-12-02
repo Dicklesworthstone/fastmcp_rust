@@ -52,6 +52,7 @@
 mod builder;
 mod cache;
 mod execution;
+mod http_subscription;
 mod memory;
 #[cfg(all(test, unix))]
 mod stdio_mrtr_tests;
@@ -135,6 +136,10 @@ pub use execution::{
 };
 pub use fastmcp_core::{CanonicalHttpUrl, OutboundTraceDecision};
 pub use fastmcp_protocol::common_types::LoggingLevel;
+pub use http_subscription::{
+    HttpSubscriptionRecoveryError, HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatch,
+    HttpSubscriptionWatchEvent,
+};
 #[cfg(feature = "apps")]
 pub use fastmcp_protocol::extensions::McpAppsClientSettings;
 #[cfg(feature = "websocket-experimental")]
@@ -15931,6 +15936,8 @@ pub struct HttpClient {
     /// ordinary requests can keep using this connection while events are
     /// drained one at a time.
     live_subscription: Option<ModernHttpSubscriptionListener>,
+    /// Identity binding for independent caller-owned recovering observers.
+    http_subscription_owner: Arc<()>,
     /// At most one incremental official Tasks listener. HTTP catalog listen
     /// and Tasks listen use separate SSE POSTs, so both may be live.
     #[cfg(feature = "tasks")]
@@ -16975,6 +16982,7 @@ impl HttpClient {
             final_cache_ttl_diagnostics: VecDeque::new(),
             mcp_apps_settings,
             live_subscription: None,
+            http_subscription_owner: Arc::new(()),
             #[cfg(feature = "tasks")]
             live_task_subscription: None,
             #[cfg(feature = "tasks")]

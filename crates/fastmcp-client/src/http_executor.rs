@@ -1235,6 +1235,7 @@ impl ModernHttpResponseStream {
             pending_event_bytes: 0,
             end_of_stream: None,
             body_interrupted: false,
+            closed_framing: None,
         })
     }
 
@@ -1587,6 +1588,30 @@ impl HttpSubscriptionCollectionBudget {
 }
 
 impl ModernHttpSubscriptionListener {
+    /// Recovery requires an intact record boundary, even for a confirmed
+    /// transport interruption. A truncated record is never retried as if it
+    /// were an ordinary disconnect.
+    pub(crate) fn recoverable_interruption(
+        &self,
+        error: &ModernHttpSubscriptionListenError,
+    ) -> bool {
+        let clean = |framing: Option<SseEndOfStream>| {
+            framing.is_some_and(|framing| {
+                !framing.discarded_pending_event && !framing.discarded_partial_line
+            })
+        };
+        match error {
+            ModernHttpSubscriptionListenError::EndOfStream { framing } => clean(*framing),
+            ModernHttpSubscriptionListenError::Executor(
+                ModernHttpExecutorError::ResponseBodyReadFailed,
+            ) => self.stream.body_interrupted && clean(self.stream.closed_framing),
+            ModernHttpSubscriptionListenError::Executor(ModernHttpExecutorError::Timeout(
+                RequestTimeoutSource::Idle,
+            )) => clean(self.stream.closed_framing),
+            _ => false,
+        }
+    }
+
     #[cfg(feature = "tasks")]
     pub(crate) const fn body_interrupted(&self) -> bool {
         self.stream.body_interrupted
@@ -3760,6 +3785,8 @@ pub struct ModernHttpSseResponseStream {
     pending_event_bytes: usize,
     end_of_stream: Option<SseEndOfStream>,
     body_interrupted: bool,
+    /// Parser custody at an abnormal close; distinct from a clean HTTP EOF.
+    closed_framing: Option<SseEndOfStream>,
 }
 
 impl fmt::Debug for ModernHttpSseResponseStream {
@@ -3789,7 +3816,9 @@ impl ModernHttpSseResponseStream {
             self.body_interrupted = response.body.interrupted;
         }
         self.diagnostic_credential = None;
-        self.parser = None;
+        if let Some(parser) = self.parser.take() {
+            self.closed_framing = parser.finish().ok();
+        }
         self.pending_events.clear();
         self.pending_event_bytes = 0;
     }
@@ -3817,6 +3846,7 @@ impl ModernHttpSseResponseStream {
             pending_event_bytes: 0,
             end_of_stream: None,
             body_interrupted: false,
+            closed_framing: None,
         }
     }
 
@@ -9117,6 +9147,14 @@ async fn read_typed_http_jsonrpc_response(
 }
 
 impl ModernHttpClient {
+    pub(crate) fn same_discovery_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.discovery_state, &other.discovery_state)
+    }
+
+    pub(crate) const fn subscription_timeout_policy(&self) -> SubscriptionTimeoutPolicy {
+        self.executor.subscription_timeout_policy
+    }
+
     /// Checks live enterprise authority before high-level metadata synthesis or
     /// a typed-result cache lookup. Only policy-owned credentials also require
     /// an exact caller declaration; lower-level exchange credentials retain
