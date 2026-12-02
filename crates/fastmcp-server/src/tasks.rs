@@ -3385,11 +3385,61 @@ struct InMemoryFinalTaskState {
     expires_at: BTreeMap<FinalTaskId, Instant>,
     retention_expirations: BTreeSet<(Instant, FinalTaskId)>,
     execution_budgets: BTreeMap<FinalTaskId, FinalTaskExecutionBudget>,
+    execution_deadlines: BTreeMap<FinalTaskId, Instant>,
+    execution_expirations: BTreeSet<(Instant, FinalTaskId)>,
+    exhausted_execution_attempts: BTreeSet<FinalTaskId>,
     payload_accounting: InMemoryFinalTaskPayloadAccounting,
     retention_journal: InMemoryTaskRetentionJournal,
 }
 
 impl InMemoryFinalTaskState {
+    /// Reconcile one successful mutation with the execution-expiry indexes.
+    /// There is exactly one deadline entry per nonterminal task, and at most
+    /// one immediately exhausted-attempt entry. Retained terminal results are
+    /// absent from both, so expiry discovery never scans the result corpus.
+    fn refresh_execution_expiry(&mut self, task_id: &FinalTaskId) {
+        let task = self.tasks.get(task_id).filter(|task| {
+            matches!(task, FinalTask::Working(_) | FinalTask::InputRequired { .. })
+        });
+        let budget = task.and_then(|_| self.execution_budgets.get(task_id));
+        let deadline = budget.map(|budget| {
+            budget
+                .attempt_deadline
+                .map_or(budget.total_deadline, |attempt| {
+                    attempt.min(budget.total_deadline)
+                })
+        });
+        let exhausted_attempts = budget.is_some_and(|budget| {
+            budget.attempts == budget.limits.max_attempts
+                && matches!(task, Some(FinalTask::Working(_)))
+                && !self.handoff_leases.contains_key(task_id)
+                && (self.initial_work.contains_key(task_id)
+                    || self.accepted_inputs.contains_key(task_id))
+        });
+
+        if self.execution_deadlines.get(task_id).copied() != deadline {
+            if let Some(previous) = self.execution_deadlines.remove(task_id) {
+                self.execution_expirations.remove(&(previous, task_id.clone()));
+            }
+            if let Some(deadline) = deadline {
+                self.execution_deadlines.insert(task_id.clone(), deadline);
+                self.execution_expirations.insert((deadline, task_id.clone()));
+            }
+        }
+        if exhausted_attempts {
+            self.exhausted_execution_attempts.insert(task_id.clone());
+        } else {
+            self.exhausted_execution_attempts.remove(task_id);
+        }
+    }
+
+    fn remove_execution_expiry(&mut self, task_id: &FinalTaskId) {
+        if let Some(deadline) = self.execution_deadlines.remove(task_id) {
+            self.execution_expirations.remove(&(deadline, task_id.clone()));
+        }
+        self.exhausted_execution_attempts.remove(task_id);
+    }
+
     /// Keep exactly one ordered entry per retained deadline. Replacing a
     /// deadline must retire the old entry immediately, so repeated renewals
     /// cannot turn a bounded store into an unbounded expiry queue.
@@ -4664,6 +4714,7 @@ impl InMemoryFinalTaskStore {
         if let Some(expires_at) = expires_at {
             state.set_retention_deadline(task_id.clone(), expires_at);
         }
+        state.refresh_execution_expiry(&task_id);
         committed_in_memory_final_task_snapshot(&state, &task_id)
     }
 }
@@ -4910,9 +4961,16 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = self.sample_clock()?;
         reclaim_expired_in_memory_final_tasks(&mut state, now);
-        let Some(task_id) = state.tasks.keys().find(|task_id| {
-            in_memory_final_task_execution_exhaustion(&state, task_id, now).is_some()
-        }) else {
+        // Due deadlines take priority over retry exhaustion. Each index has
+        // at most one entry per live task; no snapshot of the corpus or scan
+        // of retained terminal results is needed for a single candidate.
+        let Some(task_id) = state
+            .execution_expirations
+            .first()
+            .filter(|(deadline, _)| *deadline <= now)
+            .map(|(_, task_id)| task_id)
+            .or_else(|| state.exhausted_execution_attempts.first())
+        else {
             return Ok(None);
         };
         committed_in_memory_final_task_snapshot(&state, task_id).map(Some)
@@ -4979,8 +5037,9 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .execution_budgets
             .insert(task_id.clone(), execution_budget);
         if let Some(expires_at) = expires_at {
-            state.set_retention_deadline(task_id, expires_at);
+            state.set_retention_deadline(task_id.clone(), expires_at);
         }
+        state.refresh_execution_expiry(&task_id);
         Ok(())
     }
 
@@ -5730,6 +5789,7 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
         if let Some(budget) = state.execution_budgets.get_mut(task_id) {
             budget.attempt_deadline = None;
         }
+        state.refresh_execution_expiry(task_id);
         Ok(true)
     }
 
@@ -5858,6 +5918,7 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
         if let Some(budget) = state.execution_budgets.get_mut(task_id) {
             budget.attempt_deadline = None;
         }
+        state.refresh_execution_expiry(task_id);
         Ok(true)
     }
 
@@ -6045,6 +6106,7 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
                 }
             }
         }
+        state.refresh_execution_expiry(task_id);
         Ok(still_dispatchable)
     }
 
@@ -6510,6 +6572,7 @@ fn record_in_memory_final_task_cancellation(
     if let Some(next_generation) = next_generation {
         state.generations.insert(task_id.clone(), next_generation);
     }
+    state.refresh_execution_expiry(task_id);
     Ok(())
 }
 
@@ -6627,6 +6690,7 @@ fn replace_in_memory_final_task(
         state.initial_work.remove(&task_id);
         state.cancellation_requests.remove(&task_id);
     }
+    state.refresh_execution_expiry(&task_id);
     Ok(())
 }
 
@@ -6683,10 +6747,12 @@ fn reclaim_expired_in_memory_final_tasks(state: &mut InMemoryFinalTaskState, now
                 if let Some(budget) = state.execution_budgets.get_mut(&task_id) {
                     budget.attempt_deadline = None;
                 }
-                state.generations.insert(task_id, generation);
+                state.generations.insert(task_id.clone(), generation);
+                state.refresh_execution_expiry(&task_id);
             }
         } else {
             state.remove_handoff_lease(&task_id);
+            state.refresh_execution_expiry(&task_id);
         }
     }
     let expired_task_ids = state
@@ -6703,6 +6769,7 @@ fn reclaim_expired_in_memory_final_tasks(state: &mut InMemoryFinalTaskState, now
 fn remove_in_memory_final_task(state: &mut InMemoryFinalTaskState, task_id: &FinalTaskId) {
     state.payload_accounting.release_task(task_id);
     state.remove_retention_deadline(task_id);
+    state.remove_execution_expiry(task_id);
     state.execution_budgets.remove(task_id);
     if let Some(task) = state.tasks.remove(task_id) {
         record_task_state_change(&mut state.task_states, Some(task.base().status), None);
@@ -6817,7 +6884,8 @@ fn insert_in_memory_final_task_handoff_lease(
             "In-memory final task store overwrote a live handoff lease",
         ));
     }
-    state.handoff_expirations.insert((expires_at, task_id));
+    state.handoff_expirations.insert((expires_at, task_id.clone()));
+    state.refresh_execution_expiry(&task_id);
     Ok(Some(Arc::downgrade(&execution_permit)))
 }
 
@@ -20633,6 +20701,40 @@ mod tests {
                 .collect(),
             "handoff indexing must retain exactly one entry per live lease deadline"
         );
+        let mut execution_deadlines = BTreeMap::new();
+        let mut exhausted_attempts = BTreeSet::new();
+        for (task_id, budget) in &state.execution_budgets {
+            if !matches!(
+                state.tasks.get(task_id),
+                Some(FinalTask::Working(_) | FinalTask::InputRequired { .. })
+            ) {
+                continue;
+            }
+            execution_deadlines.insert(
+                task_id.clone(),
+                budget
+                    .total_deadline
+                    .min(budget.attempt_deadline.unwrap_or(budget.total_deadline)),
+            );
+            if budget.attempts == budget.limits.max_attempts
+                && matches!(state.tasks.get(task_id), Some(FinalTask::Working(_)))
+                && !state.handoff_leases.contains_key(task_id)
+                && (state.initial_work.contains_key(task_id)
+                    || state.accepted_inputs.contains_key(task_id))
+            {
+                exhausted_attempts.insert(task_id.clone());
+            }
+        }
+        assert_eq!(state.execution_deadlines, execution_deadlines);
+        assert_eq!(
+            state.execution_expirations,
+            execution_deadlines
+                .iter()
+                .map(|(task_id, deadline)| (*deadline, task_id.clone()))
+                .collect(),
+            "execution indexing must contain exactly the current live deadlines"
+        );
+        assert_eq!(state.exhausted_execution_attempts, exhausted_attempts);
         let mut total = 0;
         let mut reserved = 0;
         let mut owners: BTreeMap<Option<[u8; 32]>, InMemoryFinalTaskOwnerCharge> = BTreeMap::new();
@@ -26242,6 +26344,590 @@ mod tests {
         .with_owner_capacity(4, InMemoryFinalTaskStore::DEFAULT_MAX_PAYLOAD_BYTES)
         .unwrap();
         (Arc::new(store), clock)
+    }
+
+    mod execution_expiry_index_tests {
+        use super::*;
+
+        const OWNER: &str = "execution-index-owner";
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct ExecutionIndexSnapshot {
+            budgets: BTreeMap<FinalTaskId, FinalTaskExecutionBudget>,
+            deadlines: BTreeMap<FinalTaskId, Instant>,
+            expirations: BTreeSet<(Instant, FinalTaskId)>,
+            exhausted: BTreeSet<FinalTaskId>,
+        }
+
+        fn indexes(store: &InMemoryFinalTaskStore) -> ExecutionIndexSnapshot {
+            let state = store.state.lock().unwrap();
+            ExecutionIndexSnapshot {
+                budgets: state.execution_budgets.clone(),
+                deadlines: state.execution_deadlines.clone(),
+                expirations: state.execution_expirations.clone(),
+                exhausted: state.exhausted_execution_attempts.clone(),
+            }
+        }
+
+        fn insert(store: &InMemoryFinalTaskStore, task_id: &str) -> FinalTaskSnapshot {
+            let task = final_working_task_without_ttl(task_id);
+            store
+                .create_task_with_work(
+                    task.clone(),
+                    final_task_notification(&task),
+                    final_test_work_descriptor(),
+                )
+                .unwrap()
+        }
+
+        fn inputs() -> FinalTaskInputResponses {
+            serde_json::from_value(serde_json::json!({"roots": {"roots": []}})).unwrap()
+        }
+
+        fn prepare(
+            store: &Arc<InMemoryFinalTaskStore>,
+            task_id: &str,
+            resumed: bool,
+        ) -> FinalTaskSnapshot {
+            let original = insert(store, task_id);
+            if !resumed {
+                return original;
+            }
+            let runtime = final_task_runtime(store.clone(), Arc::new(AtomicBool::new(false)));
+            let id = &original.task().base().task_id;
+            runtime.require_input(id, final_roots_request(), None).unwrap();
+            runtime.update_task(id, &inputs()).unwrap();
+            store.get_task_snapshot(id).unwrap().unwrap()
+        }
+
+        fn claim(store: &InMemoryFinalTaskStore, expected: &FinalTaskSnapshot, resumed: bool) {
+            if resumed {
+                store
+                    .take_input_handoff_for_owner_if_current(expected, OWNER)
+                    .unwrap()
+                    .unwrap();
+            } else {
+                store
+                    .take_initial_work_handoff_for_owner_if_current(expected, OWNER)
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+
+        fn restore(
+            store: &InMemoryFinalTaskStore,
+            expected: &FinalTaskSnapshot,
+            resumed: bool,
+            owner: &str,
+            fence: Option<u64>,
+        ) -> bool {
+            let id = &expected.task().base().task_id;
+            if resumed {
+                store
+                    .restore_input_for_owner_if_current(
+                        id,
+                        expected.generation(),
+                        owner,
+                        fence,
+                        inputs(),
+                    )
+                    .unwrap()
+            } else {
+                store
+                    .restore_initial_work_for_owner_if_current(
+                        id,
+                        expected.generation(),
+                        owner,
+                        fence,
+                        final_test_work_descriptor(),
+                    )
+                    .unwrap()
+            }
+        }
+
+        fn assert_entry(
+            store: &InMemoryFinalTaskStore,
+            task_id: &FinalTaskId,
+            deadline: Option<Instant>,
+            exhausted: bool,
+        ) {
+            assert_final_task_payload_accounting(store);
+            let state = store.state.lock().unwrap();
+            assert_eq!(state.execution_deadlines.get(task_id).copied(), deadline);
+            assert_eq!(
+                state.exhausted_execution_attempts.contains(task_id),
+                exhausted
+            );
+        }
+
+        fn expire(
+            store: &InMemoryFinalTaskStore,
+            task_id: &FinalTaskId,
+            reason: &str,
+        ) -> FinalTaskSnapshot {
+            let expected = store.next_expired_execution_snapshot().unwrap().unwrap();
+            assert_eq!(&expected.task().base().task_id, task_id);
+            let terminal = store
+                .expire_task_execution_if_current(&expected)
+                .unwrap()
+                .unwrap();
+            let FinalTask::Failed { error, .. } = terminal.task() else {
+                panic!("execution expiry must commit a failed task");
+            };
+            assert_eq!(error.message, reason);
+            assert_entry(store, task_id, None, false);
+            terminal
+        }
+
+        fn cancelled(task: &FinalTask) -> FinalTask {
+            FinalTask::Cancelled(
+                transition_terminal_final_task_base(
+                    task.base().clone(),
+                    FinalTaskStatus::Cancelled,
+                    None,
+                )
+                .unwrap(),
+            )
+        }
+
+        #[test]
+        fn task_02_execution_index_deadline_order_and_terminal_reclamation() {
+            let (store, clock) = execution_test_store(1_000, 100, 2);
+            let started = *clock.lock().unwrap();
+            for id in ["b-retained", "c-retained"] {
+                let task = cancelled(&final_working_task_without_ttl(id));
+                store
+                    .create_task(task.clone(), final_task_notification(&task))
+                    .unwrap();
+                assert_entry(&store, &task.base().task_id, None, false);
+            }
+            let earlier = insert(&store, "z-earlier");
+            let earlier_id = &earlier.task().base().task_id;
+            *clock.lock().unwrap() += StdDuration::from_millis(10);
+            let later = final_working_task_without_ttl("a-later");
+            let later_id = &later.base().task_id;
+            store
+                .create_task(later.clone(), final_task_notification(&later))
+                .unwrap();
+
+            *clock.lock().unwrap() = started + StdDuration::from_millis(999);
+            assert!(store.next_expired_execution_snapshot().unwrap().is_none());
+            *clock.lock().unwrap() = started + StdDuration::from_millis(1_010);
+            let terminal = expire(&store, earlier_id, FINAL_TASK_TOTAL_DEADLINE_EXCEEDED);
+            expire(&store, later_id, FINAL_TASK_TOTAL_DEADLINE_EXCEEDED);
+            assert_eq!(store.task_count(), 4);
+            assert!(store.next_expired_execution_snapshot().unwrap().is_none());
+            assert!(indexes(&store).expirations.is_empty());
+
+            assert!(matches!(
+                store
+                    .reclaim_terminal_task_if_current(
+                        &Cx::for_testing(),
+                        earlier_id,
+                        terminal.generation(),
+                        TaskRetentionReason::OperatorRequest,
+                    )
+                    .unwrap(),
+                TaskRetentionReclamation::Reclaimed(_)
+            ));
+            assert!(store.get_task(earlier_id).unwrap().is_none());
+            let reused = insert(&store, earlier_id.as_str());
+            let fresh_deadline = started + StdDuration::from_millis(2_010);
+            assert_entry(&store, earlier_id, Some(fresh_deadline), false);
+            *clock.lock().unwrap() = fresh_deadline - StdDuration::from_millis(1);
+            assert!(store.next_expired_execution_snapshot().unwrap().is_none());
+            *clock.lock().unwrap() = fresh_deadline;
+            expire(
+                &store,
+                &reused.task().base().task_id,
+                FINAL_TASK_TOTAL_DEADLINE_EXCEEDED,
+            );
+        }
+
+        #[test]
+        fn task_02_execution_index_attempt_deadlines_and_error_precedence() {
+            for (total_ms, attempt_ms, query_ms, restored, reason) in [
+                (1_000, 100, 100, false, FINAL_TASK_ATTEMPT_DEADLINE_EXCEEDED),
+                (100, 100, 100, false, FINAL_TASK_TOTAL_DEADLINE_EXCEEDED),
+                (1_000, 100, 1_000, false, FINAL_TASK_TOTAL_DEADLINE_EXCEEDED),
+                (1_000, 100, 0, true, FINAL_TASK_ATTEMPTS_EXHAUSTED),
+                (1_000, 100, 1_000, true, FINAL_TASK_TOTAL_DEADLINE_EXCEEDED),
+            ] {
+                let (store, clock) = execution_test_store(total_ms, attempt_ms, 1);
+                let started = *clock.lock().unwrap();
+                let expected = insert(&store, "execution-precedence");
+                let id = &expected.task().base().task_id;
+                claim(&store, &expected, false);
+                assert_entry(
+                    &store,
+                    id,
+                    Some(started + StdDuration::from_millis(total_ms.min(attempt_ms))),
+                    false,
+                );
+                assert!(
+                    store.next_expired_execution_snapshot().unwrap().is_none(),
+                    "the last allowed live attempt is still authorized"
+                );
+                if restored {
+                    assert!(restore(&store, &expected, false, OWNER, None));
+                    assert_entry(
+                        &store,
+                        id,
+                        Some(started + StdDuration::from_millis(total_ms)),
+                        true,
+                    );
+                } else {
+                    *clock.lock().unwrap() = started
+                        + StdDuration::from_millis(total_ms.min(attempt_ms) - 1);
+                    assert!(store.next_expired_execution_snapshot().unwrap().is_none());
+                }
+                *clock.lock().unwrap() = started + StdDuration::from_millis(query_ms);
+                expire(&store, id, reason);
+                assert!(store.next_expired_execution_snapshot().unwrap().is_none());
+            }
+        }
+
+        #[test]
+        fn task_02_execution_index_restoration_and_exhausted_attempts() {
+            for resumed in [false, true] {
+                let (store, clock) = execution_test_store(5_000, 1_000, 2);
+                let started = *clock.lock().unwrap();
+                let expected = prepare(&store, "execution-restoration", resumed);
+                let id = &expected.task().base().task_id;
+                for attempt in 1..=2 {
+                    claim(&store, &expected, resumed);
+                    assert_entry(
+                        &store,
+                        id,
+                        Some(started + StdDuration::from_millis(1_000)),
+                        false,
+                    );
+                    let retained = final_task_restoration_snapshot(&store, id);
+                    let before = indexes(&store);
+                    assert!(!restore(&store, &expected, resumed, "wrong-owner", None));
+                    let restored_wrong_payload = if resumed {
+                        store.restore_input_for_owner_if_current(
+                            id,
+                            expected.generation(),
+                            OWNER,
+                            None,
+                            serde_json::from_value(
+                                serde_json::json!({"other": {"roots": []}}),
+                            )
+                            .unwrap(),
+                        )
+                    } else {
+                        store.restore_initial_work_for_owner_if_current(
+                            id,
+                            expected.generation(),
+                            OWNER,
+                            None,
+                            FinalTaskWorkDescriptor::new(
+                                serde_json::json!({"handler": "different"}),
+                            )
+                            .unwrap(),
+                        )
+                    };
+                    assert!(!restored_wrong_payload.unwrap());
+                    assert_eq!(final_task_restoration_snapshot(&store, id), retained);
+                    assert_eq!(indexes(&store), before);
+
+                    assert!(restore(&store, &expected, resumed, OWNER, None));
+                    assert_entry(
+                        &store,
+                        id,
+                        Some(started + StdDuration::from_millis(5_000)),
+                        attempt == 2,
+                    );
+                    assert_eq!(
+                        store
+                            .task_execution_budget_if_current(&expected)
+                            .unwrap()
+                            .unwrap()
+                            .attempts(),
+                        attempt
+                    );
+                    if attempt == 1 {
+                        assert!(store.next_expired_execution_snapshot().unwrap().is_none());
+                    }
+                }
+                expire(&store, id, FINAL_TASK_ATTEMPTS_EXHAUSTED);
+            }
+        }
+
+        #[test]
+        fn task_02_execution_index_input_and_dispatch_lifecycle() {
+            for resumed in [false, true] {
+                let (store, clock) = execution_test_store(1_000, 100, 1);
+                let started = *clock.lock().unwrap();
+                let expected = prepare(&store, "execution-finished", resumed);
+                let id = &expected.task().base().task_id;
+                claim(&store, &expected, resumed);
+                let fence = store
+                    .begin_handoff_dispatch_for_owner_if_current(
+                        id,
+                        expected.generation(),
+                        OWNER,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    store
+                        .finish_handoff_dispatch_for_owner_if_current(
+                            id,
+                            expected.generation(),
+                            OWNER,
+                            fence,
+                        )
+                        .unwrap()
+                );
+                assert_entry(
+                    &store,
+                    id,
+                    Some(started + StdDuration::from_millis(1_000)),
+                    false,
+                );
+                *clock.lock().unwrap() = started + StdDuration::from_millis(100);
+                assert!(store.next_expired_execution_snapshot().unwrap().is_none());
+                *clock.lock().unwrap() = started + StdDuration::from_millis(1_000);
+                expire(&store, id, FINAL_TASK_TOTAL_DEADLINE_EXCEEDED);
+            }
+
+            let (store, clock) = execution_test_store(1_000, 100, 1);
+            let started = *clock.lock().unwrap();
+            let expected = insert(&store, "execution-input-wait");
+            let id = &expected.task().base().task_id;
+            claim(&store, &expected, false);
+            let runtime = final_task_runtime(store.clone(), Arc::new(AtomicBool::new(false)));
+            runtime.require_input(id, final_roots_request(), None).unwrap();
+            assert_entry(
+                &store,
+                id,
+                Some(started + StdDuration::from_millis(1_000)),
+                false,
+            );
+            *clock.lock().unwrap() = started + StdDuration::from_millis(100);
+            assert!(store.next_expired_execution_snapshot().unwrap().is_none());
+            runtime.update_task(id, &inputs()).unwrap();
+            assert_entry(
+                &store,
+                id,
+                Some(started + StdDuration::from_millis(1_000)),
+                true,
+            );
+            expire(&store, id, FINAL_TASK_ATTEMPTS_EXHAUSTED);
+
+            let (store, clock) = execution_test_store(1_000, 100, 1);
+            let started = *clock.lock().unwrap();
+            let expected = insert(&store, "execution-cancelled");
+            let id = &expected.task().base().task_id;
+            claim(&store, &expected, false);
+            let fence = store
+                .begin_handoff_dispatch_for_owner_if_current(id, expected.generation(), OWNER)
+                .unwrap()
+                .unwrap();
+            store.request_cancellation(id).unwrap();
+            assert_entry(
+                &store,
+                id,
+                Some(started + StdDuration::from_millis(100)),
+                false,
+            );
+            let task = cancelled(expected.task());
+            assert!(
+                store
+                    .replace_task_and_clear_input_for_handoff_if_current(
+                        &expected,
+                        OWNER,
+                        fence,
+                        true,
+                        task.clone(),
+                        final_task_notification(&task),
+                    )
+                    .unwrap()
+                    .is_some()
+            );
+            assert_entry(&store, id, None, false);
+            *clock.lock().unwrap() = started + StdDuration::from_millis(1_000);
+            assert!(store.next_expired_execution_snapshot().unwrap().is_none());
+        }
+
+        #[test]
+        fn task_02_execution_index_failed_mutations_preserve_state() {
+            let (store, clock) = execution_test_store(1_000, 100, 3);
+            let started = *clock.lock().unwrap();
+            let expected = insert(&store, "execution-rejected");
+            let id = &expected.task().base().task_id;
+            let task = cancelled(expected.task());
+            let retained = final_task_restoration_snapshot(&store, id);
+            let before = indexes(&store);
+            let other = cancelled(&final_working_task_without_ttl("other-notification"));
+            assert!(
+                store
+                    .replace_task_if_current(
+                        &expected,
+                        task.clone(),
+                        final_task_notification(&other),
+                    )
+                    .is_err()
+            );
+            let stale = FinalTaskSnapshot::new(expected.task().clone(), expected.generation() + 1);
+            assert!(
+                !store
+                    .replace_task_if_current(
+                        &stale,
+                        task.clone(),
+                        final_task_notification(&task),
+                    )
+                    .unwrap()
+            );
+            assert_eq!(final_task_restoration_snapshot(&store, id), retained);
+            assert_eq!(indexes(&store), before);
+
+            let next_generation = {
+                let mut state = store.state.lock().unwrap();
+                let next_generation = state.next_generation;
+                state.next_generation = u64::MAX;
+                next_generation
+            };
+            let retained = final_task_restoration_snapshot(&store, id);
+            assert!(
+                store
+                    .replace_task_if_current(
+                        &expected,
+                        task.clone(),
+                        final_task_notification(&task),
+                    )
+                    .is_err()
+            );
+            assert!(store.request_cancellation(id).is_err());
+            let uncreated = final_working_task_without_ttl("generation-rejected-create");
+            assert!(
+                store
+                    .create_task_with_work(
+                        uncreated.clone(),
+                        final_task_notification(&uncreated),
+                        final_test_work_descriptor(),
+                    )
+                    .is_err()
+            );
+            assert!(store.get_task(&uncreated.base().task_id).unwrap().is_none());
+            assert_eq!(final_task_restoration_snapshot(&store, id), retained);
+            assert_eq!(indexes(&store), before);
+            store.state.lock().unwrap().next_generation = next_generation;
+
+            claim(&store, &expected, false);
+            let fence = store
+                .begin_handoff_dispatch_for_owner_if_current(id, expected.generation(), OWNER)
+                .unwrap()
+                .unwrap();
+            let retained = final_task_restoration_snapshot(&store, id);
+            let before = indexes(&store);
+            for (owner, rejected_fence) in [("wrong-owner", fence), (OWNER, fence + 1)] {
+                assert!(
+                    !store
+                        .finish_handoff_dispatch_for_owner_if_current(
+                            id,
+                            expected.generation(),
+                            owner,
+                            rejected_fence,
+                        )
+                        .unwrap()
+                );
+            }
+            assert_eq!(final_task_restoration_snapshot(&store, id), retained);
+            assert_eq!(indexes(&store), before);
+            assert!(restore(&store, &expected, false, OWNER, Some(fence)));
+
+            *clock.lock().unwrap() = started + StdDuration::from_millis(1_000);
+            store.state.lock().unwrap().next_generation = u64::MAX;
+            let retained = final_task_restoration_snapshot(&store, id);
+            let before = indexes(&store);
+            assert!(store.expire_task_execution_if_current(&expected).is_err());
+            assert_eq!(
+                store
+                    .next_expired_execution_snapshot()
+                    .unwrap()
+                    .unwrap()
+                    .generation(),
+                expected.generation()
+            );
+            assert_eq!(final_task_restoration_snapshot(&store, id), retained);
+            assert_eq!(indexes(&store), before);
+            store.state.lock().unwrap().next_generation = next_generation;
+            expire(&store, id, FINAL_TASK_TOTAL_DEADLINE_EXCEEDED);
+        }
+
+        #[test]
+        fn task_02_execution_index_expired_leases_and_retention_stay_bounded() {
+            let (store, clock) = execution_test_store(120_000, 90_000, 64);
+            let started = *clock.lock().unwrap();
+            let expected = insert(&store, "execution-lease-recovery");
+            let id = &expected.task().base().task_id;
+            let total_deadline = started + StdDuration::from_millis(120_000);
+            for _ in 0..32 {
+                *clock.lock().unwrap() += StdDuration::from_millis(1);
+                claim(&store, &expected, false);
+                assert_entry(
+                    &store,
+                    id,
+                    Some(*clock.lock().unwrap() + StdDuration::from_millis(90_000)),
+                    false,
+                );
+                assert!(restore(&store, &expected, false, OWNER, None));
+                assert_entry(&store, id, Some(total_deadline), false);
+                let current = indexes(&store);
+                assert_eq!(current.deadlines.len(), 1);
+                assert_eq!(current.expirations.len(), 1);
+                assert!(current.exhausted.is_empty());
+            }
+            claim(&store, &expected, false);
+            *clock.lock().unwrap() += IN_MEMORY_FINAL_TASK_HANDOFF_LEASE;
+            let recovered = store.get_task_snapshot(id).unwrap().unwrap();
+            assert_ne!(recovered.generation(), expected.generation());
+            assert_entry(&store, id, Some(total_deadline), false);
+            assert!(store.next_expired_execution_snapshot().unwrap().is_none());
+
+            claim(&store, &recovered, false);
+            store
+                .begin_handoff_dispatch_for_owner_if_current(id, recovered.generation(), OWNER)
+                .unwrap()
+                .unwrap();
+            store.request_cancellation(id).unwrap();
+            *clock.lock().unwrap() += IN_MEMORY_FINAL_TASK_HANDOFF_LEASE;
+            assert!(matches!(
+                store.get_task(id).unwrap().unwrap(),
+                FinalTask::Cancelled(_)
+            ));
+            assert_entry(&store, id, None, false);
+
+            let task = final_working_task_with_ttl("execution-reused-ttl", 1);
+            let reused_id = &task.base().task_id;
+            let expiring = store
+                .create_task_with_work(
+                    task.clone(),
+                    final_task_notification(&task),
+                    final_test_work_descriptor(),
+                )
+                .unwrap();
+            claim(&store, &expiring, false);
+            let old_deadline = *clock.lock().unwrap() + StdDuration::from_millis(90_000);
+            *clock.lock().unwrap() += StdDuration::from_millis(1);
+            assert!(store.get_task(reused_id).unwrap().is_none());
+            assert_entry(&store, reused_id, None, false);
+            let reused = insert(&store, reused_id.as_str());
+            let fresh_deadline = *clock.lock().unwrap() + StdDuration::from_millis(120_000);
+            assert_entry(&store, reused_id, Some(fresh_deadline), false);
+            *clock.lock().unwrap() = old_deadline;
+            assert!(store.next_expired_execution_snapshot().unwrap().is_none());
+            assert_eq!(indexes(&store).expirations.len(), 1);
+            *clock.lock().unwrap() = fresh_deadline;
+            expire(
+                &store,
+                &reused.task().base().task_id,
+                FINAL_TASK_TOTAL_DEADLINE_EXCEEDED,
+            );
+        }
     }
 
     #[derive(Default)]
