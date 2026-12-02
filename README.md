@@ -1513,6 +1513,53 @@ close procedure, including after probe failure. JSON uses the existing
 `fastmcp.cli.test/v1` schema and records timeout sources only when established
 locally; peer-supplied error metadata cannot impersonate local diagnostics.
 
+### Watch catalog and resource changes (current source tree, Unix)
+
+`fastmcp watch` streams modern tool, resource, and prompt catalog changes, plus
+updates for exact resource URIs. Select a stdio server with `--server`, an HTTP
+endpoint with `--http-url`, or an experimental WebSocket endpoint with
+`--websocket-url`. The command uses `modern-only` and emits each admitted
+acknowledgement and notification immediately.
+
+```bash
+cargo run -p fastmcp-cli -- watch \
+  --http-url https://mcp.example/mcp \
+  --tools --resources --prompts \
+  --resource 'file:///workspace/notes.md' \
+  --reconnect-attempts 3 --timeout 120 --max-events 100 --json
+```
+
+HTTP reconnection is explicitly enabled by `--reconnect-attempts` (1–8;
+the default is 0). A previously acknowledged stream may be reopened after an
+admitted transport interruption between events. Reconnection preserves the
+original endpoint, credentials, requested filters, timeout, and total event
+count. Each replacement uses a fresh request ID and must acknowledge its own
+filter before it can deliver notifications. The CLI emits an `observation-gap`
+record when continuity is lost and a `recovered` record only after the new
+acknowledgement. Both records state that a refresh is required: refresh the
+affected catalogs or resources because events during the gap may have been
+lost. No `Last-Event-ID` or event replay is used.
+
+Malformed or unowned records, partial SSE events, HTTP authorization failures,
+and server completion or cancellation do not trigger recovery. Reconnection
+attempts use bounded backoff under the original `--timeout`; neither a new
+stream nor an acknowledgement resets `--max-events`. JSON lines use
+`fastmcp.cli.watch/v1`, preserving admitted notification content. Successful
+completion ends with an `ended` record; timeout or failed recovery returns a
+nonzero exit status without claiming complete observation.
+
+Library callers can construct an `HttpSubscriptionWatch` with
+`HttpClient::watch_subscriptions_recovering` and a finite
+`HttpSubscriptionRecoveryPolicy`. Drive it through `next_event` on the same
+client and caller context. The watch retains its deadline and attempt budget,
+clears the client's cached results when an observation gap occurs, and allows
+ordinary client requests between event polls. `close` releases only the
+watch's response. Dropping an already-polled event future closes that watch;
+constructing a new one is an explicit new observation decision.
+
+The sealed `modern::HttpClient` facade exposes the same constructor. Drive its
+watch with `client.next_recovering_subscription_event(cx, &mut watch).await`.
+
 ### Caller-owned modern stdio workflows (current source tree, Unix)
 
 The modern stdio facade exposes asynchronous catalog traversal, ordinary

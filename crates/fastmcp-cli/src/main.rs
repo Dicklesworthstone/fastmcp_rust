@@ -1203,13 +1203,19 @@ struct WatchArguments {
     #[arg(long, default_value_t = 100,
         value_parser = clap::value_parser!(u64).range(1..=10_000))]
     max_events: u64,
+    /// Reopen an interrupted, acknowledged HTTP subscription at most this many
+    /// times. Each recovery emits an observation-gap record; missed events are
+    /// not replayed. Requires --http-url and shares the original --timeout.
+    #[arg(long, default_value_t = 0,
+        value_parser = clap::value_parser!(u32).range(0..=8))]
+    reconnect_attempts: u32,
     /// Total connection and observation budget in seconds; idle bounds may end sooner.
     /// Ordinary stdout pipes have a separate write bound of at most 250ms.
     /// Bounded subprocess or socket cleanup may finish after this deadline.
     #[arg(long, default_value_t = 30,
         value_parser = clap::value_parser!(u64).range(1..=900))]
     timeout: u64,
-    /// Emit acknowledged, notification, and ended records as JSON lines.
+    /// Emit acknowledgement, notification, recovery, and ended JSON lines.
     /// Admitted notification content is unredacted in this mode.
     #[arg(long)]
     json: bool,
@@ -1234,6 +1240,11 @@ impl WatchArguments {
         if self.server.is_some() && self.bearer_token_file.is_some() {
             return Err(fastmcp_core::McpError::invalid_params(
                 "--bearer-token-file requires HTTPS or WSS",
+            ));
+        }
+        if self.reconnect_attempts > 8 || (self.reconnect_attempts > 0 && self.http_url.is_none()) {
+            return Err(fastmcp_core::McpError::invalid_params(
+                "--reconnect-attempts requires --http-url and a value between 0 and 8",
             ));
         }
         if !(1..=10_000).contains(&self.max_events) || !(1..=900).contains(&self.timeout) {
@@ -8161,9 +8172,7 @@ fn watch_signal_error(signal: Option<()>) -> fastmcp_core::McpError {
 }
 
 fn watch_timeout_error() -> fastmcp_core::McpError {
-    fastmcp_core::McpError::internal_error(
-        "watch reached --timeout; no reconnection was attempted",
-    )
+    fastmcp_core::McpError::internal_error("watch reached --timeout; observation is incomplete")
 }
 
 fn watch_remaining(cx: &Cx, budget: OperationBudget) -> McpResult<std::time::Duration> {
@@ -8187,6 +8196,7 @@ struct WatchOutput {
     maximum_events: u64,
     events: u64,
     acknowledged: bool,
+    recovering: bool,
 }
 
 impl WatchOutput {
@@ -8196,6 +8206,7 @@ impl WatchOutput {
             maximum_events: watch.max_events,
             events: 0,
             acknowledged: false,
+            recovering: false,
         }
     }
 
@@ -8225,9 +8236,9 @@ impl WatchOutput {
                 self.acknowledged = true;
             }
             StdioSubscriptionEvent::Notification(notification) => {
-                if !self.acknowledged {
+                if !self.acknowledged || self.recovering {
                     return Err(fastmcp_core::McpError::invalid_request(
-                        "watch received a notification before acknowledgement",
+                        "watch received a notification without an active acknowledgement",
                     ));
                 }
                 // Core watch never subscribes to progress, logs, reverse
@@ -8268,6 +8279,62 @@ impl WatchOutput {
         }
         watch_remaining(cx, budget)?;
         Ok(None)
+    }
+
+    fn observation_gap(
+        &mut self,
+        cx: &Cx,
+        budget: OperationBudget,
+        previous_request_id: &fastmcp_protocol::RequestId,
+        reconnection_attempt: usize,
+    ) -> McpResult<()> {
+        if !self.acknowledged || self.recovering {
+            return Err(fastmcp_core::McpError::invalid_request(
+                "watch recovery did not follow an acknowledged stream",
+            ));
+        }
+        write_watch_record(
+            self.json,
+            "observation-gap",
+            &serde_json::json!({
+                "previousRequestId": previous_request_id,
+                "reconnectionAttempt": reconnection_attempt,
+                "resyncRequired": true,
+            }),
+            watch_remaining(cx, budget)?,
+        )?;
+        self.recovering = true;
+        Ok(())
+    }
+
+    fn recovered(
+        &mut self,
+        cx: &Cx,
+        budget: OperationBudget,
+        previous_request_id: &fastmcp_protocol::RequestId,
+        request_id: &fastmcp_protocol::RequestId,
+        reconnection_attempt: usize,
+        accepted_filter: &fastmcp_protocol::SubscriptionFilter,
+    ) -> McpResult<()> {
+        if !self.recovering {
+            return Err(fastmcp_core::McpError::invalid_request(
+                "watch received recovery without an observation gap",
+            ));
+        }
+        write_watch_record(
+            self.json,
+            "recovered",
+            &serde_json::json!({
+                "previousRequestId": previous_request_id,
+                "requestId": request_id,
+                "reconnectionAttempt": reconnection_attempt,
+                "notifications": accepted_filter,
+                "resyncRequired": true,
+            }),
+            watch_remaining(cx, budget)?,
+        )?;
+        self.recovering = false;
+        Ok(())
     }
 
     /// Emit the local summary only after successful transport cleanup. This
@@ -8465,9 +8532,6 @@ async fn http_watch(
     control: &mut WatchControl,
     output: &mut WatchOutput,
 ) -> McpResult<WatchEnd> {
-    use fastmcp_client::ModernHttpSubscriptionListenEvent;
-    use fastmcp_client::StdioSubscriptionEvent;
-
     let plan = http_inspect_protocol_plan(
         watch.http_url.as_deref(),
         None,
@@ -8491,6 +8555,9 @@ async fn http_watch(
         4096,
     )
     .ok_or_else(|| fastmcp_core::McpError::internal_error("invalid watch SSE limits"))?;
+    if watch.reconnect_attempts > 0 {
+        return http_watch_recovering(cx, watch, &mut client, filter, limits, control, output).await;
+    }
     let mut listener = control
         .wait(cx, async {
             client.open_subscriptions_listener(cx, filter, limits).await.map_err(|_| {
@@ -8509,34 +8576,7 @@ async fn http_watch(
                     })
                 })
                 .await?;
-            let event = match event {
-                Some(ModernHttpSubscriptionListenEvent::Acknowledged { accepted_filter }) => {
-                    StdioSubscriptionEvent::Acknowledged(accepted_filter)
-                }
-                Some(ModernHttpSubscriptionListenEvent::Notification(notification)) => {
-                    StdioSubscriptionEvent::Notification(notification)
-                }
-                Some(ModernHttpSubscriptionListenEvent::Terminal { .. }) => {
-                    StdioSubscriptionEvent::Terminal
-                }
-                Some(ModernHttpSubscriptionListenEvent::Cancelled { .. }) => {
-                    return Err(fastmcp_core::McpError::new(
-                        fastmcp_core::McpErrorCode::RequestCancelled,
-                        "watch subscription was cancelled by the server; start a new watch to resume",
-                    ));
-                }
-                #[cfg(feature = "tasks")]
-                Some(ModernHttpSubscriptionListenEvent::TaskNotification(_)) => {
-                    return Err(fastmcp_core::McpError::invalid_request(
-                        "watch received an unrequested Tasks notification",
-                    ));
-                }
-                None => {
-                    return Err(fastmcp_core::McpError::invalid_request(
-                        "watch HTTP stream ended without an admitted terminal signal",
-                    ));
-                }
-            };
+            let event = http_watch_event(event)?;
             if let Some(end) = output.observe(cx, control.budget, event)? {
                 return Ok(end);
             }
@@ -8546,6 +8586,121 @@ async fn http_watch(
     // This listener owns only its SSE POST body. Closing it is immediate and
     // neither sends a second request nor waits for a silent upstream.
     listener.cancel();
+    acquisition
+}
+
+fn http_watch_event(
+    event: Option<fastmcp_client::ModernHttpSubscriptionListenEvent>,
+) -> McpResult<fastmcp_client::StdioSubscriptionEvent> {
+    use fastmcp_client::{ModernHttpSubscriptionListenEvent, StdioSubscriptionEvent};
+    match event {
+        Some(ModernHttpSubscriptionListenEvent::Acknowledged { accepted_filter }) => {
+            Ok(StdioSubscriptionEvent::Acknowledged(accepted_filter))
+        }
+        Some(ModernHttpSubscriptionListenEvent::Notification(notification)) => {
+            Ok(StdioSubscriptionEvent::Notification(notification))
+        }
+        Some(ModernHttpSubscriptionListenEvent::Terminal { .. }) => Ok(StdioSubscriptionEvent::Terminal),
+        Some(ModernHttpSubscriptionListenEvent::Cancelled { .. }) => {
+            Err(fastmcp_core::McpError::new(
+                fastmcp_core::McpErrorCode::RequestCancelled,
+                "watch subscription was cancelled by the server; start a new watch to resume",
+            ))
+        }
+        #[cfg(feature = "tasks")]
+        Some(ModernHttpSubscriptionListenEvent::TaskNotification(_)) => {
+            Err(fastmcp_core::McpError::invalid_request(
+                "watch received an unrequested Tasks notification",
+            ))
+        }
+        None => Err(fastmcp_core::McpError::invalid_request(
+            "watch HTTP stream ended without an admitted terminal signal",
+        )),
+    }
+}
+
+async fn http_watch_recovering(
+    cx: &Cx,
+    watch: &WatchArguments,
+    client: &mut fastmcp_client::HttpClient,
+    filter: fastmcp_protocol::SubscriptionFilter,
+    limits: fastmcp_client::sse::SseLimits,
+    control: &mut WatchControl,
+    output: &mut WatchOutput,
+) -> McpResult<WatchEnd> {
+    use fastmcp_client::{
+        HttpSubscriptionRecoveryError, HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatchEvent,
+    };
+    use std::time::Duration;
+
+    let policy = HttpSubscriptionRecoveryPolicy::new(
+        watch.reconnect_attempts as usize,
+        watch_remaining(cx, control.budget)?,
+        Duration::from_millis(100),
+        Duration::from_secs(1),
+    )
+    .map_err(|_| fastmcp_core::McpError::invalid_params("invalid watch HTTP recovery limits"))?;
+    let mut subscription = client
+        .watch_subscriptions_recovering(cx, filter, limits, policy)
+        .map_err(|_| {
+            fastmcp_core::McpError::invalid_request("could not prepare HTTP watch recovery")
+        })?;
+    let acquisition = async {
+        loop {
+            let budget = control.budget;
+            let event = control
+                .wait(cx, async {
+                    let event = subscription.next_event(cx, client).await;
+                    watch_remaining(cx, budget)?;
+                    event.map_err(|error| match error {
+                        HttpSubscriptionRecoveryError::DeadlineExpired => watch_timeout_error(),
+                        HttpSubscriptionRecoveryError::CallerCancelled => {
+                            fastmcp_core::McpError::request_cancelled()
+                        }
+                        _ => fastmcp_core::McpError::invalid_request(
+                            "watch HTTP recovery stopped; observation is incomplete",
+                        ),
+                    })
+                })
+                .await?;
+            match event {
+                Some(HttpSubscriptionWatchEvent::Stream { event, .. }) => {
+                    if let Some(end) = output.observe(cx, budget, http_watch_event(Some(event))?)? {
+                        return Ok(end);
+                    }
+                }
+                Some(HttpSubscriptionWatchEvent::ObservationGap {
+                    previous_request_id,
+                    reconnection_attempt,
+                }) => {
+                    output.observation_gap(cx, budget, &previous_request_id, reconnection_attempt)?;
+                }
+                Some(HttpSubscriptionWatchEvent::Recovered {
+                    previous_request_id,
+                    request_id,
+                    reconnection_attempt,
+                    accepted_filter,
+                }) => {
+                    output.recovered(
+                        cx,
+                        budget,
+                        &previous_request_id,
+                        &request_id,
+                        reconnection_attempt,
+                        &accepted_filter,
+                    )?;
+                }
+                None => {
+                    return Err(fastmcp_core::McpError::invalid_request(
+                        "watch HTTP recovery ended without an admitted terminal signal",
+                    ));
+                }
+            }
+        }
+    }
+    .await;
+    // Explicit close and drop settle this watch's current response only.
+    subscription.close();
     acquisition
 }
 

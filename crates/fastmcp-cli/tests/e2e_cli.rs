@@ -6680,7 +6680,7 @@ mod core_watch {
     // The command must stop the actual subscription, rather than wait for EOF,
     // manufacture completion, or reconnect to make progress.
     const PEER: &str = r#"
-import http.server, json, os, pathlib, socket, sys
+import http.server, json, os, pathlib, socket, sys, time
 mode, log_path, transport, ready_path, resource_uri = sys.argv[1:]
 subscription_key = 'io.modelcontextprotocol/subscriptionId'
 canary = 'watch-peer-secret-\x1b[31m\nnext-line'
@@ -6700,7 +6700,7 @@ def discovery(request):
         '_meta': {'io.modelcontextprotocol/serverInfo': {
             'name': 'watch-peer', 'version': '1'}}}}
 
-def stream(request):
+def stream(request, attempt=1):
     request_id = request['id']
     accepted = request['params']['notifications']
     if mode in ['narrowed', 'wrong_filter']:
@@ -6708,7 +6708,8 @@ def stream(request):
     elif mode == 'widened':
         accepted = dict(accepted)
         accepted['resourceSubscriptions'] = [resource_uri + '-foreign']
-    owner = request_id + 100 if mode == 'foreign_ack' else request_id
+    wrong_ack = mode == 'foreign_ack' or (mode == 'recovery_wrong_ack' and attempt > 1)
+    owner = request_id + 100 if wrong_ack else request_id
     acknowledgement = {'jsonrpc': '2.0',
         'method': 'notifications/subscriptions/acknowledged',
         'params': {'notifications': accepted, '_meta': {subscription_key: owner}}}
@@ -6721,6 +6722,14 @@ def stream(request):
     if mode == 'before_ack':
         return [tool]
     frames = [acknowledgement]
+    if mode.startswith('recovery_'):
+        if attempt == 1:
+            return frames + [tool]
+        if mode == 'recovery_no_ack':
+            return []
+        if mode in ['recovery_wrong_ack', 'recovery_silent']:
+            return frames
+        return frames + [event('notifications/resources/updated', resource_uri)]
     if mode in ['silent', 'disconnect', 'widened']:
         return frames
     if mode == 'wrong_filter':
@@ -6763,7 +6772,8 @@ else:
             pass
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-            log({'kind': 'request', 'request': request})
+            log({'kind': 'request', 'request': request,
+                 'last_event_id': self.headers.get('Last-Event-ID')})
             if request['method'] == 'server/discover':
                 body = json.dumps(discovery(request)).encode()
                 self.send_response(200)
@@ -6774,27 +6784,40 @@ else:
                 self.wfile.flush()
                 return
             assert request['method'] == 'subscriptions/listen'
+            self.server.listen_count += 1
+            attempt = self.server.listen_count
+            if mode == 'recovery_denied' and attempt > 1:
+                self.send_response(403)
+                self.send_header('Content-Length', '0')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                self.close_connection = True
+                log({'kind': 'closed', 'request_id': request['id']})
+                return
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Transfer-Encoding', 'chunked')
             self.end_headers()
             try:
-                for frame in stream(request):
+                for frame in stream(request, attempt):
                     body = ('event: message\ndata: ' + json.dumps(frame) + '\n\n').encode()
                     self.wfile.write(('%X\r\n' % len(body)).encode() + body + b'\r\n')
                     self.wfile.flush()
-                if mode in ['complete', 'narrowed', 'disconnect']:
+                if mode in ['complete', 'narrowed', 'disconnect', 'recovery_no_ack'] or (mode.startswith('recovery_') and attempt == 1):
+                    if mode == 'recovery_silent':
+                        time.sleep(1.4)
                     self.wfile.write(b'0\r\n\r\n')
                     self.wfile.flush()
                 else:
                     self.connection.settimeout(8)
                     assert self.connection.recv(1) == b'', 'watch opened another request on the stream'
-                log({'kind': 'closed'})
+                log({'kind': 'closed', 'request_id': request['id']})
             except (BrokenPipeError, ConnectionResetError):
-                log({'kind': 'closed'})
+                log({'kind': 'closed', 'request_id': request['id']})
             finally:
                 self.close_connection = True
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.listen_count = 0
     pathlib.Path(ready_path).write_text('http://127.0.0.1:%d/mcp' % server.server_port)
     server.serve_forever()
 "#;
@@ -6903,10 +6926,27 @@ else:
 
         fn assert_closed(&self) {
             let started = Instant::now();
-            while !self.records().iter().any(|record| record["kind"] == "closed") {
+            loop {
+                let records = self.records();
+                let closed = if self.endpoint.is_some() {
+                    let subscriptions = records.iter().filter(|record| {
+                        record["request"]["method"] == "subscriptions/listen"
+                    }).collect::<Vec<_>>();
+                    !subscriptions.is_empty() && subscriptions.iter().all(|subscription| {
+                        records.iter().any(|record| {
+                            record["kind"] == "closed"
+                                && record["request_id"] == subscription["request"]["id"]
+                        })
+                    })
+                } else {
+                    records.iter().any(|record| record["kind"] == "closed")
+                };
+                if closed {
+                    break;
+                }
                 assert!(
                     started.elapsed() < Duration::from_secs(3),
-                    "owned subscription did not observe cancellation or connection close",
+                    "an owned subscription did not observe cancellation or connection close",
                 );
                 std::thread::sleep(PROCESS_POLL_INTERVAL);
             }
@@ -6954,6 +6994,34 @@ else:
     fn output(peer: &Peer, max_events: u64, timeout: u64, json: bool) -> Output {
         run_with_deadline(peer.command(max_events, timeout, json), Duration::from_secs(12))
             .unwrap_or_else(|error| panic!("watch exceeded its outer test deadline: {error:?}"))
+    }
+
+    fn reconnecting_output(peer: &Peer, attempts: u32, max_events: u64, timeout: u64) -> Output {
+        let mut command = peer.command(max_events, timeout, true);
+        command.arg("--reconnect-attempts").arg(attempts.to_string());
+        run_with_deadline(command, Duration::from_secs(12))
+            .unwrap_or_else(|error| panic!("recovering watch exceeded its outer deadline: {error:?}"))
+    }
+
+    fn subscriptions(peer: &Peer, expected: usize) -> Vec<Value> {
+        let requests = peer.requests();
+        assert_eq!(
+            requests.iter().filter(|request| request["method"] == "server/discover").count(),
+            1,
+            "recovery must preserve the already negotiated connection",
+        );
+        let subscriptions = requests.into_iter()
+            .filter(|request| request["method"] == "subscriptions/listen")
+            .collect::<Vec<_>>();
+        assert_eq!(subscriptions.len(), expected, "exact bounded listen attempt count");
+        for (index, request) in subscriptions.iter().enumerate() {
+            assert_eq!(request["params"], subscriptions[0]["params"], "original filters and metadata stay bound");
+            assert!(subscriptions[..index].iter().all(|previous| previous["id"] != request["id"]),
+                "each replacement must have a fresh request ID");
+        }
+        assert!(peer.records().iter().filter(|record| record["kind"] == "request")
+            .all(|record| record["last_event_id"].is_null()), "modern recovery must not request SSE replay");
+        subscriptions
     }
 
     fn records(output: &Output) -> Vec<Value> {
@@ -7030,6 +7098,83 @@ else:
             peer.assert_closed();
             peer.assert_one_subscription();
         }
+    }
+
+    #[test]
+    fn cli_core_watch_http_recovers_with_visible_gap_and_cumulative_event_limit() {
+        let peer = Peer::start("recovery_success", true);
+        let output = reconnecting_output(&peer, 2, 2, 5);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        let records = records(&output);
+        assert_eq!(records.iter().map(|record| record["event"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["acknowledged", "notification", "observation-gap", "recovered", "notification", "ended"]);
+        let subscriptions = subscriptions(&peer, 2);
+        assert_eq!(records[2]["data"]["previousRequestId"], subscriptions[0]["id"]);
+        assert_eq!(records[2]["data"]["reconnectionAttempt"], 1);
+        assert_eq!(records[3]["data"]["previousRequestId"], subscriptions[0]["id"]);
+        assert_eq!(records[3]["data"]["requestId"], subscriptions[1]["id"]);
+        assert_eq!(records[3]["data"]["reconnectionAttempt"], 1);
+        assert_eq!(records[3]["data"]["notifications"], subscriptions[1]["params"]["notifications"]);
+        assert_eq!(records[3]["data"]["resyncRequired"], true);
+        assert_eq!(records[4]["data"]["params"]["uri"], peer.uri);
+        assert_eq!(records[5]["data"], json!({"reason": "max_events", "events": 2}));
+        peer.assert_closed();
+    }
+
+    #[test]
+    fn cli_core_watch_http_recovery_is_explicit_and_does_not_reopen_completed_streams() {
+        let interrupted = Peer::start("recovery_success", true);
+        let output = output(&interrupted, 2, 5, true);
+        assert!(!output.status.success());
+        assert_eq!(records(&output).iter().map(|record| record["event"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["acknowledged", "notification"]);
+        subscriptions(&interrupted, 1);
+        interrupted.assert_closed();
+
+        let completed = Peer::start("complete", true);
+        let output = reconnecting_output(&completed, 2, 10, 5);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        assert!(records(&output).iter().all(|record| !matches!(record["event"].as_str(), Some("observation-gap" | "recovered"))));
+        subscriptions(&completed, 1);
+        completed.assert_closed();
+    }
+
+    #[test]
+    fn cli_core_watch_http_recovery_never_retries_invalid_records_or_authorization_denials() {
+        for mode in ["foreign_ack", "widened", "before_ack", "wrong_filter", "wrong_resource",
+            "recovery_wrong_ack", "recovery_no_ack", "recovery_denied"] {
+            let peer = Peer::start(mode, true);
+            let output = reconnecting_output(&peer, 3, 10, 5);
+            assert!(!output.status.success(), "{mode} must stop the watch");
+            let records = records(&output);
+            assert!(records.iter().all(|record| !matches!(record["event"].as_str(), Some("recovered" | "ended"))),
+                "{mode} must not claim recovery or complete observation");
+            subscriptions(&peer, if mode.starts_with("recovery_") { 2 } else { 1 });
+            assert!(!stderr_str(&output).contains("watch-peer-secret"));
+            peer.assert_closed();
+        }
+    }
+
+    #[test]
+    fn cli_core_watch_http_recovery_exhaustion_and_original_timeout_are_terminal() {
+        let disconnected = Peer::start("disconnect", true);
+        let output = reconnecting_output(&disconnected, 2, 10, 5);
+        assert!(!output.status.success());
+        assert_eq!(records(&output).iter().filter(|record| record["event"] == "recovered").count(), 2);
+        assert!(records(&output).iter().all(|record| record["event"] != "ended"));
+        subscriptions(&disconnected, 3);
+        disconnected.assert_closed();
+
+        let silent = Peer::start("recovery_silent", true);
+        let started = Instant::now();
+        let output = reconnecting_output(&silent, 8, 10, 2);
+        assert!(!output.status.success());
+        assert!(started.elapsed() < Duration::from_secs(3),
+            "recovery must retain the original deadline after a delayed interruption");
+        assert!(records(&output).iter().all(|record| record["event"] != "ended"));
+        assert!(stderr_str(&output).contains("--timeout"), "{}", stderr_str(&output));
+        subscriptions(&silent, 2);
+        silent.assert_closed();
     }
 
     #[test]
@@ -7147,6 +7292,7 @@ else:
             vec!["--resource", "relative/path"],
             vec!["--tools", "--max-events", "0"],
             vec!["--tools", "--timeout", "0"],
+            vec!["--tools", "--reconnect-attempts", "9"],
         ] {
             let mut command = Command::new(get_binary_path());
             command.arg("watch")
@@ -7165,6 +7311,18 @@ else:
             assert!(!output.status.success());
             assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         }
+
+        let mut command = Command::new(get_binary_path());
+        command.arg("watch")
+            .args(["--tools", "--reconnect-attempts", "1", "--server", "/bin/sh",
+                "--server-arg=-c", "--server-arg"])
+            .arg("printf spawned > \"$1\"")
+            .args(["--server-arg=watch", "--server-arg"])
+            .arg(&marker);
+        let output = run_with_deadline(command, Duration::from_secs(5)).unwrap();
+        assert!(!output.status.success());
+        assert!(stderr_str(&output).contains("--http-url"));
+        assert!(!marker.exists(), "HTTP recovery must be refused before spawning stdio");
     }
 }
 
