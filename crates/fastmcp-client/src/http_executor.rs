@@ -138,36 +138,138 @@ fn is_modern_http_final_server_notification(request: &JsonRpcRequest) -> bool {
 pub(crate) enum ModernHttpRequestScopedNotification {
     Server(ServerNotification),
     Progress(FinalProgressNotificationParams),
-    Ignored,
 }
 
 /// Receives each strictly admitted notification before the owning response
 /// can fail or be dropped. The high-level client uses this to retain events
 /// and invalidate caches independently of terminal-response success.
 pub(crate) type ModernHttpNotificationObserver<'a> =
-    &'a mut (dyn FnMut(ModernHttpRequestScopedNotification) + Send + 'a);
+    &'a mut (dyn FnMut(ModernHttpRequestScopedNotification) -> McpResult<()> + Send + 'a);
+
+/// Admission belongs to the exact POST, including when a convenience caller
+/// collects its SSE body instead of using an owned execution handle. Keep this
+/// separate from receipt-time idle accounting: queued progress may already have
+/// reset the deadline before the caller delivers its first notification.
+#[derive(Default)]
+struct ModernHttpNotificationPolicy {
+    progress_marker: Option<fastmcp_protocol::ProgressMarker>,
+    last_progress: Option<fastmcp_protocol::common_types::ExactNonNegativeJsonNumber>,
+    log_level: Option<LoggingLevel>,
+}
+
+impl ModernHttpNotificationPolicy {
+    fn from_request(request: &ModernHttpRequest) -> Self {
+        #[derive(Default, serde::Deserialize)]
+        struct RawNotificationMetadata {
+            #[serde(rename = "progressToken")]
+            progress_marker: Option<Box<serde_json::value::RawValue>>,
+            #[serde(rename = "io.modelcontextprotocol/logLevel")]
+            log_level: Option<Box<serde_json::value::RawValue>>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct RawRequestParams {
+            #[serde(rename = "_meta")]
+            metadata: Option<RawNotificationMetadata>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct RawRequest {
+            params: Option<RawRequestParams>,
+        }
+
+        // Value reparsing respells numeric tokens such as 1e0 as 1e+0.
+        // Correlation must compare the peer's exact echo with the token that
+        // was actually sent, including exponent spelling and signed zero.
+        let metadata = serde_json::from_slice::<RawRequest>(request.body())
+            .ok()
+            .and_then(|request| request.params)
+            .and_then(|params| params.metadata)
+            .unwrap_or_default();
+        Self {
+            progress_marker: metadata
+                .progress_marker
+                .as_deref()
+                .and_then(|value| serde_json::from_str(value.get()).ok()),
+            last_progress: None,
+            log_level: metadata
+                .log_level
+                .as_deref()
+                .and_then(|value| serde_json::from_str(value.get()).ok()),
+        }
+    }
+
+    fn admit(
+        &mut self,
+        request: &JsonRpcRequest,
+        notification: &ServerNotification,
+    ) -> Result<(), FinalNotificationError> {
+        let invalid = || FinalNotificationError::InvalidParams {
+            method: notification.method(),
+        };
+        if request
+            .params
+            .as_ref()
+            .and_then(|params| params.get("_meta"))
+            .is_some_and(|meta| meta.get(FINAL_SUBSCRIPTION_ID_META_KEY).is_some())
+        {
+            // A different subscriptions/listen POST owns these records. Never
+            // disclose them or mutate this client's cache from an ordinary body.
+            return Err(invalid());
+        }
+        match notification {
+            ServerNotification::Progress(progress) => {
+                if self.progress_marker.as_ref() != Some(&progress.progress_token)
+                    || self
+                        .last_progress
+                        .as_ref()
+                        .is_some_and(|last| progress.progress.cmp(last).is_le())
+                {
+                    return Err(invalid());
+                }
+                self.last_progress = Some(progress.progress.clone());
+            }
+            ServerNotification::Message(message) => {
+                let rank = |level| match level {
+                    LoggingLevel::Debug => 1,
+                    LoggingLevel::Info => 2,
+                    LoggingLevel::Notice => 3,
+                    LoggingLevel::Warning => 4,
+                    LoggingLevel::Error => 5,
+                    LoggingLevel::Critical => 6,
+                    LoggingLevel::Alert => 7,
+                    LoggingLevel::Emergency => 8,
+                };
+                if self
+                    .log_level
+                    .is_none_or(|minimum| rank(message.level) < rank(minimum))
+                {
+                    return Err(invalid());
+                }
+            }
+            ServerNotification::SubscriptionsAcknowledged(_) => return Err(invalid()),
+            _ => {}
+        }
+        Ok(())
+    }
+}
 
 fn classify_modern_http_request_scoped_notification(
     request: &JsonRpcRequest,
     frame: &[u8],
-) -> Result<ModernHttpRequestScopedNotification, FinalNotificationError> {
+) -> Result<Option<ServerNotification>, FinalNotificationError> {
     if !is_modern_http_final_server_notification(request) {
-        return Ok(ModernHttpRequestScopedNotification::Ignored);
+        return Ok(None);
     }
     if request.method == "notifications/cancelled" {
-        return Ok(ModernHttpRequestScopedNotification::Ignored);
+        return Ok(None);
     }
     let raw_params = raw_final_notification_params(request, frame)?;
     let notification = match raw_params.as_deref() {
         Some(raw_params) => ServerNotification::decode_with_raw_params(request, raw_params),
         None => ServerNotification::decode(request),
     }?;
-    Ok(match notification {
-        ServerNotification::Progress(progress) => {
-            ModernHttpRequestScopedNotification::Progress(progress)
-        }
-        notification => ModernHttpRequestScopedNotification::Server(notification),
-    })
+    Ok(Some(notification))
 }
 
 fn raw_final_notification_params(
@@ -1184,6 +1286,7 @@ pub struct ModernHttpResponseStream {
     response: Box<ModernHttpNativeResponse>,
     diagnostic_credential: Option<Arc<crate::http_auth::BoundBearerCredential>>,
     response_head_admitted: Arc<AtomicBool>,
+    notification_policy: ModernHttpNotificationPolicy,
 }
 
 impl fmt::Debug for ModernHttpResponseStream {
@@ -1230,6 +1333,7 @@ impl ModernHttpResponseStream {
             response: Some(self.response),
             diagnostic_credential: self.diagnostic_credential,
             response_head_admitted: self.response_head_admitted,
+            notification_policy: self.notification_policy,
             parser: Some(BoundedSseParser::new(limits)),
             pending_events: VecDeque::new(),
             pending_event_bytes: 0,
@@ -3282,6 +3386,10 @@ impl ModernHttpExtensionListener {
                 }
                 let notification =
                     decode_final_http_server_notification(&request, event.as_bytes())?;
+                self.stream
+                    .notification_policy
+                    .admit(&request, &notification)
+                    .map_err(ModernHttpFinalCoreListenError::NotificationAdmission)?;
                 Ok(Some(match notification {
                     ServerNotification::Progress(progress) => {
                         ModernHttpOwnedEvent::Progress(progress)
@@ -3448,6 +3556,9 @@ impl ModernHttpFinalCoreListener {
                         Ok(notification) => notification,
                         Err(error) => return self.fail(error),
                     };
+                if let Err(error) = self.stream.notification_policy.admit(&request, &notification) {
+                    return self.fail(ModernHttpFinalCoreListenError::NotificationAdmission(error));
+                }
                 match notification {
                     ServerNotification::Progress(progress) => {
                         Ok(Some(ModernHttpFinalCoreEvent::Progress(progress)))
@@ -3780,6 +3891,7 @@ pub struct ModernHttpSseResponseStream {
     response: Option<Box<ModernHttpNativeResponse>>,
     diagnostic_credential: Option<Arc<crate::http_auth::BoundBearerCredential>>,
     response_head_admitted: Arc<AtomicBool>,
+    notification_policy: ModernHttpNotificationPolicy,
     parser: Option<BoundedSseParser>,
     pending_events: VecDeque<String>,
     pending_event_bytes: usize,
@@ -3841,6 +3953,7 @@ impl ModernHttpSseResponseStream {
             response: None,
             diagnostic_credential: None,
             response_head_admitted: Arc::new(AtomicBool::new(true)),
+            notification_policy: ModernHttpNotificationPolicy::default(),
             parser: None,
             pending_events: VecDeque::new(),
             pending_event_bytes: 0,
@@ -3881,7 +3994,7 @@ impl ModernHttpSseResponseStream {
         if let Ok(JsonRpcMessage::Request(request)) =
             decode_strict_jsonrpc_message(event.as_bytes(), event.len())
             && request.is_notification()
-            && let Ok(ModernHttpRequestScopedNotification::Progress(progress)) =
+            && let Ok(Some(ServerNotification::Progress(progress))) =
                 classify_modern_http_request_scoped_notification(&request, event.as_bytes())
         {
             self.observe_progress(&progress)?;
@@ -5097,10 +5210,8 @@ impl ModernHttpExecutor {
         let committed_at = Arc::new(OnceLock::new());
         let request_bytes_sent = Arc::new(AtomicBool::new(false));
         let response_head_admitted = Arc::new(AtomicBool::new(false));
-        let progress_marker = serde_json::from_slice::<serde_json::Value>(request.body())
-            .ok()
-            .and_then(|body| body.pointer("/params/_meta/progressToken").cloned())
-            .and_then(|marker| serde_json::from_value(marker).ok());
+        let notification_policy = ModernHttpNotificationPolicy::from_request(request);
+        let progress_marker = notification_policy.progress_marker.clone();
         let mut deadline = HttpResponseDeadline {
             cx: cx.clone(),
             committed_at: Arc::clone(&committed_at),
@@ -5207,6 +5318,7 @@ impl ModernHttpExecutor {
             }),
             diagnostic_credential,
             response_head_admitted,
+            notification_policy,
         })
     }
 }
@@ -6502,6 +6614,9 @@ pub enum ClientHttpConnectionError {
     /// A convenience request received a JSON-RPC request rather than its
     /// correlated response.
     UnexpectedResponseMessage { request_id: RequestId },
+    /// A request-owned notification was rejected before it could be retained.
+    /// The owning response closes; already admitted events remain drainable.
+    ModernNotificationRetention(McpError),
     /// A modern convenience response did not retain the caller's request ID.
     ResponseIdMismatch {
         expected: RequestId,
@@ -6629,6 +6744,7 @@ impl fmt::Display for ClientHttpConnectionError {
                 formatter,
                 "HTTP response ID {actual:?} did not match request {expected:?}"
             ),
+            Self::ModernNotificationRetention(error) => error.fmt(formatter),
             Self::ModernNotificationUnexpectedStatus { status } => write!(
                 formatter,
                 "modern HTTP notification acknowledgement used unexpected status {status}"
@@ -6702,6 +6818,7 @@ impl std::error::Error for ClientHttpConnectionError {
                 Some(error)
             }
             Self::FinalExtensionAdmission(error) => Some(error),
+            Self::ModernNotificationRetention(error) => Some(error),
             Self::ResponseAdmission(error) => Some(error),
             Self::SubscriptionsListen(error) => Some(error),
             Self::FinalCoreListen(error) => Some(error),
@@ -7978,11 +8095,26 @@ impl ClientHttpConnection {
                             request_id: request_id.clone(),
                         }
                     })?;
-                    if matches!(notification, ModernHttpRequestScopedNotification::Ignored) {
+                    let Some(notification) = notification else {
                         continue;
-                    }
+                    };
+                    stream
+                        .notification_policy
+                        .admit(&request, &notification)
+                        .map_err(|error| {
+                            ClientHttpConnectionError::FinalCoreListen(
+                                ModernHttpFinalCoreListenError::NotificationAdmission(error),
+                            )
+                        })?;
+                    let notification = match notification {
+                        ServerNotification::Progress(progress) => {
+                            ModernHttpRequestScopedNotification::Progress(progress)
+                        }
+                        notification => ModernHttpRequestScopedNotification::Server(notification),
+                    };
                     if let Some(observer) = observer.as_mut() {
-                        observer(notification);
+                        observer(notification)
+                            .map_err(ClientHttpConnectionError::ModernNotificationRetention)?;
                         continue;
                     }
                     match notification {
@@ -7992,7 +8124,6 @@ impl ClientHttpConnection {
                         ModernHttpRequestScopedNotification::Progress(progress) => {
                             progress_notifications.push(progress);
                         }
-                        ModernHttpRequestScopedNotification::Ignored => {}
                     }
                 }
                 JsonRpcMessage::Request(_server_request) => {
@@ -9922,11 +10053,7 @@ impl ModernHttpClient {
         let core_request =
             CoreRequest::decode(ProtocolEra::Modern2026, method, wire.params.as_ref())
                 .map_err(ModernHttpFinalCoreListenError::TerminalResult)?;
-        let progress_marker = wire
-            .params
-            .as_ref()
-            .and_then(|params| params.pointer("/_meta/progressToken"))
-            .and_then(|marker| serde_json::from_value(marker.clone()).ok());
+        let progress_marker = ModernHttpNotificationPolicy::from_request(&request).progress_marker;
         let executor = self.executor.clone().with_timeout_policy(effective_policy);
         let owner_cx = cx.clone();
         let expected_id = request_id.clone();
@@ -10015,14 +10142,10 @@ impl ModernHttpClient {
         let request = self
             .build_admitted_final_extension_request(cx, method, parameters, request_id.clone())
             .map_err(ModernHttpFinalCoreListenError::Request)?;
-        let wire: JsonRpcRequest = serde_json::from_slice(&request.body).map_err(|_| {
+        let _: JsonRpcRequest = serde_json::from_slice(&request.body).map_err(|_| {
             ModernHttpFinalCoreListenError::Request(ModernHttpClientError::RequestEncodingFailed)
         })?;
-        let progress_marker = wire
-            .params
-            .as_ref()
-            .and_then(|params| params.pointer("/_meta/progressToken"))
-            .and_then(|marker| serde_json::from_value(marker.clone()).ok());
+        let progress_marker = ModernHttpNotificationPolicy::from_request(&request).progress_marker;
         let executor = self.executor.clone().with_timeout_policy(effective_policy);
         let owner_cx = cx.clone();
         let expected_id = request_id.clone();
@@ -15277,6 +15400,70 @@ mod tests {
     use crate::{
         CanonicalHttpUrl, ClientBuilder, ClientProtocolPlan, ProtocolPolicy, ReverseRequestHandlers,
     };
+
+    #[test]
+    fn modern_http_notification_policy_preserves_exact_outgoing_numeric_tokens() {
+        for (token, other_spelling) in [
+            ("1e0", "1e+0"),
+            ("1.000", "1"),
+            ("-0", "0"),
+            ("4.2e1", "42"),
+            ("90071992547409931234567890", "90071992547409931234567891"),
+            ("1e400", "10e399"),
+        ] {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"echo","arguments":{{}},"_meta":{{"progressToken":{token},"io.modelcontextprotocol/logLevel":"warning"}}}}}}"#
+            );
+            let request = ModernHttpRequest::new(
+                "http://127.0.0.1/mcp",
+                body.as_bytes().to_vec(),
+                MODERN_PROTOCOL_VERSION,
+                "tools/call",
+                Some("echo".to_owned()),
+            )
+            .expect("raw public request retains the exact outgoing token");
+            assert_eq!(request.body(), body.as_bytes());
+            let mut policy = super::ModernHttpNotificationPolicy::from_request(&request);
+            let expected: fastmcp_protocol::ProgressMarker = serde_json::from_str(token).unwrap();
+            assert_eq!(policy.progress_marker.as_ref(), Some(&expected));
+            assert_eq!(policy.log_level, Some(super::LoggingLevel::Warning));
+
+            let string_token = serde_json::to_string(token).unwrap();
+            for (echo, progress, accepted) in [
+                (token, "7.30e-2", true),
+                (token, "0.073", false),
+                (other_spelling, "7.31e-2", false),
+                (string_token.as_str(), "7.31e-2", false),
+                (r#""foreign""#, "7.31e-2", false),
+                (token, "7.31e-2", true),
+            ] {
+                let source = format!(
+                    r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{echo},"progress":{progress}}}}}"#
+                );
+                let fastmcp_protocol::JsonRpcMessage::Request(notification_request) =
+                    super::decode_strict_jsonrpc_message(source.as_bytes(), 4_096)
+                        .expect("bounded exact notification envelope")
+                else {
+                    panic!("progress is a notification");
+                };
+                let notification = super::decode_final_http_server_notification(
+                    &notification_request,
+                    source.as_bytes(),
+                )
+                .expect("exact progress parameters admit independently of correlation");
+                assert_eq!(
+                    policy.admit(&notification_request, &notification).is_ok(),
+                    accepted,
+                    "token {token}, echo {echo}, progress {progress}"
+                );
+            }
+            assert_eq!(
+                request.body(),
+                body.as_bytes(),
+                "admission never rewrites a POST"
+            );
+        }
+    }
 
     mod sse_body_budget_tests {
         use std::collections::VecDeque;
@@ -21556,11 +21743,15 @@ mod tests {
                 .expect("final core tool stream request is JSON-RPC");
             assert_eq!(request["id"], 2);
             assert_eq!(request["method"], "tools/call");
+            assert_eq!(request["params"]["_meta"]["progressToken"], 2);
             begin_chunked_sse(&mut stream);
-            for _ in 0..=MAX_QUEUED_FINAL_HTTP_PROGRESS_NOTIFICATIONS {
+            for index in 0..=MAX_QUEUED_FINAL_HTTP_PROGRESS_NOTIFICATIONS {
                 write_chunked_sse_event(
                     &mut stream,
-                    "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":2,\"progress\":1e400,\"total\":1e401,\"message\":\"exact\"}}\n\n",
+                    &format!(
+                        "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progressToken\":2,\"progress\":{}e400,\"total\":1e401,\"message\":\"exact\"}}}}\n\n",
+                        index + 1
+                    ),
                 );
             }
             write_chunked_sse_event(
@@ -21586,11 +21777,13 @@ mod tests {
             ClientCapabilities::default(),
         ))
         .expect("modern discovery selects the public final core listener");
-        let mut listener = runtime_block_on(connection.open_final_tool_call_listener(
+        let mut listener = runtime_block_on(connection.open_final_core_listener(
             &cx,
+            "tools/call",
+            serde_json::json!({
+                "name": "echo", "arguments": {}, "_meta": {"progressToken": 2}
+            }),
             RequestId::Number(2),
-            "echo",
-            serde_json::json!({}),
             SseLimits::new(4_096, 65_536, 8).expect("bounded SSE limits"),
         ))
         .expect("open final core listener");
@@ -21924,11 +22117,13 @@ mod tests {
             ClientCapabilities::default(),
         ))
         .expect("one-frame discovery selects modern HTTP");
-        let mut listener = runtime_block_on(connection.open_final_tool_call_listener(
+        let mut listener = runtime_block_on(connection.open_final_core_listener(
             &cx,
+            "tools/call",
+            serde_json::json!({
+                "name": "echo", "arguments": {}, "_meta": {"progressToken": 2}
+            }),
             RequestId::Number(2),
-            "echo",
-            serde_json::json!({}),
             limits,
         ))
         .expect("open one-frame final core listener");
@@ -22514,10 +22709,13 @@ mod tests {
             let (mut stream, _) = listener.accept().expect("accept final core tool stream");
             let _ = read_request(&mut stream);
             begin_chunked_sse(&mut stream);
-            for _ in 0..=MAX_QUEUED_FINAL_HTTP_PROGRESS_NOTIFICATIONS {
+            for index in 0..=MAX_QUEUED_FINAL_HTTP_PROGRESS_NOTIFICATIONS {
                 write_chunked_sse_event(
                     &mut stream,
-                    "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":2,\"progress\":1e400,\"total\":1e401,\"message\":\"exact\"}}\n\n",
+                    &format!(
+                        "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progressToken\":2,\"progress\":{}e400,\"total\":1e401,\"message\":\"exact\"}}}}\n\n",
+                        index + 1
+                    ),
                 );
             }
             // The excess progress event itself must close the stream, before
@@ -22545,11 +22743,13 @@ mod tests {
         .expect("modern-only connection cannot select legacy");
         let error = runtime_block_on(async {
             client
-                .open_final_tool_call_listener(
+                .open_final_core_listener(
                     &cx,
+                    "tools/call",
+                    serde_json::json!({
+                        "name": "echo", "arguments": {}, "_meta": {"progressToken": 2}
+                    }),
                     RequestId::Number(2),
-                    "echo",
-                    serde_json::json!({}),
                     SseLimits::new(4_096, 65_536, 128).expect("bounded SSE limits"),
                 )
                 .await?

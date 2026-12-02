@@ -17502,20 +17502,34 @@ impl HttpClient {
         cache: &'a mut FinalResultCache,
         server: &'a mut VecDeque<ServerNotification>,
         progress: &'a mut VecDeque<FinalProgressNotificationParams>,
-    ) -> impl FnMut(http_executor::ModernHttpRequestScopedNotification) + Send + 'a {
+    ) -> impl FnMut(http_executor::ModernHttpRequestScopedNotification) -> McpResult<()> + Send + 'a
+    {
         move |notification| match notification {
             http_executor::ModernHttpRequestScopedNotification::Server(notification) => {
+                // An admitted invalidation must retire stale cache state even
+                // when the event queue cannot retain another item.
                 cache.invalidate_notification(&notification);
+                if server.len() >= MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS {
+                    return Err(McpError::invalid_request(
+                        FINAL_SERVER_NOTIFICATION_QUEUE_OVERFLOW_ERROR,
+                    ));
+                }
                 server.push_back(notification);
+                Ok(())
             }
             http_executor::ModernHttpRequestScopedNotification::Progress(notification) => {
+                if progress.len() >= MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS {
+                    return Err(McpError::invalid_request(
+                        FINAL_SERVER_NOTIFICATION_QUEUE_OVERFLOW_ERROR,
+                    ));
+                }
                 progress.push_back(notification);
+                Ok(())
             }
-            http_executor::ModernHttpRequestScopedNotification::Ignored => {}
         }
     }
 
-    /// Prepares an independent ordinary modern HTTP request without sending it.
+/// Prepares an independent ordinary modern HTTP request without sending it.
     ///
     /// The returned handle owns its POST, response events, and cancellation,
     /// so several handles can be driven concurrently without borrowing this
@@ -53691,6 +53705,419 @@ exec sleep 2
             .set_nonblocking(true)
             .expect("observe unexpected contact");
         (client, listener)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_notification_retention_is_bounded_across_requests_and_recovers_after_drain() {
+        for retain_progress in [true, false] {
+            let (mut client, listener) = http_owned_execution_fixture();
+            client.set_log_level_typed(LoggingLevel::Warning).unwrap();
+            let count = MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS;
+            let peer = http_catalog_test_server(listener, count + 2, move |index, request| {
+                assert_eq!(request["method"], "tools/call");
+                let notification = if retain_progress {
+                    assert_eq!(request["params"]["_meta"]["progressToken"], "retained");
+                    serde_json::json!({
+                        "jsonrpc":"2.0", "method":"notifications/progress",
+                        "params":{"progressToken":"retained", "progress":index + 1}
+                    })
+                } else {
+                    assert_eq!(
+                        request["params"]["_meta"][FINAL_LOG_LEVEL_META_KEY],
+                        "warning"
+                    );
+                    serde_json::json!({
+                        "jsonrpc":"2.0", "method":"notifications/message",
+                        "params":{"level":"warning", "data":index + 1}
+                    })
+                };
+                let terminal = serde_json::json!({
+                    "jsonrpc":"2.0", "id":request["id"],
+                    "result":{"resultType":"complete", "content":[]}
+                });
+                (
+                    "text/event-stream",
+                    format!("data: {notification}\n\ndata: {terminal}\n\n"),
+                )
+            });
+            let cx = Cx::for_request();
+            let parameters = serde_json::json!({
+                "name":"notify", "arguments":{}, "_meta":{"progressToken":"retained"}
+            });
+            http_test_runtime_block_on(async {
+                for _ in 0..count {
+                    client
+                        .request_final_core(&cx, "tools/call", parameters.clone())
+                        .await
+                        .expect("the exact retained-notification limit is usable across POSTs");
+                }
+                let error = client
+                    .request_final_core(&cx, "tools/call", parameters.clone())
+                    .await
+                    .expect_err("one more response cannot grow a full retained queue");
+                assert!(matches!(
+                    error,
+                    HttpClientError::Connection(
+                        ClientHttpConnectionError::ModernNotificationRetention(ref cause)
+                    ) if cause.message == FINAL_SERVER_NOTIFICATION_QUEUE_OVERFLOW_ERROR
+                ));
+                if retain_progress {
+                    let retained = client.take_final_progress_notifications();
+                    assert_eq!(retained.len(), count);
+                    for (index, notification) in retained.iter().enumerate() {
+                        assert_eq!(notification.progress.as_str(), (index + 1).to_string());
+                    }
+                    assert!(client.take_final_server_notifications().is_empty());
+                } else {
+                    let retained = client.take_final_server_notifications();
+                    assert_eq!(retained.len(), count);
+                    for (index, notification) in retained.iter().enumerate() {
+                        let ServerNotification::Message(message) = notification else {
+                            panic!("only admitted log messages belong to this queue");
+                        };
+                        assert_eq!(message.data, index + 1);
+                    }
+                    assert!(client.take_final_progress_notifications().is_empty());
+                }
+                client
+                    .request_final_core(&cx, "tools/call", parameters)
+                    .await
+                    .expect("draining recovers capacity without reconnecting or replaying");
+            });
+            assert_eq!(
+                client.take_final_progress_notifications().len(),
+                usize::from(retain_progress)
+            );
+            assert_eq!(
+                client.take_final_server_notifications().len(),
+                usize::from(!retain_progress)
+            );
+            let requests = peer.join().unwrap();
+            assert_eq!(requests.len(), count + 2);
+            for (index, request) in requests.iter().enumerate() {
+                assert_eq!(
+                    request["id"],
+                    index + 2,
+                    "overflow must never replay a POST"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_notification_progress_is_correlated_and_monotonic_before_retention() {
+        for (has_marker, second_marker, second_progress, accepted) in [
+            (true, "owned", "7.31e-2", true),
+            (true, "foreign", "7.31e-2", false),
+            (true, "owned", "0.073", false),
+            (true, "owned", "7.29e-2", false),
+            (false, "owned", "7.31e-2", false),
+        ] {
+            let (mut client, listener) = http_owned_execution_fixture();
+            let peer = http_catalog_test_server(listener, 2, move |index, request| {
+                let terminal = serde_json::json!({
+                    "jsonrpc":"2.0", "id":request["id"],
+                    "result":{"resultType":"complete", "content":[]}
+                });
+                if index == 1 {
+                    return ("application/json", terminal.to_string());
+                }
+                assert_eq!(
+                    request["params"]["_meta"].get("progressToken").is_some(),
+                    has_marker
+                );
+                let first = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"owned","progress":7.30e-2}}"#;
+                let second = format!(
+                    r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"{second_marker}","progress":{second_progress}}}}}"#
+                );
+                (
+                    "text/event-stream",
+                    format!("data: {first}\n\ndata: {second}\n\ndata: {terminal}\n\n"),
+                )
+            });
+            let cx = Cx::for_request();
+            let mut parameters = serde_json::json!({"name":"notify", "arguments":{}});
+            if has_marker {
+                parameters["_meta"] = serde_json::json!({"progressToken":"owned"});
+            }
+            http_test_runtime_block_on(async {
+                let result = client
+                    .request_final_core(&cx, "tools/call", parameters)
+                    .await;
+                if accepted {
+                    result.expect("matching, strictly increasing exact progress is admitted");
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(HttpClientError::Connection(ClientHttpConnectionError::FinalCoreListen(
+                            http_executor::ModernHttpFinalCoreListenError::NotificationAdmission(_)
+                        )))
+                    ));
+                }
+                let retained = client.take_final_progress_notifications();
+                assert_eq!(
+                    retained.len(),
+                    if accepted { 2 } else { usize::from(has_marker) }
+                );
+                if has_marker {
+                    assert_eq!(retained[0].progress.as_str(), "7.30e-2");
+                }
+                if accepted {
+                    assert_eq!(retained[1].progress.as_str(), "7.31e-2");
+                }
+                assert!(client.take_final_server_notifications().is_empty());
+                client
+                    .call_tool(&cx, "next", serde_json::json!({}))
+                    .await
+                    .expect("a peer violation closes only its own response");
+            });
+            assert!(client.take_final_progress_notifications().is_empty());
+            assert_eq!(peer.join().unwrap().len(), 2);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_notification_logs_require_the_current_request_opt_in_and_threshold() {
+        for (minimum, request_level, emitted, accepted) in [
+            (None, None, "warning", false),
+            (Some(LoggingLevel::Warning), None, "warning", true),
+            (Some(LoggingLevel::Warning), None, "error", true),
+            (Some(LoggingLevel::Warning), None, "info", false),
+            (Some(LoggingLevel::Debug), None, "debug", true),
+            (Some(LoggingLevel::Emergency), None, "emergency", true),
+            (None, Some(LoggingLevel::Notice), "error", true),
+            (
+                Some(LoggingLevel::Warning),
+                Some(LoggingLevel::Debug),
+                "info",
+                true,
+            ),
+            (
+                Some(LoggingLevel::Warning),
+                Some(LoggingLevel::Error),
+                "warning",
+                false,
+            ),
+        ] {
+            let (mut client, listener) = http_owned_execution_fixture();
+            if let Some(minimum) = minimum {
+                client.set_log_level_typed(minimum).unwrap();
+            }
+            let peer = http_catalog_test_server(listener, 2, move |index, request| {
+                let expected_level = if index == 0 {
+                    request_level.or(minimum)
+                } else {
+                    minimum
+                };
+                assert_eq!(
+                    request["params"]["_meta"].get(FINAL_LOG_LEVEL_META_KEY),
+                    expected_level
+                        .map(|level| serde_json::to_value(level).unwrap())
+                        .as_ref()
+                );
+                let terminal = serde_json::json!({
+                    "jsonrpc":"2.0", "id":request["id"],
+                    "result":{"resultType":"complete", "content":[]}
+                });
+                if index == 1 {
+                    return ("application/json", terminal.to_string());
+                }
+                let notification = serde_json::json!({
+                    "jsonrpc":"2.0", "method":"notifications/message",
+                    "params":{"level":emitted, "data":"untrusted-log-canary"}
+                });
+                (
+                    "text/event-stream",
+                    format!("data: {notification}\n\ndata: {terminal}\n\n"),
+                )
+            });
+            let cx = Cx::for_request();
+            let mut parameters = serde_json::json!({"name":"notify", "arguments":{}});
+            if let Some(request_level) = request_level {
+                parameters["_meta"] = serde_json::json!({FINAL_LOG_LEVEL_META_KEY: request_level});
+            }
+            http_test_runtime_block_on(async {
+                let result = client
+                    .request_final_core(&cx, "tools/call", parameters)
+                    .await;
+                if accepted {
+                    result.expect("an opted-in log at or above the floor is admitted");
+                } else {
+                    let error = result.expect_err("unrequested or below-floor logs are refused");
+                    assert!(!error.to_string().contains("untrusted-log-canary"));
+                    assert!(matches!(
+                        error,
+                        HttpClientError::Connection(ClientHttpConnectionError::FinalCoreListen(
+                            http_executor::ModernHttpFinalCoreListenError::NotificationAdmission(_)
+                        ))
+                    ));
+                }
+                assert_eq!(
+                    client.take_final_server_notifications().len(),
+                    usize::from(accepted)
+                );
+                assert!(client.take_final_progress_notifications().is_empty());
+                client
+                    .call_tool(&cx, "next", serde_json::json!({}))
+                    .await
+                    .expect("log admission failure does not poison the next POST");
+            });
+            assert_eq!(peer.join().unwrap().len(), 2);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_notification_foreign_subscription_cannot_invalidate_cached_catalog() {
+        let (mut client, listener) = http_owned_execution_fixture();
+        let peer = http_catalog_test_server(listener, 3, |index, request| {
+            if index == 0 {
+                assert_eq!(request["method"], "tools/list");
+                return (
+                    "application/json",
+                    serde_json::json!({
+                        "jsonrpc":"2.0", "id":request["id"],
+                        "result":{"resultType":"complete", "tools":[], "ttlMs":60_000, "cacheScope":"private"}
+                    }).to_string(),
+                );
+            }
+            assert_eq!(
+                request["method"], "tools/call",
+                "the unrelated catalog remains cached"
+            );
+            let terminal = serde_json::json!({
+                "jsonrpc":"2.0", "id":request["id"],
+                "result":{"resultType":"complete", "content":[]}
+            });
+            if index == 2 {
+                return ("application/json", terminal.to_string());
+            }
+            let notification = serde_json::json!({
+                "jsonrpc":"2.0", "method":"notifications/tools/list_changed",
+                "params":{"_meta":{"io.modelcontextprotocol/subscriptionId":99}}
+            });
+            (
+                "text/event-stream",
+                format!("data: {notification}\n\ndata: {terminal}\n\n"),
+            )
+        });
+        let cx = Cx::for_request();
+        http_test_runtime_block_on(async {
+            client.list_tools(&cx, None).await.unwrap();
+            let generation = client
+                .final_result_cache
+                .begin_fetch(&FinalCacheResultSet::Tools);
+            let error = client
+                .call_tool(&cx, "notify", serde_json::json!({}))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                HttpClientError::Connection(ClientHttpConnectionError::FinalCoreListen(
+                    http_executor::ModernHttpFinalCoreListenError::NotificationAdmission(_)
+                ))
+            ));
+            assert_eq!(
+                client
+                    .final_result_cache
+                    .begin_fetch(&FinalCacheResultSet::Tools),
+                generation
+            );
+            assert!(client.take_final_server_notifications().is_empty());
+            client
+                .list_tools(&cx, None)
+                .await
+                .expect("rejected ownership cannot evict a cached page");
+            client
+                .call_tool(&cx, "next", serde_json::json!({}))
+                .await
+                .unwrap();
+        });
+        assert_eq!(peer.join().unwrap().len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_notification_overflow_still_retires_admitted_stale_catalog() {
+        let (mut client, listener) = http_owned_execution_fixture();
+        client.set_log_level_typed(LoggingLevel::Warning).unwrap();
+        let count = MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS;
+        let peer = http_catalog_test_server(listener, count + 3, move |index, request| {
+            if index == 0 || index == count + 2 {
+                assert_eq!(request["method"], "tools/list");
+                return (
+                    "application/json",
+                    serde_json::json!({
+                        "jsonrpc":"2.0", "id":request["id"],
+                        "result":{"resultType":"complete", "tools":[], "ttlMs":60_000, "cacheScope":"private"}
+                    }).to_string(),
+                );
+            }
+            assert_eq!(request["method"], "tools/call");
+            let notification = if index == count + 1 {
+                serde_json::json!({
+                    "jsonrpc":"2.0", "method":"notifications/tools/list_changed"
+                })
+            } else {
+                serde_json::json!({
+                    "jsonrpc":"2.0", "method":"notifications/message",
+                    "params":{"level":"warning", "data":index}
+                })
+            };
+            let terminal = serde_json::json!({
+                "jsonrpc":"2.0", "id":request["id"],
+                "result":{"resultType":"complete", "content":[]}
+            });
+            (
+                "text/event-stream",
+                format!("data: {notification}\n\ndata: {terminal}\n\n"),
+            )
+        });
+        let cx = Cx::for_request();
+        http_test_runtime_block_on(async {
+            client.list_tools(&cx, None).await.unwrap();
+            let generation = client
+                .final_result_cache
+                .begin_fetch(&FinalCacheResultSet::Tools);
+            for _ in 0..count {
+                client
+                    .call_tool(&cx, "notify", serde_json::json!({}))
+                    .await
+                    .unwrap();
+            }
+            let error = client
+                .call_tool(&cx, "invalidate", serde_json::json!({}))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                HttpClientError::Connection(
+                    ClientHttpConnectionError::ModernNotificationRetention(ref cause)
+                ) if cause.message == FINAL_SERVER_NOTIFICATION_QUEUE_OVERFLOW_ERROR
+            ));
+            assert_ne!(
+                client
+                    .final_result_cache
+                    .begin_fetch(&FinalCacheResultSet::Tools),
+                generation
+            );
+            let retained = client.take_final_server_notifications();
+            assert_eq!(retained.len(), count);
+            assert!(
+                retained
+                    .iter()
+                    .all(|event| matches!(event, ServerNotification::Message(_)))
+            );
+            assert!(client.take_final_progress_notifications().is_empty());
+            client
+                .list_tools(&cx, None)
+                .await
+                .expect("accepted invalidation forces a refetch despite event retention overflow");
+        });
+        assert_eq!(peer.join().unwrap().len(), count + 3);
     }
 
     #[cfg(unix)]
