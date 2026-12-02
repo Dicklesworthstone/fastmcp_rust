@@ -1,7 +1,8 @@
 //! Middleware hooks for request/response interception.
 //!
-//! This provides a minimal, synchronous middleware system for MCP requests.
-//! Middleware can short-circuit requests, transform responses, and rewrite errors.
+//! Middleware can await request-owned policy or I/O, short-circuit requests,
+//! transform responses, and rewrite errors. The asynchronous hooks run on the
+//! caller's runtime and default to the corresponding synchronous hooks.
 //!
 //! # Ordering Semantics
 //!
@@ -19,6 +20,8 @@
 /// Encrypted terminal-result recovery for exact modern continuation retries.
 pub mod continuation_replay;
 
+pub(crate) mod asynchronous;
+
 pub(crate) mod seal {
     /// Cannot be named outside this crate, so only in-crate middleware can
     /// override or call [`super::Middleware::replays_router_minted_continuation`].
@@ -31,6 +34,8 @@ use fastmcp_protocol::{JsonRpcRequest, ServerNotification};
 
 use std::sync::Arc;
 
+use crate::handler::BoxFuture;
+
 /// Result of middleware request interception.
 #[derive(Debug, Clone)]
 pub enum MiddlewareDecision {
@@ -42,9 +47,12 @@ pub enum MiddlewareDecision {
 
 /// Middleware hook trait for request/response interception.
 ///
-/// This is intentionally minimal: synchronous hooks only, with simple
-/// short-circuit and response transform capabilities. See the module-level
-/// documentation for ordering semantics.
+/// Override the asynchronous hooks to await policy, storage, or other I/O on
+/// the admitted request's runtime. Their defaults call the synchronous hooks,
+/// so existing middleware retains its ordering and behavior. The server owns
+/// each returned future and drops it before completing or abandoning the
+/// request; implementations must not detach work from the supplied context.
+/// See the module-level documentation for ordering semantics.
 pub trait Middleware: Send + Sync {
     /// Invoked before routing the request.
     ///
@@ -55,6 +63,19 @@ pub trait Middleware: Send + Sync {
         _request: &JsonRpcRequest,
     ) -> McpResult<MiddlewareDecision> {
         Ok(MiddlewareDecision::Continue)
+    }
+
+    /// Invoked before routing, with the same immutable admitted request.
+    ///
+    /// Waiting is bounded by `ctx` cancellation and its original effective
+    /// deadline. No private runtime or blocking worker is created. The default
+    /// invokes [`Self::on_request`] once when polled.
+    fn on_request_async<'a>(
+        &'a self,
+        ctx: &'a McpContext,
+        request: &'a JsonRpcRequest,
+    ) -> BoxFuture<'a, McpResult<MiddlewareDecision>> {
+        Box::pin(async move { self.on_request(ctx, request) })
     }
 
     /// Invoked after a successful handler result is produced.
@@ -69,11 +90,43 @@ pub trait Middleware: Send + Sync {
         Ok(response)
     }
 
+    /// Asynchronously transforms a successful result in reverse entry order.
+    ///
+    /// The transformed result still passes the server's envelope, metadata,
+    /// schema, cache, and extension checks. The default invokes
+    /// [`Self::on_response`] once when polled. A server-elected graceful
+    /// subscription completion permits one immediate poll after its request
+    /// stops; a pending transform cannot prolong terminal stream cleanup.
+    fn on_response_async<'a>(
+        &'a self,
+        ctx: &'a McpContext,
+        request: &'a JsonRpcRequest,
+        response: serde_json::Value,
+    ) -> BoxFuture<'a, McpResult<serde_json::Value>> {
+        Box::pin(async move { self.on_response(ctx, request, response) })
+    }
+
     /// Invoked when a handler or middleware returns an error.
     ///
     /// Middleware may rewrite the error before it is sent to the client.
     fn on_error(&self, _ctx: &McpContext, _request: &JsonRpcRequest, error: McpError) -> McpError {
         error
+    }
+
+    /// Asynchronously observes or rewrites an error in reverse entry order.
+    ///
+    /// An already stopped request permits one immediate poll for cleanup,
+    /// preserving synchronous error hooks. A pending future is then dropped;
+    /// cleanup cannot extend the request deadline or rewrite terminal
+    /// cancellation into a different wire error. Earlier entered middleware
+    /// still receives its error hook if a later hook fails or panics.
+    fn on_error_async<'a>(
+        &'a self,
+        ctx: &'a McpContext,
+        request: &'a JsonRpcRequest,
+        error: McpError,
+    ) -> BoxFuture<'a, McpError> {
+        Box::pin(async move { self.on_error(ctx, request, error) })
     }
 
     /// Whether a `Respond` from this middleware may replay a router-minted
@@ -109,6 +162,14 @@ where
         (**self).on_request(ctx, request)
     }
 
+    fn on_request_async<'a>(
+        &'a self,
+        ctx: &'a McpContext,
+        request: &'a JsonRpcRequest,
+    ) -> BoxFuture<'a, McpResult<MiddlewareDecision>> {
+        (**self).on_request_async(ctx, request)
+    }
+
     fn on_response(
         &self,
         ctx: &McpContext,
@@ -118,8 +179,26 @@ where
         (**self).on_response(ctx, request, response)
     }
 
+    fn on_response_async<'a>(
+        &'a self,
+        ctx: &'a McpContext,
+        request: &'a JsonRpcRequest,
+        response: serde_json::Value,
+    ) -> BoxFuture<'a, McpResult<serde_json::Value>> {
+        (**self).on_response_async(ctx, request, response)
+    }
+
     fn on_error(&self, ctx: &McpContext, request: &JsonRpcRequest, error: McpError) -> McpError {
         (**self).on_error(ctx, request, error)
+    }
+
+    fn on_error_async<'a>(
+        &'a self,
+        ctx: &'a McpContext,
+        request: &'a JsonRpcRequest,
+        error: McpError,
+    ) -> BoxFuture<'a, McpError> {
+        (**self).on_error_async(ctx, request, error)
     }
 
     fn replays_router_minted_continuation(&self, seal: seal::Sealed) -> bool {

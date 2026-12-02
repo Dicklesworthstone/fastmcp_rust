@@ -18917,9 +18917,12 @@ impl Server {
                 for middleware in self.middleware.iter() {
                     Self::enforce_request_context(context)?;
                     entered_middleware.push(middleware.as_ref());
-                    let decision =
-                        catch_extension_unwind(|| middleware.on_request(context, &notification))
-                            .map_err(|_| extension_panic_error("middleware_on_request"))??;
+                    let decision = middleware::asynchronous::request(
+                        middleware.as_ref(),
+                        context,
+                        &notification,
+                    )
+                    .await?;
                     if !matches!(decision, MiddlewareDecision::Continue) {
                         return Err(McpError::invalid_request(
                             "Notification middleware cannot acknowledge incomplete work",
@@ -18982,9 +18985,12 @@ impl Server {
                     true,
                     None,
                 )
+                .await
                 .map(|_| ()),
             Err(error) => {
-                Err(self.apply_middleware_error(&entered_middleware, context, &notification, error))
+                Err(self
+                    .apply_middleware_error(&entered_middleware, context, &notification, error)
+                    .await)
             }
         };
         result?;
@@ -19843,9 +19849,15 @@ impl Server {
             for middleware in self.middleware.iter() {
                 Self::enforce_request_context(&request_ctx)?;
                 entered_middleware.push(middleware.as_ref());
-                match catch_extension_unwind(|| middleware.on_request(&request_ctx, &request)) {
-                    Ok(Ok(MiddlewareDecision::Continue)) => {}
-                    Ok(Ok(MiddlewareDecision::Respond(value))) => {
+                match middleware::asynchronous::request(
+                    middleware.as_ref(),
+                    &request_ctx,
+                    &request,
+                )
+                .await
+                {
+                    Ok(MiddlewareDecision::Continue) => {}
+                    Ok(MiddlewareDecision::Respond(value)) => {
                         return admit_middleware_reply(
                             &self.router,
                             &request_ctx,
@@ -19854,8 +19866,7 @@ impl Server {
                             value,
                         );
                     }
-                    Ok(Err(error)) => return Err(error),
-                    Err(_payload) => return Err(extension_panic_error("middleware_on_request")),
+                    Err(error) => return Err(error),
                 }
             }
             if request.method == SERVER_DISCOVER_METHOD {
@@ -19905,7 +19916,7 @@ impl Server {
         }
         .await;
         let result = match result {
-            Ok(value) => {
+            Ok(value) => async {
                 let metadata_seal = if entered_middleware.is_empty() {
                     // No response callback can change protected metadata.
                     // Keep typed validation and liveness below, without
@@ -19918,51 +19929,44 @@ impl Server {
                         &value,
                     )
                 };
-                metadata_seal
-                    .and_then(|metadata_seal| {
-                        self.apply_middleware_response_with_liveness(
-                            &entered_middleware,
-                            &request_ctx,
-                            &request,
-                            value,
-                            true,
-                            final_core_request.as_ref(),
-                        )
-                        .and_then(|value| {
-                            validate_final_core_middleware_response(
-                                final_core_request.as_ref(),
-                                &request,
-                                value,
-                            )
-                        })
-                        .and_then(|value| {
-                            validate_final_core_middleware_metadata_seal(
-                                metadata_seal.as_ref(),
-                                final_core_request.as_ref(),
-                                &request,
-                                &value,
-                            )?;
-                            self.validate_extension_middleware_response(
-                                extension_admission.as_ref(),
-                                &admission_request,
-                                &value,
-                                retained_extension_response.as_ref(),
-                            )?;
-                            Ok(value)
-                        })
-                    })
-                    .map_err(|error| {
-                        self.apply_middleware_error(
-                            &entered_middleware,
-                            &request_ctx,
-                            &request,
-                            error,
-                        )
-                    })
+                let metadata_seal = metadata_seal?;
+                let value = self
+                    .apply_middleware_response_with_liveness(
+                        &entered_middleware,
+                        &request_ctx,
+                        &request,
+                        value,
+                        true,
+                        final_core_request.as_ref(),
+                    )
+                    .await?;
+                let value = validate_final_core_middleware_response(
+                    final_core_request.as_ref(),
+                    &request,
+                    value,
+                )?;
+                validate_final_core_middleware_metadata_seal(
+                    metadata_seal.as_ref(),
+                    final_core_request.as_ref(),
+                    &request,
+                    &value,
+                )?;
+                self.validate_extension_middleware_response(
+                    extension_admission.as_ref(),
+                    &admission_request,
+                    &value,
+                    retained_extension_response.as_ref(),
+                )?;
+                Ok(value)
             }
-            Err(error) => {
-                Err(self.apply_middleware_error(&entered_middleware, &request_ctx, &request, error))
-            }
+            .await,
+            Err(error) => Err(error),
+        };
+        let result = match result {
+            Ok(value) => Ok(value),
+            Err(error) => Err(self
+                .apply_middleware_error(&entered_middleware, &request_ctx, &request, error)
+                .await),
         };
         let result = task_control_receipt
             .resolve_liveness(result, Self::request_context_error(&request_ctx));
@@ -20251,9 +20255,12 @@ impl Server {
                 break;
             }
             entered_middleware.push(middleware.as_ref());
-            let decision = catch_extension_unwind(|| middleware.on_request(&request_ctx, &request))
-                .map_err(|_payload| extension_panic_error("middleware_on_request"))
-                .and_then(|result| result);
+            let decision = middleware::asynchronous::request(
+                middleware.as_ref(),
+                &request_ctx,
+                &request,
+            )
+            .await;
             match decision {
                 Ok(MiddlewareDecision::Continue) => {}
                 Ok(MiddlewareDecision::Respond(value)) => {
@@ -20391,7 +20398,7 @@ impl Server {
                 final_subscription_completion_result(value, request.id.as_ref())
             });
         let result = match result {
-            Ok(value) => {
+            Ok(value) => async {
                 let metadata_seal = if entered_middleware.is_empty() {
                     // No response callback can change protected metadata.
                     // Keep typed validation and liveness below, without
@@ -20404,51 +20411,44 @@ impl Server {
                         &value,
                     )
                 };
-                metadata_seal
-                    .and_then(|metadata_seal| {
-                        self.apply_middleware_response_with_liveness(
-                            &entered_middleware,
-                            &request_ctx,
-                            &request,
-                            value,
-                            !raw_graceful_completion,
-                            final_core_request.as_ref(),
-                        )
-                        .and_then(|value| {
-                            validate_final_core_middleware_response(
-                                final_core_request.as_ref(),
-                                &request,
-                                value,
-                            )
-                        })
-                        .and_then(|value| {
-                            validate_final_core_middleware_metadata_seal(
-                                metadata_seal.as_ref(),
-                                final_core_request.as_ref(),
-                                &request,
-                                &value,
-                            )?;
-                            self.validate_extension_middleware_response(
-                                extension_admission.as_ref(),
-                                &request,
-                                &value,
-                                retained_extension_response.as_ref(),
-                            )?;
-                            Ok(value)
-                        })
-                    })
-                    .map_err(|error| {
-                        self.apply_middleware_error(
-                            &entered_middleware,
-                            &request_ctx,
-                            &request,
-                            error,
-                        )
-                    })
+                let metadata_seal = metadata_seal?;
+                let value = self
+                    .apply_middleware_response_with_liveness(
+                        &entered_middleware,
+                        &request_ctx,
+                        &request,
+                        value,
+                        !raw_graceful_completion,
+                        final_core_request.as_ref(),
+                    )
+                    .await?;
+                let value = validate_final_core_middleware_response(
+                    final_core_request.as_ref(),
+                    &request,
+                    value,
+                )?;
+                validate_final_core_middleware_metadata_seal(
+                    metadata_seal.as_ref(),
+                    final_core_request.as_ref(),
+                    &request,
+                    &value,
+                )?;
+                self.validate_extension_middleware_response(
+                    extension_admission.as_ref(),
+                    &request,
+                    &value,
+                    retained_extension_response.as_ref(),
+                )?;
+                Ok(value)
             }
-            Err(error) => {
-                Err(self.apply_middleware_error(&entered_middleware, &request_ctx, &request, error))
-            }
+            .await,
+            Err(error) => Err(error),
+        };
+        let result = match result {
+            Ok(value) => Ok(value),
+            Err(error) => Err(self
+                .apply_middleware_error(&entered_middleware, &request_ctx, &request, error)
+                .await),
         };
         let graceful_subscription_completion = request.method == SUBSCRIPTIONS_LISTEN
             && result.as_ref().is_ok_and(|value| {
@@ -21738,13 +21738,16 @@ impl Server {
                 for middleware in self.middleware.iter() {
                     Self::enforce_request_context(&request_ctx)?;
                     entered_middleware.push(middleware.as_ref());
-                    match catch_extension_unwind(|| middleware.on_request(&request_ctx, &request)) {
-                        Ok(Ok(MiddlewareDecision::Continue)) => {}
-                        Ok(Ok(MiddlewareDecision::Respond(value))) => return Ok(value),
-                        Ok(Err(error)) => return Err(error),
-                        Err(_payload) => {
-                            return Err(extension_panic_error("middleware_on_request"));
-                        }
+                    match middleware::asynchronous::request(
+                        middleware.as_ref(),
+                        &request_ctx,
+                        &request,
+                    )
+                    .await
+                    {
+                        Ok(MiddlewareDecision::Continue) => {}
+                        Ok(MiddlewareDecision::Respond(value)) => return Ok(value),
+                        Err(error) => return Err(error),
                     }
                 }
 
@@ -21880,13 +21883,15 @@ impl Server {
             }
             .await;
 
-            let result = self.finalize_middleware_result(
-                &request_cancellation,
-                &entered_middleware,
-                &request_ctx,
-                &request,
-                result,
-            );
+            let result = self
+                .finalize_middleware_result(
+                    &request_cancellation,
+                    &entered_middleware,
+                    &request_ctx,
+                    &request,
+                    result,
+                )
+                .await;
 
             if let Some(runtime) = runtime {
                 self.maybe_emit_log_notification_for_level(
@@ -26307,8 +26312,9 @@ impl Server {
         auth::strip_recognized_access_credentials(&mut request.params);
         if let Err(err) = auth_result {
             let err = Self::request_context_error(&mw_ctx).unwrap_or(err);
-            let err =
-                self.finalize_global_middleware_error(request_cancellation, &mw_ctx, &request, err);
+            let err = self
+                .finalize_global_middleware_error(request_cancellation, &mw_ctx, &request, err)
+                .await;
             let result = Err(err);
             self.maybe_emit_log_notification(
                 session,
@@ -26322,12 +26328,14 @@ impl Server {
         let extension_admission = match self.admit_extension_request(&mw_ctx, &request) {
             Ok(admission) => admission,
             Err(error) => {
-                let result = Err(self.finalize_global_middleware_error(
-                    request_cancellation,
-                    &mw_ctx,
-                    &request,
-                    error,
-                ));
+                let result = Err(self
+                    .finalize_global_middleware_error(
+                        request_cancellation,
+                        &mw_ctx,
+                        &request,
+                        error,
+                    )
+                    .await);
                 self.maybe_emit_log_notification(
                     session,
                     notification_sender,
@@ -26345,13 +26353,15 @@ impl Server {
 
         for m in self.middleware.iter() {
             if let Some(error) = Self::request_context_error(&mw_ctx) {
-                let result = self.finalize_middleware_result(
-                    request_cancellation,
-                    &entered_middleware,
-                    &mw_ctx,
-                    &request,
-                    Err(error),
-                );
+                let result = self
+                    .finalize_middleware_result(
+                        request_cancellation,
+                        &entered_middleware,
+                        &mw_ctx,
+                        &request,
+                        Err(error),
+                    )
+                    .await;
                 self.maybe_emit_log_notification(
                     session,
                     notification_sender,
@@ -26361,18 +26371,17 @@ impl Server {
                 return result;
             }
             entered_middleware.push(m.as_ref());
-            let decision = match catch_extension_unwind(|| m.on_request(&mw_ctx, &request)) {
-                Ok(decision) => decision,
-                Err(_payload) => Err(extension_panic_error("middleware_on_request")),
-            };
+            let decision = middleware::asynchronous::request(m.as_ref(), &mw_ctx, &request).await;
             if let Some(error) = Self::request_context_error(&mw_ctx) {
-                let result = self.finalize_middleware_result(
-                    request_cancellation,
-                    &entered_middleware,
-                    &mw_ctx,
-                    &request,
-                    Err(error),
-                );
+                let result = self
+                    .finalize_middleware_result(
+                        request_cancellation,
+                        &entered_middleware,
+                        &mw_ctx,
+                        &request,
+                        Err(error),
+                    )
+                    .await;
                 self.maybe_emit_log_notification(
                     session,
                     notification_sender,
@@ -26391,14 +26400,16 @@ impl Server {
                     } else {
                         Ok(v)
                     };
-                    let result = self.finalize_middleware_result_with_extension(
-                        request_cancellation,
-                        &entered_middleware,
-                        &mw_ctx,
-                        &request,
-                        short_circuit_result,
-                        extension_admission.as_ref(),
-                    );
+                    let result = self
+                        .finalize_middleware_result_with_extension(
+                            request_cancellation,
+                            &entered_middleware,
+                            &mw_ctx,
+                            &request,
+                            short_circuit_result,
+                            extension_admission.as_ref(),
+                        )
+                        .await;
                     self.maybe_emit_log_notification(
                         session,
                         notification_sender,
@@ -26408,13 +26419,15 @@ impl Server {
                     return result;
                 }
                 Err(e) => {
-                    let result = self.finalize_middleware_result(
-                        request_cancellation,
-                        &entered_middleware,
-                        &mw_ctx,
-                        &request,
-                        Err(e),
-                    );
+                    let result = self
+                        .finalize_middleware_result(
+                            request_cancellation,
+                            &entered_middleware,
+                            &mw_ctx,
+                            &request,
+                            Err(e),
+                        )
+                        .await;
                     self.maybe_emit_log_notification(
                         session,
                         notification_sender,
@@ -26621,14 +26634,16 @@ impl Server {
                 result,
             )
             .await;
-        let final_result = self.finalize_middleware_result_with_extension(
-            request_cancellation,
-            &entered_middleware,
-            &mw_ctx,
-            &request,
-            result,
-            extension_admission.as_ref(),
-        );
+        let final_result = self
+            .finalize_middleware_result_with_extension(
+                request_cancellation,
+                &entered_middleware,
+                &mw_ctx,
+                &request,
+                result,
+                extension_admission.as_ref(),
+            )
+            .await;
 
         if final_result.is_err()
             && let Some(rollback) = session_mutation_rollback.take()
@@ -26646,7 +26661,7 @@ impl Server {
         final_result
     }
 
-    fn apply_middleware_response(
+    async fn apply_middleware_response(
         &self,
         stack: &[&dyn crate::Middleware],
         ctx: &McpContext,
@@ -26654,9 +26669,10 @@ impl Server {
         value: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
         self.apply_middleware_response_with_liveness(stack, ctx, request, value, true, None)
+            .await
     }
 
-    fn apply_middleware_response_with_liveness(
+    async fn apply_middleware_response_with_liveness(
         &self,
         stack: &[&dyn crate::Middleware],
         ctx: &McpContext,
@@ -26713,27 +26729,26 @@ impl Server {
             None
         };
         for m in stack.iter().rev() {
-            let invocation = catch_extension_unwind(|| m.on_response(ctx, request, response));
-            match invocation {
-                Ok(Ok(next)) => {
-                    if protect_cache {
-                        ttl = check_private_cache_step(&request.method, &next, ttl.as_ref())?;
-                    }
-                    response = next;
-                    if enforce_liveness && let Some(error) = Self::request_context_error(ctx) {
-                        return Err(error);
-                    }
-                }
-                Ok(Err(err)) => return Err(err),
-                Err(_payload) => {
-                    return Err(extension_panic_error("middleware_on_response"));
-                }
+            let next = middleware::asynchronous::response(
+                *m,
+                ctx,
+                request,
+                response,
+                enforce_liveness,
+            )
+            .await?;
+            if protect_cache {
+                ttl = check_private_cache_step(&request.method, &next, ttl.as_ref())?;
+            }
+            response = next;
+            if enforce_liveness && let Some(error) = Self::request_context_error(ctx) {
+                return Err(error);
             }
         }
         Ok(response)
     }
 
-    fn finalize_middleware_result(
+    async fn finalize_middleware_result(
         &self,
         request_cancellation: &McpRequestCancellation,
         stack: &[&dyn crate::Middleware],
@@ -26749,10 +26764,11 @@ impl Server {
             result,
             None,
         )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finalize_middleware_result_with_extension(
+    async fn finalize_middleware_result_with_extension(
         &self,
         request_cancellation: &McpRequestCancellation,
         stack: &[&dyn crate::Middleware],
@@ -26768,6 +26784,7 @@ impl Server {
         let (result, error_hooks_applied) = match initial {
             Ok(value) => match self
                 .apply_middleware_response(stack, ctx, request, value)
+                .await
                 .and_then(|value| {
                     self.validate_extension_middleware_response(
                         extension_admission,
@@ -26781,13 +26798,13 @@ impl Server {
                 Err(error) => {
                     terminal_cancellation |= error.code == McpErrorCode::RequestCancelled;
                     (
-                        Err(self.apply_middleware_error(stack, ctx, request, error)),
+                        Err(self.apply_middleware_error(stack, ctx, request, error).await),
                         true,
                     )
                 }
             },
             Err(error) => (
-                Err(self.apply_middleware_error(stack, ctx, request, error)),
+                Err(self.apply_middleware_error(stack, ctx, request, error).await),
                 true,
             ),
         };
@@ -26801,8 +26818,9 @@ impl Server {
             || request_cancellation.is_cancel_requested();
         if cancellation_observed {
             if !error_hooks_applied {
-                let _ =
-                    self.apply_middleware_error(stack, ctx, request, McpError::request_cancelled());
+                let _ = self
+                    .apply_middleware_error(stack, ctx, request, McpError::request_cancelled())
+                    .await;
             }
             return Err(McpError::request_cancelled());
         }
@@ -26810,7 +26828,7 @@ impl Server {
         result
     }
 
-    fn apply_middleware_error(
+    async fn apply_middleware_error(
         &self,
         stack: &[&dyn crate::Middleware],
         ctx: &McpContext,
@@ -26819,19 +26837,14 @@ impl Server {
     ) -> McpError {
         let mut err = error;
         for m in stack.iter().rev() {
-            err = match catch_extension_unwind(|| m.on_error(ctx, request, err)) {
-                Ok(next) => next,
-                // A panicking error hook must not prevent earlier middleware
-                // from running their reverse-order cleanup. Replace the
-                // in-flight error with the fixed peer-safe failure and keep
-                // unwinding the entered middleware stack.
-                Err(_payload) => extension_panic_error("middleware_on_error"),
-            };
+            // A failed or panicking hook must not prevent earlier middleware
+            // from completing their reverse-order cleanup.
+            err = middleware::asynchronous::error(*m, ctx, request, err).await;
         }
         err
     }
 
-    fn apply_global_middleware_error(
+    async fn apply_global_middleware_error(
         &self,
         ctx: &McpContext,
         request: &JsonRpcRequest,
@@ -26839,17 +26852,13 @@ impl Server {
     ) -> McpError {
         let mut err = error;
         for m in self.middleware.iter().rev() {
-            err = match catch_extension_unwind(|| m.on_error(ctx, request, err)) {
-                Ok(next) => next,
-                // Auth and other pre-entry failures use the full registered
-                // stack. Preserve reverse cleanup even if one hook panics.
-                Err(_payload) => extension_panic_error("middleware_on_error"),
-            };
+            // Auth and other pre-entry failures use the registered stack.
+            err = middleware::asynchronous::error(m.as_ref(), ctx, request, err).await;
         }
         err
     }
 
-    fn finalize_global_middleware_error(
+    async fn finalize_global_middleware_error(
         &self,
         request_cancellation: &McpRequestCancellation,
         ctx: &McpContext,
@@ -26857,7 +26866,7 @@ impl Server {
         error: McpError,
     ) -> McpError {
         let terminal_cancellation = error.code == McpErrorCode::RequestCancelled;
-        let mapped = self.apply_global_middleware_error(ctx, request, error);
+        let mapped = self.apply_global_middleware_error(ctx, request, error).await;
         if terminal_cancellation
             || Self::request_context_error(ctx).is_some()
             || request_cancellation.is_cancel_requested()
