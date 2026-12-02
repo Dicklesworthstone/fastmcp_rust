@@ -185,21 +185,50 @@ where
     }
 
     fn retain_legacy_resource_updates(&self, client: &mut WebSocketClient<IO>) -> McpResult<()> {
-        let notifications = client.take_legacy_notifications();
+        self.retain_legacy_resource_notifications(client.take_legacy_notifications())
+    }
+
+    fn retain_legacy_resource_notifications(
+        &self,
+        notifications: impl IntoIterator<Item = fastmcp_protocol::JsonRpcRequest>,
+    ) -> McpResult<()> {
+        // Frames queued by a prior ordinary request need the same admission
+        // as fresh idle ingress. Validate before acquiring the update mutex.
+        let mut admitted = Vec::new();
+        for notification in notifications {
+            if notification.method != "notifications/resources/updated" {
+                continue;
+            }
+            if notification.jsonrpc != fastmcp_protocol::JSONRPC_VERSION
+                || notification.id.is_some()
+                || fastmcp_protocol::methods::validate_legacy_2024_11_05_method_params(
+                    &notification.method,
+                    notification.params.as_ref(),
+                )
+                .is_err()
+            {
+                return Err(McpError::invalid_request(
+                    "Proxy WebSocket exact-2024 resource update is not admitted",
+                ));
+            }
+            let uri = super::resource_updated_uri_from_legacy_notification(&notification)
+                .ok_or_else(|| {
+                    McpError::invalid_request("Proxy WebSocket resource update has no URI")
+                })?;
+            admitted.push(uri);
+        }
         let mut updates = self.legacy_resource_updates.lock().map_err(|_| {
             McpError::internal_error("Proxy WebSocket resource update lock is unavailable")
         })?;
-        for notification in notifications {
-            if let Some(uri) = super::resource_updated_uri_from_legacy_notification(&notification) {
-                if updates.len() >= fastmcp_client::MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS
-                    && !updates.contains(&uri)
-                {
-                    return Err(McpError::invalid_request(
-                        "Proxy WebSocket resource update queue is full",
-                    ));
-                }
-                updates.insert(uri);
+        for uri in admitted {
+            if updates.len() >= fastmcp_client::MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS
+                && !updates.contains(&uri)
+            {
+                return Err(McpError::invalid_request(
+                    "Proxy WebSocket resource update queue is full",
+                ));
             }
+            updates.insert(uri);
         }
         Ok(())
     }
@@ -230,6 +259,71 @@ pub struct PreparedProxyWebSocketRequest {
 impl PreparedProxyWebSocketRequest {
     pub(super) fn into_execution(self) -> Box<dyn ProxyAsyncRequest> {
         self.execution
+    }
+}
+
+/// Sealed receive owner prepared without retaining the proxy route mutex.
+#[doc(hidden)]
+#[cfg(feature = "legacy-2024-11-05")]
+pub struct PreparedProxyWebSocketLegacyPoll {
+    receive: Box<dyn WebSocketLegacyNotificationPoll>,
+}
+
+#[cfg(feature = "legacy-2024-11-05")]
+impl PreparedProxyWebSocketLegacyPoll {
+    pub(super) async fn poll(self, ctx: &McpContext) -> McpResult<()> {
+        self.receive.poll(ctx).await
+    }
+}
+
+#[cfg(feature = "legacy-2024-11-05")]
+trait WebSocketLegacyNotificationPoll: Send {
+    fn poll(self: Box<Self>, ctx: &McpContext) -> BoxFuture<'_, McpResult<()>>;
+}
+
+#[cfg(feature = "legacy-2024-11-05")]
+struct WebSocketLegacyPoll<IO>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    backend: ProxyWebSocketClient<IO>,
+}
+
+#[cfg(feature = "legacy-2024-11-05")]
+impl<IO> WebSocketLegacyNotificationPoll for WebSocketLegacyPoll<IO>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    fn poll(self: Box<Self>, ctx: &McpContext) -> BoxFuture<'_, McpResult<()>> {
+        Box::pin(async move {
+            ctx.ensure_live()?;
+            let mut client = await_proxy_request_or_cancellation(ctx, async {
+                OwnedMutexGuard::lock(Arc::clone(&self.backend.client), ctx.cx())
+                    .await
+                    .map_err(websocket_lock_error)
+            })
+            .await?;
+            ctx.ensure_live()?;
+            self.backend.retain_legacy_resource_updates(&mut client)?;
+            let pending = !self
+                .backend
+                .legacy_resource_updates
+                .lock()
+                .map_err(|_| {
+                    McpError::internal_error("Proxy WebSocket resource update lock is unavailable")
+                })?
+                .is_empty();
+            if pending {
+                return Ok(());
+            }
+            // The native turn retains partial ingress and owns any bounded
+            // reverse-response cleanup before releasing the connection lock.
+            let notification = client
+                .poll_legacy_notification(ctx.cx(), Some(ctx.request_cancellation()))
+                .await?;
+            self.backend.retain_legacy_resource_notifications(notification)?;
+            ctx.ensure_live()
+        })
     }
 }
 
@@ -641,6 +735,22 @@ where
             execution: Box::new(WebSocketCoreRequest {
                 backend: self.clone(),
                 allow_tasks: false,
+            }),
+        }))
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    fn prepare_native_websocket_legacy_poll(
+        &mut self,
+    ) -> McpResult<Option<PreparedProxyWebSocketLegacyPoll>> {
+        if self.peer.era() != ProtocolEra::Legacy2024 {
+            return Err(McpError::invalid_request(
+                "Proxy idle legacy receive requires an MCP 2024-11-05 WebSocket upstream",
+            ));
+        }
+        Ok(Some(PreparedProxyWebSocketLegacyPoll {
+            receive: Box::new(WebSocketLegacyPoll {
+                backend: self.clone(),
             }),
         }))
     }

@@ -1,5 +1,7 @@
 //! Exact-2024 native proxy request ownership and reverse callbacks.
 
+mod idle;
+
 use super::*;
 use fastmcp_client::ReverseRequestHandlers;
 use fastmcp_core::{McpLogLevel, NotificationSender, ProgressReporter};
@@ -25,7 +27,9 @@ async fn connect(
         &JsonRpcMessage::Response(JsonRpcResponse::success(
             RequestId::Number(1),
             json!({
-                "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+                "protocolVersion": "2024-11-05", "capabilities": {
+                    "tools": {}, "resources": {"subscribe": true},
+                },
                 "serverInfo": {"name": "legacy-peer", "version": "1"},
             }),
         )),

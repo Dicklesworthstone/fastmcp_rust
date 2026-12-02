@@ -1281,6 +1281,26 @@ catalog. Stdio writes and individual receive turns retain their synchronous
 I/O limits. Backends without an upstream binding retain their synchronous
 catalog implementation.
 
+Exact-2024 HTTP/SSE callers can observe progress before the terminal response
+with `ClientHttpConnection::start_legacy_request_with_progress`, or
+`LegacySsePersistentReceiver::start_request_with_progress`. Include the request's
+`_meta.progressToken`, then drive its returned `LegacyHttpRequest` with
+`wait_with_progress` or `wait_with_progress_and_cancellation`. Progress ownership
+is reserved before the POST, so an early SSE update cannot escape into the
+connection's ordinary notification queue. Only valid, increasing updates for
+that exact token reach the callback, which runs on the waiting caller's task
+outside shared locks.
+
+Each observed request retains at most 64 undelivered progress events and 1 MiB
+of serialized JSON. A stalled consumer receives `LegacyProgressQueueFull` for
+its own request while the shared reader and sibling requests continue. Retired
+request tokens cannot be captured by a new observer until the corresponding
+late terminal response drains. The legacy HTTP proxy uses this path for live
+downstream progress, assigns a fresh upstream token to each invocation, and
+preserves the original downstream context's deadline, cancellation, and token.
+An already-owned terminal response survives cancellation raised by its final
+progress callback.
+
 With `proxy` and `websocket-experimental` enabled, an idle modern WebSocket
 client can also become a proxy upstream:
 
@@ -1319,12 +1339,31 @@ Its asynchronous APIs forward legacy catalogs, tool calls, resource reads,
 prompts, completion, logging controls, and resource subscribe/unsubscribe.
 Configured roots and sampling handlers stay attached to the upstream connection.
 Live progress and logs retain native cancellation and do not fill the retained
-notification queue. Resource updates received during requests use the proxy's
-acknowledged URI mapping.
+notification queue. Resource updates use the proxy's acknowledged URI mapping,
+including idle updates received through its caller-owned polling API.
 Logging changes are acknowledged before the associated request runs. Legacy
 identity and capabilities remain those negotiated during initialization.
 Modern completion-only fields are rejected before sending. This legacy adapter
 does not provide Tasks or a background catalog listener.
+
+Exact-2024 native WebSocket clients can receive notifications while no ordinary
+request is in flight. Call
+`WebSocketClient::poll_legacy_notification(cx, Some(&cancellation))`, or the
+sealed `legacy_2024::WebSocketClient::poll_server_notification(cx, &cancellation)`
+for typed events. A call returns a retained or newly received notification, or
+`None` after a 20 ms ingress turn. Keep the caller's runtime and timer alive.
+Cancellation or dropping the receive preserves partial frames and does not
+unsubscribe. Configured roots and sampling callbacks keep their connection
+owner; an admitted immediate reverse reply and existing cleanup retain their
+separate native bounds.
+
+For an exact-2024 native WebSocket proxy, repeatedly call
+`ProxyClient::poll_legacy_resource_updates(&context)` from a caller-owned driver
+to receive idle resource changes. Each turn releases the route mutex before
+waiting for the connection and forwards original or acknowledged rewritten
+URIs through that context's live subscription or publisher. The return value
+counts accepted URI emissions. The application owns this driver's lifetime,
+cancellation, and yielding between turns.
 
 Task subscription acknowledgement and event waits honor the opening operation's
 deadline and cancellation together with the listener owner's cancellation.

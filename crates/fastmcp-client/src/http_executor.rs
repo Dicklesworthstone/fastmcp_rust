@@ -522,6 +522,15 @@ const MAX_LEGACY_INTERLEAVED_CONTROL_FRAMES: usize = 64;
 #[cfg(feature = "legacy-2024-11-05")]
 const MAX_QUEUED_LEGACY_NOTIFICATIONS: usize = MAX_LEGACY_INTERLEAVED_CONTROL_FRAMES;
 
+/// Maximum undelivered progress events owned by one opted-in legacy request.
+/// A stalled consumer retires only its request; it never parks the SSE reader.
+#[cfg(feature = "legacy-2024-11-05")]
+const MAX_QUEUED_LEGACY_REQUEST_PROGRESS: usize = 64;
+
+/// Serialized JSON bytes retained by one legacy request's progress queue.
+#[cfg(feature = "legacy-2024-11-05")]
+const MAX_QUEUED_LEGACY_REQUEST_PROGRESS_BYTES: usize = 1024 * 1024;
+
 /// Maximum terminal response IDs retained after server-authorized cancellation.
 ///
 /// A legacy SSE peer can deliver the cancelled request's terminal response only
@@ -6177,6 +6186,7 @@ pub struct LegacyHttpRequest {
     state: Arc<std::sync::Mutex<LegacySsePersistentState>>,
     outbound: LegacySseHttpOutbound,
     deadline: Arc<std::sync::Mutex<LegacyHttpRequestDeadline>>,
+    progress: Option<Arc<LegacyHttpProgress>>,
     request_cx: Cx,
     terminal: bool,
 }
@@ -6194,7 +6204,58 @@ impl LegacyHttpRequest {
     /// idle/absolute response policy starts at POST acknowledgement, including
     /// time spent between creating this handle and first waiting on it.
     pub async fn wait(&mut self, cx: &Cx) -> Result<JsonRpcMessage, ClientHttpConnectionError> {
-        self.wait_inner(cx, None).await
+        self.wait_inner(cx, None, None).await
+    }
+
+    /// Awaits the terminal response while delivering request-owned progress.
+    ///
+    /// Start with [`ClientHttpConnection::start_legacy_request_with_progress`]
+    /// to reserve progress ownership before POST. Only finite, strictly
+    /// increasing updates with that exact token reach the callback. The
+    /// callback runs on this caller's task, outside shared locks, and should
+    /// return promptly. Already-admitted updates precede an owned terminal
+    /// response; caller cancellation cannot replace that terminal outcome.
+    ///
+    /// An undrained queue is bounded to 64 events and 1 MiB of serialized JSON.
+    /// Overflow fails only this request with
+    /// [`ClientHttpConnectionError::LegacyProgressQueueFull`]; sibling requests
+    /// and ordinary connection notifications remain independent. Calling
+    /// [`Self::wait`] instead drains owned progress without a callback.
+    pub async fn wait_with_progress<F>(
+        &mut self,
+        cx: &Cx,
+        on_progress: F,
+    ) -> Result<JsonRpcMessage, ClientHttpConnectionError>
+    where
+        F: FnMut(JsonRpcRequest) + Send,
+    {
+        fastmcp_core::runtime::CallerContextFuture::new(cx, async move {
+            let mut on_progress = on_progress;
+            self.wait_inner(cx, None, Some(&mut on_progress)).await
+        })
+        .await
+    }
+
+    /// Delivers live progress while honoring a separate request cancellation
+    /// domain. A terminal response already owned by the SSE reader wins the
+    /// cancellation election, including cancellation raised by its final
+    /// progress callback. Otherwise this handle retires itself before sending
+    /// the bounded exact-2024 cancellation control.
+    pub async fn wait_with_progress_and_cancellation<F>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        on_progress: F,
+    ) -> Result<JsonRpcMessage, ClientHttpConnectionError>
+    where
+        F: FnMut(JsonRpcRequest) + Send,
+    {
+        fastmcp_core::runtime::CallerContextFuture::new(cx, async move {
+            let mut on_progress = on_progress;
+            self.wait_inner(cx, Some(cancellation), Some(&mut on_progress))
+                .await
+        })
+        .await
     }
 
     /// Awaits this committed request while honoring an independent caller
@@ -6208,13 +6269,14 @@ impl LegacyHttpRequest {
         cx: &Cx,
         cancellation: &McpRequestCancellation,
     ) -> Result<JsonRpcMessage, ClientHttpConnectionError> {
-        self.wait_inner(cx, Some(cancellation)).await
+        self.wait_inner(cx, Some(cancellation), None).await
     }
 
     async fn wait_inner(
         &mut self,
         cx: &Cx,
         cancellation: Option<&McpRequestCancellation>,
+        mut on_progress: Option<&mut (dyn FnMut(JsonRpcRequest) + Send)>,
     ) -> Result<JsonRpcMessage, ClientHttpConnectionError> {
         self.deadline
             .lock()
@@ -6318,6 +6380,11 @@ impl LegacyHttpRequest {
                             task_cx.waker().wake_by_ref();
                         }
                     }
+                    if let Some(progress) = &self.progress
+                        && let Poll::Ready(notification) = progress.poll_next(task_cx)
+                    {
+                        return Poll::Ready(LegacyHttpRequestWait::Progress(notification));
+                    }
                     Poll::Pending
                 })
                 .await
@@ -6325,6 +6392,16 @@ impl LegacyHttpRequest {
             let (error, reason, cleanup_cx) = match outcome {
                 LegacyHttpRequestWait::Response(response) => {
                     self.terminal = true;
+                    // The reader already elected this terminal outcome. Drain
+                    // its bounded admitted transcript without giving a later
+                    // cancellation or deadline a second election.
+                    if let Some(progress) = &self.progress {
+                        for (notification, _) in progress.take_retained() {
+                            if let Some(callback) = on_progress.as_deref_mut() {
+                                callback(notification);
+                            }
+                        }
+                    }
                     return match response {
                         LegacyPersistentResponse::Response(response) => {
                             Ok(JsonRpcMessage::Response(response))
@@ -6345,7 +6422,19 @@ impl LegacyHttpRequest {
                                 LegacySseHttpClientError::Executor(error),
                             ))
                         }
+                        LegacyPersistentResponse::ProgressQueueFull => {
+                            Err(ClientHttpConnectionError::LegacyProgressQueueFull {
+                                request_id: self.commit.request_id.clone(),
+                            })
+                        }
                     };
+                }
+                LegacyHttpRequestWait::Progress(notification) => {
+                    if let Some(callback) = on_progress.as_deref_mut() {
+                        callback(notification);
+                    }
+                    asupersync::runtime::yield_now().await;
+                    continue;
                 }
                 LegacyHttpRequestWait::Closed => {
                     self.retire()?;
@@ -6572,6 +6661,13 @@ pub enum ClientHttpConnectionError {
     FinalExtensionAdmission(McpError),
     /// Too many interleaved legacy notifications accumulated before a response.
     LegacyNotificationQueueFull,
+    /// One opted-in request retained 64 undelivered progress events or more
+    /// than 1 MiB of serialized progress. Its late terminal response and
+    /// further progress remain owned by a bounded tombstone; siblings run on.
+    LegacyProgressQueueFull { request_id: RequestId },
+    /// The requested progress token is already captured by a live request or
+    /// is still draining after retirement. Refused before POST.
+    LegacyProgressTokenAlreadyInUse,
     /// Too many interleaved legacy notifications or reverse requests arrived
     /// before the correlated response.
     LegacyInterleavedControlFrameLimitExceeded { limit: usize },
@@ -6703,6 +6799,13 @@ impl fmt::Display for ClientHttpConnectionError {
             Self::LegacyNotificationQueueFull => formatter.write_str(
                 "legacy request received too many interleaved notifications before its response",
             ),
+            Self::LegacyProgressQueueFull { request_id } => write!(
+                formatter,
+                "legacy request {request_id:?} exceeded its undelivered progress limit (64 events or 1 MiB)",
+            ),
+            Self::LegacyProgressTokenAlreadyInUse => formatter.write_str(
+                "legacy request progress token is already owned by a live or draining request",
+            ),
             Self::LegacyInterleavedControlFrameLimitExceeded { limit } => write!(
                 formatter,
                 "legacy request received more than {limit} interleaved notifications or reverse requests before its response",
@@ -6795,6 +6898,8 @@ impl std::error::Error for ClientHttpConnectionError {
             | Self::LegacyFinalMetadata { .. }
             | Self::RegisteredExtensionMethodRequiresAdmission { .. }
             | Self::LegacyNotificationQueueFull
+            | Self::LegacyProgressQueueFull { .. }
+            | Self::LegacyProgressTokenAlreadyInUse
             | Self::LegacyInterleavedControlFrameLimitExceeded { .. }
             | Self::LegacyPersistentReceiverUnavailable
             | Self::LegacyReceiverNeedsRuntimeCx
@@ -7253,7 +7358,38 @@ impl ClientHttpConnection {
         parameters: serde_json::Value,
         request_id: RequestId,
     ) -> Result<LegacyHttpRequest, ClientHttpConnectionError> {
-        let method = method.as_ref();
+        self.start_legacy_request_inner(cx, method.as_ref(), parameters, request_id, false)
+            .await
+    }
+
+    /// Starts an exact-2024 request with exclusive live progress ownership.
+    ///
+    /// A valid `_meta.progressToken` reserves a bounded request-owned queue
+    /// before POST. Deliver it with [`LegacyHttpRequest::wait_with_progress`].
+    /// A token used by a live or retired operation cannot be captured until
+    /// that operation's terminal SSE frame is drained. Ordinary notifications
+    /// continue through the connection notification queue.
+    #[cfg(feature = "legacy-2024-11-05")]
+    pub async fn start_legacy_request_with_progress(
+        &mut self,
+        cx: &Cx,
+        method: impl AsRef<str>,
+        parameters: serde_json::Value,
+        request_id: RequestId,
+    ) -> Result<LegacyHttpRequest, ClientHttpConnectionError> {
+        self.start_legacy_request_inner(cx, method.as_ref(), parameters, request_id, true)
+            .await
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    async fn start_legacy_request_inner(
+        &mut self,
+        cx: &Cx,
+        method: &str,
+        parameters: serde_json::Value,
+        request_id: RequestId,
+        capture_progress: bool,
+    ) -> Result<LegacyHttpRequest, ClientHttpConnectionError> {
         if !matches!(self, Self::LegacySse(_)) {
             return Err(ClientHttpConnectionError::LegacyRequestOperationRequiresLegacy);
         }
@@ -7280,7 +7416,7 @@ impl ClientHttpConnection {
         persistent_receiver
             .as_ref()
             .expect("legacy receive pump installs its persistent receiver")
-            .start_request(cx, method, parameters, request_id)
+            .start_request_inner(cx, method, parameters, request_id, capture_progress)
             .await
     }
 
@@ -11726,6 +11862,64 @@ impl LegacySseOutboundSendError {
 struct LegacyPersistentResponseWaiter {
     sender: oneshot::Sender<LegacyPersistentResponse>,
     deadline: Arc<std::sync::Mutex<LegacyHttpRequestDeadline>>,
+    progress: Option<Arc<LegacyHttpProgress>>,
+}
+
+/// Progress ownership is installed before POST, so SSE events that outrun
+/// acknowledgement cannot escape into the connection notification queue.
+#[cfg(feature = "legacy-2024-11-05")]
+struct LegacyHttpProgress {
+    request_id: RequestId,
+    marker: fastmcp_protocol::ProgressMarker,
+    queue: std::sync::Mutex<LegacyHttpProgressQueue>,
+}
+
+#[cfg(feature = "legacy-2024-11-05")]
+#[derive(Default)]
+struct LegacyHttpProgressQueue {
+    notifications: VecDeque<(JsonRpcRequest, usize)>,
+    bytes: usize,
+    waker: Option<Waker>,
+}
+
+#[cfg(feature = "legacy-2024-11-05")]
+impl LegacyHttpProgress {
+    fn poll_next(&self, task_cx: &mut Context<'_>) -> Poll<JsonRpcRequest> {
+        // A caller waker can execute arbitrary code when cloned or dropped.
+        let mut replacement = Some(task_cx.waker().clone());
+        let (notification, previous) = {
+            let mut queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let notification = queue.notifications.pop_front().map(|(notification, bytes)| {
+                queue.bytes -= bytes;
+                notification
+            });
+            let previous = if notification.is_some() {
+                queue.waker.take()
+            } else {
+                queue.waker.replace(replacement.take().expect("replacement waker is present"))
+            };
+            (notification, previous)
+        };
+        drop(previous);
+        drop(replacement);
+        notification.map_or(Poll::Pending, Poll::Ready)
+    }
+
+    fn take_retained(&self) -> VecDeque<(JsonRpcRequest, usize)> {
+        let (notifications, previous) = {
+            let mut queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.bytes = 0;
+            (std::mem::take(&mut queue.notifications), queue.waker.take())
+        };
+        drop(previous);
+        notifications
+    }
 }
 
 /// Owns waiter retirement while POST acknowledgement is still pending. A
@@ -11764,11 +11958,13 @@ enum LegacyPersistentResponse {
     IdMismatch { actual: RequestId },
     Cancelled,
     Deadline(ModernHttpExecutorError),
+    ProgressQueueFull,
 }
 
 #[cfg(feature = "legacy-2024-11-05")]
 enum LegacyHttpRequestWait {
     Response(LegacyPersistentResponse),
+    Progress(JsonRpcRequest),
     Closed,
     Cancelled,
     Interrupted(ModernHttpExecutorError),
@@ -11838,14 +12034,14 @@ impl LegacyHttpRequestDeadline {
         }
     }
 
-    fn observe_progress(&mut self, progress: &crate::ClientProgressParams) {
+    fn observe_progress(&mut self, progress: &crate::ClientProgressParams) -> bool {
         if self.response.check().is_err()
             || !progress.is_semantically_valid_after(self.last_progress)
         {
-            return;
+            return false;
         }
         if self.response.progress_marker.as_ref() != Some(&progress.marker) {
-            return;
+            return false;
         }
         self.last_progress = Some(progress.progress);
         if let HttpResponseTimeoutPolicy::Ordinary(policy) = self.response.policy
@@ -11856,6 +12052,7 @@ impl LegacyHttpRequestDeadline {
         {
             *idle = next;
         }
+        true
     }
 }
 
@@ -11904,6 +12101,15 @@ impl Drop for LegacySseDeferredEffects {
     }
 }
 
+/// A retired token remains unavailable to a new captured owner until its
+/// terminal response arrives. Ordinary aliases keep their original global
+/// notification behavior; only a captured retirement consumes late progress.
+#[cfg(feature = "legacy-2024-11-05")]
+struct LegacyRetiredProgress {
+    marker: fastmcp_protocol::ProgressMarker,
+    captured: bool,
+}
+
 /// Small shared state touched only at message-routing and caller-admission
 /// boundaries. The reader owns all I/O; callers cannot poll or consume its
 /// SSE stream directly.
@@ -11912,6 +12118,9 @@ impl Drop for LegacySseDeferredEffects {
 struct LegacySsePersistentState {
     pending: HashMap<CorrelationKey, LegacyPersistentResponseWaiter>,
     cancelled_response_ids: VecDeque<RequestId>,
+    /// A subset of the bounded late-response tombstones. Tokens stay reserved
+    /// until that exact terminal frame is drained or the generation stops.
+    retired_progress_markers: HashMap<CorrelationKey, LegacyRetiredProgress>,
     notifications: VecDeque<JsonRpcRequest>,
     stopped: bool,
     /// The first admitted waiter in the current nonempty pending interval.
@@ -11984,6 +12193,7 @@ impl LegacySsePersistentState {
             .extend(self.pending.drain().map(|(_, waiter)| waiter));
         effects.stopped_gates.push(Arc::clone(&self.post_gate));
         self.cancelled_response_ids.clear();
+        self.retired_progress_markers.clear();
         self.notifications.clear();
         self.pending_changed(effects);
     }
@@ -12042,6 +12252,21 @@ fn retire_abandoned_persistent_waiter(
     let Some(waiter) = state.pending.remove(key) else {
         return Ok(LegacyPersistentWaiterRetirement::ReaderWon);
     };
+    if let Some(marker) = waiter
+        .deadline
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .response
+        .progress_marker
+        .clone()
+    {
+        state
+            .retired_progress_markers
+            .insert(key.clone(), LegacyRetiredProgress {
+                marker,
+                captured: waiter.progress.is_some(),
+            });
+    }
     effects.retired_waiters.push(waiter);
     state.pending_changed(effects);
     if state.cancelled_response_ids.len() >= MAX_QUEUED_LEGACY_CANCELLED_RESPONSE_IDS {
@@ -12078,11 +12303,133 @@ fn cancel_legacy_persistent_request(
             return Err(ClientHttpConnectionError::LegacyCancelledResponseQueueFull);
         }
         state.cancelled_response_ids.push_back(request_id);
+        if let Some(marker) = waiter
+            .deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .response
+            .progress_marker
+            .clone()
+        {
+            state
+                .retired_progress_markers
+                .insert(key, LegacyRetiredProgress {
+                    marker,
+                    captured: waiter.progress.is_some(),
+                });
+        }
         waiter
     };
     let _ = waiter.sender.send(cx, LegacyPersistentResponse::Cancelled);
     drop(effects);
     Ok(true)
+}
+
+/// Routes exact request-owned progress without waiting on its consumer. A
+/// full queue retires just that operation, preserving its late-response and
+/// late-progress identity while the shared reader continues for siblings.
+#[cfg(feature = "legacy-2024-11-05")]
+fn route_legacy_persistent_progress(
+    shared: &std::sync::Mutex<LegacySsePersistentState>,
+    cx: &Cx,
+    notification: JsonRpcRequest,
+) -> Option<JsonRpcRequest> {
+    if notification.method != NOTIFICATIONS_PROGRESS {
+        return Some(notification);
+    }
+    let Some(marker) = notification
+        .params
+        .as_ref()
+        .and_then(|params| params.get("progressToken"))
+        .cloned()
+        .and_then(|marker| serde_json::from_value::<fastmcp_protocol::ProgressMarker>(marker).ok())
+    else {
+        return Some(notification);
+    };
+    let admitted = notification
+        .params
+        .as_ref()
+        .and_then(|params| crate::parse_valid_client_progress(params, None));
+    let bytes = admitted.as_ref().map(|_| {
+        serde_json::to_vec(&notification)
+            .map_or(MAX_QUEUED_LEGACY_REQUEST_PROGRESS_BYTES + 1, |encoded| encoded.len())
+    });
+    let mut effects = LegacySseDeferredEffects::default();
+    let retired = {
+        let mut state = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.retired_progress_markers.values().any(|retired| {
+            retired.captured && retired.marker == marker
+        }) {
+            return None;
+        }
+        let owner = state.pending.iter().find_map(|(key, waiter)| {
+            waiter.progress.as_ref().and_then(|progress| {
+                (progress.marker == marker).then(|| (key.clone(), Arc::clone(progress)))
+            })
+        });
+        let Some((key, owner)) = owner else {
+            if let Some(progress) = &admitted {
+                for waiter in state.pending.values() {
+                    waiter
+                        .deadline
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .observe_progress(progress);
+                }
+            }
+            return Some(notification);
+        };
+        // An owned token cannot become an ordinary notification just because
+        // its remaining fields are malformed, repeated or decreasing.
+        let Some(progress) = admitted else {
+            return None;
+        };
+        if !state.pending[&key]
+            .deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .observe_progress(&progress)
+        {
+            return None;
+        }
+        let mut queue = owner
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bytes = bytes.expect("typed progress has a serialized byte count");
+        if queue.notifications.len() < MAX_QUEUED_LEGACY_REQUEST_PROGRESS
+            && let Some(retained) = queue.bytes.checked_add(bytes)
+            && retained <= MAX_QUEUED_LEGACY_REQUEST_PROGRESS_BYTES
+        {
+            queue.bytes = retained;
+            queue.notifications.push_back((notification, bytes));
+            if let Some(waker) = queue.waker.take() {
+                effects.reader_wakers.push(waker);
+            }
+            return None;
+        }
+        drop(queue);
+        let waiter = state.pending.remove(&key).expect("progress owner is still pending");
+        state.pending_changed(&mut effects);
+        // Admission reserves this slot before POST. Keep a defensive bound
+        // for internal callers that construct state directly.
+        if state.cancelled_response_ids.len() >= MAX_QUEUED_LEGACY_CANCELLED_RESPONSE_IDS {
+            effects.retired_waiters.push(waiter);
+            state.stop(&mut effects);
+            return None;
+        }
+        state.cancelled_response_ids.push_back(owner.request_id.clone());
+        state.retired_progress_markers.insert(key, LegacyRetiredProgress {
+            marker: owner.marker.clone(),
+            captured: true,
+        });
+        waiter
+    };
+    let _ = retired.sender.send(cx, LegacyPersistentResponse::ProgressQueueFull);
+    drop(effects);
+    None
 }
 
 /// Connection-owned dispatch for server-to-client exact-2024 callbacks.
@@ -12540,6 +12887,17 @@ impl LegacySsePersistentReceiver {
                                 Err(_) => break,
                             }
                         }
+                        let Some(notification) = route_legacy_persistent_progress(
+                            &task_state,
+                            &child_cx,
+                            notification,
+                        ) else {
+                            // Buffered SSE events may otherwise monopolize a
+                            // scheduler turn and fill even an active owner's
+                            // queue before its waiter can run.
+                            asupersync::runtime::yield_now().await;
+                            continue;
+                        };
                         let mut effects = LegacySseDeferredEffects::default();
                         let mut state = task_state
                             .lock()
@@ -12547,19 +12905,6 @@ impl LegacySsePersistentReceiver {
                         if state.notifications.len() >= MAX_QUEUED_LEGACY_NOTIFICATIONS {
                             state.stop(&mut effects);
                             break;
-                        }
-                        if notification.method == NOTIFICATIONS_PROGRESS
-                            && let Some(parameters) = notification.params.as_ref()
-                            && let Some(progress) =
-                                crate::parse_valid_client_progress(parameters, None)
-                        {
-                            for waiter in state.pending.values() {
-                                waiter
-                                    .deadline
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .observe_progress(&progress);
-                            }
                         }
                         state.notifications.push_back(notification);
                     }
@@ -12612,6 +12957,7 @@ impl LegacySsePersistentReceiver {
                                 .position(|cancelled| cancelled.correlates_with(&response_id))
                             {
                                 state.cancelled_response_ids.remove(position);
+                                state.retired_progress_markers.remove(&key);
                                 continue;
                             }
                             if let Some(waiter) = state.pending.remove(&key) {
@@ -12784,6 +13130,34 @@ impl LegacySsePersistentReceiver {
         parameters: serde_json::Value,
         request_id: RequestId,
     ) -> Result<LegacyHttpRequest, ClientHttpConnectionError> {
+        self.start_request_inner(cx, method, parameters, request_id, false)
+            .await
+    }
+
+    /// Starts with a request-owned progress queue installed before POST.
+    ///
+    /// The progress token, when present, must be unique among live
+    /// requests and retired requests whose terminal frame is still draining.
+    /// See [`LegacyHttpRequest::wait_with_progress`] for delivery and bounds.
+    pub async fn start_request_with_progress(
+        &self,
+        cx: &Cx,
+        method: &str,
+        parameters: serde_json::Value,
+        request_id: RequestId,
+    ) -> Result<LegacyHttpRequest, ClientHttpConnectionError> {
+        self.start_request_inner(cx, method, parameters, request_id, true)
+            .await
+    }
+
+    async fn start_request_inner(
+        &self,
+        cx: &Cx,
+        method: &str,
+        parameters: serde_json::Value,
+        request_id: RequestId,
+        capture_progress: bool,
+    ) -> Result<LegacyHttpRequest, ClientHttpConnectionError> {
         let key = request_id.correlation_key().map_err(|_| {
             ClientHttpConnectionError::Legacy(LegacySseHttpClientError::MessageEncodingFailed)
         })?;
@@ -12799,6 +13173,19 @@ impl LegacySsePersistentReceiver {
             })?,
         ));
         let (sender, receiver) = oneshot::channel();
+        let marker = deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .response
+            .progress_marker
+            .clone();
+        let progress = marker.as_ref().filter(|_| capture_progress).map(|marker| {
+            Arc::new(LegacyHttpProgress {
+                request_id: request_id.clone(),
+                marker: marker.clone(),
+                queue: std::sync::Mutex::new(LegacyHttpProgressQueue::default()),
+            })
+        });
         let mut effects = LegacySseDeferredEffects::default();
         {
             let mut state = self
@@ -12808,7 +13195,13 @@ impl LegacySsePersistentReceiver {
             if state.stopped {
                 return Err(state.stopped_error());
             }
-            if state.pending.len() >= MAX_PERSISTENT_LEGACY_RESPONSE_WAITERS {
+            // Every admitted waiter reserves one retirement slot. A slow
+            // progress consumer can therefore fail locally without forcing
+            // the reader to abandon sibling correlation state.
+            if state.pending.len() >= MAX_PERSISTENT_LEGACY_RESPONSE_WAITERS
+                || state.pending.len().saturating_add(state.cancelled_response_ids.len())
+                    >= MAX_QUEUED_LEGACY_CANCELLED_RESPONSE_IDS
+            {
                 return Err(ClientHttpConnectionError::LegacyPersistentResponseQueueFull);
             }
             if state
@@ -12823,6 +13216,24 @@ impl LegacySsePersistentReceiver {
             if state.pending.contains_key(&key) {
                 return Err(ClientHttpConnectionError::LegacyPersistentResponseQueueFull);
             }
+            if let Some(marker) = &marker
+                && (state.retired_progress_markers.values().any(|retired| {
+                        &retired.marker == marker && (progress.is_some() || retired.captured)
+                    })
+                    || state.pending.values().any(|waiter| {
+                        (progress.is_some() || waiter.progress.is_some())
+                            && waiter
+                                .deadline
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .response
+                                .progress_marker
+                                .as_ref()
+                                == Some(marker)
+                    }))
+            {
+                return Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse);
+            }
             if state.pending.is_empty() {
                 state.pending_since = Some(self.clock_cx.now());
             }
@@ -12831,6 +13242,7 @@ impl LegacySsePersistentReceiver {
                 LegacyPersistentResponseWaiter {
                     sender,
                     deadline: Arc::clone(&deadline),
+                    progress: progress.clone(),
                 },
             );
             state.pending_changed(&mut effects);
@@ -12902,6 +13314,7 @@ impl LegacySsePersistentReceiver {
             state: Arc::clone(&self.state),
             outbound: self.outbound.clone(),
             deadline,
+            progress,
             request_cx: cx.clone(),
             terminal: false,
         })
@@ -16640,6 +17053,7 @@ mod tests {
         let cx = Cx::for_request();
         LegacyPersistentResponseWaiter {
             sender,
+            progress: None,
             deadline: Arc::new(std::sync::Mutex::new(
                 super::LegacyHttpRequestDeadline::new(
                     &cx,
@@ -27115,6 +27529,413 @@ mod tests {
         assert_eq!(notification.method, "notifications/progress");
         assert!(connection.take_legacy_notification().is_none());
         server.join().expect("legacy request server must join");
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    mod legacy_http_progress_tests {
+        use super::*;
+        use asupersync::cx::cap::CapSetRuntimeMask;
+
+        fn peer(
+            script: impl FnOnce(&TcpListener, &mut TcpStream, &mpsc::Receiver<()>, Instant)
+                + Send
+                + 'static,
+        ) -> (String, String, mpsc::SyncSender<()>, thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let sse_target = format!("http://{address}/legacy-sse");
+            let message_target = format!("http://{address}/legacy-message");
+            let advertised = message_target.clone();
+            let (stop, stopped) = mpsc::sync_channel(1);
+            let server = thread::spawn(move || {
+                let deadline = Instant::now() + LEGACY_TEST_PEER_BOUND;
+                let Some(mut sse) = accept_legacy_test_peer(&listener, &stopped, deadline).unwrap()
+                else {
+                    return;
+                };
+                assert!(read_request(&mut sse).head.starts_with("GET /legacy-sse "));
+                begin_chunked_sse(&mut sse);
+                write_chunked_sse_event(
+                    &mut sse,
+                    &format!("event: endpoint\ndata: {advertised}\n\n"),
+                );
+                script(&listener, &mut sse, &stopped, deadline);
+            });
+            (sse_target, message_target, stop, server)
+        }
+
+        fn post(
+            listener: &TcpListener,
+            stop: &mpsc::Receiver<()>,
+            deadline: Instant,
+        ) -> serde_json::Value {
+            let mut stream = accept_legacy_test_peer(listener, stop, deadline)
+                .unwrap()
+                .expect("the expected legacy POST arrives within its bound");
+            let request = serde_json::from_slice(&read_request(&mut stream).body).unwrap();
+            write_response(&mut stream, 202, "application/json", b"");
+            request
+        }
+
+        fn message(sse: &mut TcpStream, body: serde_json::Value) {
+            write_chunked_sse_event(sse, &format!("event: message\ndata: {body}\n\n"));
+        }
+
+        fn progress(sse: &mut TcpStream, marker: serde_json::Value, value: usize) {
+            message(sse, serde_json::json!({
+                "jsonrpc":"2.0", "method":"notifications/progress",
+                "params":{"progressToken":marker, "progress":value}
+            }));
+        }
+
+        fn terminal(sse: &mut TcpStream, id: i64) {
+            message(sse, serde_json::json!({"jsonrpc":"2.0", "id":id, "result":{}}));
+        }
+
+        fn connection(cx: &Cx, sse: &str, messages: &str) -> ClientHttpConnection {
+            runtime_block_on(ClientHttpConnection::connect(
+                cx,
+                plan("http://127.0.0.1:9/mcp", sse, messages, ProtocolPolicy::LegacyOnly),
+                ClientInfo { name: "live-progress".to_owned(), version: "1".to_owned() },
+                ClientCapabilities::default(),
+            ))
+            .unwrap()
+        }
+
+        async fn drive_until(mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + LEGACY_TEST_PEER_BOUND;
+            while !ready() {
+                assert!(Instant::now() < deadline, "legacy progress state settles within its bound");
+                asupersync::runtime::yield_now().await;
+            }
+        }
+
+        #[test]
+        fn live_progress_exceeds_global_queue_bound_without_stealing_siblings_or_notifications() {
+            let (observed, wait_observed) = mpsc::sync_channel(1);
+            let (done, wait_done) = mpsc::sync_channel(1);
+            let (sse, messages, _stop, server) = peer(move |listener, stream, stop, deadline| {
+                assert_eq!(post(listener, stop, deadline)["id"], 91);
+                assert_eq!(post(listener, stop, deadline)["id"], 92);
+                progress(stream, serde_json::json!("foreign"), 1);
+                progress(stream, serde_json::json!("7"), 1);
+                message(stream, serde_json::json!({
+                    "jsonrpc":"2.0", "method":"notifications/resources/list_changed"
+                }));
+                message(stream, serde_json::json!({
+                    "jsonrpc":"2.0", "method":"notifications/progress",
+                    "params":{"progressToken":"work", "progress":0, "unexpected":true}
+                }));
+                for value in 1..=96 {
+                    progress(stream, serde_json::json!("work"), value);
+                    // The terminal result cannot be sent until the caller has
+                    // actually observed each update through the public API.
+                    wait_observed.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
+                    if value == 1 {
+                        progress(stream, serde_json::json!("work"), 1);
+                        progress(stream, serde_json::json!("work"), 0);
+                    }
+                    if value == 32 {
+                        progress(stream, serde_json::json!(7), 42);
+                        terminal(stream, 92);
+                    }
+                }
+                terminal(stream, 91);
+                wait_done.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
+                finish_chunked_sse(stream);
+            });
+            let cx = HTTP_TEST_RUNTIME.with(|runtime| {
+                runtime.request_cx_with_budget(asupersync::Budget::INFINITE)
+            });
+            let mut connection = connection(&cx, &sse, &messages);
+            runtime_block_on(async {
+                let mut first = connection.start_legacy_request_with_progress(
+                    &cx, "ping", serde_json::json!({"_meta":{"progressToken":"work"}}), RequestId::Number(91),
+                ).await.unwrap();
+                assert!(matches!(connection.start_legacy_request(
+                    &cx, "ping", serde_json::json!({"_meta":{"progressToken":"work"}}), RequestId::Number(99),
+                ).await, Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)));
+                let mut sibling = connection.start_legacy_request_with_progress(
+                    &cx, "ping", serde_json::json!({"_meta":{"progressToken":7}}), RequestId::Number(92),
+                ).await.unwrap();
+                let mut seen = 0;
+                let result = first.wait_with_progress(&cx, |notification| {
+                    seen += 1;
+                    assert_eq!(notification.params.as_ref().unwrap()["progress"], seen);
+                    observed.try_send(()).unwrap();
+                }).await.unwrap();
+                assert!(matches!(result, JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(91))));
+                assert_eq!(seen, 96);
+                let mut sibling_seen = Vec::new();
+                let result = sibling.wait_with_progress(&cx, |notification| {
+                    sibling_seen.push(notification.params.unwrap()["progress"].clone());
+                }).await.unwrap();
+                assert!(matches!(result, JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(92))));
+                assert_eq!(sibling_seen, vec![serde_json::json!(42)]);
+                let foreign = connection.take_legacy_notification().unwrap();
+                assert_eq!(foreign.params.unwrap()["progressToken"], "foreign");
+                let string_marker = connection.take_legacy_notification().unwrap();
+                assert_eq!(string_marker.params.unwrap()["progressToken"], "7");
+                assert_eq!(connection.take_legacy_notification().unwrap().method,
+                    "notifications/resources/list_changed");
+                assert!(connection.take_legacy_notification().is_none());
+            });
+            done.send(()).unwrap();
+            server.join().unwrap();
+        }
+
+        fn overflow_is_request_local(bytes: bool) {
+            let (release, wait_release) = mpsc::sync_channel(1);
+            let (late, wait_late) = mpsc::sync_channel(1);
+            let (done, wait_done) = mpsc::sync_channel(1);
+            let (sse, messages, _stop, server) = peer(move |listener, stream, stop, deadline| {
+                assert_eq!(post(listener, stop, deadline)["id"], 91);
+                assert_eq!(post(listener, stop, deadline)["id"], 92);
+                wait_release.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
+                for value in 1..=96 {
+                    let mut parameters = serde_json::json!({"progressToken":"stalled", "progress":value});
+                    if bytes && value <= 2 {
+                        parameters["message"] = serde_json::json!("x".repeat(600 * 1024));
+                    }
+                    message(stream, serde_json::json!({
+                        "jsonrpc":"2.0", "method":"notifications/progress", "params":parameters
+                    }));
+                }
+                terminal(stream, 92);
+                wait_late.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
+                // Rejected duplicate tokens must not have emitted a POST.
+                assert!(matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+                terminal(stream, 91);
+                assert_eq!(post(listener, stop, deadline)["id"], 95);
+                progress(stream, serde_json::json!("stalled"), 1);
+                terminal(stream, 95);
+                wait_done.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
+                finish_chunked_sse(stream);
+            });
+            let cx = HTTP_TEST_RUNTIME.with(|runtime| {
+                runtime.request_cx_with_budget(asupersync::Budget::INFINITE)
+            });
+            let mut connection = connection(&cx, &sse, &messages);
+            runtime_block_on(async {
+                let parameters = serde_json::json!({"_meta":{"progressToken":"stalled"}});
+                let mut first = connection.start_legacy_request_with_progress(
+                    &cx, "ping", parameters.clone(), RequestId::Number(91),
+                ).await.unwrap();
+                let mut sibling = connection.start_legacy_request(
+                    &cx, "ping", serde_json::json!({}), RequestId::Number(92),
+                ).await.unwrap();
+                release.send(()).unwrap();
+                // Deliberately do not poll the owner's callback until its
+                // bounded queue has overflowed; the sibling still completes.
+                let sibling_result = sibling.wait(&cx).await.unwrap();
+                assert!(matches!(sibling_result, JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(92))));
+                let mut retained = 0;
+                assert!(matches!(first.wait_with_progress(&cx, |_| retained += 1).await,
+                    Err(ClientHttpConnectionError::LegacyProgressQueueFull { request_id: RequestId::Number(91) })));
+                assert_eq!(retained, if bytes { 1 } else { 64 });
+                assert!(connection.take_legacy_notification().is_none());
+                assert!(matches!(connection.start_legacy_request(
+                    &cx, "ping", parameters.clone(), RequestId::Number(93),
+                ).await, Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)));
+                assert!(matches!(connection.start_legacy_request_with_progress(
+                    &cx, "ping", parameters.clone(), RequestId::Number(94),
+                ).await, Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)));
+                let receiver = connection.legacy_persistent_receiver().unwrap();
+                assert!(!receiver.state.lock().unwrap().stopped);
+                late.send(()).unwrap();
+                drive_until(|| receiver.state.lock().unwrap().cancelled_response_ids.is_empty()).await;
+                assert!(receiver.state.lock().unwrap().retired_progress_markers.is_empty());
+                let mut reused = connection.start_legacy_request_with_progress(
+                    &cx, "ping", parameters, RequestId::Number(95),
+                ).await.unwrap();
+                let mut reused_seen = 0;
+                reused.wait_with_progress(&cx, |_| reused_seen += 1).await.unwrap();
+                assert_eq!(reused_seen, 1);
+            });
+            done.send(()).unwrap();
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn slow_progress_consumer_overflow_retires_only_its_request() {
+            overflow_is_request_local(false);
+        }
+
+        #[test]
+        fn progress_byte_budget_retires_only_its_request() {
+            overflow_is_request_local(true);
+        }
+
+        fn retired_progress_stays_owned(drop_owner: bool) {
+            let (release, wait_release) = mpsc::sync_channel(1);
+            let (done, wait_done) = mpsc::sync_channel(1);
+            let (sse, messages, _stop, server) = peer(move |listener, stream, stop, deadline| {
+                assert_eq!(post(listener, stop, deadline)["id"], 91);
+                assert_eq!(post(listener, stop, deadline)["id"], 92);
+                if !drop_owner {
+                    let cancelled = post(listener, stop, deadline);
+                    assert_eq!(cancelled["method"], "notifications/cancelled");
+                    assert_eq!(cancelled["params"]["requestId"], 91);
+                }
+                wait_release.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
+                for value in 1..=96 {
+                    progress(stream, serde_json::json!("retired"), value);
+                }
+                terminal(stream, 91);
+                terminal(stream, 92);
+                wait_done.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
+                finish_chunked_sse(stream);
+            });
+            let cx = HTTP_TEST_RUNTIME.with(|runtime| {
+                runtime.request_cx_with_budget(asupersync::Budget::INFINITE)
+            });
+            let mut connection = connection(&cx, &sse, &messages);
+            runtime_block_on(async {
+                let parameters = serde_json::json!({"_meta":{"progressToken":"retired"}});
+                let mut first = connection.start_legacy_request_with_progress(
+                    &cx, "ping", parameters.clone(), RequestId::Number(91),
+                ).await.unwrap();
+                let mut sibling = connection.start_legacy_request(
+                    &cx, "ping", serde_json::json!({}), RequestId::Number(92),
+                ).await.unwrap();
+                if drop_owner {
+                    drop(first);
+                } else {
+                    first.cancel(&cx, None).await.unwrap();
+                }
+                assert!(matches!(connection.start_legacy_request(
+                    &cx, "ping", parameters, RequestId::Number(93),
+                ).await, Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)));
+                release.send(()).unwrap();
+                assert!(matches!(sibling.wait(&cx).await.unwrap(),
+                    JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(92))));
+                assert!(connection.take_legacy_notification().is_none());
+                let receiver = connection.legacy_persistent_receiver().unwrap();
+                let state = receiver.state.lock().unwrap();
+                assert!(!state.stopped);
+                assert!(state.retired_progress_markers.is_empty());
+            });
+            done.send(()).unwrap();
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn cancellation_keeps_late_progress_out_of_sibling_and_global_queues() {
+            retired_progress_stays_owned(false);
+        }
+
+        #[test]
+        fn dropping_a_handle_keeps_late_progress_out_of_sibling_and_global_queues() {
+            retired_progress_stays_owned(true);
+        }
+
+        #[test]
+        fn ordinary_retirement_blocks_capture_takeover_without_consuming_ordinary_progress() {
+            let (release, wait_release) = mpsc::sync_channel(1);
+            let (late, wait_late) = mpsc::sync_channel(1);
+            let (done, wait_done) = mpsc::sync_channel(1);
+            let (sse, messages, _stop, server) = peer(move |listener, stream, stop, deadline| {
+                assert_eq!(post(listener, stop, deadline)["id"], 91);
+                assert_eq!(post(listener, stop, deadline)["id"], 92);
+                wait_release.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
+                progress(stream, serde_json::json!("ordinary"), 1);
+                terminal(stream, 92);
+                // A new captured owner with id93 must have been refused;
+                // ordinary aliases still retain their existing global lane.
+                assert_eq!(post(listener, stop, deadline)["id"], 94);
+                progress(stream, serde_json::json!("ordinary"), 2);
+                terminal(stream, 94);
+                wait_late.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
+                terminal(stream, 91);
+                assert_eq!(post(listener, stop, deadline)["id"], 95);
+                progress(stream, serde_json::json!("ordinary"), 3);
+                terminal(stream, 95);
+                wait_done.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
+                finish_chunked_sse(stream);
+            });
+            let cx = HTTP_TEST_RUNTIME.with(|runtime| {
+                runtime.request_cx_with_budget(asupersync::Budget::INFINITE)
+            });
+            let mut connection = connection(&cx, &sse, &messages);
+            runtime_block_on(async {
+                let parameters = serde_json::json!({"_meta":{"progressToken":"ordinary"}});
+                let first = connection.start_legacy_request(
+                    &cx, "ping", parameters.clone(), RequestId::Number(91),
+                ).await.unwrap();
+                let mut sibling = connection.start_legacy_request(
+                    &cx, "ping", serde_json::json!({}), RequestId::Number(92),
+                ).await.unwrap();
+                drop(first);
+                release.send(()).unwrap();
+                sibling.wait(&cx).await.unwrap();
+                assert_eq!(connection.take_legacy_notification().unwrap().params.unwrap()["progress"], 1);
+                assert!(matches!(connection.start_legacy_request_with_progress(
+                    &cx, "ping", parameters.clone(), RequestId::Number(93),
+                ).await, Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)));
+                let mut alias = connection.start_legacy_request(
+                    &cx, "ping", parameters.clone(), RequestId::Number(94),
+                ).await.unwrap();
+                alias.wait(&cx).await.unwrap();
+                assert_eq!(connection.take_legacy_notification().unwrap().params.unwrap()["progress"], 2);
+                late.send(()).unwrap();
+                let receiver = connection.legacy_persistent_receiver().unwrap();
+                drive_until(|| receiver.state.lock().unwrap().cancelled_response_ids.is_empty()).await;
+                let mut captured = connection.start_legacy_request_with_progress(
+                    &cx, "ping", parameters, RequestId::Number(95),
+                ).await.unwrap();
+                let mut seen = Vec::new();
+                captured.wait_with_progress(&cx, |notification| {
+                    seen.push(notification.params.unwrap()["progress"].clone());
+                }).await.unwrap();
+                assert_eq!(seen, vec![serde_json::json!(3)]);
+                assert!(connection.take_legacy_notification().is_none());
+            });
+            done.send(()).unwrap();
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn owned_terminal_wins_cancellation_from_its_last_progress_callback() {
+            let (done, wait_done) = mpsc::sync_channel(1);
+            let (sse, messages, _stop, server) = peer(move |listener, stream, stop, deadline| {
+                assert_eq!(post(listener, stop, deadline)["id"], 91);
+                progress(stream, serde_json::json!("terminal"), 1);
+                terminal(stream, 91);
+                wait_done.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
+                // Cancellation may already have closed the owned SSE body.
+                finish_chunked_sse_allowing_closed_peer(stream);
+            });
+            let cx = HTTP_TEST_RUNTIME.with(|runtime| {
+                runtime.request_cx_with_budget(asupersync::Budget::INFINITE)
+            });
+            let mut connection = connection(&cx, &sse, &messages);
+            runtime_block_on(async {
+                let mut first = connection.start_legacy_request_with_progress(
+                    &cx, "ping", serde_json::json!({"_meta":{"progressToken":"terminal"}}), RequestId::Number(91),
+                ).await.unwrap();
+                drive_until(|| first.receiver.is_ready()).await;
+                let restricted = {
+                    let _caller = Cx::set_current(Some(cx.clone()));
+                    let _restriction = Cx::push_restriction(
+                        asupersync::cx::cap::CapSet::<true, true, true, false, true>::MASK,
+                    );
+                    Cx::current().unwrap()
+                };
+                let mut seen = 0;
+                let result = first.wait_with_progress(&restricted, |_| {
+                    let caller = Cx::current().unwrap();
+                    assert_eq!(caller.task_id(), restricted.task_id());
+                    assert!(!caller.capabilities().io);
+                    seen += 1;
+                    cx.cancel_with(CancelKind::User, Some("cancel from the final progress callback"));
+                }).await.unwrap();
+                assert_eq!(seen, 1);
+                assert!(matches!(result, JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(91))));
+            });
+            done.send(()).unwrap();
+            server.join().unwrap();
+        }
     }
 
     #[cfg(feature = "legacy-2024-11-05")]

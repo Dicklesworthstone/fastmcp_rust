@@ -9,6 +9,8 @@ mod websocket;
 pub use websocket::ProxyWebSocketClient;
 #[cfg(feature = "websocket")]
 use websocket::{PreparedProxyWebSocketCatalogListener, PreparedProxyWebSocketRequest};
+#[cfg(all(feature = "websocket", feature = "legacy-2024-11-05"))]
+use websocket::PreparedProxyWebSocketLegacyPoll;
 #[cfg(all(feature = "websocket", feature = "tasks"))]
 use websocket::{PreparedProxyWebSocketTaskListener, PreparedProxyWebSocketTaskRequest};
 
@@ -756,10 +758,26 @@ impl ProxyLegacyHttpRequest {
         Self { request, handle }
     }
 
-    async fn wait(&mut self, cx: &Cx) -> McpResult<JsonRpcResponse> {
+    async fn wait(&mut self, ctx: &McpContext) -> McpResult<JsonRpcResponse> {
         match self
             .handle
-            .wait(cx)
+            .wait_with_progress(ctx.cx(), |notification| {
+                // The HTTP handle already owns the exact upstream marker.
+                // Reporting through this context restores the originating
+                // downstream token without sharing it across upstream calls.
+                let Some(progress) = progress_from_legacy_notification(&notification) else {
+                    return;
+                };
+                if let Some(total) = progress.total {
+                    ctx.report_progress_with_total(
+                        progress.progress,
+                        total,
+                        progress.message.as_deref(),
+                    );
+                } else {
+                    ctx.report_progress(progress.progress, progress.message.as_deref());
+                }
+            })
             .await
             .map_err(proxy_http_connection_error)?
         {
@@ -1826,6 +1844,17 @@ pub trait ProxyBackend: Send {
     /// frames retained by the last upstream request or shared SSE stream.
     fn take_legacy_peer_notifications(&mut self) -> McpResult<ProxyLegacyPeerNotifications> {
         Ok(ProxyLegacyPeerNotifications::default())
+    }
+
+    /// Prepares one caller-owned native exact-2024 WebSocket receive turn.
+    /// The sealed owner acquires its async connection lock only after the
+    /// proxy releases its synchronous route mutex.
+    #[doc(hidden)]
+    #[cfg(all(feature = "websocket", feature = "legacy-2024-11-05"))]
+    fn prepare_native_websocket_legacy_poll(
+        &mut self,
+    ) -> McpResult<Option<PreparedProxyWebSocketLegacyPoll>> {
+        Ok(None)
     }
 
     /// Returns the upstream initialize/discover instructions, if the peer
@@ -9478,8 +9507,13 @@ impl ProxyBackend for ProxyHttpClient {
             inbound_logging_level(ctx),
             inbound_client_capabilities(ctx),
         )?;
-        if let Some(marker) = ctx.progress_marker() {
-            overlay_legacy_progress_token(&mut parameters, marker)?;
+        let request_id = self.next_request_id()?;
+        if ctx.progress_marker().is_some()
+            || parameters.pointer("/_meta/progressToken").is_some()
+        {
+            // Downstream peers may independently choose the same token.
+            // Scope it to this connection's unique upstream request ID.
+            overlay_legacy_progress_token(&mut parameters, &serde_json::json!(&request_id))?;
         }
         let request = CoreRequest::decode(ProtocolEra::Legacy2024, method, Some(&parameters))
             .map_err(|error| {
@@ -9487,7 +9521,6 @@ impl ProxyBackend for ProxyHttpClient {
                     "Proxy HTTP request is invalid for the selected upstream era: {error}"
                 ))
             })?;
-        let request_id = self.next_request_id()?;
         Ok(Some(PreparedLegacyHttpStart {
             request,
             method: method.to_owned(),
@@ -9515,8 +9548,11 @@ impl ProxyBackend for ProxyHttpClient {
             inbound_logging_level(ctx),
             inbound_client_capabilities(ctx),
         )?;
-        if let Some(marker) = ctx.progress_marker() {
-            overlay_legacy_progress_token(&mut parameters, marker)?;
+        let request_id = self.next_request_id()?;
+        if ctx.progress_marker().is_some()
+            || parameters.pointer("/_meta/progressToken").is_some()
+        {
+            overlay_legacy_progress_token(&mut parameters, &serde_json::json!(&request_id))?;
         }
         let request = CoreRequest::decode(ProtocolEra::Legacy2024, method, Some(&parameters))
             .map_err(|error| {
@@ -9524,11 +9560,10 @@ impl ProxyBackend for ProxyHttpClient {
                     "Proxy HTTP request is invalid for the selected upstream era: {error}"
                 ))
             })?;
-        let request_id = self.next_request_id()?;
         let handle = poll_on_cx(
             &self.cx,
             self.connection
-                .start_legacy_request(&self.cx, method, parameters, request_id),
+                .start_legacy_request_with_progress(&self.cx, method, parameters, request_id),
         )
         .map_err(proxy_http_connection_error)?;
         Ok(Some(ProxyLegacyHttpRequest::new(request, handle)))
@@ -11510,16 +11545,24 @@ fn response_for_request(raw_frame: &[u8], request_id: &RequestId) -> McpResult<P
 fn proxy_http_connection_error(error: ClientHttpConnectionError) -> McpError {
     match error {
         ClientHttpConnectionError::LegacyRequestCancelled { .. } => McpError::request_cancelled(),
+        ClientHttpConnectionError::Legacy(
+            fastmcp_client::http_executor::LegacySseHttpClientError::Cancelled
+            | fastmcp_client::http_executor::LegacySseHttpClientError::Executor(
+                fastmcp_client::http_executor::ModernHttpExecutorError::Cancelled,
+            ),
+        ) => McpError::request_cancelled(),
         error @ (ClientHttpConnectionError::LegacyResponseStreamEnded { .. }
         | ClientHttpConnectionError::LegacyUnexpectedMessage { .. }
         | ClientHttpConnectionError::LegacyResponseIdMismatch { .. }
         | ClientHttpConnectionError::LegacyCancelledResponseQueueFull
         | ClientHttpConnectionError::LegacyCancelledRequestStillDraining { .. }
         | ClientHttpConnectionError::LegacyNotificationQueueFull
+        | ClientHttpConnectionError::LegacyProgressQueueFull { .. }
         | ClientHttpConnectionError::LegacyInterleavedControlFrameLimitExceeded {
             ..
         }) => McpError::invalid_request(format!("Proxy HTTP legacy request failed: {error}")),
         error @ (ClientHttpConnectionError::LegacyFinalMetadata { .. }
+        | ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse
         | ClientHttpConnectionError::RegisteredExtensionMethodRequiresAdmission {
             ..
         }) => McpError::invalid_params(format!("Proxy HTTP legacy request failed: {error}")),
@@ -12912,14 +12955,22 @@ impl ProxyClient {
         mut request: ProxyLegacyHttpRequest,
         method: &str,
     ) -> McpResult<CoreResult> {
-        let response = await_proxy_request_or_cancellation(
-            ctx,
-            Box::pin(async { request.wait(ctx.cx()).await }),
+        // Framework deadlines, shared ceilings and lease revocation remain
+        // guarded even while raw HTTP I/O is silent. Only this sealed native
+        // handle's correlated terminal may survive a cancellation raised by
+        // its final progress callback during the same poll.
+        let cancellation = ctx.request_cancellation();
+        let response = await_proxy_operation_with_cancellation_priority(
+            ctx.cx(),
+            &cancellation,
+            request.wait(ctx),
+            Some(ctx),
+            Some(Result::is_ok),
         )
         .await;
         match response {
             Ok(response) => request.decode_response(response, method),
-            Err(error) if ctx.request_cancellation().is_cancel_requested() => {
+            Err(error) if cancellation.is_cancel_requested() => {
                 request.cancel(ctx.cx()).await?;
                 Err(error)
             }
@@ -12952,7 +13003,7 @@ impl ProxyClient {
             let handle = await_proxy_request_or_cancellation(ctx, async {
                 prepared
                     .receiver
-                    .start_request(
+                    .start_request_with_progress(
                         ctx.cx(),
                         &prepared.method,
                         prepared.parameters,
@@ -13159,6 +13210,61 @@ impl ProxyClient {
         self.with_backend(|backend| backend.set_log_level(level))
     }
 
+    /// Receives idle exact-2024 WebSocket resource updates on the caller runtime.
+    ///
+    /// Call repeatedly from a caller-owned driver while its notification
+    /// context remains live. Each call releases the route mutex before taking
+    /// the shared connection's receive lock. Ingress waits for at most 20 ms;
+    /// lock acquisition follows the caller budget and already-admitted reverse
+    /// replies finish under the native client's separate bounded cleanup.
+    /// No background task or modern subscription listener is opened.
+    ///
+    /// Existing upstream subscriptions and configured reverse callbacks keep
+    /// their owners. Resource URI rewrites are applied only after their
+    /// subscription acknowledgement, and delivery uses the supplied context's
+    /// live subscriptions or publisher. The return value counts distinct URI
+    /// notifications accepted by that context. Other connection notifications
+    /// do not acquire this driver's request-scoped log or progress callbacks.
+    /// Unsupported transports and modern upstreams return an error.
+    #[cfg(all(feature = "websocket", feature = "legacy-2024-11-05"))]
+    pub async fn poll_legacy_resource_updates(&self, ctx: &McpContext) -> McpResult<usize> {
+        ctx.ensure_live()?;
+        let prepared = self
+            .with_backend(|backend| backend.prepare_native_websocket_legacy_poll())?
+            .ok_or_else(|| {
+                McpError::invalid_request(
+                    "Idle legacy resource polling requires a native exact-2024 WebSocket upstream",
+                )
+            })?;
+        prepared.poll(ctx).await?;
+        ctx.ensure_live()?;
+        let drained = self.with_backend(|backend| backend.take_legacy_peer_notifications())?;
+        let targets = {
+            let rewrites = self.subscription_rewrites.lock().map_err(|_| {
+                McpError::internal_error("Proxy subscription rewrite lock poisoned")
+            })?;
+            let mut seen = HashSet::new();
+            let mut targets = Vec::new();
+            for uri in drained.updated_uris {
+                if seen.insert(uri.clone()) {
+                    targets.push(uri.clone());
+                }
+                if let Some(downstream) = rewrites.get(&uri)
+                    && seen.insert(downstream.clone())
+                {
+                    targets.push(downstream.clone());
+                }
+            }
+            targets
+        };
+        let mut delivered = 0;
+        for uri in targets {
+            ctx.ensure_live()?;
+            delivered += usize::from(ctx.notify_resource_updated(&uri));
+        }
+        Ok(delivered)
+    }
+
     fn relay_resource_updated_notifications(&self, ctx: &McpContext) -> McpResult<()> {
         let drained = self.with_backend(|backend| backend.take_legacy_peer_notifications())?;
         let rewrites = self
@@ -13212,7 +13318,6 @@ impl ProxyClient {
                 request,
                 fastmcp_protocol::methods::COMPLETION_COMPLETE,
             )?;
-            ctx.checkpoint()?;
             self.relay_resource_updated_notifications(ctx)?;
             return self.admit_upstream_result("completion/complete", result);
         }
@@ -13288,7 +13393,6 @@ impl ProxyClient {
                 )
                 .await?
             {
-                ctx.checkpoint()?;
                 self.relay_resource_updated_notifications(ctx)?;
                 return self.admit_upstream_result("completion/complete", result);
             }
@@ -13525,7 +13629,6 @@ impl ProxyClient {
                 request,
                 fastmcp_protocol::methods::TOOLS_CALL,
             )?;
-            ctx.checkpoint()?;
             self.relay_resource_updated_notifications(ctx)?;
             return self.admit_upstream_result("tools/call", result);
         }
@@ -13588,7 +13691,7 @@ impl ProxyClient {
         })? {
             let handle = prepared
                 .receiver
-                .start_request(
+                .start_request_with_progress(
                     ctx.cx(),
                     &prepared.method,
                     prepared.parameters,
@@ -13604,7 +13707,8 @@ impl ProxyClient {
                     fastmcp_protocol::methods::TOOLS_CALL,
                 )
                 .await?;
-            ctx.checkpoint()?;
+            // The HTTP waiter elected this terminal result before any later
+            // cancellation, including one raised by a progress callback.
             self.relay_resource_updated_notifications(ctx)?;
             return self.admit_upstream_result("tools/call", result);
         }
@@ -14246,7 +14350,6 @@ impl ProxyClient {
                 request,
                 fastmcp_protocol::methods::RESOURCES_READ,
             )?;
-            ctx.checkpoint()?;
             self.relay_resource_updated_notifications(ctx)?;
             return self.admit_upstream_result("resources/read", result);
         }
@@ -14312,7 +14415,6 @@ impl ProxyClient {
             )
             .await?
         {
-            ctx.checkpoint()?;
             self.relay_resource_updated_notifications(ctx)?;
             return self.admit_upstream_result("resources/read", result);
         }
@@ -14341,7 +14443,6 @@ impl ProxyClient {
                 request,
                 fastmcp_protocol::methods::PROMPTS_GET,
             )?;
-            ctx.checkpoint()?;
             self.relay_resource_updated_notifications(ctx)?;
             return self.admit_upstream_result("prompts/get", result);
         }
@@ -14409,7 +14510,6 @@ impl ProxyClient {
             )
             .await?
         {
-            ctx.checkpoint()?;
             self.relay_resource_updated_notifications(ctx)?;
             return self.admit_upstream_result("prompts/get", result);
         }
@@ -34736,6 +34836,369 @@ expect_request notifications/initialized '' absent
             );
             assert_eq!(messages[2]["id"], serde_json::json!(2));
             assert_eq!(messages[3]["id"], serde_json::json!(3));
+        }
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn proxy_legacy_http_streams_progress_for_concurrent_callers_with_the_same_downstream_token() {
+        use std::future::Future;
+
+        struct Capture {
+            owner: &'static str,
+            values: Mutex<Vec<f64>>,
+            observed: std::sync::mpsc::SyncSender<String>,
+        }
+        impl NotificationSender for Capture {
+            fn send_progress(&self, value: f64, _total: Option<f64>, message: Option<&str>) {
+                assert_eq!(message, Some(self.owner));
+                self.values.lock().unwrap().push(value);
+                self.observed.try_send(self.owner.to_owned()).unwrap();
+            }
+        }
+        fn accept(listener: &TcpListener, deadline: std::time::Instant) -> TcpStream {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                        return stream;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < deadline, "legacy proxy peer is bounded");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("legacy proxy accept failed: {error}"),
+                }
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let sse_target = format!("http://{address}/legacy-sse");
+        let message_target = format!("http://{address}/legacy-message");
+        let advertised = message_target.clone();
+        let (observed, wait_observed) = std::sync::mpsc::sync_channel::<String>(1);
+        let (done, wait_done) = std::sync::mpsc::sync_channel(1);
+        let server = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut sse = accept(&listener, deadline);
+            assert!(read_http_request(&mut sse).head.starts_with("GET /legacy-sse "));
+            write!(sse,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            ).unwrap();
+            let initialize = format!("event: endpoint\ndata: {advertised}\n\n")
+                + "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"progress-peer\",\"version\":\"1\"}}}\n\n";
+            write_chunked_sse_event(&mut sse, initialize.as_bytes());
+            sse.flush().unwrap();
+            for method in ["initialize", "notifications/initialized"] {
+                let mut post = accept(&listener, deadline);
+                let request: serde_json::Value = serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
+                assert_eq!(request["method"], method);
+                write_http_response(&mut post, 202, "application/json", b"");
+            }
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let mut post = accept(&listener, deadline);
+                let request: serde_json::Value = serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
+                assert_eq!(request["method"], "tools/call");
+                assert_eq!(request["params"]["_meta"]["progressToken"], request["id"]);
+                write_http_response(&mut post, 202, "application/json", b"");
+                requests.push(request);
+            }
+            assert_ne!(requests[0]["id"], requests[1]["id"]);
+            for value in 1..=96 {
+                for request in &requests {
+                    let owner = request["params"]["name"].as_str().unwrap();
+                    let notification = serde_json::json!({
+                        "jsonrpc":"2.0", "method":"notifications/progress",
+                        "params":{"progressToken":request["id"], "progress":value, "message":owner}
+                    });
+                    write_chunked_sse_event(&mut sse, format!("event: message\ndata: {notification}\n\n").as_bytes());
+                    sse.flush().unwrap();
+                    // Both public async callbacks must run before either
+                    // terminal response is available to a deferred drain.
+                    assert_eq!(wait_observed.recv_timeout(Duration::from_secs(5)).unwrap(), owner);
+                }
+            }
+            for request in &requests {
+                let response = serde_json::json!({
+                    "jsonrpc":"2.0", "id":request["id"],
+                    "result":{"content":[{"type":"text", "text":request["params"]["name"]}]}
+                });
+                write_chunked_sse_event(&mut sse, format!("event: message\ndata: {response}\n\n").as_bytes());
+            }
+            sse.flush().unwrap();
+            wait_done.recv_timeout(Duration::from_secs(5)).unwrap();
+            sse.write_all(b"0\r\n\r\n").unwrap();
+            sse.flush().unwrap();
+        });
+        let cx = caller_runtime_cx();
+        let proxy = ProxyClient::from_backend(legacy_http_proxy_client_on(
+            cx.clone(), &sse_target, &message_target, ClientCapabilities::default(),
+        ));
+        let first_capture = Arc::new(Capture {
+            owner: "first", values: Mutex::new(Vec::new()), observed: observed.clone(),
+        });
+        let second_capture = Arc::new(Capture {
+            owner: "second", values: Mutex::new(Vec::new()), observed,
+        });
+        let first_context = McpContext::with_progress(
+            cx.clone(), 901,
+            ProgressReporter::with_marker(serde_json::json!("shared-downstream-token"),
+                Arc::clone(&first_capture) as Arc<dyn NotificationSender>),
+        );
+        let second_context = McpContext::with_progress(
+            cx.clone(), 902,
+            ProgressReporter::with_marker(serde_json::json!("shared-downstream-token"),
+                Arc::clone(&second_capture) as Arc<dyn NotificationSender>),
+        );
+        let (first, second) = poll_on_cx(&cx, async {
+            let mut first = std::pin::pin!(proxy.call_tool_typed_async(&first_context, "first", serde_json::json!({})));
+            let mut second = std::pin::pin!(proxy.call_tool_typed_async(&second_context, "second", serde_json::json!({})));
+            let mut first_result = None;
+            let mut second_result = None;
+            std::future::poll_fn(|task_cx| {
+                if first_result.is_none()
+                    && let std::task::Poll::Ready(result) = first.as_mut().poll(task_cx)
+                {
+                    first_result = Some(result);
+                }
+                if second_result.is_none()
+                    && let std::task::Poll::Ready(result) = second.as_mut().poll(task_cx)
+                {
+                    second_result = Some(result);
+                }
+                if first_result.is_some() && second_result.is_some() {
+                    std::task::Poll::Ready((first_result.take().unwrap(), second_result.take().unwrap()))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }).await
+        });
+        for (owner, result) in [("first", first), ("second", second)] {
+            let result = result.unwrap();
+            assert_eq!(result.era(), ProtocolEra::Legacy2024);
+            let body: serde_json::Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
+            assert_eq!(body["content"][0]["text"], owner);
+        }
+        let expected: Vec<f64> = (1..=96).map(f64::from).collect();
+        assert_eq!(*first_capture.values.lock().unwrap(), expected);
+        assert_eq!(*second_capture.values.lock().unwrap(), expected);
+        done.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn proxy_legacy_http_terminal_survives_cancellation_from_retained_progress() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CancelFromProgress {
+            cancellation: fastmcp_core::McpRequestCancellation,
+            seen: AtomicUsize,
+        }
+        impl NotificationSender for CancelFromProgress {
+            fn send_progress(&self, value: f64, _total: Option<f64>, _message: Option<&str>) {
+                assert_eq!(value, 1.0);
+                self.seen.fetch_add(1, Ordering::SeqCst);
+                assert!(self.cancellation.cancel());
+            }
+        }
+        fn accept(listener: &TcpListener, deadline: std::time::Instant) -> TcpStream {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                        return stream;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < deadline, "legacy proxy peer is bounded");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("legacy proxy accept failed: {error}"),
+                }
+            }
+        }
+        for asynchronous in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let sse_target = format!("http://{address}/legacy-sse");
+            let message_target = format!("http://{address}/legacy-message");
+            let advertised = message_target.clone();
+            let (done, wait_done) = std::sync::mpsc::sync_channel(1);
+            let server = thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let mut sse = accept(&listener, deadline);
+                let _ = read_http_request(&mut sse);
+                write!(sse,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                ).unwrap();
+                let initialize = format!("event: endpoint\ndata: {advertised}\n\n")
+                    + "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"terminal-peer\",\"version\":\"1\"}}}\n\n";
+                write_chunked_sse_event(&mut sse, initialize.as_bytes());
+                sse.flush().unwrap();
+                for method in ["initialize", "notifications/initialized"] {
+                    let mut post = accept(&listener, deadline);
+                    let request: serde_json::Value = serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
+                    assert_eq!(request["method"], method);
+                    write_http_response(&mut post, 202, "application/json", b"");
+                }
+                let mut post = accept(&listener, deadline);
+                let request: serde_json::Value = serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
+                assert_eq!(request["method"], "tools/call");
+                let notification = serde_json::json!({
+                    "jsonrpc":"2.0", "method":"notifications/progress",
+                    "params":{"progressToken":request["params"]["_meta"]["progressToken"], "progress":1}
+                });
+                let response = serde_json::json!({
+                    "jsonrpc":"2.0", "id":request["id"],
+                    "result":{"content":[{"type":"text", "text":"owned terminal"}]}
+                });
+                write_chunked_sse_event(&mut sse,
+                    format!("event: message\ndata: {notification}\n\nevent: message\ndata: {response}\n\n").as_bytes());
+                sse.write_all(b"0\r\n\r\n").unwrap();
+                sse.flush().unwrap();
+                // Withhold POST acknowledgement until the reader owns the
+                // terminal and reaches EOF. EOF revokes the outstanding POST,
+                // and the existing response-before-ACK election returns that
+                // owned result. This makes callback cancellation deterministic.
+                let mut byte = [0_u8];
+                assert_eq!(post.read(&mut byte).unwrap(), 0);
+                wait_done.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            let cx = caller_runtime_cx();
+            let proxy = ProxyClient::from_backend(legacy_http_proxy_client_on(
+                cx.clone(), &sse_target, &message_target, ClientCapabilities::default(),
+            ));
+            let cancellation = fastmcp_core::McpRequestCancellation::new();
+            let capture = Arc::new(CancelFromProgress {
+                cancellation: cancellation.clone(), seen: AtomicUsize::new(0),
+            });
+            let ctx = McpContext::with_progress(
+                cx.clone(), 903,
+                ProgressReporter::with_marker(serde_json::json!(42),
+                    Arc::clone(&capture) as Arc<dyn NotificationSender>),
+            ).with_request_cancellation(cancellation.clone());
+            let result = if asynchronous {
+                poll_on_cx(&cx, proxy.call_tool_typed_async(&ctx, "terminal", serde_json::json!({})))
+            } else {
+                proxy.call_tool_typed(&ctx, "terminal", serde_json::json!({}))
+            }.expect("an owned HTTP terminal wins cancellation from retained progress");
+            let body: serde_json::Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
+            assert_eq!(body["content"][0]["text"], "owned terminal");
+            assert!(cancellation.is_cancel_requested());
+            assert_eq!(capture.seen.load(Ordering::SeqCst), 1);
+            done.send(()).unwrap();
+            server.join().unwrap();
+        }
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn proxy_legacy_http_framework_deadlines_retire_silent_requests_without_cancelling_siblings() {
+        fn accept(listener: &TcpListener, deadline: std::time::Instant) -> TcpStream {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                        return stream;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < deadline, "legacy proxy peer is bounded");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("legacy proxy accept failed: {error}"),
+                }
+            }
+        }
+        // The paired fixtures differ only in framework deadline admission:
+        // raw Cx and request cancellation remain live in every arm.
+        for mode in 0..3 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let sse_target = format!("http://{address}/legacy-sse");
+            let message_target = format!("http://{address}/legacy-message");
+            let advertised = message_target.clone();
+            let (release, wait_release) = std::sync::mpsc::sync_channel(1);
+            let server = thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let mut sse = accept(&listener, deadline);
+                let _ = read_http_request(&mut sse);
+                write!(sse,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                ).unwrap();
+                let initialize = format!("event: endpoint\ndata: {advertised}\n\n")
+                    + "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"framework-peer\",\"version\":\"1\"}}}\n\n";
+                write_chunked_sse_event(&mut sse, initialize.as_bytes());
+                sse.flush().unwrap();
+                for method in ["initialize", "notifications/initialized", "tools/call"] {
+                    let mut post = accept(&listener, deadline);
+                    let request: serde_json::Value = serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
+                    assert_eq!(request["method"], method);
+                    if method == "tools/call" {
+                        assert_eq!(request["id"], 2);
+                    }
+                    write_http_response(&mut post, 202, "application/json", b"");
+                }
+                wait_release.recv_timeout(Duration::from_secs(5)).unwrap();
+                write_chunked_sse_event(&mut sse,
+                    b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[]}}\n\n");
+                sse.flush().unwrap();
+                let mut sibling = accept(&listener, deadline);
+                let request: serde_json::Value = serde_json::from_slice(&read_http_request(&mut sibling).body).unwrap();
+                assert_eq!(request["method"], "tools/call");
+                assert_eq!(request["id"], 3);
+                write_http_response(&mut sibling, 202, "application/json", b"");
+                write_chunked_sse_event(&mut sse,
+                    b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"sibling\"}]}}\n\n");
+                sse.write_all(b"0\r\n\r\n").unwrap();
+                sse.flush().unwrap();
+            });
+            let cx = caller_runtime_cx();
+            let proxy = ProxyClient::from_backend(legacy_http_proxy_client_on(
+                cx.clone(), &sse_target, &message_target, ClientCapabilities::default(),
+            ));
+            let base = McpContext::new(cx.clone(), 904);
+            let first = proxy.start_legacy_request_with_context(
+                &base, fastmcp_protocol::methods::TOOLS_CALL,
+                serde_json::json!({"name":"silent", "arguments":{}}),
+            ).unwrap().unwrap();
+            let deadline = cx.now().saturating_add_nanos(80_000_000);
+            let context = match mode {
+                0 => base,
+                1 => base.with_operation_deadline(Some(deadline)),
+                _ => base.with_budget_ceiling(asupersync::Budget::INFINITE.with_deadline(deadline)),
+            };
+            assert!(cx.budget().deadline.is_none());
+            if mode == 0 {
+                release.send(()).unwrap();
+            }
+            let result = poll_on_cx(&cx, asupersync::time::timeout(
+                cx.now(), Duration::from_secs(2),
+                proxy.await_legacy_request_with_context_async(
+                    &context, first, fastmcp_protocol::methods::TOOLS_CALL,
+                ),
+            )).expect("the framework guard wakes without an upstream frame");
+            if mode == 0 {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(result.unwrap_err().code, McpErrorCode::RequestCancelled);
+                assert!(cx.now() >= deadline);
+                assert!(!context.request_cancellation().is_cancel_requested());
+                release.send(()).unwrap();
+            }
+            assert!(cx.checkpoint().is_ok());
+            let sibling = proxy.call_tool_typed(
+                &McpContext::new(cx.clone(), 905), "sibling", serde_json::json!({}),
+            ).unwrap();
+            let body: serde_json::Value = serde_json::from_str(&sibling.encode().unwrap()).unwrap();
+            assert_eq!(body["content"][0]["text"], "sibling");
+            server.join().unwrap();
         }
     }
 
