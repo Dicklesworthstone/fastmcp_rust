@@ -5,7 +5,7 @@ use asupersync::runtime::RuntimeBuilder;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Poll, Waker};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 enum Step {
     InitialScan,
@@ -136,6 +136,7 @@ struct AsyncRecoveryStore {
     pause_authorization_after_expiry_scan: AtomicBool,
     pause_snapshot_after_renewal: AtomicBool,
     pause_snapshot_after_intent: AtomicBool,
+    advance_clock_at: Mutex<Option<(Step, Arc<asupersync::time::VirtualClock>, u64)>>,
 }
 
 impl AsyncRecoveryStore {
@@ -201,6 +202,7 @@ impl AsyncRecoveryStore {
             pause_authorization_after_expiry_scan: AtomicBool::new(false),
             pause_snapshot_after_renewal: AtomicBool::new(false),
             pause_snapshot_after_intent: AtomicBool::new(false),
+            advance_clock_at: Mutex::new(None),
         }
     }
 
@@ -241,7 +243,22 @@ impl AsyncRecoveryStore {
             self.gate(step).wait().await;
         }
         self.caller(cx);
-        cx.checkpoint().map_err(|_| McpError::request_cancelled())
+        cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
+        let advance = {
+            let mut selected = self.advance_clock_at.lock().unwrap();
+            if selected
+                .as_ref()
+                .is_some_and(|(selected, _, _)| *selected == step)
+            {
+                selected.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, clock, nanos)) = advance {
+            clock.advance(nanos);
+        }
+        Ok(())
     }
 
     async fn settle(
@@ -1027,6 +1044,676 @@ impl Fixture {
     }
 }
 
+/// Poll real caller-owned service futures while advancing only their runtime
+/// clock. The backend retention clock stays fixed so a recovery-cycle timeout
+/// cannot be mistaken for Task expiry or an execution-budget failure.
+struct RecoveryVirtualHost {
+    runtime: asupersync::runtime::Runtime,
+    clock: Arc<asupersync::time::VirtualClock>,
+    timer: asupersync::time::TimerDriverHandle,
+}
+
+impl RecoveryVirtualHost {
+    fn new() -> Self {
+        let clock = Arc::new(asupersync::time::VirtualClock::new());
+        let timer = asupersync::time::TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let runtime = RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .with_timer_driver(timer.clone())
+            .build()
+            .unwrap();
+        Self {
+            runtime,
+            clock,
+            timer,
+        }
+    }
+
+    fn fixture(&self) -> Fixture {
+        let mut fixture = Fixture::new();
+        fixture.runtime.config = fixture
+            .runtime
+            .config
+            .with_recovery_timeout(StdDuration::from_secs(1))
+            .unwrap();
+        fixture
+    }
+
+    fn poll<F: Future + ?Sized>(&self, mut future: Pin<&mut F>) -> Poll<F::Output> {
+        self.runtime.block_on(async {
+            let observed =
+                std::future::poll_fn(|task| Poll::Ready(future.as_mut().poll(task))).await;
+            // Give actual admitted worker/custodian tasks a scheduler turn.
+            asupersync::runtime::yield_now().await;
+            observed
+        })
+    }
+
+    fn drive<F: Future + ?Sized>(&self, mut future: Pin<&mut F>, condition: impl Fn() -> bool) {
+        for _ in 0..256 {
+            if condition() {
+                return;
+            }
+            assert!(
+                self.poll(future.as_mut()).is_pending(),
+                "service exited before its checkpoint"
+            );
+        }
+        panic!("caller-owned tasks did not reach their declared checkpoint");
+    }
+
+    fn advance(&self, nanos: u64) {
+        self.runtime.block_on(async {
+            self.clock.advance(nanos);
+            self.timer.process_timers();
+        });
+    }
+
+    fn shutdown(self) {
+        assert_eq!(self.timer.pending_count(), 0);
+        assert!(self.runtime.shutdown_timeout(StdDuration::from_secs(2)));
+    }
+}
+
+fn recovery_ready<T>(observed: Poll<T>) -> T {
+    match observed {
+        Poll::Ready(result) => result,
+        Poll::Pending => panic!("the original recovery deadline must release silent storage"),
+    }
+}
+
+fn recovery_error<T>(result: McpResult<T>) -> McpError {
+    match result {
+        Err(error) => error,
+        Ok(_) => panic!("expired recovery must not return a usable receipt"),
+    }
+}
+
+#[test]
+fn task_recovery_cycle_config_enforces_finite_default_and_ceiling() {
+    let config = FinalTaskRuntimeConfig::new(60_000, None).unwrap();
+    assert_eq!(config.recovery_timeout(), StdDuration::from_secs(300));
+    assert_eq!(
+        config
+            .with_recovery_timeout(StdDuration::from_secs(1_800))
+            .unwrap()
+            .recovery_timeout(),
+        StdDuration::from_secs(1_800),
+    );
+    assert!(config.with_recovery_timeout(StdDuration::ZERO).is_err());
+    assert!(
+        config
+            .with_recovery_timeout(StdDuration::from_secs(1_800) + StdDuration::from_nanos(1))
+            .is_err()
+    );
+    assert_eq!(config.ttl_ms(), Some(60_000));
+    assert_eq!(config.recovery_timeout(), StdDuration::from_secs(300));
+}
+
+#[test]
+fn task_recovery_cycle_accepts_timely_and_rejects_silent_scans() {
+    for step in [Step::InitialScan, Step::InputScan, Step::ExpiredScan] {
+        for timely in [true, false] {
+            let host = RecoveryVirtualHost::new();
+            let caller = host.runtime.request_cx_with_budget(Budget::INFINITE);
+            let fixture = host.fixture();
+            let resumed = step == Step::InputScan;
+            let snapshot = fixture.seed("cycle-scan", resumed);
+            let supervisor = Arc::new(PendingSupervisor::new());
+            let mut runner = fixture
+                .runtime
+                .install_task_service(1, supervisor.clone())
+                .unwrap();
+            fixture.store.gate(step).close();
+            let mut pending = Box::pin(runner.next_recovery_handoff(&caller));
+            assert!(host.poll(pending.as_mut()).is_pending());
+            assert!(fixture.store.gate(step).waiter.lock().unwrap().is_some());
+            host.advance(if timely { 999_000_000 } else { 1_000_000_000 });
+            if timely {
+                fixture.store.gate(step).release();
+            }
+            let result = recovery_ready(host.poll(pending.as_mut()));
+            drop(pending);
+            if timely {
+                let (_, handoff) = result
+                    .unwrap()
+                    .expect("timely recovery must claim real work");
+                assert_handoff(&handoff, &snapshot, resumed);
+                drop(FinalTaskExecutionGuard::new(
+                    &fixture.runtime,
+                    &runner.dispatch_owner,
+                    &handoff,
+                ));
+                assert_eq!(fixture.store.claimed.load(Ordering::SeqCst), 1);
+            } else {
+                assert!(super::TaskRecoveryCycle::exceeded(&recovery_error(result)));
+                assert_eq!(fixture.store.claimed.load(Ordering::SeqCst), 0);
+                assert_eq!(fixture.store.gate(step).abandoned.load(Ordering::SeqCst), 1);
+            }
+            assert_eq!(supervisor.constructed.load(Ordering::SeqCst), 0);
+            assert!(!caller.is_cancel_requested());
+            fixture.assert_recoverable(&snapshot, resumed);
+            drop(runner);
+            drop(supervisor);
+            drop(fixture);
+            drop(caller);
+            host.shutdown();
+        }
+    }
+}
+
+#[test]
+fn task_recovery_cycle_keeps_one_deadline_across_scan_and_claim() {
+    for resumed in [false, true] {
+        let host = RecoveryVirtualHost::new();
+        let caller = host.runtime.request_cx_with_budget(Budget::INFINITE);
+        let fixture = host.fixture();
+        let snapshot = fixture.seed("cycle-paged-claim", resumed);
+        let mut runner = fixture
+            .runtime
+            .install_task_service(1, Arc::new(PendingSupervisor::new()))
+            .unwrap();
+        let scan = if resumed {
+            Step::InputScan
+        } else {
+            Step::InitialScan
+        };
+        let claim = if resumed {
+            Step::InputClaim
+        } else {
+            Step::InitialClaim
+        };
+        fixture.store.gate(scan).close();
+        fixture.store.gate(claim).close();
+        let mut pending = Box::pin(runner.next_recovery_handoff(&caller));
+        assert!(host.poll(pending.as_mut()).is_pending());
+        host.advance(750_000_000);
+        fixture.store.gate(scan).release();
+        assert!(host.poll(pending.as_mut()).is_pending());
+        assert_eq!(fixture.store.count(claim), 1);
+        host.advance(250_000_000);
+        let error = recovery_error(recovery_ready(host.poll(pending.as_mut())));
+        assert!(super::TaskRecoveryCycle::exceeded(&error));
+        drop(pending);
+        assert_eq!(
+            fixture.store.gate(claim).abandoned.load(Ordering::SeqCst),
+            1
+        );
+        assert_eq!(fixture.store.claimed.load(Ordering::SeqCst), 0);
+        fixture.assert_recoverable(&snapshot, resumed);
+        drop(runner);
+        drop(fixture);
+        drop(caller);
+        host.shutdown();
+    }
+}
+
+#[test]
+fn task_recovery_cycle_late_ready_preserves_claim_custody_and_stops_later_io() {
+    for resumed in [false, true] {
+        for advance_at_claim in [false, true] {
+            for timely in [true, false] {
+                let host = RecoveryVirtualHost::new();
+                let caller = host.runtime.request_cx_with_budget(Budget::INFINITE);
+                let fixture = host.fixture();
+                let snapshot = fixture.seed("cycle-late-ready", resumed);
+                let step = match (resumed, advance_at_claim) {
+                    (false, false) => Step::InitialScan,
+                    (true, false) => Step::InputScan,
+                    (false, true) => Step::InitialClaim,
+                    (true, true) => Step::InputClaim,
+                };
+                *fixture.store.advance_clock_at.lock().unwrap() = Some((
+                    step,
+                    Arc::clone(&host.clock),
+                    if timely { 999_000_000 } else { 1_000_000_000 },
+                ));
+                let mut runner = fixture
+                    .runtime
+                    .install_task_service(1, Arc::new(PendingSupervisor::new()))
+                    .unwrap();
+                let mut pending = Box::pin(runner.next_recovery_handoff(&caller));
+                let result = recovery_ready(host.poll(pending.as_mut()));
+                drop(pending);
+                if timely {
+                    let (_, handoff) = result
+                        .unwrap()
+                        .expect("a timely receipt must remain usable");
+                    assert_handoff(&handoff, &snapshot, resumed);
+                    assert_eq!(fixture.store.count(Step::Read), 1);
+                    drop(FinalTaskExecutionGuard::new(
+                        &fixture.runtime,
+                        &runner.dispatch_owner,
+                        &handoff,
+                    ));
+                } else {
+                    assert!(super::TaskRecoveryCycle::exceeded(&recovery_error(result)));
+                    assert_eq!(
+                        fixture.store.count(Step::Read),
+                        0,
+                        "expiry must prevent the next provider read"
+                    );
+                    assert_eq!(
+                        fixture.store.claimed.load(Ordering::SeqCst),
+                        usize::from(advance_at_claim)
+                    );
+                    assert_eq!(
+                        fixture.store.restored.load(Ordering::SeqCst),
+                        usize::from(advance_at_claim)
+                    );
+                }
+                assert_eq!(fixture.store.count(Step::Election), 0);
+                assert!(fixture.emitted.lock().unwrap().is_empty());
+                fixture.assert_recoverable(&snapshot, resumed);
+                drop(runner);
+                drop(fixture);
+                drop(caller);
+                host.shutdown();
+            }
+        }
+    }
+}
+
+#[test]
+fn task_recovery_cycle_preserves_unknown_claim_and_election_leases() {
+    for resumed in [false, true] {
+        for election in [false, true] {
+            let host = RecoveryVirtualHost::new();
+            let caller = host.runtime.request_cx_with_budget(Budget::INFINITE);
+            let fixture = host.fixture();
+            let snapshot = fixture.seed("cycle-unknown-receipt", resumed);
+            let supervisor = Arc::new(PendingSupervisor::new());
+            let mut runner = fixture
+                .runtime
+                .install_task_service(1, supervisor.clone())
+                .unwrap();
+            let receipt = if election {
+                &fixture.store.election_receipt
+            } else {
+                &fixture.store.receipt
+            };
+            receipt.close();
+            let mut pending = Box::pin(runner.run_service(&caller));
+            assert!(host.poll(pending.as_mut()).is_pending());
+            assert!(receipt.waiter.lock().unwrap().is_some());
+            assert!(fixture.runtime.is_task_service_ready());
+            assert_eq!(fixture.store.claimed.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                fixture.store.elected.load(Ordering::SeqCst),
+                usize::from(election)
+            );
+            host.advance(1_000_000_000);
+            let error = recovery_ready(host.poll(pending.as_mut())).unwrap_err();
+            assert!(super::TaskRecoveryCycle::exceeded(&error));
+            drop(pending);
+            assert!(!fixture.runtime.is_task_service_ready());
+            assert_eq!(supervisor.constructed.load(Ordering::SeqCst), 0);
+            assert_eq!(fixture.store.restored.load(Ordering::SeqCst), 0);
+            let recovery_expiry = {
+                let state = fixture.store.inner.state.lock().unwrap();
+                assert_eq!(state.handoff_leases.len(), 1);
+                state
+                    .handoff_leases
+                    .get(&snapshot.task().base().task_id)
+                    .unwrap()
+                    .recovery_expires_at
+                    .expect("unknown custody has a finite recovery lease")
+            };
+            assert!(fixture.store.next_candidate(resumed).is_none());
+            assert!(!caller.is_cancel_requested());
+            assert_eq!(receipt.abandoned.load(Ordering::SeqCst), 1);
+            // Only the backend's ordinary lease expiry makes unknown custody
+            // recoverable again. The Task's sixty-second retention stays live.
+            *fixture.store.clock.lock().unwrap() = recovery_expiry + StdDuration::from_millis(1);
+            receipt.release();
+            fixture.assert_recoverable(&snapshot, resumed);
+            drop(runner);
+            drop(supervisor);
+            drop(fixture);
+            drop(caller);
+            host.shutdown();
+        }
+    }
+}
+
+#[test]
+fn task_recovery_cycle_keeps_a_tighter_original_caller_deadline() {
+    let host = RecoveryVirtualHost::new();
+    let setup = host.runtime.request_cx_with_budget(Budget::INFINITE);
+    let caller = host.runtime.request_cx_with_budget(
+        Budget::INFINITE.with_deadline(setup.now().saturating_add_nanos(500_000_000)),
+    );
+    let fixture = host.fixture();
+    let snapshot = fixture.seed("cycle-tighter-caller", false);
+    let mut runner = fixture
+        .runtime
+        .install_task_service(1, Arc::new(PendingSupervisor::new()))
+        .unwrap();
+    fixture.store.gate(Step::InitialScan).close();
+    let mut pending = Box::pin(runner.next_recovery_handoff(&caller));
+    assert!(host.poll(pending.as_mut()).is_pending());
+    host.advance(500_000_000);
+    let error = recovery_error(recovery_ready(host.poll(pending.as_mut())));
+    assert_eq!(error.code, McpError::request_cancelled().code);
+    drop(pending);
+    assert!(!caller.is_cancel_requested());
+    assert_eq!(fixture.store.claimed.load(Ordering::SeqCst), 0);
+    fixture.assert_recoverable(&snapshot, false);
+    drop(runner);
+    drop(fixture);
+    drop(caller);
+    drop(setup);
+    host.shutdown();
+}
+
+#[test]
+fn task_recovery_cycle_late_preflight_cannot_dispatch_or_revoke_authority() {
+    for step in [
+        Step::ExecutionBudget,
+        Step::Retention,
+        Step::CancellationIntent,
+    ] {
+        for timely in [true, false] {
+            let host = RecoveryVirtualHost::new();
+            let caller = host.runtime.request_cx_with_budget(Budget::INFINITE);
+            let fixture = host.fixture();
+            let snapshot = fixture.seed("cycle-preflight-ready", false);
+            *fixture.store.advance_clock_at.lock().unwrap() = Some((
+                step,
+                Arc::clone(&host.clock),
+                if timely { 999_000_000 } else { 1_000_000_000 },
+            ));
+            let supervisor = Arc::new(PendingSupervisor::new());
+            let mut runner = fixture
+                .runtime
+                .install_task_service(1, supervisor.clone())
+                .unwrap();
+            let mut service = Box::pin(runner.run_service(&caller));
+            let first = host.poll(service.as_mut());
+            if timely {
+                assert!(first.is_pending());
+                host.drive(service.as_mut(), || {
+                    supervisor.active.load(Ordering::SeqCst) == 1
+                });
+                assert!(fixture.runtime.is_task_service_ready());
+                assert_eq!(supervisor.constructed.load(Ordering::SeqCst), 1);
+                caller.cancel_with(asupersync::types::CancelKind::User, None);
+                let mut completed = false;
+                for _ in 0..256 {
+                    if let Poll::Ready(result) = host.poll(service.as_mut()) {
+                        result.unwrap();
+                        completed = true;
+                        break;
+                    }
+                }
+                assert!(
+                    completed,
+                    "timely preflight must retain caller-owned shutdown"
+                );
+            } else {
+                let error = recovery_ready(first).unwrap_err();
+                assert!(super::TaskRecoveryCycle::exceeded(&error));
+                assert_eq!(supervisor.constructed.load(Ordering::SeqCst), 0);
+                if step == Step::ExecutionBudget {
+                    assert_eq!(fixture.store.count(Step::Retention), 0);
+                }
+                assert_eq!(
+                    fixture.store.elected.load(Ordering::SeqCst),
+                    usize::from(step == Step::CancellationIntent)
+                );
+                assert_eq!(fixture.store.authorization_calls.load(Ordering::SeqCst), 0);
+            }
+            drop(service);
+            assert!(!fixture.runtime.is_task_service_ready());
+            assert!(fixture.emitted.lock().unwrap().is_empty());
+            fixture.assert_recoverable(&snapshot, false);
+            drop(runner);
+            drop(supervisor);
+            drop(fixture);
+            drop(caller);
+            host.shutdown();
+        }
+    }
+}
+
+#[test]
+fn task_recovery_cycle_expired_refill_never_polls_an_unstarted_claim() {
+    let host = RecoveryVirtualHost::new();
+    let caller = host.runtime.request_cx_with_budget(Budget::INFINITE);
+    let fixture = host.fixture();
+    let snapshot = fixture.seed("cycle-unpolled-claim", false);
+    let supervisor = Arc::new(PendingSupervisor::new());
+    let runner = fixture
+        .runtime
+        .install_task_service(1, supervisor.clone())
+        .unwrap();
+    let handoff = host
+        .runtime
+        .block_on(recover(
+            &fixture,
+            &caller,
+            &snapshot,
+            false,
+            false,
+            &runner.dispatch_owner,
+        ))
+        .unwrap()
+        .unwrap();
+    let executor = runner.handoff_executor();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut active = vec![FinalTaskConcurrentHandoff {
+        kind: FinalTaskRecoveryKind::Initial,
+        task_id: snapshot.task().base().task_id.clone(),
+        future: executor.resume_handoff_with_stop(&caller, handoff, Arc::clone(&stop)),
+        wake: Arc::new(FinalTaskHandoffWake {
+            ready: AtomicBool::new(true),
+            parent: Mutex::new(None),
+        }),
+        stop,
+    }];
+    let cycle = super::TaskRecoveryCycle::new(&caller, StdDuration::from_secs(1));
+    host.advance(1_000_000_000);
+    let storage_polls = AtomicUsize::new(0);
+    let mut initial_cursor = None;
+    let mut accepted_cursor = None;
+    let mut refill = Box::pin(AuthorizedTaskServiceRunner::await_storage_with_active(
+        &caller,
+        &cycle,
+        async {
+            storage_polls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+        &mut active,
+        &mut initial_cursor,
+        &mut accepted_cursor,
+    ));
+    let failure = recovery_ready(host.poll(refill.as_mut()));
+    match failure {
+        Err(FinalTaskConcurrentStorageError::Storage(error)) => {
+            assert!(super::TaskRecoveryCycle::exceeded(&error));
+        }
+        _ => panic!("expired refill must fail before polling its queued claim"),
+    }
+    drop(refill);
+    assert_eq!(storage_polls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.store.budget_factories.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.store.count(Step::Election), 0);
+    assert_eq!(supervisor.constructed.load(Ordering::SeqCst), 0);
+    assert!(initial_cursor.is_none());
+    assert!(accepted_cursor.is_none());
+    host.runtime.block_on(CallerContextFuture::new(
+        &caller,
+        AuthorizedTaskServiceRunner::settle_active_handoffs(&mut active),
+    ));
+    assert!(active.is_empty());
+    fixture.assert_recoverable(&snapshot, false);
+    drop(active);
+    drop(executor);
+    drop(runner);
+    drop(supervisor);
+    drop(fixture);
+    drop(caller);
+    host.shutdown();
+}
+
+#[test]
+fn task_recovery_cycle_deadline_does_not_shorten_admitted_application() {
+    let host = RecoveryVirtualHost::new();
+    let caller = host.runtime.request_cx_with_budget(Budget::INFINITE);
+    let fixture = host.fixture();
+    let snapshot = fixture.seed("cycle-application-bound", false);
+    let supervisor = Arc::new(PendingSupervisor::new());
+    let mut runner = fixture
+        .runtime
+        .install_task_service(1, supervisor.clone())
+        .unwrap();
+    let mut service = Box::pin(runner.run_service(&caller));
+    host.drive(service.as_mut(), || {
+        supervisor.active.load(Ordering::SeqCst) == 1
+    });
+    host.advance(1_500_000_000);
+    assert!(host.poll(service.as_mut()).is_pending());
+    assert!(fixture.runtime.is_task_service_ready());
+    assert_eq!(supervisor.active.load(Ordering::SeqCst), 1);
+    assert_eq!(supervisor.constructed.load(Ordering::SeqCst), 1);
+    caller.cancel_with(asupersync::types::CancelKind::User, None);
+    let mut completed = false;
+    for _ in 0..256 {
+        if let Poll::Ready(result) = host.poll(service.as_mut()) {
+            result.unwrap();
+            completed = true;
+            break;
+        }
+    }
+    assert!(
+        completed,
+        "the original caller still owns application shutdown"
+    );
+    drop(service);
+    assert!(!fixture.runtime.is_task_service_ready());
+    assert_eq!(supervisor.active.load(Ordering::SeqCst), 0);
+    fixture.assert_recoverable(&snapshot, false);
+    drop(runner);
+    drop(supervisor);
+    drop(fixture);
+    drop(caller);
+    host.shutdown();
+}
+
+struct RecoveryDrainSupervisor {
+    pending: PendingSupervisor,
+    descendant_entered: Arc<AtomicBool>,
+    descendant_release: Arc<Gate>,
+}
+
+impl ApplicationTaskSupervisor for RecoveryDrainSupervisor {
+    fn resume<'a>(
+        &'a self,
+        cx: &'a Cx,
+        handoff: FinalTaskSupervisorHandoff,
+    ) -> FinalTaskSupervisorFuture<'a> {
+        let application = self.pending.resume(cx, handoff);
+        let entered = Arc::clone(&self.descendant_entered);
+        let release = Arc::clone(&self.descendant_release);
+        Box::pin(async move {
+            let _descendant = cx
+                .spawn(move |_cx| async move {
+                    entered.store(true, Ordering::SeqCst);
+                    // Explicitly retain cleanup until this test releases it.
+                    // The attempt region, not the recovery timeout, owns close.
+                    release.wait().await;
+                })
+                .map_err(|_| McpError::internal_error("test descendant admission failed"))?;
+            application.await
+        })
+    }
+}
+
+#[test]
+fn task_recovery_cycle_revokes_readiness_before_active_sibling_settlement() {
+    let host = RecoveryVirtualHost::new();
+    let caller = host.runtime.request_cx_with_budget(Budget::INFINITE);
+    let fixture = host.fixture();
+    let first = fixture.seed("a-cycle-active", false);
+    let second = fixture.seed("z-cycle-parked", false);
+    let descendant_release = Arc::new(Gate::new());
+    descendant_release.close();
+    let supervisor = Arc::new(RecoveryDrainSupervisor {
+        pending: PendingSupervisor::new(),
+        descendant_entered: Arc::new(AtomicBool::new(false)),
+        descendant_release: Arc::clone(&descendant_release),
+    });
+    let mut runner = fixture
+        .runtime
+        .install_task_service(2, supervisor.clone())
+        .unwrap()
+        .with_max_concurrent_handoffs(2)
+        .unwrap();
+    fixture.store.gate(Step::InitialScan).close();
+    fixture.store.gate(Step::InitialClaim).close();
+    let mut service = Box::pin(runner.run_service(&caller));
+    assert!(host.poll(service.as_mut()).is_pending());
+    host.advance(750_000_000);
+    fixture.store.gate(Step::InitialScan).release();
+    assert!(host.poll(service.as_mut()).is_pending());
+    assert_eq!(fixture.store.count(Step::InitialClaim), 1);
+    fixture.store.gate(Step::InitialScan).close();
+    fixture.store.gate(Step::InitialClaim).release();
+    host.drive(service.as_mut(), || {
+        fixture.store.count(Step::InitialScan) >= 2
+            && supervisor.pending.active.load(Ordering::SeqCst) == 1
+            && supervisor.descendant_entered.load(Ordering::SeqCst)
+    });
+    assert!(fixture.runtime.is_task_service_ready());
+    host.advance(250_000_000);
+    host.drive(service.as_mut(), || {
+        !fixture.runtime.is_task_service_ready()
+            && supervisor.pending.active.load(Ordering::SeqCst) == 0
+    });
+    assert_eq!(
+        fixture.store.inner.active_task_count(),
+        1,
+        "descendant settlement retains execution admission"
+    );
+    assert_eq!(supervisor.pending.constructed.load(Ordering::SeqCst), 1);
+    assert!(host.poll(service.as_mut()).is_pending());
+    descendant_release.release();
+    let mut completed = None;
+    for _ in 0..256 {
+        if let Poll::Ready(result) = host.poll(service.as_mut()) {
+            completed = Some(result);
+            break;
+        }
+    }
+    let error = completed
+        .expect("service must settle after its descendant closes")
+        .unwrap_err();
+    assert!(super::TaskRecoveryCycle::exceeded(&error));
+    drop(service);
+    assert_eq!(fixture.store.inner.active_task_count(), 0);
+    assert!(!fixture.runtime.is_task_service_ready());
+    assert!(!caller.is_cancel_requested());
+    let state = fixture.store.inner.state.lock().unwrap();
+    assert!(state.handoff_leases.is_empty());
+    assert_eq!(state.initial_work.len(), 2);
+    drop(state);
+    for expected in [&first, &second] {
+        let actual = fixture
+            .store
+            .inner
+            .get_task(&expected.task().base().task_id)
+            .unwrap()
+            .unwrap();
+        assert!(final_tasks_match_exactly(&actual, expected.task()).unwrap());
+    }
+    drop(runner);
+    drop(supervisor);
+    drop(descendant_release);
+    drop(fixture);
+    drop(caller);
+    host.shutdown();
+}
+
 fn descriptor() -> FinalTaskWorkDescriptor {
     FinalTaskWorkDescriptor::new(serde_json::json!({
         "handler":"async-recovery",
@@ -1110,13 +1797,13 @@ async fn recover(
         if resumed {
             fixture
                 .runtime
-                .take_accepted_input_with_cx(cx, id, owner)
+                .take_accepted_input_with_cx(cx, id, owner, None)
                 .await
                 .map(|value| value.map(FinalTaskSupervisorHandoff::Resumed))
         } else {
             fixture
                 .runtime
-                .take_initial_work_with_cx(cx, id, owner)
+                .take_initial_work_with_cx(cx, id, owner, None)
                 .await
                 .map(|value| value.map(FinalTaskSupervisorHandoff::Initial))
         }
@@ -1138,13 +1825,13 @@ async fn recover_scan(
     if resumed {
         fixture
             .runtime
-            .recover_accepted_input_excluding_with_cx(cx, owner, cursor, excluded)
+            .recover_accepted_input_excluding_with_cx(cx, owner, cursor, excluded, None)
             .await
             .map(|value| value.map(FinalTaskSupervisorHandoff::Resumed))
     } else {
         fixture
             .runtime
-            .recover_initial_work_excluding_with_cx(cx, owner, cursor, excluded)
+            .recover_initial_work_excluding_with_cx(cx, owner, cursor, excluded, None)
             .await
             .map(|value| value.map(FinalTaskSupervisorHandoff::Initial))
     }

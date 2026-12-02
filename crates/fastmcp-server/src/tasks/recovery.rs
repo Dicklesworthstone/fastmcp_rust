@@ -10,6 +10,134 @@ use super::*;
 use std::task::Poll;
 
 const RECOVERY_CHECKPOINT_INTERVAL: StdDuration = StdDuration::from_millis(25);
+const RECOVERY_DEADLINE_EXCEEDED: &str = "Task recovery cycle exceeded its deadline";
+
+/// One absolute bound shared by a scan/refill batch. Progress through store
+/// pages, lost comparisons and both handoff kinds never renews this deadline.
+/// The explicit caller retains its own cancellation and narrower deadline.
+#[derive(Clone, Copy)]
+pub(super) struct TaskRecoveryCycle {
+    deadline: asupersync::Time,
+}
+
+impl TaskRecoveryCycle {
+    pub(super) fn new(cx: &Cx, timeout: StdDuration) -> Self {
+        let configured = cx
+            .now()
+            .saturating_add_nanos(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX));
+        Self {
+            deadline: cx
+                .budget()
+                .deadline
+                .map_or(configured, |caller| caller.min(configured)),
+        }
+    }
+
+    pub(super) fn checkpoint(&self, cx: &Cx) -> McpResult<()> {
+        final_task_service_caller(cx)?;
+        if cx.now() >= self.deadline {
+            return Err(McpError::internal_error(RECOVERY_DEADLINE_EXCEEDED));
+        }
+        Ok(())
+    }
+
+    pub(super) fn exceeded(error: &McpError) -> bool {
+        error.code == McpError::internal_error(RECOVERY_DEADLINE_EXCEEDED).code
+            && error.message == RECOVERY_DEADLINE_EXCEEDED
+    }
+
+    /// The operation must retain custody of any returned commit receipt until
+    /// the post-poll deadline check succeeds. Use `recover` for claimed work.
+    pub(super) async fn run<T>(
+        &self,
+        cx: &Cx,
+        operation: impl Future<Output = McpResult<T>>,
+    ) -> McpResult<T> {
+        CallerContextFuture::new(cx, async {
+            let mut operation = std::pin::pin!(operation);
+            let now = cx.now();
+            let mut wake = std::pin::pin!(asupersync::time::sleep(
+                now,
+                StdDuration::from_nanos(self.deadline.duration_since(now)),
+            ));
+            std::future::poll_fn(|task| {
+                if let Err(error) = self.checkpoint(cx) {
+                    return Poll::Ready(Err(error));
+                }
+                let observed = operation.as_mut().poll(task);
+                // A provider may advance time or change caller authority in
+                // the same poll that returns Ready. Its result is still owned
+                // here, including any provisional claim-restoration guard.
+                if let Err(error) = self.checkpoint(cx) {
+                    return Poll::Ready(Err(error));
+                }
+                if let Poll::Ready(result) = observed {
+                    return Poll::Ready(result);
+                }
+                if wake.as_mut().poll(task).is_ready() {
+                    return Poll::Ready(Err(McpError::internal_error(RECOVERY_DEADLINE_EXCEEDED)));
+                }
+                Poll::Pending
+            })
+            .await
+        })
+        .await
+    }
+
+    /// Known receipts acquire restoration custody before the deadline check;
+    /// abandoning a provider with an unknown outcome never invents a receipt
+    /// or releases its backend lease.
+    pub(super) async fn recover(
+        &self,
+        cx: &Cx,
+        runtime: &FinalTaskRuntime,
+        owner_id: &str,
+        operation: impl Future<
+            Output = McpResult<Option<(FinalTaskRecoveryKind, FinalTaskSupervisorHandoff)>>,
+        >,
+    ) -> McpResult<Option<(FinalTaskRecoveryKind, FinalTaskSupervisorHandoff)>> {
+        let guarded = self
+            .run(cx, async {
+                Ok(operation.await?.map(|(kind, handoff)| {
+                    (
+                        kind,
+                        PendingRecoveryHandoff {
+                            runtime,
+                            owner_id,
+                            handoff: Some(handoff),
+                        },
+                    )
+                }))
+            })
+            .await?;
+        Ok(guarded.map(|(kind, mut pending)| {
+            (
+                kind,
+                pending.handoff.take().expect("recovery receipt is owned"),
+            )
+        }))
+    }
+}
+
+pub(super) fn recovery_checkpoint(cx: &Cx, cycle: Option<&TaskRecoveryCycle>) -> McpResult<()> {
+    if let Some(cycle) = cycle {
+        cycle.checkpoint(cx)
+    } else {
+        final_task_service_caller(cx).map(|_| ())
+    }
+}
+
+pub(super) async fn await_recovery_store_in_cycle<T>(
+    cx: &Cx,
+    cycle: Option<&TaskRecoveryCycle>,
+    operation: impl Future<Output = McpResult<T>>,
+    committed_receipt: bool,
+) -> McpResult<T> {
+    await_recovery_store_while(cx, operation, committed_receipt, || {
+        recovery_checkpoint(cx, cycle)
+    })
+    .await
+}
 
 /// One outstanding renewal, shared by the application-poll and maintenance
 /// paths. The owned future carries the original caller and exact lease identity;
@@ -153,6 +281,15 @@ impl FinalTaskLeaseRenewal {
         guard: &FinalTaskExecutionGuard,
         fence: u64,
     ) -> FinalTaskStoreFuture<'static, ()> {
+        Self::authorization_in_cycle(caller, guard, fence, None)
+    }
+
+    pub(super) fn authorization_in_cycle(
+        caller: &Cx,
+        guard: &FinalTaskExecutionGuard,
+        fence: u64,
+        cycle: Option<TaskRecoveryCycle>,
+    ) -> FinalTaskStoreFuture<'static, ()> {
         let caller = caller.clone();
         let runtime = guard.runtime.clone();
         let expected = guard.execution_authorization.clone();
@@ -164,7 +301,7 @@ impl FinalTaskLeaseRenewal {
                         "Final task handoff has no execution authorization binding",
                     )
                 })?;
-                final_task_service_caller(&caller)?;
+                recovery_checkpoint(&caller, cycle.as_ref())?;
                 let ctx = McpContext::new(caller.clone(), 0);
                 let continuity = runtime
                     .store
@@ -175,9 +312,9 @@ impl FinalTaskLeaseRenewal {
                         &owner,
                         fence,
                     )
-                    .await
-                    .map_err(|_| authorization::task_execution_denied())?;
-                final_task_service_caller(&caller)?;
+                    .await;
+                recovery_checkpoint(&caller, cycle.as_ref())?;
+                let continuity = continuity.map_err(|_| authorization::task_execution_denied())?;
                 let current = if let Some(current) = continuity {
                     if current.generation() < expected.generation() {
                         return Err(authorization::task_execution_denied());
@@ -195,15 +332,20 @@ impl FinalTaskLeaseRenewal {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .is_empty()
                     {
-                        return runtime.authorize_task_execution(&expected);
+                        recovery_checkpoint(&caller, cycle.as_ref())?;
+                        let authorized = runtime.authorize_task_execution(&expected);
+                        recovery_checkpoint(&caller, cycle.as_ref())?;
+                        return authorized;
                     }
+                    recovery_checkpoint(&caller, cycle.as_ref())?;
                     let current = runtime
                         .store
                         .get_task_access_metadata_with_cx(&caller, expected.task_id())
-                        .await
+                        .await;
+                    recovery_checkpoint(&caller, cycle.as_ref())?;
+                    let current = current
                         .map_err(|_| authorization::task_execution_denied())?
                         .ok_or_else(authorization::task_execution_denied)?;
-                    final_task_service_caller(&caller)?;
                     if current.generation() != expected.generation() {
                         return Err(authorization::task_execution_denied());
                     }
@@ -216,7 +358,10 @@ impl FinalTaskLeaseRenewal {
                 {
                     return Err(authorization::task_execution_denied());
                 }
-                runtime.authorize_task_execution(&current)
+                recovery_checkpoint(&caller, cycle.as_ref())?;
+                let authorized = runtime.authorize_task_execution(&current);
+                recovery_checkpoint(&caller, cycle.as_ref())?;
+                authorized
             })
             .await
         })
@@ -610,28 +755,30 @@ async fn await_recovery_store_while<T>(
 /// Application-owned operations only need their original read authority.
 #[derive(Clone, Copy)]
 enum NotificationCaller<'a> {
-    Service(&'a Cx),
+    Service(&'a Cx, Option<&'a TaskRecoveryCycle>),
     Application(&'a McpContext),
 }
 
 impl<'a> NotificationCaller<'a> {
     fn cx(self) -> &'a Cx {
         match self {
-            Self::Service(cx) => cx,
+            Self::Service(cx, _) => cx,
             Self::Application(ctx) => ctx.cx(),
         }
     }
 
     fn check(self) -> McpResult<()> {
         match self {
-            Self::Service(cx) => final_task_service_caller(cx).map(|_| ()),
+            Self::Service(cx, cycle) => recovery_checkpoint(cx, cycle),
             Self::Application(ctx) => ctx.ensure_live().map_err(|_| McpError::request_cancelled()),
         }
     }
 
     async fn read<T>(self, operation: FinalTaskStoreFuture<'_, T>) -> McpResult<T> {
         match self {
-            Self::Service(cx) => await_recovery_store(cx, operation, false).await,
+            Self::Service(cx, cycle) => {
+                await_recovery_store_in_cycle(cx, cycle, operation, false).await
+            }
             Self::Application(ctx) => {
                 control::await_control_read(ctx, operation, || self.check()).await
             }
@@ -713,6 +860,7 @@ impl FinalTaskRuntime {
         owner_id: &'a str,
         recovery_cursor: &'a mut Option<FinalTaskId>,
         excluded_task_ids: &'a BTreeSet<FinalTaskId>,
+        cycle: Option<&'a TaskRecoveryCycle>,
     ) -> impl Future<Output = McpResult<Option<FinalTaskInitialWork>>> + Send + 'a {
         CallerContextFuture::new(cx, async move {
             match self
@@ -722,6 +870,7 @@ impl FinalTaskRuntime {
                     recovery_cursor,
                     excluded_task_ids,
                     FinalTaskRecoveryKind::Initial,
+                    cycle,
                 )
                 .await?
             {
@@ -738,6 +887,7 @@ impl FinalTaskRuntime {
         owner_id: &'a str,
         recovery_cursor: &'a mut Option<FinalTaskId>,
         excluded_task_ids: &'a BTreeSet<FinalTaskId>,
+        cycle: Option<&'a TaskRecoveryCycle>,
     ) -> impl Future<Output = McpResult<Option<FinalTaskAcceptedInput>>> + Send + 'a {
         CallerContextFuture::new(cx, async move {
             match self
@@ -747,6 +897,7 @@ impl FinalTaskRuntime {
                     recovery_cursor,
                     excluded_task_ids,
                     FinalTaskRecoveryKind::Resumed,
+                    cycle,
                 )
                 .await?
             {
@@ -764,12 +915,13 @@ impl FinalTaskRuntime {
         recovery_cursor: &mut Option<FinalTaskId>,
         excluded_task_ids: &BTreeSet<FinalTaskId>,
         kind: FinalTaskRecoveryKind,
+        cycle: Option<&TaskRecoveryCycle>,
     ) -> McpResult<Option<FinalTaskSupervisorHandoff>> {
         let mut visited = BTreeSet::new();
         let mut expired_work = false;
         let mut work_steps = 0;
         for _ in 0..MAX_FINAL_TASK_RECOVERY_CAS_RETRIES + excluded_task_ids.len() {
-            final_task_service_caller(cx)?;
+            recovery_checkpoint(cx, cycle)?;
             let operation = match kind {
                 FinalTaskRecoveryKind::Initial => self
                     .store
@@ -778,7 +930,9 @@ impl FinalTaskRuntime {
                     .store
                     .next_accepted_input_snapshot_after_with_cx(cx, recovery_cursor.as_ref()),
             };
-            let Some(candidate) = await_recovery_store(cx, operation, false).await? else {
+            let Some(candidate) =
+                await_recovery_store_in_cycle(cx, cycle, operation, false).await?
+            else {
                 return Ok(None);
             };
             let candidate = self.validate_loaded_task_snapshot(candidate, None)?;
@@ -796,7 +950,7 @@ impl FinalTaskRuntime {
             }
             work_steps += 1;
             if self
-                .expire_execution_snapshot_with_cx(cx, &candidate)
+                .expire_execution_snapshot_in_cycle(cx, &candidate, cycle)
                 .await?
                 .is_some()
             {
@@ -813,7 +967,7 @@ impl FinalTaskRuntime {
                 ));
             }
             if let Some(handoff) = self
-                .claim_recovery_handoff_with_cx(cx, &candidate, owner_id, kind)
+                .claim_recovery_handoff_with_cx(cx, &candidate, owner_id, kind, cycle)
                 .await?
             {
                 return Ok(Some(handoff));
@@ -839,6 +993,7 @@ impl FinalTaskRuntime {
         cx: &'a Cx,
         task_id: &'a FinalTaskId,
         owner_id: &'a str,
+        cycle: Option<&'a TaskRecoveryCycle>,
     ) -> impl Future<Output = McpResult<Option<FinalTaskInitialWork>>> + Send + 'a {
         CallerContextFuture::new(cx, async move {
             match self
@@ -847,6 +1002,7 @@ impl FinalTaskRuntime {
                     task_id,
                     owner_id,
                     FinalTaskRecoveryKind::Initial,
+                    cycle,
                 )
                 .await?
             {
@@ -862,6 +1018,7 @@ impl FinalTaskRuntime {
         cx: &'a Cx,
         task_id: &'a FinalTaskId,
         owner_id: &'a str,
+        cycle: Option<&'a TaskRecoveryCycle>,
     ) -> impl Future<Output = McpResult<Option<FinalTaskAcceptedInput>>> + Send + 'a {
         CallerContextFuture::new(cx, async move {
             match self
@@ -870,6 +1027,7 @@ impl FinalTaskRuntime {
                     task_id,
                     owner_id,
                     FinalTaskRecoveryKind::Resumed,
+                    cycle,
                 )
                 .await?
             {
@@ -886,21 +1044,26 @@ impl FinalTaskRuntime {
         task_id: &FinalTaskId,
         owner_id: &str,
         kind: FinalTaskRecoveryKind,
+        cycle: Option<&TaskRecoveryCycle>,
     ) -> McpResult<Option<FinalTaskSupervisorHandoff>> {
-        final_task_service_caller(cx)?;
+        recovery_checkpoint(cx, cycle)?;
         // Signals are advisory: a reclaimed Task must not stop other work.
-        let Some(current) =
-            await_recovery_store(cx, self.store.get_task_snapshot_with_cx(cx, task_id), false)
-                .await?
+        let Some(current) = await_recovery_store_in_cycle(
+            cx,
+            cycle,
+            self.store.get_task_snapshot_with_cx(cx, task_id),
+            false,
+        )
+        .await?
         else {
             return Ok(None);
         };
         let current = self.validate_loaded_task_snapshot(current, Some(task_id))?;
         let current = self
-            .expire_execution_snapshot_with_cx(cx, &current)
+            .expire_execution_snapshot_in_cycle(cx, &current, cycle)
             .await?
             .unwrap_or(current);
-        self.claim_recovery_handoff_with_cx(cx, &current, owner_id, kind)
+        self.claim_recovery_handoff_with_cx(cx, &current, owner_id, kind, cycle)
             .await
     }
 
@@ -910,8 +1073,9 @@ impl FinalTaskRuntime {
         expected: &FinalTaskSnapshot,
         owner_id: &str,
         kind: FinalTaskRecoveryKind,
+        cycle: Option<&TaskRecoveryCycle>,
     ) -> McpResult<Option<FinalTaskSupervisorHandoff>> {
-        final_task_service_caller(cx)?;
+        recovery_checkpoint(cx, cycle)?;
         let authorization = FinalTaskAccessMetadata::new(
             expected.task().base().task_id.clone(),
             expected.generation(),
@@ -921,8 +1085,10 @@ impl FinalTaskRuntime {
         );
         let handoff = match kind {
             FinalTaskRecoveryKind::Initial => {
-                let Some(claim) = await_recovery_store(
+                recovery_checkpoint(cx, cycle)?;
+                let Some(claim) = await_recovery_store_in_cycle(
                     cx,
+                    cycle,
                     self.store
                         .take_initial_work_handoff_for_owner_if_current_with_cx(
                             cx, expected, owner_id,
@@ -952,8 +1118,10 @@ impl FinalTaskRuntime {
                 })
             }
             FinalTaskRecoveryKind::Resumed => {
-                let Some(claim) = await_recovery_store(
+                recovery_checkpoint(cx, cycle)?;
+                let Some(claim) = await_recovery_store_in_cycle(
                     cx,
+                    cycle,
                     self.store
                         .take_input_handoff_for_owner_if_current_with_cx(cx, expected, owner_id),
                     true,
@@ -996,10 +1164,14 @@ impl FinalTaskRuntime {
         // A late cancellation restores the exact known claim instead of
         // losing it between the provider receipt and application dispatch.
         let task_id = &expected.task().base().task_id;
-        final_task_service_caller(cx)?;
-        let Some(current) =
-            await_recovery_store(cx, self.store.get_task_snapshot_with_cx(cx, task_id), false)
-                .await?
+        recovery_checkpoint(cx, cycle)?;
+        let Some(current) = await_recovery_store_in_cycle(
+            cx,
+            cycle,
+            self.store.get_task_snapshot_with_cx(cx, task_id),
+            false,
+        )
+        .await?
         else {
             // Retention may reclaim the record after the claim commits. Its
             // absence invalidates this handoff, not the whole Task service.
@@ -1029,14 +1201,15 @@ impl FinalTaskRuntime {
                 "Final task store changed the claimed task without advancing its generation",
             ));
         }
-        final_task_service_caller(cx)?;
+        recovery_checkpoint(cx, cycle)?;
         Ok(pending.handoff.take())
     }
 
-    pub(super) async fn expire_execution_snapshot_with_cx(
+    pub(super) async fn expire_execution_snapshot_in_cycle(
         &self,
         cx: &Cx,
         expected: &FinalTaskSnapshot,
+        cycle: Option<&TaskRecoveryCycle>,
     ) -> McpResult<Option<FinalTaskSnapshot>> {
         if !matches!(
             expected.task(),
@@ -1044,9 +1217,10 @@ impl FinalTaskRuntime {
         ) {
             return Ok(None);
         }
-        final_task_service_caller(cx)?;
-        let Some(committed) = await_recovery_store(
+        recovery_checkpoint(cx, cycle)?;
+        let Some(committed) = await_recovery_store_in_cycle(
             cx,
+            cycle,
             self.store
                 .expire_task_execution_if_current_with_cx(cx, expected),
             true,
@@ -1056,7 +1230,14 @@ impl FinalTaskRuntime {
             return Ok(None);
         };
         let committed = self.validate_execution_expiry_receipt(expected, committed)?;
-        self.emit_recovery_commit(cx, &committed).await;
+        if let Some(cycle) = cycle {
+            cycle.checkpoint(cx)?;
+        }
+        self.emit_recovery_commit_in_cycle(cx, &committed, cycle)
+            .await;
+        if let Some(cycle) = cycle {
+            cycle.checkpoint(cx)?;
+        }
         Ok(Some(committed))
     }
 
@@ -1081,8 +1262,13 @@ impl FinalTaskRuntime {
         Ok(committed)
     }
 
-    pub(super) async fn emit_recovery_commit(&self, cx: &Cx, committed: &FinalTaskSnapshot) {
-        self.emit_task_notification(NotificationCaller::Service(cx), committed)
+    pub(super) async fn emit_recovery_commit_in_cycle(
+        &self,
+        cx: &Cx,
+        committed: &FinalTaskSnapshot,
+        cycle: Option<&TaskRecoveryCycle>,
+    ) {
+        self.emit_task_notification(NotificationCaller::Service(cx, cycle), committed)
             .await;
     }
 
@@ -1132,6 +1318,9 @@ impl FinalTaskRuntime {
         let notification = final_task_notification(committed.task());
         let principal = committed.authenticated_principal();
         let mut panicked_emitter_count = 0usize;
+        if caller.check().is_err() {
+            return;
+        }
         if catch_unwind(AssertUnwindSafe(|| {
             (self.application_notification_emitter)(notification.clone(), principal);
         }))
@@ -1162,6 +1351,9 @@ impl FinalTaskRuntime {
             let Some(emitter) = weak.upgrade() else {
                 continue;
             };
+            if caller.check().is_err() {
+                break;
+            }
             if catch_unwind(AssertUnwindSafe(|| {
                 emitter(notification.clone(), principal);
             }))
@@ -1183,12 +1375,21 @@ impl FinalTaskRuntime {
         &'a self,
         cx: &'a Cx,
     ) -> impl Future<Output = McpResult<()>> + Send + 'a {
+        self.expire_pending_execution_in_cycle(cx, None)
+    }
+
+    pub(super) fn expire_pending_execution_in_cycle<'a>(
+        &'a self,
+        cx: &'a Cx,
+        cycle: Option<&'a TaskRecoveryCycle>,
+    ) -> impl Future<Output = McpResult<()>> + Send + 'a {
         CallerContextFuture::new(cx, async move {
             let mut visited = BTreeSet::new();
             for turn in 0..MAX_FINAL_TASK_RECOVERY_HANDOFFS_PER_SCAN {
-                final_task_service_caller(cx)?;
-                let Some(candidate) = await_recovery_store(
+                recovery_checkpoint(cx, cycle)?;
+                let Some(candidate) = await_recovery_store_in_cycle(
                     cx,
+                    cycle,
                     self.store.next_expired_execution_snapshot_with_cx(cx),
                     false,
                 )
@@ -1204,7 +1405,7 @@ impl FinalTaskRuntime {
                     break;
                 }
                 if self
-                    .expire_execution_snapshot_with_cx(cx, &candidate)
+                    .expire_execution_snapshot_in_cycle(cx, &candidate, cycle)
                     .await?
                     .is_none()
                 {
@@ -1293,17 +1494,27 @@ impl FinalTaskExecutionGuard {
     /// Keeps a claimed handoff in restoration custody while its dispatch
     /// preflight awaits storage. An uncertain election instead retains the
     /// backend's finite lease; only an actual receipt supplies a restore fence.
+    #[cfg(test)]
     pub(super) fn elect_with_cx<'a>(
         &'a mut self,
         cx: &'a Cx,
         stop: &'a AtomicBool,
+    ) -> impl Future<Output = McpResult<bool>> + Send + 'a {
+        self.elect_in_cycle(cx, stop, None)
+    }
+
+    pub(super) fn elect_in_cycle<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        stop: &'a AtomicBool,
+        cycle: Option<&'a TaskRecoveryCycle>,
     ) -> impl Future<Output = McpResult<bool>> + Send + 'a {
         CallerContextFuture::new(cx, async move {
             let checkpoint = || {
                 if stop.load(TaskServiceOrdering::Acquire) {
                     Err(McpError::request_cancelled())
                 } else {
-                    Ok(())
+                    recovery_checkpoint(cx, cycle)
                 }
             };
             final_task_service_caller(cx)?;
@@ -1330,7 +1541,8 @@ impl FinalTaskExecutionGuard {
             checkpoint()?;
             let current = await_recovery_store_while(
                 cx,
-                self.runtime.expire_execution_snapshot_with_cx(cx, &current),
+                self.runtime
+                    .expire_execution_snapshot_in_cycle(cx, &current, cycle),
                 true,
                 &checkpoint,
             )
@@ -1397,6 +1609,7 @@ impl FinalTaskExecutionGuard {
             if expired(self.runtime.retention_clock_now()) {
                 return Ok(false);
             }
+            checkpoint()?;
 
             // Set this before constructing the provider future: even its
             // factory may perform admission or commit work. If its outcome is
@@ -1448,6 +1661,8 @@ impl FinalTaskHandoffExecutor {
     /// Keeps this attempt's lease live while bulk expiry waits on storage.
     /// Task cancellation returns to the supervisor's existing grace path;
     /// maintenance never polls or terminalizes the application callback.
+    /// This admitted attempt uses its execution deadline, not the separate
+    /// recovery cycle bound used while discovering and preparing new work.
     pub(super) fn expire_pending_execution_with_lease_heartbeat<'a>(
         &'a self,
         cx: &'a Cx,
