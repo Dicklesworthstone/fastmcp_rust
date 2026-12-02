@@ -687,8 +687,9 @@ pub fn probe_enterprise_auth_facade_closure() {
         ENTERPRISE_AUTHORIZATION_EXTENSION_ID, EnterpriseHttpPolicy, EnterpriseHttpPolicyError,
     };
     use fastmcp_rust::http_auth::enterprise::response::{
-        EnterpriseBoundAccessToken, EnterpriseClientSecret, EnterpriseExchangeDriver,
-        EnterpriseExchangeError, EnterpriseExchangeObservation,
+        EnterpriseAuthorizationStage, EnterpriseBoundAccessToken, EnterpriseClientSecret,
+        EnterpriseExchangeDriver, EnterpriseExchangeError, EnterpriseExchangeObservation,
+        EnterpriseHttpAuthorization, EnterpriseHttpAuthorizationOutcome,
     };
 
     let _secret_ctor: fn(String) -> Result<EnterpriseClientSecret, EnterpriseExchangeError> =
@@ -696,6 +697,9 @@ pub fn probe_enterprise_auth_facade_closure() {
     let _: Option<EnterpriseExchangeDriver> = None;
     let _: Option<EnterpriseBoundAccessToken> = None;
     let _: Option<EnterpriseExchangeObservation> = None;
+    let _: Option<EnterpriseAuthorizationStage> = None;
+    let _: Option<EnterpriseHttpAuthorization<'_>> = None;
+    let _: Option<EnterpriseHttpAuthorizationOutcome> = None;
     let _: Option<EnterpriseHttpPolicy> = None;
     let _: Option<EnterpriseHttpPolicyError> = None;
     let _: &str = ENTERPRISE_AUTHORIZATION_EXTENSION_ID;
@@ -703,6 +707,24 @@ pub fn probe_enterprise_auth_facade_closure() {
     let _: Option<fastmcp_rust::EnterpriseResourceConfiguration> = None;
     let _: Option<fastmcp_rust::EnterpriseResourcePolicy> = None;
     let _: Option<fastmcp_rust::EnterpriseResourceError> = None;
+}
+
+/// A facade-only consumer can compose protected code redemption, assertion
+/// reservation and both token exchanges under one caller-owned operation.
+#[cfg(feature = "enterprise-auth")]
+pub async fn probe_enterprise_http_authorization_consumer(
+    cx: &fastmcp_rust::Cx,
+    driver: &fastmcp_rust::http_auth::enterprise::response::EnterpriseExchangeDriver,
+    grant: fastmcp_rust::http_auth::enterprise::oidc::OidcCodeGrant,
+    authorization: fastmcp_rust::http_auth::enterprise::response::EnterpriseHttpAuthorization<'_>,
+    received_at: std::time::SystemTime,
+) -> Result<
+    fastmcp_rust::http_auth::enterprise::response::EnterpriseHttpAuthorizationOutcome,
+    fastmcp_rust::http_auth::enterprise::response::EnterpriseExchangeError,
+> {
+    driver
+        .authorize_http_with_provider(cx, grant, authorization, received_at)
+        .await
 }
 
 /// Resource-side enterprise admission reaches the ordinary public auth hook.

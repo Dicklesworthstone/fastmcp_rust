@@ -46,6 +46,7 @@ use super::credentials::{
     EnterpriseClientCredentialProvider, EnterpriseCredentialError, EnterpriseCredentialLease,
     EnterpriseCredentialProvenance, EnterpriseCredentialRole,
 };
+use super::http::{EnterpriseHttpPolicy, EnterpriseHttpPolicyError};
 use super::identity::{
     EnterpriseIdentityError, EnterpriseIdentitySnapshotKey, EnterpriseSubjectMappingTable,
     LocalEnterpriseSubjectId,
@@ -58,7 +59,8 @@ use super::policy::{
     JWT_BEARER_GRANT, TOKEN_EXCHANGE_GRANT,
 };
 use super::replay::{
-    IdentityAssertionExchangeGuard, IdentityAssertionReplayError, ReservedIdentityAssertion,
+    IdentityAssertionExchangeGuard, IdentityAssertionReplay, IdentityAssertionReplayError,
+    ReservedIdentityAssertion,
 };
 use super::verification::disclosure::{IdJagDisclosureFacts, IdJagDisclosurePolicy};
 use super::verification::{
@@ -786,6 +788,8 @@ pub enum EnterpriseExchangeError {
     ResponseRejected(EnterpriseResponseError),
     SubjectMappingRejected(EnterpriseIdentityError),
     CredentialRejected(EnterpriseCredentialError),
+    AuthorizationPolicyRejected(EnterpriseHttpPolicyError),
+    ReplayRejected(IdentityAssertionReplayError),
     CredentialBindingFailed,
 }
 
@@ -826,6 +830,8 @@ impl fmt::Display for EnterpriseExchangeError {
             Self::ResponseRejected(error) => error.fmt(formatter),
             Self::SubjectMappingRejected(error) => error.fmt(formatter),
             Self::CredentialRejected(error) => error.fmt(formatter),
+            Self::AuthorizationPolicyRejected(error) => error.fmt(formatter),
+            Self::ReplayRejected(error) => error.fmt(formatter),
             Self::CredentialBindingFailed => {
                 formatter.write_str("enterprise access token could not be bound to HTTPS resource")
             }
@@ -834,6 +840,71 @@ impl fmt::Display for EnterpriseExchangeError {
 }
 
 impl std::error::Error for EnterpriseExchangeError {}
+
+/// The endpoint operation that produced an authorization outcome.
+///
+/// A denial or step-up result never automatically restarts that operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnterpriseAuthorizationStage {
+    OidcCode,
+    IdJag,
+    AccessToken,
+}
+
+/// Independently admitted authorities for one protected code-to-HTTP flow.
+///
+/// Both credential providers must match their own issuer/client role and the
+/// HTTP policy's current reviewed identity snapshot. The two key authorities
+/// remain separate. `deadline` is a finite absolute caller-runtime deadline;
+/// acquisition, replay reservation and all three POSTs share it without reset.
+/// The original caller budget, metadata freshness, mapping review and provider
+/// custody may impose earlier bounds.
+///
+/// This composes the existing protected components. It does not create a browser
+/// adapter, qualify an external durable store or activate the full EMA profile.
+pub struct EnterpriseHttpAuthorization<'a> {
+    pub idp_credentials: &'a EnterpriseClientCredentialProvider,
+    pub resource_as_credentials: &'a EnterpriseClientCredentialProvider,
+    pub replay: &'a IdentityAssertionReplay,
+    pub oidc_keys: &'a OidcVerificationKeys,
+    pub id_jag_keys: &'a IdJagVerificationKeys,
+    pub subject_mappings: &'a EnterpriseSubjectMappingTable,
+    pub http_policy: &'a EnterpriseHttpPolicy,
+    pub idp_tenant: TenantExpectation<'a>,
+    pub resource_tenant: ResourceTenantExpectation<'a>,
+    pub deadline: Time,
+}
+
+/// A usable policy-owned credential or the exact terminal interaction result.
+///
+/// Successful credentials require the enterprise extension declaration on each
+/// MCP request. Denial and step-up preserve the existing redacted outcome and
+/// identify the stage, without exposing intermediate assertions or secrets.
+pub struct EnterpriseHttpAuthorizationOutcome {
+    pub stage: EnterpriseAuthorizationStage,
+    pub outcome: EnterpriseResponseOutcome<BoundBearerCredential>,
+}
+
+fn authorization_stage_value<T>(
+    stage: EnterpriseAuthorizationStage,
+    outcome: EnterpriseResponseOutcome<T>,
+) -> Result<(T, EnterpriseCacheDiagnostics), EnterpriseHttpAuthorizationOutcome> {
+    match outcome {
+        EnterpriseResponseOutcome::Success { value, cache } => Ok((value, cache)),
+        EnterpriseResponseOutcome::Denied { denial, cache } => {
+            Err(EnterpriseHttpAuthorizationOutcome {
+                stage,
+                outcome: EnterpriseResponseOutcome::Denied { denial, cache },
+            })
+        }
+        EnterpriseResponseOutcome::StepUpRequired { requirement, cache } => {
+            Err(EnterpriseHttpAuthorizationOutcome {
+                stage,
+                outcome: EnterpriseResponseOutcome::StepUpRequired { requirement, cache },
+            })
+        }
+    }
+}
 
 /// Transport provenance recorded for one enterprise token-endpoint POST.
 pub struct EnterpriseExchangeObservation {
@@ -1117,6 +1188,10 @@ struct ExchangeDriverInner {
 ///    returned ID-JAG match a preexisting row in the expected reviewed identity
 ///    snapshot, then produces `EnterpriseBoundAccessToken`.
 ///
+/// [`Self::authorize_http_with_provider`] composes those protected operations,
+/// including the mandatory replay reservation, into a policy-owned HTTP
+/// credential under one finite caller deadline.
+///
 /// Enforces single-flight execution, bounded deadlines, zero HTTP redirects,
 /// strict peer provenance verification, exact per-role client authentication
 /// (`client_secret_basic` vs `client_secret_post`), real RS256 ID-JAG signature
@@ -1172,6 +1247,179 @@ impl EnterpriseExchangeDriver {
     #[must_use]
     pub fn profile(&self) -> &EnterpriseProfile {
         &self.inner.profile
+    }
+
+    /// Completes protected OIDC code redemption, durable assertion reservation,
+    /// ID-JAG exchange and resource-AS redemption under one original deadline.
+    ///
+    /// The code must come from the persisted browser/callback flow. A local
+    /// raw grant cannot manufacture that custody. Policy, snapshot, both
+    /// role-bound providers and both verification-key generations are admitted
+    /// before any credential read or code claim. Their original authority stays
+    /// live at each acquisition, serialization and dispatch boundary, including
+    /// provider futures that return immediately after revocation or expiry.
+    ///
+    /// One single-flight permit covers the whole operation. Every stage uses a
+    /// fresh elapsed wall-clock sample while retaining the original runtime
+    /// deadline and earlier input bounds. Denial, step-up, cancellation and
+    /// ambiguous dispatch stop the flow; consumed codes and replay aliases are
+    /// never released or retried. A successful bearer retains source custody,
+    /// reviewed mapping, resource/scope limits and the HTTP policy's revocation.
+    ///
+    /// Browser interaction and external provider qualification remain the
+    /// embedding's responsibility. This method cannot establish them from raw
+    /// tokens, caller correlation values or successful HTTP responses.
+    pub async fn authorize_http_with_provider(
+        &self,
+        cx: &Cx,
+        grant: OidcCodeGrant,
+        authorization: EnterpriseHttpAuthorization<'_>,
+        received_at: SystemTime,
+    ) -> Result<EnterpriseHttpAuthorizationOutcome, EnterpriseExchangeError> {
+        let admitted = crate::http_auth::caller::with_caller(cx, admit_exchange_caller)?;
+        let clock = ExchangeClock::new(received_at, admitted.now());
+        let profile = &self.inner.profile;
+        let snapshot = authorization.http_policy.identity_snapshot();
+        if authorization.deadline == Time::MAX {
+            return Err(EnterpriseExchangeError::InvalidConfiguration);
+        }
+        authorization.http_policy.admit(profile, authorization.subject_mappings.snapshot())
+            .map_err(EnterpriseExchangeError::AuthorizationPolicyRejected)?;
+        if grant.persistent_revision().is_none()
+            || grant.browser_launch_receipt_digest().is_none()
+            || grant.authorization_callback_receipt_digest().is_none()
+        {
+            return Err(EnterpriseExchangeError::CodeFlowRejected(
+                OidcCodeFlowError::PersistentCustodyUnavailable,
+            ));
+        }
+        grant.admit_credential_snapshot(Some(snapshot))
+            .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
+        grant.admit_token_request(
+            profile, self.inner.response_policy, authorization.oidc_keys, clock.wall_now()?,
+        )?;
+        if authorization.id_jag_keys.issuer() != profile.idp_issuer()
+            || authorization.id_jag_keys.generation() != profile.id_jag_key_generation()
+        {
+            return Err(EnterpriseExchangeError::ResponseRejected(
+                EnterpriseResponseError::PolicyBindingMismatch,
+            ));
+        }
+        let idp = authorization.idp_credentials.select(
+            profile, snapshot, EnterpriseCredentialRole::Idp,
+        ).map_err(EnterpriseExchangeError::CredentialRejected)?;
+        let resource_as = authorization.resource_as_credentials.select(
+            profile, snapshot, EnterpriseCredentialRole::ResourceAuthorizationServer,
+        ).map_err(EnterpriseExchangeError::CredentialRejected)?;
+        let idp_provenance = idp.provenance();
+        let resource_as_provenance = resource_as.provenance();
+        let remaining = authorization.deadline.as_nanos()
+            .checked_sub(clock.runtime.as_nanos())
+            .filter(|remaining| *remaining != 0)
+            .ok_or(EnterpriseExchangeError::TimedOut)?;
+        let timeout = Duration::from_nanos(remaining);
+        let input_deadline = clock.monotonic.checked_add(timeout)
+            .ok_or(EnterpriseExchangeError::InvalidPolicy)?
+            .min(authorization.http_policy.metadata_valid_until())
+            .min(authorization.subject_mappings.review_deadline());
+        let deadline = ExchangeDeadline::new(&admitted, &clock, input_deadline, timeout)?
+            .cap_until(&admitted, idp.valid_until())?
+            .cap_until(&admitted, resource_as.valid_until())?;
+        let permit = Arc::new(ExchangePermit::acquire(Arc::clone(&self.inner.busy))?);
+        let check_authority = || {
+            deadline.check(&admitted)?;
+            authorization.http_policy.admit(profile, authorization.subject_mappings.snapshot())
+                .map_err(EnterpriseExchangeError::AuthorizationPolicyRejected)?;
+            idp.check().map_err(EnterpriseExchangeError::CredentialRejected)?;
+            resource_as.check().map_err(EnterpriseExchangeError::CredentialRejected)
+        };
+        let idp_credentials = || ExchangeCredentials::ProtectedFlow {
+            provider: authorization.idp_credentials,
+            expected_snapshot: snapshot,
+            original: &idp_provenance,
+            permit: &permit,
+            deadline,
+            authority: &check_authority,
+        };
+        let revoked = async {
+            let mut policy = std::pin::pin!(authorization.http_policy.cancellation().cancelled());
+            let mut idp = std::pin::pin!(idp.revoked());
+            let mut resource_as = std::pin::pin!(resource_as.revoked());
+            poll_fn(|task| {
+                if policy.as_mut().poll(task).is_ready()
+                    || idp.as_mut().poll(task).is_ready()
+                    || resource_as.as_mut().poll(task).is_ready()
+                {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }).await;
+        };
+        deadline.run_with_credential(
+            &admitted,
+            async {
+                let (outcome, _) = self.exchange_oidc_code_using(
+                    &admitted, grant, idp_credentials(), authorization.oidc_keys,
+                    clock.wall_now()?,
+                ).await?;
+                check_authority()?;
+                let assertion = match authorization_stage_value(
+                    EnterpriseAuthorizationStage::OidcCode, outcome,
+                ) {
+                    Ok((assertion, _)) => assertion,
+                    Err(terminal) => return Ok(terminal),
+                };
+                let flow = assertion.authorization_code_evidence()
+                    .ok_or(EnterpriseExchangeError::CodeFlowRejected(
+                        OidcCodeFlowError::PersistentCustodyUnavailable,
+                    ))?.flow_evidence();
+                let reserved = authorization.replay.reserve(
+                    &admitted, profile, assertion, flow, clock.wall_now()?, deadline.runtime,
+                ).await.map_err(EnterpriseExchangeError::ReplayRejected)?;
+                check_authority()?;
+                let (outcome, _) = self.exchange_identity_using(
+                    &admitted, reserved, idp_credentials(), authorization.id_jag_keys,
+                    authorization.idp_tenant, authorization.resource_tenant, clock.wall_now()?,
+                ).await?;
+                check_authority()?;
+                let exchanged = match authorization_stage_value(
+                    EnterpriseAuthorizationStage::IdJag, outcome,
+                ) {
+                    Ok((exchanged, _)) => exchanged,
+                    Err(terminal) => return Ok(terminal),
+                };
+                let (outcome, _) = self.exchange_id_jag_using(
+                    &admitted, exchanged, authorization.subject_mappings, snapshot,
+                    ExchangeCredentials::ProtectedFlow {
+                        provider: authorization.resource_as_credentials,
+                        expected_snapshot: snapshot,
+                        original: &resource_as_provenance,
+                        permit: &permit,
+                        deadline,
+                        authority: &check_authority,
+                    },
+                    clock.wall_now()?,
+                ).await?;
+                check_authority()?;
+                let (access, cache) = match authorization_stage_value(
+                    EnterpriseAuthorizationStage::AccessToken, outcome,
+                ) {
+                    Ok(success) => success,
+                    Err(terminal) => return Ok(terminal),
+                };
+                let value = access.into_http_credential(
+                    authorization.http_policy, Instant::now(), clock.wall_now()?,
+                ).map_err(EnterpriseExchangeError::AuthorizationPolicyRejected)?;
+                check_authority()?;
+                Ok(EnterpriseHttpAuthorizationOutcome {
+                    stage: EnterpriseAuthorizationStage::AccessToken,
+                    outcome: EnterpriseResponseOutcome::Success { value, cache },
+                })
+            },
+            revoked,
+            &check_authority,
+        ).await
     }
 
     /// Redeems one locally admitted OIDC authorization code at its exact IdP
@@ -1273,10 +1521,7 @@ impl EnterpriseExchangeDriver {
         let admitted = crate::http_auth::caller::with_caller(cx, admit_exchange_caller)?;
         let clock = ExchangeClock::new(received_at, admitted.now());
         let expires_at = grant.expires_at();
-        let credential_snapshot = match &credentials {
-            ExchangeCredentials::Local(_) => None,
-            ExchangeCredentials::Protected { expected_snapshot, .. } => Some(*expected_snapshot),
-        };
+        let credential_snapshot = credentials.snapshot();
         grant
             .admit_credential_snapshot(credential_snapshot)
             .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
@@ -1296,7 +1541,7 @@ impl EnterpriseExchangeDriver {
             input_deadline,
             self.inner.fetcher.policy().deadline(),
         )?;
-        let permit = Arc::new(ExchangePermit::acquire(Arc::clone(&self.inner.busy))?);
+        let permit = credentials.acquire_permit(&self.inner.busy)?;
         let (credential, deadline) = credentials
             .acquire(
                 &admitted,
@@ -1498,7 +1743,7 @@ impl EnterpriseExchangeDriver {
             input_deadline,
             self.inner.fetcher.policy().deadline(),
         )?;
-        let permit = Arc::new(ExchangePermit::acquire(Arc::clone(&self.inner.busy))?);
+        let permit = credentials.acquire_permit(&self.inner.busy)?;
         let (credential, deadline) = credentials
             .acquire(
                 &admitted,
@@ -1732,7 +1977,7 @@ impl EnterpriseExchangeDriver {
             input_deadline,
             self.inner.fetcher.policy().deadline(),
         )?;
-        let permit = Arc::new(ExchangePermit::acquire(Arc::clone(&self.inner.busy))?);
+        let permit = credentials.acquire_permit(&self.inner.busy)?;
         let (credential, deadline) = credentials
             .acquire(
                 &admitted,
@@ -1885,6 +2130,8 @@ impl EnterpriseExchangeDriver {
     }
 }
 
+type ExchangeAuthority<'a> = &'a (dyn Fn() -> Result<(), EnterpriseExchangeError> + Sync);
+
 /// Raw local primitives and protected custody have distinct public entry
 /// points. The selected source is closed before any asynchronous work, so a
 /// provider refusal can never fall back to a caller-supplied secret.
@@ -1894,14 +2141,37 @@ enum ExchangeCredentials<'a> {
         provider: &'a EnterpriseClientCredentialProvider,
         expected_snapshot: &'a EnterpriseIdentitySnapshotKey,
     },
+    ProtectedFlow {
+        provider: &'a EnterpriseClientCredentialProvider,
+        expected_snapshot: &'a EnterpriseIdentitySnapshotKey,
+        original: &'a EnterpriseCredentialProvenance,
+        permit: &'a Arc<ExchangePermit>,
+        deadline: ExchangeDeadline,
+        authority: ExchangeAuthority<'a>,
+    },
 }
 
 impl<'a> ExchangeCredentials<'a> {
     fn snapshot(&self) -> Option<&EnterpriseIdentitySnapshotKey> {
         match self {
             Self::Local(_) => None,
-            Self::Protected { expected_snapshot, .. } => Some(*expected_snapshot),
+            Self::Protected { expected_snapshot, .. }
+            | Self::ProtectedFlow { expected_snapshot, .. } => Some(*expected_snapshot),
         }
+    }
+
+    fn acquire_permit(
+        &self,
+        busy: &Arc<AtomicBool>,
+    ) -> Result<Arc<ExchangePermit>, EnterpriseExchangeError> {
+        if let Self::ProtectedFlow { permit, authority, .. } = self {
+            authority()?;
+            if !Arc::ptr_eq(&permit.0, busy) {
+                return Err(EnterpriseExchangeError::InvalidConfiguration);
+            }
+            return Ok(Arc::clone(permit));
+        }
+        ExchangePermit::acquire(Arc::clone(busy)).map(Arc::new)
     }
 
     async fn acquire(
@@ -1909,10 +2179,22 @@ impl<'a> ExchangeCredentials<'a> {
         admitted: &Cx,
         profile: &EnterpriseProfile,
         role: EnterpriseCredentialRole,
-        deadline: ExchangeDeadline,
+        mut deadline: ExchangeDeadline,
         original_credential: Option<&EnterpriseCredentialProvenance>,
         check_input: impl Fn() -> Result<(), EnterpriseExchangeError>,
     ) -> Result<(ExchangeCredential<'a>, ExchangeDeadline), EnterpriseExchangeError> {
+        let (authority, frozen) = if let Self::ProtectedFlow {
+            deadline: original_deadline, authority, original, ..
+        } = &self {
+            deadline.monotonic = deadline.monotonic.min(original_deadline.monotonic);
+            deadline.runtime = deadline.runtime.min(original_deadline.runtime);
+            (Some(*authority), Some(*original))
+        } else {
+            (None, None)
+        };
+        if let Some(check) = authority {
+            check()?;
+        }
         deadline.check(admitted)?;
         check_input()?;
         match self {
@@ -1920,11 +2202,20 @@ impl<'a> ExchangeCredentials<'a> {
             Self::Protected {
                 provider,
                 expected_snapshot,
+            }
+            | Self::ProtectedFlow {
+                provider,
+                expected_snapshot,
+                ..
             } => {
                 let selected = provider
                     .select(profile, expected_snapshot, role)
                     .map_err(EnterpriseExchangeError::CredentialRejected)?;
                 if let Some(original) = original_credential {
+                    original.admit_selection(&selected.provenance())
+                        .map_err(EnterpriseExchangeError::CredentialRejected)?;
+                }
+                if let Some(original) = frozen {
                     original.admit_selection(&selected.provenance())
                         .map_err(EnterpriseExchangeError::CredentialRejected)?;
                 }
@@ -1940,6 +2231,9 @@ impl<'a> ExchangeCredentials<'a> {
                         },
                         selected.revoked(),
                         || {
+                            if let Some(check) = authority {
+                                check()?;
+                            }
                             check_input()?;
                             selected
                                 .check()
@@ -1947,7 +2241,7 @@ impl<'a> ExchangeCredentials<'a> {
                         },
                     )
                     .await?;
-                Ok((ExchangeCredential::Protected(lease), deadline))
+                Ok((ExchangeCredential::Protected { lease, authority }, deadline))
             }
         }
     }
@@ -1955,25 +2249,30 @@ impl<'a> ExchangeCredentials<'a> {
 
 enum ExchangeCredential<'a> {
     Local(&'a EnterpriseClientSecret),
-    Protected(EnterpriseCredentialLease),
+    Protected {
+        lease: EnterpriseCredentialLease,
+        authority: Option<ExchangeAuthority<'a>>,
+    },
 }
 
 impl ExchangeCredential<'_> {
     fn provenance(
         &self,
     ) -> Result<Option<EnterpriseCredentialProvenance>, EnterpriseExchangeError> {
+        self.check()?;
         match self {
             Self::Local(_) => Ok(None),
-            Self::Protected(lease) => lease.provenance()
+            Self::Protected { lease, .. } => lease.provenance()
                 .map(Some)
                 .map_err(EnterpriseExchangeError::CredentialRejected),
         }
     }
 
     fn as_str(&self) -> Result<&str, EnterpriseExchangeError> {
+        self.check()?;
         match self {
             Self::Local(secret) => Ok(secret.as_str()),
-            Self::Protected(lease) => lease
+            Self::Protected { lease, .. } => lease
                 .as_str()
                 .map_err(EnterpriseExchangeError::CredentialRejected),
         }
@@ -1982,16 +2281,19 @@ impl ExchangeCredential<'_> {
     fn check(&self) -> Result<(), EnterpriseExchangeError> {
         match self {
             Self::Local(_) => Ok(()),
-            Self::Protected(lease) => lease
-                .check()
-                .map_err(EnterpriseExchangeError::CredentialRejected),
+            Self::Protected { lease, authority } => {
+                if let Some(check) = authority {
+                    check()?;
+                }
+                lease.check().map_err(EnterpriseExchangeError::CredentialRejected)
+            }
         }
     }
 
     async fn revoked(&self) {
         match self {
             Self::Local(_) => std::future::pending().await,
-            Self::Protected(lease) => lease.revoked().await,
+            Self::Protected { lease, .. } => lease.revoked().await,
         }
     }
 }

@@ -2397,6 +2397,26 @@ use `ModernHttpRequest::control` to omit request-only routing headers. This is t
 post-exchange MCP HTTP path; browser custody, deployment-provider qualification, SAML, and
 built-in enterprise token issuance retain their separate implementation gates.
 
+For a complete protected OIDC exchange operation, use
+`EnterpriseExchangeDriver::authorize_http_with_provider`. Its
+`EnterpriseHttpAuthorization` configuration supplies both role-specific
+credential providers, the durable assertion replay service, separate OIDC and
+ID-JAG verification keys, the reviewed subject-mapping table, the current HTTP
+policy, tenant expectations and one finite caller-owned deadline. Pass the code
+grant produced by the protected browser callback flow; a locally decoded grant
+without persisted browser and callback evidence is rejected before credential
+access or network dispatch.
+
+The operation composes code redemption, durable assertion reservation, ID-JAG
+exchange and resource-AS redemption while retaining one driver slot and the
+original operation deadline. Policy revocation and changes to either credential
+provider are checked throughout the flow, including after an immediately
+completed credential read. Success returns a `BoundBearerCredential` ready for
+`modern::ClientBuilder::http_bearer_credential`. Typed denial and step-up outcomes
+retain the stage that produced them and stop later exchanges. No failed or
+ambiguous POST is automatically retried. External storage and browser adapter
+qualification, SAML and token issuance remain separate deployment requirements.
+
 #### Protecting a native HTTP resource
 
 The facade's `enterprise-auth` feature also enables the resource-server path.

@@ -413,6 +413,7 @@ struct FixtureBlobs {
     journal: Arc<Mutex<Journal>>,
     reads: AtomicUsize,
     next_read_gate: Mutex<Option<Arc<CredentialReadGate>>>,
+    next_read_completion: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     next_commit_gate: Mutex<Option<Arc<CredentialReadGate>>>,
     lose_commit_response: AtomicBool,
     corrupt_read_receipt: AtomicBool,
@@ -447,6 +448,11 @@ impl PersistentBlobBackend for FixtureBlobs {
             let mut receipt = request.receipt();
             if self.corrupt_read_receipt.swap(false, Ordering::AcqRel) {
                 receipt.request_digest[0] ^= 1;
+            }
+            drop(journal);
+            let completion = self.next_read_completion.lock().unwrap().take();
+            if let Some(completion) = completion {
+                completion();
             }
             Ok(PersistentBlobReadResult { envelope, receipt })
         })
@@ -608,6 +614,7 @@ impl CredentialStoreFixture {
             journal,
             reads: AtomicUsize::new(0),
             next_read_gate: Mutex::new(None),
+            next_read_completion: Mutex::new(None),
             next_commit_gate: Mutex::new(None),
             lose_commit_response: AtomicBool::new(false),
             corrupt_read_receipt: AtomicBool::new(false),
@@ -659,6 +666,17 @@ impl CredentialStoreFixture {
 
     pub(in crate::http_auth::enterprise) fn read_count(&self) -> usize {
         self.blobs.reads.load(Ordering::Acquire)
+    }
+
+    /// Changes authority during a valid provider completion in the same poll.
+    /// The returned envelope and receipt are unchanged from the positive path.
+    pub(in crate::http_auth::enterprise) fn run_on_next_read(
+        &self,
+        completion: impl FnOnce() + Send + 'static,
+    ) {
+        let mut next = self.blobs.next_read_completion.lock().unwrap();
+        assert!(next.is_none(), "previous read completion has not been consumed");
+        *next = Some(Box::new(completion));
     }
 
     pub(in crate::http_auth::enterprise) fn pause_next_read(&self) -> Arc<CredentialReadGate> {
