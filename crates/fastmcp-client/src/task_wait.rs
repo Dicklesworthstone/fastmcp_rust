@@ -3,7 +3,13 @@
 //! Waiting only reads Tasks. Explicit input submission, reconciliation and
 //! opt-in automatic driving share caller-owned request and callback machinery.
 //! Reusable drivers retain input custody and never replay uncertain work.
-//! Remote cancellation, reconnects and persistence remain application actions.
+//! Remote cancellation is an explicit driver request, separate from stopping
+//! local observation. Reconnects and persistence remain application actions.
+
+mod cancellation;
+
+pub use cancellation::{FinalTaskCancellationHandle, FinalTaskCancellationState};
+use cancellation::{drive_task, drive_task_watching};
 
 use std::future::Future;
 use std::task::Poll;
@@ -103,6 +109,13 @@ pub enum FinalTaskWaitOutcome {
     PollLimitReached,
     /// Local observation was cancelled. This says nothing about remote work.
     ObservationCancelled,
+    /// One explicit remote cancellation was acknowledged. Automatic driving
+    /// stopped; the retained snapshot is not changed to terminal `cancelled`.
+    CancellationRequested,
+    /// A cancellation attempt may have reached the peer but no acknowledgement
+    /// was retained. Automatic driving stopped and never repeats that attempt.
+    /// Use the retained handle for explicit, read-only reconciliation.
+    CancellationUnconfirmed,
     /// The caller's effective context supplied no usable timer driver.
     TimerUnavailable,
 }
@@ -122,6 +135,7 @@ pub struct FinalTaskDrivePolicy {
     maximum_state_bytes: usize,
     maximum_payload_bytes: usize,
     maximum_notifications: usize,
+    poll_on_http_watch_interruption: bool,
 }
 
 impl Default for FinalTaskDrivePolicy {
@@ -133,6 +147,7 @@ impl Default for FinalTaskDrivePolicy {
             maximum_state_bytes: 1024 * 1024,
             maximum_payload_bytes: 8 * 1024 * 1024,
             maximum_notifications: 4096,
+            poll_on_http_watch_interruption: false,
         }
     }
 }
@@ -162,6 +177,7 @@ impl FinalTaskDrivePolicy {
             maximum_state_bytes,
             maximum_payload_bytes,
             maximum_notifications: 4096,
+            poll_on_http_watch_interruption: false,
         })
     }
 
@@ -180,6 +196,20 @@ impl FinalTaskDrivePolicy {
         }
         self.maximum_notifications = maximum;
         Ok(self)
+    }
+
+    /// Continues an acknowledged native HTTP watch by polling if its SSE
+    /// response body breaks or ends at an event boundary without a terminal.
+    /// The next permitted `tasks/get` reconciles the gap before more input
+    /// callbacks run. This keeps the original deadlines, poll limits and
+    /// answered-input ledger. It never reopens the listener or retries an
+    /// input update. Opening failures, invalid MCP records and cancellation
+    /// retain their original errors. Other transports keep their existing
+    /// connection-ownership rules.
+    #[must_use]
+    pub const fn with_http_poll_fallback(mut self) -> Self {
+        self.poll_on_http_watch_interruption = true;
+        self
     }
 
     fn ledger_policy(self) -> ManagedTaskDriverPolicy {
@@ -201,6 +231,10 @@ impl FinalTaskDrivePolicy {
 /// installed roots, sampling and elicitation callbacks, followed by updates
 /// and authoritative reads until completion or a local bound. No worker,
 /// runtime, reconnect, Task creation or remote cancellation is implicit.
+/// A [`FinalTaskCancellationHandle`] obtained before driving can explicitly
+/// request remote cancellation while this owner holds the client. Its signal
+/// wakes polling or a parked subscription; local request cancellation remains
+/// separate and never sends `tasks/cancel`.
 ///
 /// This owner is deliberately not `Clone`. Acknowledged input fingerprints
 /// survive repeated snapshots and subsequent drive calls; the same key cannot
@@ -218,6 +252,7 @@ pub struct FinalTaskDriver {
     handle: FinalTaskHandle,
     policy: FinalTaskDrivePolicy,
     inputs: DriverState,
+    remote_cancellation: FinalTaskCancellationHandle,
     input_resolution_interrupted: bool,
     // A listen gap, changed freshness hint or acknowledged update must not
     // authorize another callback before an authoritative read, even if this
@@ -238,6 +273,15 @@ impl FinalTaskDriver {
         self.handle.task_id()
     }
 
+    /// Returns an independent signal for this driver's single remote cancellation
+    /// attempt. Merely obtaining or dropping the handle has no network effect.
+    /// [`FinalTaskCancellationHandle::request`] is acted on only while driving,
+    /// under that invocation's original caller, deadline and Task retention.
+    #[must_use]
+    pub fn cancellation_handle(&self) -> FinalTaskCancellationHandle {
+        self.remote_cancellation.clone()
+    }
+
     /// True means automatic input custody was interrupted and cannot be retried
     /// safely. A read-only cancellation between input batches does not set it.
     #[must_use]
@@ -247,7 +291,9 @@ impl FinalTaskDriver {
 
     /// Explicitly hands the retained Task back to manual control. This consumes
     /// the automatic owner and discards its input fingerprints and interruption
-    /// latch. Creating another driver is a new disclosure decision: reconcile
+    /// latch. It also detaches the old remote-cancellation signal; a pending or
+    /// uncertain cancellation is never replayed by the returned handle.
+    /// Creating another driver is a new disclosure decision: reconcile
     /// uncertain Host and peer effects first; a new owner cannot deduplicate
     /// the old owner's input keys.
     #[must_use]
@@ -256,8 +302,9 @@ impl FinalTaskDriver {
     }
 
     /// Drives over the native HTTP client's existing connection and allocator.
-    /// The original invocation deadline covers callbacks, update ACKs and all
-    /// subsequent reads. A new invocation starts a new local observation budget
+    /// The original invocation deadline covers callbacks, update ACKs, all
+    /// subsequent reads and any explicit remote cancellation. A new invocation
+    /// starts a new local observation budget
     /// while preserving this owner's input ledger and interruption latch.
     /// Update/key/byte exhaustion and changed descriptors return sanitized
     /// request errors; local wait bounds return [`FinalTaskWaitOutcome`].
@@ -267,6 +314,7 @@ impl FinalTaskDriver {
         client: &mut HttpClient,
         cancellation: &McpRequestCancellation,
     ) -> Result<FinalTaskWaitOutcome, HttpClientError> {
+        self.handle.ensure_task_owner(&client.task_owner)?;
         drive_task(
             self,
             cx,
@@ -285,6 +333,7 @@ impl FinalTaskDriver {
         client: &mut Client,
         cancellation: &McpRequestCancellation,
     ) -> McpResult<FinalTaskWaitOutcome> {
+        self.handle.ensure_task_owner(&client.task_owner)?;
         drive_task(self, cx, client, cancellation).await
     }
 
@@ -296,6 +345,7 @@ impl FinalTaskDriver {
         client: &mut MemoryClient,
         cancellation: &McpRequestCancellation,
     ) -> McpResult<FinalTaskWaitOutcome> {
+        self.handle.ensure_task_owner(&client.owner)?;
         drive_task(self, cx, client, cancellation).await
     }
 
@@ -310,9 +360,11 @@ impl FinalTaskDriver {
     ///
     /// An empty accepted filter or a normal subscription completion/cancellation
     /// retires this listener and continues with bounded polling. It never opens
-    /// a replacement subscription or repeats an uncertain update. Malformed or
-    /// interrupted streams return their transport error; use the retained
-    /// snapshot and interruption latch to decide an explicit next action.
+    /// a replacement subscription or repeats an uncertain update. To continue
+    /// polling after an acknowledged HTTP body is interrupted, select
+    /// [`FinalTaskDrivePolicy::with_http_poll_fallback`]. By default, interrupted
+    /// streams return their transport error. Invalid MCP records are errors in
+    /// both modes.
     pub async fn drive_watching(
         &mut self,
         cx: &Cx,
@@ -320,6 +372,7 @@ impl FinalTaskDriver {
         cancellation: &McpRequestCancellation,
         limits: crate::sse::SseLimits,
     ) -> Result<FinalTaskWaitOutcome, HttpClientError> {
+        self.handle.ensure_task_owner(&client.task_owner)?;
         drive_task_watching(
             self,
             cx,
@@ -343,6 +396,7 @@ impl FinalTaskDriver {
         client: &mut MemoryClient,
         cancellation: &McpRequestCancellation,
     ) -> McpResult<FinalTaskWaitOutcome> {
+        self.handle.ensure_task_owner(&client.owner)?;
         drive_task_watching(self, cx, client, cancellation, ()).await
     }
 
@@ -367,6 +421,7 @@ impl FinalTaskDriver {
         client: &mut Client,
         cancellation: &McpRequestCancellation,
     ) -> McpResult<FinalTaskWaitOutcome> {
+        self.handle.ensure_task_owner(&client.task_owner)?;
         Box::pin(drive_task_watching(self, cx, client, cancellation, ())).await
     }
 
@@ -376,8 +431,9 @@ impl FinalTaskDriver {
     /// over from a stream wait. Notifications can deliver input and completion
     /// before that poll, under the same reconciliation, input-custody and
     /// bounded fallback policy as [`Self::drive_watching`]. This does not open
-    /// another Task listener when one is already live, reconnect, or cancel the
-    /// remote Task. Clean observation cancellation and drop retire the exact
+    /// another Task listener when one is already live or reconnect. Remote Task
+    /// cancellation requires an explicit request through
+    /// [`Self::cancellation_handle`]. Local observation cancellation and drop retire the exact
     /// listen owner. An uncertain interrupted write still follows the existing
     /// connection-failure rules because its frame cannot safely be replayed.
     #[cfg(feature = "websocket-experimental")]
@@ -390,6 +446,7 @@ impl FinalTaskDriver {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.handle.ensure_task_owner(&client.task_owner)?;
         Box::pin(drive_task_watching(self, cx, client, cancellation, ())).await
     }
 
@@ -404,6 +461,7 @@ impl FinalTaskDriver {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.handle.ensure_task_owner(&client.task_owner)?;
         drive_task(self, cx, client, cancellation).await
     }
 }
@@ -427,8 +485,9 @@ impl FinalTaskHandle {
     ///
     /// Expired snapshots remain available: terminal data has already been
     /// delivered, while waiting and input submission enforce live retention.
-    /// This handoff is not authentication, cross-client binding, persistence,
-    /// or proof of durable recovery.
+    /// The receipt contains no client identity. The first client operation
+    /// selects the owner for this handle and its clones. Supply the originating
+    /// client on first use. Later operations require that same instance.
     pub fn from_created(result: &fastmcp_protocol::CreateTaskResult) -> McpResult<Self> {
         use fastmcp_protocol::tasks_extension::TaskStatus;
 
@@ -467,6 +526,7 @@ impl FinalTaskHandle {
             handle: self,
             policy,
             inputs: DriverState::default(),
+            remote_cancellation: FinalTaskCancellationHandle::new(),
             input_resolution_interrupted: false,
             reconcile_before_input: false,
         }
@@ -504,7 +564,41 @@ impl FinalTaskHandle {
         cancellation: &McpRequestCancellation,
         policy: FinalTaskWaitPolicy,
     ) -> Result<FinalTaskWaitOutcome, HttpClientError> {
+        self.ensure_task_owner(&client.task_owner)?;
         wait_for_task(self, cx, client, cancellation, policy).await
+    }
+
+    /// Waits for an existing Task across transient native HTTP connection failures.
+    ///
+    /// Only a read-only `tasks/get` can be repeated. Each attempt uses a fresh
+    /// request ID and consumes one of the original policy's polls. At most
+    /// `maximum_retries` additional reads are permitted across the entire wait.
+    /// The last transport error is returned when another attempt is unavailable.
+    /// TLS, HTTP status, protocol, credential and capability errors return immediately.
+    ///
+    /// Consecutive failures apply a 100 ms exponential backoff capped at five
+    /// seconds, always respecting a longer server poll interval. A successful
+    /// read restores ordinary pacing. The original caller deadline, cancellation
+    /// and Task retention also apply during recovery.
+    pub async fn wait_with_http_recovery(
+        &mut self,
+        cx: &Cx,
+        client: &mut HttpClient,
+        cancellation: &McpRequestCancellation,
+        policy: FinalTaskWaitPolicy,
+        maximum_retries: u8,
+    ) -> Result<FinalTaskWaitOutcome, HttpClientError> {
+        self.ensure_task_owner(&client.task_owner)?;
+        wait_for_task_with_retries(
+            self,
+            cx,
+            client,
+            cancellation,
+            policy,
+            maximum_retries,
+            transient_http_poll_error,
+        )
+        .await
     }
 
     /// The same bounded observation over the caller-owned Unix stdio client.
@@ -521,6 +615,7 @@ impl FinalTaskHandle {
         cancellation: &McpRequestCancellation,
         policy: FinalTaskWaitPolicy,
     ) -> McpResult<FinalTaskWaitOutcome> {
+        self.ensure_task_owner(&client.task_owner)?;
         wait_for_task(self, cx, client, cancellation, policy).await
     }
 
@@ -539,6 +634,7 @@ impl FinalTaskHandle {
         cancellation: &McpRequestCancellation,
         policy: FinalTaskWaitPolicy,
     ) -> McpResult<FinalTaskWaitOutcome> {
+        self.ensure_task_owner(&client.owner)?;
         wait_for_task(self, cx, client, cancellation, policy).await
     }
 
@@ -555,6 +651,7 @@ impl FinalTaskHandle {
         client: &mut MemoryClient,
         cancellation: &McpRequestCancellation,
     ) -> McpResult<&FinalTask> {
+        self.ensure_task_owner(&client.owner)?;
         if self.is_terminal() {
             return Ok(&self.task);
         }
@@ -582,6 +679,7 @@ impl FinalTaskHandle {
         cancellation: &McpRequestCancellation,
         input_responses: FinalTaskInputResponses,
     ) -> McpResult<FinalUpdateTaskResult> {
+        self.ensure_task_owner(&client.owner)?;
         client
             .update_task_final(cx, cancellation, &self.task, input_responses)
             .await
@@ -604,6 +702,7 @@ impl FinalTaskHandle {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.ensure_task_owner(&client.task_owner)?;
         Box::pin(wait_for_task(self, cx, client, cancellation, policy)).await
     }
 
@@ -621,6 +720,7 @@ impl FinalTaskHandle {
         client: &mut Client,
         cancellation: &McpRequestCancellation,
     ) -> McpResult<&FinalTask> {
+        self.ensure_task_owner(&client.task_owner)?;
         if self.is_terminal() {
             return Ok(&self.task);
         }
@@ -651,6 +751,7 @@ impl FinalTaskHandle {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.ensure_task_owner(&client.task_owner)?;
         if self.is_terminal() {
             return Ok(&self.task);
         }
@@ -690,6 +791,7 @@ impl FinalTaskHandle {
         cancellation: &McpRequestCancellation,
         input_responses: FinalTaskInputResponses,
     ) -> McpResult<FinalUpdateTaskResult> {
+        self.ensure_task_owner(&client.task_owner)?;
         client
             .update_task_final_with_cx(cx, cancellation, &self.task, input_responses)
             .await
@@ -714,6 +816,7 @@ impl FinalTaskHandle {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.ensure_task_owner(&client.task_owner)?;
         let caller = with_caller(cx, || {
             Cx::current().expect("Task operation caller is installed")
         });
@@ -753,6 +856,7 @@ impl FinalTaskHandle {
         client: &'client mut Client,
         cancellation: &McpRequestCancellation,
     ) -> McpResult<FinalTaskStreamWatch<'client, 'handle, Client>> {
+        self.ensure_task_owner(&client.task_owner)?;
         open_task_stream_watch(self, cx, client, cancellation).await
     }
 
@@ -775,6 +879,7 @@ impl FinalTaskHandle {
         cancellation: &McpRequestCancellation,
     ) -> McpResult<FinalTaskStreamWatch<'client, 'handle, MemoryClient, MemorySubscriptionExecution>>
     {
+        self.ensure_task_owner(&client.owner)?;
         open_task_stream_watch(self, cx, client, cancellation).await
     }
 
@@ -795,6 +900,7 @@ impl FinalTaskHandle {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.ensure_task_owner(&client.task_owner)?;
         open_task_stream_watch(self, cx, client, cancellation).await
     }
 }
@@ -1545,7 +1651,7 @@ impl MemoryClient {
     ) -> McpResult<FinalTaskHandle> {
         self.get_task_final(cx, cancellation, task_id)
             .await
-            .map(|result| FinalTaskHandle::new(result.task))
+            .map(|result| FinalTaskHandle::attached(result.task, &self.owner))
     }
 }
 
@@ -1562,7 +1668,7 @@ impl Client {
     ) -> McpResult<FinalTaskHandle> {
         self.get_task_final_with_cx(cx, cancellation, task_id)
             .await
-            .map(|result| FinalTaskHandle::new(result.task))
+            .map(|result| FinalTaskHandle::attached(result.task, &self.task_owner))
     }
 }
 
@@ -1621,7 +1727,7 @@ where
         let cx = &caller;
         guard_websocket_task_operation(cx, cancellation, self.get_task_final(cx, task_id))
             .await
-            .map(|result| FinalTaskHandle::new(result.task))
+            .map(|result| FinalTaskHandle::attached(result.task, &self.task_owner))
     }
 }
 
@@ -1873,7 +1979,7 @@ where
     }
 }
 
-fn ready_outcome(task: &FinalTask) -> Option<FinalTaskWaitOutcome> {
+pub(super) fn ready_outcome(task: &FinalTask) -> Option<FinalTaskWaitOutcome> {
     Some(match task {
         FinalTask::Working(_) => return None,
         FinalTask::InputRequired { .. } => FinalTaskWaitOutcome::InputRequired,
@@ -1929,6 +2035,116 @@ fn retention_deadline(task: &FinalTask) -> McpResult<Option<i128>> {
         .checked_add(i128::from(millis) * 1_000_000)
         .map(Some)
         .ok_or_else(invalid)
+}
+
+/// HTTP retains its opening caller even when another context drives later
+/// reads. Its native transport also accepts driverless wall-clock callers;
+/// keep that established timer behavior without relaxing the stream APIs.
+pub(super) struct HttpTaskWatchObservation {
+    caller: Cx,
+    cancellation: McpRequestCancellation,
+    budget: WaitBudget,
+}
+
+impl HttpTaskWatchObservation {
+    pub(super) fn new(cx: &Cx, task: &FinalTask) -> McpResult<Self> {
+        let caller = with_caller(cx, || {
+            Cx::current().expect("HTTP Task watch caller is installed")
+        });
+        let budget = WaitBudget::new(
+            &caller,
+            crate::MAX_CLIENT_SUBSCRIPTION_ABSOLUTE_TIMEOUT,
+            task,
+        )?;
+        Ok(Self {
+            caller,
+            cancellation: McpRequestCancellation::new(),
+            budget,
+        })
+    }
+
+    pub(super) fn caller_for(&self, waiter: &Cx) -> Cx {
+        with_caller(waiter, || {
+            with_caller(&self.caller, || {
+                Cx::current().expect("HTTP Task watch caller is installed")
+            })
+        })
+    }
+
+    pub(super) fn stop(&self, caller: &Cx, waiter: &Cx) -> Option<FinalTaskWaitOutcome> {
+        let time_allowed = with_caller(caller, || {
+            Cx::current()
+                .expect("HTTP Task watch caller is installed")
+                .capabilities()
+                .time
+        }) && waiter.capabilities().time;
+        if !time_allowed {
+            return Some(FinalTaskWaitOutcome::TimerUnavailable);
+        }
+        self.budget
+            .stop(caller, &self.cancellation)
+            .or_else(|| task_watch_waiter_stop(waiter, &self.cancellation))
+    }
+
+    pub(super) fn refresh_retention(&mut self, caller: &Cx, task: &FinalTask) -> McpResult<()> {
+        self.budget.refresh_retention(caller, task)
+    }
+
+    pub(super) async fn guard<T>(
+        &self,
+        caller: &Cx,
+        waiter: &Cx,
+        operation: impl Future<Output = T>,
+    ) -> Result<T, FinalTaskWaitOutcome> {
+        let slice = Duration::from_millis(20);
+        let waiter_delay = || {
+            waiter.budget().deadline.map_or(slice, |deadline| {
+                slice.min(Duration::from_nanos(deadline.duration_since(waiter.now())))
+            })
+        };
+        let mut operation = std::pin::pin!(operation);
+        let mut wake = Box::pin(asupersync::time::sleep(
+            caller.now(),
+            self.budget.remaining(caller).min(slice),
+        ));
+        let mut waiter_wake = Box::pin(asupersync::time::sleep(waiter.now(), waiter_delay()));
+        std::future::poll_fn(|task_cx| {
+            with_caller(caller, || {
+                if let Some(reason) = self.stop(caller, waiter) {
+                    return Poll::Ready(Err(reason));
+                }
+                // Admit TIME before polling the operation: native HTTP may
+                // itself register a Sleep before it first returns Pending.
+                // A missing driver remains valid for native wall-clock HTTP.
+                let result = operation.as_mut().poll(task_cx);
+                // Ingress and reconciliation may finish in the same poll as
+                // expiration. No successful late result may reach admission.
+                if let Some(reason) = self.stop(caller, waiter) {
+                    return Poll::Ready(Err(reason));
+                }
+                if result.is_pending() {
+                    if wake.as_mut().poll(task_cx).is_ready() {
+                        wake.set(asupersync::time::sleep(
+                            caller.now(),
+                            self.budget.remaining(caller).min(slice),
+                        ));
+                        task_cx.waker().wake_by_ref();
+                    }
+                    // Never compare absolute timestamps across runtimes. A
+                    // separate timer keeps a stricter waiter's own deadline
+                    // live even when the opening clock does not advance.
+                    with_caller(waiter, || {
+                        if waiter_wake.as_mut().poll(task_cx).is_ready() {
+                            waiter_wake.set(asupersync::time::sleep(waiter.now(), waiter_delay()));
+                            task_cx.waker().wake_by_ref();
+                        }
+                    });
+                }
+                result.map(Ok)
+            })
+        })
+        .await
+    }
 }
 
 struct WaitBudget {
@@ -2172,35 +2388,36 @@ async fn resolve_driver_inputs<T: TaskInputTransport>(
         unreachable!("the current snapshot requires input");
     };
     *input_requests = unanswered;
-    let interrupted = &mut driver.input_resolution_interrupted;
-    let resolution = resolve_snapshot_with_transport(
-        cx,
-        cancellation,
-        client,
-        &snapshot,
-        policy
-            .maximum_input_keys
-            .min(fastmcp_protocol::tasks_extension::MAX_TASK_INPUT_MAP_ENTRIES),
-        policy.maximum_payload_bytes,
-        || *interrupted = true,
-    );
+    let resolution = async {
+        let interrupted = &mut driver.input_resolution_interrupted;
+        resolve_snapshot_with_transport(
+            cx,
+            cancellation,
+            client,
+            &snapshot,
+            policy
+                .maximum_input_keys
+                .min(fastmcp_protocol::tasks_extension::MAX_TASK_INPUT_MAP_ENTRIES),
+            policy.maximum_payload_bytes,
+            || *interrupted = true,
+        )
+        .await?;
+        // Commit known delivery before the observation guard's final fence.
+        // An ACK is not a Task snapshot: the next invocation must reconcile
+        // through tasks/get before it may authorize any further Host input.
+        driver
+            .inputs
+            .record_answers(&keys, &fingerprints, policy.maximum_state_bytes)
+            .map_err(drive_ledger_error)?;
+        *interrupted = false;
+        driver.reconcile_before_input = true;
+        *updates += 1;
+        Ok::<(), T::Error>(())
+    };
     match budget.guard(cx, cancellation, resolution).await {
-        Ok(result) => {
-            result?;
-        }
-        Err(outcome) => return Ok(Some(outcome)),
+        Ok(result) => result.map(|()| None),
+        Err(outcome) => Ok(Some(outcome)),
     }
-    // This synchronous handoff is the only place that clears the latch.
-    // Dropping either future before it runs retains uncertainty, including
-    // a response lost after update dispatch. An ACK is never a new snapshot.
-    driver
-        .inputs
-        .record_answers(&keys, &fingerprints, policy.maximum_state_bytes)
-        .map_err(drive_ledger_error)?;
-    driver.input_resolution_interrupted = false;
-    driver.reconcile_before_input = true;
-    *updates += 1;
-    Ok(None)
 }
 
 /// Only transports whose event future retains partial ingress on its listener
@@ -2227,6 +2444,10 @@ trait TaskDriveWatchTransport: TaskInputTransport {
         cancellation: &McpRequestCancellation,
         listener: &mut Self::Listener,
     ) -> Result<StdioTaskSubscriptionEvent, Self::Error>;
+
+    fn can_poll_after_interruption(_listener: &Self::Listener, _error: &Self::Error) -> bool {
+        false
+    }
 
     fn abandon_drive_watch(&mut self, listener: Self::Listener);
 }
@@ -2390,6 +2611,29 @@ impl TaskDriveWatchTransport for HttpTaskInputTransport<'_> {
         }
     }
 
+    fn can_poll_after_interruption(listener: &Self::Listener, error: &Self::Error) -> bool {
+        use crate::http_executor::{ModernHttpExecutorError, ModernHttpSubscriptionListenError};
+
+        let HttpClientError::Connection(crate::ClientHttpConnectionError::SubscriptionsListen(
+            cause,
+        )) = error
+        else {
+            return false;
+        };
+        if listener.accepted_filter().is_none() {
+            return false;
+        }
+        match cause {
+            ModernHttpSubscriptionListenError::EndOfStream { framing: Some(end) } => {
+                !end.discarded_pending_event && !end.discarded_partial_line
+            }
+            ModernHttpSubscriptionListenError::Executor(
+                ModernHttpExecutorError::ResponseBodyReadFailed,
+            ) => listener.body_interrupted(),
+            _ => false,
+        }
+    }
+
     fn abandon_drive_watch(&mut self, mut listener: Self::Listener) {
         listener.cancel();
     }
@@ -2464,24 +2708,20 @@ async fn next_drive_watch_step<T: TaskDriveWatchTransport>(
     .await
 }
 
-async fn drive_task_watching<T: TaskDriveWatchTransport>(
+async fn drive_task_watching_inner<T: TaskDriveWatchTransport>(
     driver: &mut FinalTaskDriver,
     cx: &Cx,
     client: &mut T,
     cancellation: &McpRequestCancellation,
     options: T::Options,
+    budget: &mut WaitBudget,
 ) -> Result<FinalTaskWaitOutcome, T::Error> {
     if let Some(outcome) = ready_outcome(driver.task())
         && outcome != FinalTaskWaitOutcome::InputRequired
     {
         return Ok(outcome);
     }
-    let caller = with_caller(cx, || {
-        Cx::current().expect("Task drive caller is installed")
-    });
-    let cx = &caller;
     let policy = driver.policy;
-    let mut budget = WaitBudget::new(cx, policy.wait.timeout, driver.task())?;
     if let Some(outcome) = budget.stop(cx, cancellation) {
         return Ok(outcome);
     }
@@ -2538,7 +2778,7 @@ async fn drive_task_watching<T: TaskDriveWatchTransport>(
             cx,
             watch.client,
             cancellation,
-            &budget,
+            budget,
             &mut updates,
         )
         .await?
@@ -2552,10 +2792,20 @@ async fn drive_task_watching<T: TaskDriveWatchTransport>(
             .guard(
                 cx,
                 cancellation,
-                next_drive_watch_step(&mut watch, cx, cancellation, &schedule, &budget),
+                next_drive_watch_step(&mut watch, cx, cancellation, &schedule, budget),
             )
             .await
         {
+            Ok(Err(error))
+                if policy.poll_on_http_watch_interruption
+                    && watch.listener.as_ref().is_some_and(|listener| {
+                        T::can_poll_after_interruption(listener, &error)
+                    }) =>
+            {
+                watch.retire();
+                driver.reconcile_before_input = true;
+                continue;
+            }
             Ok(result) => result?,
             Err(outcome) => return Ok(outcome),
         };
@@ -2649,11 +2899,12 @@ async fn drive_task_watching<T: TaskDriveWatchTransport>(
     }
 }
 
-async fn drive_task<T: TaskInputTransport>(
+async fn drive_task_inner<T: TaskInputTransport>(
     driver: &mut FinalTaskDriver,
     cx: &Cx,
     client: &mut T,
     cancellation: &McpRequestCancellation,
+    budget: &mut WaitBudget,
 ) -> Result<FinalTaskWaitOutcome, T::Error> {
     // Already delivered results remain inspectable even after local expiry.
     if let Some(outcome) = ready_outcome(driver.task())
@@ -2661,12 +2912,7 @@ async fn drive_task<T: TaskInputTransport>(
     {
         return Ok(outcome);
     }
-    let caller = with_caller(cx, || {
-        Cx::current().expect("Task drive caller is installed")
-    });
-    let cx = &caller;
     let policy = driver.policy;
-    let mut budget = WaitBudget::new(cx, policy.wait.timeout, driver.task())?;
     if let Some(outcome) = budget.stop(cx, cancellation) {
         return Ok(outcome);
     }
@@ -2687,7 +2933,7 @@ async fn drive_task<T: TaskInputTransport>(
             return Ok(outcome);
         }
         if let Some(outcome) =
-            resolve_driver_inputs(driver, cx, client, cancellation, &budget, &mut updates).await?
+            resolve_driver_inputs(driver, cx, client, cancellation, budget, &mut updates).await?
         {
             return Ok(outcome);
         }
@@ -2744,6 +2990,56 @@ async fn wait_for_task<T: TaskWaitTransport>(
     cancellation: &McpRequestCancellation,
     policy: FinalTaskWaitPolicy,
 ) -> Result<FinalTaskWaitOutcome, T::Error> {
+    wait_for_task_with_retries(handle, cx, client, cancellation, policy, 0, |_| false).await
+}
+
+fn transient_http_poll_error(error: &HttpClientError) -> bool {
+    use crate::http_executor::{
+        ClientHttpConnectionError, ModernHttpClientError, ModernHttpExecutorError,
+    };
+    use asupersync::http::h1::{ClientError, HttpError};
+    use std::io::ErrorKind;
+
+    let HttpClientError::Connection(ClientHttpConnectionError::Modern(
+        ModernHttpClientError::Executor(
+            ModernHttpExecutorError::Transport(cause)
+            | ModernHttpExecutorError::DispatchUncertain(cause),
+        ),
+    )) = error
+    else {
+        return false;
+    };
+    match cause {
+        ClientError::ConnectError(e)
+        | ClientError::DnsError(e)
+        | ClientError::Io(e)
+        | ClientError::HttpError(HttpError::Io(e)) => matches!(
+            e.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::TimedOut
+                | ErrorKind::WouldBlock
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+        ),
+        ClientError::PoolExhausted { .. } => true,
+        _ => false,
+    }
+}
+
+async fn wait_for_task_with_retries<T: TaskWaitTransport>(
+    handle: &mut FinalTaskHandle,
+    cx: &Cx,
+    client: &mut T,
+    cancellation: &McpRequestCancellation,
+    policy: FinalTaskWaitPolicy,
+    mut remaining_retries: u8,
+    retryable: fn(&T::Error) -> bool,
+) -> Result<FinalTaskWaitOutcome, T::Error> {
     // Already delivered terminal data is not remote work to observe. Preserve
     // the existing immediate-return behavior without silently erasing results.
     if let Some(outcome) = ready_outcome(handle.task())
@@ -2764,8 +3060,9 @@ async fn wait_for_task<T: TaskWaitTransport>(
     if cx.timer_driver().is_none() {
         return Ok(FinalTaskWaitOutcome::TimerUnavailable);
     }
-    for _ in 0..policy.maximum_polls {
-        let delay = next_delay(handle.task(), policy)?;
+    let mut backoff = Duration::ZERO;
+    for attempt in 1..=policy.maximum_polls {
+        let delay = next_delay(handle.task(), policy)?.max(backoff);
         // A peer minimum beyond the remaining budget/retention has no legal
         // next poll. Never shorten it to squeeze a read in before expiry.
         if delay >= budget.remaining(cx) {
@@ -2794,9 +3091,18 @@ async fn wait_for_task<T: TaskWaitTransport>(
             )
             .await
         {
-            Ok(result) => result?,
+            Ok(Ok(task)) => task,
+            Ok(Err(error))
+                if remaining_retries > 0 && attempt < policy.maximum_polls && retryable(&error) =>
+            {
+                remaining_retries -= 1;
+                backoff = (backoff * 2).clamp(Duration::from_millis(100), Duration::from_secs(5));
+                continue;
+            }
+            Ok(Err(error)) => return Err(error),
             Err(outcome) => return Ok(outcome),
         };
+        backoff = Duration::ZERO;
         admit_identity(handle.task(), &task)?;
         if let Some(outcome) = budget.stop(cx, cancellation) {
             return Ok(outcome);

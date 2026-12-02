@@ -34,7 +34,114 @@ const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PROCESS_TERM_GRACE: Duration = Duration::from_millis(500);
 static TEMP_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[cfg(unix)]
+#[path = "support/completion_cli.rs"]
+mod completion_cli;
+#[cfg(all(unix, feature = "e2e-fixture", feature = "websocket-experimental"))]
+#[path = "support/websocket_cli.rs"]
+mod websocket_cli;
+#[cfg(unix)]
 const STATIC_MCP_SERVER_FIXTURE: &str = include_str!("fixtures/static_mcp_server.sh");
+
+#[cfg(not(feature = "websocket-experimental"))]
+#[test]
+fn websocket_cli_without_feature_refuses_before_contact() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("ws://{}/mcp", listener.local_addr().unwrap());
+    for prefix in [
+        vec!["inspect", "--format", "json"],
+        vec!["test", "--json"],
+        vec!["watch", "--tools", "--json"],
+        vec!["call", "echo", "--json"],
+        vec!["read", "test://status", "--json"],
+        vec!["prompt", "greeting", "--json"],
+        vec!["complete", "--prompt", "greeting", "--argument", "name", "--value", "Al", "--json"],
+    ] {
+        let mut arguments = prefix;
+        arguments.extend(["--websocket-url", &endpoint, "--protocol-policy", "modern-only"]);
+        let output = run_cli(&arguments);
+        assert!(!output.status.success());
+        let diagnostics = format!("{}{}", stdout_str(&output), stderr_str(&output));
+        assert!(diagnostics.contains("FeatureUnavailable"), "{diagnostics}");
+        assert!(diagnostics.contains("websocket-experimental"), "{diagnostics}");
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+}
+
+#[cfg(all(feature = "tasks", not(feature = "websocket-experimental")))]
+#[test]
+fn websocket_tasks_cli_without_feature_refuses_before_contact() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("ws://{}/mcp", listener.local_addr().unwrap());
+    for prefix in [
+        vec!["tasks", "get", "uncontacted-task"],
+        vec!["tasks", "watch", "uncontacted-task"],
+        vec!["tasks", "cancel", "uncontacted-task"],
+        vec![
+            "tasks",
+            "update",
+            "uncontacted-task",
+            "--input-file",
+            "/no-input-read",
+        ],
+    ] {
+        let mut arguments = prefix;
+        arguments.extend(["--websocket-url", &endpoint, "--json"]);
+        let output = run_cli(&arguments);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let diagnostics = stderr_str(&output);
+        assert!(diagnostics.contains("FeatureUnavailable"), "{diagnostics}");
+        assert!(
+            diagnostics.contains("websocket-experimental"),
+            "{diagnostics}"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[cfg(all(feature = "websocket-experimental", not(feature = "legacy-2024-11-05")))]
+#[test]
+fn websocket_cli_unavailable_legacy_policies_refuse_before_contact() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("ws://{}/mcp", listener.local_addr().unwrap());
+    for policy in ["auto", "legacy-only"] {
+        for prefix in [
+            vec!["inspect", "--format", "json"],
+            vec!["test", "--json"],
+            vec!["call", "echo", "--json"],
+            vec!["read", "test://status", "--json"],
+            vec!["prompt", "greeting", "--json"],
+            vec![
+                "complete",
+                "--prompt",
+                "greeting",
+                "--argument",
+                "name",
+                "--value",
+                "Al",
+                "--json",
+            ],
+        ] {
+            let mut arguments = prefix;
+            arguments.extend(["--websocket-url", &endpoint, "--protocol-policy", policy]);
+            let output = run_cli(&arguments);
+            assert!(!output.status.success());
+            let diagnostics = format!("{}{}", stdout_str(&output), stderr_str(&output));
+            assert!(diagnostics.contains("FeatureUnavailable"), "{diagnostics}");
+            assert!(diagnostics.contains("legacy-2024-11-05"), "{diagnostics}");
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+}
 
 struct TestTempDir {
     path: PathBuf,
@@ -882,7 +989,13 @@ fn e2e_cli_test_help() {
     assert!(normalized.contains("peer traffic does not reset their idle timers."));
     assert!(normalized.contains("It does not bound the whole CLI or subprocess lifetime."));
     assert!(normalized.contains(
-        "This command is currently Unix-only: other platforms fail before spawning because no Job Object equivalent is implemented yet."
+        "Tests negotiation, liveness, and advertised capability catalogs over stdio, explicit HTTP endpoints, or modern WebSocket connections."
+    ));
+    assert!(normalized.contains("Subprocess testing also verifies cleanup and is Unix-only."));
+    assert!(stdout.contains("--http-url"));
+    assert!(stdout.contains("--websocket-url"));
+    assert!(normalized.contains(
+        "HTTP and WebSocket also bound the whole connection handshake and each probe, including time spent connecting before request commitment."
     ));
     assert!(
         normalized.contains(
@@ -5290,6 +5403,231 @@ done
     }
 }
 
+#[cfg(unix)]
+mod interactive_input_admission {
+    use super::*;
+
+    /// These invalid combinations must fail before terminal admission as well
+    /// as before spawning or connecting. A headless error would otherwise mask
+    /// a missing policy check when this suite runs without a controlling tty.
+    fn assert_refused_before_contact(
+        operation: &[&str],
+        policy: &str,
+        options: &[&str],
+        transports: &[&str],
+        expected_diagnostics: &[&str],
+    ) {
+        let root = TestTempDir::new("interactive-admission");
+        let marker = root.join("unapproved-server-start");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        for transport in transports {
+            let mut command = Command::new(get_binary_path());
+            command
+                .args(operation)
+                .args([
+                    "--interactive-input",
+                    "--protocol-policy",
+                    policy,
+                    "--timeout",
+                    "1",
+                    "--json",
+                ])
+                .args(options)
+                .stdin(Stdio::null())
+                .env("FASTMCP_CHECK_FOR_UPDATES", "0")
+                .env("NO_COLOR", "1");
+            match *transport {
+                "stdio" => {
+                    command
+                        .args([
+                            "--server",
+                            "/bin/sh",
+                            "--server-arg=-c",
+                            "--server-arg",
+                            "printf started > \"$1\"",
+                            "--server-arg=interactive-admission",
+                            "--server-arg",
+                        ])
+                        .arg(&marker);
+                }
+                "http" => {
+                    command
+                        .arg("--http-url")
+                        .arg(format!("http://{address}/mcp"));
+                }
+                "websocket" => {
+                    command
+                        .arg("--websocket-url")
+                        .arg(format!("ws://{address}/mcp"));
+                }
+                "legacy-sse" => {
+                    command
+                        .arg("--legacy-sse-url")
+                        .arg(format!("http://{address}/events"))
+                        .arg("--legacy-message-url")
+                        .arg(format!("http://{address}/messages"));
+                }
+                _ => panic!("unknown admission fixture transport"),
+            }
+            let output = run_with_deadline(command, Duration::from_secs(5))
+                .expect("invalid interactive input admission must settle without peer work");
+            let diagnostics = format!("{}{}", stdout_str(&output), stderr_str(&output));
+            assert!(!output.status.success(), "{transport}: {diagnostics}");
+            assert!(
+                expected_diagnostics
+                    .iter()
+                    .any(|expected| diagnostics.contains(*expected)),
+                "{transport} must reject the selected policy or argument: {diagnostics}",
+            );
+            assert!(
+                !diagnostics.contains("controlling terminal")
+                    && !diagnostics.contains("could not establish"),
+                "{transport} reached terminal or connection admission before rejecting its arguments: {diagnostics}",
+            );
+            assert!(
+                !marker.exists(),
+                "invalid interactive options spawned their server"
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "invalid interactive options contacted their configured endpoint",
+            );
+        }
+    }
+
+    #[test]
+    fn interactive_input_requires_explicit_capabilities_and_the_modern_protocol() {
+        assert_refused_before_contact(
+            &["call", "review"],
+            "modern-only",
+            &[],
+            &["stdio", "http"],
+            &["--input-capability"],
+        );
+        for policy in ["auto", "legacy-only"] {
+            assert_refused_before_contact(
+                &["call", "review"],
+                policy,
+                &["--input-capability", "roots"],
+                &["stdio", "http"],
+                &["--protocol-policy modern-only", "FeatureUnavailable"],
+            );
+        }
+        assert_refused_before_contact(
+            &["call", "review"],
+            "modern-only",
+            &["--input-capability", "roots"],
+            &["websocket", "legacy-sse"],
+            &[
+                "cannot be used with",
+                "exactly one --server or --http-url",
+                "FeatureUnavailable",
+            ],
+        );
+    }
+
+    #[test]
+    fn interactive_input_refuses_saved_continuations_and_live_url_capabilities() {
+        for files in [
+            vec!["--resume-result-file", "/not-read/interactive-result"],
+            vec!["--input-responses-file", "/not-read/interactive-responses"],
+            vec![
+                "--resume-result-file",
+                "/not-read/interactive-result",
+                "--input-responses-file",
+                "/not-read/interactive-responses",
+            ],
+        ] {
+            let mut options = vec!["--input-capability", "roots"];
+            options.extend(files);
+            assert_refused_before_contact(
+                &["call", "review"],
+                "modern-only",
+                &options,
+                &["stdio", "http"],
+                &[
+                    "cannot be used with",
+                    "without saved resume files",
+                    "required arguments",
+                ],
+            );
+        }
+        for options in [
+            vec!["--input-capability", "elicitation-url"],
+            vec![
+                "--input-capability",
+                "roots",
+                "--input-capability",
+                "elicitation-url",
+            ],
+        ] {
+            assert_refused_before_contact(
+                &["call", "review"],
+                "modern-only",
+                &options,
+                &["stdio", "http"],
+                &["URL elicitation requires a transaction URL policy"],
+            );
+        }
+    }
+
+    #[test]
+    fn interactive_input_cannot_join_task_creation_or_completion_commands() {
+        for task_flag in ["--wait", "--accept-task"] {
+            assert_refused_before_contact(
+                &["call", "review", task_flag],
+                "modern-only",
+                &["--input-capability", "roots"],
+                &["stdio", "http"],
+                &["without manual input capabilities", "FeatureUnavailable"],
+            );
+        }
+        assert_refused_before_contact(
+            &[
+                "complete",
+                "--prompt",
+                "review",
+                "--argument",
+                "label",
+                "--value",
+                "a",
+            ],
+            "modern-only",
+            &["--input-capability", "roots"],
+            &["stdio", "http"],
+            &["completion does not accept input capabilities"],
+        );
+    }
+
+    #[test]
+    fn interactive_input_rejects_ambiguous_arguments_before_opening_a_terminal() {
+        for arguments in ["{", r#"{"label":"first","label":"second"}"#, "[]"] {
+            assert_refused_before_contact(
+                &["call", "review"],
+                "modern-only",
+                &["--input-capability", "roots", "--arguments", arguments],
+                &["stdio", "http"],
+                &["arguments must be one JSON object"],
+            );
+        }
+        assert_refused_before_contact(
+            &["prompt", "review"],
+            "modern-only",
+            &[
+                "--input-capability",
+                "roots",
+                "--arguments",
+                r#"{"name":1}"#,
+            ],
+            &["stdio", "http"],
+            &["prompt arguments must be a JSON object with string values"],
+        );
+    }
+}
+
 // Exercise call --wait through the public binary: creation and observation must
 // share the connection's request-ID allocator and exactly one tool dispatch.
 #[cfg(all(unix, feature = "tasks"))]
@@ -5307,6 +5645,9 @@ import time
 mode, task_id, log_path, transport, ready_path = sys.argv[1:]
 poll_ms = 5000 if mode == "working" else 80
 called_at = None
+reads = 0
+listens = 0
+retention_created = None
 raw_result = r'{"content":[{"type":"text","text":"done"}],"isError":false,"com.example\/number":1.20e+4,"com.example/big":9007199254740993,"_meta":{"com.example/result":"preserved"}}'
 
 def task(status, result_type):
@@ -5336,8 +5677,17 @@ def task(status, result_type):
         encoded = encoded[:-1] + ',"result":' + result + "}"
     return encoded
 
+def extended_terminal(subscription_id):
+    from datetime import datetime, timezone
+    fields = json.loads(task("completed", "complete"))
+    del fields["resultType"]
+    fields["createdAt"] = retention_created
+    fields["lastUpdatedAt"] = datetime.now(timezone.utc).isoformat()
+    fields["_meta"] = {"io.modelcontextprotocol/subscriptionId": subscription_id}
+    return json.dumps({"jsonrpc":"2.0", "method":"notifications/tasks", "params":fields})
+
 def respond(request):
-    global called_at
+    global called_at, reads, listens, retention_created
     method = request["method"]
     event = {"request": request, "pid": os.getpid()}
     if called_at is not None:
@@ -5346,7 +5696,7 @@ def respond(request):
         output.write(json.dumps(event, separators=(",", ":")) + "\n")
     if method == "server/discover":
         capabilities = {"tools": {}}
-        if mode != "core_only":
+        if mode not in ("core_only", "accept_core_only"):
             capabilities["extensions"] = {"io.modelcontextprotocol/tasks": {}}
         result = json.dumps({
             "resultType": "complete", "supportedVersions": ["2026-07-28"],
@@ -5356,20 +5706,95 @@ def respond(request):
         })
     elif method == "tools/call":
         assert called_at is None, "tool creation must never replay"
+        if mode == "lost_creation":
+            return None
         params = request["params"]
         assert params["name"] == "background"
         assert params["arguments"] == {"work": task_id}
         assert params["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]["io.modelcontextprotocol/tasks"] == {}
         assert "task" not in params and "ttlMs" not in params
         called_at = time.monotonic()
-        if mode == "sync":
-            result = '{"resultType":"complete","content":[{"type":"text","text":"immediate"}]}'
+        if mode in ("sync", "accept_sync", "accept_tool_error"):
+            result = json.dumps({"resultType":"complete","content":[{"type":"text","text":"immediate"}],
+                                 "isError": mode == "accept_tool_error"})
         else:
             result = task("completed" if mode == "immediate" else "working", "task")
+    elif method == "subscriptions/listen" and mode.startswith("listen_"):
+        meta = {"io.modelcontextprotocol/subscriptionId": request["id"]}
+        ack = {"jsonrpc": "2.0", "method": "notifications/subscriptions/acknowledged",
+               "params": {"_meta": meta, "notifications": {"taskIds": [task_id]}}}
+        listens += 1
+        if mode == "listen_eof_unacknowledged" or (mode == "listen_eof_second_unacknowledged" and listens == 2):
+            return []
+        if mode.startswith("listen_retention_") or mode.startswith("listen_eof_"):
+            return [json.dumps(ack)]
+        duplicate = json.loads(task("working", "complete"))
+        del duplicate["resultType"]
+        duplicate["_meta"] = meta
+        observed = dict(duplicate)
+        observed["statusMessage"] = "unconfirmed queued state"
+        if mode == "listen_replaced":
+            observed["createdAt"] = "2026-11-15T00:00:00Z"
+            observed["lastUpdatedAt"] = "2026-11-17T00:00:00Z"
+        elif mode == "listen_stale":
+            duplicate["lastUpdatedAt"] = "2026-11-16T00:00:01Z"
+        def notify(params):
+            return {"jsonrpc":"2.0", "method":"notifications/tasks", "params":params}
+        frames = [ack, notify(duplicate), notify(observed)]
+        if transport == "http":
+            frames.append({"jsonrpc":"2.0", "id":request["id"],
+                           "result":{"resultType":"complete", "_meta":meta}})
+        return [json.dumps(frame) for frame in frames]
+    elif method == "tasks/get" and mode.startswith("listen_"):
+        assert request["params"]["taskId"] == task_id
+        reads += 1
+        terminal_read = 4 if mode in ("listen_eof_reopen", "listen_eof_second_unacknowledged") else 3
+        result = task("completed" if reads == terminal_read else "working", "complete")
+        if mode.startswith("listen_retention_"):
+            if mode == "listen_retention_initial":
+                result = task("completed", "complete").replace('"ttlMs":null', '"ttlMs":1')
+                result = result.replace("2026-11-16", "2020-01-01")
+            elif mode == "listen_retention_shortened":
+                result = result.replace("2026-11-16", "2020-01-01")
+                if reads == 2:
+                    result = result.replace('"ttlMs":null', '"ttlMs":1')
+            else:
+                from datetime import datetime, timezone
+                if retention_created is None:
+                    retention_created = datetime.now(timezone.utc).isoformat()
+                if reads == 1 or mode != "listen_retention_extend":
+                    result = result.replace('"ttlMs":null', '"ttlMs":1500')
+                result = result.replace("2026-11-16T00:00:00Z", retention_created)
+        if mode == "listen_replaced_read" and reads == 2:
+            result = result.replace('"createdAt":"2026-11-16', '"createdAt":"2026-11-15')
+            result = result.replace('public', 'unconfirmed queued state')
+        if mode == "listen_stale" and reads <= 2:
+            result = result.replace('"lastUpdatedAt":"2026-11-16T00:00:00Z"',
+                                    '"lastUpdatedAt":"2026-11-16T00:00:01Z"')
+    elif method == "tasks/get" and mode.startswith("poll_"):
+        assert request["params"]["taskId"] == task_id
+        if called_at is not None:
+            assert event["elapsed_ms"] >= 80, "peer poll interval shortened"
+        reads += 1
+        called_at = time.monotonic()
+        status = "working" if reads <= 2 else ("input_required" if reads == 3 else "completed")
+        result = task(status, "complete")
+        if mode == "poll_replaced" and reads == 2:
+            result = result.replace('"createdAt":"2026-11-16', '"createdAt":"2026-11-15')
+        if mode == "poll_expired_terminal":
+            result = task("completed", "complete")
+        if mode in ("poll_expired", "poll_expired_terminal"):
+            result = result.replace('"ttlMs":null', '"ttlMs":1').replace('2026-11-16', '2020-01-01')
+        if mode == "poll_with_default":
+            result = result.replace(',"pollIntervalMs":80', '')
     elif method == "tasks/get":
         assert called_at is not None, "observation must follow creation"
+        reads += 1
+        if mode == "lost_every_read" or (mode == "lost_first_read" and reads == 1):
+            return None
         assert request["params"]["taskId"] == task_id
-        assert event["elapsed_ms"] >= 70, "creation pollIntervalMs was shortened"
+        if mode != "accept_followup":
+            assert event["elapsed_ms"] >= 70, "creation pollIntervalMs was shortened"
         status = mode if mode in ("failed", "cancelled", "input_required", "working") else "completed"
         result = task(status, "complete")
     else:
@@ -5380,7 +5805,14 @@ if transport == "stdio":
     for line in sys.stdin:
         request = json.loads(line)
         if "id" in request:
-            print(respond(request), flush=True)
+            response = respond(request)
+            print("\n".join(response) if isinstance(response, list) else response, flush=True)
+            if mode == "listen_retention_extend":
+                if request["method"] == "subscriptions/listen":
+                    subscription_id = request["id"]
+                if request["method"] == "tasks/get" and reads == 2:
+                    time.sleep(1.75)
+                    print(extended_terminal(subscription_id), flush=True)
         else:
             with open(log_path, "a", encoding="utf-8") as output:
                 output.write(json.dumps({"notification": request, "pid": os.getpid()}) + "\n")
@@ -5392,9 +5824,35 @@ else:
             length = int(self.headers["Content-Length"])
             assert 0 < length <= 65536
             request = json.loads(self.rfile.read(length))
-            payload = respond(request).encode("utf-8")
+            response = respond(request)
+            if response is None:
+                self.close_connection = True
+                return
+            stream = isinstance(response, list)
+            if stream:
+                response = "".join("data: " + frame + "\n\n" for frame in response)
+            if stream and mode == "listen_eof_partial":
+                response += "data: incomplete"
+            payload = response.encode("utf-8")
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
+            if stream and mode.startswith("listen_retention_"):
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(("%x\r\n" % len(payload)).encode() + payload + b"\r\n")
+                self.wfile.flush()
+                if mode == "listen_retention_extend":
+                    # The read after acknowledgement removes the finite TTL.
+                    # Send completion strictly after the original TTL elapsed.
+                    until = time.monotonic() + 4
+                    while reads < 2 and time.monotonic() < until:
+                        time.sleep(0.01)
+                    time.sleep(1.75)
+                    terminal = ("data: " + extended_terminal(request["id"]) + "\n\n").encode()
+                    self.wfile.write(("%x\r\n" % len(terminal)).encode() + terminal + b"\r\n")
+                    self.wfile.flush()
+                time.sleep(10)
+                return
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Connection", "close")
             self.end_headers()
@@ -5402,7 +5860,8 @@ else:
             self.close_connection = True
         def log_message(self, *args):
             pass
-    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    server_type = http.server.ThreadingHTTPServer if mode.startswith("listen_retention_") else http.server.HTTPServer
+    server = server_type(("127.0.0.1", 0), Handler)
     with open(ready_path, "w", encoding="utf-8") as ready:
         ready.write("http://127.0.0.1:" + str(server.server_port) + "/mcp")
     server.serve_forever()
@@ -5423,17 +5882,29 @@ else:
             ready.to_str().unwrap(),
         ];
         let mut command = Command::new(get_binary_path());
-        command.args([
-            "call",
-            "background",
-            "--wait",
-            "--protocol-policy",
-            "modern-only",
-            "--timeout",
-            if mode == "working" { "1" } else { "5" },
-            "--arguments",
-            &json!({"work": task_id}).to_string(),
-        ]);
+        if mode.starts_with("poll_") {
+            command.args(["tasks", "watch", task_id, "--poll", "--timeout", "5"]);
+        } else if mode.starts_with("listen_") {
+            let bound = if mode == "listen_retention_extend" { "2" } else { "1" };
+            let timeout = match mode {
+                "listen_stale" => "900",
+                "listen_equal" => "301",
+                _ => "5",
+            };
+            command.args(["tasks", "watch", task_id, "--max-events", bound, "--timeout", timeout]);
+        } else {
+            command.args([
+                "call",
+                "background",
+                if mode.starts_with("accept_") { "--accept-task" } else { "--wait" },
+                "--protocol-policy",
+                "modern-only",
+                "--timeout",
+                if mode == "working" { "1" } else { "5" },
+                "--arguments",
+                &json!({"work": task_id}).to_string(),
+            ]);
+        }
         if json_output {
             command.arg("--json");
         }
@@ -5473,6 +5944,25 @@ else:
         command.args(extra);
         let output =
             run_with_deadline(command, Duration::from_secs(15)).expect("bounded call --wait");
+        if mode == "accept_followup" {
+            assert!(output.status.success(), "{}", stderr_str(&output));
+            let receipt: Value = serde_json::from_slice(&output.stdout).expect("one receipt");
+            let id = receipt["taskId"].as_str().unwrap();
+            let endpoint = std::fs::read_to_string(&ready).unwrap();
+            for action in ["get", "watch"] {
+                let mut followup = Command::new(get_binary_path());
+                followup.args(["tasks", action, id, "--http-url", &endpoint, "--json", "--timeout", "5"]);
+                let result = run_with_deadline(followup, Duration::from_secs(15)).unwrap();
+                assert!(result.status.success(), "{action}: {}", stderr_str(&result));
+                let entries = documents(&result);
+                assert_eq!(entries[0]["event"], "snapshot");
+                assert_eq!(entries[0]["data"]["taskId"], id);
+                assert_eq!(entries[0]["data"]["status"], "completed");
+                if action == "watch" {
+                    assert_eq!(entries[1]["data"]["reason"], "task-terminal");
+                }
+            }
+        }
         if let Some(peer) = peer.as_mut() {
             peer.kill_and_reap().expect("HTTP peer cleanup");
         }
@@ -5538,6 +6028,184 @@ else:
     }
 
     #[test]
+    fn tasks_watch_listener_accepts_authoritative_extension_past_initial_expiry() {
+        for http in [false, true] {
+            let (output, _) = call("listen_retention_extend", http, true, &[]);
+            assert!(output.status.success(), "http={http}: {output:?}");
+            let docs = documents(&output);
+            assert_eq!(docs.len(), 5);
+            assert_eq!(docs[0]["data"]["ttlMs"], 1500);
+            assert_eq!(docs[1]["event"], "watch-acknowledged");
+            assert_eq!(docs[2]["event"], "task-updated");
+            assert!(docs[2]["data"]["ttlMs"].is_null());
+            assert_eq!(docs[3]["data"]["status"], "completed");
+            assert_eq!(docs[4]["data"], json!({"reason":"task-terminal","updates":2}));
+        }
+    }
+
+    #[test]
+    fn tasks_watch_listener_enforces_retention_before_output_and_while_idle() {
+        for http in [false, true] {
+            for mode in [
+                "listen_retention_initial",
+                "listen_retention_shortened",
+                "listen_retention_idle",
+            ] {
+                let (output, events) = call(mode, http, true, &[]);
+                assert!(!output.status.success(), "{mode} http={http}");
+                assert!(
+                    stderr_str(&output).contains("retention expired"),
+                    "{mode} http={http}: {output:?}"
+                );
+                let docs = documents(&output);
+                let gets = events.iter().filter(|event| event["request"]["method"] == "tasks/get").count();
+                if mode == "listen_retention_initial" {
+                    assert!(docs.is_empty());
+                    assert_eq!(gets, 1);
+                    assert!(!events.iter().any(|e| e["request"]["method"] == "subscriptions/listen"));
+                } else {
+                    assert_eq!(docs.len(), 2);
+                    assert_eq!(docs[0]["event"], "snapshot");
+                    assert_eq!(docs[1]["event"], "watch-acknowledged");
+                    assert_eq!(gets, 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tasks_watch_http_reconciles_only_acknowledged_record_boundary_eof() {
+        for (mode, expected_reads, completed) in [
+            ("listen_eof_clean", 3, true),
+            ("listen_eof_partial", 2, false),
+            ("listen_eof_unacknowledged", 1, false),
+        ] {
+            let (output, events) = call(mode, true, true, &[]);
+            assert_eq!(output.status.success(), completed, "{mode}: {output:?}");
+            let mut expected = vec!["server/discover", "tasks/get", "subscriptions/listen"];
+            expected.extend(std::iter::repeat_n("tasks/get", expected_reads - 1));
+            assert_exchange(&events, &expected);
+            let docs = documents(&output);
+            assert_eq!(docs[0]["event"], "snapshot");
+            if completed {
+                assert_eq!(docs.len(), 4);
+                assert_eq!(docs[2]["data"]["status"], "completed");
+                assert_eq!(docs[3]["data"], json!({"reason":"task-terminal","updates":1}));
+            } else {
+                assert_eq!(docs.len(), expected_reads);
+            }
+        }
+    }
+
+    #[test]
+    fn tasks_watch_http_requires_a_new_ack_on_each_reopened_stream() {
+        for (mode, success) in [
+            ("listen_eof_reopen", true),
+            ("listen_eof_second_unacknowledged", false),
+        ] {
+            let (output, events) = call(mode, true, true, &[]);
+            assert_eq!(output.status.success(), success, "{mode}: {output:?}");
+            let mut expected = vec![
+                "server/discover", "tasks/get", "subscriptions/listen", "tasks/get",
+                "tasks/get", "subscriptions/listen",
+            ];
+            if success {
+                expected.push("tasks/get");
+            }
+            assert_exchange(&events, &expected);
+            let docs = documents(&output);
+            let names: Vec<_> = docs.iter().map(|doc| doc["event"].as_str().unwrap()).collect();
+            if success {
+                assert_eq!(names, [
+                    "snapshot", "watch-acknowledged", "watch-acknowledged", "watch-reconnected",
+                    "task-updated", "watch-ended",
+                ]);
+                assert_eq!(docs[3]["data"]["attempt"], 1);
+                assert_eq!(docs[4]["data"]["status"], "completed");
+            } else {
+                assert_eq!(names, ["snapshot", "watch-acknowledged"]);
+            }
+        }
+    }
+
+    #[test]
+    fn tasks_watch_listener_reconciles_stale_and_equal_notifications() {
+        for http in [false, true] {
+            for mode in ["listen_stale", "listen_equal", "listen_replaced", "listen_replaced_read"] {
+                let (output, events) = call(mode, http, true, &[]);
+                let docs = documents(&output);
+                assert_eq!(docs[0]["event"], "snapshot", "{mode} http={http}: {output:?}");
+                assert_eq!(docs[1]["event"], "watch-acknowledged");
+                assert!(!stdout_str(&output).contains("unconfirmed queued state"));
+                let reads = events
+                    .iter()
+                    .filter(|event| event["request"]["method"] == "tasks/get")
+                    .count();
+                if mode.starts_with("listen_replaced") {
+                    assert!(!output.status.success());
+                    assert!(stderr_str(&output).contains("identity"), "{output:?}");
+                    assert_eq!(docs.len(), 2);
+                    assert_eq!(reads, 2);
+                } else {
+                    assert!(output.status.success(), "{mode} http={http}: {output:?}");
+                    assert_eq!(reads, 3);
+                    assert_eq!(docs.len(), 4);
+                    assert_eq!(docs[2]["data"]["status"], "completed");
+                    assert_eq!(docs[3]["data"], json!({"reason":"task-terminal","updates":1}));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tasks_watch_poll_observes_read_only_peers_until_terminal_or_change_limit() {
+        for http in [false, true] {
+            for limited in [false, true] {
+                let extra: &[&str] = if limited { &["--max-events", "1"] } else { &[] };
+                let (output, events) = call("poll_steps", http, true, extra);
+                assert!(output.status.success(), "{}", stderr_str(&output));
+                let mut expected = vec!["server/discover", "tasks/get", "tasks/get", "tasks/get"];
+                if !limited {
+                    expected.push("tasks/get");
+                }
+                assert_exchange(&events, &expected);
+                let docs = documents(&output);
+                assert_eq!(docs[0]["event"], "snapshot");
+                assert_eq!(docs[1]["event"], "task-updated");
+                assert_eq!(docs[1]["data"]["status"], "input_required");
+                let end = docs.last().unwrap();
+                assert_eq!(end["event"], "watch-ended");
+                if limited {
+                    assert_eq!(end["data"], json!({"reason":"max-events","updates":1}));
+                } else {
+                    assert_eq!(docs[2]["data"]["status"], "completed");
+                    assert_eq!(end["data"], json!({"reason":"task-terminal","updates":2}));
+                    assert!(stdout_str(&output).contains(r#""com.example\/number":1.20e+4"#));
+                }
+            }
+            for mode in ["poll_replaced", "poll_expired", "poll_expired_terminal"] {
+                let (output, events) = call(mode, http, true, &[]);
+                assert!(!output.status.success(), "{mode} must refuse");
+                let mut expected = vec!["server/discover", "tasks/get"];
+                if mode == "poll_replaced" {
+                    expected.push("tasks/get");
+                }
+                assert_exchange(&events, &expected);
+                assert_eq!(documents(&output).len(), usize::from(mode == "poll_replaced"), "invalid snapshot was emitted");
+            }
+        }
+    }
+
+    #[test]
+    fn tasks_watch_poll_waits_one_second_when_peer_omits_its_interval() {
+        let (output, events) = call("poll_with_default", false, true, &["--max-events", "1"]);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        assert_exchange(&events, &["server/discover", "tasks/get", "tasks/get", "tasks/get"]);
+        assert!(events[2]["elapsed_ms"].as_f64().unwrap() >= 1000.0);
+        assert!(events[3]["elapsed_ms"].as_f64().unwrap() >= 1000.0);
+    }
+
+    #[test]
     fn call_wait_keeps_stdio_and_http_creation_alive_and_preserves_exact_results() {
         for http in [false, true] {
             let (output, events) = call("completed", http, true, &[]);
@@ -5565,6 +6233,30 @@ else:
             assert!(stdout_str(&output).contains(r#""com.example\/number":1.20e+4"#));
             assert!(stdout_str(&output).contains(r#""com.example/big":9007199254740993"#));
             assert!(events[2]["elapsed_ms"].as_f64().unwrap() >= 70.0);
+        }
+    }
+
+    #[test]
+    fn call_wait_recovers_only_accepted_http_task_reads() {
+        for (mode, gets, success) in [
+            ("lost_first_read", 2, true),
+            ("lost_every_read", 4, false),
+            ("lost_creation", 0, false),
+        ] {
+            let (output, events) = call(mode, true, true, &[]);
+            assert_eq!(output.status.success(), success, "{mode}: {output:?}");
+            let mut expected = vec!["server/discover", "tools/call"];
+            expected.extend(std::iter::repeat_n("tasks/get", gets));
+            assert_exchange(&events, &expected);
+            let snapshots = documents(&output);
+            if gets == 0 {
+                assert!(snapshots.is_empty(), "no Task was acknowledged");
+            } else {
+                assert_eq!(snapshots.len(), 2);
+                assert_eq!(snapshots[0]["status"], "working");
+                assert_eq!(snapshots[1]["taskId"], snapshots[0]["taskId"]);
+                assert_eq!(snapshots[1]["status"], if success { "completed" } else { "working" });
+            }
         }
     }
 
@@ -5707,6 +6399,41 @@ else:
     }
 
     #[test]
+    fn call_accept_task_returns_receipt_without_polling_or_replaying() {
+        for http in [false, true] {
+            let (out, events) = call("accept_receipt", http, true, &[]);
+            assert!(out.status.success(), "{}", stderr_str(&out));
+            assert_exchange(&events, &["server/discover", "tools/call"]);
+            let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(receipt["resultType"], "task");
+            assert_eq!(receipt["status"], "working");
+            assert_eq!(receipt["_meta"]["com.example/receipt"], "accepted");
+            assert_eq!(receipt["com.example/creation"]["kept"], true);
+
+            for mode in ["accept_sync", "accept_tool_error"] {
+                let (out, events) = call(mode, http, true, &[]);
+                assert_eq!(out.status.success(), mode == "accept_sync");
+                assert_exchange(&events, &["server/discover", "tools/call"]);
+                let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(result["resultType"], "complete");
+                assert_eq!(result["content"][0]["text"], "immediate");
+            }
+            let (out, events) = call("accept_core_only", http, true, &[]);
+            assert!(!out.status.success());
+            assert_exchange(&events, &["server/discover"]);
+        }
+    }
+
+    #[test]
+    fn call_accept_task_receipt_can_be_used_by_separate_http_task_commands() {
+        let (_, events) = call("accept_followup", true, true, &[]);
+        let methods = events.iter().map(|e| e["request"]["method"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(methods, [
+            "server/discover", "tools/call", "server/discover", "tasks/get", "server/discover", "tasks/get",
+        ]);
+    }
+
+    #[test]
     fn call_wait_requires_tasks_negotiation_before_tools_call_on_both_transports() {
         for http in [false, true] {
             let (output, events) = call("core_only", http, true, &[]);
@@ -5811,6 +6538,10 @@ fn call_wait_without_tasks_feature_is_hidden_and_fails_before_connecting() {
     let help = run_cli(&["call", "--help"]);
     assert!(help.status.success());
     assert!(!stdout_str(&help).contains("--wait"));
+    assert!(!stdout_str(&help).contains("--accept-task"));
+    let rejected = run_cli(&["call", "background", "--accept-task", "--http-url", "http://127.0.0.1:1/mcp", "--json"]);
+    assert!(stderr_str(&rejected).contains("--features tasks"));
+    assert!(!rejected.status.success());
 }
 
 #[cfg(all(not(unix), feature = "tasks"))]
@@ -5902,6 +6633,8 @@ def respond(request):
         result = {families[method]: members}
         if era == "modern":
             result.update({"resultType": "complete", "ttlMs": 60000, "cacheScope": "private"})
+        if mode == "scope_" + method and page == 2:
+            result["cacheScope"] = "public"
         if page < 2:
             result["nextCursor"] = ""
     return {"jsonrpc": "2.0", "id": request["id"], "result": result}
@@ -6116,6 +6849,29 @@ else:
     }
 
     #[test]
+    fn cli_inspect_refuses_a_terminal_scope_change_before_publishing() {
+        for (method, http) in [
+            ("tools/list", false),
+            ("resources/list", true),
+            ("resources/templates/list", false),
+            ("prompts/list", true),
+        ] {
+            let mode = format!("scope_{method}");
+            let (output, requests, saved) = inspect(&mode, http, false, Some("3"), true);
+            assert!(!output.status.success(), "{method} must reject the third page");
+            assert_eq!(saved.as_deref(), Some(SAVED_REPORT));
+            let error = inspect_json_stdout(&output);
+            assert_eq!(error["schema"], "fastmcp.cli.error/v2");
+            assert!(error.get("tools").is_none());
+            assert_eq!(requests.last().unwrap()["method"], method);
+            assert_eq!(
+                requests.iter().filter(|request| request["method"] == method).count(),
+                3
+            );
+        }
+    }
+
+    #[test]
     fn cli_inspect_pagination_later_error_emits_no_catalog_or_output_file_change() {
         for http in [false, true] {
             let (output, requests, saved) = inspect("invalid_second", http, false, Some("3"), true);
@@ -6137,4 +6893,878 @@ else:
             assert_eq!(requests[2]["params"]["cursor"], "");
         }
     }
+}
+
+
+#[cfg(unix)]
+mod core_watch {
+    use super::*;
+    use serde_json::{Value, json};
+
+    // Both transports deliberately stay open after their last notification.
+    // The command must stop the actual subscription, rather than wait for EOF,
+    // manufacture completion, or reconnect to make progress.
+    const PEER: &str = r#"
+import http.server, json, os, pathlib, socket, sys, time
+mode, log_path, transport, ready_path, resource_uri = sys.argv[1:]
+subscription_key = 'io.modelcontextprotocol/subscriptionId'
+canary = 'watch-peer-secret-\x1b[31m\nnext-line'
+if mode == 'blocked':
+    canary += 'x' * 262144
+
+def log(value):
+    with open(log_path, 'a', encoding='utf-8') as target:
+        target.write(json.dumps(value, separators=(',', ':')) + '\n')
+
+generation = 1
+if transport == 'stdio' and pathlib.Path(log_path).exists():
+    generation += sum(1 for line in pathlib.Path(log_path).read_text().splitlines()
+                      if json.loads(line).get('kind') == 'started')
+log({'kind': 'started', 'pid': os.getpid(), 'pgid': os.getpgrp(), 'generation': generation})
+
+def discovery(request):
+    return {'jsonrpc': '2.0', 'id': request['id'], 'result': {
+        'resultType': 'complete', 'supportedVersions': ['2026-07-28'],
+        'capabilities': {}, 'ttlMs': 0, 'cacheScope': 'private',
+        '_meta': {'io.modelcontextprotocol/serverInfo': {
+            'name': 'watch-peer', 'version': '1'}}}}
+
+def exit_after_committed_frames():
+    parent = os.getpid()
+    if os.fork() == 0:
+        # Keep the pipe open until the direct child has exited. This makes
+        # local process-exit evidence precede EOF; the live-EOF negative does
+        # not use this witness. The holder stays in the same owned group.
+        while os.getppid() == parent:
+            time.sleep(0.001)
+        time.sleep(0.025)
+        os._exit(0)
+    log({'kind': 'closed', 'pid': parent, 'generation': generation})
+    os._exit(0)
+
+def stream(request, attempt=1):
+    request_id = request['id']
+    accepted = request['params']['notifications']
+    if mode in ['narrowed', 'wrong_filter']:
+        accepted = {'toolsListChanged': True}
+    elif mode == 'widened':
+        accepted = dict(accepted)
+        accepted['resourceSubscriptions'] = [resource_uri + '-foreign']
+    wrong_ack = mode == 'foreign_ack' or (mode in ['recovery_wrong_ack', 'restart_wrong_ack'] and attempt > 1)
+    owner = request_id + 100 if wrong_ack else request_id
+    acknowledgement = {'jsonrpc': '2.0',
+        'method': 'notifications/subscriptions/acknowledged',
+        'params': {'notifications': accepted, '_meta': {subscription_key: owner}}}
+    def event(method, uri=None):
+        params = {'_meta': {subscription_key: request_id, 'watchCanary': canary}}
+        if uri is not None:
+            params['uri'] = uri
+        return {'jsonrpc': '2.0', 'method': method, 'params': params}
+    tool = event('notifications/tools/list_changed')
+    if mode == 'before_ack':
+        return [tool]
+    frames = [acknowledgement]
+    if mode.startswith('restart_'):
+        if mode == 'restart_no_ack' and attempt > 1:
+            return []
+        if attempt == 1 or mode in ['restart_exhaust', 'restart_live_eof']:
+            return frames + [tool]
+        if mode in ['restart_wrong_ack', 'restart_silent', 'restart_deadline']:
+            return frames
+        return frames + [event('notifications/resources/updated', resource_uri)]
+    if mode.startswith('recovery_'):
+        if attempt == 1:
+            return frames + [tool]
+        if mode == 'recovery_no_ack':
+            return []
+        if mode in ['recovery_wrong_ack', 'recovery_silent']:
+            return frames
+        return frames + [event('notifications/resources/updated', resource_uri)]
+    if mode in ['silent', 'disconnect', 'widened']:
+        return frames
+    if mode == 'wrong_filter':
+        return frames + [event('notifications/prompts/list_changed')]
+    if mode == 'wrong_resource':
+        return frames + [event('notifications/resources/updated', resource_uri + '-foreign')]
+    if mode == 'foreign_ack':
+        return frames
+    frames.append(tool)
+    if mode == 'limit':
+        return frames + [event('notifications/resources/list_changed')]
+    if mode not in ['narrowed', 'blocked']:
+        frames += [
+            event('notifications/resources/list_changed'),
+            event('notifications/prompts/list_changed'),
+            event('notifications/resources/updated', resource_uri)]
+    if mode in ['complete', 'narrowed']:
+        frames.append({'jsonrpc': '2.0', 'id': request_id, 'result': {
+            'resultType': 'complete', '_meta': {subscription_key: request_id}}})
+    return frames
+
+if transport == 'stdio':
+    for line in sys.stdin:
+        request = json.loads(line)
+        log({'kind': 'request', 'request': request, 'generation': generation})
+        if request['method'] == 'server/discover':
+            print(json.dumps(discovery(request)), flush=True)
+        elif request['method'] == 'subscriptions/listen':
+            for frame in stream(request, generation):
+                print(json.dumps(frame), flush=True)
+            if mode == 'restart_deadline' and generation > 1:
+                # An incorrectly renewed two-second budget would admit this
+                # second notification and falsely succeed at --max-events 2.
+                time.sleep(1.0)
+                print(json.dumps({'jsonrpc': '2.0',
+                    'method': 'notifications/resources/updated',
+                    'params': {'uri': resource_uri,
+                        '_meta': {subscription_key: request['id']}}}), flush=True)
+            if mode == 'restart_live_eof':
+                os.close(1)
+                time.sleep(8)
+                break
+            if mode.startswith('restart_') and (generation == 1 or mode in ['restart_exhaust', 'restart_no_ack']):
+                if mode in ['restart_silent', 'restart_deadline']:
+                    time.sleep(1.4)
+                exit_after_committed_frames()
+            if mode == 'disconnect':
+                break
+        elif request['method'] != 'notifications/cancelled':
+            raise RuntimeError('unexpected request')
+    log({'kind': 'closed', 'pid': os.getpid(), 'generation': generation})
+else:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            log({'kind': 'request', 'request': request,
+                 'last_event_id': self.headers.get('Last-Event-ID')})
+            if request['method'] == 'server/discover':
+                body = json.dumps(discovery(request)).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                return
+            assert request['method'] == 'subscriptions/listen'
+            self.server.listen_count += 1
+            attempt = self.server.listen_count
+            if mode == 'recovery_denied' and attempt > 1:
+                self.send_response(403)
+                self.send_header('Content-Length', '0')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                self.close_connection = True
+                log({'kind': 'closed', 'request_id': request['id']})
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                for frame in stream(request, attempt):
+                    body = ('event: message\ndata: ' + json.dumps(frame) + '\n\n').encode()
+                    self.wfile.write(('%X\r\n' % len(body)).encode() + body + b'\r\n')
+                    self.wfile.flush()
+                if mode in ['complete', 'narrowed', 'disconnect', 'recovery_no_ack'] or (mode.startswith('recovery_') and attempt == 1):
+                    if mode == 'recovery_silent':
+                        time.sleep(1.4)
+                    self.wfile.write(b'0\r\n\r\n')
+                    self.wfile.flush()
+                else:
+                    self.connection.settimeout(8)
+                    assert self.connection.recv(1) == b'', 'watch opened another request on the stream'
+                log({'kind': 'closed', 'request_id': request['id']})
+            except (BrokenPipeError, ConnectionResetError):
+                log({'kind': 'closed', 'request_id': request['id']})
+            finally:
+                self.close_connection = True
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.listen_count = 0
+    pathlib.Path(ready_path).write_text('http://127.0.0.1:%d/mcp' % server.server_port)
+    server.serve_forever()
+"#;
+
+    struct Peer {
+        root: TestTempDir,
+        script: PathBuf,
+        log: PathBuf,
+        mode: &'static str,
+        uri: String,
+        endpoint: Option<String>,
+        _process: Option<ProcessGroupGuard>,
+    }
+
+    impl Peer {
+        fn start(mode: &'static str, http: bool) -> Self {
+            let root = TestTempDir::new("core-watch");
+            let script = root.join("peer.py");
+            let log = root.join("peer.jsonl");
+            let ready = root.join("ready");
+            // A caller-chosen URI with meaningful escaped bytes; neither the
+            // command nor a fixture may normalize it into a different owner.
+            let uri = format!(
+                "test://catalog/{}?view=%2F",
+                root.file_name().unwrap().to_str().unwrap(),
+            );
+            std::fs::write(&script, PEER).unwrap();
+            let mut peer = Self {
+                root,
+                script,
+                log,
+                mode,
+                uri,
+                endpoint: None,
+                _process: None,
+            };
+            if http {
+                let mut command = Command::new("python3");
+                command
+                    .arg("-u")
+                    .arg(&peer.script)
+                    .arg(mode)
+                    .arg(&peer.log)
+                    .arg("http")
+                    .arg(&ready)
+                    .arg(&peer.uri)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(std::fs::File::create(peer.root.join("peer.stderr")).unwrap());
+                peer._process = Some(ProcessGroupGuard::spawn(&mut command));
+                let started = Instant::now();
+                loop {
+                    if let Ok(endpoint) = std::fs::read_to_string(&ready)
+                        && endpoint.starts_with("http://")
+                    {
+                        peer.endpoint = Some(endpoint);
+                        break;
+                    }
+                    assert!(started.elapsed() < Duration::from_secs(5), "HTTP watch peer did not bind");
+                    std::thread::sleep(PROCESS_POLL_INTERVAL);
+                }
+            }
+            peer
+        }
+
+        fn command(&self, max_events: u64, timeout: u64, json: bool) -> Command {
+            let mut command = Command::new(get_binary_path());
+            command
+                .arg("watch")
+                .args(["--tools", "--resources", "--prompts", "--resource"])
+                .arg(&self.uri)
+                .arg("--max-events")
+                .arg(max_events.to_string())
+                .arg("--timeout")
+                .arg(timeout.to_string())
+                .env("FASTMCP_CHECK_FOR_UPDATES", "0");
+            if json {
+                command.arg("--json");
+            }
+            if let Some(endpoint) = &self.endpoint {
+                command.arg("--http-url").arg(endpoint);
+            } else {
+                command.args(["--server", "python3"]);
+                for argument in [
+                    "-u",
+                    self.script.to_str().unwrap(),
+                    self.mode,
+                    self.log.to_str().unwrap(),
+                    "stdio",
+                    "unused",
+                    &self.uri,
+                ] {
+                    command.arg("--server-arg").arg(argument);
+                }
+            }
+            command
+        }
+
+        fn records(&self) -> Vec<Value> {
+            std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        fn assert_closed(&self) {
+            let started = Instant::now();
+            loop {
+                let records = self.records();
+                let closed = if self.endpoint.is_some() {
+                    let subscriptions = records.iter().filter(|record| {
+                        record["request"]["method"] == "subscriptions/listen"
+                    }).collect::<Vec<_>>();
+                    !subscriptions.is_empty() && subscriptions.iter().all(|subscription| {
+                        records.iter().any(|record| {
+                            record["kind"] == "closed"
+                                && record["request_id"] == subscription["request"]["id"]
+                        })
+                    })
+                } else {
+                    records.iter().any(|record| record["kind"] == "closed")
+                };
+                if closed {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(3),
+                    "an owned subscription did not observe cancellation or connection close",
+                );
+                std::thread::sleep(PROCESS_POLL_INTERVAL);
+            }
+            if self.endpoint.is_none() {
+                let pgid = u32::try_from(self.records()[0]["pgid"].as_u64().unwrap()).unwrap();
+                assert!(
+                    !process_group_has_live_member(pgid).unwrap(),
+                    "watch left a live subprocess group",
+                );
+            }
+        }
+
+        fn requests(&self) -> Vec<Value> {
+            self.records().into_iter()
+                .filter_map(|record| record.get("request").cloned())
+                .collect()
+        }
+
+        fn assert_one_subscription(&self) {
+            let requests = self.requests();
+            let ordinary = requests.iter()
+                .filter(|request| request.get("id").is_some())
+                .collect::<Vec<_>>();
+            assert_eq!(ordinary.len(), 2, "watch must not reconnect or retry");
+            assert_eq!(ordinary[0]["method"], "server/discover");
+            assert_eq!(ordinary[1]["method"], "subscriptions/listen");
+            assert_eq!(
+                ordinary[1]["params"]["notifications"],
+                json!({
+                    "toolsListChanged": true,
+                    "resourcesListChanged": true,
+                    "promptsListChanged": true,
+                    "resourceSubscriptions": [self.uri],
+                }),
+            );
+            for request in ordinary {
+                assert_eq!(
+                    request["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
+                    "2026-07-28",
+                );
+            }
+        }
+
+        fn assert_stdio_generations_closed(&self, expected: usize) {
+            assert!(self.endpoint.is_none());
+            let started = Instant::now();
+            loop {
+                let processes = self.records().into_iter()
+                    .filter(|record| record["kind"] == "started")
+                    .collect::<Vec<_>>();
+                assert!(processes.len() <= expected, "watch exceeded its subprocess budget");
+                if processes.len() == expected && processes.iter().all(|process| {
+                    let pgid = u32::try_from(process["pgid"].as_u64().unwrap()).unwrap();
+                    !process_group_has_live_member(pgid).unwrap()
+                }) {
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(3),
+                    "watch did not close every owned subprocess generation");
+                std::thread::sleep(PROCESS_POLL_INTERVAL);
+            }
+        }
+    }
+
+    fn output(peer: &Peer, max_events: u64, timeout: u64, json: bool) -> Output {
+        run_with_deadline(peer.command(max_events, timeout, json), Duration::from_secs(12))
+            .unwrap_or_else(|error| panic!("watch exceeded its outer test deadline: {error:?}"))
+    }
+
+    fn reconnecting_output(peer: &Peer, attempts: u32, max_events: u64, timeout: u64) -> Output {
+        let mut command = peer.command(max_events, timeout, true);
+        command.arg("--reconnect-attempts").arg(attempts.to_string());
+        run_with_deadline(command, Duration::from_secs(12))
+            .unwrap_or_else(|error| panic!("recovering watch exceeded its outer deadline: {error:?}"))
+    }
+
+    fn restarting_output(peer: &Peer, attempts: u32, max_events: u64, timeout: u64) -> Output {
+        let mut command = peer.command(max_events, timeout, true);
+        command.arg("--restart-attempts").arg(attempts.to_string());
+        run_with_deadline(command, Duration::from_secs(12))
+            .unwrap_or_else(|error| panic!("supervised watch exceeded its outer deadline: {error:?}"))
+    }
+
+    fn stdio_subscriptions(peer: &Peer, expected: usize) -> Vec<Value> {
+        assert!(peer.endpoint.is_none());
+        let requests = peer.requests();
+        let discoveries = requests.iter()
+            .filter(|request| request["method"] == "server/discover")
+            .count();
+        assert_eq!(discoveries, expected, "every process must negotiate a fresh connection");
+        let subscriptions = requests.iter()
+            .filter(|request| request["method"] == "subscriptions/listen")
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(subscriptions.len(), expected);
+        for request in &subscriptions {
+            assert_eq!(request["params"], subscriptions[0]["params"],
+                "process replacement must retain the requested filters and metadata");
+        }
+        let ordinary = requests.iter().filter(|request| request.get("id").is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(ordinary.len(), expected * 2, "recovery must not replay an application request");
+        for (index, request) in ordinary.iter().enumerate() {
+            assert!(ordinary[..index].iter().all(|previous| previous["id"] != request["id"]),
+                "discovery and listeners must use fresh IDs across process generations");
+        }
+        subscriptions
+    }
+
+    fn subscriptions(peer: &Peer, expected: usize) -> Vec<Value> {
+        let requests = peer.requests();
+        assert_eq!(
+            requests.iter().filter(|request| request["method"] == "server/discover").count(),
+            1,
+            "recovery must preserve the already negotiated connection",
+        );
+        let subscriptions = requests.into_iter()
+            .filter(|request| request["method"] == "subscriptions/listen")
+            .collect::<Vec<_>>();
+        assert_eq!(subscriptions.len(), expected, "exact bounded listen attempt count");
+        for (index, request) in subscriptions.iter().enumerate() {
+            assert_eq!(request["params"], subscriptions[0]["params"], "original filters and metadata stay bound");
+            assert!(subscriptions[..index].iter().all(|previous| previous["id"] != request["id"]),
+                "each replacement must have a fresh request ID");
+        }
+        assert!(peer.records().iter().filter(|record| record["kind"] == "request")
+            .all(|record| record["last_event_id"].is_null()), "modern recovery must not request SSE replay");
+        subscriptions
+    }
+
+    fn records(output: &Output) -> Vec<Value> {
+        String::from_utf8(output.stdout.clone()).unwrap().lines()
+            .map(|line| serde_json::from_str(line).expect("one complete JSON value per output line"))
+            .collect()
+    }
+
+    #[test]
+    fn cli_core_watch_streams_all_categories_and_preserves_exact_resource_bytes() {
+        for http in [false, true] {
+            let peer = Peer::start("complete", http);
+            let output = output(&peer, 10, 5, true);
+            assert!(output.status.success(), "{}", stderr_str(&output));
+            let records = records(&output);
+            assert_eq!(records.len(), 6);
+            for record in &records {
+                assert_eq!(record["schema"], "fastmcp.cli.watch/v1");
+                assert_eq!(record["protocolVersion"], "2026-07-28");
+            }
+            assert_eq!(records[0]["event"], "acknowledged");
+            assert_eq!(records[0]["data"]["notifications"]["resourceSubscriptions"], json!([peer.uri]));
+            let methods = records[1..5].iter()
+                .map(|record| record["data"]["method"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(methods, [
+                "notifications/tools/list_changed",
+                "notifications/resources/list_changed",
+                "notifications/prompts/list_changed",
+                "notifications/resources/updated",
+            ]);
+            assert_eq!(records[4]["data"]["params"]["uri"], peer.uri);
+            assert_eq!(records[4]["data"]["params"]["_meta"]["watchCanary"], "watch-peer-secret-\u{1b}[31m\nnext-line");
+            assert_eq!(records[5]["data"], json!({"reason": "complete", "events": 4}));
+            peer.assert_closed();
+            peer.assert_one_subscription();
+        }
+    }
+
+    #[test]
+    fn cli_core_watch_event_limit_counts_notifications_and_closes_live_stream() {
+        for http in [false, true] {
+            let peer = Peer::start("limit", http);
+            let output = output(&peer, 2, 5, true);
+            assert!(output.status.success(), "{}", stderr_str(&output));
+            let records = records(&output);
+            assert_eq!(records.iter().map(|record| record["event"].as_str().unwrap()).collect::<Vec<_>>(),
+                ["acknowledged", "notification", "notification", "ended"]);
+            assert_eq!(records[3]["data"], json!({"reason": "max_events", "events": 2}));
+            peer.assert_closed();
+            peer.assert_one_subscription();
+            if !http {
+                let requests = peer.requests();
+                let cancellations = requests.iter()
+                    .filter(|request| request["method"] == "notifications/cancelled")
+                    .collect::<Vec<_>>();
+                assert_eq!(cancellations.len(), 1);
+                assert_eq!(cancellations[0]["params"]["requestId"], 2);
+            }
+        }
+    }
+
+    #[test]
+    fn cli_core_watch_reports_narrowed_acknowledgement_without_fabricating_categories() {
+        for http in [false, true] {
+            let peer = Peer::start("narrowed", http);
+            let output = output(&peer, 10, 5, true);
+            assert!(output.status.success(), "{}", stderr_str(&output));
+            let records = records(&output);
+            assert_eq!(records.len(), 3);
+            assert_eq!(records[0]["data"]["notifications"], json!({"toolsListChanged": true}));
+            assert_eq!(records[1]["data"]["method"], "notifications/tools/list_changed");
+            assert_eq!(records[2]["data"], json!({"reason": "complete", "events": 1}));
+            peer.assert_closed();
+            peer.assert_one_subscription();
+        }
+    }
+
+    #[test]
+    fn cli_core_watch_http_recovers_with_visible_gap_and_cumulative_event_limit() {
+        let peer = Peer::start("recovery_success", true);
+        let output = reconnecting_output(&peer, 2, 2, 5);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        let records = records(&output);
+        assert_eq!(records.iter().map(|record| record["event"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["acknowledged", "notification", "observation-gap", "recovered", "notification", "ended"]);
+        let subscriptions = subscriptions(&peer, 2);
+        assert_eq!(records[2]["data"]["previousRequestId"], subscriptions[0]["id"]);
+        assert_eq!(records[2]["data"]["reconnectionAttempt"], 1);
+        assert_eq!(records[3]["data"]["previousRequestId"], subscriptions[0]["id"]);
+        assert_eq!(records[3]["data"]["requestId"], subscriptions[1]["id"]);
+        assert_eq!(records[3]["data"]["reconnectionAttempt"], 1);
+        assert_eq!(records[3]["data"]["notifications"], subscriptions[1]["params"]["notifications"]);
+        assert_eq!(records[3]["data"]["resyncRequired"], true);
+        assert_eq!(records[4]["data"]["params"]["uri"], peer.uri);
+        assert_eq!(records[5]["data"], json!({"reason": "max_events", "events": 2}));
+        peer.assert_closed();
+    }
+
+    #[test]
+    fn cli_core_watch_stdio_restart_preserves_filters_ids_and_cumulative_event_limit() {
+        let peer = Peer::start("restart_success", false);
+        let output = restarting_output(&peer, 2, 2, 8);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        let records = records(&output);
+        assert_eq!(records.iter().map(|record| record["event"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+            ["acknowledged", "notification", "observation-gap", "recovered", "notification", "ended"]);
+        let subscriptions = stdio_subscriptions(&peer, 2);
+        assert_eq!(records[2]["data"]["previousRequestId"], subscriptions[0]["id"]);
+        assert_eq!(records[2]["data"]["previousGeneration"], 1);
+        assert_eq!(records[2]["data"]["restartAttempt"], 1);
+        assert_eq!(records[2]["data"]["resyncRequired"], true);
+        assert_eq!(records[3]["data"]["previousRequestId"], subscriptions[0]["id"]);
+        assert_eq!(records[3]["data"]["requestId"], subscriptions[1]["id"]);
+        assert_eq!(records[3]["data"]["previousGeneration"], 1);
+        assert_eq!(records[3]["data"]["generation"], 2);
+        assert_eq!(records[3]["data"]["restartAttempt"], 1);
+        assert_eq!(records[3]["data"]["recoveryAttempts"], 1);
+        assert_eq!(records[3]["data"]["notifications"], subscriptions[1]["params"]["notifications"]);
+        assert_eq!(records[3]["data"]["resyncRequired"], true);
+        assert_eq!(records[4]["data"]["params"]["uri"], peer.uri);
+        assert_eq!(records[5]["data"], json!({"reason": "max_events", "events": 2}));
+        peer.assert_stdio_generations_closed(2);
+    }
+
+    #[test]
+    fn cli_core_watch_stdio_restart_is_opt_in_and_never_reopens_completed_observation() {
+        let interrupted = Peer::start("restart_success", false);
+        let output = output(&interrupted, 2, 5, true);
+        assert!(!output.status.success());
+        assert_eq!(records(&output).iter().map(|record| record["event"].as_str().unwrap())
+            .collect::<Vec<_>>(), ["acknowledged", "notification"]);
+        stdio_subscriptions(&interrupted, 1);
+        interrupted.assert_stdio_generations_closed(1);
+
+        let completed = Peer::start("complete", false);
+        let output = restarting_output(&completed, 2, 10, 5);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        assert!(records(&output).iter().all(|record| !matches!(record["event"].as_str(),
+            Some("observation-gap" | "recovered"))));
+        stdio_subscriptions(&completed, 1);
+        completed.assert_stdio_generations_closed(1);
+    }
+
+    #[test]
+    fn cli_core_watch_stdio_restart_refuses_protocol_errors_and_eof_from_a_live_process() {
+        for mode in ["foreign_ack", "widened", "before_ack", "wrong_filter", "wrong_resource",
+            "restart_live_eof", "restart_wrong_ack"] {
+            let peer = Peer::start(mode, false);
+            let output = restarting_output(&peer, 3, 10, 5);
+            assert!(!output.status.success(), "{mode} must stop the observation");
+            assert!(records(&output).iter().all(|record| !matches!(record["event"].as_str(),
+                Some("recovered" | "ended"))), "{mode} must not claim a recovered observation");
+            let generations = if mode == "restart_wrong_ack" { 2 } else { 1 };
+            stdio_subscriptions(&peer, generations);
+            peer.assert_stdio_generations_closed(generations);
+            assert!(!stderr_str(&output).contains("watch-peer-secret"));
+        }
+    }
+
+    #[test]
+    fn cli_core_watch_stdio_restart_exhaustion_and_original_timeout_are_terminal() {
+        for mode in ["restart_exhaust", "restart_no_ack"] {
+            let peer = Peer::start(mode, false);
+            let output = restarting_output(&peer, 2, 10, 8);
+            assert!(!output.status.success(), "{mode} must exhaust the finite restart budget");
+            let records = records(&output);
+            assert!(records.iter().all(|record| record["event"] != "ended"));
+            assert_eq!(records.iter().filter(|record| record["event"] == "recovered").count(),
+                if mode == "restart_exhaust" { 2 } else { 0 });
+            stdio_subscriptions(&peer, 3);
+            peer.assert_stdio_generations_closed(3);
+        }
+
+        let silent = Peer::start("restart_deadline", false);
+        let started = Instant::now();
+        let output = restarting_output(&silent, 8, 2, 2);
+        assert!(!output.status.success());
+        assert!(stderr_str(&output).contains("--timeout"), "{}", stderr_str(&output));
+        assert!(records(&output).iter().all(|record| record["event"] != "ended"));
+        assert!(started.elapsed() < Duration::from_secs(5),
+            "watch timeout and owned child cleanup must stay bounded");
+        stdio_subscriptions(&silent, 2);
+        silent.assert_stdio_generations_closed(2);
+    }
+
+    #[test]
+    fn cli_core_watch_http_recovery_is_explicit_and_does_not_reopen_completed_streams() {
+        let interrupted = Peer::start("recovery_success", true);
+        let output = output(&interrupted, 2, 5, true);
+        assert!(!output.status.success());
+        assert_eq!(records(&output).iter().map(|record| record["event"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["acknowledged", "notification"]);
+        subscriptions(&interrupted, 1);
+        interrupted.assert_closed();
+
+        let completed = Peer::start("complete", true);
+        let output = reconnecting_output(&completed, 2, 10, 5);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        assert!(records(&output).iter().all(|record| !matches!(record["event"].as_str(), Some("observation-gap" | "recovered"))));
+        subscriptions(&completed, 1);
+        completed.assert_closed();
+    }
+
+    #[test]
+    fn cli_core_watch_http_recovery_never_retries_invalid_records_or_authorization_denials() {
+        for mode in ["foreign_ack", "widened", "before_ack", "wrong_filter", "wrong_resource",
+            "recovery_wrong_ack", "recovery_no_ack", "recovery_denied"] {
+            let peer = Peer::start(mode, true);
+            let output = reconnecting_output(&peer, 3, 10, 5);
+            assert!(!output.status.success(), "{mode} must stop the watch");
+            let records = records(&output);
+            assert!(records.iter().all(|record| !matches!(record["event"].as_str(), Some("recovered" | "ended"))),
+                "{mode} must not claim recovery or complete observation");
+            subscriptions(&peer, if mode.starts_with("recovery_") { 2 } else { 1 });
+            assert!(!stderr_str(&output).contains("watch-peer-secret"));
+            peer.assert_closed();
+        }
+    }
+
+    #[test]
+    fn cli_core_watch_http_recovery_exhaustion_and_original_timeout_are_terminal() {
+        let disconnected = Peer::start("disconnect", true);
+        let output = reconnecting_output(&disconnected, 2, 10, 5);
+        assert!(!output.status.success());
+        assert_eq!(records(&output).iter().filter(|record| record["event"] == "recovered").count(), 2);
+        assert!(records(&output).iter().all(|record| record["event"] != "ended"));
+        subscriptions(&disconnected, 3);
+        disconnected.assert_closed();
+
+        let silent = Peer::start("recovery_silent", true);
+        let started = Instant::now();
+        let output = reconnecting_output(&silent, 8, 10, 2);
+        assert!(!output.status.success());
+        assert!(started.elapsed() < Duration::from_secs(3),
+            "recovery must retain the original deadline after a delayed interruption");
+        assert!(records(&output).iter().all(|record| record["event"] != "ended"));
+        assert!(stderr_str(&output).contains("--timeout"), "{}", stderr_str(&output));
+        subscriptions(&silent, 2);
+        silent.assert_closed();
+    }
+
+    #[test]
+    fn cli_core_watch_refuses_foreign_unacknowledged_and_widened_frames_without_reconnect() {
+        for http in [false, true] {
+            for mode in ["foreign_ack", "widened", "before_ack", "wrong_filter", "wrong_resource", "disconnect"] {
+                let peer = Peer::start(mode, http);
+                let output = output(&peer, 10, 2, true);
+                assert!(!output.status.success(), "{mode} must not become successful completion");
+                let records = records(&output);
+                assert!(records.iter().all(|record| record["event"] == "acknowledged"),
+                    "{mode} leaked an unowned notification or fabricated completion");
+                assert!(!stdout_str(&output).contains("watch-peer-secret"));
+                assert!(!stderr_str(&output).contains("watch-peer-secret"));
+                if matches!(mode, "foreign_ack" | "widened" | "before_ack") {
+                    assert!(records.is_empty(), "{mode} was not an owned acknowledgement");
+                }
+                peer.assert_closed();
+                peer.assert_one_subscription();
+            }
+        }
+    }
+
+    #[test]
+    fn cli_core_watch_times_out_a_silent_acknowledged_stream_and_still_closes() {
+        for http in [false, true] {
+            let peer = Peer::start("silent", http);
+            let started = Instant::now();
+            let output = output(&peer, 10, 1, true);
+            assert!(!output.status.success());
+            assert!(started.elapsed() < Duration::from_secs(8));
+            let records = records(&output);
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0]["event"], "acknowledged");
+            assert!(stderr_str(&output).contains("--timeout"));
+            peer.assert_closed();
+            peer.assert_one_subscription();
+        }
+    }
+
+    #[test]
+    fn cli_core_watch_human_output_cannot_inject_terminal_controls() {
+        let peer = Peer::start("complete", false);
+        let output = output(&peer, 10, 5, false);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        let stdout = stdout_str(&output);
+        assert_eq!(stdout.lines().count(), 6);
+        assert!(!stdout.contains('\u{1b}'));
+        assert!(stdout.contains("acknowledged (MCP 2026-07-28)"));
+        assert!(stdout.contains("notifications/resources/updated"));
+        assert!(stdout.contains("ended (MCP 2026-07-28)"));
+        peer.assert_closed();
+    }
+
+    #[test]
+    fn cli_core_watch_sigterm_settles_an_open_subscription_without_claiming_completion() {
+        for (mode, restart, awaited_event, expected_records) in [
+            ("silent", false, "acknowledged", 1),
+            ("restart_silent", true, "recovered", 4),
+        ] {
+            let peer = Peer::start(mode, false);
+            let stdout = peer.root.join("watch.stdout");
+            let stderr = peer.root.join("watch.stderr");
+            let mut command = peer.command(10, 15, true);
+            if restart {
+                command.args(["--restart-attempts", "2"]);
+            }
+            command.stdout(std::fs::File::create(&stdout).unwrap())
+                .stderr(std::fs::File::create(&stderr).unwrap());
+            let mut process = ProcessGroupGuard::spawn(&mut command);
+            let started = Instant::now();
+            let marker = format!("\"event\":\"{awaited_event}\"");
+            loop {
+                if std::fs::read_to_string(&stdout).unwrap_or_default().contains(&marker) {
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(5),
+                    "watch did not reach {awaited_event}");
+                std::thread::sleep(PROCESS_POLL_INTERVAL);
+            }
+            let pid = process.child_mut().id().to_string();
+            assert!(Command::new("/bin/kill").args(["-TERM", "--", &pid]).status().unwrap().success());
+            let status = process.wait_until(Duration::from_secs(8))
+                .expect("signal cleanup must be bounded");
+            assert!(!status.success());
+            let stdout = std::fs::read_to_string(stdout).unwrap();
+            assert_eq!(stdout.lines().count(), expected_records);
+            assert!(!stdout.contains("\"event\":\"ended\""));
+            let generations = if restart { 2 } else { 1 };
+            stdio_subscriptions(&peer, generations);
+            peer.assert_stdio_generations_closed(generations);
+        }
+    }
+
+    #[test]
+    fn cli_core_watch_full_stdout_pipe_settles_and_reaps_its_subscription() {
+        let peer = Peer::start("blocked", false);
+        let stderr = peer.root.join("blocked.stderr");
+        let mut command = peer.command(10, 5, true);
+        command.stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&stderr).unwrap());
+        let mut process = ProcessGroupGuard::spawn(&mut command);
+        // Retain the reader without draining it: one admitted event exceeds
+        // pipe capacity, so a blocking stdout fallback would hang here.
+        let _unread_stdout = process.child_mut().stdout.take().unwrap();
+        let started = Instant::now();
+        let status = process.wait_until(Duration::from_secs(8))
+            .expect("a full stdout pipe must not strand the owned server");
+        assert!(!status.success());
+        assert!(started.elapsed() < Duration::from_secs(7));
+        assert!(std::fs::read_to_string(stderr).unwrap().contains("bounded settlement"));
+        peer.assert_closed();
+        peer.assert_one_subscription();
+    }
+
+    #[test]
+    fn cli_core_watch_invalid_inputs_refuse_before_process_or_network_contact() {
+        let root = TestTempDir::new("watch-no-contact");
+        let marker = root.join("spawned");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        for arguments in [
+            vec![],
+            vec!["--tools", "--protocol-policy", "auto"],
+            vec!["--tools", "--protocol-policy", "legacy-only"],
+            vec!["--resource", "relative/path"],
+            vec!["--tools", "--max-events", "0"],
+            vec!["--tools", "--timeout", "0"],
+            vec!["--tools", "--reconnect-attempts", "9"],
+            vec!["--tools", "--restart-attempts", "9"],
+        ] {
+            let mut command = Command::new(get_binary_path());
+            command.arg("watch")
+                .args(["--server", "/bin/sh", "--server-arg=-c", "--server-arg"])
+                .arg("printf spawned > \"$1\"")
+                .args(["--server-arg=watch", "--server-arg"])
+                .arg(&marker)
+                .args(&arguments);
+            let output = run_with_deadline(command, Duration::from_secs(5)).unwrap();
+            assert!(!output.status.success());
+            assert!(!marker.exists(), "invalid watch options spawned a process");
+
+            let mut command = Command::new(get_binary_path());
+            command.arg("watch").arg("--http-url").arg(&endpoint).args(&arguments);
+            let output = run_with_deadline(command, Duration::from_secs(5)).unwrap();
+            assert!(!output.status.success());
+            assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+
+        let mut command = Command::new(get_binary_path());
+        command.arg("watch")
+            .args(["--tools", "--reconnect-attempts", "1", "--server", "/bin/sh",
+                "--server-arg=-c", "--server-arg"])
+            .arg("printf spawned > \"$1\"")
+            .args(["--server-arg=watch", "--server-arg"])
+            .arg(&marker);
+        let output = run_with_deadline(command, Duration::from_secs(5)).unwrap();
+        assert!(!output.status.success());
+        assert!(stderr_str(&output).contains("--http-url"));
+        assert!(!marker.exists(), "HTTP recovery must be refused before spawning stdio");
+
+        let mut command = Command::new(get_binary_path());
+        command.arg("watch").arg("--http-url").arg(&endpoint)
+            .args(["--tools", "--restart-attempts", "1"]);
+        let output = run_with_deadline(command, Duration::from_secs(5)).unwrap();
+        assert!(!output.status.success());
+        assert!(stderr_str(&output).contains("--server"));
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock,
+            "stdio supervision must be refused before contacting an HTTP endpoint");
+    }
+}
+
+
+#[cfg(not(unix))]
+#[test]
+fn core_watch_platform_refusal_happens_before_http_contact() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let output = run_cli(&["watch", "--http-url", &endpoint, "--tools", "--json"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(stderr_str(&output).contains("watch requires Unix"));
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
 }

@@ -47,6 +47,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "tasks")]
 use std::task::Poll;
 
+#[cfg(feature = "tasks")]
+#[test]
+fn task_retirement_admission_is_forwarded_by_all_facade_routes() {
+    fn forwarded<'a>(
+        admission: fastmcp_rust::FinalTaskRetirementAdmission<'a>,
+    ) -> fastmcp_rust::modern::FinalTaskRetirementAdmission<'a> {
+        let admission: fastmcp_rust::server::FinalTaskRetirementAdmission<'a> = admission;
+        admission
+    }
+
+    let _: for<'a> fn(
+        fastmcp_server::FinalTaskRetirementAdmission<'a>,
+    ) -> fastmcp_rust::modern::FinalTaskRetirementAdmission<'a> = forwarded;
+}
+
 fn test_ctx() -> McpContext {
     McpContext::new(Cx::for_testing(), 1)
 }
@@ -78,6 +93,352 @@ fn expect_text(content: &Content) -> &str {
             "Expected Text content"
         );
         ""
+    }
+}
+
+// MAC-01 / TOOL-02 / RES-02: wire names must never become dispatch locals.
+mod parameter_hygiene {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TOOL_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static ASYNC_TOOL_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[tool]
+    fn arguments(arguments: serde_json::Value, amount: u32) -> String {
+        TOOL_CALLS.fetch_add(1, Ordering::SeqCst);
+        format!("nested={};amount={amount}", arguments["amount"])
+    }
+
+    #[test]
+    fn tool_arguments_read_the_validated_top_level_fields() {
+        TOOL_CALLS.store(0, Ordering::SeqCst);
+        let request = test_ctx();
+        let wire = json!({"arguments": {"amount": 999}, "amount": 7});
+        let content = Arguments
+            .call(&request, wire.clone())
+            .expect("valid arguments");
+        assert_eq!(expect_text(&content[0]), "nested=999;amount=7");
+        assert_eq!(TOOL_CALLS.load(Ordering::SeqCst), 1);
+
+        // A valid nested value cannot rescue an invalid top-level argument.
+        let error = Arguments
+            .call(
+                &request,
+                json!({"arguments": {"amount": 7}, "amount": "bad"}),
+            )
+            .expect_err("the top-level amount remains the source of truth");
+        assert_eq!(error.code, fastmcp_rust::McpErrorCode::InvalidParams);
+        assert_eq!(TOOL_CALLS.load(Ordering::SeqCst), 1);
+
+        on_caller_runtime(async {
+            let connection = ModernConnection::new();
+            let server = Server::new("macro-tool-hygiene", "1.0")
+                .tool(Arguments)
+                .try_build()
+                .expect("the generated input schema registers");
+            let response = schema_bound_wire_call(&server, &connection, "arguments", wire).await;
+            let result = schema_bound_complete(response);
+            assert_eq!(result["content"][0]["text"], "nested=999;amount=7");
+        });
+        assert_eq!(TOOL_CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    #[tool(defaults(ctx = 2, optional = 3))]
+    async fn ctx(
+        request: &McpContext,
+        arguments: String,
+        ctx: u32,
+        optional: Option<u32>,
+        tail: Option<String>,
+    ) -> McpResult<String> {
+        request.checkpoint()?;
+        ASYNC_TOOL_CALLS.fetch_add(1, Ordering::SeqCst);
+        asupersync::runtime::yield_now().await;
+        Ok(format!("{arguments}:{ctx}:{optional:?}:{tail:?}"))
+    }
+
+    #[test]
+    fn async_tool_context_defaults_and_optional_arguments_keep_their_owners() {
+        ASYNC_TOOL_CALLS.store(0, Ordering::SeqCst);
+        for (wire, expected) in [
+            (json!({"arguments": "payload"}), "payload:2:Some(3):None"),
+            (
+                json!({"arguments": "payload", "ctx": 7, "optional": 8, "tail": "end"}),
+                "payload:7:Some(8):Some(\"end\")",
+            ),
+        ] {
+            let request = test_ctx();
+            let content = expect_outcome_ok(run_outcome(async move {
+                Ctx.call_async(&request, wire).await
+            }));
+            assert_eq!(expect_text(&content[0]), expected);
+        }
+        let request = test_ctx();
+        let outcome = run_outcome(async move {
+            Ctx.call_async(&request, json!({"arguments": "payload", "ctx": "bad"}))
+                .await
+        });
+        let Outcome::Err(error) = outcome else {
+            panic!("an invalid wire ctx must fail before the async handler");
+        };
+        assert_eq!(error.code, fastmcp_rust::McpErrorCode::InvalidParams);
+        assert_eq!(ASYNC_TOOL_CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    #[resource(uri = "hygiene://sync/{uri}/{uri_params}/{ctx}/{tail}")]
+    fn uri(
+        request: &McpContext,
+        uri: String,
+        uri_params: String,
+        ctx: u32,
+        tail: u32,
+    ) -> McpResult<String> {
+        request.checkpoint()?;
+        Ok(format!("{uri}:{uri_params}:{ctx}:{tail}"))
+    }
+
+    #[test]
+    fn resource_parameters_preserve_context_and_full_routed_uri() {
+        let request = test_ctx();
+        let full_uri = "hygiene://sync/page/slot/7/9";
+        let mut parameters = HashMap::from([
+            ("uri".to_owned(), "page".to_owned()),
+            ("uri_params".to_owned(), "slot".to_owned()),
+            ("ctx".to_owned(), "7".to_owned()),
+            ("tail".to_owned(), "9".to_owned()),
+        ]);
+        let contents = UriResource
+            .read_with_uri(&request, full_uri, &parameters)
+            .expect("all captures retain their wire values");
+        assert_eq!(contents[0].uri, full_uri);
+        assert_eq!(contents[0].text.as_deref(), Some("page:slot:7:9"));
+
+        parameters.insert("tail".to_owned(), "bad".to_owned());
+        let error = UriResource
+            .read_with_uri(&request, full_uri, &parameters)
+            .expect_err("invalid later captures cannot be hidden by uri_params");
+        assert_eq!(error.code, fastmcp_rust::McpErrorCode::InvalidParams);
+
+        on_caller_runtime(async {
+            let connection = ModernConnection::new();
+            let server = Server::new("macro-resource-hygiene", "1.0")
+                .resource(UriResource)
+                .try_build()
+                .expect("the resource template registers");
+            let request = JsonRpcRequest::new(
+                "resources/read",
+                Some(json!({
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": MODERN_PROTOCOL_VERSION,
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                    },
+                    "uri": full_uri,
+                })),
+                64_i64,
+            );
+            let response = server
+                .dispatch_stateless(&facade_final_inbound(&connection), &request)
+                .await
+                .expect("the resource read returns a wire response");
+            let result = schema_bound_complete(response);
+            assert_eq!(result["contents"][0]["uri"], full_uri);
+            assert_eq!(result["contents"][0]["text"], "page:slot:7:9");
+        });
+    }
+
+    #[resource(uri = "hygiene://async/{uri}{?uri_params,ctx,tail}")]
+    async fn uri_params(
+        request: &McpContext,
+        uri: String,
+        uri_params: Option<String>,
+        ctx: Option<u32>,
+        tail: Option<u32>,
+    ) -> McpResult<String> {
+        request.checkpoint()?;
+        asupersync::runtime::yield_now().await;
+        Ok(format!("{uri}:{uri_params:?}:{ctx:?}:{tail:?}"))
+    }
+
+    #[test]
+    fn async_resource_optional_parameters_preserve_full_routed_uri() {
+        for (full_uri, parameters, expected) in [
+            (
+                "hygiene://async/page",
+                HashMap::from([("uri".to_owned(), "page".to_owned())]),
+                "page:None:None:None",
+            ),
+            (
+                "hygiene://async/page?uri_params=slot&ctx=7&tail=9",
+                HashMap::from([
+                    ("uri".to_owned(), "page".to_owned()),
+                    ("uri_params".to_owned(), "slot".to_owned()),
+                    ("ctx".to_owned(), "7".to_owned()),
+                    ("tail".to_owned(), "9".to_owned()),
+                ]),
+                "page:Some(\"slot\"):Some(7):Some(9)",
+            ),
+        ] {
+            let request = test_ctx();
+            let contents = expect_outcome_ok(run_outcome(async move {
+                UriParamsResource
+                    .read_async_with_uri(&request, full_uri, &parameters)
+                    .await
+            }));
+            assert_eq!(contents[0].uri, full_uri);
+            assert_eq!(contents[0].text.as_deref(), Some(expected));
+        }
+    }
+
+    mod resumable {
+        use super::*;
+        use fastmcp_rust::MrtrCompletedInputs;
+        use fastmcp_rust::server::FinalMethodOutcome;
+
+        #[tool]
+        fn request_cx(
+            request: &McpContext,
+            resume_inputs: String,
+            ctx: Option<&MrtrCompletedInputs>,
+            value: u32,
+        ) -> fastmcp_rust::FinalToolOutcome {
+            request
+                .checkpoint()
+                .expect("the request context remains intact");
+            fastmcp_rust::FinalToolOutcome::Complete(final_tool_payload(&format!(
+                "{resume_inputs}:{value}:{}",
+                ctx.is_none()
+            )))
+        }
+
+        #[resource(uri = "hygiene://resume/{uri_params}/{tail}")]
+        async fn uri(
+            request: &McpContext,
+            uri_params: String,
+            ctx: Option<&MrtrCompletedInputs>,
+            tail: u32,
+        ) -> FinalMethodOutcome<FinalReadResourceResult> {
+            request
+                .checkpoint()
+                .expect("the request context remains intact");
+            asupersync::runtime::yield_now().await;
+            FinalMethodOutcome::Complete(final_resource_payload(&format!(
+                "{uri_params}:{tail}:{}",
+                ctx.is_none()
+            )))
+        }
+
+        #[prompt]
+        fn arguments(
+            request: &McpContext,
+            resume_inputs: String,
+            ctx: Option<&MrtrCompletedInputs>,
+            tail: u32,
+        ) -> FinalMethodOutcome<FinalGetPromptResult> {
+            request
+                .checkpoint()
+                .expect("the request context remains intact");
+            FinalMethodOutcome::Complete(final_prompt_payload(&format!(
+                "{resume_inputs}:{tail}:{}",
+                ctx.is_none()
+            )))
+        }
+
+        #[test]
+        fn mrtr_parameter_names_do_not_replace_dispatch_owners() {
+            for retry_hook in [false, true] {
+                expect_outcome_ok(run_outcome(async move {
+                    let request = test_ctx();
+                    let wire = json!({"resume_inputs": "tool", "value": 7});
+                    let tool = if retry_hook {
+                        RequestCx
+                            .call_final_outcome_async_resuming_in_request(
+                                &request,
+                                request.cx(),
+                                wire,
+                                None,
+                            )
+                            .await
+                    } else {
+                        RequestCx
+                            .call_final_outcome_async_in_request(&request, request.cx(), wire)
+                            .await
+                    };
+                    let FinalToolOutcome::Complete(tool) = expect_outcome_ok(tool) else {
+                        panic!("the tool returned a complete result");
+                    };
+                    let ContentBlock::Text { text, .. } = &tool.payload.content[0] else {
+                        panic!("the tool returned its argument text");
+                    };
+                    assert_eq!(text, "tool:7:true");
+
+                    let parameters = HashMap::from([
+                        ("uri_params".to_owned(), "resource".to_owned()),
+                        ("tail".to_owned(), "9".to_owned()),
+                    ]);
+                    let resource = if retry_hook {
+                        UriResource
+                            .read_final_outcome_async_with_uri_resuming_in_request(
+                                &request,
+                                request.cx(),
+                                "hygiene://resume/resource/9",
+                                &parameters,
+                                None,
+                            )
+                            .await
+                    } else {
+                        UriResource
+                            .read_final_outcome_async_with_uri_in_request(
+                                &request,
+                                request.cx(),
+                                "hygiene://resume/resource/9",
+                                &parameters,
+                            )
+                            .await
+                    };
+                    let FinalMethodOutcome::Complete(resource) = expect_outcome_ok(resource) else {
+                        panic!("the resource returned a complete result");
+                    };
+                    let EmbeddedResourceContents::Text { text, .. } =
+                        &resource.payload.contents[0]
+                    else {
+                        panic!("the resource returned its argument text");
+                    };
+                    assert_eq!(text, "resource:9:true");
+
+                    let parameters = HashMap::from([
+                        ("resume_inputs".to_owned(), "prompt".to_owned()),
+                        ("tail".to_owned(), "11".to_owned()),
+                    ]);
+                    let prompt = if retry_hook {
+                        ArgumentsPrompt
+                            .get_final_outcome_async_resuming_in_request(
+                                &request,
+                                request.cx(),
+                                parameters,
+                                None,
+                            )
+                            .await
+                    } else {
+                        ArgumentsPrompt
+                            .get_final_outcome_async_in_request(
+                                &request,
+                                request.cx(),
+                                parameters,
+                            )
+                            .await
+                    };
+                    let FinalMethodOutcome::Complete(prompt) = expect_outcome_ok(prompt) else {
+                        panic!("the prompt returned a complete result");
+                    };
+                    let ContentBlock::Text { text, .. } = &prompt.payload.messages[0].content else {
+                        panic!("the prompt returned its argument text");
+                    };
+                    assert_eq!(text, "prompt:11:true");
+                    Outcome::Ok(())
+                }));
+            }
+        }
     }
 }
 
@@ -3383,6 +3744,74 @@ fn prompt_with_context_schema_excludes_ctx() {
 
 // --- Async prompt ---
 
+#[derive(Debug)]
+enum PromptLayout {
+    Wide,
+    Narrow,
+}
+
+impl std::str::FromStr for PromptLayout {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "wide" => Ok(Self::Wide),
+            "narrow" => Ok(Self::Narrow),
+            _ => Err(()),
+        }
+    }
+}
+
+#[prompt(defaults(count = 3, page = 2))]
+fn typed_prompt_arguments(
+    context: &McpContext,
+    arguments: u16,
+    ctx: Option<bool>,
+    count: u8,
+    page: Option<u8>,
+    layout: Option<PromptLayout>,
+) -> Vec<PromptMessage> {
+    vec![PromptMessage {
+        role: Role::User,
+        content: Content::Text {
+            text: format!(
+                "{} {arguments} {ctx:?} {count} {page:?} {layout:?}",
+                context.request_id()
+            ),
+        },
+    }]
+}
+
+#[test]
+fn typed_prompt_arguments_parse_supplied_values_and_default_only_absent_values() {
+    let handler = TypedPromptArgumentsPrompt;
+    let ctx = test_ctx();
+    let arguments = handler.definition().arguments;
+    assert_eq!(arguments.len(), 5);
+    assert!(arguments[0].required);
+    assert!(arguments[1..].iter().all(|arg| !arg.required));
+    let mut wire = HashMap::from([("arguments".to_owned(), "42".to_owned())]);
+    let result = handler.get(&ctx, wire.clone()).unwrap();
+    assert_eq!(expect_text(&result[0].content), "1 42 None 3 Some(2) None");
+    for (name, value) in [("ctx", "true"), ("count", "5"), ("page", "7"), ("layout", "narrow")] {
+        wire.insert(name.to_owned(), value.to_owned());
+    }
+    let result = handler.get(&ctx, wire.clone()).unwrap();
+    assert_eq!(
+        expect_text(&result[0].content),
+        "1 42 Some(true) 5 Some(7) Some(Narrow)"
+    );
+    for name in ["arguments", "ctx", "count", "page", "layout"] {
+        let mut malformed = wire.clone();
+        malformed.insert(name.to_owned(), "private-invalid-input".to_owned());
+        let error = handler.get(&ctx, malformed).unwrap_err();
+        assert_eq!(error.code, fastmcp_rust::McpErrorCode::InvalidParams);
+        assert_eq!(error.message, format!("invalid prompt argument: {name}"));
+    }
+    let error = handler.get(&ctx, HashMap::new()).unwrap_err();
+    assert_eq!(error.code, fastmcp_rust::McpErrorCode::InvalidParams);
+}
+
 /// An async prompt.
 #[prompt]
 async fn async_prompt(text: String) -> Vec<PromptMessage> {
@@ -5946,7 +6375,7 @@ struct RepeatedConflictingFlattenedSchema {
     second: FlattenedSchemaFields,
 }
 
-#[derive(JsonSchema)]
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ClosedFlattenedSchemaFields {
     count: u8,
@@ -6119,7 +6548,67 @@ mod internally_tagged_newtypes {
         Start(CommandFields),
         #[serde(rename = "resume-job")]
         Resume(Box<CommandFields>),
+        Counters(BTreeMap<String, u8>),
+        Labels(BTreeMap<String, String>),
         Finished,
+    }
+
+    type TextKey = ::std::string::String;
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+    struct AliasedFlattenedKeys {
+        #[serde(flatten)]
+        values: HashMap<TextKey, bool>,
+    }
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+    #[serde(tag = "kind")]
+    enum GenericMapKeys<String: Ord + 'static> {
+        Generic(BTreeMap<String, bool>),
+        Qualified(HashMap<::std::string::String, bool>),
+        Aliased(BTreeMap<TextKey, bool>),
+    }
+
+    mod numeric_keys {
+        pub type String = u32;
+    }
+
+    #[derive(serde::Deserialize, JsonSchema)]
+    struct ShadowedFlattenedKeys {
+        #[serde(flatten)]
+        _values: BTreeMap<numeric_keys::String, bool>,
+    }
+
+    #[test]
+    fn json_schema_map_keys_follow_rust_type_identity_for_flatten_and_internal_tags() {
+        let flattened = fastmcp_rust::schema::admit_final_schema(
+            AliasedFlattenedKeys::try_json_schema().unwrap(),
+        )
+        .unwrap();
+        assert_round_trip::<AliasedFlattenedKeys>(&flattened, json!({"abc":true}));
+
+        let tagged = fastmcp_rust::schema::admit_final_schema(
+            GenericMapKeys::<TextKey>::try_json_schema().unwrap(),
+        )
+        .unwrap();
+        for variant in ["Generic", "Qualified", "Aliased"] {
+            assert_round_trip::<GenericMapKeys<TextKey>>(
+                &tagged,
+                json!({"kind":variant,"abc":true}),
+            );
+        }
+
+        for error in [
+            GenericMapKeys::<u32>::try_json_schema().unwrap_err(),
+            ShadowedFlattenedKeys::try_json_schema().unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("require String keys"), "{error}");
+        }
+        assert!(
+            serde_json::from_value::<GenericMapKeys<u32>>(json!({"kind":"Generic","abc":true}))
+                .is_err()
+        );
+        assert!(serde_json::from_value::<ShadowedFlattenedKeys>(json!({"abc":true})).is_err());
     }
 
     fn assert_round_trip<T>(schema: &fastmcp_rust::schema::AdmittedSchema, value: serde_json::Value)
@@ -6270,38 +6759,48 @@ mod internally_tagged_newtypes {
         Value(ConflictingFields),
     }
 
-    #[derive(JsonSchema)]
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
     #[serde(tag = "kind")]
-    enum ClosedCommand {
-        Value(ClosedFlattenedSchemaFields),
-    }
-
-    #[derive(JsonSchema)]
-    #[serde(tag = "kind")]
-    enum CatchAllCommand {
-        Value(FlattenedTypedMapEnvelope),
+    enum CommandData {
+        Strict(ClosedFlattenedSchemaFields),
+        Extensions(FlattenedTypedMapEnvelope),
+        Values(HashMap<String, Option<RecursiveSchemaNode>>),
     }
 
     #[test]
-    fn json_schema_internal_newtypes_refuse_collisions_closure_and_budget_exhaustion() {
-        for (result, message) in [
-            (
-                ConflictingCommand::try_json_schema(),
-                "conflicts with the serde tag key",
-            ),
-            (
-                ClosedCommand::try_json_schema(),
-                "deny_unknown_fields require an explicit schema",
-            ),
-            (
-                CatchAllCommand::try_json_schema(),
-                "resources, applicators, closure",
-            ),
+    fn json_schema_internal_newtype_extra_keys_obey_the_original_payload_policy() {
+        let schema = fastmcp_rust::schema::admit_final_schema(CommandData::try_json_schema().unwrap())
+            .unwrap();
+        let mut extensions = flattened_typed_map_payload();
+        extensions["kind"] = json!("Extensions");
+        for valid in [
+            json!({"kind":"Strict", "count":255}),
+            extensions.clone(),
+            json!({"kind":"Values"}),
+            json!({"kind":"Values", "x":null, "y":{"value":1,"children":[]}}),
         ] {
-            let error =
-                result.expect_err("unsupported payloads cannot publish a partial tagged schema");
-            assert!(error.to_string().contains(message), "{error}");
+            assert_round_trip::<CommandData>(&schema, valid);
         }
+        extensions["unclaimed"] = json!({"value":"bad","children":[]});
+        for invalid in [
+            json!({"kind":"Strict", "count":1, "other":true}),
+            json!({"kind":"Strict"}),
+            json!({"kind":"Strict", "count":256}),
+            extensions,
+            json!({"kind":"Values", "x":{"value":0,"children":[{}]}}),
+            json!({"kind":"Values", "x":false}),
+            json!({"x":null}),
+        ] {
+            assert!(schema.validate(&invalid).is_err(), "{invalid}");
+            assert!(serde_json::from_value::<CommandData>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn json_schema_internal_newtypes_refuse_collisions_and_budget_exhaustion() {
+        let error = ConflictingCommand::try_json_schema()
+            .expect_err("a payload field cannot overwrite the discriminator");
+        assert!(error.to_string().contains("conflicts with the serde tag key"), "{error}");
         for (limits, expected) in [
             (
                 SchemaGenerationLimits {
@@ -6342,6 +6841,35 @@ mod internally_tagged_newtypes {
         Ok(value)
     }
 
+    #[tool(output_schema = Command, error_mapper = command_error)]
+    async fn command_labels(ctx: &McpContext, collide: bool) -> McpResult<Command> {
+        ctx.checkpoint()?;
+        let name = if collide { "kind" } else { "label" };
+        Ok(Command::Labels(BTreeMap::from([(name.to_owned(), "finished".to_owned())])))
+    }
+
+    #[test]
+    fn tagged_tool_output_refuses_a_map_member_that_would_change_its_variant() {
+        on_caller_runtime(async {
+            let server = Server::new("tagged-map-output", "1.0")
+                .tool(CommandLabels)
+                .try_build()
+                .unwrap();
+            let connection = ModernConnection::new();
+            let valid = schema_bound_complete(
+                schema_bound_wire_call(&server, &connection, "command_labels", json!({"collide": false}))
+                    .await,
+            );
+            assert_schema_bound_success(&valid, &json!({"kind":"labels", "label":"finished"}));
+            let refused = schema_bound_wire_call(
+                &server, &connection, "command_labels", json!({"collide": true}),
+            )
+            .await;
+            assert!(refused.result.is_none(), "a different valid variant must never be published");
+            assert_eq!(refused.error.unwrap().code.as_i32(), Some(-32603));
+        });
+    }
+
     #[test]
     fn json_schema_internal_newtype_input_and_output_reach_registered_modern_dispatch() {
         on_caller_runtime(async {
@@ -6365,12 +6893,24 @@ mod internally_tagged_newtypes {
                 .await,
             );
             assert_schema_bound_success(&result, &expected);
-            for (property, value) in [
-                ("kind", json!("unknown")),
-                ("requestId", json!(false)),
-                ("attemptCount", json!(256)),
+            let counters = json!({"kind":"counters", "accepted":255});
+            let result = schema_bound_complete(
+                schema_bound_wire_call(
+                    &server,
+                    &connection,
+                    "echo_internal_newtype",
+                    json!({"value":counters.clone()}),
+                )
+                .await,
+            );
+            assert_schema_bound_success(&result, &counters);
+            for (base, property, value) in [
+                (&valid, "kind", json!("unknown")),
+                (&valid, "requestId", json!(false)),
+                (&valid, "attemptCount", json!(256)),
+                (&counters, "accepted", json!(256)),
             ] {
-                let mut invalid = valid.clone();
+                let mut invalid = (*base).clone();
                 invalid[property] = value;
                 let result = schema_bound_complete(
                     schema_bound_wire_call(
@@ -6385,7 +6925,7 @@ mod internally_tagged_newtypes {
                 assert_eq!(result["structuredContent"], json!({"kind":"finished"}));
                 assert_eq!(
                     COMMAND_TOOL_CALLS.load(std::sync::atomic::Ordering::SeqCst),
-                    before + 1,
+                    before + 2,
                     "invalid tagged payloads must not invoke the application handler"
                 );
             }
@@ -6561,6 +7101,396 @@ mod generic_builtin_schemas {
     }
 }
 
+mod missing_value_schema_presence {
+    use super::*;
+    use fastmcp_rust::schema::{
+        AdmittedSchema, JsonSchemaType, SchemaGenerationError, SchemaGenerationLimits,
+        SchemaGenerator, admit_final_schema,
+    };
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+    struct Envelope<T: JsonSchemaType> {
+        value: T,
+    }
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+    #[serde(transparent)]
+    struct Transparent<T: JsonSchemaType>(T);
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+    struct Newtype(Option<u8>);
+
+    type MaybeCount = Option<u8>;
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+    struct AliasFields {
+        alias: MaybeCount,
+        boxed: Box<MaybeCount>,
+        transparent: Transparent<MaybeCount>,
+        manual: Option<ConstChoice>,
+    }
+
+    fn schema_for<T: JsonSchemaType>() -> AdmittedSchema {
+        let mut generator = SchemaGenerator::new();
+        let root = generator.subschema_for::<T>();
+        admit_final_schema(generator.finish(root).unwrap()).unwrap()
+    }
+
+    fn assert_wire_case<T>(valid: serde_json::Value, invalid: serde_json::Value)
+    where
+        T: JsonSchemaType + serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let schema = schema_for::<T>();
+        schema.validate(&valid).unwrap();
+        let decoded: T = serde_json::from_value(valid).unwrap();
+        schema.validate(&serde_json::to_value(decoded).unwrap()).unwrap();
+        assert!(schema.validate(&invalid).is_err(), "{invalid}");
+        assert!(serde_json::from_value::<T>(invalid).is_err());
+    }
+
+    #[test]
+    fn json_schema_missing_generic_alias_and_transparent_fields_match_serde() {
+        assert_wire_case::<Envelope<MaybeCount>>(json!({}), json!({"value": 256}));
+        assert_wire_case::<Envelope<Box<MaybeCount>>>(json!({}), json!({"value": 256}));
+        assert_wire_case::<Envelope<std::borrow::Cow<'static, MaybeCount>>>(
+            json!({}),
+            json!({"value": 256}),
+        );
+        assert_wire_case::<Envelope<Transparent<MaybeCount>>>(
+            json!({}),
+            json!({"value": 256}),
+        );
+        assert_eq!(schema_for::<AliasFields>().schema()["required"], json!([]));
+        for (name, invalid) in [
+            ("alias", json!(256)),
+            ("boxed", json!(256)),
+            ("transparent", json!(256)),
+            ("manual", json!("Denied")),
+        ] {
+            let mut wrong = json!({});
+            wrong[name] = invalid;
+            assert_wire_case::<AliasFields>(json!({}), wrong);
+        }
+        assert_wire_case::<AliasFields>(
+            json!({"alias": 255, "boxed": null, "transparent": 0, "manual": "Allowed"}),
+            json!({"alias": null, "boxed": 256}),
+        );
+
+        // These pointer schemas do not require enabling Serde's optional rc
+        // feature merely to describe their wire representation.
+        for schema in [
+            schema_for::<Envelope<std::rc::Rc<MaybeCount>>>(),
+            schema_for::<Envelope<std::sync::Arc<MaybeCount>>>(),
+        ] {
+            schema.validate(&json!({})).unwrap();
+            schema.validate(&json!({"value": null})).unwrap();
+            assert!(schema.validate(&json!({"value": 256})).is_err());
+        }
+    }
+
+    mod named_like_pointer {
+        use super::*;
+
+        #[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
+        pub struct Box<T: JsonSchemaType>(pub T);
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
+    struct CustomBoxField {
+        value: named_like_pointer::Box<MaybeCount>,
+    }
+
+    #[test]
+    fn json_schema_custom_pointer_names_do_not_make_fields_optional() {
+        assert_wire_case::<Envelope<named_like_pointer::Box<MaybeCount>>>(
+            json!({"value": null}),
+            json!({}),
+        );
+        assert_wire_case::<CustomBoxField>(json!({"value": 255}), json!({}));
+        assert_wire_case::<CustomBoxField>(json!({"value": null}), json!({"value": 256}));
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
+    #[serde(transparent)]
+    struct BorrowedOptional(Option<u8>);
+
+    // Deliberately neither Clone nor JsonSchemaType: custom ToOwned may
+    // deserialize a required ordinary newtype even when the borrowed form
+    // accepts a missing field.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct RequiredOwned(BorrowedOptional);
+
+    impl std::borrow::ToOwned for BorrowedOptional {
+        type Owned = RequiredOwned;
+
+        fn to_owned(&self) -> Self::Owned {
+            RequiredOwned(BorrowedOptional(self.0))
+        }
+    }
+
+    impl std::borrow::Borrow<BorrowedOptional> for RequiredOwned {
+        fn borrow(&self) -> &BorrowedOptional {
+            &self.0
+        }
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
+    struct ConcreteCow {
+        value: std::borrow::Cow<'static, BorrowedOptional>,
+    }
+
+    #[test]
+    fn json_schema_cow_missing_fields_follow_the_owned_wire_type() {
+        assert_wire_case::<Envelope<std::borrow::Cow<'static, BorrowedOptional>>>(
+            json!({"value": null}),
+            json!({}),
+        );
+        assert_wire_case::<ConcreteCow>(json!({"value": 255}), json!({}));
+        assert_wire_case::<ConcreteCow>(json!({"value": null}), json!({"value": 256}));
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct TraitNull;
+
+    impl JsonSchemaType for TraitNull {
+        fn schema_body(_context: &mut SchemaGenerator) -> serde_json::Value {
+            json!({"type": "null"})
+        }
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct InherentNull;
+
+    impl InherentNull {
+        fn json_schema() -> serde_json::Value {
+            json!({"type": "null"})
+        }
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
+    struct InherentNullField {
+        value: InherentNull,
+    }
+
+    #[test]
+    fn json_schema_null_admission_never_substitutes_for_missing_value_semantics() {
+        assert_wire_case::<Envelope<u8>>(json!({"value": 0}), json!({}));
+        assert_wire_case::<Envelope<serde_json::Value>>(json!({"value": null}), json!({}));
+        assert_wire_case::<Envelope<()>>(json!({"value": null}), json!({}));
+        assert_wire_case::<Envelope<Newtype>>(json!({"value": null}), json!({}));
+        assert_wire_case::<Envelope<TraitNull>>(json!({"value": null}), json!({}));
+        assert_wire_case::<InherentNullField>(json!({"value": null}), json!({}));
+        assert_eq!(
+            schema_for::<InherentNullField>().schema()["required"],
+            json!(["value"]),
+        );
+    }
+
+    fn optional_count_schema() -> serde_json::Value {
+        json!({"type": ["integer", "null"], "minimum": 0, "maximum": 255})
+    }
+
+    fn decode_count<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<MaybeCount, D::Error> {
+        serde::Deserialize::deserialize(deserializer)
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
+    struct CustomDeserializer {
+        #[serde(deserialize_with = "decode_count")]
+        #[json_schema(schema = optional_count_schema())]
+        value: MaybeCount,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
+    struct DefaultedCustomDeserializer {
+        #[serde(default, deserialize_with = "decode_count")]
+        #[json_schema(schema = optional_count_schema())]
+        value: MaybeCount,
+    }
+
+    #[derive(Default, serde::Serialize, serde::Deserialize, JsonSchema)]
+    #[serde(default)]
+    struct ContainerDefaultedCustomDeserializer {
+        #[serde(deserialize_with = "decode_count")]
+        #[json_schema(schema = optional_count_schema())]
+        value: MaybeCount,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
+    struct SerializeOnly {
+        #[serde(serialize_with = "serde::Serialize::serialize")]
+        #[json_schema(schema = optional_count_schema())]
+        value: MaybeCount,
+    }
+
+    #[test]
+    fn json_schema_missing_aliases_preserve_converter_and_default_precedence() {
+        assert_wire_case::<CustomDeserializer>(json!({"value": null}), json!({}));
+        assert_wire_case::<CustomDeserializer>(json!({"value": 255}), json!({"value": 256}));
+        assert_wire_case::<DefaultedCustomDeserializer>(json!({}), json!({"value": 256}));
+        assert_wire_case::<ContainerDefaultedCustomDeserializer>(
+            json!({}),
+            json!({"value": 256}),
+        );
+        assert_wire_case::<SerializeOnly>(json!({}), json!({"value": 256}));
+    }
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+    #[serde(tag = "kind", content = "payload")]
+    enum Adjacent<T: JsonSchemaType> {
+        Value(T),
+        Unit,
+    }
+
+    #[test]
+    fn json_schema_adjacent_content_uses_actual_generic_payload_presence() {
+        assert_wire_case::<Adjacent<MaybeCount>>(
+            json!({"kind": "Value"}),
+            json!({"kind": "Value", "payload": 256}),
+        );
+        assert_wire_case::<Adjacent<Box<MaybeCount>>>(
+            json!({"kind": "Value"}),
+            json!({"kind": "Value", "payload": 256}),
+        );
+        assert_wire_case::<Adjacent<Transparent<MaybeCount>>>(
+            json!({"kind": "Value"}),
+            json!({"kind": "Value", "payload": 256}),
+        );
+        assert_wire_case::<Adjacent<u8>>(
+            json!({"kind": "Value", "payload": 0}),
+            json!({"kind": "Value"}),
+        );
+        assert_wire_case::<Adjacent<serde_json::Value>>(
+            json!({"kind": "Value", "payload": null}),
+            json!({"kind": "Value"}),
+        );
+        assert_wire_case::<Adjacent<Newtype>>(
+            json!({"kind": "Value", "payload": null}),
+            json!({"kind": "Value"}),
+        );
+    }
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+    enum Choice {
+        Allowed,
+    }
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+    struct ShadowedNames<String: JsonSchemaType, Value: JsonSchemaType, Vec: JsonSchemaType> {
+        first: Option<String>,
+        repeated: Option<String>,
+        other: Option<Value>,
+        nested: Option<Option<Vec>>,
+    }
+
+    #[test]
+    fn json_schema_nullable_shadowed_generics_keep_enum_and_reference_constraints() {
+        type Subject = ShadowedNames<Choice, Choice, Choice>;
+        assert!(schema_for::<Subject>().schema()["$defs"].is_object());
+        let valid = json!({"first": null, "repeated": null, "other": null, "nested": null});
+        for field in ["first", "repeated", "other", "nested"] {
+            let mut invalid = valid.clone();
+            invalid[field] = json!("Denied");
+            assert_wire_case::<Subject>(valid.clone(), invalid);
+        }
+        assert_wire_case::<Subject>(
+            json!({"first": "Allowed", "repeated": "Allowed", "other": "Allowed", "nested": "Allowed"}),
+            json!({"repeated": 0}),
+        );
+        assert_wire_case::<Subject>(json!({}), json!({"nested": false}));
+    }
+
+    #[derive(JsonSchema)]
+    #[serde(transparent)]
+    struct RecursiveTransparent(Box<Self>);
+
+    #[test]
+    fn json_schema_missing_value_wrapper_analysis_obeys_generation_depth_limit() {
+        let mut generator = SchemaGenerator::new();
+        assert!(!generator.accepts_missing_for::<RecursiveTransparent>());
+        assert_eq!(
+            generator.finish(json!({})).unwrap_err(),
+            SchemaGenerationError::DepthLimit,
+        );
+
+        let mut limited = SchemaGenerator::with_limits(SchemaGenerationLimits {
+            max_depth: 2,
+            ..SchemaGenerationLimits::default()
+        });
+        assert!(!limited.accepts_missing_for::<Box<Box<MaybeCount>>>());
+        assert_eq!(
+            limited.finish(json!({})).unwrap_err(),
+            SchemaGenerationError::DepthLimit,
+        );
+
+        let mut fresh = SchemaGenerator::new();
+        assert!(fresh.accepts_missing_for::<MaybeCount>());
+        fresh.finish(json!({})).unwrap();
+    }
+
+    type Request = Envelope<MaybeCount>;
+    static TOOL_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[tool]
+    fn echo_missing_generic(request: Request) -> McpResult<String> {
+        TOOL_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        serde_json::to_string(&request).map_err(McpError::from)
+    }
+
+    #[test]
+    fn json_schema_missing_generic_fields_reach_registered_modern_tool() {
+        on_caller_runtime(async {
+            let server = Server::new("missing-generic-field", "1.0.0")
+                .tool(EchoMissingGeneric)
+                .try_build()
+                .unwrap();
+            let connection = ModernConnection::new();
+            let before = TOOL_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+            let result = schema_bound_complete(
+                schema_bound_wire_call(
+                    &server,
+                    &connection,
+                    "echo_missing_generic",
+                    json!({"request": {}}),
+                )
+                .await,
+            );
+            assert_ne!(result["isError"], json!(true));
+            let actual: serde_json::Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(actual, json!({"value": null}));
+            assert_eq!(
+                TOOL_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+                before + 1,
+            );
+            for invalid in [
+                json!({"request": {"value": 256}}),
+                json!({"request": {"value": "bad"}}),
+                json!({}),
+            ] {
+                let response = schema_bound_wire_call(
+                    &server,
+                    &connection,
+                    "echo_missing_generic",
+                    invalid,
+                )
+                .await;
+                assert!(
+                    response.error.is_some()
+                        || response.result.as_ref().is_some_and(|result| result["isError"] == json!(true)),
+                );
+                assert_eq!(
+                    TOOL_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+                    before + 1,
+                    "invalid inputs must not enter the application handler",
+                );
+            }
+        });
+    }
+}
+
 mod alias_schema_providers {
     use super::*;
     use fastmcp_rust::schema::{JsonSchemaType, SchemaGenerator, admit_final_schema};
@@ -6724,6 +7654,240 @@ mod alias_schema_providers {
                 "invalid alias or trait-only payloads cannot invoke the handler",
             );
         }
+    }
+}
+
+// Qualified domain names are never evidence of a standard Rust wire shape.
+mod qualified_schema_types {
+    use super::*;
+    use fastmcp_rust::schema::{JsonSchemaType, admit_final_schema};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    mod domain {
+        use fastmcp_rust::JsonSchema;
+
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+        pub enum String {
+            Allowed,
+        }
+
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        pub struct Value {
+            pub count: u8,
+            pub next: ::std::option::Option<::std::boxed::Box<Self>>,
+        }
+
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        pub struct Vec<T: fastmcp_rust::schema::JsonSchemaType> {
+            pub item: T,
+        }
+
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        pub struct Option<T: fastmcp_rust::schema::JsonSchemaType> {
+            pub item: T,
+        }
+
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+        pub struct Box {
+            pub code: u8,
+        }
+
+        // Inherent-only providers also remain usable inside standard containers.
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        pub struct HashMap(pub bool);
+
+        impl HashMap {
+            pub fn json_schema() -> serde_json::Value {
+                serde_json::json!({"type": "boolean"})
+            }
+        }
+    }
+
+    trait Payload {
+        type Value: JsonSchemaType;
+    }
+    struct Associated;
+    impl Payload for Associated {
+        type Value = domain::Value;
+    }
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct Arguments {
+        choice: domain::String,
+        recursive: domain::Value,
+        vector: domain::Vec<u8>,
+        required: domain::Option<u8>,
+        nullable: ::std::prelude::rust_2024::Option<domain::String>,
+        nullable_value: ::core::prelude::v1::Option<domain::Value>,
+        manual: domain::HashMap,
+        manual_items: ::std::prelude::v1::Vec<domain::HashMap>,
+        associated: <Associated as Payload>::Value,
+    }
+
+    fn valid_arguments() -> serde_json::Value {
+        json!({
+            "choice": "Allowed",
+            "recursive": {"count": 1, "next": {"count": 2, "next": null}},
+            "vector": {"item": 255},
+            "required": {"item": 7},
+            "nullable": null,
+            "nullable_value": null,
+            "manual": true,
+            "manual_items": [true, false],
+            "associated": {"count": 3, "next": null},
+        })
+    }
+
+    #[test]
+    fn qualified_builtin_names_keep_actual_schema_presence_and_recursive_constraints() {
+        let schema = admit_final_schema(Arguments::try_json_schema().unwrap()).unwrap();
+        let valid = valid_arguments();
+        schema.validate(&valid).unwrap();
+        let decoded: Arguments = serde_json::from_value(valid.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), valid);
+
+        let mut present = valid.clone();
+        present["nullable"] = json!("Allowed");
+        present["nullable_value"] = json!({"count": 255, "next": null});
+        schema.validate(&present).unwrap();
+        serde_json::from_value::<Arguments>(present).unwrap();
+
+        let mut omitted = valid.clone();
+        omitted.as_object_mut().unwrap().remove("nullable");
+        omitted.as_object_mut().unwrap().remove("nullable_value");
+        schema.validate(&omitted).unwrap();
+        serde_json::from_value::<Arguments>(omitted).unwrap();
+
+        for (path, wrong) in [
+            ("/choice", json!("Denied")),
+            ("/recursive/next/count", json!(256)),
+            ("/vector", json!([255])),
+            ("/vector/item", json!(256)),
+            ("/required", json!(7)),
+            ("/nullable", json!("Denied")),
+            ("/nullable_value", json!("not an object")),
+            ("/manual", json!({})),
+            ("/manual_items/0", json!(1)),
+            ("/associated/count", json!(256)),
+        ] {
+            let mut invalid = valid.clone();
+            *invalid.pointer_mut(path).unwrap() = wrong;
+            assert!(schema.validate(&invalid).is_err(), "{path}: {invalid}");
+            assert!(serde_json::from_value::<Arguments>(invalid).is_err(), "{path}");
+        }
+        let mut missing = valid;
+        missing.as_object_mut().unwrap().remove("required");
+        assert!(schema.validate(&missing).is_err());
+        assert!(serde_json::from_value::<Arguments>(missing).is_err());
+    }
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
+    struct Flattened {
+        name: ::std::string::String,
+        #[serde(flatten)]
+        fields: domain::Box,
+    }
+
+    #[test]
+    fn qualified_container_named_objects_use_their_actual_flattened_fields() {
+        let schema = admit_final_schema(Flattened::try_json_schema().unwrap()).unwrap();
+        let valid = json!({"name": "request", "code": 255});
+        schema.validate(&valid).unwrap();
+        let decoded: Flattened = serde_json::from_value(valid.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), valid);
+        for invalid in [
+            json!({"name": "request"}),
+            json!({"name": "request", "code": 256}),
+        ] {
+            assert!(schema.validate(&invalid).is_err());
+            assert!(serde_json::from_value::<Flattened>(invalid).is_err());
+        }
+    }
+
+    static TOOL_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[tool]
+    fn echo_qualified_schema_types(
+        choice: domain::String,
+        required: domain::Option<u8>,
+        manual: ::std::vec::Vec<domain::HashMap>,
+        nullable: ::std::prelude::rust_2024::Option<domain::String>,
+    ) -> McpResult<::std::string::String> {
+        TOOL_CALLS.fetch_add(1, Ordering::SeqCst);
+        serde_json::to_string(&json!({
+            "choice": choice,
+            "required": required,
+            "manual": manual,
+            "nullable": nullable,
+        }))
+        .map_err(McpError::from)
+    }
+
+    #[test]
+    fn qualified_option_tool_parameters_remain_required_on_public_dispatch() {
+        let handler = EchoQualifiedSchemaTypes;
+        let schema = admit_final_schema(handler.definition().input_schema).unwrap();
+        let valid = json!({
+            "choice": "Allowed", "required": {"item": 255},
+            "manual": [true, false], "nullable": null,
+        });
+        schema.validate(&valid).unwrap();
+        let before = TOOL_CALLS.load(Ordering::SeqCst);
+        let mut without_optional = valid.clone();
+        without_optional.as_object_mut().unwrap().remove("nullable");
+        schema.validate(&without_optional).unwrap();
+        let result = handler.call(&test_ctx(), without_optional).unwrap();
+        let actual: serde_json::Value = serde_json::from_str(expect_text(&result[0])).unwrap();
+        assert_eq!(actual, valid);
+
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove("required");
+        let mut wrong_choice = valid.clone();
+        wrong_choice["choice"] = json!("Denied");
+        let mut wrong_option = valid.clone();
+        wrong_option["required"] = json!(255);
+        for invalid in [missing, wrong_choice, wrong_option] {
+            assert!(schema.validate(&invalid).is_err());
+            assert!(handler.call(&test_ctx(), invalid).is_err());
+            assert_eq!(TOOL_CALLS.load(Ordering::SeqCst), before + 1);
+        }
+
+        on_caller_runtime(async {
+            let connection = ModernConnection::new();
+            let server = Server::new("qualified-schema-types", "1.0")
+                .tool(EchoQualifiedSchemaTypes)
+                .try_build()
+                .expect("the real domain schema registers");
+            let result = schema_bound_complete(
+                schema_bound_wire_call(
+                    &server,
+                    &connection,
+                    "echo_qualified_schema_types",
+                    valid.clone(),
+                )
+                .await,
+            );
+            let actual: serde_json::Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(actual, valid);
+            let mut invalid = valid;
+            invalid.as_object_mut().unwrap().remove("required");
+            let result = schema_bound_complete(
+                schema_bound_wire_call(
+                    &server,
+                    &connection,
+                    "echo_qualified_schema_types",
+                    invalid,
+                )
+                .await,
+            );
+            assert_eq!(result["isError"], true);
+        });
+        assert_eq!(TOOL_CALLS.load(Ordering::SeqCst), before + 2);
     }
 }
 

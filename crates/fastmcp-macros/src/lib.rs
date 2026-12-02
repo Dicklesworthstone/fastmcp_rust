@@ -298,21 +298,117 @@ fn invalid_mrtr_resume_parameter_error(ty: &Type) -> syn::Error {
     syn::Error::new_spanned(ty, "MRTR resume input must be Option<&MrtrCompletedInputs>")
 }
 
-/// Checks if a type is `Option<T>`.
+/// Recognizes the paths for which the macro owns a built-in schema shape.
+///
+/// Qualified application types resolve through their actual schema provider:
+/// `domain::Value` is not arbitrary JSON, and `domain::Option<T>` need not
+/// share the standard option's representation or missing-field behavior.
+/// Bare names retain the conventional prelude/import spelling. Other qualified
+/// paths, including aliases, use context-aware provider dispatch.
+fn is_builtin_schema_path(path: &syn::TypePath) -> bool {
+    if path.qself.is_some() {
+        return false;
+    }
+    let segments = &path.path.segments;
+    let Some(last) = segments.last() else {
+        return false;
+    };
+    if segments.len() == 1 {
+        return true;
+    }
+    if segments
+        .iter()
+        .take(segments.len() - 1)
+        .any(|part| !part.arguments.is_none())
+    {
+        return false;
+    }
+    let namespace = segments
+        .iter()
+        .take(segments.len() - 1)
+        .map(|part| part.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::");
+    if matches!(
+        namespace.as_str(),
+        "std::prelude::v1"
+            | "std::prelude::rust_2015"
+            | "std::prelude::rust_2018"
+            | "std::prelude::rust_2021"
+            | "std::prelude::rust_2024"
+    ) {
+        return matches!(
+            last.ident.to_string().as_str(),
+            "Option" | "String" | "Vec" | "Box"
+        );
+    }
+    if matches!(
+        namespace.as_str(),
+        "core::prelude::v1"
+            | "core::prelude::rust_2015"
+            | "core::prelude::rust_2018"
+            | "core::prelude::rust_2021"
+            | "core::prelude::rust_2024"
+    ) {
+        return last.ident == "Option";
+    }
+    match last.ident.to_string().as_str() {
+        "str" | "char" | "bool" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8"
+        | "u16" | "u32" | "u64" | "u128" | "usize" | "f32" | "f64" => {
+            matches!(namespace.as_str(), "std::primitive" | "core::primitive")
+        }
+        "String" => matches!(namespace.as_str(), "std::string" | "alloc::string"),
+        "Option" => matches!(namespace.as_str(), "std::option" | "core::option"),
+        "Vec" => matches!(namespace.as_str(), "std::vec" | "alloc::vec"),
+        "Box" => matches!(namespace.as_str(), "std::boxed" | "alloc::boxed"),
+        "Rc" => matches!(namespace.as_str(), "std::rc" | "alloc::rc"),
+        "Arc" => matches!(namespace.as_str(), "std::sync" | "alloc::sync"),
+        "Cow" => matches!(namespace.as_str(), "std::borrow" | "alloc::borrow"),
+        "HashMap" => matches!(
+            namespace.as_str(),
+            "std::collections" | "std::collections::hash_map"
+        ),
+        "HashSet" => matches!(
+            namespace.as_str(),
+            "std::collections" | "std::collections::hash_set"
+        ),
+        "BTreeMap" => matches!(
+            namespace.as_str(),
+            "std::collections"
+                | "alloc::collections"
+                | "std::collections::btree_map"
+                | "alloc::collections::btree_map"
+        ),
+        "BTreeSet" => matches!(
+            namespace.as_str(),
+            "std::collections"
+                | "alloc::collections"
+                | "std::collections::btree_set"
+                | "alloc::collections::btree_set"
+        ),
+        "Value" => matches!(namespace.as_str(), "serde_json" | "serde_json::value"),
+        _ => false,
+    }
+}
+
+/// Checks if a type uses the standard `Option<T>` spelling.
 fn is_option_type(ty: &Type) -> bool {
     if let Type::Path(type_path) = ty {
-        return type_path
-            .path
-            .segments
-            .last()
-            .is_some_and(|s| s.ident == "Option");
+        return is_builtin_schema_path(type_path)
+            && type_path
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "Option");
     }
     false
 }
 
 /// Returns the inner type if `ty` is `Option<T>`.
 fn option_inner_type(ty: &Type) -> Option<&Type> {
-    if let Type::Path(type_path) = ty {
+    if let Type::Path(type_path) = ty
+        && is_builtin_schema_path(type_path)
+    {
         if let Some(segment) = type_path.path.segments.last() {
             if segment.ident == "Option" {
                 if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
@@ -329,11 +425,12 @@ fn option_inner_type(ty: &Type) -> Option<&Type> {
 /// Returns true if the type is `String`.
 fn is_string_type(ty: &Type) -> bool {
     if let Type::Path(type_path) = ty {
-        return type_path
-            .path
-            .segments
-            .last()
-            .is_some_and(|s| s.ident == "String");
+        return is_builtin_schema_path(type_path)
+            && type_path
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "String");
     }
     false
 }
@@ -941,6 +1038,11 @@ fn generate_result_conversion(output: &syn::ReturnType) -> TokenStream2 {
 /// surface. Final results retain the JSON value's exact root shape, including
 /// an explicit null, and mirror the same value in their text content.
 fn generate_schema_bound_content(value: TokenStream2, final_result: bool) -> TokenStream2 {
+    let encode = if final_result {
+        quote! { fastmcp_protocol::schema::serialize_tool_output }
+    } else {
+        quote! { fastmcp_protocol::schema::encode_tool_output }
+    };
     let content = if final_result {
         quote! {
             Ok(fastmcp_protocol::CompleteResult::new(
@@ -955,12 +1057,12 @@ fn generate_schema_bound_content(value: TokenStream2, final_result: bool) -> Tok
     } else {
         quote! {
             Ok(vec![fastmcp_protocol::Content::Text {
-                text: result_value.to_string(),
+                text: result_value,
             }])
         }
     };
     quote! {
-        let result_value = serde_json::to_value(&(#value)).map_err(|error| {
+        let result_value = #encode(&(#value)).map_err(|error| {
             fastmcp_core::McpError::internal_error(format!(
                 "failed to serialize schema-bound tool result: {error}",
             ))
@@ -1263,9 +1365,9 @@ fn generate_tool_execution_methods(
         #final_outcome_request_method
     };
     let sync_invocation = if expects_context {
-        quote! { #fn_name(ctx, #(#param_names),*) }
+        quote! { super::#fn_name(ctx, #(#param_names),*) }
     } else {
-        quote! { #fn_name(#(#param_names),*) }
+        quote! { super::#fn_name(#(#param_names),*) }
     };
 
     if !is_async {
@@ -1350,9 +1452,9 @@ fn generate_tool_execution_methods(
     }
 
     let async_invocation = if expects_context {
-        quote! { #fn_name(ctx, #(#param_names),*).await }
+        quote! { super::#fn_name(ctx, #(#param_names),*).await }
     } else {
-        quote! { #fn_name(#(#param_names),*).await }
+        quote! { super::#fn_name(#(#param_names),*).await }
     };
 
     let final_method = if let Some(conversion) = final_result_conversion {
@@ -1539,14 +1641,14 @@ fn generate_tool_mrtr_resume_method(
     final_outcome_conversion: &TokenStream2,
 ) -> TokenStream2 {
     let sync_invocation = if expects_context {
-        quote! { #fn_name(ctx, #(#param_names),*) }
+        quote! { super::#fn_name(ctx, #(#param_names),*) }
     } else {
-        quote! { #fn_name(#(#param_names),*) }
+        quote! { super::#fn_name(#(#param_names),*) }
     };
     let async_invocation = if expects_context {
-        quote! { #fn_name(ctx, #(#param_names),*).await }
+        quote! { super::#fn_name(ctx, #(#param_names),*).await }
     } else {
-        quote! { #fn_name(#(#param_names),*).await }
+        quote! { super::#fn_name(#(#param_names),*).await }
     };
     let invocation = if is_async {
         quote! {
@@ -2064,9 +2166,9 @@ fn generate_prompt_execution_methods(
         }
     };
     let sync_invocation = if expects_context {
-        quote! { #fn_name(ctx, #(#param_names),*) }
+        quote! { super::#fn_name(ctx, #(#param_names),*) }
     } else {
-        quote! { #fn_name(#(#param_names),*) }
+        quote! { super::#fn_name(#(#param_names),*) }
     };
 
     if !is_async {
@@ -2116,9 +2218,9 @@ fn generate_prompt_execution_methods(
     }
 
     let async_invocation = if expects_context {
-        quote! { #fn_name(ctx, #(#param_names),*).await }
+        quote! { super::#fn_name(ctx, #(#param_names),*).await }
     } else {
-        quote! { #fn_name(#(#param_names),*).await }
+        quote! { super::#fn_name(#(#param_names),*).await }
     };
 
     let final_method = final_result_conversion.map_or_else(TokenStream2::new, |conversion| {
@@ -2292,14 +2394,14 @@ fn generate_prompt_mrtr_outcome_methods(
     conversion: &TokenStream2,
 ) -> TokenStream2 {
     let sync_invocation = if expects_context {
-        quote! { #fn_name(ctx, #(#param_names),*) }
+        quote! { super::#fn_name(ctx, #(#param_names),*) }
     } else {
-        quote! { #fn_name(#(#param_names),*) }
+        quote! { super::#fn_name(#(#param_names),*) }
     };
     let async_invocation = if expects_context {
-        quote! { #fn_name(ctx, #(#param_names),*).await }
+        quote! { super::#fn_name(ctx, #(#param_names),*).await }
     } else {
-        quote! { #fn_name(#(#param_names),*).await }
+        quote! { super::#fn_name(#(#param_names),*).await }
     };
     let initial_invocation = if is_async {
         quote! {
@@ -2644,7 +2746,7 @@ fn generate_resource_final_outcome_method(
         quote! {
             let result: fastmcp_core::McpResult<fastmcp_server::FinalMethodOutcome<fastmcp_protocol::FinalReadResourceResult>> = async move {
                 #(#param_extractions)*
-                let result = #fn_name(#call_args).await;
+                let result = super::#fn_name(#call_args).await;
                 #conversion
             }.await;
         }
@@ -2652,7 +2754,7 @@ fn generate_resource_final_outcome_method(
         quote! {
             let result: fastmcp_core::McpResult<fastmcp_server::FinalMethodOutcome<fastmcp_protocol::FinalReadResourceResult>> = (|| {
                 #(#param_extractions)*
-                let result = #fn_name(#call_args);
+                let result = super::#fn_name(#call_args);
                 #conversion
             })();
         }
@@ -2807,7 +2909,7 @@ fn generate_resource_execution_methods(
                     fastmcp_protocol::CompleteResult<fastmcp_protocol::FinalReadResourceResult>,
                 > {
                     #(#param_extractions)*
-                    let result = #fn_name(#call_args);
+                    let result = super::#fn_name(#call_args);
                     #conversion
                 }
             }
@@ -2838,7 +2940,7 @@ fn generate_resource_execution_methods(
                     uri_params: &std::collections::HashMap<String, String>,
                 ) -> fastmcp_core::McpResult<Vec<fastmcp_protocol::ResourceContent>> {
                     #(#param_extractions)*
-                    let result = #fn_name(#call_args);
+                    let result = super::#fn_name(#call_args);
                     #result_conversion
                 }
 
@@ -2887,7 +2989,7 @@ fn generate_resource_execution_methods(
                         fastmcp_protocol::CompleteResult<fastmcp_protocol::FinalReadResourceResult>,
                     > = async move {
                         #(#param_extractions)*
-                        let result = #fn_name(#call_args).await;
+                        let result = super::#fn_name(#call_args).await;
                         #conversion
                     }.await;
 
@@ -2949,7 +3051,7 @@ fn generate_resource_execution_methods(
                         Vec<fastmcp_protocol::ResourceContent>,
                     > = async move {
                         #(#param_extractions)*
-                        let result = #fn_name(#call_args).await;
+                        let result = super::#fn_name(#call_args).await;
                         #result_conversion
                     }.await;
 
@@ -3819,7 +3921,18 @@ mod async_handler_expansion_tests {
 /// `type`: their remaining constraints apply solely to non-null instances.
 /// Custom schemas can contain `enum`, `const`, or combinators that still reject
 /// null even when `type` admits it, or when `type` is absent altogether.
-fn uses_compact_nullable_schema(ty: &Type) -> bool {
+fn uses_compact_nullable_schema(ty: &Type, generic_params: &[Ident]) -> bool {
+    let Type::Path(type_path) = ty else {
+        return false;
+    };
+    if !is_builtin_schema_path(type_path) {
+        return false;
+    }
+    if let Type::Path(type_path) = ty
+        && is_schema_generic_param(type_path, generic_params)
+    {
+        return false;
+    }
     let Some(segment) = type_last_segment(ty) else {
         return false;
     };
@@ -3827,7 +3940,8 @@ fn uses_compact_nullable_schema(ty: &Type) -> bool {
         "String" | "str" | "char" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8"
         | "u16" | "u32" | "u64" | "u128" | "usize" | "f32" | "f64" | "bool" | "Vec" | "HashSet"
         | "BTreeSet" | "HashMap" | "BTreeMap" | "Value" => true,
-        "Option" => option_inner_type(ty).is_some_and(uses_compact_nullable_schema),
+        "Option" => option_inner_type(ty)
+            .is_some_and(|inner| uses_compact_nullable_schema(inner, generic_params)),
         _ => false,
     }
 }
@@ -3843,6 +3957,51 @@ fn is_schema_generic_param(type_path: &syn::TypePath, generic_params: &[Ident]) 
         && type_path.path.segments.len() == 1
         && type_path.path.segments[0].arguments.is_none()
         && generic_params.contains(&type_path.path.segments[0].ident)
+}
+
+/// Resolves actual missing-field behavior without probing a JSON schema.
+///
+/// Known Option syntax remains independent of the payload's provider: an
+/// inherent-only custom payload need not implement JsonSchemaType. Generic
+/// parameters and aliases use bounded trait dispatch, with a conservative
+/// fallback for handwritten providers that expose only json_schema().
+fn type_accepts_missing(ty: &Type, generic_params: &[Ident]) -> TokenStream2 {
+    match ty {
+        Type::Paren(paren) => return type_accepts_missing(&paren.elem, generic_params),
+        Type::Group(group) => return type_accepts_missing(&group.elem, generic_params),
+        Type::Reference(reference) => return type_accepts_missing(&reference.elem, generic_params),
+        // Autoref dispatch also covers generic parameters: explicit field
+        // schema overrides may intentionally omit a JsonSchemaType bound.
+        // Those providers must remain usable and conservatively required.
+        Type::Path(type_path) if is_schema_generic_param(type_path, generic_params) => {}
+        Type::Path(_) => {
+            if option_inner_type(ty).is_some() {
+                return quote! { true };
+            }
+            // Resolve wrappers by their actual implementation. A custom type
+            // named Box/Rc/Arc need not share std's missing-field behavior,
+            // and Cow must account for its owned deserialization form.
+        }
+        _ => return quote! { false },
+    }
+    quote! {{
+        use fastmcp_protocol::schema::DispatchSchema as _;
+        (&fastmcp_protocol::schema::SchemaTypeDispatch::<#ty>::new())
+            .accepts_missing(__fastmcp_schema_context)
+    }}
+}
+
+/// Resolves a custom or aliased type without guessing from its last identifier.
+fn custom_type_to_json_schema(ty: &Type) -> TokenStream2 {
+    quote! {{
+        use fastmcp_protocol::schema::DispatchSchema as _;
+        #[allow(unused_imports)]
+        use fastmcp_protocol::schema::SchemaTypeFallback as _;
+        (&fastmcp_protocol::schema::SchemaTypeDispatch::<#ty>::new()).schema(
+            __fastmcp_schema_context,
+            || <#ty>::json_schema(),
+        )
+    }}
 }
 
 /// Generates a JSON schema type for a Rust type.
@@ -3922,6 +4081,10 @@ fn type_to_json_schema(ty: &Type, generic_params: &[Ident]) -> TokenStream2 {
         };
     }
 
+    if !is_builtin_schema_path(type_path) {
+        return custom_type_to_json_schema(ty);
+    }
+
     let segment = type_path.path.segments.last().unwrap();
     let type_name = segment.ident.to_string();
 
@@ -3970,7 +4133,7 @@ fn type_to_json_schema(ty: &Type, generic_params: &[Ident]) -> TokenStream2 {
             if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
                 if let Some(syn::GenericArgument::Type(inner_ty)) = args.args.first() {
                     let inner_schema = type_to_json_schema(inner_ty, generic_params);
-                    if !uses_compact_nullable_schema(inner_ty) {
+                    if !uses_compact_nullable_schema(inner_ty, generic_params) {
                         return quote! {{
                             let mut inner_schema = #inner_schema;
                             // A dialect belongs to its schema resource. A
@@ -4080,16 +4243,7 @@ fn type_to_json_schema(ty: &Type, generic_params: &[Ident]) -> TokenStream2 {
             // repeated or recursive occurrence can use one local definition.
             // Autoref dispatch retains manually authored inherent providers:
             // those types need not implement the generated context hook.
-            quote! {{
-                use fastmcp_protocol::schema::DispatchSchema as _;
-                // Inherent providers take precedence and do not need this import.
-                #[allow(unused_imports)]
-                use fastmcp_protocol::schema::SchemaTypeFallback as _;
-                (&fastmcp_protocol::schema::SchemaTypeDispatch::<#ty>::new()).schema(
-                    __fastmcp_schema_context,
-                    || <#ty>::json_schema(),
-                )
-            }}
+            custom_type_to_json_schema(ty)
         }
     }
 }
@@ -4111,7 +4265,7 @@ fn generate_resource_mrtr_outcome_methods(
             let result: fastmcp_core::McpResult<fastmcp_server::FinalMethodOutcome<fastmcp_protocol::FinalReadResourceResult>> = async move {
                 #(#param_extractions)*
                 let #resume_name: #resume_type = None;
-                let result = #fn_name(#call_args).await;
+                let result = super::#fn_name(#call_args).await;
                 #conversion
             }.await;
         }
@@ -4120,7 +4274,7 @@ fn generate_resource_mrtr_outcome_methods(
             let result: fastmcp_core::McpResult<fastmcp_server::FinalMethodOutcome<fastmcp_protocol::FinalReadResourceResult>> = (|| {
                 #(#param_extractions)*
                 let #resume_name: #resume_type = None;
-                let result = #fn_name(#call_args);
+                let result = super::#fn_name(#call_args);
                 #conversion
             })();
         }
@@ -4130,7 +4284,7 @@ fn generate_resource_mrtr_outcome_methods(
             let result: fastmcp_core::McpResult<fastmcp_server::FinalMethodOutcome<fastmcp_protocol::FinalReadResourceResult>> = async move {
                 #(#param_extractions)*
                 let #resume_name: #resume_type = resume_inputs;
-                let result = #fn_name(#call_args).await;
+                let result = super::#fn_name(#call_args).await;
                 #conversion
             }.await;
         }
@@ -4139,7 +4293,7 @@ fn generate_resource_mrtr_outcome_methods(
             let result: fastmcp_core::McpResult<fastmcp_server::FinalMethodOutcome<fastmcp_protocol::FinalReadResourceResult>> = (|| {
                 #(#param_extractions)*
                 let #resume_name: #resume_type = resume_inputs;
-                let result = #fn_name(#call_args);
+                let result = super::#fn_name(#call_args);
                 #conversion
             })();
         }
@@ -5033,7 +5187,7 @@ mod schema_bound_tool_expansion_tests {
         ));
         let conversion = generate_tool_result_conversion(&return_type, true).to_string();
         assert!(
-            conversion.contains("serde_json :: to_value"),
+            conversion.contains("schema :: encode_tool_output"),
             "{conversion}"
         );
         assert!(conversion.contains("result ?"), "{conversion}");
@@ -5453,7 +5607,8 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // Parse parameters (skip first if it's &McpContext)
     let mut params: Vec<(&Ident, &Type, Option<String>, Option<Lit>)> = Vec::new();
-    let mut call_param_names: Vec<&Ident> = Vec::new();
+    let mut call_param_names: Vec<Ident> = Vec::new();
+    let mrtr_binding = format_ident!("__fastmcp_tool_resume_inputs", span = Span::mixed_site());
     let mut mrtr_resume_param: Option<(&Ident, &Type)> = None;
     let mut required_params: Vec<String> = Vec::new();
     let mut expects_context = false;
@@ -5485,7 +5640,7 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
                 }
                 let param_name = &pat_ident.ident;
                 mrtr_resume_param = Some((param_name, pat_type.ty.as_ref()));
-                call_param_names.push(param_name);
+                call_param_names.push(mrtr_binding.clone());
                 continue;
             }
             if contains_mrtr_completed_inputs(pat_type.ty.as_ref()) {
@@ -5507,8 +5662,12 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
                     required_params.push(param_name.to_string());
                 }
 
+                call_param_names.push(format_ident!(
+                    "__fastmcp_tool_arg_{}",
+                    params.len(),
+                    span = Span::mixed_site()
+                ));
                 params.push((param_name, param_type, param_doc, param_default));
-                call_param_names.push(param_name);
             }
         }
     }
@@ -5521,10 +5680,12 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
         &serde_json,
     );
 
-    // Generate parameter extraction code
+    // Keep wire names separate from generated locals: names such as
+    // `arguments` and `ctx` must not replace the source map or request context.
     let mut param_extractions: Vec<TokenStream2> = Vec::new();
-    for (name, ty, _, default_lit) in &params {
+    for (index, (name, ty, _, default_lit)) in params.iter().enumerate() {
         let name_str = name.to_string();
+        let binding = format_ident!("__fastmcp_tool_arg_{index}", span = Span::mixed_site());
         let is_optional = is_option_type(ty);
 
         if is_optional {
@@ -5534,7 +5695,7 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
                     Err(e) => return e.to_compile_error().into(),
                 };
                 param_extractions.push(quote! {
-                    let #name: #ty = match arguments.get(#name_str) {
+                    let #binding: #ty = match arguments.get(#name_str) {
                         // Explicit JSON null on an Option parameter is the
                         // wire spelling of "omitted": fall through to the
                         // default exactly as if the field were absent.
@@ -5548,7 +5709,7 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
                 });
             } else {
                 param_extractions.push(quote! {
-                    let #name: #ty = match arguments.get(#name_str) {
+                    let #binding: #ty = match arguments.get(#name_str) {
                         // Explicit JSON null on an Option parameter is the
                         // wire spelling of "omitted" (Python parity): both
                         // deserialize to None.
@@ -5567,7 +5728,7 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
                 Err(e) => return e.to_compile_error().into(),
             };
             param_extractions.push(quote! {
-                let #name: #ty = match arguments.get(#name_str) {
+                let #binding: #ty = match arguments.get(#name_str) {
                     Some(v) => serde_json::from_value(v.clone())
                         .map_err(|e| fastmcp_core::McpError::invalid_params(e.to_string()))?,
                     None => #default_expr,
@@ -5575,7 +5736,7 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
             });
         } else {
             param_extractions.push(quote! {
-                let #name: #ty = arguments.get(#name_str)
+                let #binding: #ty = arguments.get(#name_str)
                     .ok_or_else(|| fastmcp_core::McpError::invalid_params(
                         format!("missing required parameter: {}", #name_str)
                     ))
@@ -5586,14 +5747,14 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 
     let mrtr_param_extractions = param_extractions.clone();
-    if let Some((name, ty)) = mrtr_resume_param {
+    if let Some((_, ty)) = mrtr_resume_param {
         param_extractions.push(quote! {
-            let #name: #ty = None;
+            let #mrtr_binding: #ty = None;
         });
     }
 
     // Generate parameter names for function call
-    let param_names = call_param_names;
+    let param_names: Vec<&Ident> = call_param_names.iter().collect();
 
     // Check if function is async
     let is_async = input_fn.sig.asyncness.is_some();
@@ -5645,13 +5806,13 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
         final_outcome_conversion.as_ref(),
     );
     let mrtr_resume_method = match (mrtr_resume_param, final_outcome_conversion.as_ref()) {
-        (Some((name, ty)), Some(conversion)) => generate_tool_mrtr_resume_method(
+        (Some((_, ty)), Some(conversion)) => generate_tool_mrtr_resume_method(
             is_async,
             expects_context,
             fn_name,
             &param_names,
             &mrtr_param_extractions,
-            name,
+            &mrtr_binding,
             ty,
             conversion,
         ),
@@ -5938,7 +6099,8 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // Parse parameters (skip first if it's &McpContext)
     let mut params: Vec<(&Ident, &Type)> = Vec::new();
-    let mut call_param_names: Vec<&Ident> = Vec::new();
+    let mut call_param_names: Vec<Ident> = Vec::new();
+    let mrtr_binding = format_ident!("__fastmcp_resource_resume_inputs", span = Span::mixed_site());
     let mut mrtr_resume_param: Option<(&Ident, &Type)> = None;
     let mut expects_context = false;
 
@@ -5968,7 +6130,7 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
                 }
                 let param_name = &pat_ident.ident;
                 mrtr_resume_param = Some((param_name, pat_type.ty.as_ref()));
-                call_param_names.push(param_name);
+                call_param_names.push(mrtr_binding.clone());
                 continue;
             }
             if contains_mrtr_completed_inputs(pat_type.ty.as_ref()) {
@@ -5980,8 +6142,12 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
             if let Pat::Ident(pat_ident) = pat_type.pat.as_ref() {
                 let param_name = &pat_ident.ident;
                 let param_type = pat_type.ty.as_ref();
+                call_param_names.push(format_ident!(
+                    "__fastmcp_resource_arg_{}",
+                    params.len(),
+                    span = Span::mixed_site()
+                ));
                 params.push((param_name, param_type));
-                call_param_names.push(param_name);
             }
         }
     }
@@ -6017,16 +6183,20 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let mut param_extractions: Vec<TokenStream2> = params
         .iter()
-        .map(|(name, ty)| {
+        .enumerate()
+        .map(|(index, (name, ty))| {
             let name_str = name.to_string();
+            // A template variable named `uri` must not replace the full routed
+            // URI used by result conversion; `uri_params` and `ctx` are owners.
+            let binding = format_ident!("__fastmcp_resource_arg_{index}", span = Span::mixed_site());
             if let Some(inner_ty) = option_inner_type(ty) {
                 if is_string_type(inner_ty) {
                     quote! {
-                        let #name: #ty = uri_params.get(#name_str).cloned();
+                        let #binding: #ty = uri_params.get(#name_str).cloned();
                     }
                 } else {
                     quote! {
-                        let #name: #ty = match uri_params.get(#name_str) {
+                        let #binding: #ty = match uri_params.get(#name_str) {
                             Some(value) => Some(value.parse().map_err(|_| {
                                 fastmcp_core::McpError::invalid_params(
                                     format!("invalid uri parameter: {}", #name_str)
@@ -6038,7 +6208,7 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
                 }
             } else if is_string_type(ty) {
                 quote! {
-                    let #name: #ty = uri_params
+                    let #binding: #ty = uri_params
                         .get(#name_str)
                         .ok_or_else(|| fastmcp_core::McpError::invalid_params(
                             format!("missing uri parameter: {}", #name_str)
@@ -6047,7 +6217,7 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
                 }
             } else {
                 quote! {
-                    let #name: #ty = uri_params
+                    let #binding: #ty = uri_params
                         .get(#name_str)
                         .ok_or_else(|| fastmcp_core::McpError::invalid_params(
                             format!("missing uri parameter: {}", #name_str)
@@ -6062,9 +6232,9 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
         .collect();
 
     let mrtr_param_extractions = param_extractions.clone();
-    if let Some((name, ty)) = mrtr_resume_param {
+    if let Some((_, ty)) = mrtr_resume_param {
         param_extractions.push(quote! {
-            let #name: #ty = None;
+            let #mrtr_binding: #ty = None;
         });
     }
 
@@ -6130,12 +6300,12 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
             && final_outcome_conversion.is_none(),
     );
     let mrtr_outcome_methods = match (mrtr_resume_param, final_outcome_conversion.as_ref()) {
-        (Some((name, ty)), Some(conversion)) => generate_resource_mrtr_outcome_methods(
+        (Some((_, ty)), Some(conversion)) => generate_resource_mrtr_outcome_methods(
             is_async,
             fn_name,
             &call_args,
             &mrtr_param_extractions,
-            name,
+            &mrtr_binding,
             ty,
             conversion,
         ),
@@ -6306,8 +6476,10 @@ impl Parse for PromptAttrs {
 ///
 /// # Argument Defaults
 ///
-/// Prompt handlers take a `HashMap<String, String>` of arguments. For feature
-/// parity with Python FastMCP, `#[prompt]` supports defaults via `defaults(...)`:
+/// MCP sends prompt arguments as strings. Handler parameters can receive the
+/// string directly or parse it through `FromStr`, including inside `Option<T>`.
+/// Missing arguments can receive a typed default through `defaults(...)`.
+/// A supplied value that fails to parse produces an invalid-params error.
 ///
 /// ```ignore
 /// #[prompt(defaults(greeting = "Hi"))]
@@ -6447,6 +6619,7 @@ pub fn prompt(attr: TokenStream, item: TokenStream) -> TokenStream {
     // Generate parameter extraction for the get method
     let mut param_extractions: Vec<TokenStream2> = Vec::new();
     let mut param_names: Vec<Ident> = Vec::new();
+    let mrtr_binding = format_ident!("__fastmcp_prompt_resume_inputs", span = Span::mixed_site());
 
     for (i, arg) in input_fn.sig.inputs.iter().enumerate() {
         if let FnArg::Typed(pat_type) = arg {
@@ -6456,10 +6629,10 @@ pub fn prompt(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
 
             if is_mrtr_completed_inputs_option_ref(pat_type.ty.as_ref()) {
-                let Pat::Ident(pat_ident) = pat_type.pat.as_ref() else {
+                let Pat::Ident(_) = pat_type.pat.as_ref() else {
                     unreachable!("the first prompt parameter pass validated the pattern")
                 };
-                param_names.push(pat_ident.ident.clone());
+                param_names.push(mrtr_binding.clone());
                 continue;
             }
 
@@ -6467,62 +6640,50 @@ pub fn prompt(attr: TokenStream, item: TokenStream) -> TokenStream {
                 let param_name = &pat_ident.ident;
                 let param_name_str = param_name.to_string();
                 let param_ty = pat_type.ty.as_ref();
-                let is_optional = is_option_type(param_ty);
+                let inner_ty = option_inner_type(param_ty);
                 let default_lit = attrs.defaults.get(&param_name_str).cloned();
 
-                param_names.push(param_name.clone());
-
-                if is_optional {
-                    if let Some(default_lit) = default_lit {
-                        let default_expr = match default_lit_expr_for_type(&default_lit, param_ty) {
-                            Ok(v) => v,
-                            Err(e) => return e.to_compile_error().into(),
-                        };
-                        // Optional parameters with defaults: use default if missing
-                        param_extractions.push(quote! {
-                            let #param_name: #param_ty = match arguments.get(#param_name_str) {
-                                Some(v) => Some(v.clone()),
-                                None => #default_expr,
-                            };
-                        });
-                    } else {
-                        // Optional parameters: return None if not provided
-                        param_extractions.push(quote! {
-                            let #param_name: #param_ty = arguments.get(#param_name_str).cloned();
-                        });
-                    }
+                let ty = inner_ty.unwrap_or(param_ty);
+                let parsed = quote! {
+                    value.parse::<#ty>().map_err(|_| fastmcp_core::McpError::invalid_params(
+                        format!("invalid prompt argument: {}", #param_name_str)
+                    ))?
+                };
+                let supplied = if inner_ty.is_some() {
+                    quote! { Some(#parsed) }
                 } else {
-                    if let Some(default_lit) = default_lit {
-                        let default_expr = match default_lit_expr_for_type(&default_lit, param_ty) {
-                            Ok(v) => v,
-                            Err(e) => return e.to_compile_error().into(),
-                        };
-                        // Required-typed parameters with defaults: use default if missing.
-                        param_extractions.push(quote! {
-                            let #param_name: #param_ty = match arguments.get(#param_name_str) {
-                                Some(v) => v.clone(),
-                                None => #default_expr,
-                            };
-                        });
-                    } else {
-                        // Required parameters: return an error if missing
-                        param_extractions.push(quote! {
-                            let #param_name: #param_ty = arguments.get(#param_name_str)
-                                .cloned()
-                                .ok_or_else(|| fastmcp_core::McpError::invalid_params(
-                                    format!("missing required argument: {}", #param_name_str)
-                                ))?;
-                        });
-                    }
-                }
+                    parsed
+                };
+                let missing = match default_lit {
+                    Some(lit) => match default_lit_expr_for_type(&lit, param_ty) {
+                        Ok(default) => default,
+                        Err(error) => return error.to_compile_error().into(),
+                    },
+                    None if inner_ty.is_some() => quote! { None },
+                    None => quote! {
+                        return Err(fastmcp_core::McpError::invalid_params(
+                            format!("missing required argument: {}", #param_name_str)
+                        ))
+                    },
+                };
+                // Keep wire names such as "arguments" and "ctx" from shadowing
+                // the map or the request context while binding later parameters.
+                let binding = format_ident!("__fastmcp_prompt_arg_{i}", span = Span::mixed_site());
+                param_extractions.push(quote! {
+                    let #binding: #param_ty = match arguments.get(#param_name_str) {
+                        Some(value) => #supplied,
+                        None => #missing,
+                    };
+                });
+                param_names.push(binding);
             }
         }
     }
 
     let mrtr_param_extractions = param_extractions.clone();
-    if let Some((name, ty)) = mrtr_resume_param {
+    if let Some((_, ty)) = mrtr_resume_param {
         param_extractions.push(quote! {
-            let #name: #ty = None;
+            let #mrtr_binding: #ty = None;
         });
     }
 
@@ -6558,13 +6719,13 @@ pub fn prompt(attr: TokenStream, item: TokenStream) -> TokenStream {
         is_async && mrtr_resume_param.is_none(),
     );
     let mrtr_outcome_methods = match (mrtr_resume_param, final_outcome_conversion.as_ref()) {
-        (Some((name, ty)), Some(conversion)) => generate_prompt_mrtr_outcome_methods(
+        (Some((_, ty)), Some(conversion)) => generate_prompt_mrtr_outcome_methods(
             is_async,
             expects_context,
             fn_name,
             &param_names,
             &mrtr_param_extractions,
-            name,
+            &mrtr_binding,
             ty,
             conversion,
         ),
@@ -6698,11 +6859,13 @@ pub fn prompt(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// or skips that disagree require an explicit `json_schema()` implementation.
 /// Enum schemas follow Serde's external, internal (`tag`), adjacent (`tag` and
 /// `content`), and `untagged` representations. Internal tagging supports named
-/// and unit variants, plus newtypes containing a derived named-object payload.
-/// Internal newtypes preserve their payload's references and reject discriminator
-/// collisions, closed objects, root resource/applicator boundaries, and catch-all
-/// maps. Other internal newtype payloads require adjacent tagging or an explicit
-/// schema. Adjacent tagging supports every payload form. Untagged
+/// and unit variants, plus newtypes containing a derived named object or a
+/// String-keyed map. Key aliases and generic instantiations resolve to their
+/// actual Rust type. Closed object payloads retain their unknown-field policy.
+/// Map and catch-all payloads validate every additional member using the map's
+/// value schema. The discriminator is reserved. Root resources, applicators,
+/// and unsupported payload shapes require an explicit schema or adjacent
+/// tagging. Adjacent tagging supports every payload form. Untagged
 /// enums and trailing `#[serde(untagged)]` variants use `anyOf` so overlapping
 /// alternatives remain valid. Enum aliases, catch-all variants, flattened
 /// fields, and container/variant wire conversions require an explicit schema
@@ -6725,6 +6888,13 @@ pub fn prompt(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// fields or internally tagged newtype payloads, and are not accepted on
 /// containers or variants. Object and boolean overrides use the same bounded
 /// schema validation and resource/reference admission as handwritten providers.
+///
+/// Named-field presence follows the actual schema type through generic
+/// parameters, aliases, and transparent wrappers. Accepting JSON null alone
+/// never makes a field optional. Custom field deserializers still require a
+/// default to permit omission. Transparent wrappers with custom converters
+/// conservatively remain required unless their enclosing field has a default.
+/// Conditional generic/alias skips retain the explicit-default requirement.
 ///
 /// Recursive and repeated derived types share bounded local `$defs` in each
 /// generated document. `Box`, `Rc`, `Arc`, and `Cow` retain their payload's
@@ -6829,6 +6999,35 @@ pub fn derive_json_schema(input: TokenStream) -> TokenStream {
         Err(error) => return error.to_compile_error().into(),
     };
 
+    let accepts_missing_impl = if let syn::Data::Struct(data) = &input.data
+        && serde_attrs.transparent
+    {
+        let payload = match transparent_schema_payload(data) {
+            Ok(payload) => payload,
+            Err(error) => return error.to_compile_error().into(),
+        };
+        let attrs = match SchemaSerdeAttrs::parse_with_directional_skips(&payload.attrs, true) {
+            Ok(attrs) => attrs,
+            Err(error) => return error.to_compile_error().into(),
+        };
+        // A custom converter can choose any Deserializer entry point. Its
+        // missing-input behavior cannot be inferred from the output schema.
+        let accepts_missing = if attrs.custom_deserializer {
+            quote! { false }
+        } else {
+            type_accepts_missing(&payload.ty, &generic_params)
+        };
+        quote! {
+            fn accepts_missing(
+                __fastmcp_schema_context: &mut fastmcp_protocol::schema::SchemaGenerator,
+            ) -> bool {
+                #accepts_missing
+            }
+        }
+    } else {
+        quote! {}
+    };
+
     let flatten_marker = if let syn::Data::Struct(data) = &input.data
         && matches!(data.fields, syn::Fields::Named(_))
         && !serde_attrs.transparent
@@ -6869,6 +7068,8 @@ pub fn derive_json_schema(input: TokenStream) -> TokenStream {
                 ) -> serde_json::Value {
                     #schema_impl
                 }
+
+                #accepts_missing_impl
             }
 
             #flatten_marker
@@ -7321,11 +7522,7 @@ fn generate_struct_schema(
     generate_fields_schema(&data.fields, type_desc_tokens, serde_attrs, generic_params)
 }
 
-fn generate_transparent_struct_schema(
-    data: &syn::DataStruct,
-    type_desc_tokens: &TokenStream2,
-    generic_params: &[Ident],
-) -> syn::Result<TokenStream2> {
+fn transparent_schema_payload(data: &syn::DataStruct) -> syn::Result<&syn::Field> {
     let mut serialized = None;
     let mut deserialized = None;
     for (index, field) in data.fields.iter().enumerate() {
@@ -7392,6 +7589,15 @@ fn generate_transparent_struct_schema(
             "JsonSchema serde(transparent) requires the same payload in both wire directions; implement json_schema() explicitly",
         ));
     }
+    Ok(payload)
+}
+
+fn generate_transparent_struct_schema(
+    data: &syn::DataStruct,
+    type_desc_tokens: &TokenStream2,
+    generic_params: &[Ident],
+) -> syn::Result<TokenStream2> {
+    let payload = transparent_schema_payload(data)?;
     let payload_schema = field_to_json_schema(payload, generic_params)?;
     Ok(quote! {
         {
@@ -7424,7 +7630,7 @@ fn schema_field_name(
 
 enum SchemaFlattenType<'a> {
     Object(&'a Type),
-    MapValue(&'a Type),
+    Map { key: &'a Type, value: &'a Type },
 }
 
 /// The catch-all profile is deliberately syntactic: a named alias is an object
@@ -7441,6 +7647,9 @@ fn schema_flatten_type(ty: &Type) -> syn::Result<SchemaFlattenType<'_>> {
             "serde(flatten) requires a derived named object or a String-keyed map",
         ));
     };
+    if !is_builtin_schema_path(path) {
+        return Ok(SchemaFlattenType::Object(ty));
+    }
     let segment = path.path.segments.last().expect("nonempty type path");
     match segment.ident.to_string().as_str() {
         "Box" | "Rc" | "Arc" | "Cow" => {
@@ -7467,13 +7676,8 @@ fn schema_flatten_type(ty: &Type) -> syn::Result<SchemaFlattenType<'_>> {
                     syn::GenericArgument::Type(inner) => Some(inner),
                     _ => None,
                 });
-                if let (Some(Type::Path(key)), Some(value)) = (types.next(), types.next())
-                    && key.qself.is_none()
-                    && key.path.segments.last().is_some_and(|part| {
-                        part.ident == "String" && matches!(part.arguments, syn::PathArguments::None)
-                    })
-                {
-                    return Ok(SchemaFlattenType::MapValue(value));
+                if let (Some(key), Some(value)) = (types.next(), types.next()) {
+                    return Ok(SchemaFlattenType::Map { key, value });
                 }
             }
             Err(syn::Error::new_spanned(
@@ -7545,11 +7749,13 @@ fn generate_fields_schema(
                         SchemaFlattenType::Object(ty) => flattened_fields.push(quote! {
                             object.flatten::<#ty>(__fastmcp_schema_context);
                         }),
-                        SchemaFlattenType::MapValue(ty) => {
+                        SchemaFlattenType::Map { key, value } => {
                             catch_all_seen = true;
-                            let schema = type_to_json_schema(ty, generic_params);
+                            let schema = type_to_json_schema(value, generic_params);
                             flattened_fields.push(quote! {
-                                let value_schema = #schema;
+                                let value_schema = __fastmcp_schema_context.string_map_value_schema::<#key>(
+                                    |__fastmcp_schema_context| #schema,
+                                );
                                 object.catch_all(__fastmcp_schema_context, value_schema);
                             });
                         }
@@ -7565,10 +7771,14 @@ fn generate_fields_schema(
 
                 // Generate schema for this field's type
                 let field_type = &field.ty;
-                let is_optional = (is_option_type(field_type) && !field_attrs.custom_deserializer)
-                    || field_attrs.default
-                    || serde_attrs.default;
-                if field_attrs.skip_serializing_if && !is_optional {
+                let statically_optional =
+                    (is_option_type(field_type) && !field_attrs.custom_deserializer)
+                        || field_attrs.default
+                        || serde_attrs.default;
+                // Keep the existing compile-time boundary for arbitrary skip
+                // predicates: generic/aliased conditional skips still need an
+                // explicit default or an authored schema.
+                if field_attrs.skip_serializing_if && !statically_optional {
                     return Err(syn::Error::new_spanned(
                         field,
                         "JsonSchema cannot represent skip_serializing_if on a required field; add a matching serde default or implement json_schema() explicitly",
@@ -7596,16 +7806,20 @@ fn generate_fields_schema(
                 property_entries.push(quote! {
                     (#schema_name.to_string(), #property_value)
                 });
-                let required = !is_optional;
+                let required = if field_attrs.default || serde_attrs.default {
+                    quote! { false }
+                } else if field_attrs.custom_deserializer {
+                    quote! { true }
+                } else {
+                    let accepts_missing = type_accepts_missing(field_type, generic_params);
+                    quote! { !(#accepts_missing) }
+                };
                 composed_properties.push(quote! {
                     let property_schema = #property_value;
-                    object.property(__fastmcp_schema_context, #schema_name, property_schema, #required);
+                    let required = #required;
+                    object.property(__fastmcp_schema_context, #schema_name, property_schema, required);
                 });
-
-                // Add to required if not optional
-                if !is_optional {
-                    required_fields.push(schema_name);
-                }
+                required_fields.push(quote! { (#schema_name, #required) });
             }
 
             if !flattened_fields.is_empty() {
@@ -7626,11 +7840,16 @@ fn generate_fields_schema(
             let deny_unknown_fields = serde_attrs.deny_unknown_fields;
             quote! {
                 {
-                    let properties: std::collections::BTreeMap<String, serde_json::Value> = vec![
+                    let properties: std::collections::BTreeMap<std::string::String, serde_json::Value> = vec![
                         #(#property_entries),*
                     ].into_iter().collect();
 
-                    let required: Vec<String> = vec![#(#required_fields.to_string()),*];
+                    let required: std::vec::Vec<(&str, bool)> = vec![#(#required_fields),*];
+                    let required: std::vec::Vec<std::string::String> = required
+                        .into_iter()
+                        .filter(|(_, required)| *required)
+                        .map(|(name, _)| name.to_string())
+                        .collect();
 
                     let mut schema = serde_json::json!({
                         "type": "object",
@@ -7692,7 +7911,7 @@ fn generate_fields_schema(
                 let num_items = item_schemas.len();
                 quote! {
                     {
-                        let items: Vec<serde_json::Value> = vec![#(#item_schemas),*];
+                        let items: std::vec::Vec<serde_json::Value> = vec![#(#item_schemas),*];
                         serde_json::json!({
                             "type": "array",
                             "prefixItems": items,
@@ -7905,7 +8124,7 @@ fn generate_enum_schema(
         };
         quote! {
             {
-                let variants: Vec<serde_json::Value> = vec![#(#variant_schemas),*];
+                let variants: std::vec::Vec<serde_json::Value> = vec![#(#variant_schemas),*];
                 let mut schema = serde_json::json!({
                     #combination: variants
                 });
@@ -7958,20 +8177,28 @@ fn generate_enum_variant_schema(
                         "internally tagged newtype payloads cannot be skipped, defaulted, or conditionally omitted; implement json_schema() explicitly",
                     ));
                 }
-                let payload = match schema_flatten_type(&field.ty) {
-                    Ok(SchemaFlattenType::Object(payload)) => payload,
-                    Ok(SchemaFlattenType::MapValue(_)) | Err(_) => {
-                        return Err(syn::Error::new_spanned(
-                            field,
-                            "internally tagged newtype schemas require a derived named-object payload; use adjacent tagging or implement json_schema() explicitly",
-                        ));
+                match schema_flatten_type(&field.ty) {
+                    Ok(SchemaFlattenType::Object(payload)) => Ok(quote! {
+                        fastmcp_protocol::schema::FlattenedObjectSchema::internally_tagged::<#payload>(
+                            __fastmcp_schema_context, #tag, #name,
+                        )
+                    }),
+                    Ok(SchemaFlattenType::Map { key, value }) => {
+                        let schema = type_to_json_schema(value, generic_params);
+                        Ok(quote! {{
+                            let value_schema = __fastmcp_schema_context.string_map_value_schema::<#key>(
+                                |__fastmcp_schema_context| #schema,
+                            );
+                            fastmcp_protocol::schema::FlattenedObjectSchema::internally_tagged_map(
+                                __fastmcp_schema_context, #tag, #name, value_schema,
+                            )
+                        }})
                     }
-                };
-                Ok(quote! {
-                    fastmcp_protocol::schema::FlattenedObjectSchema::internally_tagged::<#payload>(
-                        __fastmcp_schema_context, #tag, #name,
-                    )
-                })
+                    Err(_) => Err(syn::Error::new_spanned(
+                        field,
+                        "internally tagged newtype schemas require a derived named-object payload or a String-keyed map; use adjacent tagging or implement json_schema() explicitly",
+                    )),
+                }
             }
             syn::Fields::Unnamed(_) => Err(syn::Error::new_spanned(
                 variant,
@@ -8044,24 +8271,31 @@ fn generate_enum_variant_schema(
             }
         }
         SchemaEnumRepresentation::Adjacent { tag, content } => {
-            let content_optional = matches!(fields, syn::Fields::Unit)
-                || matches!(fields, syn::Fields::Unnamed(fields)
-                    if fields.unnamed.len() == 1 && is_option_type(&fields.unnamed[0].ty));
-            let required = if content_optional {
-                vec![tag]
-            } else {
-                vec![tag, content]
+            // Serde uses missing_field on an adjacent newtype's actual
+            // payload, including aliases and transparent wrappers. Field
+            // converters apply only when the content member is present.
+            let content_optional = match fields {
+                syn::Fields::Unit => quote! { true },
+                syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
+                    type_accepts_missing(&fields.unnamed[0].ty, generic_params)
+                }
+                _ => quote! { false },
             };
             let deny_unknown_fields = payload_attrs.deny_unknown_fields;
             Ok(quote! {
                 {
+                    let required = if #content_optional {
+                        vec![#tag]
+                    } else {
+                        vec![#tag, #content]
+                    };
                     let mut schema = serde_json::json!({
                         "type": "object",
                         "properties": {
                             #tag: { "type": "string", "const": #name },
                             #content: (#payload)
                         },
-                        "required": [#(#required),*]
+                        "required": required
                     });
                     if #deny_unknown_fields {
                         schema["additionalProperties"] = serde_json::json!(false);
@@ -8653,7 +8887,7 @@ mod serde_schema_tests {
                 "no property name to rename",
             ),
             (
-                syn::parse_quote! { struct Invalid { #[serde(flatten)] value: BTreeMap<u32, String> } },
+                syn::parse_quote! { struct Invalid { #[serde(flatten)] value: BTreeMap<String> } },
                 "require String keys",
             ),
             (
@@ -8795,7 +9029,7 @@ mod serde_schema_tests {
                 "require a derived named-object payload",
             ),
             (
-                syn::parse_quote! { #[serde(tag = "kind")] enum Invalid { Value(BTreeMap<String, u8>) } },
+                syn::parse_quote! { #[serde(tag = "kind")] enum Invalid { Value(BTreeMap<String>) } },
                 "require a derived named-object payload",
             ),
             (

@@ -125,6 +125,7 @@ use asupersync::{
             WebSocketRead, WebSocketWrite, WsConnectError, WsError, WsUrl,
         },
     },
+    security::SecretString,
     sync::{Mutex, Notify, OwnedMutexGuard},
     tls::{TlsConnector, TlsStream},
 };
@@ -137,6 +138,7 @@ use crate::{Codec, ReceivedTransportFrame, TransportError};
 use fastmcp_protocol::JsonRpcMessage;
 #[cfg(test)]
 use fastmcp_protocol::{JsonRpcRequest, JsonRpcResponse};
+use zeroize::Zeroizing;
 
 fn websocket_checkpoint(cx: &Cx) -> Result<(), TransportError> {
     cx.checkpoint().map_err(|error| {
@@ -300,6 +302,12 @@ fn websocket_invalid_data(message: impl Into<String>) -> TransportError {
 const FASTMCP_WEBSOCKET_MAX_CLIENT_FRAME_ENVELOPE_SIZE: usize = 14;
 const FASTMCP_WEBSOCKET_MAX_SERVER_FRAME_ENVELOPE_SIZE: usize = 10;
 const FASTMCP_WEBSOCKET_READ_CHUNK_SIZE: usize = 4096;
+// Byte limits do not bound empty control/continuation frames or the number of
+// immediately ready partial reads. Share this work allowance across both so
+// one peer cannot keep a receive poll from returning to the caller's scheduler.
+const FASTMCP_WEBSOCKET_MAX_RECEIVE_WORK_PER_TURN: usize = 64;
+// A legal frame can still require millions of immediately ready short writes.
+const FASTMCP_WEBSOCKET_MAX_WRITE_CALLS_PER_TURN: usize = 64;
 const FASTMCP_WEBSOCKET_MAX_READ_BUFFER_SIZE: usize =
     FASTMCP_WEBSOCKET_MAX_MESSAGE_SIZE + FASTMCP_WEBSOCKET_MAX_CLIENT_FRAME_ENVELOPE_SIZE;
 const FASTMCP_WEBSOCKET_MAX_PENDING_WRITE_BYTES: usize =
@@ -311,6 +319,41 @@ const FASTMCP_WEBSOCKET_MAX_PENDING_WRITE_BYTES: usize =
 /// an attacker must not consume a full message allocation before it has passed
 /// the HTTP Upgrade gate.
 pub const FASTMCP_WEBSOCKET_MAX_HTTP_HEADER_SIZE: usize = 16 * 1024;
+
+/// A protected bearer credential for an explicitly selected `wss://` endpoint.
+///
+/// The owned token is wiped on drop and is never included in debug output.
+/// It can only be sent by the authenticated TLS connection methods; there is
+/// no cleartext or redirect fallback. Selecting the resource and obtaining or
+/// refreshing its credential remain the caller's responsibility.
+pub struct WebSocketBearerToken {
+    token: SecretString,
+}
+
+impl std::fmt::Debug for WebSocketBearerToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WebSocketBearerToken")
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl WebSocketBearerToken {
+    /// Takes custody of one bounded RFC 6750 bearer token without normalizing it.
+    ///
+    /// Uses the same `token68` grammar and
+    /// [`fastmcp_core::MAX_ACCESS_TOKEN_BYTES`] limit as HTTP authentication.
+    /// Empty, oversized, non-ASCII, whitespace, and misplaced padding are
+    /// rejected. Rejected owned inputs are protected before validation too.
+    pub fn new(token: String) -> Result<Self, TransportError> {
+        let token = SecretString::from_string(token);
+        if !fastmcp_core::AccessToken::is_valid_token68(token.as_str()) {
+            return Err(websocket_invalid_data("invalid WebSocket bearer token"));
+        }
+        Ok(Self { token })
+    }
+}
 
 fn fastmcp_websocket_config() -> WebSocketConfig {
     WebSocketConfig::default()
@@ -1272,6 +1315,26 @@ impl AsyncWsClientTransport<TlsStream<TcpStream>> {
         Self::connect_wss_with_connector(cx, url, &connector).await
     }
 
+    /// Connects to an authenticated `wss://` endpoint using WebPKI trust roots.
+    ///
+    /// Sends exactly one `Authorization: Bearer` header in the TLS-protected
+    /// Upgrade. The endpoint is validated before any connection; redirects,
+    /// cleartext URLs (including loopback), userinfo, and fragments are refused.
+    /// This operation does not acquire, refresh, or retry a rejected credential.
+    pub async fn connect_wss_with_bearer(
+        cx: &Cx,
+        url: &str,
+        bearer: &WebSocketBearerToken,
+    ) -> Result<Self, TransportError> {
+        validate_authenticated_websocket_url(url)?;
+        let connector = TlsConnector::builder()
+            .with_webpki_roots()
+            .alpn_protocols(vec![b"http/1.1".to_vec()])
+            .build()
+            .map_err(websocket_tls_error)?;
+        Self::connect_wss_with_connector_and_bearer(cx, url, &connector, bearer).await
+    }
+
     /// Connects to a `wss://` endpoint using an explicit asupersync TLS policy.
     ///
     /// # Cancellation boundary
@@ -1285,6 +1348,35 @@ impl AsyncWsClientTransport<TlsStream<TcpStream>> {
         cx: &Cx,
         url: &str,
         connector: &TlsConnector,
+    ) -> Result<Self, TransportError> {
+        Self::connect_wss_inner(cx, url, connector, None).await
+    }
+
+    /// Connects to an authenticated `wss://` endpoint with an explicit TLS policy.
+    ///
+    /// Private roots, pinning, and client certificates remain the connector's
+    /// responsibility. The caller's cancellation and deadline govern TCP, TLS,
+    /// and Upgrade just as in [`Self::connect_wss_with_connector`]. The complete
+    /// bounded Upgrade request is prepared before contact and its credential
+    /// buffer is wiped after writing, cancellation, or failure. A non-HTTP/1.1
+    /// ALPN selection is rejected before the credential is written.
+    pub async fn connect_wss_with_connector_and_bearer(
+        cx: &Cx,
+        url: &str,
+        connector: &TlsConnector,
+        bearer: &WebSocketBearerToken,
+    ) -> Result<Self, TransportError> {
+        validate_authenticated_websocket_url(url)?;
+        websocket_checkpoint(cx)?;
+        let upgrade = prepare_client_upgrade(cx, url, Some(bearer))?;
+        Self::connect_wss_inner(cx, url, connector, Some(upgrade)).await
+    }
+
+    async fn connect_wss_inner(
+        cx: &Cx,
+        url: &str,
+        connector: &TlsConnector,
+        upgrade: Option<PreparedClientUpgrade>,
     ) -> Result<Self, TransportError> {
         let parsed = WsUrl::parse(url).map_err(websocket_handshake_error)?;
         if !parsed.tls {
@@ -1307,8 +1399,105 @@ impl AsyncWsClientTransport<TlsStream<TcpStream>> {
         .await?
         .map_err(websocket_tls_error)?;
         websocket_checkpoint(cx)?;
-        client_upgrade(cx, url, tls).await
+        if let Some(upgrade) = upgrade {
+            if tls
+                .alpn_protocol()
+                .is_some_and(|protocol| protocol != b"http/1.1")
+            {
+                return Err(websocket_invalid_data(
+                    "authenticated WebSocket TLS did not select HTTP/1.1",
+                ));
+            }
+            await_with_caller_cx(cx, move |phase_cx| async move {
+                finish_client_upgrade(&phase_cx, upgrade, tls).await
+            })
+            .await?
+        } else {
+            client_upgrade(cx, url, tls).await
+        }
     }
+}
+
+fn validate_authenticated_websocket_url(url: &str) -> Result<(), TransportError> {
+    let invalid = || websocket_invalid_data("invalid authenticated wss:// endpoint");
+    if url.len() > FASTMCP_WEBSOCKET_MAX_HTTP_HEADER_SIZE
+        || url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        || url.contains('#')
+    {
+        return Err(invalid());
+    }
+    let authority = url
+        .strip_prefix("wss://")
+        .and_then(|rest| rest.split(['/', '?']).next())
+        .ok_or_else(invalid)?;
+    if authority.is_empty() || authority.contains('@') {
+        return Err(invalid());
+    }
+    let parsed = WsUrl::parse(url).map_err(|_| invalid())?;
+    if !parsed.tls {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+struct PreparedClientUpgrade {
+    handshake: ClientHandshake,
+    request: Zeroizing<Vec<u8>>,
+    authenticated: bool,
+}
+
+fn client_upgrade_handshake_error(authenticated: bool, error: HandshakeError) -> TransportError {
+    if authenticated {
+        // An untrusted peer can reflect Authorization in a malformed response.
+        // Do not return its header values or reason text through diagnostics.
+        websocket_invalid_data("authenticated WebSocket Upgrade was rejected")
+    } else {
+        websocket_handshake_error(error)
+    }
+}
+
+fn prepare_client_upgrade(
+    cx: &Cx,
+    url: &str,
+    bearer: Option<&WebSocketBearerToken>,
+) -> Result<PreparedClientUpgrade, TransportError> {
+    let authenticated = bearer.is_some();
+    let handshake = ClientHandshake::new(url, cx.entropy())
+        .map_err(|error| client_upgrade_handshake_error(authenticated, error))?;
+    let mut request = Zeroizing::new(handshake.request_bytes());
+    if let Some(bearer) = bearer {
+        const PREFIX: &[u8] = b"Authorization: Bearer ";
+        let extra = PREFIX.len() + bearer.token.as_str().len() + 2;
+        if !request.ends_with(b"\r\n\r\n")
+            || request
+                .len()
+                .checked_add(extra)
+                .is_none_or(|length| length > FASTMCP_WEBSOCKET_MAX_HTTP_HEADER_SIZE)
+        {
+            return Err(websocket_invalid_data(
+                "authenticated WebSocket Upgrade exceeds its header bound",
+            ));
+        }
+        // Reserve before copying any credential so allocation growth cannot
+        // leave an earlier unprotected credential allocation behind. Native
+        // handshake state itself never receives the Authorization header.
+        request.reserve(extra);
+        let final_line = request.len() - 2;
+        request.truncate(final_line);
+        request.extend_from_slice(PREFIX);
+        request.extend_from_slice(bearer.token.as_str().as_bytes());
+        request.extend_from_slice(b"\r\n\r\n");
+    }
+    if request.len() > FASTMCP_WEBSOCKET_MAX_HTTP_HEADER_SIZE {
+        return Err(websocket_invalid_data(
+            "WebSocket HTTP Upgrade headers exceed 16 KiB",
+        ));
+    }
+    Ok(PreparedClientUpgrade {
+        handshake,
+        request,
+        authenticated,
+    })
 }
 
 fn websocket_socket_address(url: &WsUrl) -> String {
@@ -1337,18 +1526,36 @@ where
 async fn client_upgrade_phase<IO>(
     cx: &Cx,
     url: &str,
+    io: IO,
+) -> Result<AsyncWsClientTransport<IO>, TransportError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let upgrade = prepare_client_upgrade(cx, url, None)?;
+    finish_client_upgrade(cx, upgrade, io).await
+}
+
+async fn finish_client_upgrade<IO>(
+    cx: &Cx,
+    upgrade: PreparedClientUpgrade,
     mut io: IO,
 ) -> Result<AsyncWsClientTransport<IO>, TransportError>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
-    let handshake = ClientHandshake::new(url, cx.entropy()).map_err(websocket_handshake_error)?;
-    write_all_with_checkpoint(cx, &mut io, &handshake.request_bytes()).await?;
-    let response_bytes = read_http_headers_with_checkpoint(cx, &mut io).await?;
-    let response = NativeHttpResponse::parse(&response_bytes).map_err(websocket_handshake_error)?;
+    let PreparedClientUpgrade {
+        handshake,
+        request,
+        authenticated,
+    } = upgrade;
+    write_all_with_checkpoint(cx, &mut io, &request).await?;
+    drop(request);
+    let response_bytes = Zeroizing::new(read_http_headers_with_checkpoint(cx, &mut io).await?);
+    let response = NativeHttpResponse::parse(&response_bytes)
+        .map_err(|error| client_upgrade_handshake_error(authenticated, error))?;
     handshake
         .validate_response(&response)
-        .map_err(websocket_handshake_error)?;
+        .map_err(|error| client_upgrade_handshake_error(authenticated, error))?;
     websocket_checkpoint(cx)?;
     Ok(AsyncWsClientTransport::from_upgraded_with_entropy(
         io,
@@ -1933,6 +2140,10 @@ where
     }
 
     /// Receives one bounded, server-role text message with its original JSON bytes.
+    ///
+    /// Ready control frames, empty fragments and partial reads share a bounded
+    /// work allowance before yielding to the caller's scheduler. Buffered frame
+    /// and message state survives both that yield and a dropped receive future.
     pub async fn recv_with_source(
         &mut self,
         cx: &Cx,
@@ -1942,8 +2153,9 @@ where
         }
         websocket_checkpoint(cx)?;
 
+        let mut remaining_work = FASTMCP_WEBSOCKET_MAX_RECEIVE_WORK_PER_TURN;
         loop {
-            let frame = match self.read_frame(cx).await {
+            let frame = match self.read_frame(cx, &mut remaining_work).await {
                 Ok(Some(frame)) => frame,
                 Ok(None) => {
                     self.terminal.set(WebSocketTerminalState::Closed);
@@ -2099,8 +2311,19 @@ where
         Ok(())
     }
 
-    async fn read_frame(&mut self, cx: &Cx) -> Result<Option<Frame>, (CloseCode, TransportError)> {
+    async fn read_frame(
+        &mut self,
+        cx: &Cx,
+        remaining_work: &mut usize,
+    ) -> Result<Option<Frame>, (CloseCode, TransportError)> {
         loop {
+            if *remaining_work == 0 {
+                asupersync::runtime::yield_now().await;
+                *remaining_work = FASTMCP_WEBSOCKET_MAX_RECEIVE_WORK_PER_TURN;
+            }
+            *remaining_work -= 1;
+            // Recheck after the cooperative yield: another ready task may
+            // have cancelled this caller or closed the paired sender.
             if self.is_closed() {
                 return Err((CloseCode::Abnormal, TransportError::Closed));
             }
@@ -2291,7 +2514,14 @@ where
             started: false,
             complete: false,
         };
+        let mut remaining_writes = FASTMCP_WEBSOCKET_MAX_WRITE_CALLS_PER_TURN;
         while !self.write_buf.is_empty() {
+            if remaining_writes == 0 {
+                // Retain the serialized writer and its original commitment.
+                // The next I/O poll rechecks cancellation and terminal state.
+                asupersync::runtime::yield_now().await;
+                remaining_writes = FASTMCP_WEBSOCKET_MAX_WRITE_CALLS_PER_TURN;
+            }
             let written = poll_server_io(cx, &self.io, terminal, expected_state, |io, task_cx| {
                 Pin::new(io).poll_write(task_cx, &self.write_buf)
             })
@@ -2304,6 +2534,7 @@ where
             }
             commit.started = true;
             let _ = self.write_buf.split_to(written);
+            remaining_writes -= 1;
         }
         poll_server_io(cx, &self.io, terminal, expected_state, |io, task_cx| {
             Pin::new(io).poll_flush(task_cx)
@@ -4084,6 +4315,142 @@ mod tests {
     use std::task::{Context, Poll};
     use std::thread;
 
+    #[test]
+    fn websocket_bearer_token_uses_bounded_token68_and_redacts_debug() {
+        let token = "private-credential.AZaz09-._~+/==";
+        let bearer = WebSocketBearerToken::new(token.to_owned()).unwrap();
+        assert_eq!(bearer.token.as_str(), token);
+        let debug = format!("{bearer:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains(token));
+
+        for invalid in [
+            "",
+            "=",
+            "a=b",
+            "Bearer private-credential",
+            "private-credential ",
+            "private-credential\r\nX-Injected: yes",
+            "private-credential雪",
+        ] {
+            let error = WebSocketBearerToken::new(invalid.to_owned()).unwrap_err();
+            assert!(!error.to_string().contains("private-credential"));
+        }
+        let exact = "a".repeat(fastmcp_core::MAX_ACCESS_TOKEN_BYTES);
+        assert!(WebSocketBearerToken::new(exact.clone()).is_ok());
+        assert!(WebSocketBearerToken::new(format!("{exact}a")).is_err());
+    }
+
+    #[test]
+    fn authenticated_upgrade_adds_one_bearer_header_without_altering_native_handshake() {
+        let cx = Cx::for_testing();
+        let token = "exact.AZaz09-._~+/==";
+        let bearer = WebSocketBearerToken::new(token.to_owned()).unwrap();
+        let upgrade = prepare_client_upgrade(
+            &cx,
+            "wss://example.test/mcp?opaque=%2f",
+            Some(&bearer),
+        )
+        .unwrap();
+        let text = std::str::from_utf8(&upgrade.request).unwrap();
+        let authorization = format!("Authorization: Bearer {token}\r\n");
+        assert_eq!(text.matches(&authorization).count(), 1);
+        assert_eq!(
+            text.lines()
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .count(),
+            1,
+        );
+        assert_eq!(
+            text.replacen(&authorization, "", 1).as_bytes(),
+            upgrade.handshake.request_bytes(),
+        );
+        let parsed = NativeHttpRequest::parse(&upgrade.request).unwrap();
+        let accepted = ServerHandshake::new().accept(&parsed).unwrap();
+        let response = NativeHttpResponse::parse(&accepted.response_bytes()).unwrap();
+        upgrade.handshake.validate_response(&response).unwrap();
+
+        let anonymous = prepare_client_upgrade(&cx, "wss://example.test/mcp", None).unwrap();
+        assert!(!std::str::from_utf8(&anonymous.request)
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("authorization:"));
+    }
+
+    #[test]
+    fn authenticated_upgrade_composition_enforces_exact_header_bound() {
+        let cx = Cx::for_testing();
+        let bearer = WebSocketBearerToken::new(
+            "a".repeat(fastmcp_core::MAX_ACCESS_TOKEN_BYTES),
+        )
+        .unwrap();
+        let prefix = "wss://example.test/";
+        let baseline = prepare_client_upgrade(&cx, prefix, Some(&bearer)).unwrap();
+        let padding = FASTMCP_WEBSOCKET_MAX_HTTP_HEADER_SIZE - baseline.request.len();
+        let exact = format!("{prefix}{}", "p".repeat(padding));
+        validate_authenticated_websocket_url(&exact).unwrap();
+        let prepared = prepare_client_upgrade(&cx, &exact, Some(&bearer)).unwrap();
+        assert_eq!(prepared.request.len(), FASTMCP_WEBSOCKET_MAX_HTTP_HEADER_SIZE);
+
+        let excessive = format!("{exact}p");
+        validate_authenticated_websocket_url(&excessive).unwrap();
+        assert!(prepare_client_upgrade(&cx, &excessive, Some(&bearer)).is_err());
+    }
+
+    #[test]
+    fn public_authenticated_wss_refuses_invalid_endpoint_before_contact() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            let bearer = WebSocketBearerToken::new("private-credential".to_owned()).unwrap();
+            let connector = TlsConnector::builder()
+                .with_webpki_roots()
+                .alpn_protocols(vec![b"http/1.1".to_vec()])
+                .build()
+                .unwrap();
+            for url in [
+                format!("ws://{address}/mcp"),
+                format!("wss://user@{address}/mcp"),
+                format!("wss://{address}/mcp#private-fragment"),
+                format!("wss://{address}/mcp?bad=one two"),
+                format!("wss://{address}/mcp\r\nX-Injected: yes"),
+            ] {
+                let result = asupersync::time::timeout(
+                    cx.now(),
+                    std::time::Duration::from_secs(1),
+                    AsyncWsClientTransport::connect_wss_with_connector_and_bearer(
+                        &cx, &url, &connector, &bearer,
+                    ),
+                )
+                .await
+                .expect("invalid endpoint must be refused before network I/O");
+                let error = result.err().expect("invalid endpoint must be rejected");
+                assert!(!error.to_string().contains("private-credential"));
+                assert!(!error.to_string().contains("private-fragment"));
+                assert!(matches!(
+                    listener.accept(),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn authenticated_upgrade_errors_do_not_echo_peer_response_values() {
+        let error = NativeHttpResponse::parse(
+            b"HTTP/1.1 private-credential Rejected\r\nContent-Length: 0\r\n\r\n",
+        )
+        .err()
+        .expect("malformed status must fail native response parsing");
+        let error = client_upgrade_handshake_error(true, error);
+        assert!(error.to_string().contains("authenticated WebSocket Upgrade was rejected"));
+        assert!(!error.to_string().contains("private-credential"));
+    }
+
     fn spawn_public_ws_peer(
         status_line: &'static str,
         source: Option<&'static [u8]>,
@@ -4397,6 +4764,95 @@ mod tests {
 
         fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    /// An always-ready source with a caller-selected maximum read size. It
+    /// exercises the production decoder without relying on socket scheduling.
+    struct ReadyWebSocketReadIo {
+        input: Vec<u8>,
+        position: usize,
+        maximum_read: usize,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for ReadyWebSocketReadIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            let count = this
+                .maximum_read
+                .min(buf.remaining())
+                .min(this.input.len() - this.position);
+            let end = this.position + count;
+            buf.put_slice(&this.input[this.position..end]);
+            this.position = end;
+            this.reads.fetch_add(1, Ordering::AcqRel);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for ReadyWebSocketReadIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct ReadyWebSocketWriteIo {
+        maximum_write: usize,
+        output: Arc<std::sync::Mutex<Vec<u8>>>,
+        writes: Arc<AtomicUsize>,
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for ReadyWebSocketWriteIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for ReadyWebSocketWriteIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let written = bytes.len().min(this.maximum_write);
+            this.output
+                .lock()
+                .expect("captured ready write")
+                .extend_from_slice(&bytes[..written]);
+            this.writes.fetch_add(1, Ordering::AcqRel);
+            Poll::Ready(Ok(written))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.get_mut().flushes.fetch_add(1, Ordering::AcqRel);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
         }
     }
 
@@ -6087,6 +6543,208 @@ mod tests {
         });
     }
 
+    async fn assert_server_ready_control_burst_yields(opcode: u8) {
+        let cx = Cx::current().expect("runtime root context");
+        let (mut peer, server_socket) = virtual_socket_pair();
+        let source = br#"{"jsonrpc":"2.0","id":900,"result":{"zeta":1.20e+4,"alpha":2}}"#;
+        let control_count = FASTMCP_WEBSOCKET_MAX_RECEIVE_WORK_PER_TURN + 1;
+        let mut inbound = Vec::new();
+        for _ in 0..control_count {
+            inbound.extend(build_masked_frame(opcode, true, b"p"));
+        }
+        inbound.extend(build_masked_frame(0x01, true, source));
+        let server = AsyncWsServerTransport::from_upgraded_with_initial_bytes(
+            server_socket,
+            inbound.into_boxed_slice(),
+        )
+        .expect("bounded ready control frames");
+        let (mut receiver, sender) = server.into_split();
+        let wake_count = Arc::new(ClientControlWake(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&wake_count));
+        let mut receive = Box::pin(receiver.recv_with_source(&cx));
+        assert!(
+            receive
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending(),
+            "ready controls must not monopolize one receive poll"
+        );
+        assert!(
+            wake_count.0.load(Ordering::Acquire) > 0,
+            "cooperative yielding must schedule the next receive turn"
+        );
+        assert_eq!(
+            receive.await.expect("resume buffered message").source(),
+            source
+        );
+        assert!(!receiver.is_closed());
+        assert!(!sender.is_closed());
+        if opcode == 0x09 {
+            let mut pongs = vec![0; control_count * 3];
+            peer.read_exact(&mut pongs)
+                .await
+                .expect("every Ping retains its unmasked Pong");
+            assert_eq!(pongs, [0x8A, 0x01, b'p'].repeat(control_count));
+        }
+    }
+
+    #[test]
+    fn async_server_ready_ping_burst_yields_and_preserves_pongs() {
+        run_test(|| async { assert_server_ready_control_burst_yields(0x09).await });
+    }
+
+    #[test]
+    fn async_server_ready_pong_burst_yields_and_preserves_source() {
+        run_test(|| async { assert_server_ready_control_burst_yields(0x0A).await });
+    }
+
+    #[test]
+    fn async_server_short_buffered_message_remains_immediately_ready() {
+        run_test(|| async {
+            let cx = Cx::current().expect("runtime root context");
+            let (_peer, server_socket) = virtual_socket_pair();
+            let source = br#"{"jsonrpc":"2.0","id":900,"result":{"short":true}}"#;
+            let mut server = AsyncWsServerTransport::from_upgraded_with_initial_bytes(
+                server_socket,
+                build_masked_frame(0x01, true, source).into_boxed_slice(),
+            )
+            .expect("one short buffered message");
+            let mut receive = Box::pin(server.recv_with_source(&cx));
+            std::future::poll_fn(|task_cx| {
+                let Poll::Ready(Ok(frame)) = receive.as_mut().poll(task_cx) else {
+                    panic!("an ordinary buffered message should finish in its first poll");
+                };
+                assert_eq!(frame.source(), source);
+                Poll::Ready(())
+            })
+            .await;
+        });
+    }
+
+    async fn assert_server_fragment_budget_preserves_state(continuation: bool) {
+        let cx = Cx::current().expect("runtime root context");
+        let (mut peer, server_socket) = virtual_socket_pair();
+        let source = br#"{"jsonrpc":"2.0","id":900,"result":{"zeta":1.20e+4,"alpha":2}}"#;
+        let midpoint = source.len() / 2;
+        let mut inbound = build_masked_frame(0x01, false, &source[..midpoint]);
+        for _ in 1..FASTMCP_WEBSOCKET_MAX_RECEIVE_WORK_PER_TURN {
+            inbound.extend(build_masked_frame(0x00, false, b""));
+        }
+        inbound.extend(build_masked_frame(0x09, true, b"p"));
+        #[allow(clippy::bool_to_int_with_if)]
+        let final_opcode = if continuation { 0x00 } else { 0x01 };
+        inbound.extend(build_masked_frame(final_opcode, true, &source[midpoint..]));
+        let server = AsyncWsServerTransport::from_upgraded_with_initial_bytes(
+            server_socket,
+            inbound.into_boxed_slice(),
+        )
+        .expect("bounded empty continuation frames");
+        let (mut receiver, sender) = server.into_split();
+        let mut receive = Box::pin(receiver.recv_with_source(&cx));
+        std::future::poll_fn(|task_cx| {
+            assert!(receive.as_mut().poll(task_cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(receive);
+        assert!(receiver.fragmented_text);
+        assert_eq!(receiver.fragment_buffer, &source[..midpoint]);
+
+        let received = receiver.recv_with_source(&cx).await;
+        let mut pong = [0; 3];
+        peer.read_exact(&mut pong).await.expect("interleaved Pong");
+        assert_eq!(pong, [0x8A, 0x01, b'p']);
+        if continuation {
+            assert_eq!(
+                received.expect("original fragmented source").source(),
+                source
+            );
+            assert!(!receiver.is_closed());
+            assert!(!sender.is_closed());
+        } else {
+            assert!(matches!(
+                received,
+                Err(TransportError::Io(ref error)) if error.kind() == io::ErrorKind::InvalidData
+            ));
+            assert!(receiver.is_closed());
+            assert!(sender.is_closed());
+            let mut close = [0; 4];
+            peer.read_exact(&mut close)
+                .await
+                .expect("protocol-error Close");
+            assert_eq!(close, [0x88, 0x02, 0x03, 0xEA]);
+        }
+    }
+
+    #[test]
+    fn async_server_receive_budget_preserves_fragments_across_future_drop() {
+        run_test(|| async { assert_server_fragment_budget_preserves_state(true).await });
+    }
+
+    #[test]
+    fn async_server_receive_budget_preserves_interleaved_text_refusal() {
+        run_test(|| async { assert_server_fragment_budget_preserves_state(false).await });
+    }
+
+    async fn assert_server_ready_partial_reads_yield(cancel: bool) {
+        let sibling = Cx::current().expect("runtime root context");
+        let caller = Cx::for_testing();
+        let source = br#"{"jsonrpc":"2.0","id":900,"result":{"zeta":1.20e+4,"alpha":{"second":2,"first":1}}}"#;
+        let input = build_masked_frame(0x01, true, source);
+        assert!(input.len() > FASTMCP_WEBSOCKET_MAX_RECEIVE_WORK_PER_TURN);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let server = AsyncWsServerTransport::from_upgraded(ReadyWebSocketReadIo {
+            input,
+            position: 0,
+            maximum_read: 1,
+            reads: Arc::clone(&reads),
+        });
+        let (mut receiver, sender) = server.into_split();
+        let mut receive = Box::pin(receiver.recv_with_source(&caller));
+        std::future::poll_fn(|task_cx| {
+            assert!(receive.as_mut().poll(task_cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(
+            reads.load(Ordering::Acquire),
+            FASTMCP_WEBSOCKET_MAX_RECEIVE_WORK_PER_TURN,
+            "partial frames must share the same finite work allowance"
+        );
+        if cancel {
+            caller.cancel_with(
+                asupersync::types::CancelKind::User,
+                Some("cancel at receive yield"),
+            );
+            assert!(matches!(receive.await, Err(TransportError::Cancelled)));
+            assert_eq!(
+                reads.load(Ordering::Acquire),
+                FASTMCP_WEBSOCKET_MAX_RECEIVE_WORK_PER_TURN,
+                "cancellation must win before another ready read"
+            );
+            assert!(receiver.is_closed());
+            assert!(sender.is_closed());
+            assert!(!sibling.is_cancel_requested());
+        } else {
+            assert_eq!(
+                receive.await.expect("complete partial frame").source(),
+                source
+            );
+            assert!(!receiver.is_closed());
+            assert!(!sender.is_closed());
+        }
+    }
+
+    #[test]
+    fn async_server_receive_budget_yields_during_ready_partial_reads() {
+        run_test(|| async { assert_server_ready_partial_reads_yield(false).await });
+    }
+
+    #[test]
+    fn async_server_receive_budget_rechecks_cancellation_before_more_reads() {
+        run_test(|| async { assert_server_ready_partial_reads_yield(true).await });
+    }
+
     #[test]
     fn async_server_split_send_progresses_during_partial_source_receive() {
         run_test(|| async {
@@ -6371,6 +7029,141 @@ mod tests {
     #[test]
     fn async_server_split_drop_after_first_byte_permanently_fails_connection() {
         run_test(|| async { assert_server_split_dropped_write(1).await });
+    }
+
+    async fn assert_server_ready_writes_cooperate(maximum_write: usize) {
+        let cx = Cx::current().expect("runtime root context");
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let mut server = AsyncWsServerTransport::from_upgraded(ReadyWebSocketWriteIo {
+            maximum_write,
+            output: Arc::clone(&output),
+            writes: Arc::clone(&writes),
+            flushes: Arc::clone(&flushes),
+        });
+        let message = JsonRpcMessage::Response(JsonRpcResponse::success(
+            RequestId::Number(916),
+            serde_json::json!({"payload": "x".repeat(256)}),
+        ));
+        let expected_source = serde_json::to_vec(&message).expect("expected JSON-RPC source");
+        let wake_count = Arc::new(ClientControlWake(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&wake_count));
+        let mut send = Box::pin(server.send(&cx, &message));
+        let first = send.as_mut().poll(&mut Context::from_waker(&waker));
+        if maximum_write == 1 {
+            assert!(
+                first.is_pending(),
+                "ready partial writes must not monopolize one send poll"
+            );
+            assert_eq!(
+                writes.load(Ordering::Acquire),
+                FASTMCP_WEBSOCKET_MAX_WRITE_CALLS_PER_TURN
+            );
+            assert_eq!(flushes.load(Ordering::Acquire), 0);
+            assert!(wake_count.0.load(Ordering::Acquire) > 0);
+            send.await.expect("resume the same frame after yielding");
+        } else {
+            match first {
+                Poll::Ready(Ok(())) => {}
+                other => panic!("one ready whole-frame write must complete immediately: {other:?}"),
+            }
+            drop(send);
+            assert_eq!(writes.load(Ordering::Acquire), 1);
+        }
+        assert!(!server.is_closed());
+        assert_eq!(flushes.load(Ordering::Acquire), 1);
+        let bytes = output.lock().expect("complete server frame").clone();
+        let mut encoded = BytesMut::from(bytes.as_slice());
+        let frame = FrameCodec::client()
+            .decode(&mut encoded)
+            .expect("valid unmasked server frame")
+            .expect("one complete frame");
+        assert_eq!(frame.opcode, Opcode::Text);
+        assert!(frame.fin);
+        assert_eq!(frame.payload.as_ref(), expected_source.as_slice());
+        assert!(encoded.is_empty(), "yielding must not duplicate frame bytes");
+        if maximum_write == 1 {
+            assert_eq!(writes.load(Ordering::Acquire), bytes.len());
+        }
+    }
+
+    #[test]
+    fn async_server_ready_partial_writes_yield_and_preserve_frame() {
+        run_test(|| async { assert_server_ready_writes_cooperate(1).await });
+    }
+
+    #[test]
+    fn async_server_ready_whole_frame_write_remains_immediately_ready() {
+        run_test(|| async { assert_server_ready_writes_cooperate(usize::MAX).await });
+    }
+
+    async fn assert_server_ready_write_yield_fences(cancel: bool) {
+        let sibling = Cx::current().expect("runtime root context");
+        let caller = Cx::for_testing();
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let server = AsyncWsServerTransport::from_upgraded(ReadyWebSocketWriteIo {
+            maximum_write: 1,
+            output: Arc::clone(&output),
+            writes: Arc::clone(&writes),
+            flushes: Arc::clone(&flushes),
+        });
+        let (mut receiver, mut sender) = server.into_split();
+        let message = JsonRpcMessage::Response(JsonRpcResponse::success(
+            RequestId::Number(917),
+            serde_json::json!({"payload": "x".repeat(256)}),
+        ));
+        let mut send = Box::pin(sender.send(&caller, &message));
+        std::future::poll_fn(|task_cx| {
+            assert!(send.as_mut().poll(task_cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let prefix = output.lock().expect("committed prefix before yield").clone();
+        assert_eq!(prefix.len(), FASTMCP_WEBSOCKET_MAX_WRITE_CALLS_PER_TURN);
+        assert_eq!(writes.load(Ordering::Acquire), prefix.len());
+        if cancel {
+            caller.cancel_with(
+                asupersync::types::CancelKind::User,
+                Some("cancel at send yield"),
+            );
+            assert!(matches!(send.await, Err(TransportError::Cancelled)));
+        } else {
+            drop(send);
+        }
+        assert!(receiver.is_closed());
+        assert!(sender.is_closed());
+        assert_eq!(flushes.load(Ordering::Acquire), 0);
+        assert!(matches!(
+            sender.send(&sibling, &message).await,
+            Err(TransportError::Closed)
+        ));
+        assert!(matches!(
+            sender.close(&sibling).await,
+            Err(TransportError::Closed)
+        ));
+        assert!(matches!(
+            receiver.recv(&sibling).await,
+            Err(TransportError::Closed)
+        ));
+        assert_eq!(
+            *output.lock().expect("no resumed or spliced frame suffix"),
+            prefix
+        );
+        assert_eq!(writes.load(Ordering::Acquire), prefix.len());
+        assert!(sibling.checkpoint().is_ok());
+    }
+
+    #[test]
+    fn async_server_ready_write_yield_rechecks_cancellation_before_more_bytes() {
+        run_test(|| async { assert_server_ready_write_yield_fences(true).await });
+    }
+
+    #[test]
+    fn async_server_ready_write_yield_drop_fences_the_committed_prefix() {
+        run_test(|| async { assert_server_ready_write_yield_fences(false).await });
     }
 
     #[test]
@@ -8855,3 +9648,4 @@ mod tests {
         }
     }
 }
+

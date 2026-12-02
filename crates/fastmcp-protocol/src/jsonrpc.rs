@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::io::{self, Write};
 
 use serde::de::Error as _;
 use serde::ser::{Error as _, SerializeMap};
@@ -180,6 +181,48 @@ impl std::fmt::Display for JsonRpcAdmissionError {
 }
 
 impl std::error::Error for JsonRpcAdmissionError {}
+
+/// Serializes one bounded wire value and checks the bytes before conversion
+/// to a map could erase duplicate member names. The application serializer
+/// is called once, including for custom Serialize implementations.
+pub(crate) fn encode_admitted_json<T: Serialize + ?Sized>(
+    value: &T,
+    max: usize,
+) -> Result<Vec<u8>, RawJsonAdmissionError> {
+    struct Buffer {
+        bytes: Vec<u8>,
+        max: usize,
+        exceeded: bool,
+    }
+    impl Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > self.max.saturating_sub(self.bytes.len()) {
+                self.exceeded = true;
+                return Err(io::Error::other("JSON encoding exceeds the configured byte limit"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut buffer = Buffer {
+        bytes: Vec::new(),
+        max,
+        exceeded: false,
+    };
+    if serde_json::to_writer(&mut buffer, value).is_err() {
+        return Err(if buffer.exceeded {
+            RawJsonAdmissionError::DocumentTooLarge
+        } else {
+            RawJsonAdmissionError::InvalidSyntax
+        });
+    }
+    admit_raw_json_document(&buffer.bytes, max, RawJsonTopLevel::AnyValue)
+        .map_err(RawJsonAdmissionError::from)?;
+    Ok(buffer.bytes)
+}
 
 /// Admit one complete raw JSON-RPC document before any typed decoding.
 ///
@@ -1406,6 +1449,19 @@ pub struct JsonRpcError {
     pub data: Option<Value>,
 }
 
+impl JsonRpcError {
+    /// Recognizes the reserved MCP 2026-07-28 protocol error codes.
+    ///
+    /// Recognition uses the mathematical integer value, including decimal and
+    /// exponent aliases, without changing the retained wire spelling. Callers
+    /// must separately admit and correlate the response before applying their
+    /// immutable, transport-specific negotiation policy.
+    #[must_use]
+    pub fn is_recognized_modern_protocol_error(&self) -> bool {
+        matches!(self.code.as_i32(), Some(-32_022..=-32_020))
+    }
+}
+
 fn deserialize_error_data<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
 where
     D: Deserializer<'de>,
@@ -1826,6 +1882,12 @@ pub enum JsonRpcMessage {
     Request(JsonRpcRequest),
     /// A response.
     Response(JsonRpcResponse),
+}
+
+impl From<JsonRpcRequest> for JsonRpcMessage {
+    fn from(request: JsonRpcRequest) -> Self {
+        Self::Request(request)
+    }
 }
 
 // A derived untagged Deserialize buffers its input in serde's private
@@ -2701,6 +2763,33 @@ mod tests {
     // ========================================================================
     // JsonRpcError Tests
     // ========================================================================
+
+    #[test]
+    fn jsonrpc_error_recognizes_modern_protocol_errors_numerically() {
+        for (code, modern) in [
+            ("-32020", true),
+            ("-32021", true),
+            ("-32022", true),
+            ("-32020.0", true),
+            ("-3.2021e4", true),
+            ("-320220e-1", true),
+            ("-32601", false),
+            ("-32602", false),
+            ("-32019", false),
+            ("-32023", false),
+            ("1", false),
+            ("2147483648", false),
+            ("-9223372036854775809", false),
+        ] {
+            let error = JsonRpcError {
+                code: code.parse().expect("the fixture is a JSON integer"),
+                message: "discovery refusal".to_owned(),
+                data: None,
+            };
+            assert_eq!(error.is_recognized_modern_protocol_error(), modern, "{code}");
+            assert_eq!(error.code.as_str(), code, "classification preserves source");
+        }
+    }
 
     #[test]
     fn jsonrpc_error_from_mcp_error_preserves_code_message_and_data() {

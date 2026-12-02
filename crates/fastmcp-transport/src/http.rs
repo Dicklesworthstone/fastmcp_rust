@@ -87,9 +87,9 @@ use fastmcp_protocol::protocol_version::{
     admit_final_http_request,
 };
 use fastmcp_protocol::{
-    FINAL_SUBSCRIPTION_ID_META_KEY, FinalCancelledNotificationParams, JsonRpcAdmissionError,
-    JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, JsonRpcResponseAdmission, RequestId,
-    decode_strict_jsonrpc_response,
+    CorrelationKey, FINAL_SUBSCRIPTION_ID_META_KEY, FinalCancelledNotificationParams,
+    JsonRpcAdmissionError, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, JsonRpcResponseAdmission,
+    RequestId, decode_strict_jsonrpc_response,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -1185,7 +1185,7 @@ pub const MAX_GUARDED_ROOT_SET_CERTIFICATES: usize = 32;
 ///
 /// CUSTODY IS NOT WIDENED BY THIS SEAM, and that is why it can be public.
 /// Answers returned here are not trusted: every address is fenced downstream
-/// by `guarded_select_address`, which canonicalizes it, rejects an empty set,
+/// by `guarded_admit_addresses`, which canonicalizes it, rejects an empty set,
 /// rejects more than `MAX_GUARDED_RESOLVED_ADDRESSES`, and requires
 /// `is_public_guarded_ip`. TLS then verifies the certificate against the
 /// ORIGINAL request host, not against whatever address was returned. A
@@ -1544,7 +1544,8 @@ pub struct GuardedHttpConfidentialResponse {
     // Struct fields drop in declaration order: retain phase capacity until
     // every protected response allocation above has been wiped, even when a
     // runtime-held completed result is discarded after its parent disappears.
-    _lifetime: Option<Arc<dyn Send + Sync>>,
+    #[allow(dead_code)]
+    lifetime_guard: Option<Arc<dyn Send + Sync>>,
 }
 
 impl GuardedHttpConfidentialResponse {
@@ -1558,7 +1559,7 @@ impl GuardedHttpConfidentialResponse {
             body: Zeroizing::new(response.body),
             redirect: response.redirect.map(Zeroizing::new),
             provenance: response.provenance,
-            _lifetime: None,
+            lifetime_guard: None,
         }
     }
 
@@ -1640,7 +1641,7 @@ pub enum GuardedHttpFetchError {
     Cancelled,
     /// The finite fetch deadline elapsed.
     DeadlineExceeded,
-    /// TCP connection to the selected address failed.
+    /// TCP connection failed for every admitted address attempted in the budget.
     Connect(String),
     /// TLS authentication or handshake failed.
     Tls(String),
@@ -1794,7 +1795,7 @@ impl GuardedHttpFetcher {
     /// Build a fetcher that resolves through a caller-supplied resolver.
     ///
     /// SHIPPED PUBLIC SEAM (bd-ho7of). Every other guarantee is unchanged: the
-    /// supplied resolver's answers are fenced by `guarded_select_address`
+    /// supplied resolver's answers are fenced by `guarded_admit_addresses`
     /// exactly as the native resolver's are, so a resolver cannot reach a
     /// private or loopback peer, cannot exceed
     /// `MAX_GUARDED_RESOLVED_ADDRESSES`, and cannot return an empty set that
@@ -1866,10 +1867,12 @@ impl GuardedHttpFetcher {
 
     /// Fetch one HTTPS resource over a fresh connection.
     ///
-    /// The resolver's complete answer set is admitted before `TcpStream::connect`
-    /// receives exactly one selected `SocketAddr`. TLS uses the original DNS host
-    /// for SNI and certificate validation. Redirects, cookies, credentials,
-    /// proxies, and connection reuse are deliberately absent.
+    /// The resolver's complete answer set is admitted before any TCP connection.
+    /// Admitted addresses are tried in deterministic order within the original
+    /// fetch deadline, stopping at the first TCP success. TLS uses the original
+    /// DNS host for SNI and certificate validation. A TLS or HTTP failure is
+    /// terminal: request bytes are never replayed onto another address.
+    /// Redirects, cookies, credentials, proxies, and connection reuse are absent.
     pub async fn fetch(
         &self,
         cx: &Cx,
@@ -1905,13 +1908,13 @@ impl GuardedHttpFetcher {
             .resolve_all_with_lifetime(cx, fetch_deadline, url.host.clone(), lifetime.clone())
             .await?;
         #[cfg(test)]
-        let selected_address = guarded_select_address_with_test_loopback(
+        let addresses = guarded_admit_addresses_with_test_loopback(
             answers,
             url.port(),
             self.test_loopback_authority,
         )?;
         #[cfg(not(test))]
-        let selected_address = guarded_select_address(answers, url.port())?;
+        let addresses = guarded_admit_addresses(answers, url.port())?;
         guarded_fetch_checkpoint(cx)?;
 
         #[cfg(test)]
@@ -1921,11 +1924,11 @@ impl GuardedHttpFetcher {
                 host: url.host.clone(),
                 authority: url.authority(),
                 target: url.target.clone(),
-                selected_address,
+                selected_address: addresses[0],
             };
             let body_limit = self.policy.response_body_bytes;
             let response = guarded_await_phase(cx, fetch_deadline, move |phase_cx| async move {
-                let _lifetime = lifetime;
+                let lifetime_guard = lifetime;
                 let wire = exchange.exchange(phase_cx, request).await?;
                 let mut response = guarded_admit_owned_response(
                     wire.status,
@@ -1935,7 +1938,7 @@ impl GuardedHttpFetcher {
                     wire.provenance,
                     false,
                 )?;
-                response._lifetime = _lifetime;
+                response.lifetime_guard = lifetime_guard;
                 Ok(response)
             })
             .await?;
@@ -1950,11 +1953,15 @@ impl GuardedHttpFetcher {
         let policy = self.policy.clone();
         let response = guarded_await_phase(cx, fetch_deadline, move |phase_cx| async move {
             // Keep capacity until this child and all of its I/O resources drop.
-            let _lifetime = lifetime;
+            let lifetime_guard = lifetime;
             guarded_fetch_checkpoint(&phase_cx)?;
-            let tcp = NativeTcpStream::connect(selected_address)
-                .await
-                .map_err(|error| GuardedHttpFetchError::Connect(error.to_string()))?;
+            let (tcp, selected_address) = guarded_connect_addresses(
+                &phase_cx,
+                addresses,
+                fetch_deadline,
+                NativeTcpStream::connect,
+            )
+            .await?;
             tcp.set_nodelay(true)
                 .map_err(|error| GuardedHttpFetchError::Connect(error.to_string()))?;
             guarded_fetch_checkpoint(&phase_cx)?;
@@ -1983,7 +1990,7 @@ impl GuardedHttpFetcher {
                 provenance,
                 false,
             )?;
-            response._lifetime = _lifetime;
+            response.lifetime_guard = lifetime_guard;
             Ok(response)
         })
         .await?;
@@ -2005,7 +2012,7 @@ impl GuardedHttpFetcher {
         lifetime: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Vec<IpAddr>, GuardedHttpFetchError> {
         // ONE resolution path. Production and any caller-supplied resolver both
-        // arrive here, and both are fenced by `guarded_select_address` after.
+        // arrive here, and both are fenced by `guarded_admit_addresses` after.
         let resolver = Arc::clone(&self.resolver);
         guarded_await_phase(cx, deadline, move |phase_cx| async move {
             // This clone belongs to the phase child, not merely its joiner.
@@ -2364,8 +2371,10 @@ impl GuardedHttpFetcher {
     /// through [`guarded_admit_native_response`], the admission `fetch` uses.
     /// The request bytes are exactly [`guarded_encode_post_request`]'s output.
     ///
-    /// A redirect is never followed or replayed. This method sends one request
-    /// and returns; a 3xx comes back as [`GuardedHttpRedirect`] data.
+    /// TCP failures may select another admitted address before TLS or request
+    /// transmission. TLS and HTTP failures never retry. A redirect is never
+    /// followed or replayed: this method sends one request and returns, and a
+    /// 3xx comes back as [`GuardedHttpRedirect`] data.
     pub async fn post(
         &self,
         cx: &Cx,
@@ -2448,13 +2457,13 @@ impl GuardedHttpFetcher {
             .resolve_all_with_lifetime(cx, fetch_deadline, url.host.clone(), lifetime.clone())
             .await?;
         #[cfg(test)]
-        let selected_address = guarded_select_address_with_test_loopback(
+        let addresses = guarded_admit_addresses_with_test_loopback(
             answers,
             url.port(),
             self.test_loopback_authority,
         )?;
         #[cfg(not(test))]
-        let selected_address = guarded_select_address(answers, url.port())?;
+        let addresses = guarded_admit_addresses(answers, url.port())?;
         guarded_fetch_checkpoint(cx)?;
 
         let connector = self.connector.clone();
@@ -2465,12 +2474,16 @@ impl GuardedHttpFetcher {
         let response = guarded_await_phase(cx, fetch_deadline, move |phase_cx| async move {
             // Declared before I/O resources so ordinary scope destruction
             // disposes the request/stream before releasing this capacity.
-            let _lifetime = lifetime;
+            let lifetime_guard = lifetime;
             let request = request;
             guarded_fetch_checkpoint(&phase_cx)?;
-            let tcp = NativeTcpStream::connect(selected_address)
-                .await
-                .map_err(|error| GuardedHttpFetchError::Connect(error.to_string()))?;
+            let (tcp, selected_address) = guarded_connect_addresses(
+                &phase_cx,
+                addresses,
+                fetch_deadline,
+                NativeTcpStream::connect,
+            )
+            .await?;
             tcp.set_nodelay(true)
                 .map_err(|error| GuardedHttpFetchError::Connect(error.to_string()))?;
             guarded_fetch_checkpoint(&phase_cx)?;
@@ -2505,7 +2518,7 @@ impl GuardedHttpFetcher {
                 provenance,
                 confidential,
             )?;
-            response._lifetime = _lifetime;
+            response.lifetime_guard = lifetime_guard;
             Ok(response)
         })
         .await?;
@@ -2888,27 +2901,27 @@ fn is_guarded_dns_label(label: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
-fn guarded_select_address(
+fn guarded_admit_addresses(
     answers: Vec<IpAddr>,
     port: u16,
-) -> Result<SocketAddr, GuardedHttpFetchError> {
-    guarded_select_address_inner(answers, port, None)
+) -> Result<Vec<SocketAddr>, GuardedHttpFetchError> {
+    guarded_admit_addresses_inner(answers, port, None)
 }
 
 #[cfg(test)]
-fn guarded_select_address_with_test_loopback(
+fn guarded_admit_addresses_with_test_loopback(
     answers: Vec<IpAddr>,
     port: u16,
     allowed_loopback: Option<SocketAddr>,
-) -> Result<SocketAddr, GuardedHttpFetchError> {
-    guarded_select_address_inner(answers, port, allowed_loopback)
+) -> Result<Vec<SocketAddr>, GuardedHttpFetchError> {
+    guarded_admit_addresses_inner(answers, port, allowed_loopback)
 }
 
-fn guarded_select_address_inner(
+fn guarded_admit_addresses_inner(
     answers: Vec<IpAddr>,
     port: u16,
     #[cfg_attr(not(test), allow(unused_variables))] allowed_loopback: Option<SocketAddr>,
-) -> Result<SocketAddr, GuardedHttpFetchError> {
+) -> Result<Vec<SocketAddr>, GuardedHttpFetchError> {
     if answers.is_empty() {
         return Err(GuardedHttpFetchError::ResolutionEmpty);
     }
@@ -2930,10 +2943,61 @@ fn guarded_select_address_inner(
     }
     addresses.sort_unstable();
     addresses.dedup();
-    addresses
-        .into_iter()
-        .next()
-        .ok_or(GuardedHttpFetchError::ResolutionEmpty)
+    Ok(addresses)
+}
+
+/// Connects only to the already admitted DNS answer set. Each TCP attempt gets
+/// an equal share of the remaining absolute budget, so an unresponsive first
+/// address cannot consume the time reserved for every other address. The timed
+/// future is dropped before the next attempt; there is never more than one
+/// pending socket. TLS and HTTP deliberately live outside this loop.
+///
+/// The private connector parameter lets tests hold a TCP attempt pending and
+/// observe its destruction without relying on an external blackholed network.
+async fn guarded_connect_addresses<F, Fut, T>(
+    cx: &Cx,
+    addresses: Vec<SocketAddr>,
+    deadline: asupersync::Time,
+    mut connect: F,
+) -> Result<(T, SocketAddr), GuardedHttpFetchError>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = std::io::Result<T>>,
+{
+    let count = addresses.len();
+    if count == 0 {
+        return Err(GuardedHttpFetchError::ResolutionEmpty);
+    }
+    if count > MAX_GUARDED_RESOLVED_ADDRESSES {
+        return Err(GuardedHttpFetchError::ResolutionTooMany);
+    }
+    let mut last_error = GuardedHttpFetchError::DeadlineExceeded;
+    for (index, address) in addresses.into_iter().enumerate() {
+        guarded_fetch_checkpoint(cx)?;
+        let now = time::wall_now();
+        if now >= deadline {
+            return Err(GuardedHttpFetchError::DeadlineExceeded);
+        }
+        let remaining_attempts = u32::try_from(count - index)
+            .map_err(|_| GuardedHttpFetchError::ResolutionTooMany)?;
+        let remaining = Duration::from_nanos(deadline.duration_since(now));
+        let attempt_deadline = now + remaining / remaining_attempts;
+        let result = time::timeout_at(attempt_deadline, connect(address)).await;
+        guarded_fetch_checkpoint(cx)?;
+        if time::wall_now() >= deadline {
+            return Err(GuardedHttpFetchError::DeadlineExceeded);
+        }
+        match result {
+            Ok(Ok(stream)) => return Ok((stream, address)),
+            Ok(Err(error)) => {
+                // Keep only the last bounded OS failure, never accumulate an
+                // error per DNS answer or attach request/credential bytes.
+                last_error = GuardedHttpFetchError::Connect(error.to_string());
+            }
+            Err(_) => last_error = GuardedHttpFetchError::DeadlineExceeded,
+        }
+    }
+    Err(last_error)
 }
 
 fn canonical_guarded_ip(address: IpAddr) -> IpAddr {
@@ -4666,10 +4730,40 @@ pub enum StreamableHttpRequestResponseMessage {
 }
 
 struct QueuedResponse {
-    request_id: Option<RequestId>,
+    request_key: Option<Arc<CorrelationKey>>,
     message: StreamableHttpRequestResponseMessage,
     serialized_bytes: usize,
     terminal: bool,
+}
+
+impl QueuedResponse {
+    fn belongs_to(&self, owner: &Arc<CorrelationKey>) -> bool {
+        // The pointer distinguishes this body from a later owner of the same ID.
+        self.request_key
+            .as_ref()
+            .is_some_and(|key| Arc::ptr_eq(key, owner))
+    }
+}
+
+type StreamableRequestStates =
+    HashMap<Arc<CorrelationKey>, Arc<StreamableHttpRequestCancellationState>>;
+
+fn streamable_request_key(id: &RequestId) -> Result<CorrelationKey, TransportError> {
+    id.correlation_key().map_err(|error| {
+        TransportError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
+    })
+}
+
+fn try_request_states(
+    states: &Mutex<StreamableRequestStates>,
+) -> Result<std::sync::MutexGuard<'_, StreamableRequestStates>, TransportError> {
+    match states.try_lock() {
+        Ok(states) => Ok(states),
+        Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => Err(streamable_queue_full_error(
+            "streamable HTTP request-response registry is busy",
+        )),
+    }
 }
 
 struct StreamableResponseMailbox {
@@ -4820,7 +4914,7 @@ impl StreamableHttpRequestIngress {
 pub struct StreamableHttpResponseStream {
     codec: Codec,
     mailbox: Arc<Mutex<StreamableResponseMailbox>>,
-    request_states: Arc<Mutex<HashMap<RequestId, Arc<StreamableHttpRequestCancellationState>>>>,
+    request_states: Arc<Mutex<StreamableRequestStates>>,
     pending_count: Arc<AtomicUsize>,
     endpoint_count: Arc<AtomicUsize>,
     active_admissions: Arc<AtomicUsize>,
@@ -4891,21 +4985,26 @@ impl StreamableHttpResponseStream {
         &self,
         request_id: Option<&RequestId>,
     ) -> Result<Option<JsonRpcResponse>, TransportError> {
-        if let Some(request_id) = request_id {
-            if self.request_is_live(request_id)? {
+        let request_key = request_id.map(streamable_request_key).transpose()?;
+        // Keep registration and unowned dequeue atomic. An owner must not
+        // register and publish its terminal response between these operations.
+        let states = if let Some(key) = &request_key {
+            let states = try_request_states(&self.request_states)?;
+            if states.contains_key(key) {
                 return Err(TransportError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "request-owned Streamable HTTP messages must use their bound SSE response body",
                 )));
             }
-        }
+            Some(states)
+        } else {
+            None
+        };
         let queued = self.pop_matching(|queued| {
-            matches!(
-                &queued.message,
-                StreamableHttpRequestResponseMessage::Response(response)
-                    if response.id.as_ref() == request_id
-            )
+            queued.request_key.as_deref() == request_key.as_ref()
+                && matches!(&queued.message, StreamableHttpRequestResponseMessage::Response(_))
         })?;
+        drop(states);
         Ok(queued.map(|queued| match queued.message {
             StreamableHttpRequestResponseMessage::Response(response) => response,
             StreamableHttpRequestResponseMessage::Notification(_)
@@ -4973,17 +5072,17 @@ impl StreamableHttpResponseStream {
 
     fn pop_request_message(
         &self,
-        request_id: &RequestId,
+        key: &Arc<CorrelationKey>,
     ) -> Result<Option<QueuedResponse>, TransportError> {
-        self.pop_matching(|queued| queued.request_id.as_ref() == Some(request_id))
+        self.pop_matching(|queued| queued.belongs_to(key))
     }
 
     fn pop_request_response(
         &self,
-        request_id: &RequestId,
+        key: &Arc<CorrelationKey>,
     ) -> Result<Option<JsonRpcResponse>, TransportError> {
         if let Some(response) =
-            try_pop_streamable_request_response(&self.mailbox, &self.pending_count, request_id)?
+            try_pop_streamable_request_response(&self.mailbox, &self.pending_count, key)?
         {
             return Ok(Some(response));
         }
@@ -4993,7 +5092,7 @@ impl StreamableHttpResponseStream {
             match try_pop_streamable_request_response(
                 &self.mailbox,
                 &self.pending_count,
-                request_id,
+                key,
             )? {
                 Some(response) => Ok(Some(response)),
                 None => Err(TransportError::Closed),
@@ -5003,34 +5102,13 @@ impl StreamableHttpResponseStream {
         }
     }
 
-    fn request_is_live(&self, request_id: &RequestId) -> Result<bool, TransportError> {
-        let request_states = match self.request_states.try_lock() {
-            Ok(request_states) => request_states,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                return Err(streamable_queue_full_error(
-                    "streamable HTTP request-response registry is busy",
-                ));
-            }
-        };
-        Ok(request_states.contains_key(request_id))
-    }
-
     fn request_response_guard_is_active(
         &self,
         cancellation: &StreamableHttpRequestCancellation,
     ) -> Result<bool, TransportError> {
-        let request_states = match self.request_states.try_lock() {
-            Ok(request_states) => request_states,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                return Err(streamable_queue_full_error(
-                    "streamable HTTP request-response registry is busy",
-                ));
-            }
-        };
+        let request_states = try_request_states(&self.request_states)?;
         Ok(request_states
-            .get(cancellation.request_id())
+            .get(&cancellation.state.key)
             .is_some_and(|state| Arc::ptr_eq(state, &cancellation.state)))
     }
 
@@ -5085,7 +5163,7 @@ impl StreamableHttpResponseStream {
                 streamable_queue_full_error("streamable response byte budget is full")
             })?;
         mailbox.queue.push_back(QueuedResponse {
-            request_id: Some(cancellation.request_id().clone()),
+            request_key: Some(cancellation.state.key.clone()),
             message,
             serialized_bytes,
             terminal,
@@ -5099,14 +5177,9 @@ impl StreamableHttpResponseStream {
         &self,
         cx: &Cx,
         cancellation: &StreamableHttpRequestCancellation,
-        response: JsonRpcResponse,
+        mut response: JsonRpcResponse,
     ) -> Result<(), TransportError> {
-        if response.id.as_ref() != Some(cancellation.request_id()) {
-            return Err(TransportError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "streamable HTTP response ID does not match its request response body",
-            )));
-        }
+        cancellation.bind_response_id(&mut response)?;
         cancellation.checkpoint(cx)?;
         if !self.request_response_guard_is_active(cancellation)? {
             return Err(TransportError::Io(std::io::Error::new(
@@ -5182,7 +5255,7 @@ impl StreamableHttpResponseStream {
         })
     }
 
-    fn discard_request_messages(&self, request_id: &RequestId) {
+    fn discard_request_messages(&self, key: &Arc<CorrelationKey>) {
         let mut mailbox = self
             .mailbox
             .lock()
@@ -5190,7 +5263,7 @@ impl StreamableHttpResponseStream {
         let mut discarded_count = 0;
         let mut discarded_bytes = 0;
         mailbox.queue.retain(|queued| {
-            if queued.request_id.as_ref() == Some(request_id) {
+            if queued.belongs_to(key) {
                 discarded_count += 1;
                 discarded_bytes += queued.serialized_bytes;
                 false
@@ -5292,23 +5365,17 @@ impl StreamableHttpResponseStream {
             return Err(TransportError::Closed);
         }
 
+        let key = Arc::new(streamable_request_key(&request_id)?);
         let state = Arc::new(StreamableHttpRequestCancellationState {
-            request_id: request_id.clone(),
+            key,
+            request_id,
             cancelled: AtomicBool::new(false),
             terminal_committed: AtomicBool::new(false),
             response_commit_gate: Mutex::new(()),
             request_cancellation: McpRequestCancellation::new(),
         });
-        let mut request_states = match self.request_states.try_lock() {
-            Ok(request_states) => request_states,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                return Err(streamable_queue_full_error(
-                    "streamable HTTP request-response registry is busy",
-                ));
-            }
-        };
-        if request_states.contains_key(&request_id) {
+        let mut request_states = try_request_states(&self.request_states)?;
+        if request_states.contains_key(&state.key) {
             return Err(TransportError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 "streamable HTTP request already has a live response body",
@@ -5326,7 +5393,7 @@ impl StreamableHttpResponseStream {
         if mailbox
             .queue
             .iter()
-            .any(|queued| queued.request_id.as_ref() == Some(&request_id))
+            .any(|queued| queued.request_key.as_ref() == Some(&state.key))
         {
             return Err(TransportError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -5334,10 +5401,9 @@ impl StreamableHttpResponseStream {
             )));
         }
         drop(mailbox);
-        request_states.insert(request_id.clone(), Arc::clone(&state));
+        request_states.insert(state.key.clone(), Arc::clone(&state));
         Ok(StreamableHttpRequestResponseStream {
             responses: self.clone(),
-            request_id,
             request_states: Arc::clone(&self.request_states),
             cancellation: StreamableHttpRequestCancellation { state },
             finished: AtomicBool::new(false),
@@ -5359,6 +5425,7 @@ pub struct StreamableHttpRequestCancellation {
 #[derive(Debug)]
 struct StreamableHttpRequestCancellationState {
     request_id: RequestId,
+    key: Arc<CorrelationKey>,
     cancelled: AtomicBool,
     terminal_committed: AtomicBool,
     response_commit_gate: Mutex<()>,
@@ -5366,6 +5433,20 @@ struct StreamableHttpRequestCancellationState {
 }
 
 impl StreamableHttpRequestCancellation {
+    fn bind_response_id(&self, response: &mut JsonRpcResponse) -> Result<(), TransportError> {
+        let key = response.id.as_ref().map(streamable_request_key).transpose()?;
+        if key.as_ref() != Some(self.state.key.as_ref()) {
+            return Err(TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "streamable HTTP response ID does not match its request response body",
+            )));
+        }
+        // Echo the request's original spelling even if the producer used a
+        // mathematically equivalent integer to identify the owner.
+        response.id = Some(self.request_id().clone());
+        Ok(())
+    }
+
     fn cancel(&self) {
         let _commit_gate = self
             .state
@@ -5453,8 +5534,7 @@ impl StreamableHttpRequestCancellation {
 /// can clone only the accompanying [`StreamableHttpRequestCancellation`] guard.
 pub struct StreamableHttpRequestResponseStream {
     responses: StreamableHttpResponseStream,
-    request_id: RequestId,
-    request_states: Arc<Mutex<HashMap<RequestId, Arc<StreamableHttpRequestCancellationState>>>>,
+    request_states: Arc<Mutex<StreamableRequestStates>>,
     cancellation: StreamableHttpRequestCancellation,
     finished: AtomicBool,
 }
@@ -5485,16 +5565,16 @@ impl StreamableHttpRequestResponseStream {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if request_states
-                .get(&self.request_id)
+                .get(&self.cancellation.state.key)
                 .is_some_and(|state| Arc::ptr_eq(state, &self.cancellation.state))
             {
-                request_states.remove(&self.request_id);
+                request_states.remove(&self.cancellation.state.key);
             }
             // Retirement and queued-output removal share the registry lock.
             // Reusing the same ID must not let this old owner discard a new
             // owner's output between registry removal and mailbox cleanup.
             // Registration already takes these locks in this same order.
-            self.responses.discard_request_messages(&self.request_id);
+            self.responses.discard_request_messages(&self.cancellation.state.key);
             drop(request_states);
         }
     }
@@ -5521,7 +5601,7 @@ impl StreamableHttpRequestResponseStream {
     /// Returns the request ID bound to this response body.
     #[must_use]
     pub fn request_id(&self) -> &RequestId {
-        &self.request_id
+        self.cancellation.request_id()
     }
 
     /// Returns whether this response body has reached its terminal state.
@@ -5547,7 +5627,7 @@ impl StreamableHttpRequestResponseStream {
             return Err(TransportError::Cancelled);
         }
 
-        let message = self.responses.pop_request_message(&self.request_id)?;
+        let message = self.responses.pop_request_message(&self.cancellation.state.key)?;
         if message.as_ref().is_some_and(|queued| queued.terminal) {
             self.finish();
         }
@@ -5586,7 +5666,7 @@ impl StreamableHttpRequestResponseStream {
             return Err(TransportError::Cancelled);
         }
 
-        let response = self.responses.pop_request_response(&self.request_id)?;
+        let response = self.responses.pop_request_response(&self.cancellation.state.key)?;
         if response.is_some() {
             self.finish();
         }
@@ -5717,7 +5797,7 @@ impl StreamableHttpRequestResponseSender {
 /// Cancels every response owner and releases queued output after the caller
 /// has sealed response admission and settled admissions already in progress.
 fn terminate_streamable_responses(
-    request_states: &Mutex<HashMap<RequestId, Arc<StreamableHttpRequestCancellationState>>>,
+    request_states: &Mutex<StreamableRequestStates>,
     mailbox: &Mutex<StreamableResponseMailbox>,
     pending_count: &AtomicUsize,
 ) {
@@ -5792,7 +5872,7 @@ fn try_pop_streamable_response(
 fn try_pop_streamable_request_response(
     mailbox: &Mutex<StreamableResponseMailbox>,
     pending_count: &AtomicUsize,
-    request_id: &RequestId,
+    key: &Arc<CorrelationKey>,
 ) -> Result<Option<JsonRpcResponse>, TransportError> {
     let mut mailbox = match mailbox.try_lock() {
         Ok(mailbox) => mailbox,
@@ -5806,7 +5886,7 @@ fn try_pop_streamable_request_response(
     let Some(position) = mailbox
         .queue
         .iter()
-        .position(|queued| queued.request_id.as_ref() == Some(request_id))
+        .position(|queued| queued.belongs_to(key))
     else {
         return Ok(None);
     };
@@ -5982,8 +6062,7 @@ pub struct StreamableHttpTransport {
     /// Bounded, correlation-aware response mailbox.
     response_mailbox: Arc<Mutex<StreamableResponseMailbox>>,
     /// Live request-owned response bodies keyed by their JSON-RPC request ID.
-    request_response_states:
-        Arc<Mutex<HashMap<RequestId, Arc<StreamableHttpRequestCancellationState>>>>,
+    request_response_states: Arc<Mutex<StreamableRequestStates>>,
     response_pending_count: Arc<AtomicUsize>,
     response_endpoint_count: Arc<AtomicUsize>,
     response_active_admissions: Arc<AtomicUsize>,
@@ -6243,37 +6322,10 @@ impl StreamableHttpTransport {
         &self,
         cancellation: &StreamableHttpRequestCancellation,
     ) -> Result<bool, TransportError> {
-        let request_states = match self.request_response_states.try_lock() {
-            Ok(request_states) => request_states,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                return Err(streamable_queue_full_error(
-                    "streamable HTTP request-response registry is busy",
-                ));
-            }
-        };
+        let request_states = try_request_states(&self.request_response_states)?;
         Ok(request_states
-            .get(cancellation.request_id())
+            .get(&cancellation.state.key)
             .is_some_and(|state| Arc::ptr_eq(state, &cancellation.state)))
-    }
-
-    fn response_is_bound_to_live_request(
-        &self,
-        response: &JsonRpcResponse,
-    ) -> Result<bool, TransportError> {
-        let Some(request_id) = response.id.as_ref() else {
-            return Ok(false);
-        };
-        let request_states = match self.request_response_states.try_lock() {
-            Ok(request_states) => request_states,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                return Err(streamable_queue_full_error(
-                    "streamable HTTP request-response registry is busy",
-                ));
-            }
-        };
-        Ok(request_states.contains_key(request_id))
     }
 
     /// Commits a final response for one live request response body.
@@ -6286,14 +6338,9 @@ impl StreamableHttpTransport {
         &mut self,
         cx: &Cx,
         cancellation: &StreamableHttpRequestCancellation,
-        response: JsonRpcResponse,
+        mut response: JsonRpcResponse,
     ) -> Result<(), TransportError> {
-        if response.id.as_ref() != Some(cancellation.request_id()) {
-            return Err(TransportError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "streamable HTTP response ID does not match its request response body",
-            )));
-        }
+        cancellation.bind_response_id(&mut response)?;
         cancellation.checkpoint(cx)?;
         if !self.request_response_guard_is_active(cancellation)? {
             return Err(TransportError::Io(std::io::Error::new(
@@ -6304,7 +6351,7 @@ impl StreamableHttpTransport {
         cancellation.with_message_commit(cx, true, || {
             self.enqueue_message(
                 cx,
-                Some(cancellation.request_id().clone()),
+                Some(cancellation.state.key.clone()),
                 StreamableHttpRequestResponseMessage::Response(response),
                 Some(cancellation),
             )
@@ -6339,7 +6386,7 @@ impl StreamableHttpTransport {
         cancellation.with_message_commit(cx, false, || {
             self.enqueue_message(
                 cx,
-                Some(cancellation.request_id().clone()),
+                Some(cancellation.state.key.clone()),
                 StreamableHttpRequestResponseMessage::Notification(notification),
                 Some(cancellation),
             )
@@ -6369,7 +6416,7 @@ impl StreamableHttpTransport {
         cancellation.with_message_commit(cx, false, || {
             self.enqueue_message(
                 cx,
-                Some(cancellation.request_id().clone()),
+                Some(cancellation.state.key.clone()),
                 StreamableHttpRequestResponseMessage::Request(request),
                 Some(cancellation),
             )
@@ -6379,7 +6426,7 @@ impl StreamableHttpTransport {
     fn enqueue_message(
         &mut self,
         cx: &Cx,
-        request_id: Option<RequestId>,
+        request_key: Option<Arc<CorrelationKey>>,
         message: StreamableHttpRequestResponseMessage,
         request_cancellation: Option<&StreamableHttpRequestCancellation>,
     ) -> Result<(), TransportError> {
@@ -6414,6 +6461,20 @@ impl StreamableHttpTransport {
         if let Some(cancellation) = request_cancellation {
             cancellation.checkpoint(cx)?;
         }
+        // Registration holds the same registry lock while inspecting the
+        // mailbox. Only one of a live owner or unowned output may claim a key.
+        let unowned_states = if let (None, Some(key)) = (request_cancellation, &request_key) {
+            let states = try_request_states(&self.request_response_states)?;
+            if states.contains_key(key) {
+                return Err(TransportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "request-bound Streamable HTTP responses must use send_response_for_request",
+                )));
+            }
+            Some(states)
+        } else {
+            None
+        };
         let mut mailbox = match self.response_mailbox.try_lock() {
             Ok(mailbox) => mailbox,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -6444,13 +6505,14 @@ impl StreamableHttpTransport {
                 streamable_queue_full_error("streamable response byte budget is full")
             })?;
         mailbox.queue.push_back(QueuedResponse {
-            request_id,
+            request_key,
             terminal: matches!(&message, StreamableHttpRequestResponseMessage::Response(_)),
             message,
             serialized_bytes,
         });
         mailbox.retained_bytes = prospective;
         self.response_pending_count.fetch_add(1, Ordering::Release);
+        drop(unowned_states);
         Ok(())
     }
 
@@ -6523,15 +6585,9 @@ impl Transport for StreamableHttpTransport {
 
         match message {
             JsonRpcMessage::Response(response) => {
-                if self.response_is_bound_to_live_request(response)? {
-                    return Err(TransportError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "request-bound Streamable HTTP responses must use send_response_for_request",
-                    )));
-                }
                 self.enqueue_message(
                     cx,
-                    response.id.clone(),
+                    response.id.as_ref().map(streamable_request_key).transpose()?.map(Arc::new),
                     StreamableHttpRequestResponseMessage::Response(response.clone()),
                     None,
                 )?;
@@ -7133,6 +7189,24 @@ impl DualEraHttpLegacySseResponse {
         self.pending.store(0, Ordering::Release);
     }
 
+    fn deliver_message(
+        &self,
+        message: LegacySseLiveMessage,
+    ) -> Result<SseEvent, DualEraHttpEndpointError> {
+        // A writer can wake for a queued message after session.close() has
+        // revoked this generation and reset its pending count. A reconnect
+        // uses fresh atomics, so a lost reservation always means closure.
+        let released = self
+            .pending
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+                pending.checked_sub(1)
+            });
+        if released.is_err() || !self.active.load(Ordering::Acquire) {
+            return Err(DualEraHttpEndpointError::Transport(TransportError::Closed));
+        }
+        Ok(SseEvent::message(message.data))
+    }
+
     /// Returns the HTTP status and headers to send before the live SSE body.
     #[must_use]
     pub fn response(&self) -> &HttpResponse {
@@ -7161,11 +7235,7 @@ impl DualEraHttpLegacySseResponse {
             return Ok(Some(event));
         }
         match self.receiver.try_recv() {
-            Ok(message) => {
-                let previous = self.pending.fetch_sub(1, Ordering::AcqRel);
-                debug_assert!(previous > 0, "legacy SSE live-event count underflow");
-                Ok(Some(SseEvent::message(message.data)))
-            }
+            Ok(message) => self.deliver_message(message).map(Some),
             Err(mpsc::RecvError::Empty) => Ok(None),
             Err(mpsc::RecvError::Disconnected) => {
                 Err(DualEraHttpEndpointError::Transport(TransportError::Closed))
@@ -7198,60 +7268,24 @@ impl DualEraHttpLegacySseResponse {
         }
 
         match self.receiver.recv(cx).await {
-            Ok(message) => {
-                let previous = self.pending.fetch_sub(1, Ordering::AcqRel);
-                debug_assert!(previous > 0, "legacy SSE live-event count underflow");
-                Ok(SseEvent::message(message.data))
-            }
+            Ok(message) => self.deliver_message(message),
             Err(mpsc::RecvError::Disconnected) => {
                 Err(DualEraHttpEndpointError::Transport(TransportError::Closed))
             }
-            Err(mpsc::RecvError::Cancelled) => Err(DualEraHttpEndpointError::Transport(
-                TransportError::Cancelled,
-            )),
+            Err(mpsc::RecvError::Cancelled) => {
+                self.deactivate();
+                Err(DualEraHttpEndpointError::Transport(
+                    TransportError::Cancelled,
+                ))
+            }
             Err(mpsc::RecvError::Empty) => unreachable!("a waiting receive cannot return Empty"),
         }
     }
 
     pub fn recv_event(&mut self, cx: &Cx) -> Result<SseEvent, DualEraHttpEndpointError> {
-        if let Err(error) = http_checkpoint(cx) {
-            self.deactivate();
-            return Err(DualEraHttpEndpointError::Transport(error));
-        }
-        if !self.active.load(Ordering::Acquire) {
-            return Err(DualEraHttpEndpointError::Transport(TransportError::Closed));
-        }
-        if let Some(event) = self.initial_events.pop_front() {
-            return Ok(event);
-        }
-
         loop {
-            if let Err(error) = http_checkpoint(cx) {
-                self.deactivate();
-                return Err(DualEraHttpEndpointError::Transport(error));
-            }
-            if !self.active.load(Ordering::Acquire) {
-                return Err(DualEraHttpEndpointError::Transport(TransportError::Closed));
-            }
-            match self.receiver.try_recv() {
-                Ok(message) => {
-                    let previous = self.pending.fetch_sub(1, Ordering::AcqRel);
-                    debug_assert!(previous > 0, "legacy SSE live-event count underflow");
-                    return Ok(SseEvent::message(message.data));
-                }
-                Err(mpsc::RecvError::Empty) => {
-                    // This poll loop runs on a blocking thread; without a
-                    // pause it spins one core at 100% between events.
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(mpsc::RecvError::Disconnected) => {
-                    return Err(DualEraHttpEndpointError::Transport(TransportError::Closed));
-                }
-                Err(mpsc::RecvError::Cancelled) => {
-                    return Err(DualEraHttpEndpointError::Transport(
-                        TransportError::Cancelled,
-                    ));
-                }
+            if let Some(event) = self.try_recv_event(cx)? {
+                return Ok(event);
             }
             std::thread::sleep(self.poll_interval);
         }
@@ -7718,6 +7752,7 @@ impl DualEraHttpSession {
         &self,
         message: &JsonRpcMessage,
     ) -> Result<String, DualEraHttpEndpointError> {
+        crate::sse::validate_legacy_sse_outbound(message, Legacy2024Direction::ServerToClient)?;
         let mut encoded = match message {
             JsonRpcMessage::Request(request) => self.legacy_codec.encode_request(request)?,
             JsonRpcMessage::Response(response) => self.legacy_codec.encode_response(response)?,
@@ -10240,10 +10275,11 @@ X/aCEJ5+hA==
     fn guarded_https_url_public_address_selects_deterministically() {
         let url =
             GuardedHttpsUrl::parse("https://PUBLIC.example:8443/a?b=c").expect("bounded HTTPS URL");
-        let selected = guarded_select_address(
+        let addresses = guarded_admit_addresses(
             vec![
                 IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35)),
                 IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x5db8, 0xd822)),
             ],
             url.port(),
         )
@@ -10251,7 +10287,13 @@ X/aCEJ5+hA==
 
         assert_eq!(url.host(), "public.example");
         assert_eq!(url.target(), "/a?b=c");
-        assert_eq!(selected, SocketAddr::from(([93, 184, 216, 34], 8443)));
+        assert_eq!(
+            addresses,
+            vec![
+                SocketAddr::from(([93, 184, 216, 34], 8443)),
+                SocketAddr::from(([93, 184, 216, 35], 8443)),
+            ]
+        );
     }
 
     #[test]
@@ -10267,7 +10309,7 @@ X/aCEJ5+hA==
             let input_snapshot = answers.clone();
 
             assert_eq!(
-                guarded_select_address(answers.clone(), 443),
+                guarded_admit_addresses(answers.clone(), 443),
                 Err(GuardedHttpFetchError::DisallowedResolvedAddress(
                     canonical_guarded_ip(prohibited)
                 ))
@@ -10275,8 +10317,8 @@ X/aCEJ5+hA==
             assert_eq!(answers, input_snapshot);
         }
         assert_eq!(
-            guarded_select_address(vec![public], 443),
-            Ok(SocketAddr::from(([93, 184, 216, 34], 443)))
+            guarded_admit_addresses(vec![public], 443),
+            Ok(vec![SocketAddr::from(([93, 184, 216, 34], 443))])
         );
         assert!(is_public_guarded_ip(adjacent_public));
     }
@@ -10287,13 +10329,222 @@ X/aCEJ5+hA==
         let allowed = SocketAddr::from((Ipv4Addr::LOCALHOST, 9443));
 
         assert_eq!(
-            guarded_select_address_with_test_loopback(vec![loopback], 9443, Some(allowed)),
-            Ok(allowed)
+            guarded_admit_addresses_with_test_loopback(vec![loopback], 9443, Some(allowed)),
+            Ok(vec![allowed])
         );
         assert_eq!(
-            guarded_select_address_with_test_loopback(vec![loopback], 9444, Some(allowed)),
+            guarded_admit_addresses_with_test_loopback(vec![loopback], 9444, Some(allowed)),
             Err(GuardedHttpFetchError::DisallowedResolvedAddress(loopback))
         );
+    }
+
+    #[test]
+    fn guarded_connect_live_failure_falls_through_to_a_working_socket() {
+        fastmcp_core::block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("loopback listener");
+            let live = listener.local_addr().expect("listener address");
+            // Port zero cannot name a listening peer. The private connector
+            // test uses it to induce an OS connect error without a racy
+            // reserve/drop of another process's ephemeral port.
+            let refused = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+            let mut attempted = Vec::new();
+            let deadline = time::wall_now() + Duration::from_secs(10);
+            let (mut stream, selected) = guarded_connect_addresses(
+                &cx,
+                vec![refused, live],
+                deadline,
+                |address| {
+                    attempted.push(address);
+                    NativeTcpStream::connect(address)
+                },
+            )
+            .await
+            .expect("second admitted socket connects");
+            assert_eq!(selected, live);
+            assert_eq!(attempted, vec![refused, live]);
+
+            let (mut peer, _) = time::timeout_at(deadline, listener.accept())
+                .await
+                .expect("accept bound")
+                .expect("winning connection");
+            time::timeout_at(deadline, stream.write_all(b"selected-peer"))
+                .await
+                .expect("write bound")
+                .expect("write winning socket");
+            let mut received = [0_u8; 13];
+            time::timeout_at(deadline, peer.read_exact(&mut received))
+                .await
+                .expect("read bound")
+                .expect("read winning socket");
+            assert_eq!(&received, b"selected-peer");
+        });
+    }
+
+    #[test]
+    fn guarded_connect_live_success_never_opens_a_second_socket() {
+        fastmcp_core::block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let first = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("first loopback listener");
+            let second = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("second loopback listener");
+            let addresses = vec![
+                first.local_addr().expect("first listener address"),
+                second.local_addr().expect("second listener address"),
+            ];
+            let mut attempted = Vec::new();
+            let deadline = time::wall_now() + Duration::from_secs(10);
+            let (mut stream, selected) = guarded_connect_addresses(
+                &cx,
+                addresses.clone(),
+                deadline,
+                |address| {
+                    attempted.push(address);
+                    NativeTcpStream::connect(address)
+                },
+            )
+            .await
+            .expect("first socket connects");
+            assert_eq!(selected, addresses[0]);
+            assert_eq!(attempted, vec![addresses[0]]);
+            let (peer, _) = time::timeout_at(deadline, first.accept())
+                .await
+                .expect("accept bound")
+                .expect("first accepted socket");
+            drop(peer);
+            let mut byte = [0_u8; 1];
+            assert_eq!(
+                time::timeout_at(deadline, stream.read(&mut byte))
+                    .await
+                    .expect("peer-close bound")
+                    .expect("peer closes after TCP success"),
+                0
+            );
+            // The connection owner observes the terminal failure; it does not
+            // re-enter address selection or send anything to the second peer.
+            assert_eq!(attempted, vec![addresses[0]]);
+        });
+    }
+
+    #[test]
+    fn guarded_connect_timed_out_attempt_drops_before_next_candidate() {
+        struct PendingSocket(Arc<AtomicUsize>);
+        impl Drop for PendingSocket {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fastmcp_core::block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let addresses = vec![
+                SocketAddr::from(([93, 184, 216, 34], 443)),
+                SocketAddr::from(([93, 184, 216, 35], 443)),
+            ];
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let mut attempted = Vec::new();
+            let first = addresses[0];
+            let second = addresses[1];
+            let result = guarded_connect_addresses(
+                &cx,
+                addresses.clone(),
+                time::wall_now() + Duration::from_secs(2),
+                |address| {
+                    attempted.push(address);
+                    let dropped = Arc::clone(&dropped);
+                    async move {
+                        if address == first {
+                            let _pending = PendingSocket(dropped);
+                            std::future::pending::<std::io::Result<()>>().await
+                        } else {
+                            assert_eq!(dropped.load(Ordering::SeqCst), 1);
+                            Ok(())
+                        }
+                    }
+                },
+            )
+            .await;
+            assert_eq!(result, Ok(((), second)));
+            assert_eq!(attempted, addresses);
+            assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn guarded_connect_cancellation_and_expired_deadline_stop_candidate_attempts() {
+        fastmcp_core::block_on(async {
+            let addresses = vec![
+                SocketAddr::from(([93, 184, 216, 34], 443)),
+                SocketAddr::from(([93, 184, 216, 35], 443)),
+            ];
+            let cx = Cx::for_testing();
+            let mut attempts = 0;
+            let expired = guarded_connect_addresses(
+                &cx,
+                addresses.clone(),
+                time::wall_now(),
+                |_| {
+                    attempts += 1;
+                    std::future::ready(Ok(()))
+                },
+            )
+            .await;
+            assert_eq!(expired, Err(GuardedHttpFetchError::DeadlineExceeded));
+            assert_eq!(attempts, 0);
+
+            let cancelled = guarded_connect_addresses(
+                &cx,
+                addresses,
+                time::wall_now() + Duration::from_secs(10),
+                |_| {
+                    attempts += 1;
+                    cx.set_cancel_requested(true);
+                    std::future::ready(Err::<(), _>(std::io::Error::from(
+                        std::io::ErrorKind::ConnectionRefused,
+                    )))
+                },
+            )
+            .await;
+            assert_eq!(cancelled, Err(GuardedHttpFetchError::Cancelled));
+            assert_eq!(attempts, 1);
+        });
+    }
+
+    #[test]
+    fn guarded_connect_exhaustion_keeps_only_the_final_failure() {
+        fastmcp_core::block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let first = SocketAddr::from(([93, 184, 216, 34], 443));
+            let last = SocketAddr::from(([93, 184, 216, 35], 443));
+            let mut attempted = Vec::new();
+            let result = guarded_connect_addresses(
+                &cx,
+                vec![first, last],
+                time::wall_now() + Duration::from_secs(10),
+                |address| {
+                    attempted.push(address);
+                    let message = if address == first {
+                        "first connect failure"
+                    } else {
+                        "last connect failure"
+                    };
+                    std::future::ready(Err::<(), _>(std::io::Error::other(message)))
+                },
+            )
+            .await;
+            assert_eq!(
+                result,
+                Err(GuardedHttpFetchError::Connect(
+                    "last connect failure".to_owned()
+                ))
+            );
+            assert_eq!(attempted, vec![first, last]);
+        });
     }
 
     #[test]
@@ -12458,6 +12709,69 @@ Content-Length: {}\r\n\
     }
 
     #[test]
+    fn streamable_http_numeric_alias_shares_one_owner_and_echoes_its_wire_id() {
+        let mut transport = StreamableHttpTransport::with_capacity(4).unwrap();
+        let responses = transport.response_stream().unwrap();
+        let cx = Cx::for_testing();
+        let wire_id = RequestId::Integer("1.0".into());
+        let alias = RequestId::Integer("1e0".into());
+        let string_id = RequestId::String("1".into());
+        let body = responses.for_request(wire_id.clone()).unwrap();
+        let sibling = responses.for_request(string_id.clone()).unwrap();
+        assert!(matches!(
+            responses.for_request(alias.clone()),
+            Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        let result = |id| JsonRpcResponse::success(id, serde_json::json!({"ok": true}));
+        assert!(matches!(
+            transport.send(&cx, &JsonRpcMessage::Response(result(alias.clone()))),
+            Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            body.sender().send_response(&cx, result(string_id.clone())),
+            Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        let old_sender = body.sender();
+        old_sender.send_response(&cx, result(alias.clone())).unwrap();
+        assert!(matches!(
+            responses.pop_response(Some(&RequestId::Number(1))),
+            Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert_eq!(body.pop_response().unwrap().unwrap().id, Some(wire_id));
+        assert!(sibling.pop_response().unwrap().is_none());
+        let replacement = responses.for_request(alias.clone()).unwrap();
+        assert!(old_sender.send_response(&cx, result(alias.clone())).is_err());
+        transport
+            .send_response_for_request(&cx, &replacement.cancellation(), result(RequestId::Number(1)))
+            .unwrap();
+        assert_eq!(replacement.pop_response().unwrap().unwrap().id, Some(alias));
+        sibling.sender().send_response(&cx, result(string_id.clone())).unwrap();
+        assert_eq!(sibling.pop_response().unwrap().unwrap().id, Some(string_id));
+        assert_eq!(responses.pending_responses(), 0);
+    }
+
+    #[test]
+    fn streamable_http_numeric_alias_finds_unowned_output_before_id_reuse() {
+        let mut transport = StreamableHttpTransport::new();
+        let responses = transport.response_stream().unwrap();
+        let cx = Cx::for_testing();
+        let original = RequestId::Integer("170e-1".into());
+        let alias = RequestId::Number(17);
+        transport.send(
+            &cx,
+            &JsonRpcMessage::Response(JsonRpcResponse::success(original.clone(), serde_json::json!({}))),
+        ).unwrap();
+        assert!(matches!(
+            responses.for_request(alias.clone()),
+            Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert!(responses.pop_response(Some(&RequestId::String("17".into()))).unwrap().is_none());
+        assert_eq!(responses.pop_response(Some(&alias)).unwrap().unwrap().id, Some(original));
+        let body = responses.for_request(alias).unwrap();
+        assert!(body.pop_response().unwrap().is_none());
+    }
+
+    #[test]
     fn streamable_http_subscription_cancellation_is_one_terminal_for_its_owner() {
         let mut transport = StreamableHttpTransport::new();
         let responses = transport.response_stream().unwrap();
@@ -12679,7 +12993,7 @@ Content-Length: {}\r\n\
             if cancellation.is_cancelled() {
                 match responses.request_states.try_lock() {
                     Err(TryLockError::WouldBlock) => break true,
-                    Ok(states) if !states.contains_key(&RequestId::Number(704)) => break false,
+                    Ok(states) if !states.contains_key(&cancellation.state.key) => break false,
                     Ok(_) => {}
                     Err(TryLockError::Poisoned(_)) => break false,
                 }
@@ -15629,6 +15943,37 @@ Content-Length: {}\r\n\
 
     #[cfg(feature = "legacy-2024-11-05")]
     #[test]
+    fn dual_era_legacy_parked_writer_discards_queued_message_on_session_close() {
+        let mut session = dual_era_endpoint().open_session().expect("open session");
+        let cx = Cx::for_testing();
+        let stream = session
+            .handle(&cx, HttpRequest::new(HttpMethod::Get, "/legacy/sse"))
+            .expect("open legacy SSE");
+        let DualEraHttpEndpointResponse::LegacySse(mut stream) = stream else {
+            panic!("expected a live response body");
+        };
+        stream.recv_event(&cx).expect("initial endpoint");
+        let mut receive = std::pin::pin!(stream.recv_event_async(&cx));
+        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(receive.as_mut().poll(&mut task).is_pending());
+        session
+            .publish_legacy_message(&JsonRpcMessage::Response(JsonRpcResponse::success(
+                RequestId::Number(1),
+                serde_json::json!({}),
+            )))
+            .expect("wake the writer with a live message");
+        session.close();
+        assert!(matches!(
+            receive.as_mut().poll(&mut task),
+            Poll::Ready(Err(DualEraHttpEndpointError::Transport(
+                TransportError::Closed
+            )))
+        ));
+        assert_eq!(session.legacy_live_pending.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
     fn dual_era_legacy_stream_cancellation_revokes_post_authority_before_reconnect() {
         let endpoint = dual_era_endpoint();
         let mut session = endpoint.open_session().expect("endpoint opens a session");
@@ -15870,6 +16215,13 @@ Content-Length: {}\r\n\
         let _endpoint = legacy_sse
             .recv_event(&cx)
             .expect("endpoint event is available before live messages");
+
+        let wrong_direction = JsonRpcMessage::Request(JsonRpcRequest::new("tools/list", None, 84_i64));
+        assert!(matches!(
+            session.publish_legacy_message(&wrong_direction),
+            Err(DualEraHttpEndpointError::Transport(TransportError::Io(error)))
+                if error.kind() == std::io::ErrorKind::InvalidInput
+        ));
 
         session
             .publish_legacy_message(&JsonRpcMessage::Response(JsonRpcResponse::success(

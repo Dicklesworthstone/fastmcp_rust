@@ -6,10 +6,13 @@
 //! guarded [`super::response::EnterpriseExchangeDriver`] can consume its code
 //! grant directly for native HTTPS redemption. These codecs do not launch a
 //! browser or create deployment/dispatch receipts.
-//! Its in-memory owners are not the durable pending-flow store required for
-//! enterprise activation. An embedding must separately provide the attested
-//! browser, persistent custody, replay and identity authorities before using
-//! these codecs in an operational enterprise authorization flow.
+//! The optional `persistence` consumer commits challenges before browser effects,
+//! verifies a configured adapter's signed receipt for the exact sealed GET,
+//! and admits callbacks only after its durable launch transition. It retains
+//! protected codes for restart and claims them before native redemption. The
+//! adapter remains part of the identity trust boundary; its signature alone
+//! does not prove what a browser sent. Qualified storage, adapter conformance,
+//! replay and final identity authorities remain necessary for full activation.
 //! HTTPS checks here admit URL syntax only. Public-address/DNS/SSRF and origin
 //! authorization still belong to the independently guarded adapter and transport.
 
@@ -26,8 +29,9 @@ use fastmcp_protocol::security_admission::{SecurityDocumentKind, admit_security_
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
+use super::credentials::EnterpriseCredentialProvenance;
 use super::identity::{
-    EnterpriseOidcRelyingPartyConfiguration, EnterpriseOidcSubjectType, OidcSectorDocumentReview,
+    EnterpriseIdentitySnapshotKey, EnterpriseOidcRelyingPartyConfiguration, EnterpriseOidcSubjectType, OidcSectorDocumentReview,
     OidcSectorRegistrationRole, OidcSubjectNamespace,
 };
 use super::policy::{EnterpriseProfile, RequestedEnterpriseScopeSet, TOKEN_EXCHANGE_GRANT};
@@ -37,6 +41,9 @@ use super::response::{
     build_confidential_token_request,
 };
 use super::verification::{OidcVerificationKeys, TenantExpectation};
+
+pub mod browser;
+pub mod persistence;
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -64,6 +71,7 @@ pub enum OidcCodeFlowError {
     IssuerMismatch,
     EncodingFailed,
     TokenResponseRejected,
+    PersistentCustodyUnavailable,
 }
 
 impl fmt::Display for OidcCodeFlowError {
@@ -89,6 +97,9 @@ impl fmt::Display for OidcCodeFlowError {
             }
             Self::EncodingFailed => "enterprise OIDC confidential form serialization failed",
             Self::TokenResponseRejected => "enterprise OIDC signed token response was refused",
+            Self::PersistentCustodyUnavailable => {
+                "enterprise OIDC protected flow custody is unavailable"
+            }
         })
     }
 }
@@ -460,9 +471,23 @@ impl OidcCodeFlowConfiguration {
         created_at: SystemTime,
         expires_at: SystemTime,
     ) -> Result<PreparedOidcAuthorization, OidcCodeFlowError> {
-        let state = base64url32(state);
-        let nonce = base64url32(nonce);
-        let verifier = base64url32(verifier);
+        self.prepare_from_challenges(
+            base64url32(state),
+            base64url32(nonce),
+            base64url32(verifier),
+            created_at,
+            expires_at,
+        )
+    }
+
+    fn prepare_from_challenges(
+        &self,
+        state: SecretString,
+        nonce: SecretString,
+        verifier: SecretString,
+        created_at: SystemTime,
+        expires_at: SystemTime,
+    ) -> Result<PreparedOidcAuthorization, OidcCodeFlowError> {
         let challenge = base64url32(&digest(verifier.as_bytes(), 43)?);
         let query = form(
             &[
@@ -622,6 +647,8 @@ impl PreparedOidcAuthorization {
                     callback_digest: digest(callback_uri.as_bytes(), MAX_CALLBACK_BYTES)?,
                     created_at: received_at,
                     expires_at: self.expires_at,
+                    persistent_custody: None,
+                    pending_redemption: None,
                 }))
             }
             (None, Some(error)) => {
@@ -683,6 +710,8 @@ pub struct OidcCodeGrant {
     callback_digest: [u8; 32],
     created_at: SystemTime,
     expires_at: SystemTime,
+    persistent_custody: Option<persistence::OidcFlowCustodyGuard>,
+    pending_redemption: Option<fastmcp_core::persistent::PersistentBlobRevision>,
 }
 
 impl OidcCodeGrant {
@@ -691,6 +720,103 @@ impl OidcCodeGrant {
     }
     pub fn expires_at(&self) -> SystemTime {
         self.expires_at
+    }
+
+    /// Exact protected `CodeReady` revision to retain in trusted control state.
+    ///
+    /// A persistent callback commits this revision before returning its grant.
+    /// After dropping the in-memory grant, reconstruct it with
+    /// [`persistence::OidcPendingFlowStore::resume_code`] and the same current
+    /// configuration and identity snapshot. A revision is not a launch receipt
+    /// or redemption authority: native redemption still requires a winning
+    /// one-use store transition. Local, nonpersistent grants return `None`.
+    pub const fn persistent_revision(
+        &self,
+    ) -> Option<fastmcp_core::persistent::PersistentBlobRevision> {
+        self.pending_redemption
+    }
+
+    /// Digest of the configured adapter's verified launch receipt.
+    ///
+    /// Present only for the protected browser flow. This binds adapter evidence
+    /// to the exact launch; it is not independent proof of browser/network I/O.
+    pub fn browser_launch_receipt_digest(&self) -> Option<&[u8; 32]> {
+        self.persistent_custody
+            .as_ref()
+            .and_then(persistence::OidcFlowCustodyGuard::browser_launch_receipt_digest)
+    }
+
+    /// Framework callback receipt bound to the launch, session and raw callback.
+    /// Local, nonpersistent callback codecs return `None`.
+    pub fn authorization_callback_receipt_digest(&self) -> Option<&[u8; 32]> {
+        self.persistent_custody
+            .as_ref()
+            .and_then(persistence::OidcFlowCustodyGuard::authorization_callback_receipt_digest)
+    }
+
+    pub(super) async fn into_redeeming(
+        mut self,
+        cx: &Cx,
+        deadline: asupersync::types::Time,
+    ) -> Result<Self, persistence::OidcPendingFlowError> {
+        if let Some(revision) = self.pending_redemption {
+            let custody = self.persistent_custody.as_mut().ok_or(
+                persistence::OidcPendingFlowError::CodeFlow(
+                    OidcCodeFlowError::PersistentCustodyUnavailable,
+                ),
+            )?;
+            custody.claim_code(cx, &revision, deadline).await?;
+            self.pending_redemption = None;
+        }
+        self.check_custody()?;
+        Ok(self)
+    }
+
+    pub(super) fn check_custody(&self) -> Result<(), OidcCodeFlowError> {
+        if let Some(guard) = &self.persistent_custody {
+            guard.check()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn custody_deadline(&self) -> Option<std::time::Instant> {
+        self.persistent_custody.as_ref().map(|guard| guard.valid_until())
+    }
+
+    pub(super) fn admit_credential_snapshot(
+        &self,
+        snapshot: Option<&super::identity::EnterpriseIdentitySnapshotKey>,
+    ) -> Result<(), OidcCodeFlowError> {
+        match &self.persistent_custody {
+            Some(guard) => guard.admit_snapshot(snapshot),
+            None if snapshot.is_none() => Ok(()),
+            None => Err(OidcCodeFlowError::PersistentCustodyUnavailable),
+        }
+    }
+
+    /// Reject input authority drift before a provider is allowed to access a
+    /// confidential client credential. Serialization repeats this check after
+    /// acquisition because the original code lifetime may have expired.
+    pub(super) fn admit_token_request(
+        &self,
+        profile: &EnterpriseProfile,
+        policy: EnterpriseResponsePolicy,
+        keys: &OidcVerificationKeys,
+        now: SystemTime,
+    ) -> Result<(), EnterpriseExchangeError> {
+        self.check_custody()
+            .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
+        if self.configuration.profile != *profile
+            || self.configuration.response_policy != policy
+            || keys.issuer() != profile.idp_issuer()
+            || keys.generation() != profile.oidc_key_generation()
+        {
+            return Err(EnterpriseExchangeError::ResponseRejected(
+                EnterpriseResponseError::PolicyBindingMismatch,
+            ));
+        }
+        live(self.created_at, self.expires_at, now)
+            .map_err(EnterpriseExchangeError::CodeFlowRejected)
     }
 
     /// The driver can serialize the protected code only for the original
@@ -710,17 +836,12 @@ impl OidcCodeGrant {
         ),
         EnterpriseExchangeError,
     > {
-        if self.configuration.profile != *profile
-            || self.configuration.response_policy != policy
-            || keys.issuer() != profile.idp_issuer()
-            || keys.generation() != profile.oidc_key_generation()
-        {
-            return Err(EnterpriseExchangeError::ResponseRejected(
-                EnterpriseResponseError::PolicyBindingMismatch,
+        if self.pending_redemption.is_some() {
+            return Err(EnterpriseExchangeError::CodeFlowRejected(
+                OidcCodeFlowError::PersistentCustodyUnavailable,
             ));
         }
-        live(self.created_at, self.expires_at, now)
-            .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
+        self.admit_token_request(profile, policy, keys, now)?;
         let mut fields = self.token_fields().to_vec();
         let request = build_confidential_token_request(
             profile.idp_authentication(),
@@ -742,17 +863,22 @@ impl OidcCodeGrant {
     /// observe the code/verifier and must erase its storage on every outcome.
     /// A complete write returns the private nonce-bound response admission owner;
     /// a partial/error write destroys it and cannot restore this code grant.
+    /// Persisted grants require native provider-backed redemption with their
+    /// exact identity snapshot; they refuse this unbound local sink.
     pub fn write_token_form(
         self,
         writer: &mut dyn Write,
         now: SystemTime,
     ) -> Result<OidcCodeResponseAdmission, OidcCodeFlowError> {
+        self.admit_credential_snapshot(None)?;
+        self.check_custody()?;
         live(self.created_at, self.expires_at, now)?;
         let body = form(&self.token_fields(), MAX_CODE_FORM_BYTES)?;
         writer
             .write_all(body.as_bytes())
             .map_err(|_| OidcCodeFlowError::EncodingFailed)?;
         let request_digest = digest(body.as_bytes(), MAX_CODE_FORM_BYTES)?;
+        self.check_custody()?;
         Ok(self.into_response_admission(request_digest, now))
     }
 
@@ -778,12 +904,14 @@ impl OidcCodeGrant {
             request_digest,
             created_at: now,
             expires_at: self.expires_at,
+            persistent_custody: self.persistent_custody,
         }
     }
 }
 
 /// One consuming response validator bound to the generated nonce and profile.
-/// Digests record local byte correspondence, not transport/launch provenance.
+/// Local codecs retain byte correspondence. Protected flows additionally retain
+/// their verified adapter and framework callback receipts through this owner.
 pub struct OidcCodeResponseAdmission {
     configuration: OidcCodeFlowConfiguration,
     nonce: SecretString,
@@ -792,9 +920,17 @@ pub struct OidcCodeResponseAdmission {
     request_digest: [u8; 32],
     created_at: SystemTime,
     expires_at: SystemTime,
+    persistent_custody: Option<persistence::OidcFlowCustodyGuard>,
 }
 
 impl OidcCodeResponseAdmission {
+    pub(super) fn check_custody(&self) -> Result<(), OidcCodeFlowError> {
+        if let Some(guard) = &self.persistent_custody {
+            guard.check()?;
+        }
+        Ok(())
+    }
+
     pub fn launch_url_digest(&self) -> &[u8; 32] {
         &self.launch_url_digest
     }
@@ -805,17 +941,73 @@ impl OidcCodeResponseAdmission {
         &self.request_digest
     }
 
-    /// Applies the existing distinct OIDC response and real signature checks.
-    /// The caller cannot substitute its own nonce, client, issuer or tenant at
-    /// this stage. Every response consumes this owner, including OAuth denial.
+    /// Retained verified adapter receipt from protected code admission.
+    /// Local form serializers have no browser receipt.
+    pub fn browser_launch_receipt_digest(&self) -> Option<&[u8; 32]> {
+        self.persistent_custody
+            .as_ref()
+            .and_then(persistence::OidcFlowCustodyGuard::browser_launch_receipt_digest)
+    }
+
+    /// Retained callback-to-launch binding, unchanged by code serialization.
+    pub fn authorization_callback_receipt_digest(&self) -> Option<&[u8; 32]> {
+        self.persistent_custody
+            .as_ref()
+            .and_then(persistence::OidcFlowCustodyGuard::authorization_callback_receipt_digest)
+    }
+
+    /// Applies the distinct OIDC response and real signature checks to a local
+    /// codec owner. This cannot issue protected browser-origin evidence. Only
+    /// the sealed native redeemer combines a protected response owner with its
+    /// selected credential and validated guarded-HTTP response.
     pub fn admit_token_response(
         self,
         response: EnterpriseTokenResponse<'_>,
         keys: &OidcVerificationKeys,
         received_at: SystemTime,
     ) -> Result<EnterpriseResponseOutcome<EnterpriseIdentityAssertion>, OidcCodeFlowError> {
+        self.admit_token_response_inner(response, keys, received_at, None)
+    }
+
+    pub(super) fn admit_native_token_response(
+        self,
+        response: EnterpriseTokenResponse<'_>,
+        keys: &OidcVerificationKeys,
+        received_at: SystemTime,
+        credential: Option<EnterpriseCredentialProvenance>,
+        provenance: &fastmcp_transport::GuardedHttpPeerProvenance,
+    ) -> Result<EnterpriseResponseOutcome<EnterpriseIdentityAssertion>, OidcCodeFlowError> {
+        let native = credential.map(|credential| -> Result<_, OidcCodeFlowError> {
+            let response_digest = digest(
+                response.body, super::response::MAX_ENTERPRISE_EXCHANGE_RESPONSE_BYTES,
+            )?;
+            Ok((credential, provenance.clone(), response_digest))
+        }).transpose()?;
+        self.admit_token_response_inner(response, keys, received_at, native)
+    }
+
+    fn admit_token_response_inner(
+        mut self,
+        response: EnterpriseTokenResponse<'_>,
+        keys: &OidcVerificationKeys,
+        received_at: SystemTime,
+        native: Option<(
+            EnterpriseCredentialProvenance,
+            fastmcp_transport::GuardedHttpPeerProvenance,
+            [u8; 32],
+        )>,
+    ) -> Result<EnterpriseResponseOutcome<EnterpriseIdentityAssertion>, OidcCodeFlowError> {
+        self.check_custody()?;
+        if self.persistent_custody.is_some() != native.is_some() {
+            return Err(OidcCodeFlowError::PersistentCustodyUnavailable);
+        }
+        if let Some((credential, _, _)) = &native {
+            credential.check()
+                .map_err(|_| OidcCodeFlowError::PersistentCustodyUnavailable)?;
+        }
         live(self.created_at, self.expires_at, received_at)?;
-        self.configuration
+        let mut outcome = self
+            .configuration
             .profile
             .admit_oidc_code_response(
                 response,
@@ -826,7 +1018,199 @@ impl OidcCodeResponseAdmission {
                 self.configuration.response_policy,
                 received_at,
             )
-            .map_err(|_| OidcCodeFlowError::TokenResponseRejected)
+            .map_err(|_| OidcCodeFlowError::TokenResponseRejected)?;
+        self.check_custody()?;
+        if let EnterpriseResponseOutcome::Success { value, .. } = &mut outcome
+            && let Some((credential, provenance, response_digest)) = native
+        {
+            let custody = self.persistent_custody.take()
+                .ok_or(OidcCodeFlowError::PersistentCustodyUnavailable)?
+                .into_assertion_custody()?;
+            credential.admit_binding(
+                &self.configuration.profile,
+                &custody.snapshot,
+                super::credentials::EnterpriseCredentialRole::Idp,
+            ).map_err(|_| OidcCodeFlowError::PersistentCustodyUnavailable)?;
+            let mut evidence = OidcAuthorizationCodeAssertionEvidence {
+                identity_token_digest: *value.identity().compact_digest().as_bytes(),
+                temporary_access_token_digest: value.temporary_access_token_digest(),
+                launch_url_digest: self.launch_url_digest,
+                callback_digest: self.callback_digest,
+                token_request_digest: self.request_digest,
+                token_response_digest: response_digest,
+                provenance,
+                idp_credential: credential,
+                custody,
+                binding_digest: [0; 32],
+            };
+            evidence.binding_digest = evidence.compute_binding_digest()?;
+            value.attach_authorization_code_evidence(evidence)?;
+        }
+        Ok(outcome)
+    }
+}
+
+/// Sealed provenance of one successful protected OIDC code redemption.
+///
+/// Only the native driver can issue this owner after its known successful
+/// terminal code CAS, protected confidential credential acquisition, guarded
+/// POST and exact nonce-bound ID-token verification. It binds both exact token
+/// digests, the original GET/callback receipts, configuration/snapshot, source
+/// store and credential revisions, and the native request/response. A different
+/// compact JWS, including one with identical claims, cannot reuse the evidence.
+///
+/// No constructor, Clone, serialization, raw token or credential getter exists.
+/// These in-memory digests are not durable replay keys or an external provider
+/// qualification. Completed signed-token lifetimes are independent of the past
+/// acquisition deadline; source-store quarantine and process invalidation
+/// remain effective through every derived credential.
+pub struct OidcAuthorizationCodeAssertionEvidence {
+    identity_token_digest: [u8; 32],
+    temporary_access_token_digest: [u8; 32],
+    launch_url_digest: [u8; 32],
+    callback_digest: [u8; 32],
+    token_request_digest: [u8; 32],
+    token_response_digest: [u8; 32],
+    provenance: fastmcp_transport::GuardedHttpPeerProvenance,
+    idp_credential: EnterpriseCredentialProvenance,
+    custody: persistence::OidcAssertionCustody,
+    binding_digest: [u8; 32],
+}
+
+impl OidcAuthorizationCodeAssertionEvidence {
+    pub const fn identity_token_digest(&self) -> &[u8; 32] {
+        &self.identity_token_digest
+    }
+
+    pub const fn temporary_access_token_digest(&self) -> &[u8; 32] {
+        &self.temporary_access_token_digest
+    }
+
+    /// SHA-256 of the exact confidential code POST body. The selected method,
+    /// endpoint and credential representation are additionally bound by the
+    /// original configuration and exact protected credential revision.
+    pub const fn token_request_digest(&self) -> &[u8; 32] {
+        &self.token_request_digest
+    }
+
+    pub const fn token_response_digest(&self) -> &[u8; 32] {
+        &self.token_response_digest
+    }
+
+    pub const fn launch_url_digest(&self) -> &[u8; 32] {
+        &self.launch_url_digest
+    }
+
+    pub const fn callback_digest(&self) -> &[u8; 32] {
+        &self.callback_digest
+    }
+
+    pub const fn browser_request_digest(&self) -> &[u8; 32] {
+        &self.custody.launch.request_digest
+    }
+
+    pub const fn browser_target_digest(&self) -> &[u8; 32] {
+        &self.custody.launch.target_digest
+    }
+
+    pub const fn browser_launch_receipt_digest(&self) -> &[u8; 32] {
+        &self.custody.launch.receipt_digest
+    }
+
+    pub const fn authorization_callback_receipt_digest(&self) -> &[u8; 32] {
+        &self.custody.callback_receipt
+    }
+
+    pub const fn terminal_revision(&self) -> fastmcp_core::persistent::PersistentBlobRevision {
+        self.custody.terminal_revision
+    }
+
+    pub const fn idp_credential_revision(
+        &self,
+    ) -> fastmcp_core::persistent::PersistentBlobRevision {
+        self.idp_credential.revision()
+    }
+
+    pub const fn idp_credential_generation(&self) -> u64 {
+        self.idp_credential.generation()
+    }
+
+    pub const fn identity_snapshot(&self) -> &EnterpriseIdentitySnapshotKey {
+        &self.custody.snapshot
+    }
+
+    pub const fn flow_evidence(&self) -> super::replay::IdentityAssertionFlowEvidence {
+        self.custody.flow
+    }
+
+    pub const fn binding_digest(&self) -> &[u8; 32] {
+        &self.binding_digest
+    }
+
+    /// Peer provenance already verified by the sealed native POST dispatcher.
+    pub const fn token_response_provenance(
+        &self,
+    ) -> &fastmcp_transport::GuardedHttpPeerProvenance {
+        &self.provenance
+    }
+
+    pub(super) fn check(&self) -> Result<(), OidcCodeFlowError> {
+        self.custody.check()?;
+        self.idp_credential.check()
+            .map_err(|_| OidcCodeFlowError::PersistentCustodyUnavailable)
+    }
+
+    pub(super) fn admit_snapshot(
+        &self,
+        snapshot: &EnterpriseIdentitySnapshotKey,
+    ) -> Result<(), OidcCodeFlowError> {
+        self.check()?;
+        self.custody.admit_snapshot(snapshot)
+    }
+
+    pub(super) fn admit_assertion(
+        &self,
+        identity_digest: &[u8; 32],
+        access_digest: &[u8; 32],
+    ) -> Result<(), OidcCodeFlowError> {
+        self.check()?;
+        if identity_digest != &self.identity_token_digest
+            || access_digest != &self.temporary_access_token_digest
+        {
+            return Err(OidcCodeFlowError::PersistentCustodyUnavailable);
+        }
+        Ok(())
+    }
+
+    pub(super) fn idp_credential(&self) -> &EnterpriseCredentialProvenance {
+        &self.idp_credential
+    }
+
+    fn compute_binding_digest(&self) -> Result<[u8; 32], OidcCodeFlowError> {
+        let mut bytes = b"fastmcp-oidc-authorization-code-assertion-v1".to_vec();
+        bytes.extend_from_slice(&self.custody.binding);
+        bytes.extend_from_slice(&self.custody.terminal_revision.encode());
+        bytes.extend_from_slice(&self.custody.launch.capability.encode());
+        for part in [
+            &self.identity_token_digest,
+            &self.temporary_access_token_digest,
+            &self.launch_url_digest,
+            &self.callback_digest,
+            &self.token_request_digest,
+            &self.token_response_digest,
+            &self.custody.launch.request_digest,
+            &self.custody.launch.target_digest,
+            &self.custody.launch.receipt_digest,
+            &self.custody.callback_receipt,
+            self.custody.flow.flow_id(),
+            self.custody.flow.browser_session_digest(),
+        ] {
+            bytes.extend_from_slice(part);
+        }
+        bytes.extend_from_slice(&self.idp_credential.revision().encode());
+        bytes.extend_from_slice(&self.idp_credential.generation().to_be_bytes());
+        bytes.extend_from_slice(self.idp_credential.binding_digest().as_bytes());
+        digest(&bytes, MAX_CODE_FORM_BYTES)
     }
 }
 

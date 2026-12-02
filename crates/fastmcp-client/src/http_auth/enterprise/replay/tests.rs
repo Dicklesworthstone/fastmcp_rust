@@ -79,8 +79,17 @@ fn run(test: impl FnOnce(&Cx, Arc<VirtualClock>)) {
 }
 
 fn profile(policy: u64, registration: u64, keys: u64) -> EnterpriseProfile {
+    profile_with_change(policy, registration, keys, |_, _| {})
+}
+
+fn profile_with_change(
+    policy: u64,
+    registration: u64,
+    keys: u64,
+    change: impl FnOnce(&mut EnterpriseProfileConfiguration, &mut [Value; 5]),
+) -> EnterpriseProfile {
     let resource = CanonicalHttpUrl::parse("https://mcp.example/mcp").unwrap();
-    let config = EnterpriseProfileConfiguration {
+    let mut config = EnterpriseProfileConfiguration {
         idp: EnterpriseRegistrationConfiguration {
             issuer: "https://idp.example".into(),
             token_endpoint: "https://idp.example/token".into(),
@@ -121,7 +130,7 @@ fn profile(policy: u64, registration: u64, keys: u64) -> EnterpriseProfile {
         resource_as_metadata_generation: 32,
         aggregate_registration_generation: 33,
     };
-    let docs = [
+    let mut docs = [
         json!({
             "issuer":"https://idp.example", "token_endpoint":"https://idp.example/token",
             "authorization_endpoint":"https://idp.example/authorize",
@@ -153,10 +162,56 @@ fn profile(policy: u64, registration: u64, keys: u64) -> EnterpriseProfile {
             "client_id":"native-resource", "grant_types":[JWT_BEARER_GRANT],
             "token_endpoint_auth_method":"client_secret_post"
         }),
-    ]
-    .map(|document| serde_json::to_vec(&document).unwrap());
+    ];
+    change(&mut config, &mut docs);
+    let docs = docs.map(|document| serde_json::to_vec(&document).unwrap());
     EnterpriseProfile::from_documents(config, &docs[0], &docs[1], &docs[2], &docs[3], &docs[4])
         .unwrap()
+}
+
+fn changed_profile_authorities() -> Vec<(&'static str, EnterpriseProfile)> {
+    let mut profiles = vec![
+        ("deployment policy", profile(31, 11, 21)),
+        ("IdP registration", profile(30, 12, 21)),
+    ];
+    for (index, name) in [
+        "IdP metadata document",
+        "resource AS metadata document",
+        "aggregate metadata document",
+        "IdP registration document",
+        "resource AS registration document",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        profiles.push((
+            name,
+            profile_with_change(30, 11, 21, |_, documents| {
+                documents[index]["x-reviewed-deployment"] = json!("replacement");
+            }),
+        ));
+    }
+    for (index, name) in [
+        "IdP scope allowance",
+        "resource AS scope allowance",
+        "deployment scope allowance",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        profiles.push((
+            name,
+            profile_with_change(30, 11, 21, |configuration, _| {
+                let allowance = match index {
+                    0 => &mut configuration.idp.scope_allowance,
+                    1 => &mut configuration.resource_as.scope_allowance,
+                    _ => &mut configuration.deployment_scope_allowance,
+                };
+                allowance.push("write".to_owned());
+            }),
+        ));
+    }
+    profiles
 }
 
 fn assertion(profile: &EnterpriseProfile) -> EnterpriseIdentityAssertion {
@@ -635,9 +690,24 @@ impl ExchangeReplayFixture {
         assertion: EnterpriseIdentityAssertion,
         now: SystemTime,
     ) -> Result<ReservedIdentityAssertion, IdentityAssertionReplayError> {
+        let selected_flow = assertion
+            .authorization_code_evidence()
+            .map_or_else(|| flow(10), |origin| origin.flow_evidence());
+        self.reserve_with_flow(cx, profile, assertion, selected_flow, now)
+            .await
+    }
+
+    pub(in crate::http_auth::enterprise) async fn reserve_with_flow(
+        &self,
+        cx: &Cx,
+        profile: &EnterpriseProfile,
+        assertion: EnterpriseIdentityAssertion,
+        flow: IdentityAssertionFlowEvidence,
+        now: SystemTime,
+    ) -> Result<ReservedIdentityAssertion, IdentityAssertionReplayError> {
         self.0
             .replay
-            .reserve(cx, profile, assertion, flow(10), now, deadline(cx))
+            .reserve(cx, profile, assertion, flow, now, deadline(cx))
             .await
     }
 
@@ -931,6 +1001,128 @@ fn invalid_profile_expiration_and_deadline_fail_before_mac_or_store_access() {
         ));
         assert_eq!(harness.journal.lock().unwrap().events, ["register"]);
         assert!(!harness.restore.is_quarantined());
+    });
+}
+
+#[test]
+fn complete_profile_drift_is_rejected_before_irreversible_replay_effects() {
+    run(|cx, _| {
+        let original = profile(30, 11, 21);
+        for (dimension, changed) in changed_profile_authorities() {
+            let harness = Harness::new(cx);
+            assert_ne!(changed, original, "planted {dimension} drift must differ");
+            assert!(
+                matches!(
+                    ready(harness.replay.reserve(
+                        cx,
+                        &changed,
+                        assertion(&original),
+                        flow(10),
+                        now(),
+                        deadline(cx),
+                    )),
+                    Err(IdentityAssertionReplayError::InvalidAssertion)
+                ),
+                "{dimension} must be refused before reserving the assertion"
+            );
+            {
+                let journal = harness.journal.lock().unwrap();
+                assert_eq!(journal.events, ["register"], "{dimension}");
+                assert!(journal.aliases.is_empty(), "{dimension}");
+                assert!(journal.requests.is_empty(), "{dimension}");
+                assert!(journal.intents.is_empty(), "{dimension}");
+                assert!(journal.commits.is_empty(), "{dimension}");
+            }
+            assert!(!harness.restore.is_quarantined(), "{dimension}");
+
+            // Rejecting stale policy must not burn the exact same signed
+            // assertion for its original, still-admitted deployment.
+            let reserved = ready(harness.replay.reserve(
+                cx,
+                &original,
+                assertion(&original),
+                flow(10),
+                now(),
+                deadline(cx),
+            ))
+            .unwrap();
+            let (identity, guard) = reserved.into_exchange(&original).unwrap();
+            assert_eq!(identity.identity().subject().as_str(), "client-facing");
+            assert!(guard.check().is_ok());
+            assert_eq!(harness.journal.lock().unwrap().aliases.len(), 2);
+
+            // Correctly re-admitting those bytes under a different profile
+            // still cannot partition or reset the global assertion replay key.
+            assert!(
+                matches!(
+                    ready(harness.replay.reserve(
+                        cx,
+                        &changed,
+                        assertion(&changed),
+                        flow(20),
+                        now(),
+                        deadline(cx),
+                    )),
+                    Err(IdentityAssertionReplayError::AlreadyReserved)
+                ),
+                "{dimension} must not create another replay namespace"
+            );
+            let journal = harness.journal.lock().unwrap();
+            assert_eq!(journal.aliases.len(), 2, "{dimension}");
+            assert_eq!(journal.requests.len(), 2, "{dimension}");
+            assert!(journal.intents.is_empty(), "{dimension}");
+        }
+    });
+}
+
+#[test]
+fn reservation_evidence_binds_every_profile_document_and_scope_allowance() {
+    run(|cx, _| {
+        let original = profile(30, 11, 21);
+        let harness = Harness::new(cx);
+        let reserved = ready(harness.replay.reserve(
+            cx,
+            &original,
+            assertion(&original),
+            flow(10),
+            now(),
+            deadline(cx),
+        ))
+        .unwrap();
+        let original_profile_digest = reserved.evidence().profile_digest();
+        let original_aliases = reserved.alias_set_digest();
+        reserved.into_exchange(&original).unwrap();
+
+        for (dimension, changed) in changed_profile_authorities() {
+            let harness = Harness::new(cx);
+            let reserved = ready(harness.replay.reserve(
+                cx,
+                &changed,
+                assertion(&changed),
+                flow(10),
+                now(),
+                deadline(cx),
+            ))
+            .unwrap();
+            assert_ne!(
+                reserved.evidence().profile_digest(),
+                original_profile_digest,
+                "reservation receipts must distinguish {dimension}",
+            );
+            assert_eq!(reserved.alias_set_digest(), original_aliases, "{dimension}");
+            assert!(
+                matches!(
+                    reserved.into_exchange(&original),
+                    Err(IdentityAssertionReplayError::InvalidAssertion)
+                ),
+                "{dimension} must not substitute exchange authority"
+            );
+            let journal = harness.journal.lock().unwrap();
+            assert_eq!(journal.aliases.len(), 2, "{dimension}");
+            assert_eq!(journal.requests.len(), 1, "{dimension}");
+            assert!(journal.intents.is_empty(), "{dimension}");
+            assert!(!harness.restore.is_quarantined(), "{dimension}");
+        }
     });
 }
 

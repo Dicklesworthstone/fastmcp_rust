@@ -49,8 +49,7 @@ use fastmcp_core::{
     PromptMessageItem, PromptMessageRole, SessionState, sha256_bounded,
 };
 use fastmcp_protocol::common_types::{
-    AbsoluteUri, Annotations, ContentBlock, EmbeddedResourceContents, MAX_CURSOR_BYTES,
-    OpenMetadata, RawIcon,
+    AbsoluteUri, Annotations, EmbeddedResourceContents, MAX_CURSOR_BYTES, OpenMetadata, RawIcon,
 };
 #[cfg(feature = "tasks")]
 use fastmcp_protocol::extensions::OFFICIAL_TASKS_EXTENSION_ID;
@@ -1889,7 +1888,11 @@ fn compose_handler_budget(
 }
 
 fn budget_error(ctx: &McpContext) -> Option<McpError> {
-    ctx.ensure_live().is_err().then(|| cancellation_error(ctx))
+    // Direct router calls and nested component dispatch do not necessarily
+    // pass through Server dispatch again. Reuse its request authority guard
+    // before handler effects and after completion so retained authentication
+    // cannot outlive its verification deadline or revocation policy.
+    crate::Server::request_context_error(ctx)
 }
 
 /// The error for a request that is no longer live. A handler whose own
@@ -2446,7 +2449,7 @@ impl Router {
         serde_json::to_writer(
             &mut context,
             &(
-                "fastmcp/catalog/2026-07-28/registration-order/v1",
+                "fastmcp/catalog/2026-07-28/registration-order/v2",
                 catalog,
                 self.final_catalog_revision,
                 self.list_page_size,
@@ -2547,44 +2550,73 @@ impl Router {
         Ok(cursor)
     }
 
-    fn page_modern_catalog<T: Clone>(
+    fn page_modern_catalog<'a, T, U>(
         &self,
         request_ctx: &McpContext,
-        items: Vec<T>,
-        cursor: Option<&str>,
+        params: &FinalListParams,
         catalog: FinalCatalogKind,
-        query: &FinalCatalogQuery,
-    ) -> McpResult<(Vec<T>, Option<String>, Option<Instant>)> {
-        let Some(page_size) = self.list_page_size else {
-            return if cursor.is_none() {
-                Ok((items, None, None))
-            } else {
-                Err(invalid_modern_catalog_cursor())
-            };
-        };
-        let initial_expiry = Instant::now()
-            .checked_add(MODERN_CATALOG_CURSOR_LIFETIME)
-            .ok_or_else(|| McpError::internal_error("catalog cursor lifetime is out of range"))?;
-        if cursor.is_none() && items.len() <= page_size {
-            return Ok((items, None, Some(initial_expiry)));
+        order: &[String],
+        mut lookup: impl FnMut(&str) -> Option<(&'a [String], T)>,
+        mut project: impl FnMut(T) -> McpResult<U>,
+    ) -> McpResult<(Vec<U>, Option<String>, Option<Instant>)> {
+        if let Some(error) = budget_error(request_ctx) {
+            return Err(error);
         }
-        let binding = self.final_catalog_binding(request_ctx, catalog, query)?;
-        let (offset, expires_at) = cursor
-            .map(|cursor| {
-                self.decode_modern_catalog_cursor(request_ctx, cursor, &binding, items.len())
-            })
-            .transpose()?
-            .unwrap_or((0, initial_expiry));
-        let end = offset
-            .checked_add(page_size)
-            .ok_or_else(invalid_modern_catalog_cursor)?
-            .min(items.len());
-        // Re-sealing a later page uses the authenticated original deadline.
-        // Following or replaying a cursor can never start a fresh lifetime.
-        let next_cursor = (end < items.len())
-            .then(|| self.encode_modern_catalog_cursor(request_ctx, &binding, end, expires_at))
-            .transpose()?;
-        Ok((items[offset..end].to_vec(), next_cursor, Some(expires_at)))
+        if self.list_page_size.is_none() && params.cursor.is_some() {
+            return Err(invalid_modern_catalog_cursor());
+        }
+        let bind = || {
+            self.final_catalog_binding(
+                request_ctx,
+                catalog,
+                &FinalCatalogQuery::from_final_list_params(params),
+            )
+        };
+        // The protected position addresses the immutable registration order.
+        // Authenticate before any lookup, then seek past registrations already
+        // inspected on earlier pages.
+        let (offset, expiry, binding) = if let Some(cursor) = params.cursor.as_deref() {
+            let binding = bind()?;
+            let (offset, expiry) =
+                self.decode_modern_catalog_cursor(request_ctx, cursor, &binding, order.len())?;
+            (offset, Some(expiry), Some(binding))
+        } else {
+            let expiry = self.list_page_size
+                .map(|_| {
+                    Instant::now().checked_add(MODERN_CATALOG_CURSOR_LIFETIME)
+                        .ok_or_else(|| McpError::internal_error("catalog cursor lifetime is out of range"))
+                })
+                .transpose()?;
+            (0, expiry, None)
+        };
+        let filters = (params.include_tags.is_some() || params.exclude_tags.is_some())
+            .then(|| TagFilters::new(params.include_tags.as_ref(), params.exclude_tags.as_ref()));
+        let mut page = Vec::new();
+        for (position, key) in order.iter().enumerate().skip(offset) {
+            let Some((tags, entry)) = lookup(key) else {
+                continue;
+            };
+            if filters.as_ref().is_some_and(|filters| !filters.matches(tags)) {
+                continue;
+            }
+            if self.list_page_size == Some(page.len()) {
+                // One matching lookahead suffices. Its definition (and any
+                // large tool schema) is copied only when its page is returned.
+                let binding = match binding {
+                    Some(binding) => binding,
+                    None => bind()?,
+                };
+                let deadline = expiry.expect("paged catalogs have a cursor deadline");
+                let cursor =
+                    self.encode_modern_catalog_cursor(request_ctx, &binding, position, deadline)?;
+                return Ok((page, Some(cursor), expiry));
+            }
+            page.push(project(entry)?);
+        }
+        if params.cursor.is_some() && page.is_empty() {
+            return Err(invalid_modern_catalog_cursor());
+        }
+        Ok((page, None, expiry))
     }
 
     fn final_catalog_cache_hints(
@@ -2698,8 +2730,10 @@ impl Router {
 
     /// Sets the application cache policy for final catalog and resource-read
     /// responses. The default is a five-minute private catalog TTL and a
-    /// one-hour private resource-read TTL. Catalog responses additionally
-    /// respect any upstream proxy's remaining lifetime and private scope.
+    /// one-hour private resource-read TTL. Explicit resource-read lifetimes
+    /// can narrow this ceiling. Resource handlers receive the caller's request
+    /// context, so their reads are private even under a public catalog policy.
+    /// Catalog responses also respect upstream lifetime and scope ceilings.
     pub fn set_final_cache_hint_policy(
         &mut self,
         list_ttl_ms: CacheTtl,
@@ -2785,7 +2819,7 @@ impl Router {
             let Some(existing) = entry.matcher.as_ref() else {
                 continue;
             };
-            if reversible_templates_may_overlap(candidate, existing)? {
+            if candidate.may_overlap(existing) {
                 return Err(McpError::invalid_params(
                     "resource template collides with an admitted final resource template",
                 ));
@@ -4119,6 +4153,7 @@ impl Router {
         uri: &AbsoluteUri,
     ) -> McpResult<Option<ResourceSubscriptionBinding>> {
         ctx.ensure_live()?;
+        crate::Server::enforce_authentication_freshness(ctx.auth().as_ref())?;
         if !ctx.is_resource_enabled(uri.as_str()) {
             return Ok(None);
         }
@@ -4128,14 +4163,19 @@ impl Router {
             return Ok(None);
         };
         let matcher =
-            crate::catch_extension_unwind(|| resolved.handler.subscription_matcher(ctx, uri))
-                .map_err(|_| crate::extension_panic_error("resource_subscription_registration"))?
-                .map_err(|error| sanitize_handler_error(ctx.cx(), "resource", error))?;
+            crate::catch_extension_unwind(|| resolved.handler.subscription_matcher(ctx, uri));
+        ctx.ensure_live()?;
+        crate::Server::enforce_authentication_freshness(ctx.auth().as_ref())?;
+        let matcher = matcher
+            .map_err(|_| crate::extension_panic_error("resource_subscription_registration"))?
+            .map_err(|error| sanitize_handler_error(ctx.cx(), "resource", error))?;
         let matcher_revision = matcher
             .as_ref()
             .map(|matcher| {
-                crate::catch_extension_unwind(|| matcher.revision())
-                    .map_err(|_| crate::extension_panic_error("resource_subscription_revision"))
+                let revision = crate::catch_extension_unwind(|| matcher.revision());
+                ctx.ensure_live()?;
+                crate::Server::enforce_authentication_freshness(ctx.auth().as_ref())?;
+                revision.map_err(|_| crate::extension_panic_error("resource_subscription_revision"))
             })
             .transpose()?;
         let binding = ResourceSubscriptionBinding {
@@ -4768,12 +4808,32 @@ impl Router {
 
     /// Dispatches with connection-owned continuation cancellation and the
     /// exact admitted parameter source retained by transport ingress.
+    #[cfg(test)]
     pub(crate) async fn dispatch_stateless_with_continuation_cancellation_and_raw_params(
         &self,
         request_ctx: &McpContext,
         request: &JsonRpcRequest,
         raw_params: Option<&str>,
         continuation_cancellation: &fastmcp_core::McpRequestCancellation,
+    ) -> McpResult<serde_json::Value> {
+        self.dispatch_stateless_with_task_receipt(
+            request_ctx,
+            request,
+            raw_params,
+            continuation_cancellation,
+            &crate::extensions::TaskControlReceipt::default(),
+        )
+        .await
+    }
+
+    /// Retains server-owned evidence that a Task creation entered storage.
+    pub(crate) async fn dispatch_stateless_with_task_receipt(
+        &self,
+        request_ctx: &McpContext,
+        request: &JsonRpcRequest,
+        raw_params: Option<&str>,
+        continuation_cancellation: &fastmcp_core::McpRequestCancellation,
+        task_receipt: &crate::extensions::TaskControlReceipt,
     ) -> McpResult<serde_json::Value> {
         self.dispatch_stateless_in_request(
             request_ctx,
@@ -4782,6 +4842,7 @@ impl Router {
             raw_params,
             continuation_cancellation,
             None,
+            task_receipt,
         )
         .await
     }
@@ -4853,6 +4914,7 @@ impl Router {
     /// Carries a transport-owned admission signal to the actual final handler
     /// boundary. Middleware, raw decoding, target and capability admission
     /// remain ahead of any incremental response representation.
+    #[cfg(test)]
     pub(crate) async fn dispatch_stateless_owned_with_handler_admission(
         self: Arc<Self>,
         request_ctx: McpContext,
@@ -4860,6 +4922,27 @@ impl Router {
         raw_params: Option<Arc<str>>,
         continuation_cancellation: fastmcp_core::McpRequestCancellation,
         handler_admission: Option<crate::FinalHandlerAdmission>,
+    ) -> McpResult<serde_json::Value> {
+        self.dispatch_stateless_owned_with_task_receipt(
+            request_ctx,
+            request,
+            raw_params,
+            continuation_cancellation,
+            handler_admission,
+            crate::extensions::TaskControlReceipt::default(),
+        )
+        .await
+    }
+
+    /// Carries Task mutation evidence through the request-owned child task.
+    pub(crate) async fn dispatch_stateless_owned_with_task_receipt(
+        self: Arc<Self>,
+        request_ctx: McpContext,
+        request: JsonRpcRequest,
+        raw_params: Option<Arc<str>>,
+        continuation_cancellation: fastmcp_core::McpRequestCancellation,
+        handler_admission: Option<crate::FinalHandlerAdmission>,
+        task_receipt: crate::extensions::TaskControlReceipt,
     ) -> McpResult<serde_json::Value> {
         if let Some(error) = budget_error(&request_ctx) {
             return Err(error);
@@ -4874,6 +4957,7 @@ impl Router {
                     raw_params.as_deref(),
                     &continuation_cancellation,
                     handler_admission.as_ref(),
+                    &task_receipt,
                 )
                 .await;
         };
@@ -4903,6 +4987,7 @@ impl Router {
                             raw_params.as_deref(),
                             &continuation_cancellation,
                             handler_admission.as_ref(),
+                            &task_receipt,
                         ),
                     )
                 })
@@ -4915,6 +5000,7 @@ impl Router {
                 raw_params.as_deref(),
                 &continuation_cancellation,
                 handler_admission.as_ref(),
+                &task_receipt,
             )
             .await
         });
@@ -4981,6 +5067,7 @@ impl Router {
         raw_params: Option<&str>,
         continuation_cancellation: &fastmcp_core::McpRequestCancellation,
         handler_admission: Option<&crate::FinalHandlerAdmission>,
+        task_receipt: &crate::extensions::TaskControlReceipt,
     ) -> McpResult<serde_json::Value> {
         if request_cx_cancellation_is_visible(request_cx) {
             return Err(McpError::request_cancelled());
@@ -5045,6 +5132,14 @@ impl Router {
                         "modern tools/call dispatch selected another core request",
                     ));
                 };
+                // A partial retry can return directly from the registry; a full
+                // retry consumes its state. Check HTTP mirrors before either
+                // transition so a rejected request leaves the round retriable.
+                if params.request_state.is_some()
+                    && let Some(headers) = request_ctx.http_parameter_headers()
+                {
+                    self.validate_replayed_tool_headers(request_ctx, &params, headers)?;
+                }
                 let binding = final_mrtr_binding(
                     request_ctx,
                     "tools/call",
@@ -5066,6 +5161,7 @@ impl Router {
                             None,
                             continuation_cancellation,
                             handler_admission,
+                            task_receipt,
                         )
                         .await?
                     }
@@ -5078,6 +5174,7 @@ impl Router {
                             Some(resume_inputs),
                             continuation_cancellation,
                             handler_admission,
+                            task_receipt,
                         )
                         .await?
                     }
@@ -5378,7 +5475,10 @@ impl Router {
         resume_inputs: Option<MrtrCompletedInputs>,
         continuation_cancellation: &fastmcp_core::McpRequestCancellation,
         handler_admission: Option<&crate::FinalHandlerAdmission>,
+        task_receipt: &crate::extensions::TaskControlReceipt,
     ) -> McpResult<serde_json::Value> {
+        #[cfg(not(feature = "tasks"))]
+        let _ = task_receipt;
         #[cfg(feature = "tasks")]
         let request_metadata = params.meta.clone();
         #[cfg(feature = "tasks")]
@@ -5473,12 +5573,17 @@ impl Router {
                 // Tasks operations. Admit only the branch that can mutate the
                 // Tasks store, immediately before that mutation.
                 let runtime = self.admit_final_task_tool(&request_metadata)?;
-                encode_final_task_result(runtime.create_task_for_operation(
-                    request_ctx,
-                    original,
-                    work_descriptor,
-                    status_message,
-                )?)
+                encode_final_task_result(
+                    runtime
+                        .create_task_for_operation_with_receipt(
+                            request_ctx,
+                            original,
+                            work_descriptor,
+                            status_message,
+                            task_receipt.clone(),
+                        )
+                        .await?,
+                )
             }
         }
     }
@@ -5628,75 +5733,24 @@ impl Router {
         request_ctx: &McpContext,
         params: FinalListParams,
     ) -> McpResult<FinalListToolsResult> {
-        if let Some(error) = budget_error(request_ctx) {
-            return Err(error);
-        }
-
-        let query = FinalCatalogQuery::from_final_list_params(&params);
-        let tag_filters =
-            TagFilters::new(params.include_tags.as_ref(), params.exclude_tags.as_ref());
-        let tag_filters = if params.include_tags.is_some() || params.exclude_tags.is_some() {
-            Some(&tag_filters)
-        } else {
-            None
-        };
-        let tools = crate::catch_extension_unwind(|| {
-            self.tool_order
-                .iter()
-                .filter_map(|name| self.tools.get(name))
-                .filter(|entry| entry.final_registration.is_some())
-                .map(|entry| entry.definition.clone())
-                .filter(|tool| tag_filters.is_none_or(|filters| filters.matches(&tool.tags)))
-                .collect::<Vec<_>>()
-        })
-        .map_err(|_payload| sanitized_handler_panic(request_ctx.cx(), "tool_definition"))?;
-
-        let (tools, next_cursor, cursor_expires_at) = self.page_modern_catalog(
+        let (tools, next_cursor, expiry) = self.page_modern_catalog(
             request_ctx,
-            tools,
-            params.cursor.as_deref(),
+            &params,
             FinalCatalogKind::Tools,
-            &query,
+            &self.tool_order,
+            |key| {
+                let tool = self.tools.get(key)?;
+                let registration = tool.final_registration.as_ref()?;
+                Some((tool.definition.tags.as_slice(), &registration.final_definition))
+            },
+            |definition| Ok(definition.clone()),
         )?;
-        let result = ListToolsResult { tools, next_cursor };
-        self.project_final_tools_list(
-            request_ctx,
-            result,
-            self.final_catalog_cache_hints(
-                FinalCatalogKind::Tools,
-                cursor_expires_at,
-                Instant::now(),
-            ),
-        )
-    }
-
-    fn project_final_tools_list(
-        &self,
-        _request_ctx: &McpContext,
-        result: ListToolsResult,
-        cache_hints: FinalCacheHintPolicy,
-    ) -> McpResult<FinalListToolsResult> {
-        let tools = result
-            .tools
-            .into_iter()
-            .map(|tool| {
-                let entry = self.tools.get(&tool.name).ok_or_else(|| {
-                    McpError::internal_error("listed tool is absent from the router catalog")
-                })?;
-                let final_registration = entry.final_registration.as_ref().ok_or_else(|| {
-                    McpError::internal_error(
-                        "legacy-only tool reached the final catalog projection",
-                    )
-                })?;
-
-                Ok(final_registration.final_definition.clone())
-            })
-            .collect::<McpResult<Vec<_>>>()?;
+        let hints = self.final_catalog_cache_hints(FinalCatalogKind::Tools, expiry, Instant::now());
         Ok(FinalListToolsResult {
             tools,
-            next_cursor: result.next_cursor,
-            ttl_ms: cache_hints.list_ttl_ms,
-            cache_scope: cache_hints.scope,
+            next_cursor,
+            ttl_ms: hints.list_ttl_ms,
+            cache_scope: hints.scope,
         })
     }
 
@@ -5705,43 +5759,26 @@ impl Router {
         request_ctx: &McpContext,
         params: FinalListParams,
     ) -> McpResult<FinalListResourcesResult> {
-        if let Some(error) = budget_error(request_ctx) {
-            return Err(error);
-        }
-        let query = FinalCatalogQuery::from_final_list_params(&params);
-        let filters = TagFilters::new(params.include_tags.as_ref(), params.exclude_tags.as_ref());
-        let filters =
-            (params.include_tags.is_some() || params.exclude_tags.is_some()).then_some(filters);
-        let resources = self
-            .resource_order
-            .iter()
-            .filter_map(|uri| self.final_resources.get(uri).map(|entry| (uri, entry)))
-            .filter(|(_, entry)| {
-                filters
-                    .as_ref()
-                    .is_none_or(|filters| filters.matches(&entry.tags))
-            })
-            .map(|(_, entry)| {
+        let (resources, next_cursor, expiry) = self.page_modern_catalog(
+            request_ctx,
+            &params,
+            FinalCatalogKind::Resources,
+            &self.resource_order,
+            |key| {
+                let resource = self.final_resources.get(key)?;
+                Some((resource.tags.as_slice(), resource))
+            },
+            |resource| {
                 admit_final_resource_uri(
-                    entry.uri_use_policy,
-                    &entry.definition.uri,
+                    resource.uri_use_policy,
+                    &resource.definition.uri,
                     FinalResourceUriUse::CatalogResource,
                 )?;
-                Ok(entry.definition.clone())
-            })
-            .collect::<McpResult<Vec<_>>>()?;
-        let (resources, next_cursor, cursor_expires_at) = self.page_modern_catalog(
-            request_ctx,
-            resources,
-            params.cursor.as_deref(),
-            FinalCatalogKind::Resources,
-            &query,
+                Ok(resource.definition.clone())
+            },
         )?;
-        let hints = self.final_catalog_cache_hints(
-            FinalCatalogKind::Resources,
-            cursor_expires_at,
-            Instant::now(),
-        );
+        let hints =
+            self.final_catalog_cache_hints(FinalCatalogKind::Resources, expiry, Instant::now());
         Ok(FinalListResourcesResult {
             resources,
             next_cursor,
@@ -5755,41 +5792,23 @@ impl Router {
         request_ctx: &McpContext,
         params: FinalListParams,
     ) -> McpResult<FinalListResourceTemplatesResult> {
-        if let Some(error) = budget_error(request_ctx) {
-            return Err(error);
-        }
-        let query = FinalCatalogQuery::from_final_list_params(&params);
-        let filters = TagFilters::new(params.include_tags.as_ref(), params.exclude_tags.as_ref());
-        let filters =
-            (params.include_tags.is_some() || params.exclude_tags.is_some()).then_some(filters);
-        let resource_templates = self
-            .resource_template_order
-            .iter()
-            .filter_map(|key| self.resource_templates.get(key).map(|entry| (key, entry)))
-            .filter_map(|(_, entry)| {
-                entry
-                    .final_definition
-                    .as_ref()
-                    .map(|definition| (definition, &entry.template.tags, entry.uri_use_policy))
-            })
-            .filter(|(_, tags, _)| filters.as_ref().is_none_or(|filters| filters.matches(tags)))
-            .map(|(definition, _, uri_use_policy)| {
-                admit_final_resource_template_uri(uri_use_policy, &definition.uri_template)?;
-                Ok(definition.clone())
-            })
-            .collect::<McpResult<Vec<_>>>()?;
-        let (resource_templates, next_cursor, cursor_expires_at) = self.page_modern_catalog(
+        let (resource_templates, next_cursor, expiry) = self.page_modern_catalog(
             request_ctx,
-            resource_templates,
-            params.cursor.as_deref(),
+            &params,
             FinalCatalogKind::ResourceTemplates,
-            &query,
+            &self.resource_template_order,
+            |key| {
+                let template = self.resource_templates.get(key)?;
+                let definition = template.final_definition.as_ref()?;
+                Some((template.template.tags.as_slice(), (template.uri_use_policy, definition)))
+            },
+            |(policy, definition)| {
+                admit_final_resource_template_uri(policy, &definition.uri_template)?;
+                Ok(definition.clone())
+            },
         )?;
-        let hints = self.final_catalog_cache_hints(
-            FinalCatalogKind::ResourceTemplates,
-            cursor_expires_at,
-            Instant::now(),
-        );
+        let hints =
+            self.final_catalog_cache_hints(FinalCatalogKind::ResourceTemplates, expiry, Instant::now());
         Ok(FinalListResourceTemplatesResult {
             resource_templates,
             next_cursor,
@@ -5803,36 +5822,18 @@ impl Router {
         request_ctx: &McpContext,
         params: FinalListParams,
     ) -> McpResult<FinalListPromptsResult> {
-        if let Some(error) = budget_error(request_ctx) {
-            return Err(error);
-        }
-        let query = FinalCatalogQuery::from_final_list_params(&params);
-        let filters = TagFilters::new(params.include_tags.as_ref(), params.exclude_tags.as_ref());
-        let filters =
-            (params.include_tags.is_some() || params.exclude_tags.is_some()).then_some(filters);
-        let prompts = self
-            .prompt_order
-            .iter()
-            .filter_map(|name| self.final_prompts.get(name).map(|entry| (name, entry)))
-            .filter(|(_, entry)| {
-                filters
-                    .as_ref()
-                    .is_none_or(|filters| filters.matches(&entry.tags))
-            })
-            .map(|(_, entry)| entry.definition.clone())
-            .collect();
-        let (prompts, next_cursor, cursor_expires_at) = self.page_modern_catalog(
+        let (prompts, next_cursor, expiry) = self.page_modern_catalog(
             request_ctx,
-            prompts,
-            params.cursor.as_deref(),
+            &params,
             FinalCatalogKind::Prompts,
-            &query,
+            &self.prompt_order,
+            |key| {
+                let prompt = self.final_prompts.get(key)?;
+                Some((prompt.tags.as_slice(), &prompt.definition))
+            },
+            |definition| Ok(definition.clone()),
         )?;
-        let hints = self.final_catalog_cache_hints(
-            FinalCatalogKind::Prompts,
-            cursor_expires_at,
-            Instant::now(),
-        );
+        let hints = self.final_catalog_cache_hints(FinalCatalogKind::Prompts, expiry, Instant::now());
         Ok(FinalListPromptsResult {
             prompts,
             next_cursor,
@@ -6062,6 +6063,31 @@ impl Router {
             Outcome::Cancelled(_) => Err(McpError::request_cancelled()),
             Outcome::Panicked(_payload) => Err(sanitized_handler_panic(request_ctx.cx(), "tool")),
         }
+    }
+
+    pub(crate) fn validate_replayed_tool_headers(
+        &self,
+        ctx: &McpContext,
+        params: &FinalCallToolParams,
+        headers: &[(String, String)],
+    ) -> McpResult<()> {
+        if !ctx.is_tool_enabled(&params.name) {
+            return Err(McpError::new(
+                McpErrorCode::MethodNotFound,
+                format!("Tool '{}' is disabled for this session", params.name),
+            ));
+        }
+        let registration = self
+            .tools
+            .get(&params.name)
+            .and_then(|entry| entry.final_registration.as_ref())
+            .ok_or_else(|| McpError::invalid_params(format!("Unknown tool: {}", params.name)))?;
+        let empty_arguments = serde_json::Value::Object(serde_json::Map::new());
+        crate::http_admission::validate_tool_parameter_headers(
+            &registration.final_definition.input_schema,
+            params.arguments.as_value().unwrap_or(&empty_arguments),
+            headers,
+        )
     }
 
     /// Handles one final MCP 2026-07-28 `tools/call` request.
@@ -6302,10 +6328,13 @@ impl Router {
         } else {
             None
         };
-        let resources = crate::catch_extension_unwind(|| {
-            self.resources_filtered(session_state, tag_filters)
-        })
-        .map_err(|_payload| sanitized_handler_panic(request_ctx.cx(), "resource_definition"))?;
+        let resources =
+            crate::catch_extension_unwind(|| self.resources_filtered(session_state, tag_filters));
+        if let Some(error) = budget_error(request_ctx) {
+            return Err(error);
+        }
+        let resources = resources
+            .map_err(|_payload| sanitized_handler_panic(request_ctx.cx(), "resource_definition"))?;
         let Some(page_size) = self.list_page_size else {
             return Ok(ListResourcesResult {
                 resources,
@@ -6614,15 +6643,19 @@ impl Router {
         match outcome {
             Outcome::Ok(mut result) => {
                 admit_final_resource_read_outcome(resolved.uri_use_policy, &result)?;
-                // Provenance, not equality with a wire value, determines
-                // whether router policy owns these hints. An explicit final
-                // handler may intentionally choose the same values as the
-                // legacy bridge and must still retain them unchanged.
-                if let FinalMethodOutcome::Complete(complete) = &mut result
-                    && cache_hint_provenance == FinalResourceReadCacheHintProvenance::RouterPolicy
-                {
-                    complete.payload.ttl_ms = self.final_cache_hints.resource_read_ttl_ms.clone();
-                    complete.payload.cache_scope = self.final_cache_hints.scope;
+                if let FinalMethodOutcome::Complete(complete) = &mut result {
+                    let ceiling = &self.final_cache_hints.resource_read_ttl_ms;
+                    complete.payload.ttl_ms = match cache_hint_provenance {
+                        FinalResourceReadCacheHintProvenance::RouterPolicy => ceiling,
+                        FinalResourceReadCacheHintProvenance::Explicit => {
+                            complete.payload.ttl_ms.capped_by(ceiling)
+                        }
+                    }
+                    .clone();
+                    // This dispatch gave the handler a caller-bearing context.
+                    // Neither its wire hint nor an upstream's public scope
+                    // proves the content is independent of that caller.
+                    complete.payload.cache_scope = CacheScope::Private;
                 }
                 Ok(result)
             }
@@ -6656,10 +6689,12 @@ impl Router {
             None
         };
         let prompts =
-            crate::catch_extension_unwind(|| self.prompts_filtered(session_state, tag_filters))
-                .map_err(|_payload| {
-                    sanitized_handler_panic(request_ctx.cx(), "prompt_definition")
-                })?;
+            crate::catch_extension_unwind(|| self.prompts_filtered(session_state, tag_filters));
+        if let Some(error) = budget_error(request_ctx) {
+            return Err(error);
+        }
+        let prompts = prompts
+            .map_err(|_payload| sanitized_handler_panic(request_ctx.cx(), "prompt_definition"))?;
         let Some(page_size) = self.list_page_size else {
             return Ok(ListPromptsResult {
                 prompts,
@@ -6930,6 +6965,8 @@ pub struct MountResult {
     pub resource_templates: usize,
     /// Number of prompts mounted.
     pub prompts: usize,
+    /// Number of completion providers mounted, including fallback providers.
+    pub completions: usize,
     /// Any warnings generated during mounting (e.g., name conflicts).
     pub warnings: Vec<String>,
     /// Errors that caused the mount operation to be rejected.
@@ -6942,7 +6979,11 @@ impl MountResult {
     /// Returns true if any components were mounted.
     #[must_use]
     pub fn has_components(&self) -> bool {
-        self.tools > 0 || self.resources > 0 || self.resource_templates > 0 || self.prompts > 0
+        self.tools > 0
+            || self.resources > 0
+            || self.resource_templates > 0
+            || self.prompts > 0
+            || self.completions > 0
     }
 
     /// Returns true if mounting was not rejected.
@@ -6956,6 +6997,7 @@ impl MountResult {
         self.resources += other.resources;
         self.resource_templates += other.resource_templates;
         self.prompts += other.prompts;
+        self.completions += other.completions;
         self.warnings.extend(other.warnings);
         self.errors.extend(other.errors);
     }
@@ -7187,17 +7229,12 @@ impl Router {
 
         for (index, (left_uri, left)) in template_routes.iter().enumerate() {
             for (right_uri, right) in template_routes.iter().skip(index + 1) {
-                match reversible_templates_may_overlap(left, right) {
-                    Ok(true) => collisions.push(format!(
+                if left.may_overlap(right) {
+                    collisions.push(format!(
                         "Mount rejected because final resource template languages collide; left_template_key={}; right_template_key={}",
                         safe_log_label(left_uri),
                         safe_log_label(right_uri)
-                    )),
-                    Ok(false) => {}
-                    Err(_) => collisions.push(format!(
-                        "Mount rejected because a final resource template lost match admission; template_key={}",
-                        safe_log_label(left_uri)
-                    )),
+                    ));
                 }
             }
         }
@@ -7415,8 +7452,9 @@ impl Router {
         preexisting_prompts: &HashSet<String>,
         preexisting_templates: &HashSet<String>,
         behavior: crate::DuplicateBehavior,
-    ) {
+    ) -> usize {
         let replace = behavior == crate::DuplicateBehavior::Replace;
+        let mut mounted_count = 0;
         for (name, handler) in legacy_prompt_completion_handlers {
             let mounted = Self::apply_prefix(&name, prompt_prefix);
             if !self.prompts.contains_key(&mounted) {
@@ -7429,6 +7467,7 @@ impl Router {
                 mounted.clone(),
                 Self::remap_mounted_completion_handler(handler, name, mounted, true),
             );
+            mounted_count += 1;
         }
         for (name, handler) in final_prompt_completion_handlers {
             let mounted = Self::apply_prefix(&name, prompt_prefix);
@@ -7442,6 +7481,7 @@ impl Router {
                 mounted.clone(),
                 Self::remap_mounted_completion_handler(handler, name, mounted, true),
             );
+            mounted_count += 1;
         }
         for (uri, handler) in legacy_resource_template_completion_handlers {
             let mounted = Self::apply_prefix(&uri, template_prefix);
@@ -7455,6 +7495,7 @@ impl Router {
                 mounted.clone(),
                 Self::remap_mounted_completion_handler(handler, uri, mounted, false),
             );
+            mounted_count += 1;
         }
         for (uri, handler) in final_resource_template_completion_handlers {
             let mounted = Self::apply_prefix(&uri, template_prefix);
@@ -7468,6 +7509,7 @@ impl Router {
                 mounted.clone(),
                 Self::remap_mounted_completion_handler(handler, uri, mounted, false),
             );
+            mounted_count += 1;
         }
         if let Some(handler) = completion_handler {
             if self.completion_handler.is_none() || replace {
@@ -7477,10 +7519,12 @@ impl Router {
                     template_prefix,
                 ));
                 self.default_final_completion_enabled = default_final_completion_enabled;
+                mounted_count += 1;
             }
         } else if self.completion_handler.is_none() {
             self.default_final_completion_enabled |= default_final_completion_enabled;
         }
+        mounted_count
     }
 
     /// Mounts all handlers from another router with an optional prefix.
@@ -7585,7 +7629,7 @@ impl Router {
             prefix,
             behavior,
         ));
-        self.mount_completion_providers_from(
+        result.completions += self.mount_completion_providers_from(
             prefix,
             prefix,
             legacy_prompt_completion_handlers,
@@ -7691,7 +7735,7 @@ impl Router {
             prefix,
             behavior,
         ));
-        self.mount_completion_providers_from(
+        result.completions += self.mount_completion_providers_from(
             prefix,
             None,
             legacy_prompt_completion_handlers,
@@ -7874,7 +7918,7 @@ impl Router {
             behavior,
         );
         result.merge(template_result);
-        self.mount_completion_providers_from(
+        result.completions += self.mount_completion_providers_from(
             None,
             prefix,
             HashMap::new(),
@@ -8306,7 +8350,7 @@ impl Router {
             prefix,
             behavior,
         ));
-        self.mount_completion_providers_from(
+        result.completions += self.mount_completion_providers_from(
             prefix,
             None,
             legacy_prompt_completion_handlers,
@@ -8483,9 +8527,17 @@ impl ResourceSubscriptionBinding {
             && self.registration_key == resolved.registration_key
     }
 
+    fn check_authority(&self) -> McpResult<()> {
+        self.context.ensure_live()?;
+        crate::Server::enforce_authentication_freshness(self.context.auth().as_ref())
+    }
+
     fn check_revision(&self) -> McpResult<()> {
+        self.check_authority()?;
         if let Some(matcher) = &self.matcher {
-            let revision = crate::catch_extension_unwind(|| matcher.revision())
+            let revision = crate::catch_extension_unwind(|| matcher.revision());
+            self.check_authority()?;
+            let revision = revision
                 .map_err(|_| crate::extension_panic_error("resource_subscription_revision"))?;
             if Some(revision) != self.matcher_revision {
                 return Err(McpError::new(
@@ -8498,7 +8550,7 @@ impl ResourceSubscriptionBinding {
     }
 
     fn check_visibility(&self, emitted: &AbsoluteUri) -> McpResult<()> {
-        self.context.ensure_live()?;
+        self.check_authority()?;
         if !self.context.is_resource_enabled(self.parent.as_str())
             || !self.context.is_resource_enabled(emitted.as_str())
         {
@@ -8513,7 +8565,7 @@ impl ResourceSubscriptionBinding {
     /// Checks matching and current authority without invoking a reader or
     /// holding a registry lock. Call both before enqueue and before delivery.
     pub(crate) fn validate_event(&self, emitted: &AbsoluteUri) -> McpResult<bool> {
-        self.context.ensure_live()?;
+        self.check_authority()?;
         if !self.context.is_resource_enabled(self.parent.as_str()) {
             return Err(McpError::new(
                 McpErrorCode::ResourceForbidden,
@@ -8553,10 +8605,13 @@ impl ResourceSubscriptionBinding {
             if !exact {
                 let matched = crate::catch_extension_unwind(|| {
                     matcher.matches(&self.context, &self.parent, emitted)
-                })
-                .map_err(|_| crate::extension_panic_error("resource_subscription_matching"))?
-                .map_err(|error| sanitize_handler_error(self.context.cx(), "resource", error))?;
-                self.context.ensure_live()?;
+                });
+                self.check_authority()?;
+                let matched = matched
+                    .map_err(|_| crate::extension_panic_error("resource_subscription_matching"))?
+                    .map_err(|error| {
+                        sanitize_handler_error(self.context.cx(), "resource", error)
+                    })?;
                 self.check_revision()?;
                 if !self.context.is_resource_enabled(self.parent.as_str()) {
                     return Err(McpError::new(
@@ -8571,10 +8626,11 @@ impl ResourceSubscriptionBinding {
             self.check_visibility(emitted)?;
             let authorized = crate::catch_extension_unwind(|| {
                 matcher.authorize(&self.context, &self.parent, emitted)
-            })
-            .map_err(|_| crate::extension_panic_error("resource_subscription_authorization"))?
-            .map_err(|error| sanitize_handler_error(self.context.cx(), "resource", error))?;
+            });
             self.check_visibility(emitted)?;
+            let authorized = authorized
+                .map_err(|_| crate::extension_panic_error("resource_subscription_authorization"))?
+                .map_err(|error| sanitize_handler_error(self.context.cx(), "resource", error))?;
             self.check_revision()?;
             if !authorized {
                 return Err(McpError::new(
@@ -8844,37 +8900,6 @@ fn resource_template_specificity(
     (literal_bytes, literal_parts, template.parts().len())
 }
 
-/// Returns whether two reversible template languages might intersect.
-///
-/// A literal prefix is emitted before any expression and therefore provides a
-/// byte-exact proof of disjointness when the prefixes disagree. When the
-/// prefixes are compatible, reject conservatively: an RFC 6570 capture can be
-/// omitted or can absorb following literals, so accepting without a full
-/// language-intersection proof would reintroduce dispatch-order authority.
-fn reversible_templates_may_overlap(
-    left: &ReversibleResourceTemplate,
-    right: &ReversibleResourceTemplate,
-) -> McpResult<bool> {
-    let left_prefix = reversible_template_leading_literal_prefix(left)?;
-    let right_prefix = reversible_template_leading_literal_prefix(right)?;
-    Ok(left_prefix.starts_with(&right_prefix) || right_prefix.starts_with(&left_prefix))
-}
-
-fn reversible_template_leading_literal_prefix(
-    matcher: &ReversibleResourceTemplate,
-) -> McpResult<String> {
-    let mut literal = String::new();
-    for part in matcher.template().parts() {
-        let UriTemplatePart::Literal(part) = part else {
-            break;
-        };
-        literal.push_str(part);
-    }
-    fastmcp_protocol::UriTemplate::parse(&literal)
-        .and_then(|template| template.expand(&fastmcp_protocol::TemplateValues::new()))
-        .map_err(|_| McpError::internal_error("admitted resource template lost literal prefix"))
-}
-
 // ============================================================================
 // Resource Reader Implementation
 // ============================================================================
@@ -8908,48 +8933,6 @@ fn nested_resource_content_from_final(contents: EmbeddedResourceContents) -> Res
             mime_type,
             text: None,
             blob: Some(blob),
-        },
-    }
-}
-
-fn nested_tool_content_from_final(block: ContentBlock) -> ToolContentItem {
-    match block {
-        ContentBlock::Text { text, .. } => ToolContentItem::Text { text },
-        ContentBlock::Image {
-            data, mime_type, ..
-        } => ToolContentItem::Image { data, mime_type },
-        ContentBlock::Audio {
-            data, mime_type, ..
-        } => ToolContentItem::Audio { data, mime_type },
-        ContentBlock::Resource { resource, .. } => match resource {
-            EmbeddedResourceContents::Text {
-                uri,
-                text,
-                mime_type,
-                ..
-            } => ToolContentItem::Resource {
-                uri: uri.as_str().to_owned(),
-                mime_type,
-                text: Some(text),
-                blob: None,
-            },
-            EmbeddedResourceContents::Blob {
-                uri,
-                blob,
-                mime_type,
-                ..
-            } => ToolContentItem::Resource {
-                uri: uri.as_str().to_owned(),
-                mime_type,
-                text: None,
-                blob: Some(blob),
-            },
-        },
-        ContentBlock::ResourceLink { uri, mime_type, .. } => ToolContentItem::Resource {
-            uri: uri.as_str().to_owned(),
-            mime_type,
-            text: None,
-            blob: None,
         },
     }
 }
@@ -9388,22 +9371,8 @@ impl RouterToolCaller {
             Outcome::Ok(content) => Ok(ToolCallResult::success(
                 content
                     .into_iter()
-                    .map(|content| match content {
-                        Content::Text { text } => ToolContentItem::Text { text },
-                        Content::Image { data, mime_type } => {
-                            ToolContentItem::Image { data, mime_type }
-                        }
-                        Content::Audio { data, mime_type } => {
-                            ToolContentItem::Audio { data, mime_type }
-                        }
-                        Content::Resource { resource } => ToolContentItem::Resource {
-                            uri: resource.uri,
-                            mime_type: resource.mime_type,
-                            text: resource.text,
-                            blob: resource.blob,
-                        },
-                    })
-                    .collect(),
+                    .map(|content| ToolContentItem::from_serializable(&content))
+                    .collect::<McpResult<Vec<_>>>()?,
             )),
             Outcome::Err(error) => {
                 let error = sanitize_handler_error(parent_ctx.cx(), "tool", error);
@@ -9510,16 +9479,18 @@ impl RouterToolCaller {
                     final_registration
                         .schemas
                         .validate_complete_output(&complete.payload)?;
-                    Ok(ToolCallResult {
-                        content: complete
-                            .payload
-                            .content
-                            .into_iter()
-                            .map(nested_tool_content_from_final)
-                            .collect(),
-                        structured_content: complete.payload.structured_content,
-                        is_error: complete.payload.is_error,
-                    })
+                    // Public content variants can be constructed locally.
+                    // Validate the payload through its canonical decoder;
+                    // serialization alone does not validate binary content.
+                    let payload = serde_json::to_value(&complete.payload)
+                        .map_err(|_| McpError::internal_error("Invalid nested tool content"))?;
+                    let _: FinalCallToolResult = serde_json::from_value(payload)
+                        .map_err(|_| McpError::internal_error("Invalid nested tool content"))?;
+                    // The final result codec owns envelope admission. Retain
+                    // its complete representation after payload validation.
+                    serde_json::from_value(encode_final_tools_call_result(Ok(complete))?).map_err(
+                        |_| McpError::internal_error("Invalid nested tool result representation"),
+                    )
                 }
                 FinalToolOutcome::InputRequired(_) => Err(McpError::internal_error(
                     "nested tool call cannot complete an input_required outcome",
@@ -9804,17 +9775,17 @@ impl RouterPromptCaller {
             description,
             messages: messages
                 .into_iter()
-                .map(|message| PromptMessageItem {
-                    role: match message.role {
-                        Role::User => PromptMessageRole::User,
-                        Role::Assistant => PromptMessageRole::Assistant,
-                    },
-                    text: match message.content {
-                        Content::Text { text } => Some(text),
-                        _ => None,
-                    },
+                .map(|message| {
+                    Ok(PromptMessageItem {
+                        role: match message.role {
+                            Role::User => PromptMessageRole::User,
+                            Role::Assistant => PromptMessageRole::Assistant,
+                        },
+                        content: ToolContentItem::from_serializable(&message.content)?,
+                    })
                 })
-                .collect(),
+                .collect::<McpResult<Vec<_>>>()?,
+            additional: BTreeMap::new(),
         })
     }
 
@@ -9900,26 +9871,14 @@ impl RouterPromptCaller {
                 "nested prompt get cannot complete an input_required outcome",
             ));
         };
-        Ok(PromptGetResult {
-            description: complete.payload.description,
-            messages: complete
-                .payload
-                .messages
-                .into_iter()
-                .map(|message| PromptMessageItem {
-                    role: match message.role {
-                        Role::User => PromptMessageRole::User,
-                        Role::Assistant => PromptMessageRole::Assistant,
-                    },
-                    text: match message.content {
-                        fastmcp_protocol::common_types::ContentBlock::Text { text, .. } => {
-                            Some(text)
-                        }
-                        _ => None,
-                    },
-                })
-                .collect(),
-        })
+        // Validate locally constructed content with the canonical payload
+        // decoder, then retain the final codec's complete admitted envelope.
+        let payload = serde_json::to_value(&complete.payload)
+            .map_err(|_| McpError::internal_error("Invalid nested prompt content"))?;
+        let _: FinalGetPromptResult = serde_json::from_value(payload)
+            .map_err(|_| McpError::internal_error("Invalid nested prompt content"))?;
+        serde_json::from_value(encode_final_prompts_get_result(Ok(complete))?)
+            .map_err(|_| McpError::internal_error("Invalid nested prompt result representation"))
     }
 }
 
@@ -10661,6 +10620,277 @@ mod router_tests {
             is_error: false,
             structured_content: Some(serde_json::json!({"weather":"clear"})),
         })
+    }
+
+    const NESTED_MULTIMODAL_CONTENT: &str = r#"[
+        {
+            "type": "image", "data": "aGk=", "mimeType": "image/png",
+            "annotations": {
+                "audience": ["assistant"], "priority": 0.75,
+                "lastModified": "2026-11-24T00:00:00Z",
+                "com.example/annotation": {"preserved": true}
+            },
+            "_meta": {"com.example/image": {"width": 2}},
+            "com.example/sequence": 9007199254740993123456789
+        },
+        {
+            "type": "text", "text": "modern nested text",
+            "annotations": {"audience": ["user"], "priority": 0.25},
+            "_meta": {"com.example/text": null},
+            "com.example/exponent": 1.234567890123456789e+100
+        },
+        {
+            "type": "audio", "data": "aGk=", "mimeType": "audio/wav",
+            "annotations": {"priority": 0.5},
+            "_meta": {"com.example/audio": {"transcript": "hi"}},
+            "com.example/audio-field": [false, null]
+        },
+        {
+            "type": "resource_link",
+            "uri": "https://example.test/linked-report", "name": "report",
+            "title": "Linked report", "description": "Open the complete report",
+            "mimeType": "text/plain", "size": 17,
+            "icons": [{
+                "src": "https://example.test/report.png",
+                "mimeType": "image/png", "sizes": ["48x48"], "theme": "light"
+            }],
+            "annotations": {"audience": ["assistant"], "priority": 1.0},
+            "_meta": {"com.example/link": "retained"},
+            "com.example/link-field": {"opaque": true}
+        },
+        {
+            "type": "resource",
+            "resource": {
+                "uri": "https://example.test/embedded-text",
+                "mimeType": "text/plain", "text": "embedded text",
+                "_meta": {"com.example/inner": "text metadata"},
+                "com.example/inner-sequence": 9007199254740993123456789
+            },
+            "annotations": {"priority": 0.0},
+            "_meta": {"com.example/outer": "text resource metadata"},
+            "com.example/resource-field": {"keep": true}
+        },
+        {
+            "type": "resource",
+            "resource": {
+                "uri": "https://example.test/embedded-blob",
+                "mimeType": "application/octet-stream", "blob": "aGk=",
+                "_meta": {"com.example/inner": "blob metadata"},
+                "com.example/inner-exponent": 1.234567890123456789e+100
+            },
+            "annotations": {"audience": ["user"], "priority": 0.5},
+            "_meta": {"com.example/outer": "blob resource metadata"},
+            "com.example/blob-field": [1, "two"]
+        }
+    ]"#;
+
+    fn nested_multimodal_legacy_content() -> Vec<Content> {
+        serde_json::from_str(
+            r#"[
+                {"type": "image", "data": "aGk=", "mimeType": "image/png"},
+                {"type": "text", "text": "legacy nested text"},
+                {"type": "audio", "data": "aGk=", "mimeType": "audio/wav"},
+                {"type": "resource", "resource": {
+                    "uri": "https://example.test/legacy-text",
+                    "mimeType": "text/plain", "text": "legacy embedded text"
+                }},
+                {"type": "resource", "resource": {
+                    "uri": "https://example.test/legacy-blob",
+                    "mimeType": "application/octet-stream", "blob": "aGk="
+                }}
+            ]"#,
+        )
+        .expect("legacy application content fixture is valid")
+    }
+
+    fn nested_multimodal_complete_result(prompt: bool) -> CoreResult {
+        let mut wire: serde_json::Value = serde_json::from_str(
+            r#"{
+                "resultType": "complete",
+                "_meta": {
+                    "com.example/result": {"source": "nested handler"},
+                    "com.example/result-sequence": 9007199254740993123456789
+                },
+                "com.example/envelope-sequence": 9007199254740993123456789,
+                "com.example/envelope-exponent": 1.234567890123456789e+100
+            }"#,
+        )
+        .expect("complete envelope fixture is valid JSON");
+        let content: Vec<serde_json::Value> = serde_json::from_str(NESTED_MULTIMODAL_CONTENT)
+            .expect("multimodal fixture is valid JSON");
+        let method = if prompt {
+            wire["description"] = serde_json::json!("modern nested prompt");
+            wire["messages"] = serde_json::Value::Array(
+                content
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, content)| {
+                        serde_json::json!({
+                            "role": if index % 2 == 0 { "assistant" } else { "user" },
+                            "content": content,
+                        })
+                    })
+                    .collect(),
+            );
+            "prompts/get"
+        } else {
+            wire["content"] = serde_json::Value::Array(content);
+            wire["structuredContent"] = serde_json::Value::Null;
+            "tools/call"
+        };
+        let params = serde_json::json!({
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+            "name": "nested-multimodal",
+        });
+        let request = CoreRequest::decode(ProtocolEra::Modern2026, method, Some(&params))
+            .expect("nested multimodal request is admitted");
+        request
+            .decode_result(&serde_json::to_string(&wire).expect("complete result serializes"))
+            .expect("canonical multimodal complete result is admitted")
+    }
+
+    #[derive(Clone, Default)]
+    struct NestedMultimodalHandler {
+        final_calls: Arc<AtomicUsize>,
+        legacy_calls: Arc<AtomicUsize>,
+        invalid_content: Arc<AtomicUsize>,
+    }
+
+    impl NestedMultimodalHandler {
+        fn mutate_content(&self, content: &mut ContentBlock) {
+            // Mutate only after canonical fixture admission, modelling an
+            // application constructing a public content variant directly.
+            match (self.invalid_content.load(Ordering::SeqCst), content) {
+                (1, ContentBlock::Image { data, .. }) | (2, ContentBlock::Audio { data, .. }) => {
+                    *data = "invalid-base64".to_owned();
+                }
+                (
+                    3,
+                    ContentBlock::Text {
+                        annotations: Some(annotations),
+                        ..
+                    },
+                ) => annotations.priority = Some(2.0),
+                (
+                    4,
+                    ContentBlock::Resource {
+                        resource: EmbeddedResourceContents::Blob { blob, .. },
+                        ..
+                    },
+                ) => *blob = "invalid-base64".to_owned(),
+                _ => {}
+            }
+        }
+    }
+
+    impl ToolHandler for NestedMultimodalHandler {
+        fn definition(&self) -> Tool {
+            Tool {
+                name: "nested-multimodal".to_owned(),
+                description: None,
+                input_schema: serde_json::json!({"type": "object"}),
+                output_schema: None,
+                icon: None,
+                version: None,
+                tags: Vec::new(),
+                annotations: None,
+            }
+        }
+
+        fn call(&self, _ctx: &McpContext, _args: serde_json::Value) -> McpResult<Vec<Content>> {
+            self.legacy_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(nested_multimodal_legacy_content())
+        }
+
+        fn call_final_outcome(
+            &self,
+            _ctx: &McpContext,
+            _args: serde_json::Value,
+        ) -> McpResult<FinalToolOutcome> {
+            self.final_calls.fetch_add(1, Ordering::SeqCst);
+            let CoreResult::Final(FinalCoreResult::ToolsCall { mut result, .. }) =
+                nested_multimodal_complete_result(false)
+            else {
+                panic!("tools/call selects its canonical result");
+            };
+            for content in &mut result.payload.content {
+                self.mutate_content(content);
+            }
+            Ok(FinalToolOutcome::Complete(result))
+        }
+    }
+
+    impl PromptHandler for NestedMultimodalHandler {
+        fn definition(&self) -> Prompt {
+            Prompt {
+                name: "nested-multimodal".to_owned(),
+                description: Some("legacy nested prompt".to_owned()),
+                arguments: Vec::new(),
+                icon: None,
+                version: None,
+                tags: Vec::new(),
+            }
+        }
+
+        fn get(
+            &self,
+            _ctx: &McpContext,
+            _args: HashMap<String, String>,
+        ) -> McpResult<Vec<PromptMessage>> {
+            self.legacy_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(nested_multimodal_legacy_content()
+                .into_iter()
+                .enumerate()
+                .map(|(index, content)| PromptMessage {
+                    role: if index % 2 == 0 {
+                        Role::Assistant
+                    } else {
+                        Role::User
+                    },
+                    content,
+                })
+                .collect())
+        }
+
+        fn get_final(
+            &self,
+            _ctx: &McpContext,
+            _args: HashMap<String, String>,
+        ) -> McpResult<CompleteResult<FinalGetPromptResult>> {
+            self.final_calls.fetch_add(1, Ordering::SeqCst);
+            let CoreResult::Final(FinalCoreResult::PromptsGet { mut result, .. }) =
+                nested_multimodal_complete_result(true)
+            else {
+                panic!("prompts/get selects its canonical result");
+            };
+            for message in &mut result.payload.messages {
+                self.mutate_content(&mut message.content);
+            }
+            Ok(result)
+        }
+    }
+
+    fn nested_multimodal_context(handler: NestedMultimodalHandler) -> McpContext {
+        let mut router = Router::new();
+        router
+            .add_tool(handler.clone())
+            .expect("multimodal tool registration succeeds");
+        router
+            .add_prompt_with_behavior(handler, crate::DuplicateBehavior::Error)
+            .expect("multimodal prompt registration succeeds");
+        let router = Arc::new(router);
+        let cx = Cx::for_testing();
+        let state = SessionState::new();
+        request_context(&cx, 147, Budget::INFINITE, &state)
+            .with_final_request_surface(true)
+            .with_tool_caller(Arc::new(RouterToolCaller::new(
+                Arc::clone(&router),
+                state.clone(),
+            )))
+            .with_prompt_caller(Arc::new(RouterPromptCaller::new(router, state)))
     }
 
     struct NestedStructuredTool {
@@ -11879,13 +12109,26 @@ mod router_tests {
             Tool {
                 name: "state-only-input-required-tool".to_owned(),
                 description: None,
-                input_schema: serde_json::json!({"type": "object"}),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {"region": {"type": "string", "x-mcp-header": "Region"}}
+                }),
                 output_schema: None,
                 icon: None,
                 version: None,
                 tags: Vec::new(),
                 annotations: None,
             }
+        }
+
+        fn header_exposure_reviews(
+            &self,
+        ) -> Vec<fastmcp_protocol::http_headers::NonSensitiveHeaderExposure> {
+            use fastmcp_protocol::http_headers::{NonSensitiveHeaderExposure, ToolSchemaRevision};
+
+            let tool = self.definition();
+            let revision = ToolSchemaRevision::of(&tool.input_schema).unwrap();
+            vec![NonSensitiveHeaderExposure::new(tool.name, revision, ["region"])]
         }
 
         fn call(&self, _ctx: &McpContext, _args: serde_json::Value) -> McpResult<Vec<Content>> {
@@ -12666,10 +12909,10 @@ mod router_tests {
             Ok(CompleteResult::new(
                 FinalReadResourceResult {
                     contents: Vec::new(),
-                    // This is intentionally the former sentinel value. Only
-                    // the explicit provenance may preserve it.
+                    // This matches the legacy bridge TTL but a direct handler
+                    // may also supply it explicitly.
                     ttl_ms: CacheTtl::milliseconds(DEFAULT_FINAL_RESOURCE_TTL_MS),
-                    cache_scope: CacheScope::Private,
+                    cache_scope: CacheScope::Public,
                 },
                 empty_final_result_meta()?,
             ))
@@ -13186,12 +13429,14 @@ mod router_tests {
 
     mod resource_subscription_tests {
         use super::*;
+        use fastmcp_core::{AuthContext, McpRequestCancellation};
 
         const PARENT: &str = "sub://project/root";
         const CHILD: &str = "sub://project/root/child";
 
         struct Policy {
             revision: AtomicU64,
+            revision_reads: AtomicUsize,
             allowed: AtomicBool,
             registrations: AtomicUsize,
             authorizations: AtomicUsize,
@@ -13200,12 +13445,15 @@ mod router_tests {
             error_stage: AtomicUsize,
             revise_during_match: AtomicBool,
             revise_during_authorize: AtomicBool,
+            revocation: McpRequestCancellation,
+            revoke_stage: AtomicUsize,
         }
 
         impl Policy {
             fn new() -> Arc<Self> {
                 Arc::new(Self {
                     revision: AtomicU64::new(7),
+                    revision_reads: AtomicUsize::new(0),
                     allowed: AtomicBool::new(true),
                     registrations: AtomicUsize::new(0),
                     authorizations: AtomicUsize::new(0),
@@ -13214,7 +13462,24 @@ mod router_tests {
                     error_stage: AtomicUsize::new(0),
                     revise_during_match: AtomicBool::new(false),
                     revise_during_authorize: AtomicBool::new(false),
+                    revocation: McpRequestCancellation::new(),
+                    revoke_stage: AtomicUsize::new(0),
                 })
+            }
+
+            fn revoke_at(&self, stage: usize) {
+                if self.revoke_stage.load(Ordering::SeqCst) == stage {
+                    self.revocation.cancel();
+                }
+            }
+
+            fn effect_counts(&self) -> [usize; 4] {
+                [
+                    self.registrations.load(Ordering::SeqCst),
+                    self.authorizations.load(Ordering::SeqCst),
+                    self.matches.load(Ordering::SeqCst),
+                    self.revision_reads.load(Ordering::SeqCst),
+                ]
             }
 
             fn private_error() -> McpError {
@@ -13233,6 +13498,8 @@ mod router_tests {
                     2,
                     "private policy detail"
                 );
+                self.revision_reads.fetch_add(1, Ordering::SeqCst);
+                self.revoke_at(2);
                 self.revision.load(Ordering::SeqCst)
             }
 
@@ -13254,6 +13521,7 @@ mod router_tests {
                     return Err(Self::private_error());
                 }
                 self.authorizations.fetch_add(1, Ordering::SeqCst);
+                self.revoke_at(3);
                 if self.revise_during_authorize.load(Ordering::SeqCst) {
                     self.revision.fetch_add(1, Ordering::SeqCst);
                 }
@@ -13277,6 +13545,7 @@ mod router_tests {
                     return Err(Self::private_error());
                 }
                 self.matches.fetch_add(1, Ordering::SeqCst);
+                self.revoke_at(4);
                 if self.revise_during_match.load(Ordering::SeqCst) {
                     self.revision.fetch_add(1, Ordering::SeqCst);
                 }
@@ -13321,6 +13590,7 @@ mod router_tests {
                     return Err(Policy::private_error());
                 }
                 self.0.registrations.fetch_add(1, Ordering::SeqCst);
+                self.0.revoke_at(1);
                 Ok(Some(self.0.clone()))
             }
 
@@ -13354,6 +13624,133 @@ mod router_tests {
                 .unwrap()
                 .unwrap();
             (router, ctx, policy, binding)
+        }
+
+        fn authenticated_context(policy: &Policy) -> McpContext {
+            context().with_auth(
+                AuthContext::with_subject("alice")
+                    .with_verification_cancellation(policy.revocation.clone()),
+            )
+        }
+
+        fn authenticated_fixture() -> (
+            Arc<Router>,
+            McpContext,
+            Arc<Policy>,
+            ResourceSubscriptionBinding,
+        ) {
+            let policy = Policy::new();
+            let mut router = Router::new();
+            router
+                .add_resource_with_behavior(
+                    Provider(Arc::clone(&policy), true),
+                    crate::DuplicateBehavior::Error,
+                )
+                .unwrap();
+            let router = Arc::new(router);
+            let ctx = authenticated_context(&policy);
+            let binding = router
+                .bind_resource_subscription(&ctx, &AbsoluteUri::parse(PARENT).unwrap())
+                .unwrap()
+                .unwrap();
+            (router, ctx, policy, binding)
+        }
+
+        fn assert_auth_refusal(error: McpError) {
+            assert_eq!(error.code, McpErrorCode::ResourceForbidden);
+            assert_eq!(error.message, "Authentication failed");
+            assert!(error.data.is_none());
+        }
+
+        #[test]
+        fn resource_subscription_stale_auth_prevents_registration_and_delivery_effects() {
+            for expired in [false, true] {
+                let (router, ctx, policy, binding) = authenticated_fixture();
+                let child = AbsoluteUri::parse(CHILD).unwrap();
+                assert!(binding.validate_event(&child).unwrap());
+                let effects = policy.effect_counts();
+                let stale_ctx = if expired {
+                    context().with_auth(
+                        ctx.auth()
+                            .unwrap()
+                            .with_verification_valid_until(Instant::now()),
+                    )
+                } else {
+                    assert!(policy.revocation.cancel());
+                    ctx.clone()
+                };
+
+                assert_auth_refusal(
+                    router
+                        .bind_resource_subscription(&stale_ctx, binding.parent_uri())
+                        .err()
+                        .expect("stale authority must not invoke registration"),
+                );
+                // A past deadline on the retained facts exercises delivery
+                // expiry without depending on scheduler or wall-clock timing.
+                let stale_binding = ResourceSubscriptionBinding {
+                    context: stale_ctx.clone(),
+                    ..binding
+                };
+                assert_auth_refusal(stale_binding.validate_event(&child).unwrap_err());
+                assert_eq!(policy.effect_counts(), effects);
+                assert!(stale_ctx.ensure_live().is_ok());
+            }
+        }
+
+        #[test]
+        fn resource_subscription_retained_exact_binding_rechecks_auth_revocation() {
+            let policy = Policy::new();
+            let mut router = Router::new();
+            router.add_resource(NamedResource::new(PARENT));
+            let router = Arc::new(router);
+            let ctx = authenticated_context(&policy);
+            let parent = AbsoluteUri::parse(PARENT).unwrap();
+            let binding = router
+                .bind_resource_subscription(&ctx, &parent)
+                .unwrap()
+                .unwrap();
+            assert!(binding.matcher.is_none());
+            assert!(binding.validate_event(&parent).unwrap());
+            assert!(policy.revocation.cancel());
+            assert_auth_refusal(binding.validate_event(&parent).unwrap_err());
+            assert!(ctx.ensure_live().is_ok());
+        }
+
+        #[test]
+        fn resource_subscription_callback_revocation_stops_further_effects_and_delivery() {
+            for stage in 1..=4 {
+                let (router, ctx, policy, binding) = authenticated_fixture();
+                let child = AbsoluteUri::parse(CHILD).unwrap();
+                assert!(binding.validate_event(&child).unwrap());
+                let mut effects = policy.effect_counts();
+                policy.revoke_stage.store(stage, Ordering::SeqCst);
+
+                let error = if stage == 1 {
+                    effects[0] += 1;
+                    router
+                        .bind_resource_subscription(&ctx, binding.parent_uri())
+                        .err()
+                        .expect("registration revocation must prevent binding")
+                } else {
+                    effects[3] += 1;
+                    if stage == 3 {
+                        effects[1] += 1;
+                        effects[3] += 1;
+                    }
+                    if stage == 3 || stage == 4 {
+                        effects[2] += 1;
+                    }
+                    binding
+                        .validate_event(&child)
+                        .expect_err("provider revocation must prevent delivery")
+                };
+                assert_auth_refusal(error);
+                assert_eq!(policy.effect_counts(), effects, "callback stage {stage}");
+                assert_auth_refusal(binding.validate_event(&child).unwrap_err());
+                assert_eq!(policy.effect_counts(), effects);
+                assert!(ctx.ensure_live().is_ok());
+            }
         }
 
         #[test]
@@ -17619,6 +18016,59 @@ mod router_tests {
     }
 
     #[test]
+    fn modern_catalog_seeks_before_lookup_and_projects_only_the_requested_page() {
+        let mut router = Router::new();
+        router.set_list_page_size(Some(2));
+        let ctx = McpContext::new(Cx::for_testing(), 1);
+        let order: Vec<_> = (0..4096).map(|i| i.to_string()).collect();
+        let visible = vec!["visible".to_owned()];
+        let hidden = vec!["other".to_owned()];
+        let run = |cursor: Option<&str>| {
+            let request = final_tools_list_request(cursor, Some(vec!["visible"]), None, 1);
+            let params = serde_json::from_value(request.params.unwrap()).unwrap();
+            let mut visited = Vec::new();
+            let mut projected = Vec::new();
+            let result = router.page_modern_catalog(
+                &ctx,
+                &params,
+                FinalCatalogKind::Tools,
+                &order,
+                |key| {
+                    let position = key.parse::<usize>().unwrap();
+                    visited.push(position);
+                    let tags = if position % 3 == 0 { &visible } else { &hidden };
+                    Some((tags.as_slice(), position))
+                },
+                |position| {
+                    projected.push(position);
+                    Ok(position)
+                },
+            );
+            (result, visited, projected)
+        };
+
+        let (first, visited, projected) = run(None);
+        let (page, first_cursor, expiry) = first.unwrap();
+        assert_eq!(page, [0, 3]);
+        assert_eq!(projected, page);
+        assert_eq!(visited, (0..=6).collect::<Vec<_>>());
+        let first_cursor = first_cursor.unwrap();
+
+        let (second, visited, projected) = run(Some(&first_cursor));
+        let (page, next, continued_expiry) = second.unwrap();
+        assert_eq!(page, [6, 9]);
+        assert_eq!(projected, page);
+        assert_eq!(visited, (6..=12).collect::<Vec<_>>());
+        assert!(next.is_some());
+        assert_eq!(continued_expiry, expiry);
+
+        let (refused, visited, projected) = run(Some(&(first_cursor + "!")));
+        assert_eq!(refused.unwrap_err().message, INVALID_MODERN_CATALOG_CURSOR);
+        assert!(visited.is_empty());
+        assert!(projected.is_empty());
+    }
+
+    #[test]
     fn final_mounted_tools_preserve_admitted_order_before_cursor_pagination() {
         let mut router = mounted_tool_router();
         let cx = Cx::for_testing();
@@ -17663,14 +18113,10 @@ mod router_tests {
         let binding = router
             .final_catalog_binding(&request_ctx, FinalCatalogKind::Tools, &query)
             .expect("the current catalog/query binding is available");
-        assert_eq!(
-            router
-                .decode_modern_catalog_cursor(&request_ctx, cursor, &binding, 2)
-                .expect("cursor is router-generated for this exact final catalog revision")
-                .0,
-            1,
-            "the cursor advances across admitted entries"
-        );
+        let (next, _) = router
+            .decode_modern_catalog_cursor(&request_ctx, cursor, &binding, router.tool_order.len())
+            .expect("cursor is router-generated for this exact final catalog revision");
+        assert_eq!(router.tool_order[next], "peer/second");
 
         let query_mismatch = block_on(router.dispatch_stateless(
             &request_ctx,
@@ -18809,7 +19255,7 @@ mod router_tests {
         let result = block_on(request_ctx.get_prompt("prompt-argument-boundary", HashMap::new()))
             .expect("legacy nested get_prompt retains unvalidated argument behavior");
         assert_eq!(
-            result.messages[0].text.as_deref(),
+            result.messages[0].as_text(),
             Some("legacy prompt-argument-boundary result")
         );
         assert_eq!(legacy_calls.load(Ordering::SeqCst), 1);
@@ -18857,7 +19303,7 @@ mod router_tests {
         let accepted = block_on(request_ctx.get_prompt("prompt-argument-boundary", required))
             .expect("the complete required nested argument is accepted");
         assert_eq!(
-            accepted.messages[0].text.as_deref(),
+            accepted.messages[0].as_text(),
             Some("final prompt-argument-boundary result")
         );
         assert_eq!(final_calls.load(Ordering::SeqCst), 1);
@@ -18901,6 +19347,406 @@ mod router_tests {
         let result = block_on(r.handle_prompts_get(&request_ctx, params, state, None, None))
             .expect("a zero balance is not a retroactive failure");
         assert_eq!(result.messages.len(), 0);
+    }
+
+    mod authorization_freshness_tests {
+        use super::*;
+        use fastmcp_core::{AuthContext, McpRequestCancellation};
+
+        const NAME: &str = "auth-guarded";
+        const URI: &str = "guard://content";
+
+        #[derive(Clone)]
+        struct GuardedHandler {
+            calls: Arc<AtomicUsize>,
+            revoke_during_call: Arc<AtomicBool>,
+            definition_calls: Arc<AtomicUsize>,
+            revoke_during_definition: Arc<AtomicBool>,
+            revocation: McpRequestCancellation,
+        }
+
+        impl GuardedHandler {
+            fn defined(&self) {
+                self.definition_calls.fetch_add(1, Ordering::SeqCst);
+                if self.revoke_during_definition.load(Ordering::SeqCst) {
+                    self.revocation.cancel();
+                }
+            }
+
+            fn entered(&self, ctx: &McpContext) {
+                assert_eq!(ctx.auth().unwrap().subject.as_deref(), Some("alice"));
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.revoke_during_call.load(Ordering::SeqCst) {
+                    assert!(self.revocation.cancel());
+                }
+            }
+        }
+
+        impl ToolHandler for GuardedHandler {
+            fn definition(&self) -> Tool {
+                self.defined();
+                NamedTool::new(NAME).definition()
+            }
+
+            fn call(&self, ctx: &McpContext, args: serde_json::Value) -> McpResult<Vec<Content>> {
+                self.entered(ctx);
+                NamedTool::new(NAME).call(ctx, args)
+            }
+        }
+
+        impl ResourceHandler for GuardedHandler {
+            fn definition(&self) -> Resource {
+                self.defined();
+                NamedResource::new(URI).definition()
+            }
+
+            fn read(&self, ctx: &McpContext) -> McpResult<Vec<ResourceContent>> {
+                self.entered(ctx);
+                NamedResource::new(URI).read(ctx)
+            }
+        }
+
+        impl PromptHandler for GuardedHandler {
+            fn definition(&self) -> Prompt {
+                self.defined();
+                NamedPrompt::new(NAME).definition()
+            }
+
+            fn get(
+                &self,
+                ctx: &McpContext,
+                args: HashMap<String, String>,
+            ) -> McpResult<Vec<PromptMessage>> {
+                self.entered(ctx);
+                NamedPrompt::new(NAME).get(ctx, args)
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Component {
+            Tool,
+            Resource,
+            Prompt,
+        }
+
+        const COMPONENTS: [Component; 3] =
+            [Component::Tool, Component::Resource, Component::Prompt];
+
+        struct Fixture {
+            router: Arc<Router>,
+            ctx: McpContext,
+            state: SessionState,
+            handler: GuardedHandler,
+        }
+
+        impl Fixture {
+            fn new(final_surface: bool) -> Self {
+                let handler = GuardedHandler {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    revoke_during_call: Arc::new(AtomicBool::new(false)),
+                    definition_calls: Arc::new(AtomicUsize::new(0)),
+                    revoke_during_definition: Arc::new(AtomicBool::new(false)),
+                    revocation: McpRequestCancellation::new(),
+                };
+                let mut router = Router::new();
+                router.add_tool(handler.clone()).expect("tool is admitted");
+                router.add_resource(handler.clone());
+                router.add_prompt(handler.clone());
+                let state = SessionState::new();
+                let auth = AuthContext::with_subject("alice")
+                    .with_session_owner(sha256_bounded(b"router-auth-owner", 128).unwrap())
+                    .with_verification_cancellation(handler.revocation.clone());
+                let ctx = McpContext::with_state(Cx::for_testing(), 1, state.clone())
+                    .with_auth(auth)
+                    .with_final_request_surface(final_surface);
+                Self {
+                    router: Arc::new(router),
+                    ctx,
+                    state,
+                    handler,
+                }
+            }
+
+            fn invoke_direct(&self, component: Component) -> McpResult<()> {
+                if self.ctx.is_final_request_surface() {
+                    return match component {
+                        Component::Tool => block_on(
+                            self.router.handle_tools_call_final_in_request(
+                                &self.ctx,
+                                self.ctx.cx(),
+                                serde_json::from_value(serde_json::json!({
+                                    "_meta": {}, "name": NAME, "arguments": {}
+                                }))
+                                .unwrap(),
+                                self.state.clone(),
+                                None,
+                                None,
+                                None,
+                                None,
+                            ),
+                        )
+                        .map(|_| ()),
+                        Component::Resource => block_on(
+                            self.router.handle_resources_read_final_in_request(
+                                &self.ctx,
+                                self.ctx.cx(),
+                                serde_json::from_value(serde_json::json!({
+                                    "_meta": {}, "uri": URI
+                                }))
+                                .unwrap(),
+                                self.state.clone(),
+                                None,
+                                None,
+                                None,
+                                None,
+                            ),
+                        )
+                        .map(|_| ()),
+                        Component::Prompt => block_on(
+                            self.router.handle_prompts_get_final_in_request(
+                                &self.ctx,
+                                self.ctx.cx(),
+                                serde_json::from_value(serde_json::json!({
+                                    "_meta": {}, "name": NAME
+                                }))
+                                .unwrap(),
+                                self.state.clone(),
+                                None,
+                                None,
+                                None,
+                                None,
+                            ),
+                        )
+                        .map(|_| ()),
+                    };
+                }
+
+                match component {
+                    Component::Tool => block_on(self.router.handle_tools_call(
+                        &self.ctx,
+                        CallToolParams {
+                            name: NAME.to_owned(),
+                            arguments: Some(serde_json::json!({})),
+                            meta: None,
+                        },
+                        self.state.clone(),
+                        None,
+                        None,
+                    ))
+                    .map(|_| ()),
+                    Component::Resource => block_on(self.router.handle_resources_read(
+                        &self.ctx,
+                        &ReadResourceParams {
+                            uri: URI.to_owned(),
+                            meta: None,
+                        },
+                        self.state.clone(),
+                        None,
+                        None,
+                    ))
+                    .map(|_| ()),
+                    Component::Prompt => block_on(self.router.handle_prompts_get(
+                        &self.ctx,
+                        GetPromptParams {
+                            name: NAME.to_owned(),
+                            arguments: None,
+                            meta: None,
+                        },
+                        self.state.clone(),
+                        None,
+                        None,
+                    ))
+                    .map(|_| ()),
+                }
+            }
+
+            fn invoke_nested(&self, component: Component) -> McpResult<()> {
+                // Invoke the router adapter itself: a McpContext convenience
+                // method's own guard must not mask a bypass in this layer.
+                match component {
+                    Component::Tool => block_on(
+                        RouterToolCaller::new(Arc::clone(&self.router), self.state.clone())
+                            .call_tool(&self.ctx, NAME, serde_json::json!({}), 1),
+                    )
+                    .map(|_| ()),
+                    Component::Resource => block_on(
+                        RouterResourceReader::new(Arc::clone(&self.router), self.state.clone())
+                            .read_resource(&self.ctx, URI, 1),
+                    )
+                    .map(|_| ()),
+                    Component::Prompt => block_on(
+                        RouterPromptCaller::new(Arc::clone(&self.router), self.state.clone())
+                            .get_prompt(&self.ctx, NAME, HashMap::new(), 1),
+                    )
+                    .map(|_| ()),
+                }
+            }
+
+            fn assert_auth_refusal(&self, result: McpResult<()>) {
+                let error = result.expect_err("stale authentication must be refused");
+                assert_eq!(error.code, McpErrorCode::ResourceForbidden);
+                assert_eq!(error.message, "Authentication failed");
+                assert!(
+                    self.ctx.ensure_live().is_ok(),
+                    "auth revocation is not request cancellation"
+                );
+            }
+        }
+
+        #[test]
+        fn direct_and_nested_dispatch_refuse_revoked_auth_before_handler_effects() {
+            for final_surface in [false, true] {
+                for invoke in [Fixture::invoke_direct, Fixture::invoke_nested] {
+                    let fixture = Fixture::new(final_surface);
+                    for component in COMPONENTS {
+                        invoke(&fixture, component).expect("live authority admits the handler");
+                    }
+                    assert_eq!(fixture.handler.calls.load(Ordering::SeqCst), 3);
+                    assert!(fixture.handler.revocation.cancel());
+                    for component in COMPONENTS {
+                        fixture.assert_auth_refusal(invoke(&fixture, component));
+                    }
+                    assert_eq!(fixture.handler.calls.load(Ordering::SeqCst), 3);
+                }
+            }
+        }
+
+        #[test]
+        fn direct_and_nested_dispatch_discard_results_revoked_during_handler() {
+            for final_surface in [false, true] {
+                for invoke in [Fixture::invoke_direct, Fixture::invoke_nested] {
+                    for component in COMPONENTS {
+                        let fixture = Fixture::new(final_surface);
+                        invoke(&fixture, component).expect("live authority admits the result");
+                        fixture
+                            .handler
+                            .revoke_during_call
+                            .store(true, Ordering::SeqCst);
+                        fixture.assert_auth_refusal(invoke(&fixture, component));
+                        assert_eq!(fixture.handler.calls.load(Ordering::SeqCst), 2);
+                        fixture.assert_auth_refusal(invoke(&fixture, component));
+                        assert_eq!(fixture.handler.calls.load(Ordering::SeqCst), 2);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn direct_and_nested_dispatch_refuse_expired_auth_before_handler_effects() {
+            for final_surface in [false, true] {
+                for invoke in [Fixture::invoke_direct, Fixture::invoke_nested] {
+                    let mut fixture = Fixture::new(final_surface);
+                    for component in COMPONENTS {
+                        invoke(&fixture, component).expect("live authority admits the handler");
+                    }
+                    let expired = fixture
+                        .ctx
+                        .auth()
+                        .unwrap()
+                        .with_verification_valid_until(Instant::now());
+                    // Authentication is write-once. Create the paired request
+                    // with the same ambient context and state, changing only
+                    // the retained verification deadline.
+                    fixture.ctx = McpContext::with_state(
+                        fixture.ctx.cx().clone(),
+                        fixture.ctx.request_id(),
+                        fixture.state.clone(),
+                    )
+                    .with_auth(expired)
+                    .with_final_request_surface(final_surface);
+                    for component in COMPONENTS {
+                        fixture.assert_auth_refusal(invoke(&fixture, component));
+                    }
+                    assert_eq!(fixture.handler.calls.load(Ordering::SeqCst), 3);
+                    assert!(!fixture.handler.revocation.is_terminal());
+                }
+            }
+        }
+
+        #[test]
+        fn direct_legacy_catalog_listing_discards_definitions_after_auth_revocation() {
+            for page_size in [None, Some(1)] {
+                for component in [Component::Resource, Component::Prompt] {
+                    let mut fixture = Fixture::new(false);
+                    Arc::get_mut(&mut fixture.router).unwrap().list_page_size = page_size;
+                    let list = || match component {
+                        Component::Resource => fixture
+                            .router
+                            .handle_resources_list(
+                                &fixture.ctx,
+                                ListResourcesParams::default(),
+                                Some(&fixture.state),
+                            )
+                            .map(|result| result.resources.len()),
+                        Component::Prompt => fixture
+                            .router
+                            .handle_prompts_list(
+                                &fixture.ctx,
+                                ListPromptsParams::default(),
+                                Some(&fixture.state),
+                            )
+                            .map(|result| result.prompts.len()),
+                        Component::Tool => unreachable!(),
+                    };
+                    let definitions = fixture.handler.definition_calls.load(Ordering::SeqCst);
+                    assert_eq!(
+                        list().expect("live authority admits catalog definitions"),
+                        1
+                    );
+                    assert_eq!(
+                        fixture.handler.definition_calls.load(Ordering::SeqCst),
+                        definitions + 1
+                    );
+
+                    fixture
+                        .handler
+                        .revoke_during_definition
+                        .store(true, Ordering::SeqCst);
+                    fixture.assert_auth_refusal(list().map(|_| ()));
+                    assert_eq!(
+                        fixture.handler.definition_calls.load(Ordering::SeqCst),
+                        definitions + 2
+                    );
+                    fixture.assert_auth_refusal(list().map(|_| ()));
+                    assert_eq!(
+                        fixture.handler.definition_calls.load(Ordering::SeqCst),
+                        definitions + 2
+                    );
+                    assert_eq!(fixture.handler.calls.load(Ordering::SeqCst), 0);
+                }
+            }
+        }
+
+        #[test]
+        fn direct_catalog_listing_refuses_revoked_auth() {
+            for final_surface in [false, true] {
+                let fixture = Fixture::new(final_surface);
+                let list = || {
+                    if final_surface {
+                        fixture
+                            .router
+                            .handle_final_tools_list(
+                                &fixture.ctx,
+                                serde_json::from_value(serde_json::json!({"_meta": {}})).unwrap(),
+                            )
+                            .map(|result| result.tools.len())
+                    } else {
+                        fixture
+                            .router
+                            .handle_tools_list(
+                                &fixture.ctx,
+                                ListToolsParams::default(),
+                                Some(&fixture.state),
+                            )
+                            .map(|result| result.tools.len())
+                    }
+                };
+                assert_eq!(list().expect("live authority can list the tool"), 1);
+                assert!(fixture.handler.revocation.cancel());
+                fixture.assert_auth_refusal(list().map(|_| ()));
+                assert_eq!(fixture.handler.calls.load(Ordering::SeqCst), 0);
+            }
+        }
     }
 
     #[test]
@@ -20851,6 +21697,178 @@ mod router_tests {
     }
 
     #[test]
+    fn final_resource_reads_route_across_omitted_template_expressions() {
+        struct OptionalTemplateResource {
+            template: &'static str,
+            read_calls: Arc<AtomicUsize>,
+        }
+
+        impl ResourceHandler for OptionalTemplateResource {
+            fn definition(&self) -> Resource {
+                Resource {
+                    uri: "mcp://optional-template-fixture".to_owned(),
+                    name: "optional-template".to_owned(),
+                    description: None,
+                    mime_type: Some("application/json".to_owned()),
+                    icon: None,
+                    version: None,
+                    tags: Vec::new(),
+                }
+            }
+
+            fn template(&self) -> Option<ResourceTemplate> {
+                Some(marked_template(self.template, "optional-template"))
+            }
+
+            fn read(&self, _ctx: &McpContext) -> McpResult<Vec<ResourceContent>> {
+                unreachable!("template reads receive the exact URI and captures")
+            }
+
+            fn read_with_uri(
+                &self,
+                _ctx: &McpContext,
+                uri: &str,
+                params: &UriParams,
+            ) -> McpResult<Vec<ResourceContent>> {
+                self.read_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![ResourceContent {
+                    uri: uri.to_owned(),
+                    mime_type: Some("application/json".to_owned()),
+                    text: Some(
+                        serde_json::json!({
+                            "collection": params.get("collection"),
+                            "revision": params.get("revision"),
+                            "fragment": params.get("fragment"),
+                        })
+                        .to_string(),
+                    ),
+                    blob: None,
+                }])
+            }
+        }
+
+        let cases = [
+            (
+                "mcp://resource{/collection}{?revision}{#fragment}",
+                [
+                    (
+                        "mcp://resource/books%2Ffiction#intro?notes",
+                        serde_json::json!({
+                            "collection": "books/fiction", "revision": null,
+                            "fragment": "intro?notes",
+                        }),
+                    ),
+                    (
+                        "mcp://resource#intro",
+                        serde_json::json!({
+                            "collection": null, "revision": null, "fragment": "intro",
+                        }),
+                    ),
+                    (
+                        "mcp://resource/books?revision=2#intro",
+                        serde_json::json!({
+                            "collection": "books", "revision": "2", "fragment": "intro",
+                        }),
+                    ),
+                ],
+                [
+                    "mcp://resource/books%GG#intro",
+                    "mcp://resource/books?unknown=2#intro",
+                ],
+            ),
+            (
+                "mcp://resource{/collection}{?revision}/manifest",
+                [
+                    (
+                        "mcp://resource/books/manifest",
+                        serde_json::json!({
+                            "collection": "books", "revision": null, "fragment": null,
+                        }),
+                    ),
+                    (
+                        "mcp://resource/manifest",
+                        serde_json::json!({
+                            "collection": null, "revision": null, "fragment": null,
+                        }),
+                    ),
+                    (
+                        "mcp://resource/books?revision=2/manifest",
+                        serde_json::json!({
+                            "collection": "books", "revision": "2", "fragment": null,
+                        }),
+                    ),
+                ],
+                ["mcp://resource/books/other", "mcp://resource/books"],
+            ),
+        ];
+        for (template, reads, rejected) in cases {
+            let mut router = Router::new();
+            let read_calls = Arc::new(AtomicUsize::new(0));
+            router
+                .add_resource_with_behavior(
+                    OptionalTemplateResource {
+                        template,
+                        read_calls: Arc::clone(&read_calls),
+                    },
+                    crate::DuplicateBehavior::Replace,
+                )
+                .expect("the template has unambiguous reachable boundaries");
+            let cx = Cx::for_testing();
+            let state = SessionState::new();
+            let request_ctx = request_context(&cx, 29_100, Budget::INFINITE, &state);
+            for (index, (uri, expected)) in reads.into_iter().enumerate() {
+                let request = template_catalog_request(
+                    "resources/read",
+                    serde_json::json!({"uri": uri}),
+                );
+                let result = block_on(router.dispatch_stateless(&request_ctx, &request))
+                    .expect("the modern route matches across omitted expressions");
+                assert_eq!(result["resultType"], "complete");
+                assert_eq!(result["contents"][0]["uri"], uri);
+                let captures: serde_json::Value = serde_json::from_str(
+                    result["contents"][0]["text"]
+                        .as_str()
+                        .expect("the handler returned its captures"),
+                )
+                .expect("capture data is JSON");
+                assert_eq!(captures, expected, "the handler receives exact bindings for {uri}");
+                assert_eq!(read_calls.load(Ordering::SeqCst), index + 1);
+            }
+            for uri in rejected {
+                let request = template_catalog_request(
+                    "resources/read",
+                    serde_json::json!({"uri": uri}),
+                );
+                assert!(
+                    block_on(router.dispatch_stateless(&request_ctx, &request)).is_err(),
+                    "invalid URI must not reach the template handler: {uri}",
+                );
+                assert_eq!(read_calls.load(Ordering::SeqCst), 3);
+            }
+
+            let templates_before = serde_json::to_vec(&router.resource_templates())
+                .expect("the admitted catalog serializes");
+            let error = router
+                .add_resource_with_behavior(
+                    OptionalTemplateResource {
+                        template: "mcp://resource{/first}{?revision}{/second}",
+                        read_calls: Arc::clone(&read_calls),
+                    },
+                    crate::DuplicateBehavior::Replace,
+                )
+                .expect_err("an omitted query cannot hide ambiguous path captures");
+            assert_eq!(error.code, McpErrorCode::InvalidParams);
+            assert_eq!(
+                serde_json::to_vec(&router.resource_templates())
+                    .expect("the catalog remains serializable"),
+                templates_before,
+                "failed registration cannot replace a working template",
+            );
+            assert_eq!(read_calls.load(Ordering::SeqCst), 3);
+        }
+    }
+
+    #[test]
     fn resource_template_registration_is_final_visible_via_protocol_rfc6570_matcher() {
         struct AmbiguousTemplateResource;
 
@@ -20984,6 +22002,52 @@ mod router_tests {
             template_count,
             "rejected template admission cannot mutate the registered catalog"
         );
+    }
+
+    #[test]
+    fn final_resources_read_routes_shared_prefixes_by_mandatory_suffix() {
+        let mut router = Router::new();
+        let mut mounted = Router::new();
+        for (destination, suffix) in [(&mut router, "json"), (&mut mounted, "csv")] {
+            let template = format!("mcp://reports/{{name}}.{suffix}");
+            destination
+                .add_resource_with_behavior(
+                    RoutedTemplateResource::new(&template, suffix),
+                    crate::DuplicateBehavior::Replace,
+                )
+                .unwrap();
+        }
+        assert!(router.mount_resources(mounted, None).is_success());
+        router
+            .add_resource_with_behavior(
+                RoutedTemplateResource::new("mcp://reports/{name}.txt", "txt"),
+                crate::DuplicateBehavior::Replace,
+            )
+            .expect("disjoint suffixes also work at direct registration");
+        let error = router
+            .add_resource_with_behavior(
+                RoutedTemplateResource::new("mcp://reports/{name}.geo.json", "overlap"),
+                crate::DuplicateBehavior::Replace,
+            )
+            .expect_err("a .geo.json resource could also select the .json route");
+        assert_eq!(error.code, McpErrorCode::InvalidParams);
+        assert_eq!(router.resource_templates_count(), 3);
+
+        let cx = Cx::for_testing();
+        let state = SessionState::new();
+        let ctx = request_context(&cx, 29_100, Budget::INFINITE, &state);
+        for suffix in ["json", "csv", "txt"] {
+            let uri = format!("mcp://reports/archive.{suffix}.{suffix}");
+            let request =
+                template_catalog_request("resources/read", serde_json::json!({"uri": uri}));
+            let result = block_on(router.dispatch_stateless(&ctx, &request)).unwrap();
+            assert_eq!(result["contents"][0]["uri"], uri);
+            assert_eq!(result["contents"][0]["text"], format!("reader:{suffix}"));
+            let route = router
+                .resolve_resource_for_era(&uri, Some(ProtocolEra::Modern2026))
+                .unwrap();
+            assert_eq!(route.params["name"], format!("archive.{suffix}"));
+        }
     }
 
     #[test]
@@ -21771,6 +22835,226 @@ mod router_tests {
             serde_json::json!({"weather": "clear"})
         );
         assert_eq!(MACRO_DUAL_ERA_TOOL_CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    fn assert_nested_multimodal_content(actual: &[&ToolContentItem]) {
+        let expected: Vec<ContentBlock> = serde_json::from_str(NESTED_MULTIMODAL_CONTENT)
+            .expect("canonical content fixture is valid");
+        assert_eq!(actual.len(), 6);
+        for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                actual.as_value(),
+                &serde_json::to_value(expected).expect("canonical content serializes"),
+                "all members of content block {index} survive nesting"
+            );
+            assert_eq!(
+                &actual
+                    .decode::<ContentBlock>()
+                    .expect("typed content extraction succeeds"),
+                expected
+            );
+        }
+        assert_eq!(actual[0].kind(), Some("image"));
+        assert_eq!(actual[2].kind(), Some("audio"));
+        assert_eq!(actual[3].kind(), Some("resource_link"));
+        assert_eq!(actual[4].kind(), Some("resource"));
+        assert_eq!(actual[5].kind(), Some("resource"));
+        assert!(actual[3].as_text().is_none());
+        assert_eq!(
+            actual[0].as_value()["com.example/sequence"].to_string(),
+            "9007199254740993123456789"
+        );
+        assert_eq!(
+            actual[1].as_value()["com.example/exponent"].to_string(),
+            "1.234567890123456789e+100"
+        );
+        assert_eq!(
+            actual[4].as_value()["resource"]["com.example/inner-sequence"].to_string(),
+            "9007199254740993123456789"
+        );
+        assert_eq!(
+            actual[5].as_value()["resource"]["com.example/inner-exponent"].to_string(),
+            "1.234567890123456789e+100"
+        );
+        assert_eq!(
+            actual[4].as_value()["resource"]["_meta"]["com.example/inner"],
+            serde_json::json!("text metadata")
+        );
+        assert_eq!(
+            actual[5].as_value()["resource"]["_meta"]["com.example/inner"],
+            serde_json::json!("blob metadata")
+        );
+    }
+
+    fn assert_nested_multimodal_envelope(additional: &BTreeMap<String, serde_json::Value>) {
+        assert_eq!(additional["resultType"], serde_json::json!("complete"));
+        assert_eq!(
+            additional["_meta"]["com.example/result"],
+            serde_json::json!({"source": "nested handler"})
+        );
+        assert_eq!(
+            additional["_meta"]["com.example/result-sequence"].to_string(),
+            "9007199254740993123456789"
+        );
+        assert_eq!(
+            additional["com.example/envelope-sequence"].to_string(),
+            "9007199254740993123456789"
+        );
+        assert_eq!(
+            additional["com.example/envelope-exponent"].to_string(),
+            "1.234567890123456789e+100"
+        );
+    }
+
+    fn assert_nested_legacy_content(actual: &[&ToolContentItem]) {
+        let expected = nested_multimodal_legacy_content();
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(&expected) {
+            let expected = serde_json::to_value(expected).expect("legacy content serializes");
+            assert_eq!(actual.as_value(), &expected);
+            assert_eq!(
+                serde_json::to_value(
+                    actual
+                        .decode::<Content>()
+                        .expect("legacy content remains typed"),
+                )
+                .expect("extracted legacy content serializes"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn nested_multimodal_tool_results_preserve_content_envelope_and_surface() {
+        let handler = NestedMultimodalHandler::default();
+        let ctx = nested_multimodal_context(handler.clone());
+        let result = block_on(ctx.call_tool("nested-multimodal", serde_json::json!({})))
+            .expect("modern nested tool returns all content");
+
+        assert_nested_multimodal_content(&result.content.iter().collect::<Vec<_>>());
+        assert_nested_multimodal_envelope(&result.additional);
+        assert_eq!(result.first_text(), Some("modern nested text"));
+        assert_eq!(result.structured_content, Some(serde_json::Value::Null));
+        assert!(!result.is_error);
+        assert_eq!(handler.final_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(handler.legacy_calls.load(Ordering::SeqCst), 0);
+
+        let legacy_ctx = ctx.with_final_request_surface(false);
+        let legacy = block_on(legacy_ctx.call_tool("nested-multimodal", serde_json::json!({})))
+            .expect("selected legacy handler returns its own complete content");
+        assert_nested_legacy_content(&legacy.content.iter().collect::<Vec<_>>());
+        assert_eq!(legacy.first_text(), Some("legacy nested text"));
+        assert!(legacy.structured_content.is_none());
+        assert!(legacy.additional.is_empty());
+        assert_eq!(handler.final_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(handler.legacy_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn nested_multimodal_prompt_results_preserve_content_envelope_and_surface() {
+        let handler = NestedMultimodalHandler::default();
+        let ctx = nested_multimodal_context(handler.clone());
+        let result = block_on(ctx.get_prompt("nested-multimodal", HashMap::new()))
+            .expect("modern nested prompt returns every multimodal message");
+
+        assert_nested_multimodal_content(
+            &result
+                .messages
+                .iter()
+                .map(|message| &message.content)
+                .collect::<Vec<_>>(),
+        );
+        assert_nested_multimodal_envelope(&result.additional);
+        assert_eq!(result.description.as_deref(), Some("modern nested prompt"));
+        assert_eq!(result.first_text(), Some("modern nested text"));
+        for (index, message) in result.messages.iter().enumerate() {
+            assert_eq!(
+                message.role,
+                if index % 2 == 0 {
+                    PromptMessageRole::Assistant
+                } else {
+                    PromptMessageRole::User
+                }
+            );
+        }
+        assert_eq!(handler.final_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(handler.legacy_calls.load(Ordering::SeqCst), 0);
+
+        let legacy_ctx = ctx.with_final_request_surface(false);
+        let legacy = block_on(legacy_ctx.get_prompt("nested-multimodal", HashMap::new()))
+            .expect("selected legacy prompt retains its multimodal messages");
+        assert_nested_legacy_content(
+            &legacy
+                .messages
+                .iter()
+                .map(|message| &message.content)
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(legacy.description.as_deref(), Some("legacy nested prompt"));
+        assert_eq!(legacy.first_text(), Some("legacy nested text"));
+        assert!(legacy.additional.is_empty());
+        for (index, message) in legacy.messages.iter().enumerate() {
+            assert_eq!(
+                message.role,
+                if index % 2 == 0 {
+                    PromptMessageRole::Assistant
+                } else {
+                    PromptMessageRole::User
+                }
+            );
+        }
+        assert_eq!(handler.final_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(handler.legacy_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn nested_multimodal_results_reject_invalid_local_content_without_losing_valid_results() {
+        let handler = NestedMultimodalHandler::default();
+        let ctx = nested_multimodal_context(handler.clone());
+        let tool = block_on(ctx.call_tool("nested-multimodal", serde_json::json!({})))
+            .expect("valid tool result is the baseline");
+        let prompt = block_on(ctx.get_prompt("nested-multimodal", HashMap::new()))
+            .expect("valid prompt result is the baseline");
+        let mut expected_calls = 2;
+        for (mutation, dimension) in [
+            (1, "image Base64"),
+            (2, "audio Base64"),
+            (3, "annotation priority"),
+            (4, "embedded blob Base64"),
+        ] {
+            handler.invalid_content.store(mutation, Ordering::SeqCst);
+            let tool_error = block_on(ctx.call_tool("nested-multimodal", serde_json::json!({})))
+                .expect_err("invalid locally authored tool content must not escape admission");
+            let prompt_error = block_on(ctx.get_prompt("nested-multimodal", HashMap::new()))
+                .expect_err("invalid locally authored prompt content must not escape admission");
+            assert_eq!(tool_error.code, McpErrorCode::InternalError, "{dimension}");
+            assert_eq!(
+                prompt_error.code,
+                McpErrorCode::InternalError,
+                "{dimension}"
+            );
+            assert!(!tool_error.message.contains("invalid-base64"));
+            assert!(!prompt_error.message.contains("invalid-base64"));
+            expected_calls += 2;
+            assert_eq!(handler.final_calls.load(Ordering::SeqCst), expected_calls);
+            assert_eq!(handler.legacy_calls.load(Ordering::SeqCst), 0);
+
+            handler.invalid_content.store(0, Ordering::SeqCst);
+            assert_eq!(
+                block_on(ctx.call_tool("nested-multimodal", serde_json::json!({})))
+                    .expect("rejection does not alter subsequent valid tool output"),
+                tool
+            );
+            assert_eq!(
+                block_on(ctx.get_prompt("nested-multimodal", HashMap::new()))
+                    .expect("rejection does not alter subsequent valid prompt output"),
+                prompt
+            );
+            expected_calls += 2;
+            assert_eq!(handler.final_calls.load(Ordering::SeqCst), expected_calls);
+            assert_eq!(handler.legacy_calls.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(expected_calls, 18);
     }
 
     #[test]
@@ -23360,7 +24644,11 @@ mod router_tests {
         let service_runner = runtime
             .install_task_service(1, Arc::new(NoopFinalTaskSupervisor))
             .expect("a bounded application-owned task service is installed");
-        let service_cx = Cx::for_testing();
+        let service_runtime = RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .expect("build current-thread runtime for task service");
+        let service_cx = service_runtime.block_on(async { Cx::current().unwrap() });
         let mut running_service = Box::pin(service_runner.run(&service_cx));
         let mut task_cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(matches!(
@@ -23493,7 +24781,11 @@ mod router_tests {
         let runner = runtime
             .install_task_service(1, Arc::new(NoopFinalTaskSupervisor))
             .unwrap();
-        let service_cx = Cx::for_testing();
+        let service_runtime = RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .expect("build current-thread runtime for task service");
+        let service_cx = service_runtime.block_on(async { Cx::current().unwrap() });
         let mut service = Box::pin(runner.run(&service_cx));
         let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(Future::poll(service.as_mut(), &mut poll).is_pending());
@@ -23691,7 +24983,11 @@ mod router_tests {
         let service_runner = runtime
             .install_task_service(1, Arc::new(NoopFinalTaskSupervisor))
             .expect("a bounded application-owned task service is installed");
-        let service_cx = Cx::for_testing();
+        let service_runtime = RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .expect("build current-thread runtime for task service");
+        let service_cx = service_runtime.block_on(async { Cx::current().unwrap() });
         let mut running_service = Box::pin(service_runner.run(&service_cx));
         let mut task_cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(matches!(
@@ -24999,10 +26295,12 @@ mod router_tests {
         let inbound = InboundRequestContext::with_modern_connection(
             cx,
             144,
-            InboundRequestTransport::Memory,
+            InboundRequestTransport::Http,
             &connection,
         );
-        let request_ctx = inbound.request_context();
+        let request_ctx = inbound.request_context().with_http_parameter_headers(
+            Arc::from([("mcp-param-region".to_owned(), "west".to_owned())]),
+        );
         let metadata = serde_json::json!({
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
@@ -25012,7 +26310,7 @@ mod router_tests {
             Some(serde_json::json!({
                 "_meta": metadata.clone(),
                 "name": "state-only-input-required-tool",
-                "arguments": {},
+                "arguments": {"region": "west"},
             })),
             144_i64,
         );
@@ -25033,7 +26331,7 @@ mod router_tests {
             Some(serde_json::json!({
                 "_meta": metadata,
                 "name": "state-only-input-required-tool",
-                "arguments": {},
+                "arguments": {"region": "west"},
                 "requestState": request_state,
             })),
             145_i64,
@@ -25077,6 +26375,19 @@ mod router_tests {
                 .expect("absent-member retry has parameters"),
         )
         .expect("absent-member retry parameters serialize");
+        let missing_header = request_ctx.clone().with_http_parameter_headers(Arc::from([]));
+        let mismatch = block_on(router.dispatch_stateless_with_raw_params(
+            &missing_header,
+            &retry,
+            Some(&retry_raw_params),
+        ))
+        .expect_err("a missing mirror must refuse without consuming the round");
+        assert_eq!(
+            i32::from(mismatch.code),
+            fastmcp_protocol::HEADER_MISMATCH_ERROR_CODE
+        );
+        assert_eq!(resumed_calls.load(Ordering::SeqCst), 0);
+
         let completed = block_on(router.dispatch_stateless_with_raw_params(
             &request_ctx,
             &retry,
@@ -27109,7 +28420,7 @@ mod router_tests {
 
         assert_eq!(response["resultType"], "complete");
         assert_eq!(response["ttlMs"], 321);
-        assert_eq!(response["cacheScope"], "public");
+        assert_eq!(response["cacheScope"], "private");
         assert_eq!(
             response["contents"][0]["text"],
             "direct final resource result"
@@ -27131,7 +28442,7 @@ mod router_tests {
             panic!("resources/read selects the exact final result");
         };
         assert_eq!(result.payload.ttl_ms.as_str(), "321");
-        assert_eq!(result.payload.cache_scope, CacheScope::Public);
+        assert_eq!(result.payload.cache_scope, CacheScope::Private);
         assert!(matches!(
             result.payload.contents.as_slice(),
             [EmbeddedResourceContents::Text { text, mime_type, .. }]
@@ -27157,30 +28468,29 @@ mod router_tests {
             981_i64,
         );
 
-        for (provenance, expected_ttl, expected_scope) in [
-            (
-                FinalResourceReadCacheHintProvenance::Explicit,
-                DEFAULT_FINAL_RESOURCE_TTL_MS,
-                "private",
-            ),
-            (
-                FinalResourceReadCacheHintProvenance::RouterPolicy,
-                23,
-                "public",
-            ),
-        ] {
-            let mut router = Router::new();
-            router.set_final_cache_hint_policy(
-                CacheTtl::milliseconds(17),
-                CacheTtl::milliseconds(23),
-                CacheScope::Public,
-            );
-            router.add_resource(SentinelHintResource { provenance });
+        use FinalResourceReadCacheHintProvenance::{Explicit, RouterPolicy};
+        let longer = DEFAULT_FINAL_RESOURCE_TTL_MS + 1;
+        for scope in [CacheScope::Private, CacheScope::Public] {
+            for (provenance, ceiling, expected_ttl) in [
+                (Explicit, 0, 0),
+                (Explicit, 23, 23),
+                (Explicit, longer, DEFAULT_FINAL_RESOURCE_TTL_MS),
+                (RouterPolicy, 23, 23),
+                (RouterPolicy, longer, longer),
+            ] {
+                let mut router = Router::new();
+                router.set_final_cache_hint_policy(
+                    CacheTtl::milliseconds(17),
+                    CacheTtl::milliseconds(ceiling),
+                    scope,
+                );
+                router.add_resource(SentinelHintResource { provenance });
 
-            let response = block_on(router.dispatch_stateless(&request_ctx, &request))
-                .expect("final resource result dispatches");
-            assert_eq!(response["ttlMs"], expected_ttl);
-            assert_eq!(response["cacheScope"], expected_scope);
+                let response = block_on(router.dispatch_stateless(&request_ctx, &request))
+                    .expect("final resource result dispatches");
+                assert_eq!(response["ttlMs"], expected_ttl);
+                assert_eq!(response["cacheScope"], "private");
+            }
         }
     }
 
@@ -28339,6 +29649,7 @@ mod router_tests {
             resources: 0,
             resource_templates: 0,
             prompts: 0,
+            completions: 0,
             warnings: vec!["something".to_string()],
             errors: vec![],
         };

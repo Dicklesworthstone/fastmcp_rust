@@ -88,6 +88,7 @@ websocket-experimental = [
     "fastmcp-client/websocket-experimental",
     "fastmcp-console/websocket-experimental",
     "fastmcp-server?/websocket-experimental",
+    "fastmcp-rust?/websocket-experimental",
 ]
 jwt-resource-auth = [
     "dep:fastmcp-server",
@@ -138,7 +139,7 @@ glob = { workspace = true }
 console = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs", "process", "std"] }
+rustix = { workspace = true, features = ["fs", "process", "std", "termios"] }
 
 # FND-01 CLI-NO-UREQ / CLI-NO-SEMVER: no eager network update client.
 

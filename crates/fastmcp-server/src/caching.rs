@@ -18,6 +18,9 @@
 //! cannot reuse data affected by another request's trace or forwarding policy.
 //! A modern cache hit advertises only its remaining whole-millisecond TTL;
 //! replaying it cannot renew freshness in a downstream client or gateway.
+//! Trusted catalog/resource change publications invalidate affected entries
+//! before notifying subscribers, even when no subscriber is listening. The
+//! same transition fences fills that began before the change.
 //!
 //! # Cached Methods
 //!
@@ -63,13 +66,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
+
 use fastmcp_core::{
     McpContext, McpError, McpResult, ResponseCacheNotificationGuard, Sha256Digest, sha256_bounded,
 };
 use fastmcp_protocol::protocol_policy::ProtocolEra;
 use fastmcp_protocol::{
     CacheTtl, FINAL_PROTOCOL_VERSION, FINAL_PROTOCOL_VERSION_META_KEY, JsonRpcRequest,
-    SERVER_DISCOVER_METHOD,
+    SERVER_DISCOVER_METHOD, ServerNotification,
 };
 
 use crate::{Middleware, MiddlewareDecision};
@@ -98,12 +103,16 @@ const CACHE_BYTES_GROWTH_CHUNK: usize = 4 * 1024;
 
 /// Conservative accounting for the entry, duplicate map/order keys, hash-table
 /// bucket/control storage, the `Arc` allocation header, and allocator metadata.
-/// The encoded payload length is added separately.
+/// Encoded payload and resource dependency allocations are added separately.
 const CACHE_ENTRY_METADATA_BYTES: usize = 512;
+
+/// The two reference counters preceding a retained resource-dependency slice.
+const CACHE_RESOURCE_DEPENDENCIES_HEADER_BYTES: usize = 2 * std::mem::size_of::<usize>();
 
 /// Domain separators for cache request and authorization/session partitions.
 const CACHE_REQUEST_KEY_DOMAIN: &[u8] = b"fastmcp-response-cache-request-v2\0";
 const CACHE_INVALIDATION_KEY_DOMAIN: &[u8] = b"fastmcp-response-cache-invalidation-v1\0";
+const CACHE_RESOURCE_KEY_DOMAIN: &[u8] = b"fastmcp-response-cache-resource-v1\0";
 const CACHE_PARTITION_KEY_DOMAIN: &[u8] = b"fastmcp-response-cache-partition-v2\0";
 const CACHE_STATELESS_PARTITION_DOMAIN: &[u8] = b"fastmcp-response-cache-stateless-partition-v1\0";
 
@@ -125,6 +134,9 @@ struct CacheEntry {
     expires_at: Instant,
     size_bytes: usize,
     notification_guard: Option<ResponseCacheNotificationGuard>,
+    // Only validated contents establish that a read is unrelated to an update.
+    // None keeps invalid/over-budget dependency sets conservatively invalidated.
+    resource_dependencies: Option<Arc<[Sha256Digest]>>,
 }
 
 impl std::fmt::Debug for CacheEntry {
@@ -155,6 +167,7 @@ impl CacheEntry {
             expires_at,
             size_bytes,
             notification_guard: None,
+            resource_dependencies: None,
         })
     }
 
@@ -169,6 +182,14 @@ impl CacheEntry {
                 .as_ref()
                 .is_none_or(|guard| !guard.has_notifications())
     }
+
+    fn resource_contents_may_include(&self, digest: Sha256Digest) -> bool {
+        self.resource_dependencies.as_ref().is_none_or(|dependencies| {
+            dependencies
+                .binary_search_by(|candidate| candidate.as_bytes().cmp(digest.as_bytes()))
+                .is_ok()
+        })
+    }
 }
 
 /// Cache key derived from method and parameters.
@@ -178,6 +199,22 @@ struct CacheKey {
     invalidation_digest: Sha256Digest,
     partition_digest: Sha256Digest,
     binding: CacheEntryBinding,
+    notification_scope: CacheNotificationScope,
+}
+
+/// Bounded change identity, independent of request metadata, cursors and auth
+/// partitions. Resource URI bytes are retained only as a domain-separated hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CacheNotificationScope {
+    Discovery,
+    ToolsList,
+    ResourcesList,
+    ResourceTemplatesList,
+    PromptsList,
+    ResourceRead(Option<Sha256Digest>),
+    ToolCall,
+    PromptGet,
+    Other,
 }
 
 /// Extra identity attached only to final discovery cache entries.
@@ -259,11 +296,29 @@ impl CacheKey {
         partition_digest: Sha256Digest,
         binding: CacheEntryBinding,
     ) -> Option<Self> {
+        let notification_scope = match method {
+            SERVER_DISCOVER_METHOD => CacheNotificationScope::Discovery,
+            "tools/list" => CacheNotificationScope::ToolsList,
+            "resources/list" => CacheNotificationScope::ResourcesList,
+            "resources/templates/list" => CacheNotificationScope::ResourceTemplatesList,
+            "prompts/list" => CacheNotificationScope::PromptsList,
+            "tools/call" => CacheNotificationScope::ToolCall,
+            "prompts/get" => CacheNotificationScope::PromptGet,
+            "resources/read" => CacheNotificationScope::ResourceRead(
+                params.and_then(|params| params.get("uri")).and_then(|uri| {
+                    uri.is_string()
+                        .then(|| Self::try_digest(CACHE_RESOURCE_KEY_DOMAIN, method, Some(uri)))
+                        .flatten()
+                }),
+            ),
+            _ => CacheNotificationScope::Other,
+        };
         Some(Self {
             request_digest: Self::try_request_digest(method, params)?,
             invalidation_digest: Self::try_invalidation_digest(method, params)?,
             partition_digest,
             binding,
+            notification_scope,
         })
     }
 
@@ -426,6 +481,48 @@ fn encode_json_bounded(value: &serde_json::Value, max_bytes: usize) -> Option<Ar
 
 fn decode_cached_json(encoded: &[u8]) -> Option<serde_json::Value> {
     serde_json::from_slice(encoded).ok()
+}
+
+/// Index only the selected `contents[].uri` fields of a validated read result.
+/// The caller has already admitted the response's encoded size and JSON shape.
+/// Unknown members, including URI lookalikes, never establish dependencies.
+fn resource_read_dependencies(
+    response: &serde_json::Value,
+    max_bytes: usize,
+) -> Option<Arc<[Sha256Digest]>> {
+    let contents = response.get("contents")?.as_array()?;
+    let allocation_bytes = contents
+        .len()
+        .checked_mul(std::mem::size_of::<Sha256Digest>())?
+        .checked_add(CACHE_RESOURCE_DEPENDENCIES_HEADER_BYTES)?;
+    if contents.len() > MAX_CACHE_JSON_NODES || allocation_bytes > max_bytes {
+        return None;
+    }
+    match response.get("resultType") {
+        Some(serde_json::Value::String(kind)) if kind == "complete" => {
+            fastmcp_protocol::FinalReadResourceResult::deserialize(response).ok()?;
+        }
+        None => {
+            fastmcp_protocol::ReadResourceResult::deserialize(response).ok()?;
+        }
+        _ => return None,
+    }
+    let mut dependencies = Vec::new();
+    dependencies.try_reserve_exact(contents.len()).ok()?;
+    for content in contents {
+        // Typed admission proved that this selected field is a string.
+        // Reuse the exact resource-update digest, including its domain and
+        // method binding. No normalization can merge distinct wire URIs.
+        let uri = content.get("uri")?;
+        dependencies.push(CacheKey::try_digest(
+            CACHE_RESOURCE_KEY_DOMAIN,
+            "resources/read",
+            Some(uri),
+        )?);
+    }
+    dependencies.sort_unstable_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    dependencies.dedup();
+    Some(Arc::from(dependencies.into_boxed_slice()))
 }
 
 #[derive(Clone, Copy)]
@@ -865,6 +962,7 @@ impl LruCache {
         encoded: Arc<[u8]>,
         ttl: Duration,
         notification_guard: ResponseCacheNotificationGuard,
+        resource_dependencies: Option<Arc<[Sha256Digest]>>,
     ) {
         if encoded.len() > self.max_item_size {
             return;
@@ -872,7 +970,17 @@ impl LruCache {
         let Some(mut entry) = CacheEntry::new_encoded(encoded, ttl) else {
             return;
         };
+        if let Some(dependencies) = resource_dependencies.as_ref() {
+            let Some(size_bytes) = std::mem::size_of_val(dependencies.as_ref())
+                .checked_add(CACHE_RESOURCE_DEPENDENCIES_HEADER_BYTES)
+                .and_then(|bytes| entry.size_bytes.checked_add(bytes))
+            else {
+                return;
+            };
+            entry.size_bytes = size_bytes;
+        }
         entry.notification_guard = Some(notification_guard);
+        entry.resource_dependencies = resource_dependencies;
         self.insert_entry(key, entry);
     }
 
@@ -940,33 +1048,26 @@ impl LruCache {
     }
 
     fn remove_invalidation_digest(&mut self, invalidation_digest: Sha256Digest) {
+        self.remove_matching(|key, _| key.invalidation_digest == invalidation_digest);
+    }
+
+    fn remove_matching(&mut self, matches: impl Fn(&CacheKey, &CacheEntry) -> bool) {
         let mut retained_size = self.current_size_bytes;
         self.entries.retain(|key, entry| {
-            if key.invalidation_digest == invalidation_digest {
+            if matches(key, entry) {
                 retained_size = retained_size.saturating_sub(entry.size_bytes);
                 false
             } else {
                 true
             }
         });
-        self.order
-            .retain(|key| key.invalidation_digest != invalidation_digest);
+        let entries = &self.entries;
+        self.order.retain(|key| entries.contains_key(key));
         self.current_size_bytes = retained_size;
     }
 
     fn remove_discovery_entries(&mut self) {
-        let mut retained_size = self.current_size_bytes;
-        self.entries.retain(|key, entry| {
-            if matches!(key.binding, CacheEntryBinding::Discovery(_)) {
-                retained_size = retained_size.saturating_sub(entry.size_bytes);
-                false
-            } else {
-                true
-            }
-        });
-        self.order
-            .retain(|key| !matches!(key.binding, CacheEntryBinding::Discovery(_)));
-        self.current_size_bytes = retained_size;
+        self.remove_matching(|key, _| matches!(key.binding, CacheEntryBinding::Discovery(_)));
     }
 
     fn evict_expired(&mut self) {
@@ -1392,6 +1493,61 @@ impl ResponseCachingMiddleware {
         cache.remove_invalidation_digest(invalidation_digest);
     }
 
+    fn invalidate_server_notification(&self, notification: &ServerNotification) {
+        let changed = match notification {
+            ServerNotification::ToolsListChanged(_) => CacheNotificationScope::ToolsList,
+            ServerNotification::ResourcesListChanged(_) => CacheNotificationScope::ResourcesList,
+            ServerNotification::PromptsListChanged(_) => CacheNotificationScope::PromptsList,
+            ServerNotification::ResourceUpdated(params) => {
+                let uri = serde_json::Value::String(params.uri.as_str().to_owned());
+                let Some(digest) =
+                    CacheKey::try_digest(CACHE_RESOURCE_KEY_DOMAIN, "resources/read", Some(&uri))
+                else {
+                    return;
+                };
+                CacheNotificationScope::ResourceRead(Some(digest))
+            }
+            _ => return,
+        };
+        let catalog_changed = !matches!(changed, CacheNotificationScope::ResourceRead(_));
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Invalidation and fill admission use the same lock and generation.
+        // Removing retained values alone would let an older handler repopulate
+        // them after the change notification has reached its subscribers.
+        cache.advance_fill_generation();
+        if catalog_changed {
+            self.advance_discovery_generation();
+        }
+        cache.remove_matching(|key, entry| {
+            key.notification_scope == changed
+                || match (changed, key.notification_scope) {
+                    (
+                        CacheNotificationScope::ResourceRead(Some(digest)),
+                        CacheNotificationScope::ResourceRead(_),
+                    ) => entry.resource_contents_may_include(digest),
+                    _ => false,
+                }
+                || (catalog_changed && key.notification_scope == CacheNotificationScope::Discovery)
+                || matches!(
+                    (changed, key.notification_scope),
+                    (
+                        CacheNotificationScope::ToolsList,
+                        CacheNotificationScope::ToolCall
+                    ) | (
+                        CacheNotificationScope::ResourcesList,
+                        CacheNotificationScope::ResourceTemplatesList
+                            | CacheNotificationScope::ResourceRead(_)
+                    ) | (
+                        CacheNotificationScope::PromptsList,
+                        CacheNotificationScope::PromptGet
+                    )
+                )
+        });
+    }
+
     /// Checks if a method should be cached.
     fn should_cache_method(&self, method: &str, params: Option<&serde_json::Value>) -> bool {
         match method {
@@ -1731,20 +1887,32 @@ impl Middleware for ResponseCachingMiddleware {
             },
         };
 
-        let admission_limit = {
+        let (admission_limit, entry_capacity) = {
             let cache = self
                 .cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.max_item_size.min(
-                cache
-                    .max_size_bytes
-                    .saturating_sub(CACHE_ENTRY_METADATA_BYTES),
+            (
+                cache.max_item_size.min(
+                    cache.max_size_bytes.saturating_sub(CACHE_ENTRY_METADATA_BYTES),
+                ),
+                cache.max_size_bytes,
             )
         };
         let Some(encoded) = encode_json_bounded(&response, admission_limit) else {
             return Ok(response);
         };
+        let resource_dependencies =
+            if matches!(key.notification_scope, CacheNotificationScope::ResourceRead(_)) {
+                resource_read_dependencies(
+                    &response,
+                    entry_capacity
+                        .saturating_sub(CACHE_ENTRY_METADATA_BYTES)
+                        .saturating_sub(encoded.len()),
+                )
+            } else {
+                None
+            };
         let mut cache = self
             .cache
             .lock()
@@ -1762,7 +1930,13 @@ impl Middleware for ResponseCachingMiddleware {
         {
             return Ok(response);
         }
-        cache.insert_encoded(key, encoded, ttl, ctx.response_cache_notification_guard());
+        cache.insert_encoded(
+            key,
+            encoded,
+            ttl,
+            ctx.response_cache_notification_guard(),
+            resource_dependencies,
+        );
 
         Ok(response)
     }
@@ -1770,6 +1944,14 @@ impl Middleware for ResponseCachingMiddleware {
     fn on_error(&self, _ctx: &McpContext, _request: &JsonRpcRequest, error: McpError) -> McpError {
         // Don't cache errors, just pass them through
         error
+    }
+
+    fn invalidate_for_server_notification(
+        &self,
+        notification: &ServerNotification,
+        _: crate::middleware::seal::Sealed,
+    ) {
+        self.invalidate_server_notification(notification);
     }
 }
 
@@ -1871,6 +2053,610 @@ mod tests {
             "ttlMs": ttl_ms,
             "cacheScope": cache_scope,
         })
+    }
+
+    fn resource_change(uri: &str) -> ServerNotification {
+        ServerNotification::ResourceUpdated(
+            fastmcp_protocol::FinalResourceUpdatedNotificationParams {
+                uri: fastmcp_protocol::common_types::AbsoluteUri::parse(uri).unwrap(),
+                meta: None,
+                additional: std::collections::BTreeMap::new(),
+            },
+        )
+    }
+
+    fn fill_notification_fixture(
+        cache: &ResponseCachingMiddleware,
+        ctx: &McpContext,
+        request: &JsonRpcRequest,
+    ) {
+        assert!(matches!(
+            cache.on_request(ctx, request).unwrap(),
+            MiddlewareDecision::Continue
+        ));
+        let response = if request.method == SERVER_DISCOVER_METHOD {
+            final_discovery_response(30_000, "private")
+        } else {
+            let member = match request.method.as_str() {
+                "tools/list" => "tools",
+                "resources/list" => "resources",
+                "resources/templates/list" => "resourceTemplates",
+                "prompts/list" => "prompts",
+                "resources/read" => "contents",
+                "prompts/get" => "messages",
+                "tools/call" => "content",
+                _ => panic!("unexpected cache fixture method"),
+            };
+            let mut response = serde_json::json!({"resultType": "complete"});
+            response[member] = serde_json::json!([]);
+            if method_requires_protocol_cache_hints(&request.method) {
+                response["ttlMs"] = serde_json::json!(30_000);
+                response["cacheScope"] = serde_json::json!("private");
+            }
+            response
+        };
+        cache.on_response(ctx, request, response).unwrap();
+    }
+
+    #[test]
+    fn server_resource_changes_invalidate_every_uri_variant_and_auth_partition() {
+        let cache = Arc::new(ResponseCachingMiddleware::new());
+        let server = crate::Server::new("cache-resource-events", "1")
+            .middleware(Arc::clone(&cache))
+            .build();
+        let uri = "file:///changed";
+        let requests = [
+            test_request("resources/read", Some(serde_json::json!({"uri": uri}))),
+            test_request(
+                "resources/read",
+                Some(serde_json::json!({"uri": uri, "cursor": "opaque-page-two"})),
+            ),
+            test_request(
+                "resources/read",
+                Some(serde_json::json!({"uri": uri, "_meta": {"example/shape": "expanded"}})),
+            ),
+            test_request(
+                "resources/read",
+                Some(serde_json::json!({"uri": "file:///unchanged"})),
+            ),
+        ];
+        for subject in ["alice", "bob"] {
+            for request in &requests {
+                let ctx = McpContext::new(Cx::for_testing(), 1)
+                    .with_auth(AuthContext::with_subject(subject));
+                fill_notification_fixture(&cache, &ctx, request);
+            }
+        }
+        assert_eq!(cache.stats().entries, 8);
+
+        let publisher = server.subscription_publisher();
+        let mut malformed = resource_change(uri);
+        let ServerNotification::ResourceUpdated(params) = &mut malformed else {
+            unreachable!();
+        };
+        params
+            .additional
+            .insert("uri".to_owned(), serde_json::json!(uri));
+        let unchanged = cache.stats();
+        assert!(publisher.publish(malformed).is_err());
+        assert_eq!(
+            cache.stats(),
+            unchanged,
+            "rejected events have no cache effect"
+        );
+
+        assert_eq!(publisher.publish(resource_change(uri)).unwrap(), 0);
+        assert_eq!(
+            cache.stats().entries,
+            2,
+            "zero listeners must not suppress invalidation"
+        );
+        for subject in ["alice", "bob"] {
+            for (index, request) in requests.iter().enumerate() {
+                let ctx = McpContext::new(Cx::for_testing(), 2)
+                    .with_auth(AuthContext::with_subject(subject));
+                let hit = matches!(
+                    cache.on_request(&ctx, request).unwrap(),
+                    MiddlewareDecision::Respond(_)
+                );
+                assert_eq!(hit, index == 3, "only the unrelated URI remains cacheable");
+            }
+        }
+    }
+
+    fn resource_read_cache_result(
+        modern: bool,
+        contents: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut result = serde_json::json!({"contents": contents});
+        if modern {
+            result["resultType"] = serde_json::json!("complete");
+            result["ttlMs"] = serde_json::json!(30_000);
+            result["cacheScope"] = serde_json::json!("private");
+        }
+        result
+    }
+
+    #[test]
+    fn server_resource_dependency_updates_invalidate_aggregate_reads() {
+        for modern in [false, true] {
+            let cache = Arc::new(ResponseCachingMiddleware::new());
+            let server = crate::Server::new("aggregate-resource-cache", "1")
+                .middleware(Arc::clone(&cache))
+                .build();
+            let requests = [
+                test_request(
+                    "resources/read",
+                    Some(serde_json::json!({"uri": "file:///aggregate"})),
+                ),
+                test_request(
+                    "resources/read",
+                    Some(serde_json::json!({
+                        "uri": "file:///aggregate", "cursor": "opaque-page-two"
+                    })),
+                ),
+                test_request(
+                    "resources/read",
+                    Some(serde_json::json!({
+                        "uri": "file:///aggregate", "_meta": {"example/shape": "expanded"}
+                    })),
+                ),
+                test_request(
+                    "resources/read",
+                    Some(serde_json::json!({"uri": "file:///unrelated"})),
+                ),
+            ];
+            for subject in ["alice", "bob"] {
+                for (index, request) in requests.iter().enumerate() {
+                    let uri = if index == 3 {
+                        "file:///unrelated-content"
+                    } else {
+                        "file:///embedded"
+                    };
+                    let mut result = resource_read_cache_result(
+                        modern,
+                        serde_json::json!([
+                            {"uri": uri, "text": "snapshot"},
+                            {"uri": "file:///binary", "blob": "eA=="}
+                        ]),
+                    );
+                    result["example/opaque"] =
+                        serde_json::json!({"uri": "file:///lookalike"});
+                    let ctx = McpContext::new(Cx::for_testing(), 1)
+                        .with_auth(AuthContext::with_subject(subject));
+                    assert!(matches!(
+                        cache.on_request(&ctx, request).unwrap(),
+                        MiddlewareDecision::Continue
+                    ));
+                    cache.on_response(&ctx, request, result).unwrap();
+                }
+            }
+            assert_eq!(cache.stats().entries, 8);
+            let publisher = server.subscription_publisher();
+            let before = cache.stats();
+            let mut malformed = resource_change("file:///embedded");
+            let ServerNotification::ResourceUpdated(params) = &mut malformed else {
+                unreachable!();
+            };
+            params
+                .additional
+                .insert("uri".to_owned(), serde_json::json!("file:///embedded"));
+            assert!(publisher.publish(malformed).is_err());
+            assert_eq!(cache.stats(), before, "rejected notifications have no effect");
+            assert_eq!(
+                publisher.publish(resource_change("file:///lookalike")).unwrap(),
+                0
+            );
+            assert_eq!(cache.stats(), before, "unknown siblings grant no dependency");
+
+            assert_eq!(
+                publisher.publish(resource_change("file:///embedded")).unwrap(),
+                0
+            );
+            assert_eq!(cache.stats().entries, 2);
+            for subject in ["alice", "bob"] {
+                for (index, request) in requests.iter().enumerate() {
+                    let ctx = McpContext::new(Cx::for_testing(), 2)
+                        .with_auth(AuthContext::with_subject(subject));
+                    assert_eq!(
+                        matches!(
+                            cache.on_request(&ctx, request).unwrap(),
+                            MiddlewareDecision::Respond(_)
+                        ),
+                        index == 3,
+                        "every affected page and principal must miss; unrelated reads stay cached"
+                    );
+                }
+            }
+            assert_eq!(
+                publisher.publish(resource_change("file:///binary")).unwrap(),
+                0
+            );
+            assert_eq!(cache.stats().entries, 0, "blob dependencies also invalidate");
+            assert_eq!(cache.stats().size_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn server_resource_dependency_updates_fence_inflight_fills() {
+        for modern in [false, true] {
+            let cache = Arc::new(ResponseCachingMiddleware::new());
+            let server = crate::Server::new("aggregate-resource-race", "1")
+                .middleware(Arc::clone(&cache))
+                .build();
+            let request = test_request(
+                "resources/read",
+                Some(serde_json::json!({"uri": "file:///aggregate"})),
+            );
+            let old_ctx = test_context();
+            assert!(matches!(
+                cache.on_request(&old_ctx, &request).unwrap(),
+                MiddlewareDecision::Continue
+            ));
+            server
+                .publish_subscription_notification(resource_change("file:///embedded"))
+                .unwrap();
+            let mut result = resource_read_cache_result(
+                modern,
+                serde_json::json!([{"uri": "file:///embedded", "text": "old"}]),
+            );
+            cache.on_response(&old_ctx, &request, result.clone()).unwrap();
+            assert_eq!(
+                cache.stats().entries,
+                0,
+                "a late aggregate fill cannot repopulate"
+            );
+            assert_eq!(cache.stats().size_bytes, 0);
+
+            let new_ctx = test_context();
+            assert!(matches!(
+                cache.on_request(&new_ctx, &request).unwrap(),
+                MiddlewareDecision::Continue
+            ));
+            result["contents"][0]["text"] = serde_json::json!("new");
+            cache.on_response(&new_ctx, &request, result).unwrap();
+            let MiddlewareDecision::Respond(hit) =
+                cache.on_request(&test_context(), &request).unwrap()
+            else {
+                panic!("the freshly fetched aggregate must be cacheable");
+            };
+            assert_eq!(hit["contents"][0]["text"], serde_json::json!("new"));
+        }
+    }
+
+    #[test]
+    fn server_resource_dependency_index_is_bounded_shared_and_accounted() {
+        let result = resource_read_cache_result(
+            true,
+            serde_json::json!([
+                {"uri": "file:///dependency-a", "text": "first"},
+                {"uri": "file:///dependency-a", "blob": "eA=="},
+                {"uri": "file:///dependency-b", "text": "second"}
+            ]),
+        );
+        let dependencies = resource_read_dependencies(&result, 4096).unwrap();
+        assert_eq!(dependencies.len(), 2, "repeated URIs retain one digest");
+        assert!(resource_read_dependencies(&result, 0).is_none());
+        let mut malformed = result.clone();
+        malformed["contents"][0]["blob"] = serde_json::json!("eA==");
+        assert!(
+            resource_read_dependencies(&malformed, 4096).is_none(),
+            "a contents object with both text and blob cannot prove unrelatedness"
+        );
+
+        let base_bytes =
+            serde_json::to_vec(&result).unwrap().len() + CACHE_ENTRY_METADATA_BYTES;
+        let dependency_bytes = std::mem::size_of_val(dependencies.as_ref())
+            + CACHE_RESOURCE_DEPENDENCIES_HEADER_BYTES;
+        let entry_bytes = base_bytes + dependency_bytes;
+        let cache = ResponseCachingMiddleware::new().max_size_bytes(entry_bytes * 2 - 1);
+        let first = test_request(
+            "resources/read",
+            Some(serde_json::json!({"uri": "file:///aggregate-one"})),
+        );
+        let second = test_request(
+            "resources/read",
+            Some(serde_json::json!({"uri": "file:///aggregate-two"})),
+        );
+        for request in [&first, &second] {
+            let ctx = test_context();
+            assert!(matches!(
+                cache.on_request(&ctx, request).unwrap(),
+                MiddlewareDecision::Continue
+            ));
+            cache.on_response(&ctx, request, result.clone()).unwrap();
+            assert_eq!(
+                cache.stats().entries,
+                1,
+                "the full index charge enforces LRU capacity"
+            );
+            assert_eq!(cache.stats().size_bytes, entry_bytes);
+        }
+        assert!(matches!(
+            cache.on_request(&test_context(), &first).unwrap(),
+            MiddlewareDecision::Continue
+        ));
+        assert!(matches!(
+            cache.on_request(&test_context(), &second).unwrap(),
+            MiddlewareDecision::Respond(_)
+        ));
+        let retained = {
+            let inner = cache.cache.lock().unwrap();
+            inner.entries.values().next().unwrap().clone()
+        };
+        let cloned = retained.clone();
+        assert!(Arc::ptr_eq(
+            retained.resource_dependencies.as_ref().unwrap(),
+            cloned.resource_dependencies.as_ref().unwrap()
+        ));
+        assert_eq!(retained.size_bytes, entry_bytes);
+
+        // If the payload fits but its complete index does not, keeping no
+        // index is safe only when every resource update invalidates the entry.
+        let capacity = entry_bytes - 1;
+        let bounded = Arc::new(ResponseCachingMiddleware::new().max_size_bytes(capacity));
+        let server = crate::Server::new("bounded-resource-dependencies", "1")
+            .middleware(Arc::clone(&bounded))
+            .build();
+        let ctx = test_context();
+        assert!(matches!(
+            bounded.on_request(&ctx, &first).unwrap(),
+            MiddlewareDecision::Continue
+        ));
+        bounded.on_response(&ctx, &first, result).unwrap();
+        assert_eq!(bounded.stats().entries, 1);
+        assert_eq!(bounded.stats().size_bytes, base_bytes);
+        assert!(bounded.stats().size_bytes <= capacity);
+        {
+            let inner = bounded.cache.lock().unwrap();
+            assert!(
+                inner.entries.values().next().unwrap().resource_dependencies.is_none()
+            );
+        }
+        server
+            .publish_subscription_notification(resource_change("file:///otherwise-unrelated"))
+            .unwrap();
+        assert_eq!(bounded.stats().entries, 0);
+        assert_eq!(bounded.stats().size_bytes, 0);
+    }
+
+    #[test]
+    fn server_catalog_changes_evict_all_pages_and_affected_method_families() {
+        for (notification, affected) in [
+            (
+                ServerNotification::ToolsListChanged(None),
+                vec!["tools/list", "tools/call"],
+            ),
+            (
+                ServerNotification::ResourcesListChanged(None),
+                vec![
+                    "resources/list",
+                    "resources/templates/list",
+                    "resources/read",
+                ],
+            ),
+            (
+                ServerNotification::PromptsListChanged(None),
+                vec!["prompts/list", "prompts/get"],
+            ),
+        ] {
+            let cache =
+                Arc::new(ResponseCachingMiddleware::new().include_tools(vec!["pure".to_owned()]));
+            let server = crate::Server::new("cache-catalog-events", "1")
+                .middleware(Arc::clone(&cache))
+                .build();
+            let mut requests = Vec::new();
+            for method in [
+                "tools/list",
+                "resources/list",
+                "resources/templates/list",
+                "prompts/list",
+                "resources/read",
+                "tools/call",
+                "prompts/get",
+            ] {
+                for variant in [false, true] {
+                    let mut params = match method {
+                        "resources/read" => serde_json::json!({"uri": "file:///data"}),
+                        "tools/call" | "prompts/get" => serde_json::json!({"name": "pure"}),
+                        _ => serde_json::json!({}),
+                    };
+                    if variant {
+                        params["cursor"] = serde_json::json!("opaque-page");
+                        params["_meta"] = serde_json::json!({"example/filter": "narrow"});
+                    }
+                    requests.push(test_request(method, Some(params)));
+                }
+            }
+            requests.push(final_discovery_request(FINAL_PROTOCOL_VERSION));
+            for request in &requests {
+                fill_notification_fixture(&cache, &test_context(), request);
+            }
+            assert_eq!(cache.stats().entries, requests.len());
+            assert_eq!(
+                server
+                    .publish_subscription_notification(notification)
+                    .unwrap(),
+                0
+            );
+            let expected = requests.len() - affected.len() * 2 - 1;
+            assert_eq!(cache.stats().entries, expected);
+            for request in &requests {
+                let hit = matches!(
+                    cache.on_request(&test_context(), request).unwrap(),
+                    MiddlewareDecision::Respond(_)
+                );
+                assert_eq!(
+                    hit,
+                    request.method != SERVER_DISCOVER_METHOD
+                        && !affected.contains(&request.method.as_str())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn handler_changes_invalidate_before_reentrant_legacy_subscribers() {
+        struct ReentrantSender {
+            cache: Arc<ResponseCachingMiddleware>,
+            misses: AtomicU64,
+        }
+        impl ReentrantSender {
+            fn observe(&self, request: JsonRpcRequest) {
+                assert!(
+                    matches!(
+                        self.cache.on_request(&test_context(), &request).unwrap(),
+                        MiddlewareDecision::Continue
+                    ),
+                    "a notified subscriber must not observe the previous cache value"
+                );
+                self.misses.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl fastmcp_core::NotificationSender for ReentrantSender {
+            fn send_progress(&self, _: f64, _: Option<f64>, _: Option<&str>) {}
+            fn send_resource_updated(&self, uri: &str) {
+                self.observe(test_request(
+                    "resources/read",
+                    Some(serde_json::json!({"uri": uri})),
+                ));
+            }
+            fn send_catalog_changed(&self, _: fastmcp_core::McpCatalogKind) {
+                self.observe(test_request("tools/list", None));
+            }
+        }
+
+        let cache = Arc::new(ResponseCachingMiddleware::new());
+        let server = crate::Server::new("cache-handler-events", "1")
+            .middleware(Arc::clone(&cache))
+            .build();
+        let uri = "file:///handler-change";
+        for request in [
+            test_request("resources/read", Some(serde_json::json!({"uri": uri}))),
+            test_request("tools/list", None),
+        ] {
+            fill_notification_fixture(&cache, &test_context(), &request);
+        }
+        let sender = Arc::new(ReentrantSender {
+            cache: Arc::clone(&cache),
+            misses: AtomicU64::new(0),
+        });
+        let ctx = server.with_final_catalog_publisher(
+            McpContext::with_state(Cx::for_testing(), 3, SessionState::new())
+                .with_resource_subscriptions([uri])
+                .with_log_sender(sender.clone()),
+        );
+        assert!(ctx.notify_resource_updated(uri));
+        assert!(ctx.disable_tool("changed-tool"));
+        assert_eq!(sender.misses.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.stats().entries, 0);
+    }
+
+    #[test]
+    fn server_cache_invalidation_precedes_broadcast_and_excludes_listener_relays() {
+        use fastmcp_core::McpRequestCancellation;
+        use fastmcp_protocol::{FinalEmptyNotificationParams, RequestId, SubscriptionFilter};
+
+        let cache = Arc::new(ResponseCachingMiddleware::new());
+        let server = crate::Server::new("cache-broadcast-authority", "1")
+            .middleware(Arc::clone(&cache))
+            .build();
+        let request = test_request("tools/list", None);
+        fill_notification_fixture(&cache, &test_context(), &request);
+        let broadcast = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::new(AtomicU64::new(0));
+        let callback_cache = Arc::clone(&cache);
+        let callback_broadcast = Arc::clone(&broadcast);
+        let callback_observed = Arc::clone(&observed);
+        let listener = server
+            .final_subscriptions
+            .open(
+                RequestId::Number(71),
+                SubscriptionFilter {
+                    tools_list_changed: Some(true),
+                    ..SubscriptionFilter::default()
+                },
+                false,
+                None,
+                McpRequestCancellation::new(),
+                None,
+                Arc::new(move |notification| {
+                    if notification.method != "notifications/tools/list_changed" {
+                        return;
+                    }
+                    let miss = matches!(
+                        callback_cache
+                            .on_request(&test_context(), &test_request("tools/list", None))
+                            .unwrap(),
+                        MiddlewareDecision::Continue
+                    );
+                    assert_eq!(miss, callback_broadcast.load(Ordering::SeqCst));
+                    callback_observed.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .unwrap();
+
+        let before = cache.stats();
+        assert_eq!(
+            server
+                .final_subscriptions
+                .publish_selected(
+                    ServerNotification::ToolsListChanged(None),
+                    Some((listener.key, &listener.election)),
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(observed.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.stats().entries, before.entries);
+        assert_eq!(cache.stats().size_bytes, before.size_bytes);
+
+        let mut oversized = FinalEmptyNotificationParams::default();
+        oversized.additional.insert(
+            "example/payload".to_owned(),
+            serde_json::json!("x".repeat(crate::MAX_FINAL_SUBSCRIPTION_EVENT_BYTES + 1)),
+        );
+        let before_rejection = cache.stats();
+        assert!(
+            server
+                .publish_subscription_notification(ServerNotification::ToolsListChanged(Some(
+                    oversized
+                )),)
+                .is_err()
+        );
+        assert_eq!(cache.stats(), before_rejection);
+        assert_eq!(observed.load(Ordering::SeqCst), 1);
+
+        broadcast.store(true, Ordering::SeqCst);
+        assert_eq!(
+            server
+                .publish_subscription_notification(ServerNotification::ToolsListChanged(None),)
+                .unwrap(),
+            1
+        );
+        assert_eq!(observed.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.stats().entries, 0);
+    }
+
+    #[test]
+    fn retained_subscription_registry_does_not_retain_server_cache() {
+        let cache = Arc::new(ResponseCachingMiddleware::new());
+        let weak_cache = Arc::downgrade(&cache);
+        let server = crate::Server::new("cache-publisher-lifetime", "1")
+            .middleware(Arc::clone(&cache))
+            .build();
+        let publisher = server.subscription_publisher();
+        let registry = Arc::clone(&server.final_subscriptions);
+        drop(server);
+        drop(cache);
+        assert!(weak_cache.upgrade().is_none());
+        assert!(publisher.is_closed());
+        assert!(
+            publisher
+                .publish(ServerNotification::ToolsListChanged(None))
+                .is_err()
+        );
+        assert!(registry.cache_invalidation_middleware.upgrade().is_none());
     }
 
     const OBS_01_TRACE_PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
@@ -2397,11 +3183,11 @@ mod tests {
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum FillInvalidation {
-        None,
+    enum FillInvalidation {        None,
         Method,
         Clear,
         Discovery,
+        Notification,
     }
 
     fn assert_response_cache_fill_invalidation(invalidation: FillInvalidation) {
@@ -2415,8 +3201,9 @@ mod tests {
             "tools/call",
             SERVER_DISCOVER_METHOD,
         ] {
-            let middleware =
-                ResponseCachingMiddleware::new().include_tools(vec!["deterministic".to_owned()]);
+            let middleware = Arc::new(
+                ResponseCachingMiddleware::new().include_tools(vec!["deterministic".to_owned()]),
+            );
             let request = match method {
                 SERVER_DISCOVER_METHOD => final_discovery_request(FINAL_PROTOCOL_VERSION),
                 "resources/read" => test_request(
@@ -2471,6 +3258,18 @@ mod tests {
                 }
                 FillInvalidation::Clear => middleware.clear(),
                 FillInvalidation::Discovery => middleware.invalidate_discovery(),
+                FillInvalidation::Notification => {
+                    let server = crate::Server::new("cache-notification-fill-fence", "1")
+                        .middleware(Arc::clone(&middleware))
+                        .build();
+                    let notification = match method {
+                        "resources/list" | "resources/templates/list" => ServerNotification::ResourcesListChanged(None),
+                        "resources/read" => resource_change("file:///generation-test"),
+                        "prompts/list" | "prompts/get" => ServerNotification::PromptsListChanged(None),
+                        _ => ServerNotification::ToolsListChanged(None),
+                    };
+                    assert_eq!(server.publish_subscription_notification(notification).unwrap(), 0);
+                }
             }
 
             assert_eq!(
@@ -2563,6 +3362,11 @@ mod tests {
     #[test]
     fn response_cache_discovery_invalidation_rejects_late_fill() {
         assert_response_cache_fill_invalidation(FillInvalidation::Discovery);
+    }
+
+    #[test]
+    fn response_cache_server_notifications_reject_late_fill() {
+        assert_response_cache_fill_invalidation(FillInvalidation::Notification);
     }
 
     #[test]

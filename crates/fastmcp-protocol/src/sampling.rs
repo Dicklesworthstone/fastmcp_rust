@@ -8,7 +8,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io::{self, Write};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -16,8 +15,8 @@ use serde_json::Value;
 use crate::common_types::SamplingContentBlock;
 use crate::{
     AdmittedSchema, FinalCreateMessageResult, FinalEmbeddedCreateMessageParams,
-    FinalSamplingMessage, FinalSamplingMessageContent, FinalToolChoiceMode, RawJsonTopLevel, Role,
-    admit_final_schema, admit_raw_json_document,
+    FinalSamplingMessage, FinalSamplingMessageContent, FinalToolChoiceMode, Role,
+    admit_final_schema,
 };
 
 /// Immutable local work limits. These restrict orchestration, not model billing
@@ -108,7 +107,7 @@ struct ToolSchemas {
 
 enum Phase {
     Ready,
-    Tools(Vec<(String, String)>),
+    Tools(BTreeMap<String, String>),
     Complete(Box<FinalCreateMessageResult>),
     Closed,
 }
@@ -185,7 +184,7 @@ impl SamplingToolLoop {
             return Err(SamplingToolLoopError::ToolChoiceViolation);
         }
         let mut used_ids = BTreeSet::new();
-        let mut pending = Vec::new();
+        let mut pending = BTreeMap::new();
         for message in &request.messages {
             if pending.is_empty() {
                 if blocks(&message.content)
@@ -201,7 +200,7 @@ impl SamplingToolLoop {
                 if used_ids.len().saturating_add(calls.len()) > limits.max_tool_calls {
                     return Err(SamplingToolLoopError::ToolCallLimit);
                 }
-                used_ids.extend(calls.iter().map(|(id, _)| id.clone()));
+                used_ids.extend(calls.keys().cloned());
                 pending = calls;
             } else {
                 if message.role != Role::User {
@@ -289,7 +288,7 @@ impl SamplingToolLoop {
         bounded_wire(&next, self.limits.byte_ceiling)?;
         let count = calls.len();
         self.request = Some(next);
-        self.used_ids.extend(calls.iter().map(|(id, _)| id.clone()));
+        self.used_ids.extend(calls.keys().cloned());
         self.rounds += 1;
         self.phase = Phase::Tools(calls);
         Ok(SamplingToolLoopStep::Tools { count })
@@ -315,6 +314,8 @@ impl SamplingToolLoop {
     /// Appends one user message consisting solely of results for the entire
     /// pending batch. Missing, duplicate, foreign and mixed-content results are
     /// refused atomically. Host completion order need not equal model order.
+    /// After the first completed batch, an explicit `required` choice becomes
+    /// `auto` on the next request so the model can finish or ask for more tools.
     /// Explicit JSON null structured content is retained, not treated as absent.
     pub fn submit_tool_results(
         &mut self,
@@ -332,6 +333,11 @@ impl SamplingToolLoop {
             .as_ref()
             .ok_or(SamplingToolLoopError::Closed)?
             .clone();
+        if let Some(tool_choice) = &mut next.tool_choice
+            && tool_choice.mode == Some(FinalToolChoiceMode::Required)
+        {
+            tool_choice.mode = Some(FinalToolChoiceMode::Auto);
+        }
         next.messages.push(FinalSamplingMessage {
             role: Role::User,
             content: FinalSamplingMessageContent::Blocks(results),
@@ -384,15 +390,17 @@ fn admit_calls(
     content: &FinalSamplingMessageContent,
     schemas: &BTreeMap<String, ToolSchemas>,
     used: &BTreeSet<String>,
-) -> Result<Vec<(String, String)>, SamplingToolLoopError> {
-    let mut ids = BTreeSet::new();
-    let mut calls = Vec::new();
+) -> Result<BTreeMap<String, String>, SamplingToolLoopError> {
+    let mut calls = BTreeMap::new();
     for block in blocks(content) {
         match block {
             SamplingContentBlock::ToolUse {
                 id, name, input, ..
             } => {
-                if id.is_empty() || used.contains(id) || !ids.insert(id) {
+                if id.is_empty()
+                    || used.contains(id)
+                    || calls.insert(id.clone(), name.clone()).is_some()
+                {
                     return Err(SamplingToolLoopError::RepeatedToolId);
                 }
                 let schema = schemas
@@ -402,7 +410,6 @@ fn admit_calls(
                     .input
                     .validate(&Value::Object(input.clone()))
                     .map_err(|_| SamplingToolLoopError::InvalidToolInput)?;
-                calls.push((id.clone(), name.clone()));
             }
             SamplingContentBlock::ToolResult { .. } => {
                 return Err(SamplingToolLoopError::InvalidResponse);
@@ -415,7 +422,7 @@ fn admit_calls(
 
 fn admit_results(
     results: &[SamplingContentBlock],
-    pending: &[(String, String)],
+    pending: &BTreeMap<String, String>,
     schemas: &BTreeMap<String, ToolSchemas>,
 ) -> Result<(), SamplingToolLoopError> {
     if results.len() != pending.len() || results.is_empty() {
@@ -432,9 +439,8 @@ fn admit_results(
         else {
             return Err(SamplingToolLoopError::InvalidToolResults);
         };
-        let (_, name) = pending
-            .iter()
-            .find(|(id, _)| id == tool_use_id)
+        let name = pending
+            .get(tool_use_id)
             .ok_or(SamplingToolLoopError::InvalidToolResults)?;
         if !seen.insert(tool_use_id) {
             return Err(SamplingToolLoopError::InvalidToolResults);
@@ -458,38 +464,12 @@ fn admit_results(
 
 // Never serialize an unbounded intermediate String just to measure its size.
 fn bounded_wire(value: &impl Serialize, max: usize) -> Result<(), SamplingToolLoopError> {
-    struct Buffer {
-        bytes: Vec<u8>,
-        max: usize,
-        exceeded: bool,
-    }
-    impl Write for Buffer {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > self.max.saturating_sub(self.bytes.len()) {
-                self.exceeded = true;
-                return Err(io::Error::other("sampling byte limit"));
-            }
-            self.bytes.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut buffer = Buffer {
-        bytes: Vec::new(),
-        max,
-        exceeded: false,
-    };
-    if serde_json::to_writer(&mut buffer, value).is_err() {
-        return Err(if buffer.exceeded {
-            SamplingToolLoopError::ByteLimit
-        } else {
-            SamplingToolLoopError::InvalidRequest
-        });
-    }
-    admit_raw_json_document(&buffer.bytes, max, RawJsonTopLevel::AnyValue)
-        .map_err(|_| SamplingToolLoopError::InvalidRequest)
+    crate::jsonrpc::encode_admitted_json(value, max)
+        .map(|_| ())
+        .map_err(|error| match error {
+            crate::RawJsonAdmissionError::DocumentTooLarge => SamplingToolLoopError::ByteLimit,
+            _ => SamplingToolLoopError::InvalidRequest,
+        })
 }
 
 #[cfg(test)]
@@ -607,6 +587,48 @@ mod tests {
     }
 
     #[test]
+    fn out_of_order_results_use_each_calls_schema_and_keep_host_order() {
+        let mut req = request();
+        let tools = req.tools.as_mut().unwrap();
+        tools[0].output_schema = Some(json!({"type":"string"}));
+        let mut other = tools[0].clone();
+        other.name = "forecast".to_owned();
+        other.output_schema = Some(json!({"type":"integer"}));
+        tools.push(other);
+
+        let mut forecast = call("a");
+        forecast["name"] = json!("forecast");
+        let mut run = SamplingToolLoop::new(req, SamplingToolLoopLimits::default()).unwrap();
+        run.accept_response(response(json!([call("z"), forecast])))
+            .unwrap();
+        let ids: Vec<_> = run
+            .pending_tool_calls()
+            .map(|block| match block {
+                SamplingContentBlock::ToolUse { id, .. } => id.as_str(),
+                _ => panic!("expected a pending tool call"),
+            })
+            .collect();
+        assert_eq!(ids, ["z", "a"]);
+
+        let result = |id: &str, output: Value| {
+            serde_json::from_value(json!({
+                "type":"tool_result", "toolUseId":id, "content":[], "structuredContent":output
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            run.submit_tool_results(vec![result("a", json!("wrong")), result("z", json!(3))]),
+            Err(SamplingToolLoopError::InvalidToolOutput)
+        );
+        run.submit_tool_results(vec![result("a", json!(3)), result("z", json!("sunny"))])
+            .unwrap();
+        let next = serde_json::to_value(run.request().unwrap()).unwrap();
+        let results = &next["messages"][2]["content"];
+        assert_eq!(results[0]["toolUseId"], "a");
+        assert_eq!(results[1]["toolUseId"], "z");
+    }
+
+    #[test]
     fn round_and_call_limits_refuse_before_tool_execution() {
         for (limits, error) in [
             (
@@ -649,6 +671,42 @@ mod tests {
             ready().accept_response(reply),
             Err(SamplingToolLoopError::InvalidResponse)
         );
+    }
+
+    #[test]
+    fn required_tool_choice_is_satisfied_only_by_a_completed_batch() {
+        let mut req = request();
+        req.tool_choice = Some(serde_json::from_value(json!({"mode":"required"})).unwrap());
+        let limits = SamplingToolLoopLimits::new(2, 1, 4096).unwrap();
+        let mut run = SamplingToolLoop::new(req, limits).unwrap();
+        let final_reply = response(json!({"type":"text","text":"sunny"}));
+
+        assert_eq!(
+            run.accept_response(final_reply.clone()),
+            Err(SamplingToolLoopError::ToolChoiceViolation)
+        );
+        assert_eq!(
+            run.accept_response(response(call("weather-1"))),
+            Ok(SamplingToolLoopStep::Tools { count: 1 })
+        );
+        assert_eq!(
+            run.submit_tool_results(vec![answer("foreign")]),
+            Err(SamplingToolLoopError::InvalidToolResults)
+        );
+        assert!(run.request().is_none());
+        run.submit_tool_results(vec![answer("weather-1")]).unwrap();
+        let follow_up = run.request().unwrap();
+        assert_eq!(choice(follow_up), Some(FinalToolChoiceMode::Auto));
+        assert_eq!(
+            serde_json::to_value(follow_up).unwrap()["toolChoice"]["mode"],
+            "auto"
+        );
+        assert_eq!(
+            run.accept_response(final_reply),
+            Ok(SamplingToolLoopStep::Complete)
+        );
+        assert_eq!(run.round_count(), 2);
+        assert_eq!(run.tool_call_count(), 1);
     }
 
     #[test]

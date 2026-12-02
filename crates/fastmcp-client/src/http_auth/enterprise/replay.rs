@@ -10,11 +10,12 @@
 //! This consumes named external providers; it is not a durability or custody
 //! attestation. Its store adapter belongs to the deployment's trusted computing
 //! base and must prove atomicity, persistence, ring acknowledgement, and receipt
-//! verification separately. Flow evidence is local correlation, not the missing
-//! sealed browser/acquisition receipt. Reserving an assertion does not activate
-//! EMA or expose its compact bytes. The guarded exchange driver consumes this
-//! owner as one prerequisite to dispatch; it does not promote the reservation
-//! into browser, confidential-provider or deployment authority.
+//! verification separately. Protected assertions retain their sealed browser/
+//! acquisition evidence and require its exact flow/session correlation; local
+//! assertions do not gain that authority from a reservation. The native driver
+//! preserves the sealed origin through both later exchanges. Reserving an
+//! assertion does not activate EMA, expose compact bytes or qualify external
+//! browser, credential and deployment providers.
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -41,6 +42,9 @@ use fastmcp_core::restore::{
 use fastmcp_core::runtime::{ProcessBoundToken, ProcessGenerationGuard};
 use fastmcp_protocol::jose::enterprise::{MAX_ENTERPRISE_CLOCK_SKEW, VerifiedOidcIdToken};
 
+use super::credentials::EnterpriseCredentialProvenance;
+use super::identity::{EnterpriseIdentitySnapshotKey, profile_digest};
+use super::oidc::{OidcAuthorizationCodeAssertionEvidence, OidcCodeFlowError};
 use super::policy::EnterpriseProfile;
 use super::response::EnterpriseIdentityAssertion;
 use crate::http_auth::caller;
@@ -54,7 +58,6 @@ pub use fastmcp_core::restore as restore_authority;
 pub const MAX_ASSERTION_RESERVATION_DURATION: Duration = Duration::from_secs(30);
 /// Includes calls awaiting the MAC provider, authority, or atomic store.
 pub const MAX_PENDING_ASSERTION_RESERVATIONS: usize = 64;
-const MAX_PROFILE_BINDING_BYTES: usize = 128 * 1024;
 const MAX_RECORD_BYTES: usize = 8 * 1024;
 const MAX_STORE_ID_BYTES: usize = 256;
 const MAX_STORE_ADAPTER_BYTES: usize = 128;
@@ -155,8 +158,10 @@ impl IdentityAssertionStoreIdentity {
 /// Opaque local correlation recorded with a reservation, never a replay-key partition.
 ///
 /// Supplying these identifiers does not prove a browser session or acquisition
-/// flow. A future native exchange owner must separately require those sealed
-/// receipts. Different values here never permit the same assertion to re-enter.
+/// flow. For a protected assertion, use its sealed evidence's `flow_evidence()`;
+/// reservation rejects any different flow/session tuple before provider I/O.
+/// Local identifiers cannot make an assertion eligible for protected exchange.
+/// Different values never permit the same assertion to re-enter.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct IdentityAssertionFlowEvidence {
     flow_id: [u8; 32],
@@ -385,9 +390,10 @@ impl IdentityAssertionReplay {
     ///
     /// All aliases are derived internally from the exact verified issuer and
     /// compact digest. Callers cannot inject or truncate the alias set. The
-    /// returned owner proves only this local provider/receipt choreography;
-    /// browser custody, distinct-assertion recovery, credential custody and
-    /// native dispatch are separate prerequisites. There is no retry/release
+    /// returned owner retains any sealed native browser/code evidence and
+    /// requires its exact flow/session tuple. A local assertion remains local;
+    /// reservation cannot create protected origin or qualify deployment
+    /// providers and distinct-assertion recovery. There is no retry/release
     /// method and no conversion back to an unreserved assertion. The supplied
     /// wall time must come from the caller's trusted clock. The durable adapter
     /// independently enforces signed expiry and immutable tombstone retention;
@@ -417,6 +423,24 @@ impl IdentityAssertionReplay {
         if self.restore.is_quarantined() {
             return Err(IdentityAssertionReplayError::RestoreUnavailable);
         }
+        // A reservation is irreversible. Refuse a stale or substituted profile
+        // before deriving aliases or touching the durable use store, rather
+        // than burning the assertion and discovering the mismatch at exchange.
+        if !assertion.matches_profile(profile) {
+            return Err(IdentityAssertionReplayError::InvalidAssertion);
+        }
+        assertion.check_assertion_binding()
+            .map_err(|_| IdentityAssertionReplayError::InvalidAssertion)?;
+        let origin = assertion.authorization_code_guard();
+        if origin.as_ref().is_some_and(|origin| origin.flow_evidence() != flow) {
+            return Err(IdentityAssertionReplayError::InvalidAssertion);
+        }
+        let check_origin = || {
+            if let Some(origin) = &origin {
+                origin.check().map_err(|_| IdentityAssertionReplayError::InvalidAssertion)?;
+            }
+            Ok(())
+        };
         let evidence = evidence(profile, assertion.identity(), flow, now)?;
         // A slow provider cannot return a reservation after the assertion's
         // remaining signed lifetime. Cap the entire caller-owned operation.
@@ -437,7 +461,7 @@ impl IdentityAssertionReplay {
         deadline = deadline.min(Time::from_nanos(expires));
         check_context(&cx, deadline)?;
         let _permit = ReservationPermit::new(&self.pending)?;
-        within(&cx, &self.process, deadline, async {
+        within(&cx, &self.process, deadline, &check_origin, async {
             let aliases = self
                 .digests
                 .derive_identity_assertion(
@@ -448,6 +472,7 @@ impl IdentityAssertionReplay {
                 )
                 .await
                 .map_err(|_| IdentityAssertionReplayError::DigestUnavailable)?;
+            check_origin()?;
             let record_digest = record_digest(
                 &self.store_id,
                 &self.store_identity,
@@ -460,6 +485,7 @@ impl IdentityAssertionReplay {
                 .prepare_write(&cx, record_digest, deadline)
                 .await
                 .map_err(|_| IdentityAssertionReplayError::RestoreUnavailable)?;
+            check_origin()?;
             // A store transaction cannot outlive its independently issued
             // write fence, even when the caller's overall budget is longer.
             let store_deadline = deadline.min(fence.expires_at());
@@ -472,8 +498,9 @@ impl IdentityAssertionReplay {
                 fence: &fence,
                 deadline: store_deadline,
             };
-            let result = within(&cx, &self.process, store_deadline, async {
+            let result = within(&cx, &self.process, store_deadline, &check_origin, async {
                 check_context(&cx, store_deadline)?;
+                check_origin()?;
                 self.process
                     .verify()
                     .map_err(|_| IdentityAssertionReplayError::ProcessChanged)?;
@@ -484,6 +511,7 @@ impl IdentityAssertionReplay {
             })
             .await?;
             check_context(&cx, store_deadline)?;
+            check_origin()?;
             let IdentityAssertionStoreResult::Committed { decision, receipt } = result else {
                 return Err(IdentityAssertionReplayError::UnknownStoreOutcome);
             };
@@ -497,6 +525,7 @@ impl IdentityAssertionReplay {
                 .await
                 .map_err(|_| IdentityAssertionReplayError::RestoreUnavailable)?;
             check_context(&cx, deadline)?;
+            check_origin()?;
             if completed.commit_digest() != expected_commit {
                 return Err(IdentityAssertionReplayError::InvalidReceipt);
             }
@@ -546,6 +575,9 @@ impl ReservedIdentityAssertion {
     pub fn identity(&self) -> &VerifiedOidcIdToken {
         self.assertion.identity()
     }
+    pub fn authorization_code_evidence(&self) -> Option<&OidcAuthorizationCodeAssertionEvidence> {
+        self.assertion.authorization_code_evidence()
+    }
     pub const fn evidence(&self) -> &IdentityAssertionReservationEvidence {
         &self.evidence
     }
@@ -568,34 +600,65 @@ impl ReservedIdentityAssertion {
     /// Only the exchange implementation can extract protected assertion bytes.
     /// The original durable aliases remain reserved after every outcome.
     pub(super) fn into_exchange(
-        self,
+        mut self,
         profile: &EnterpriseProfile,
     ) -> Result<
         (EnterpriseIdentityAssertion, IdentityAssertionExchangeGuard),
         IdentityAssertionReplayError,
     > {
+        self.assertion.check_assertion_binding()
+            .map_err(|_| IdentityAssertionReplayError::InvalidAssertion)?;
         let guard = IdentityAssertionExchangeGuard {
             process: self.process,
             restore: self.restore,
             identity_expires_at_monotonic: self.expires_at_monotonic,
+            authorization_code_evidence: self.assertion.take_authorization_code_evidence(),
         };
         guard.check()?;
-        if self.evidence.profile_digest != profile_digest(profile)? {
+        if self.evidence.profile_digest
+            != profile_digest(profile)
+                .map_err(|_| IdentityAssertionReplayError::InvalidConfiguration)?
+        {
             return Err(IdentityAssertionReplayError::InvalidAssertion);
         }
         Ok((self.assertion, guard))
     }
 }
 
-/// Retains the exact reservation's process and shared restore quarantine across
-/// both HTTP exchanges. It is not a fresh external epoch attestation.
+/// Retains the exact reservation's process/restore fence and any sealed
+/// browser/code origin through both exchanges and every resulting HTTP clone.
+/// It is not a fresh external epoch or deployment attestation.
 pub(super) struct IdentityAssertionExchangeGuard {
     process: ProcessBoundToken,
     restore: RegisteredRestoreStore,
     identity_expires_at_monotonic: Instant,
+    authorization_code_evidence: Option<Arc<OidcAuthorizationCodeAssertionEvidence>>,
 }
 
 impl IdentityAssertionExchangeGuard {
+    pub(super) fn authorization_code_evidence(
+        &self,
+    ) -> Option<&OidcAuthorizationCodeAssertionEvidence> {
+        self.authorization_code_evidence.as_deref()
+    }
+
+    /// Local primitives stay local. A protected origin can neither be supplied
+    /// by a local assertion nor shed by switching to a borrowed-secret stage.
+    pub(super) fn admit_credential_snapshot(
+        &self,
+        snapshot: Option<&EnterpriseIdentitySnapshotKey>,
+    ) -> Result<(), OidcCodeFlowError> {
+        match (&self.authorization_code_evidence, snapshot) {
+            (Some(origin), Some(snapshot)) => origin.admit_snapshot(snapshot),
+            (None, None) => Ok(()),
+            _ => Err(OidcCodeFlowError::PersistentCustodyUnavailable),
+        }
+    }
+
+    pub(super) fn idp_credential(&self) -> Option<&EnterpriseCredentialProvenance> {
+        self.authorization_code_evidence.as_ref().map(|origin| origin.idp_credential())
+    }
+
     pub(super) fn identity_deadline(&self) -> Instant {
         self.identity_expires_at_monotonic
     }
@@ -606,6 +669,9 @@ impl IdentityAssertionExchangeGuard {
             .map_err(|_| IdentityAssertionReplayError::ProcessChanged)?;
         if self.restore.is_quarantined() {
             return Err(IdentityAssertionReplayError::RestoreUnavailable);
+        }
+        if let Some(origin) = &self.authorization_code_evidence {
+            origin.check().map_err(|_| IdentityAssertionReplayError::InvalidAssertion)?;
         }
         Ok(())
     }
@@ -661,52 +727,11 @@ fn evidence(
         idp_registration_generation: profile.idp_registration_generation(),
         policy_generation: profile.policy_generation(),
         oidc_key_generation: profile.oidc_key_generation(),
-        profile_digest: profile_digest(profile)?,
+        profile_digest: profile_digest(profile)
+            .map_err(|_| IdentityAssertionReplayError::InvalidConfiguration)?,
         assertion_expires_at: identity.expires_at(),
         retain_until,
     })
-}
-
-fn profile_digest(
-    profile: &EnterpriseProfile,
-) -> Result<Sha256Digest, IdentityAssertionReplayError> {
-    let mut bytes = b"FMCPIAPF\x01".to_vec();
-    for field in [
-        profile.idp_issuer(),
-        profile.idp_token_endpoint(),
-        profile.idp_authorization_endpoint(),
-        profile.idp_client_id(),
-        profile.idp_authentication().as_str(),
-        profile.resource_as_issuer(),
-        profile.resource_as_token_endpoint(),
-        profile.resource_as_client_id(),
-        profile.resource_as_authentication().as_str(),
-        profile.resource().as_str(),
-        profile.oidc_jwks_uri(),
-        profile.id_jag_jwks_uri(),
-    ] {
-        put_field(&mut bytes, field.as_bytes(), MAX_PROFILE_BINDING_BYTES)?;
-    }
-    bytes.extend_from_slice(&(profile.requested_scopes().as_slice().len() as u32).to_be_bytes());
-    for scope in profile.requested_scopes().as_slice() {
-        put_field(&mut bytes, scope.as_bytes(), MAX_PROFILE_BINDING_BYTES)?;
-    }
-    for generation in [
-        profile.oidc_key_generation(),
-        profile.id_jag_key_generation(),
-        profile.id_jag_policy_generation(),
-        profile.policy_generation(),
-        profile.idp_metadata_generation(),
-        profile.resource_as_metadata_generation(),
-        profile.idp_registration_generation(),
-        profile.resource_as_registration_generation(),
-        profile.aggregate_registration_generation(),
-    ] {
-        bytes.extend_from_slice(&generation.to_be_bytes());
-    }
-    bytes.push(u8::from(profile.permits_oidc_openid()));
-    sha256_bounded(&bytes, MAX_PROFILE_BINDING_BYTES)
-        .map_err(|_| IdentityAssertionReplayError::InvalidConfiguration)
 }
 
 fn record_digest(
@@ -883,11 +908,13 @@ async fn within<T>(
     cx: &Cx,
     process: &ProcessBoundToken,
     deadline: Time,
+    check_input: impl Fn() -> Result<(), IdentityAssertionReplayError>,
     future: impl Future<Output = Result<T, IdentityAssertionReplayError>>,
 ) -> Result<T, IdentityAssertionReplayError> {
     process
         .verify()
         .map_err(|_| IdentityAssertionReplayError::ProcessChanged)?;
+    check_input()?;
     let mut sleep = std::pin::pin!(Sleep::new(deadline));
     let (_sender, mut receiver) = oneshot::channel::<()>();
     let mut cancelled = std::pin::pin!(receiver.recv(cx));
@@ -900,6 +927,7 @@ async fn within<T>(
         process
             .verify()
             .map_err(|_| IdentityAssertionReplayError::ProcessChanged)?;
+        check_input()?;
         future.ceiling = future.ceiling.intersect(ambient_ceiling());
         let _caller = Cx::set_current(Some(cx.clone()));
         let _restriction = Cx::push_restriction(future.ceiling);
@@ -925,6 +953,7 @@ async fn within<T>(
             .verify()
             .map_err(|_| IdentityAssertionReplayError::ProcessChanged)?;
         check_context(&active, deadline)?;
+        check_input()?;
         result
     })
     .await

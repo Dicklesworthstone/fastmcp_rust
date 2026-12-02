@@ -145,7 +145,7 @@ pub fn build_modern_server() -> fastmcp_rust::modern::Server {
 /// `#[cfg(feature = "testing-lab")]`, and its own comment says production
 /// callers "receive `Cx` directly from this facade and do not need a
 /// test-internals runtime dependency". The README agrees from the other side,
-/// instructing `asupersync = "=0.6.2"` in the consumer's own manifest. So the
+/// pinning `asupersync = "=0.7.0"` with defaults off in the consumer's manifest. So the
 /// runtime is a CONSUMER-OWNED dependency by design, resolved through the
 /// consumer's own extern prelude, and therefore not a facade closure property
 /// and not probeable from here. Recorded rather than deleted because the
@@ -699,6 +699,21 @@ pub fn probe_enterprise_auth_facade_closure() {
     let _: Option<EnterpriseHttpPolicy> = None;
     let _: Option<EnterpriseHttpPolicyError> = None;
     let _: &str = ENTERPRISE_AUTHORIZATION_EXTENSION_ID;
+    let _: Option<fastmcp_rust::EnterpriseAuthProvider> = None;
+    let _: Option<fastmcp_rust::EnterpriseResourceConfiguration> = None;
+    let _: Option<fastmcp_rust::EnterpriseResourcePolicy> = None;
+    let _: Option<fastmcp_rust::EnterpriseResourceError> = None;
+}
+
+/// Resource-side enterprise admission reaches the ordinary public auth hook.
+#[cfg(feature = "enterprise-auth")]
+pub fn probe_enterprise_resource_provider_consumer(
+    policy: &fastmcp_rust::EnterpriseResourcePolicy,
+    verifier: fastmcp_rust::providers::JwtResourceVerifier,
+) -> Result<fastmcp_rust::modern::ServerBuilder, fastmcp_rust::EnterpriseResourceError> {
+    let provider = policy.provider(verifier)?;
+    Ok(fastmcp_rust::modern::ServerBuilder::new("enterprise-resource", "1")
+        .auth_provider(provider))
 }
 
 /// The exchange result reaches the real era-pinned HTTP builder without

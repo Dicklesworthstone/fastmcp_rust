@@ -292,6 +292,22 @@ struct FinalCacheEntry {
     encoded_bytes: usize,
 }
 
+impl FinalCacheEntry {
+    /// A read can return several resources with distinct wire URIs.
+    /// Only typed contents can establish that they are unrelated to an update.
+    fn resource_contents_omit(&self, updated_uri: &str) -> bool {
+        use fastmcp_protocol::common_types::EmbeddedResourceContents;
+
+        let CoreResult::Final(FinalCoreResult::ResourcesRead { result, .. }) = &self.result else {
+            return false;
+        };
+        result.payload.contents.iter().all(|content| match content {
+            EmbeddedResourceContents::Text { uri, .. }
+            | EmbeddedResourceContents::Blob { uri, .. } => uri.as_str() != updated_uri,
+        })
+    }
+}
+
 /// Fixed-cardinality generation classes. A resource update conservatively
 /// advances the shared resource-read class so distinct peer URIs cannot grow
 /// an unbounded generation map.
@@ -557,7 +573,12 @@ impl FinalResultCache {
             return FinalCacheInsert::InvalidatedDuringFetch;
         }
 
-        let Some((ttl, scope)) = final_cache_hints(&result) else {
+        // Effective peer telemetry belongs to one response. Keep its typed
+        // scope visible to catalog traversal, but never store or replay it.
+        let hints = final_cache_hints(&result).filter(|_| {
+            matches!(&result, CoreResult::Final(result) if result.trace_context().is_empty())
+        });
+        let Some((ttl, scope)) = hints else {
             if let Some(previous) = self.entries.remove(&key) {
                 self.retained_bytes = self.retained_bytes.saturating_sub(previous.encoded_bytes);
             }
@@ -621,9 +642,17 @@ impl FinalResultCache {
         self.insert_if_current_at(key, captured_generation, result, Instant::now())
     }
 
-    /// Advances a result-set generation before removing its previous entries.
+    /// Advances the generation and removes all entries in the generation class.
+    /// Resource reads share one bounded generation class.
     pub fn invalidate_result_set(&mut self, result_set: &FinalCacheResultSet) {
-        let generation_set = FinalCacheGenerationSet::from(result_set);
+        self.invalidate_generation(FinalCacheGenerationSet::from(result_set), None);
+    }
+
+    fn invalidate_generation(
+        &mut self,
+        generation_set: FinalCacheGenerationSet,
+        updated_uri: Option<&str>,
+    ) {
         let current = self.generations.get(&generation_set).copied().unwrap_or(0);
         let Some(generation) = current.checked_add(1) else {
             // Reusing a saturated revision would admit a pre-invalidation fill.
@@ -634,15 +663,24 @@ impl FinalResultCache {
             return;
         };
         self.generations.insert(generation_set, generation);
-        match result_set {
-            // Resource-update generations are intentionally shared and
-            // fixed-cardinality, so retire every resource-read entry rather
-            // than retaining immediately-invalid stale bytes for other URIs.
-            FinalCacheResultSet::Resource(_) => self
-                .entries
-                .retain(|key, _| !matches!(key.result_set(), FinalCacheResultSet::Resource(_))),
-            _ => self.entries.retain(|key, _| key.result_set() != result_set),
-        }
+        self.entries.retain(|key, entry| {
+            if FinalCacheGenerationSet::from(key.result_set()) != generation_set {
+                return true;
+            }
+            // A URI update fences all in-flight reads via the shared revision.
+            // Carry forward only previously current, committed reads for other
+            // URIs, without extending their expiry or retaining per-URI state.
+            if let (Some(updated), FinalCacheResultSet::Resource(uri)) =
+                (updated_uri, key.result_set())
+                && uri.as_str() != updated
+                && entry.result_set_revision == current
+                && entry.resource_contents_omit(updated)
+            {
+                entry.result_set_revision = generation;
+                return true;
+            }
+            false
+        });
         self.recount_retained_bytes();
         self.stats.invalidations = self.stats.invalidations.saturating_add(1);
     }
@@ -703,15 +741,16 @@ impl FinalResultCache {
                 // entries can no longer be trusted, including session-local
                 // disable_resource mutations that publish list_changed rather
                 // than resources/updated.
-                self.invalidate_result_set(&FinalCacheResultSet::Resource(String::new()));
+                self.invalidate_generation(FinalCacheGenerationSet::Resource, None);
             }
             ServerNotification::PromptsListChanged(_) => {
                 self.invalidate_result_set(&FinalCacheResultSet::Prompts);
             }
             ServerNotification::ResourceUpdated(params) => {
-                self.invalidate_result_set(&FinalCacheResultSet::Resource(
-                    params.uri.as_str().to_owned(),
-                ));
+                self.invalidate_generation(
+                    FinalCacheGenerationSet::Resource,
+                    Some(params.uri.as_str()),
+                );
             }
             ServerNotification::Cancelled(_)
             | ServerNotification::Progress(_)
@@ -818,17 +857,12 @@ fn cap_final_cache_ttl_ms(result: &mut CoreResult, remaining_ttl_ms: u64) {
     }
 }
 
+/// Returns typed hints for a complete result, including traced pages. These
+/// facts govern full-list consistency independently of cache admission.
 pub(crate) fn final_cache_hints(result: &CoreResult) -> Option<(CacheTtl, CacheScope)> {
     let CoreResult::Final(result) = result else {
         return None;
     };
-    // A peer may attach valid telemetry even when this request sent none.
-    // Replaying it would expose one response's context to a later caller.
-    // Inspect only recovered, effective trace; malformed optional telemetry
-    // already discarded by the result codec must not poison application data.
-    if !result.trace_context().is_empty() {
-        return None;
-    }
     match result {
         FinalCoreResult::Discover(result) => {
             let hints = result.cache_hints();
@@ -1022,6 +1056,10 @@ mod tests {
                 unreachable!()
             };
             assert!(!final_result.trace_context().is_empty());
+            assert_eq!(
+                final_cache_hints(&traced),
+                Some((CacheTtl::milliseconds(60_000), CacheScope::Private))
+            );
             assert_eq!(
                 cache.insert_if_current_at(cache_key.clone(), generation, traced, receipt),
                 FinalCacheInsert::NotCacheable,
@@ -1917,8 +1955,20 @@ mod tests {
         let expected = result.encode().expect("complete result re-encodes");
         let generation = cache.begin_fetch(resource_key.result_set());
         let receipt = Instant::now();
+        let (other_resource, other_result, _) = resource_revalidation_fixture();
+        let other_generation = cache.begin_fetch(other_resource.result_set());
         assert_eq!(
-            cache.insert_if_current_at(resource_key.clone(), generation, result, receipt),
+            cache.insert_if_current_at(
+                other_resource.clone(),
+                other_generation,
+                other_result.clone(),
+                receipt,
+            ),
+            FinalCacheInsert::Stored
+        );
+        let other_bytes = cache.retained_bytes;
+        assert_eq!(
+            cache.insert_if_current_at(resource_key.clone(), generation, result.clone(), receipt),
             FinalCacheInsert::Stored
         );
         let FinalCacheLookup::Fresh(replayed) = cache.lookup_at(&resource_key, receipt) else {
@@ -1934,9 +1984,30 @@ mod tests {
             Some(serde_json::json!({"uri": "file:///changed.txt"})),
         ));
         assert!(matches!(
-            cache.lookup(&resource_key),
+            cache.lookup_at(&resource_key, receipt),
             FinalCacheLookup::Miss(FinalCacheMiss::Absent)
         ));
+        assert_eq!(cache.retained_bytes, other_bytes);
+        assert!(matches!(
+            cache.lookup_at(&other_resource, receipt + Duration::from_millis(99)),
+            FinalCacheLookup::Fresh(_)
+        ));
+        // Both reads started before the update. Neither may replace content in
+        // the new shared revision, even though the unrelated committed hit survives.
+        for (key, old, response) in [
+            (resource_key, generation, result),
+            (other_resource.clone(), other_generation, other_result),
+        ] {
+            assert_eq!(
+                cache.insert_if_current_at(key, old, response, receipt),
+                FinalCacheInsert::InvalidatedDuringFetch
+            );
+        }
+        assert!(matches!(
+            cache.lookup_at(&other_resource, receipt + Duration::from_millis(100)),
+            FinalCacheLookup::Miss(FinalCacheMiss::Stale)
+        ));
+        assert_eq!(cache.retained_bytes, 0);
     }
 
     #[test]

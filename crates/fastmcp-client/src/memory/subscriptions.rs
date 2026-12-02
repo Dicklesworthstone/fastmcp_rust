@@ -763,6 +763,7 @@ impl MemoryClient {
         let deadline = Instant::now() + SEND_ADMISSION_TIMEOUT;
         loop {
             self.flush_controls(cx, cancellation, deadline).await?;
+            let deferred = self.sender.is_stdio();
             let permit = reserve_capacity(
                 &mut self.sender,
                 &mut self.receiver,
@@ -773,13 +774,24 @@ impl MemoryClient {
                 deadline,
             )
             .await?;
-            if let Some(inner) = self.executor.execute_external_subscription(
-                cx,
-                cancellation,
-                wire.clone(),
-                timeout_policy,
-                |message| permit.send(message),
-            )? {
+            let committed = if deferred {
+                self.executor.prepare_external(
+                    cx,
+                    cancellation,
+                    wire.clone(),
+                    ExternalExecutionPolicy::Subscription(timeout_policy),
+                    |message| permit.send(message),
+                )?
+            } else {
+                self.executor.execute_external_subscription(
+                    cx,
+                    cancellation,
+                    wire.clone(),
+                    timeout_policy,
+                    |message| permit.send(message),
+                )?
+            };
+            if let Some(inner) = committed {
                 let request_id = inner.request_id().clone();
                 let key = request_id
                     .correlation_key()
@@ -799,6 +811,14 @@ impl MemoryClient {
                 self.subscriptions
                     .owners
                     .insert(key, Arc::downgrade(&state));
+                // Install the listener before awaiting a native write. An
+                // acknowledgement may arrive while the writer is flushing;
+                // it must be admitted by this exact owner and filter.
+                self.flush_staged(cx, cancellation, deadline).await?;
+                if deferred {
+                    self.executor
+                        .confirm_external_commit(&mut lock(&state).inner)?;
+                }
                 self.next_id = next_id;
                 return Ok(MemorySubscriptionExecution {
                     owner: Arc::clone(&self.owner),

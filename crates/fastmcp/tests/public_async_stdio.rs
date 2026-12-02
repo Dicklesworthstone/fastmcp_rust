@@ -2438,7 +2438,73 @@ while IFS= read -r unexpected; do exit 34; done
 
     #[test]
     fn modern_async_content_follows_yielding_handlers_and_preserves_unhandled_input() {
-        for installed in [false, true] {
+        fn operation_response<'cx>(
+            caller: &'cx Cx,
+            input: &'cx modern::InputRequiredResult,
+            calls: Arc<AtomicUsize>,
+            sibling_ran: Arc<AtomicBool>,
+            worker: std::thread::ThreadId,
+        ) -> modern::MrtrResponderFuture<'cx> {
+            Box::pin(async move {
+                assert_eq!(std::thread::current().id(), worker);
+                assert!(caller.blocking_pool_handle().is_none());
+                calls.fetch_add(1, Ordering::AcqRel);
+                while !sibling_ran.load(Ordering::Acquire) {
+                    asupersync::runtime::yield_now().await;
+                }
+                asupersync::time::sleep(caller.now(), Duration::from_millis(1)).await;
+                assert_eq!(input.request_state(), Some("opaque continuation"));
+                assert!(input.input_requests().unwrap().get("roots-input").is_some());
+                Ok(modern::MrtrInputResponses::from([(
+                    "roots-input".to_owned(),
+                    json!({"roots": []}),
+                )]))
+            })
+        }
+
+        async fn operation_content<F>(
+            client: &mut modern::Client,
+            cx: &Cx,
+            cancellation: &modern::McpRequestCancellation,
+            method: &str,
+            respond: F,
+        ) -> modern::McpResult<modern::FinalCoreResult>
+        where
+            F: for<'a> FnMut(&'a Cx, &'a modern::InputRequiredResult) -> modern::MrtrResponderFuture<'a>,
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            match method {
+                "tools/call" => {
+                    client
+                        .call_tool_with_async_mrtr_retry(
+                            cx, cancellation, deadline, "echo", json!({"subject": "retained"}), respond,
+                        )
+                        .await
+                }
+                "resources/read" => {
+                    client
+                        .read_resource_with_async_mrtr_retry(
+                            cx, cancellation, deadline, "test://retained", respond,
+                        )
+                        .await
+                }
+                "prompts/get" => {
+                    client
+                        .get_prompt_with_async_mrtr_retry(
+                            cx, cancellation, deadline, "greet",
+                            HashMap::from([("subject".to_owned(), "retained".to_owned())]),
+                            respond,
+                        )
+                        .await
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        for mode in ["unhandled", "installed", "operation-local"] {
+            let installed = mode == "installed";
+            let operation_local = mode == "operation-local";
+            let handled = mode != "unhandled";
             run(|cx| async move {
                 let mut script = DISCOVER.to_owned();
                 for (method, original, completed) in [
@@ -2465,7 +2531,7 @@ while IFS= read -r unexpected; do exit 34; done
                          case \"$request\" in *'requestState'*|*'inputResponses'*|*'io.modelcontextprotocol/tasks'*) exit 42 ;; esac\n\
                          printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"resultType\":\"input_required\",\"inputRequests\":{{\"roots-input\":{{\"method\":\"roots/list\"}}}},\"requestState\":\"opaque continuation\",\"vendorDecimal\":1.2300e+400}}}}\\n' \"$id\"\n"
                     ));
-                    if installed {
+                    if handled {
                         script.push_str(&format!(
                             "read_request\n\
                              case \"$request\" in *'\"method\":\"{method}\"'*) ;; *) exit 43 ;; esac\n\
@@ -2511,11 +2577,14 @@ while IFS= read -r unexpected; do exit 50; done
                             },
                         ),
                     )
+                } else if operation_local {
+                    modern::ClientBuilder::new()
+                        .capabilities(serde_json::from_value(json!({"roots": {}})).unwrap())
                 } else {
                     modern::ClientBuilder::new()
                 };
                 let mut client = connect(&cx, &script, builder).await;
-                let mut sibling = installed.then(|| {
+                let mut sibling = handled.then(|| {
                     let calls = Arc::clone(&calls);
                     let sibling_ran = Arc::clone(&sibling_ran);
                     cx.spawn(move |_| async move {
@@ -2529,26 +2598,46 @@ while IFS= read -r unexpected; do exit 50; done
                 });
                 let cancellation = modern::McpRequestCancellation::new();
                 for method in ["tools/call", "resources/read", "prompts/get"] {
-                    let result = require_send(content(&mut client, &cx, &cancellation, method))
+                    let result = if operation_local {
+                        let calls = Arc::clone(&calls);
+                        let sibling_ran = Arc::clone(&sibling_ran);
+                        require_send(operation_content(
+                            &mut client,
+                            &cx,
+                            &cancellation,
+                            method,
+                            move |caller, input| {
+                                operation_response(
+                                    caller,
+                                    input,
+                                    Arc::clone(&calls),
+                                    Arc::clone(&sibling_ran),
+                                    worker,
+                                )
+                            },
+                        ))
                         .await
-                        .unwrap();
+                    } else {
+                        require_send(content(&mut client, &cx, &cancellation, method)).await
+                    }
+                    .unwrap();
                     assert_eq!(result.method(), method);
                     let extras = match &result {
-                        modern::FinalCoreResult::ToolsCall { result, .. } if installed => {
+                        modern::FinalCoreResult::ToolsCall { result, .. } if handled => {
                             assert_eq!(
                                 result.payload.content,
                                 vec![modern::ContentBlock::text("tool complete")]
                             );
                             &result.extras
                         }
-                        modern::FinalCoreResult::ResourcesRead { result, .. } if installed => {
+                        modern::FinalCoreResult::ResourcesRead { result, .. } if handled => {
                             assert_eq!(
                                 serde_json::to_value(&result.payload.contents).unwrap(),
                                 json!([{"uri": "test://retained", "text": "resource complete"}])
                             );
                             &result.extras
                         }
-                        modern::FinalCoreResult::PromptsGet { result, .. } if installed => {
+                        modern::FinalCoreResult::PromptsGet { result, .. } if handled => {
                             assert_eq!(
                                 serde_json::to_value(&result.payload.messages).unwrap(),
                                 json!([{"role": "user", "content": {"type": "text", "text": "prompt complete"}}])
@@ -2558,7 +2647,7 @@ while IFS= read -r unexpected; do exit 50; done
                         modern::FinalCoreResult::ToolsCallInputRequired { result, .. }
                         | modern::FinalCoreResult::ResourcesReadInputRequired { result, .. }
                         | modern::FinalCoreResult::PromptsGetInputRequired { result, .. }
-                            if !installed =>
+                            if !handled =>
                         {
                             assert_eq!(result.request_state(), Some("opaque continuation"));
                             assert!(
@@ -2579,7 +2668,7 @@ while IFS= read -r unexpected; do exit 50; done
                 if let Some(sibling) = sibling.as_mut() {
                     sibling.join(&cx).await.unwrap();
                 }
-                assert_eq!(calls.load(Ordering::Acquire), if installed { 3 } else { 0 });
+                assert_eq!(calls.load(Ordering::Acquire), if handled { 3 } else { 0 });
                 let completion = require_send(
                     client.complete_with_cx(
                         &cx,
@@ -2679,6 +2768,210 @@ while IFS= read -r unexpected; do exit 65; done
             assert!(cx.checkpoint().is_ok());
             client.close_with_cx(&cx).await.unwrap();
         });
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
+    fn modern_async_tasks_follow_public_input_responders_without_losing_outcomes() {
+        fn responses(input: &modern::InputRequiredResult) -> modern::MrtrInputResponses {
+            assert_eq!(input.request_state(), Some("task-continuation"));
+            assert!(input.input_requests().unwrap().get("roots-input").is_some());
+            modern::MrtrInputResponses::from([(
+                "roots-input".to_owned(),
+                json!({"roots": []}),
+            )])
+        }
+
+        fn async_response<'a>(
+            cx: &'a Cx,
+            input: &'a modern::InputRequiredResult,
+            calls: Arc<AtomicUsize>,
+        ) -> modern::MrtrResponderFuture<'a> {
+            Box::pin(async move {
+                assert!(cx.blocking_pool_handle().is_none());
+                asupersync::runtime::yield_now().await;
+                calls.fetch_add(1, Ordering::AcqRel);
+                Ok(responses(input))
+            })
+        }
+
+        for mode in ["unhandled", "installed", "sync", "async"] {
+            run(|cx| async move {
+                let handled = mode != "unhandled";
+                let task_result = mode != "sync";
+                let input = json!({
+                    "resultType": "input_required",
+                    "requestState": "task-continuation",
+                    "inputRequests": {"roots-input": {"method": "roots/list"}},
+                });
+                let terminal = if task_result {
+                    json!({
+                        "resultType": "task",
+                        "taskId": "task-after-input",
+                        "status": "working",
+                        "createdAt": "2026-07-28T12:00:00Z",
+                        "lastUpdatedAt": "2026-07-28T12:00:00Z",
+                        "ttlMs": null,
+                        "_meta": {"example.test/receipt": "retained"},
+                    })
+                } else {
+                    json!({
+                        "resultType": "complete",
+                        "content": [{"type": "text", "text": "completed after input"}],
+                        "_meta": {"example.test/receipt": "retained"},
+                    })
+                };
+                let mut script = [DISCOVER, r#"
+read_request
+case "$request" in *'"method":"tools/call"'*) ;; *) exit 70 ;; esac
+case "$request" in *'"name":"interactive-task"'*) ;; *) exit 71 ;; esac
+case "$request" in *'"arguments":{"subject":"retained"}'*) ;; *) exit 72 ;; esac
+case "$request" in *'"io.modelcontextprotocol/tasks":{}'*) ;; *) exit 73 ;; esac
+case "$request" in *'"requestState"'*|*'"inputResponses"'*) exit 74 ;; esac
+printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$3"
+"#].concat();
+                if handled {
+                    script.push_str(r#"
+read_request
+case "$request" in *'"method":"tools/call"'*) ;; *) exit 75 ;; esac
+case "$request" in *'"name":"interactive-task"'*) ;; *) exit 76 ;; esac
+case "$request" in *'"arguments":{"subject":"retained"}'*) ;; *) exit 77 ;; esac
+case "$request" in *'"io.modelcontextprotocol/tasks":{}'*) ;; *) exit 78 ;; esac
+case "$request" in *'"requestState":"task-continuation"'*) ;; *) exit 79 ;; esac
+case "$request" in *'"inputResponses":{"roots-input":{"roots":[]}}'*) ;; *) exit 80 ;; esac
+printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$2"
+"#);
+                }
+                script.push_str(r#"
+read_request
+case "$request" in *'"method":"server/discover"'*) ;; *) exit 81 ;; esac
+printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"
+while IFS= read -r unexpected; do exit 82; done
+"#);
+                let calls = Arc::new(AtomicUsize::new(0));
+                let mut builder = modern::ClientBuilder::new()
+                    .capabilities(serde_json::from_value(json!({"roots": {}})).unwrap());
+                if mode == "installed" {
+                    let calls = Arc::clone(&calls);
+                    builder = builder.modern_reverse_request_handlers(
+                        modern::ReverseRequestHandlers::new().with_modern_roots_list(
+                            move |caller, _, _| {
+                                let calls = Arc::clone(&calls);
+                                Box::pin(async move {
+                                    assert!(caller.blocking_pool_handle().is_none());
+                                    asupersync::runtime::yield_now().await;
+                                    calls.fetch_add(1, Ordering::AcqRel);
+                                    serde_json::from_value(json!({"roots": []})).map_err(|_| {
+                                        modern::McpError::internal_error("invalid roots fixture")
+                                    })
+                                })
+                            },
+                        ),
+                    );
+                }
+                let discovery = discovery_with_extensions(std::collections::BTreeMap::from([(
+                    modern::TASKS_EXTENSION.to_owned(),
+                    json!({}),
+                )]));
+                let mut client = builder
+                    .max_retries(0)
+                    .request_timeout_policy(
+                        modern::RequestTimeoutPolicy::new(
+                            Duration::from_secs(5),
+                            Duration::from_secs(5),
+                        )
+                        .unwrap(),
+                    )
+                    .connect_stdio_with_cx(
+                        &cx,
+                        "sh",
+                        &[
+                            "-c",
+                            &script,
+                            "public-task-mrtr-peer",
+                            &discovery,
+                            &terminal.to_string(),
+                            &input.to_string(),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                let cancellation = modern::McpRequestCancellation::new();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let outcome = match mode {
+                    "sync" => require_send(client.call_tool_outcome_with_mrtr_retry(
+                        &cx,
+                        &cancellation,
+                        deadline,
+                        "interactive-task",
+                        json!({"subject": "retained"}),
+                        |input| {
+                            calls.fetch_add(1, Ordering::AcqRel);
+                            Ok(responses(input))
+                        },
+                    ))
+                    .await,
+                    "async" => {
+                        let calls = Arc::clone(&calls);
+                        require_send(client.call_tool_outcome_with_async_mrtr_retry(
+                            &cx,
+                            &cancellation,
+                            deadline,
+                            "interactive-task",
+                            json!({"subject": "retained"}),
+                            move |caller, input| {
+                                async_response(caller, input, Arc::clone(&calls))
+                            },
+                        ))
+                        .await
+                    }
+                    _ => require_send(client.call_tool_outcome_with_handlers(
+                        &cx,
+                        &cancellation,
+                        "interactive-task",
+                        json!({"subject": "retained"}),
+                    ))
+                    .await,
+                }
+                .unwrap();
+                let retained = match outcome {
+                    modern::FinalToolCallOutcome::Task(result) if handled && task_result => {
+                        assert_eq!(result.task.base().task_id.as_str(), "task-after-input");
+                        serde_json::to_value(result).unwrap()
+                    }
+                    modern::FinalToolCallOutcome::Complete(result) if handled && !task_result => {
+                        serde_json::from_str(
+                            &fastmcp_rust::CoreResult::Final(modern::FinalCoreResult::ToolsCall {
+                                result,
+                                diagnostic: None,
+                            })
+                            .encode()
+                            .unwrap(),
+                        )
+                        .unwrap()
+                    }
+                    modern::FinalToolCallOutcome::InputRequired(result) if !handled => {
+                        serde_json::from_str(
+                            &fastmcp_rust::CoreResult::Final(modern::FinalCoreResult::ToolsCallInputRequired {
+                                result,
+                                diagnostic: None,
+                            })
+                            .encode()
+                            .unwrap(),
+                        )
+                        .unwrap()
+                    }
+                    other => panic!("public Tasks responder lost its result branch: {other:?}"),
+                };
+                assert_eq!(retained, if handled { terminal } else { input });
+                assert_eq!(calls.load(Ordering::Acquire), usize::from(handled));
+                // This sentinel rejects implicit Task polling, cancellation,
+                // or replay before the caller's independent next operation.
+                require_send(client.ping_with_cx(&cx, &cancellation)).await.unwrap();
+                client.close_with_cx(&cx).await.unwrap();
+                assert!(cx.checkpoint().is_ok());
+            });
+        }
     }
 
     #[cfg(feature = "tasks")]

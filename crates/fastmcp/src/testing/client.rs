@@ -7,8 +7,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use asupersync::Cx;
-use fastmcp_client::{MemoryClient, MemoryClientBuilder};
+use fastmcp_client::{CompletionParams, MemoryClient, MemoryClientBuilder};
 use fastmcp_core::{McpError, McpErrorCode, McpResult};
+use fastmcp_protocol::methods::{
+    Legacy2024Direction, Legacy2024EnvelopeKind, legacy_2024_11_05_method,
+    validate_legacy_2024_11_05_method_params,
+};
 use fastmcp_protocol::protocol_policy::ProtocolEra;
 use fastmcp_protocol::{
     CallToolParams, CallToolResult, ClientCapabilities, ClientInfo, CoreRequest, CoreResult,
@@ -16,15 +20,59 @@ use fastmcp_protocol::{
     FINAL_PROTOCOL_VERSION_META_KEY, FinalCoreResult, GetPromptParams, GetPromptResult,
     InitializeParams, InitializeResult, JsonRpcError, JsonRpcMessage, JsonRpcRequest,
     JsonRpcResponse, LegacyContent, LegacyCoreResult, LegacyPromptMessage, LegacyResourceContent,
-    ListPromptsParams, ListPromptsResult, ListResourceTemplatesParams, ListResourceTemplatesResult,
-    ListResourcesParams, ListResourcesResult, ListToolsParams, ListToolsResult, PROTOCOL_VERSION,
-    Prompt, ReadResourceParams, ReadResourceResult, RequestId, Resource, ResourceTemplate,
-    ServerCapabilities, ServerDiscoverResult, ServerInfo, Tool,
+    PROTOCOL_VERSION, Prompt, ReadResourceParams, ReadResourceResult, RequestId, Resource,
+    ResourceTemplate, ServerCapabilities, ServerDiscoverResult, ServerInfo, Tool,
 };
 use fastmcp_transport::memory::MemoryTransport;
 use fastmcp_transport::{Transport, TransportError};
 
 const MAX_INTERLEAVED_MESSAGES: usize = 128;
+const MAX_CATALOG_CURSOR_BYTES: usize = 4 * 1024;
+
+/// Limits for a complete catalog traversal by [`TestClient`].
+///
+/// These limits apply independently to each tools, resources, resource-template,
+/// or prompts list operation. A refused traversal returns no partial catalog.
+/// Defaults match the production client's page, item, and byte ceilings; a
+/// test may lower them with [`TestClient::with_pagination_limits`].
+/// Modern pages must also retain one cache scope throughout the traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TestClientPaginationLimits {
+    /// Maximum requests in one traversal (1 through 1,024).
+    pub max_pages: usize,
+    /// Maximum total catalog entries (1 through 100,000).
+    pub max_items: usize,
+    /// Maximum total received result bytes (2 through 64 MiB).
+    ///
+    /// Complete admitted result pages are charged, including metadata and open
+    /// members, before entries are retained in the returned vector.
+    pub max_serialized_bytes: usize,
+}
+
+impl Default for TestClientPaginationLimits {
+    fn default() -> Self {
+        Self {
+            max_pages: 1_024,
+            max_items: 100_000,
+            max_serialized_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+impl TestClientPaginationLimits {
+    fn validate(self) -> McpResult<Self> {
+        let maximum = Self::default();
+        if !(1..=maximum.max_pages).contains(&self.max_pages)
+            || !(1..=maximum.max_items).contains(&self.max_items)
+            || !(2..=maximum.max_serialized_bytes).contains(&self.max_serialized_bytes)
+        {
+            return Err(McpError::invalid_params(
+                "TestClient pagination limits must be positive and within the production ceilings",
+            ));
+        }
+        Ok(self)
+    }
+}
 
 type LegacyTransportFactory = Box<dyn FnOnce(&Cx) -> McpResult<MemoryTransport> + Send>;
 
@@ -53,8 +101,10 @@ pub enum TestClientProtocolMode {
     Modern2026,
     /// Modern-first negotiation: probes `server/discover` (`2026-07-28`) and
     /// falls back to exact `2024-11-05` `initialize` only when the peer
-    /// replies with a correlated `MethodNotFound` (`-32601`) and a fresh
-    /// endpoint factory was installed with [`TestClient::with_legacy_transport_factory`].
+    /// replies with an admitted, correlated non-modern JSON-RPC error and a
+    /// fresh endpoint factory was installed with
+    /// [`TestClient::with_legacy_transport_factory`]. Recognized modern
+    /// protocol errors never authorize fallback.
     Auto,
 }
 
@@ -85,7 +135,7 @@ pub enum TestClientProtocolMode {
 /// // higher-level E2E harness helpers in this crate which join threads on drop.
 ///
 /// // Create modern 2026-07-28 test client on the caller's context
-/// let mut client = TestClient::new_modern(client_transport, cx.clone());
+/// let mut client = TestClient::new_modern(cx.clone(), client_transport);
 /// client.initialize().unwrap();
 ///
 /// // Test operations
@@ -121,6 +171,8 @@ pub struct TestClient {
     next_id: AtomicU64,
     /// Whether client has been initialized.
     initialized: bool,
+    /// Bounds one complete catalog traversal without changing caller authority.
+    pagination_limits: TestClientPaginationLimits,
 }
 
 impl TestClient {
@@ -159,18 +211,19 @@ impl TestClient {
             legacy_transport_factory: None,
             next_id: AtomicU64::new(1),
             initialized: false,
+            pagination_limits: TestClientPaginationLimits::default(),
         }
     }
 
     /// Creates a test client configured strictly for MCP `2026-07-28` (`server/discover`).
     #[must_use]
-    pub fn new_modern(transport: MemoryTransport, cx: Cx) -> Self {
+    pub fn new_modern(cx: Cx, transport: MemoryTransport) -> Self {
         Self::new(transport, cx).with_protocol_mode(TestClientProtocolMode::Modern2026)
     }
 
     /// Creates a test client using modern-first (`2026-07-28` then `2024-11-05`) negotiation.
     #[must_use]
-    pub fn new_auto(transport: MemoryTransport, cx: Cx) -> Self {
+    pub fn new_auto(cx: Cx, transport: MemoryTransport) -> Self {
         Self::new(transport, cx).with_protocol_mode(TestClientProtocolMode::Auto)
     }
 
@@ -178,9 +231,10 @@ impl TestClient {
     ///
     /// The probed endpoint is closed before this factory runs. It receives the
     /// caller's context and must return an independently driven, fresh endpoint.
-    /// Malformed replies, wrong IDs, unsupported modern versions, cancellation,
-    /// and transport failures never invoke it. Without a factory, a legacy-only
-    /// peer's error is returned and the probe endpoint is retired.
+    /// Malformed replies, wrong IDs, recognized modern errors, unsupported
+    /// modern versions, cancellation, and transport failures never invoke it.
+    /// Without a factory, a legacy-only peer's error is returned and the probe
+    /// endpoint is retired.
     #[must_use]
     pub fn with_legacy_transport_factory<F>(mut self, factory: F) -> Self
     where
@@ -256,6 +310,20 @@ impl TestClient {
     pub fn with_capabilities(mut self, capabilities: ClientCapabilities) -> Self {
         self.capabilities = capabilities;
         self
+    }
+
+    /// Lowers the finite limits of the catalog convenience methods.
+    ///
+    /// Every continuation preserves the peer's cursor verbatim, including empty
+    /// or repeated cursors. Page/item/byte limits bound a nonterminating peer;
+    /// cancellation and deadlines continue to come from the caller's `Cx`.
+    /// This does not change [`Self::request_core`]'s single-page behavior.
+    pub fn with_pagination_limits(
+        mut self,
+        limits: TestClientPaginationLimits,
+    ) -> McpResult<Self> {
+        self.pagination_limits = limits.validate()?;
+        Ok(self)
     }
 
     /// Performs the MCP initialization or modern `server/discover` handshake
@@ -418,7 +486,7 @@ impl TestClient {
         if let Some(error) = received.response.error.take() {
             // Eligibility comes only from this exact, admitted, correlated
             // wire response, never from a flattened local or transport error.
-            if error.code.as_i32() == Some(-32601) {
+            if !error.is_recognized_modern_protocol_error() {
                 return Ok(ModernProbe::LegacyCandidate(error));
             }
             return Err(Self::peer_error(error));
@@ -520,6 +588,10 @@ impl TestClient {
     /// admission uses the original bounded transport source, preserving exact
     /// numbers and member order. Input-required results remain visible to the
     /// caller instead of becoming an empty successful legacy-shaped result.
+    /// Exact-2024 requests must be permitted from the client as requests;
+    /// initialization replay, reverse requests and notifications are refused
+    /// before allocating an ID or contacting the peer. Use the raw injection
+    /// APIs when deliberately testing an invalid envelope.
     ///
     /// Use [`Self::connect_modern_with`] for subscriptions, Tasks, reverse RPC,
     /// or concurrent executions; this synchronous helper does not own them.
@@ -528,6 +600,15 @@ impl TestClient {
         method: &str,
         params: serde_json::Value,
     ) -> McpResult<CoreResult> {
+        self.request_core_with_source_len(method, params)
+            .map(|(result, _)| result)
+    }
+
+    fn request_core_with_source_len(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> McpResult<(CoreResult, usize)> {
         self.ensure_initialized()?;
         if method == "subscriptions/listen" {
             return Err(McpError::invalid_request(
@@ -537,6 +618,23 @@ impl TestClient {
         let era = if self.is_modern() {
             ProtocolEra::Modern2026
         } else {
+            let definition = legacy_2024_11_05_method(method).ok_or_else(|| {
+                McpError::invalid_params("TestClient core method is not admitted by MCP 2024-11-05")
+            })?;
+            if method == fastmcp_protocol::methods::INITIALIZE
+                || !matches!(
+                    definition.direction,
+                    Legacy2024Direction::ClientToServer | Legacy2024Direction::Bidirectional
+                )
+                || definition.envelope != Legacy2024EnvelopeKind::Request
+            {
+                return Err(McpError::invalid_params(
+                    "TestClient core request has the wrong role, envelope or lifecycle in MCP 2024-11-05",
+                ));
+            }
+            validate_legacy_2024_11_05_method_params(method, Some(&params)).map_err(|_| {
+                McpError::invalid_params("Invalid TestClient MCP 2024-11-05 request parameters")
+            })?;
             ProtocolEra::Legacy2024
         };
         let params = if self.is_modern() {
@@ -547,7 +645,15 @@ impl TestClient {
         let request = CoreRequest::decode(era, method, Some(&params))
             .map_err(|_| McpError::invalid_params("Invalid TestClient core request"))?;
         let received = self.exchange(method, params)?;
+        // Measure the received source before exact-2024 compatibility types
+        // can discard metadata or open members. Admission below rejects a
+        // missing result source, so zero cannot mask a successful missing page.
+        let source_len = received
+            .result_source
+            .as_ref()
+            .map_or(0, |source| source.get().len());
         self.decode_core_response(&request, received)
+            .map(|result| (result, source_len))
     }
 
     /// Returns whether the client has been initialized.
@@ -574,29 +680,111 @@ impl TestClient {
         self.protocol_version.as_deref()
     }
 
-    /// Lists available tools.
+    fn collect_catalog<T: serde::de::DeserializeOwned>(
+        &mut self,
+        method: &str,
+        field: &str,
+    ) -> McpResult<Vec<T>> {
+        self.ensure_initialized()?;
+        let mut entries = Vec::new();
+        let mut cursor = None;
+        let mut serialized_bytes = 0_usize;
+        let mut cache_scope = None;
+
+        for _ in 0..self.pagination_limits.max_pages {
+            let mut params = serde_json::json!({});
+            if let Some(cursor) = cursor {
+                params["cursor"] = serde_json::Value::String(cursor);
+            }
+            // Every page uses the same core admission, negotiated metadata,
+            // and caller-owned context. Charge its complete received source
+            // before projecting the admitted result into compatibility types.
+            let (result, source_len) = self.request_core_with_source_len(method, params)?;
+            serialized_bytes = serialized_bytes
+                .checked_add(source_len)
+                .filter(|bytes| *bytes <= self.pagination_limits.max_serialized_bytes)
+                .ok_or_else(|| {
+                    McpError::internal_error("Automatic pagination serialized-byte limit exceeded")
+                })?;
+            let source = result.encode().map_err(|_| {
+                McpError::internal_error("Automatic pagination response could not be projected safely")
+            })?;
+            let mut page: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&source).map_err(|_| {
+                    McpError::invalid_request("Invalid admitted TestClient catalog result")
+                })?;
+            if self.is_modern() {
+                // Core admission has already checked the required directive.
+                // Its consistency is a traversal property, independent of
+                // TTL, replay eligibility, and whether a page has entries.
+                let page_scope = page.get("cacheScope").cloned().ok_or_else(|| {
+                    McpError::invalid_request("Admitted catalog result omitted its cache scope")
+                })?;
+                if cache_scope.as_ref().is_some_and(|scope| scope != &page_scope) {
+                    return Err(McpError::invalid_request(
+                        "TestClient catalog cache scope changed during pagination",
+                    ));
+                }
+                cache_scope.get_or_insert(page_scope);
+            }
+            cursor = serde_json::from_value(
+                page.remove("nextCursor").unwrap_or(serde_json::Value::Null),
+            )
+            .map_err(|_| McpError::invalid_request("Invalid admitted catalog cursor"))?;
+            if cursor
+                .as_ref()
+                .is_some_and(|cursor: &String| cursor.len() > MAX_CATALOG_CURSOR_BYTES)
+            {
+                return Err(McpError::internal_error(
+                    "Automatic pagination cursor byte limit exceeded",
+                ));
+            }
+            let values = page.remove(field).ok_or_else(|| {
+                McpError::invalid_request("Admitted catalog result omitted its entries")
+            })?;
+            let page_items = values.as_array().ok_or_else(|| {
+                McpError::invalid_request("Admitted catalog entries must be an array")
+            })?;
+            if entries
+                .len()
+                .checked_add(page_items.len())
+                .is_none_or(|items| items > self.pagination_limits.max_items)
+            {
+                return Err(McpError::internal_error(
+                    "Automatic pagination item limit exceeded",
+                ));
+            }
+            let page_entries: Vec<T> = serde_json::from_value(values).map_err(|_| {
+                McpError::invalid_request("Failed to project admitted TestClient catalog entries")
+            })?;
+            entries.extend(page_entries);
+            if cursor.is_none() {
+                return Ok(entries);
+            }
+        }
+
+        Err(McpError::internal_error(
+            "Automatic pagination page limit exceeded",
+        ))
+    }
+
+    /// Lists all available tools, following bounded opaque-cursor pagination.
+    ///
+    /// Use [`Self::request_core`] to retain one complete typed page, including
+    /// modern metadata and open members. This convenience method returns a
+    /// flattened catalog only when the peer omits its next cursor.
     ///
     /// # Errors
     ///
     /// Returns an error if the request fails.
     pub fn list_tools(&mut self) -> McpResult<Vec<Tool>> {
-        self.ensure_initialized()?;
-        if self.is_modern() {
-            let raw = self.send_modern_request("tools/list", serde_json::json!({}))?;
-            let tools = raw
-                .get("tools")
-                .cloned()
-                .ok_or_else(|| McpError::internal_error("Modern tools/list missing tools array"))?;
-            return serde_json::from_value(tools).map_err(|e| {
-                McpError::internal_error(format!("Failed to deserialize modern tools: {e}"))
-            });
-        }
-        let params = ListToolsParams::default();
-        let result: ListToolsResult = self.send_request("tools/list", params)?;
-        Ok(result.tools)
+        self.collect_catalog("tools/list", "tools")
     }
 
     /// Calls a tool with the given arguments.
+    ///
+    /// Null omits the optional arguments member in either protocol era. Other
+    /// non-object arguments are rejected before contacting the peer.
     ///
     /// # Errors
     ///
@@ -632,7 +820,11 @@ impl TestClient {
         } else {
             let params = CallToolParams {
                 name: name.to_string(),
-                arguments: Some(arguments),
+                arguments: if arguments.is_null() {
+                    None
+                } else {
+                    Some(arguments)
+                },
                 meta: None,
             };
             let result: CallToolResult = self.send_request("tools/call", params)?;
@@ -653,52 +845,22 @@ impl TestClient {
         Ok(content)
     }
 
-    /// Lists available resources.
+    /// Lists all available resources, following bounded opaque-cursor pagination.
     ///
     /// # Errors
     ///
     /// Returns an error if the request fails.
     pub fn list_resources(&mut self) -> McpResult<Vec<Resource>> {
-        self.ensure_initialized()?;
-        if self.is_modern() {
-            let raw = self.send_modern_request("resources/list", serde_json::json!({}))?;
-            let resources = raw.get("resources").cloned().ok_or_else(|| {
-                McpError::internal_error("Modern resources/list missing resources array")
-            })?;
-            return serde_json::from_value(resources).map_err(|e| {
-                McpError::internal_error(format!("Failed to deserialize modern resources: {e}"))
-            });
-        }
-        let params = ListResourcesParams::default();
-        let result: ListResourcesResult = self.send_request("resources/list", params)?;
-        Ok(result.resources)
+        self.collect_catalog("resources/list", "resources")
     }
 
-    /// Lists available resource templates.
+    /// Lists all resource templates, following bounded opaque-cursor pagination.
     ///
     /// # Errors
     ///
     /// Returns an error if the request fails.
     pub fn list_resource_templates(&mut self) -> McpResult<Vec<ResourceTemplate>> {
-        self.ensure_initialized()?;
-        if self.is_modern() {
-            let raw =
-                self.send_modern_request("resources/templates/list", serde_json::json!({}))?;
-            let templates = raw.get("resourceTemplates").cloned().ok_or_else(|| {
-                McpError::internal_error(
-                    "Modern resources/templates/list missing resourceTemplates array",
-                )
-            })?;
-            return serde_json::from_value(templates).map_err(|e| {
-                McpError::internal_error(format!(
-                    "Failed to deserialize modern resource templates: {e}"
-                ))
-            });
-        }
-        let params = ListResourceTemplatesParams::default();
-        let result: ListResourceTemplatesResult =
-            self.send_request("resources/templates/list", params)?;
-        Ok(result.resource_templates)
+        self.collect_catalog("resources/templates/list", "resourceTemplates")
     }
 
     /// Reads a resource by URI.
@@ -728,25 +890,26 @@ impl TestClient {
         Ok(result.contents)
     }
 
-    /// Lists available prompts.
+    /// Lists all available prompts, following bounded opaque-cursor pagination.
     ///
     /// # Errors
     ///
     /// Returns an error if the request fails.
     pub fn list_prompts(&mut self) -> McpResult<Vec<Prompt>> {
+        self.collect_catalog("prompts/list", "prompts")
+    }
+
+    /// Completes a prompt argument or resource-template variable in the negotiated era.
+    /// Exact MCP 2024-11-05 refuses a prompt title or context before sending a request.
+    pub fn complete(&mut self, params: CompletionParams) -> McpResult<CoreResult> {
         self.ensure_initialized()?;
-        if self.is_modern() {
-            let raw = self.send_modern_request("prompts/list", serde_json::json!({}))?;
-            let prompts = raw.get("prompts").cloned().ok_or_else(|| {
-                McpError::internal_error("Modern prompts/list missing prompts array")
-            })?;
-            return serde_json::from_value(prompts).map_err(|e| {
-                McpError::internal_error(format!("Failed to deserialize modern prompts: {e}"))
-            });
+        let parameters = if self.is_modern() {
+            serde_json::to_value(params)
+        } else {
+            serde_json::to_value(params.into_legacy()?)
         }
-        let params = ListPromptsParams::default();
-        let result: ListPromptsResult = self.send_request("prompts/list", params)?;
-        Ok(result.prompts)
+        .map_err(|_| McpError::invalid_params("Invalid TestClient completion parameters"))?;
+        self.request_core(fastmcp_protocol::methods::COMPLETION_COMPLETE, parameters)
     }
 
     /// Gets a prompt with the given arguments.
@@ -881,6 +1044,9 @@ impl TestClient {
     ) -> McpResult<R> {
         let params_value = serde_json::to_value(params)
             .map_err(|e| McpError::internal_error(format!("Failed to serialize params: {e}")))?;
+        validate_legacy_2024_11_05_method_params(method, Some(&params_value)).map_err(|_| {
+            McpError::invalid_params("Invalid TestClient MCP 2024-11-05 request parameters")
+        })?;
         let request = CoreRequest::decode(ProtocolEra::Legacy2024, method, Some(&params_value))
             .map_err(|_| McpError::invalid_params("Invalid or unavailable exact-2024 request"))?;
         let received = self.exchange(method, params_value)?;
@@ -991,7 +1157,11 @@ impl TestClient {
                 .into_parts();
             match message {
                 JsonRpcMessage::Response(response) => {
-                    if response.id.as_ref() != Some(expected_id) {
+                    if !response
+                        .id
+                        .as_ref()
+                        .is_some_and(|id| id.correlates_with(expected_id))
+                    {
                         return Err(McpError::invalid_request(
                             "TestClient response ID does not match its outstanding request",
                         ));
@@ -1247,7 +1417,7 @@ mod tests {
             )),
         )
         .unwrap();
-        let mut client = TestClient::new_modern(transport, cx.clone());
+        let mut client = TestClient::new_modern(cx.clone(), transport);
         assert!(matches!(
             client.initialize_core().unwrap(),
             CoreResult::Final(FinalCoreResult::Discover(_))
@@ -1381,6 +1551,168 @@ mod tests {
     }
 
     #[test]
+    fn test_client_numeric_alias_correlates_discovery_and_application_response() {
+        let (transport, mut peer) = create_memory_transport_pair();
+        let cx = Cx::for_testing();
+        peer.send(
+            &cx,
+            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                RequestId::Integer("1e0".into()),
+                discovery_fixture(),
+            )),
+        )
+        .unwrap();
+        let mut client = TestClient::new_auto(cx.clone(), transport);
+        client.initialize_core().unwrap();
+        peer.send(
+            &cx,
+            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                RequestId::Integer("2.0".into()),
+                serde_json::json!({
+                    "resultType": "complete", "tools": [], "ttlMs": 0, "cacheScope": "private"
+                }),
+            )),
+        )
+        .unwrap();
+        assert!(client.list_tools().unwrap().is_empty());
+        assert_eq!(client.protocol_version(), Some(FINAL_PROTOCOL_VERSION));
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn test_client_auto_uses_the_same_non_modern_error_boundary_as_stdio() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        for (code, auto_eligible) in [
+            ("-32601", true),
+            ("-32602", true),
+            ("1", true),
+            ("2147483648", true),
+            ("-9223372036854775809", true),
+            ("-32020", false),
+            ("-32021", false),
+            ("-32022", false),
+            ("-32020.0", false),
+            ("-3.2021e4", false),
+            ("-320220e-1", false),
+        ] {
+            for mode in [
+                TestClientProtocolMode::Auto,
+                TestClientProtocolMode::Modern2026,
+            ] {
+                let (transport, mut probe_peer) = create_memory_transport_pair();
+                let (legacy_transport, mut legacy_peer) = create_memory_transport_pair();
+                let cx = Cx::for_testing();
+                probe_peer
+                    .send(
+                        &cx,
+                        &JsonRpcMessage::Response(JsonRpcResponse::error(
+                            Some(RequestId::Number(1)),
+                            JsonRpcError {
+                                code: code.parse().expect("the fixture is a JSON integer"),
+                                message: "first discovery refused".to_owned(),
+                                data: None,
+                            },
+                        )),
+                    )
+                    .unwrap();
+                legacy_peer
+                    .send(
+                        &cx,
+                        &JsonRpcMessage::Response(JsonRpcResponse::success(
+                            RequestId::Number(2),
+                            serde_json::json!({
+                                "protocolVersion": PROTOCOL_VERSION,
+                                "capabilities": {},
+                                "serverInfo": {"name": "fresh-legacy", "version": "1"},
+                            }),
+                        )),
+                    )
+                    .unwrap();
+                legacy_peer
+                    .send(
+                        &cx,
+                        &JsonRpcMessage::Response(JsonRpcResponse::success(
+                            RequestId::Number(3),
+                            serde_json::json!({"tools": [{
+                                "name": "legacy-after-fallback",
+                                "inputSchema": {"type": "object"},
+                            }]}),
+                        )),
+                    )
+                    .unwrap();
+                let fallback_calls = Arc::new(AtomicUsize::new(0));
+                let calls = Arc::clone(&fallback_calls);
+                let mut client = TestClient::new(transport, cx.clone())
+                    .with_protocol_mode(mode)
+                    .with_legacy_transport_factory(move |_| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(legacy_transport)
+                    });
+
+                let result = client.initialize_core();
+                if auto_eligible && mode == TestClientProtocolMode::Auto {
+                    assert!(matches!(
+                        result.unwrap(),
+                        CoreResult::Legacy(LegacyCoreResult::Initialize(_))
+                    ));
+                    assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+                    assert_eq!(
+                        client.negotiated_mode(),
+                        Some(TestClientProtocolMode::Legacy2024)
+                    );
+                    assert_eq!(client.protocol_version(), Some(PROTOCOL_VERSION));
+                    assert!(client.server_discovery().is_none());
+                    let tools = client.list_tools().expect("fresh legacy client is usable");
+                    assert_eq!(tools.len(), 1);
+                    assert_eq!(tools[0].name, "legacy-after-fallback");
+
+                    for (method, id) in [
+                        ("initialize", Some(RequestId::Number(2))),
+                        ("notifications/initialized", None),
+                        ("tools/list", Some(RequestId::Number(3))),
+                    ] {
+                        let JsonRpcMessage::Request(request) = legacy_peer.recv(&cx).unwrap() else {
+                            panic!("the fresh legacy endpoint receives the exact lifecycle");
+                        };
+                        assert_eq!(request.method, method);
+                        assert_eq!(request.id, id);
+                        assert!(
+                            request
+                                .params
+                                .as_ref()
+                                .and_then(|params| params.get("_meta"))
+                                .is_none()
+                        );
+                    }
+                } else {
+                    let error = result.expect_err("modern errors or Modern2026 never downgrade");
+                    assert_eq!(
+                        error.message,
+                        "first discovery refused",
+                        "{mode:?}: {code}"
+                    );
+                    assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+                    assert!(!client.is_initialized());
+                    assert!(client.negotiated_mode().is_none());
+                    assert!(client.transport().is_closed());
+                    assert!(client.initialize_core().is_err());
+                    assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+                }
+
+                let JsonRpcMessage::Request(probe) = probe_peer.recv(&cx).unwrap() else {
+                    panic!("the disposable endpoint receives its discovery probe");
+                };
+                assert_eq!(probe.method, "server/discover");
+                assert_eq!(probe.id, Some(RequestId::Number(1)));
+                assert!(matches!(probe_peer.recv(&cx), Err(TransportError::Closed)));
+                client.close();
+            }
+        }
+    }
+
+    #[test]
     fn mismatched_or_null_response_ids_are_terminal_and_never_authorize_fallback() {
         use std::sync::Arc;
         use std::sync::atomic::AtomicUsize;
@@ -1402,7 +1734,7 @@ mod tests {
             .unwrap();
             let fallback_calls = Arc::new(AtomicUsize::new(0));
             let calls = Arc::clone(&fallback_calls);
-            let mut client = TestClient::new_auto(transport, cx.clone())
+            let mut client = TestClient::new_auto(cx.clone(), transport)
                 .with_legacy_transport_factory(move |_| {
                     calls.fetch_add(1, Ordering::SeqCst);
                     Err(McpError::internal_error(
@@ -1501,7 +1833,7 @@ mod tests {
             )
             .unwrap();
         }
-        let mut client = TestClient::new_modern(transport, cx);
+        let mut client = TestClient::new_modern(cx, transport);
         let error = client.initialize_core().unwrap_err();
         assert!(error.message.contains("interleaved-message limit"));
         assert!(client.transport().is_closed());
@@ -1747,7 +2079,7 @@ mod tests {
                 )
                 .unwrap();
 
-            let mut client = TestClient::new_auto(client_transport, Cx::for_testing())
+            let mut client = TestClient::new_auto(Cx::for_testing(), client_transport)
                 .with_legacy_transport_factory(move |_| Ok(legacy_transport));
             let init = client.initialize().expect("Auto falls back to 2024-11-05");
             assert_eq!(init.protocol_version, PROTOCOL_VERSION);
@@ -1792,7 +2124,7 @@ mod tests {
                 )
                 .unwrap();
 
-            let mut client = TestClient::new_modern(client_transport, Cx::for_testing());
+            let mut client = TestClient::new_modern(Cx::for_testing(), client_transport);
             let err = client
                 .initialize()
                 .expect_err("Modern2026 must refuse legacy-only peer without silent downgrade");
@@ -1800,6 +2132,639 @@ mod tests {
             assert!(!client.is_initialized());
             assert!(client.negotiated_mode().is_none());
             assert!(client.protocol_version().is_none());
+        }
+    }
+
+
+    fn catalog_fixture(mode: TestClientProtocolMode) -> (TestClient, MemoryTransport) {
+        let (transport, mut peer) = create_memory_transport_pair();
+        let cx = Cx::for_testing();
+        let discovery = if mode == TestClientProtocolMode::Legacy2024 {
+            serde_json::json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "serverInfo": {"name": "catalog-peer", "version": "1"},
+            })
+        } else {
+            discovery_fixture()
+        };
+        peer.send(
+            &cx,
+            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                RequestId::Number(1),
+                discovery,
+            )),
+        )
+        .unwrap();
+        let mut client = TestClient::new(transport, cx.clone()).with_protocol_mode(mode);
+        client.initialize_core().unwrap();
+        assert!(matches!(peer.recv(&cx).unwrap(), JsonRpcMessage::Request(_)));
+        if mode == TestClientProtocolMode::Legacy2024 {
+            let JsonRpcMessage::Request(initialized) = peer.recv(&cx).unwrap() else {
+                panic!("legacy initialization requires its notification");
+            };
+            assert_eq!(initialized.method, "notifications/initialized");
+        }
+        (client, peer)
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    fn legacy_core_fixture(mode: TestClientProtocolMode) -> (TestClient, MemoryTransport) {
+        if mode == TestClientProtocolMode::Legacy2024 {
+            return catalog_fixture(mode);
+        }
+        assert_eq!(mode, TestClientProtocolMode::Auto);
+        let (transport, mut probe) = create_memory_transport_pair();
+        let (legacy_transport, mut peer) = create_memory_transport_pair();
+        let cx = Cx::for_testing();
+        probe
+            .send(
+                &cx,
+                &JsonRpcMessage::Response(JsonRpcResponse::error(
+                    Some(RequestId::Number(1)),
+                    McpError::method_not_found("server/discover").into(),
+                )),
+            )
+            .unwrap();
+        queue_catalog_result(
+            &mut peer,
+            2,
+            serde_json::json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "serverInfo": {"name": "fresh-legacy", "version": "1"},
+            }),
+        );
+        let mut client = TestClient::new_auto(cx.clone(), transport)
+            .with_legacy_transport_factory(move |_| Ok(legacy_transport));
+        client.initialize_core().unwrap();
+        assert_eq!(client.negotiated_mode(), Some(TestClientProtocolMode::Legacy2024));
+        let JsonRpcMessage::Request(discover) = probe.recv(&cx).unwrap() else {
+            panic!("Auto must probe the original endpoint");
+        };
+        assert_eq!(discover.method, "server/discover");
+        for (method, id) in [
+            ("initialize", Some(RequestId::Number(2))),
+            ("notifications/initialized", None),
+        ] {
+            let JsonRpcMessage::Request(request) = peer.recv(&cx).unwrap() else {
+                panic!("the fresh endpoint must receive the exact legacy lifecycle");
+            };
+            assert_eq!(request.method, method);
+            assert_eq!(request.id, id);
+        }
+        (client, peer)
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn test_client_legacy_core_admits_all_ordinary_client_requests() {
+        for mode in [TestClientProtocolMode::Legacy2024, TestClientProtocolMode::Auto] {
+            let (mut client, mut peer) = legacy_core_fixture(mode);
+            for (method, params, result) in [
+                ("ping", serde_json::json!({}), serde_json::json!({})),
+                ("tools/list", serde_json::json!({"cursor": ""}), serde_json::json!({"tools": []})),
+                (
+                    "tools/call",
+                    serde_json::json!({"name": "echo", "arguments": {"message": "hello"}}),
+                    serde_json::json!({"content": [{"type": "text", "text": "hello"}]}),
+                ),
+                ("resources/list", serde_json::json!({}), serde_json::json!({"resources": []})),
+                (
+                    "resources/templates/list",
+                    serde_json::json!({}),
+                    serde_json::json!({"resourceTemplates": []}),
+                ),
+                (
+                    "resources/read",
+                    serde_json::json!({"uri": "memory://item"}),
+                    serde_json::json!({"contents": [{"uri": "memory://item", "text": "item"}]}),
+                ),
+                ("resources/subscribe", serde_json::json!({"uri": "memory://item"}), serde_json::json!({})),
+                ("resources/unsubscribe", serde_json::json!({"uri": "memory://item"}), serde_json::json!({})),
+                ("prompts/list", serde_json::json!({}), serde_json::json!({"prompts": []})),
+                (
+                    "prompts/get",
+                    serde_json::json!({"name": "greet", "arguments": {"name": "reader"}}),
+                    serde_json::json!({"messages": [{"role": "user", "content": {"type": "text", "text": "hello"}}]}),
+                ),
+                ("logging/setLevel", serde_json::json!({"level": "info"}), serde_json::json!({})),
+                (
+                    "completion/complete",
+                    serde_json::json!({"ref": {"type": "ref/prompt", "name": "greet"}, "argument": {"name": "name", "value": "re"}}),
+                    serde_json::json!({"completion": {"values": ["reader"]}}),
+                ),
+            ] {
+                let id = i64::try_from(client.next_id.load(Ordering::SeqCst)).unwrap();
+                queue_catalog_result(&mut peer, id, result);
+                assert!(
+                    matches!(client.request_core(method, params.clone()).unwrap(), CoreResult::Legacy(_)),
+                    "{mode:?}: {method} must retain exact legacy result admission"
+                );
+                let JsonRpcMessage::Request(request) = peer.recv(&client.cx).unwrap() else {
+                    panic!("expected an ordinary client request");
+                };
+                assert_eq!(request.method, method);
+                assert_eq!(request.id, Some(RequestId::Number(id)));
+                assert_eq!(request.params, Some(params));
+            }
+        }
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn test_client_legacy_core_refuses_wrong_roles_and_malformed_requests_without_contact() {
+        for mode in [TestClientProtocolMode::Legacy2024, TestClientProtocolMode::Auto] {
+            let (mut client, mut peer) = legacy_core_fixture(mode);
+            let next_id = client.next_id.load(Ordering::SeqCst);
+            let id = i64::try_from(next_id).unwrap();
+            // This response belongs to the later valid ping. Keeping it queued
+            // also makes an accidental invalid exchange fail without hanging.
+            queue_catalog_result(&mut peer, id, serde_json::json!({}));
+            for (method, params) in [
+                (
+                    "sampling/createMessage",
+                    serde_json::json!({"messages": [{"role": "user", "content": {"type": "text", "text": "hello"}}], "maxTokens": 8}),
+                ),
+                ("roots/list", serde_json::json!({})),
+                (
+                    "initialize",
+                    serde_json::json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "other", "version": "1"}}),
+                ),
+                ("notifications/initialized", serde_json::json!({})),
+                ("notifications/cancelled", serde_json::json!({"requestId": 1})),
+                ("notifications/progress", serde_json::json!({"progressToken": "owned", "progress": 1})),
+                ("notifications/roots/list_changed", serde_json::json!({})),
+                ("notifications/message", serde_json::json!({"level": "info", "data": "message"})),
+                ("notifications/tools/list_changed", serde_json::json!({})),
+                ("notifications/resources/list_changed", serde_json::json!({})),
+                ("notifications/prompts/list_changed", serde_json::json!({})),
+                ("notifications/resources/updated", serde_json::json!({"uri": "memory://item"})),
+                ("server/discover", serde_json::json!({})),
+                ("elicitation/create", serde_json::json!({})),
+                ("com.example/private", serde_json::json!({})),
+                ("tools/list", serde_json::json!({"cursor": 1})),
+                ("tools/list", serde_json::json!({"cursor": null})),
+                ("resources/list", serde_json::json!({"cursor": {}})),
+                ("resources/templates/list", serde_json::json!({"cursor": false})),
+                ("prompts/list", serde_json::json!({"cursor": []})),
+                ("tools/call", serde_json::json!({"name": "echo", "arguments": 1})),
+                ("tools/call", serde_json::json!({"name": "echo", "arguments": []})),
+                ("tools/call", serde_json::json!({"name": "echo", "arguments": null})),
+                ("resources/read", serde_json::json!({"uri": false})),
+                ("resources/subscribe", serde_json::json!({"uri": null})),
+                ("resources/unsubscribe", serde_json::json!({})),
+                ("prompts/get", serde_json::json!({"name": "greet", "arguments": {"name": 1}})),
+                ("logging/setLevel", serde_json::json!({"level": "verbose"})),
+                ("completion/complete", serde_json::json!({"ref": {"type": "ref/unknown"}, "argument": {"name": "name", "value": "re"}})),
+                ("ping", serde_json::json!({"unexpected": true})),
+            ] {
+                let error = client.request_core(method, params).unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams, "{mode:?}: {method}");
+                assert_eq!(client.next_id.load(Ordering::SeqCst), next_id, "{method}");
+                assert!(client.is_initialized(), "{method}");
+                assert!(!client.transport().is_closed(), "{method}");
+                assert_eq!(client.protocol_version(), Some(PROTOCOL_VERSION));
+            }
+            assert!(matches!(
+                client.request_core("ping", serde_json::json!({})).unwrap(),
+                CoreResult::Legacy(LegacyCoreResult::Ping(_))
+            ));
+            let JsonRpcMessage::Request(request) = peer.recv(&client.cx).unwrap() else {
+                panic!("the peer must see only the valid request");
+            };
+            assert_eq!(request.method, "ping");
+            assert_eq!(request.id, Some(RequestId::Number(id)));
+            client.close();
+            assert!(matches!(peer.recv(&client.cx), Err(TransportError::Closed)));
+        }
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn test_client_legacy_tool_arguments_are_validated_before_contact() {
+        for mode in [TestClientProtocolMode::Legacy2024, TestClientProtocolMode::Auto] {
+            let (mut client, mut peer) = legacy_core_fixture(mode);
+            let result = serde_json::json!({"content": [{"type": "text", "text": "pong"}]});
+            let id = i64::try_from(client.next_id.load(Ordering::SeqCst)).unwrap();
+            queue_catalog_result(&mut peer, id, result.clone());
+            let content = client.call_tool("ping", serde_json::Value::Null).unwrap();
+            assert!(matches!(&content[0], LegacyContent::Text { text, .. } if text == "pong"));
+            let JsonRpcMessage::Request(request) = peer.recv(&client.cx).unwrap() else {
+                panic!("expected the argument-free tool call");
+            };
+            assert_eq!(request.id, Some(RequestId::Number(id)));
+            assert_eq!(request.method, "tools/call");
+            assert_eq!(request.params, Some(serde_json::json!({"name": "ping"})));
+
+            let next_id = client.next_id.load(Ordering::SeqCst);
+            let id = i64::try_from(next_id).unwrap();
+            queue_catalog_result(&mut peer, id, result.clone());
+            for invalid in [
+                serde_json::json!(42),
+                serde_json::json!([]),
+                serde_json::json!("argument"),
+                serde_json::json!(true),
+            ] {
+                let error = client.call_tool("ping", invalid).unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert_eq!(client.next_id.load(Ordering::SeqCst), next_id);
+                assert!(client.is_initialized());
+                assert!(!client.transport().is_closed());
+            }
+            client.call_tool("ping", serde_json::json!({})).unwrap();
+            let JsonRpcMessage::Request(request) = peer.recv(&client.cx).unwrap() else {
+                panic!("the peer must see only the next valid tool call");
+            };
+            assert_eq!(request.id, Some(RequestId::Number(id)));
+            assert_eq!(request.params, Some(serde_json::json!({"name": "ping", "arguments": {}})));
+
+            // Deliberately invalid wire injections remain available to tests
+            // through the explicit raw API; typed helpers do not use this seam.
+            queue_catalog_result(&mut peer, id + 1, result.clone());
+            let raw = serde_json::json!({"name": "ping", "arguments": 42});
+            assert_eq!(client.send_request_json("tools/call", raw.clone()).unwrap(), result);
+            let JsonRpcMessage::Request(request) = peer.recv(&client.cx).unwrap() else {
+                panic!("the explicit raw injection must remain available");
+            };
+            assert_eq!(request.id, Some(RequestId::Number(id + 1)));
+            assert_eq!(request.params, Some(raw));
+            client.close();
+            assert!(matches!(peer.recv(&client.cx), Err(TransportError::Closed)));
+        }
+    }
+
+    fn catalog_result(
+        mode: TestClientProtocolMode,
+        field: &str,
+        name: &str,
+        cursor: Option<&str>,
+    ) -> serde_json::Value {
+        let item = match field {
+            "tools" => serde_json::json!({"name": name, "inputSchema": {"type": "object"}}),
+            "resources" => serde_json::json!({"name": name, "uri": format!("catalog://{name}")}),
+            "resourceTemplates" => serde_json::json!({
+                "name": name, "uriTemplate": format!("catalog://{name}/{{key}}"),
+            }),
+            "prompts" => serde_json::json!({"name": name, "arguments": []}),
+            _ => panic!("unknown catalog fixture"),
+        };
+        let mut result = serde_json::json!({});
+        result[field] = serde_json::json!([item]);
+        if mode != TestClientProtocolMode::Legacy2024 {
+            result["resultType"] = serde_json::json!("complete");
+            result["ttlMs"] = serde_json::json!(0);
+            result["cacheScope"] = serde_json::json!("private");
+        }
+        if let Some(cursor) = cursor {
+            result["nextCursor"] = serde_json::json!(cursor);
+        }
+        result
+    }
+
+    #[test]
+    fn test_client_completion_uses_the_negotiated_wire_contract() {
+        for mode in [
+            TestClientProtocolMode::Modern2026,
+            TestClientProtocolMode::Auto,
+        ]
+        .into_iter()
+        .chain(cfg!(feature = "legacy-2024-11-05").then_some(TestClientProtocolMode::Legacy2024))
+        {
+            let (mut client, mut peer) = catalog_fixture(mode);
+            let legacy = mode == TestClientProtocolMode::Legacy2024;
+            let mut params = serde_json::json!({
+                "ref": {"type": "ref/prompt", "name": "deploy", "title": "Deploy"},
+                "argument": {"name": "environment", "value": "sta"},
+                "context": {"arguments": {"region": "west"}},
+            });
+            let mut reply = serde_json::json!({"completion": {"values": ["staging"]}});
+            if legacy {
+                // Each final-only field must be refused individually before publication.
+                let mut with_title = params.clone();
+                with_title.as_object_mut().unwrap().remove("context");
+                params["ref"].as_object_mut().unwrap().remove("title");
+                for unsupported in [with_title, params.clone()] {
+                    let error = client
+                        .complete(serde_json::from_value(unsupported).unwrap())
+                        .unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                }
+                params.as_object_mut().unwrap().remove("context");
+            } else {
+                reply["resultType"] = serde_json::json!("complete");
+            }
+            queue_catalog_result(&mut peer, 2, reply);
+            let result = client
+                .complete(serde_json::from_value(params.clone()).unwrap())
+                .unwrap();
+            assert!(match result {
+                CoreResult::Legacy(LegacyCoreResult::Completion(_)) => legacy,
+                CoreResult::Final(FinalCoreResult::Completion { .. }) => !legacy,
+                _ => false,
+            });
+            let JsonRpcMessage::Request(request) = peer.recv(&client.cx).unwrap() else {
+                panic!("expected a completion request");
+            };
+            assert_eq!(request.id, Some(RequestId::Number(2)));
+            assert_eq!(request.method, "completion/complete");
+            let mut sent = request.params.unwrap();
+            assert_eq!(
+                sent.as_object_mut().unwrap().remove("_meta").is_none(),
+                legacy
+            );
+            assert_eq!(sent, params);
+        }
+    }
+
+    fn queue_catalog_result(peer: &mut MemoryTransport, id: i64, result: serde_json::Value) {
+        peer.send(
+            &Cx::for_testing(),
+            &JsonRpcMessage::Response(JsonRpcResponse::success(RequestId::Number(id), result)),
+        )
+        .unwrap();
+    }
+
+    fn catalog_names(client: &mut TestClient, field: &str) -> McpResult<Vec<String>> {
+        match field {
+            "tools" => client.list_tools().map(|items| items.into_iter().map(|item| item.name).collect()),
+            "resources" => client
+                .list_resources()
+                .map(|items| items.into_iter().map(|item| item.name).collect()),
+            "resourceTemplates" => client
+                .list_resource_templates()
+                .map(|items| items.into_iter().map(|item| item.name).collect()),
+            "prompts" => client
+                .list_prompts()
+                .map(|items| items.into_iter().map(|item| item.name).collect()),
+            _ => panic!("unknown catalog fixture"),
+        }
+    }
+
+    #[test]
+    fn test_client_catalogs_preserve_empty_and_repeated_cursors_in_both_eras() {
+        let modes = [TestClientProtocolMode::Modern2026, TestClientProtocolMode::Auto]
+            .into_iter()
+            .chain(cfg!(feature = "legacy-2024-11-05").then_some(TestClientProtocolMode::Legacy2024));
+        for mode in modes {
+            for cursor in ["", "opaque/repeated?cursor=%2F"] {
+                for (method, field) in [
+                    ("tools/list", "tools"),
+                    ("resources/list", "resources"),
+                    ("resources/templates/list", "resourceTemplates"),
+                    ("prompts/list", "prompts"),
+                ] {
+                    let (mut client, mut peer) = catalog_fixture(mode);
+                    for (id, name, next) in [
+                        (2, "alpha", Some(cursor)),
+                        (3, "beta", Some(cursor)),
+                        (4, "gamma", None),
+                    ] {
+                        queue_catalog_result(&mut peer, id, catalog_result(mode, field, name, next));
+                    }
+                    assert_eq!(catalog_names(&mut client, field).unwrap(), ["alpha", "beta", "gamma"]);
+                    let mut first_meta = None;
+                    for id in 2..=4 {
+                        let JsonRpcMessage::Request(request) = peer.recv(&Cx::for_testing()).unwrap() else {
+                            panic!("every page must be requested");
+                        };
+                        assert_eq!(request.method, method);
+                        assert_eq!(request.id, Some(RequestId::Number(id)));
+                        let params = request.params.unwrap();
+                        if id == 2 {
+                            assert!(params.get("cursor").is_none());
+                            first_meta = params.get("_meta").cloned();
+                        } else {
+                            assert_eq!(params["cursor"], cursor);
+                            assert_eq!(params.get("_meta"), first_meta.as_ref());
+                        }
+                    }
+                    client.close();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_client_catalogs_require_one_scope_across_all_pages() {
+        for mode in [
+            TestClientProtocolMode::Modern2026,
+            TestClientProtocolMode::Auto,
+        ] {
+            for field in ["tools", "resources", "resourceTemplates", "prompts"] {
+                for first_scope in ["private", "public"] {
+                    for changed in [false, true] {
+                        for empty_middle_page in [false, true] {
+                            let (mut client, mut peer) = catalog_fixture(mode);
+                            let second_scope = if changed {
+                                if first_scope == "private" { "public" } else { "private" }
+                            } else {
+                                first_scope
+                            };
+                            let mut first = catalog_result(mode, field, "alpha", Some("next"));
+                            first["cacheScope"] = serde_json::json!(first_scope);
+                            let mut second = catalog_result(
+                                mode,
+                                field,
+                                "beta",
+                                empty_middle_page.then_some("last"),
+                            );
+                            second["cacheScope"] = serde_json::json!(second_scope);
+                            // ttlMs=0 keeps every page non-replayable; scope
+                            // coherence still applies to the returned catalog.
+                            if empty_middle_page {
+                                second[field] = serde_json::json!([]);
+                            }
+                            queue_catalog_result(&mut peer, 2, first);
+                            queue_catalog_result(&mut peer, 3, second);
+                            if !changed && empty_middle_page {
+                                let mut last = catalog_result(mode, field, "beta", None);
+                                last["cacheScope"] = serde_json::json!(first_scope);
+                                queue_catalog_result(&mut peer, 4, last);
+                            }
+
+                            let result = catalog_names(&mut client, field);
+                            if changed {
+                                let error = result.expect_err("mixed-scope catalogs must not escape");
+                                assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                                assert_eq!(
+                                    error.message,
+                                    "TestClient catalog cache scope changed during pagination"
+                                );
+                                assert_eq!(client.next_id.load(Ordering::SeqCst), 4);
+                            } else {
+                                assert_eq!(result.unwrap(), ["alpha", "beta"]);
+                            }
+
+                            // A refused traversal neither poisons the endpoint
+                            // nor carries its first page's scope into the next
+                            // independently requested catalog.
+                            let next_id = client.next_id.load(Ordering::SeqCst) as i64;
+                            let mut fresh = catalog_result(mode, field, "fresh", None);
+                            fresh["cacheScope"] = serde_json::json!(second_scope);
+                            queue_catalog_result(&mut peer, next_id, fresh);
+                            assert_eq!(catalog_names(&mut client, field).unwrap(), ["fresh"]);
+                            client.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_client_catalog_limits_refuse_without_returning_partial_results() {
+        for (limits, expected) in [
+            (
+                TestClientPaginationLimits { max_pages: 1, ..TestClientPaginationLimits::default() },
+                "Automatic pagination page limit exceeded",
+            ),
+            (
+                TestClientPaginationLimits { max_items: 1, ..TestClientPaginationLimits::default() },
+                "Automatic pagination item limit exceeded",
+            ),
+            (
+                TestClientPaginationLimits { max_serialized_bytes: 200, ..TestClientPaginationLimits::default() },
+                "Automatic pagination serialized-byte limit exceeded",
+            ),
+        ] {
+            for field in ["tools", "resources", "resourceTemplates", "prompts"] {
+                let mode = TestClientProtocolMode::Modern2026;
+                let (client, mut peer) = catalog_fixture(mode);
+                let mut client = client.with_pagination_limits(limits).unwrap();
+                queue_catalog_result(&mut peer, 2, catalog_result(mode, field, "alpha", Some("next")));
+                queue_catalog_result(&mut peer, 3, catalog_result(mode, field, "beta", None));
+                let error = catalog_names(&mut client, field).expect_err("no partial catalog is success");
+                assert_eq!(error.code, McpErrorCode::InternalError);
+                assert_eq!(error.message, expected);
+                let expected_next_id = if limits.max_pages == 1 { 3 } else { 4 };
+                assert_eq!(client.next_id.load(Ordering::SeqCst), expected_next_id);
+                client.close();
+            }
+        }
+    }
+
+
+    #[test]
+    fn test_client_catalog_byte_limit_counts_open_result_members() {
+        let modes = [TestClientProtocolMode::Modern2026, TestClientProtocolMode::Auto]
+            .into_iter()
+            .chain(cfg!(feature = "legacy-2024-11-05").then_some(TestClientProtocolMode::Legacy2024));
+        for mode in modes {
+            for field in ["tools", "resources", "resourceTemplates", "prompts"] {
+                for note_bytes in [0, 1_000] {
+                    let (client, mut peer) = catalog_fixture(mode);
+                    let mut client = client
+                        .with_pagination_limits(TestClientPaginationLimits {
+                            max_serialized_bytes: 1_000,
+                            ..TestClientPaginationLimits::default()
+                        })
+                        .unwrap();
+                    queue_catalog_result(
+                        &mut peer,
+                        2,
+                        catalog_result(mode, field, "alpha", Some("next")),
+                    );
+                    let mut second = catalog_result(mode, field, "beta", None);
+                    second["x-page-note"] = serde_json::json!("x".repeat(note_bytes));
+                    queue_catalog_result(&mut peer, 3, second);
+                    let result = catalog_names(&mut client, field);
+                    if note_bytes == 0 {
+                        assert_eq!(result.unwrap(), ["alpha", "beta"]);
+                    } else {
+                        let error = result.expect_err("open members count toward the traversal bound");
+                        assert_eq!(error.code, McpErrorCode::InternalError);
+                        assert_eq!(
+                            error.message,
+                            "Automatic pagination serialized-byte limit exceeded",
+                        );
+                    }
+                    assert_eq!(client.next_id.load(Ordering::SeqCst), 4);
+                    client.close();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_client_catalog_cursor_limit_is_checked_before_continuation() {
+        for length in [MAX_CATALOG_CURSOR_BYTES, MAX_CATALOG_CURSOR_BYTES + 1] {
+            let mode = TestClientProtocolMode::Modern2026;
+            let (mut client, mut peer) = catalog_fixture(mode);
+            let cursor = "x".repeat(length);
+            queue_catalog_result(&mut peer, 2, catalog_result(mode, "tools", "alpha", Some(&cursor)));
+            queue_catalog_result(&mut peer, 3, catalog_result(mode, "tools", "beta", None));
+            if length == MAX_CATALOG_CURSOR_BYTES {
+                assert_eq!(client.list_tools().unwrap().len(), 2);
+                assert_eq!(client.next_id.load(Ordering::SeqCst), 4);
+            } else {
+                let error = client.list_tools().expect_err("oversized cursor is never forwarded");
+                assert_eq!(error.code, McpErrorCode::InternalError);
+                assert_eq!(error.message, "Automatic pagination cursor byte limit exceeded");
+                assert_eq!(client.next_id.load(Ordering::SeqCst), 3);
+            }
+            client.close();
+        }
+    }
+
+    #[test]
+    fn test_client_catalog_second_page_admission_failure_returns_no_partial_result() {
+        let mode = TestClientProtocolMode::Modern2026;
+        let (mut client, mut peer) = catalog_fixture(mode);
+        queue_catalog_result(&mut peer, 2, catalog_result(mode, "tools", "alpha", Some("next")));
+        let mut invalid = catalog_result(mode, "tools", "beta", None);
+        invalid["tools"] = serde_json::json!("not an array");
+        queue_catalog_result(&mut peer, 3, invalid);
+        let error = client.list_tools().expect_err("the admitted first page is not a complete catalog");
+        assert_eq!(error.code, McpErrorCode::InvalidRequest);
+        assert!(!client.is_initialized());
+        assert!(client.transport().is_closed());
+    }
+
+    #[test]
+    fn test_client_catalog_cancellation_during_continuation_returns_no_partial_result() {
+        use std::time::Duration;
+
+        let mode = TestClientProtocolMode::Modern2026;
+        let (mut client, mut peer) = catalog_fixture(mode);
+        let cancellation = client.cx.clone();
+        let handle = std::thread::spawn(move || {
+            let clock = Cx::for_testing();
+            let cx = Cx::for_testing_with_budget(clock.budget_for_timeout(Duration::from_secs(5)));
+            let JsonRpcMessage::Request(first) = peer.recv(&cx).unwrap() else {
+                panic!("first catalog request");
+            };
+            assert_eq!(first.id, Some(RequestId::Number(2)));
+            queue_catalog_result(&mut peer, 2, catalog_result(mode, "tools", "alpha", Some("next")));
+            let JsonRpcMessage::Request(second) = peer.recv(&cx).unwrap() else {
+                panic!("continuation catalog request");
+            };
+            assert_eq!(second.id, Some(RequestId::Number(3)));
+            assert_eq!(second.params.unwrap()["cursor"], "next");
+            cancellation.set_cancel_requested(true);
+            peer
+        });
+        let result = client.list_tools();
+        let _peer = handle.join().expect("bounded peer settles");
+        assert_eq!(result.unwrap_err().code, McpErrorCode::RequestCancelled);
+        assert!(client.transport().is_closed());
+    }
+
+    #[test]
+    fn test_client_catalog_limits_reject_invalid_configuration() {
+        for limits in [
+            TestClientPaginationLimits { max_pages: 0, ..TestClientPaginationLimits::default() },
+            TestClientPaginationLimits { max_pages: 1_025, ..TestClientPaginationLimits::default() },
+            TestClientPaginationLimits { max_items: 0, ..TestClientPaginationLimits::default() },
+            TestClientPaginationLimits { max_items: 100_001, ..TestClientPaginationLimits::default() },
+            TestClientPaginationLimits { max_serialized_bytes: 1, ..TestClientPaginationLimits::default() },
+            TestClientPaginationLimits { max_serialized_bytes: 64 * 1024 * 1024 + 1, ..TestClientPaginationLimits::default() },
+        ] {
+            let (transport, _peer) = create_memory_transport_pair();
+            let error = TestClient::new(transport, Cx::for_testing())
+                .with_pagination_limits(limits)
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidParams);
         }
     }
 
@@ -1842,7 +2807,7 @@ mod tests {
             )
             .unwrap();
 
-        let mut client = TestClient::new_modern(client_transport, Cx::for_testing());
+        let mut client = TestClient::new_modern(Cx::for_testing(), client_transport);
         let debug_before = format!("{client:?}");
         assert!(debug_before.contains("protocol_mode: Modern2026"));
         assert!(debug_before.contains("negotiated_mode: None"));

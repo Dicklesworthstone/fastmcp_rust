@@ -288,8 +288,33 @@ pub mod client {
     /// MCP Apps client APIs are available only with the Apps extension.
     #[cfg(all(feature = "apps", feature = "websocket-experimental"))]
     pub use crate::McpAppsWebSocketClientWirePolicy;
-    #[cfg(feature = "websocket-experimental")]
-    pub use crate::WebSocketResponse;
+    #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+    pub use crate::WebSocketTaskSubscriptionOwner;
+    pub use crate::{
+        AsyncStdioClient, AsyncStdioClientBuilder, AsyncStdioExtensionEvent,
+        AsyncStdioExtensionExecution, AsyncStdioRequestEvent, AsyncStdioRequestExecution,
+        AsyncStdioSubscriptionEvent, AsyncStdioSubscriptionExecution, BoundedListPage,
+        CachePartitionKey, CancellationRequested, Client, ClientBuilder, ClientHttpConnection,
+        ClientHttpConnectionError, ClientHttpNegotiation, ClientHttpNegotiationDecision,
+        ClientHttpNegotiationError, ClientHttpNegotiationState, ClientHttpResponse,
+        ClientProtocolPlan, ClientProtocolPlanError, ClientSession, CollectedCatalog,
+        CompletionContext, CompletionParams, CompletionReference, DEFAULT_FINAL_CACHE_CAPACITY,
+        DEFAULT_FINAL_CACHE_MAX_BYTES, ExecutionTerminalReason, ExecutionTerminalRecord,
+        ExecutionTerminalState, FinalCacheGeneration, FinalCacheInsert, FinalCacheKey,
+        FinalCacheLookup, FinalCacheMiss, FinalCacheResultSet, FinalCacheStats,
+        FinalCacheTtlDiagnostic, FinalResultCache, HttpClient, HttpClientError,
+        HttpSubscriptionListener, HttpSubscriptionRecoveryError, HttpSubscriptionRecoveryPolicy,
+        HttpSubscriptionWatch, HttpSubscriptionWatchEvent, ListPageLimits,
+        MAX_FINAL_CACHE_CAPACITY, MAX_FINAL_CACHE_MAX_BYTES, MAX_HTTP_EXECUTION_REQUEST_BYTES,
+        MAX_HTTP_IN_FLIGHT_EXECUTIONS, MAX_HTTP_RETAINED_EXECUTION_BYTES, MemoryClient,
+        MemoryClientBuilder, MemoryExtensionEvent, MemoryExtensionExecution, MemoryRequestEvent,
+        MemoryRequestExecution, MemorySubscriptionEvent, MemorySubscriptionExecution,
+        OpaquePagination, PaginationBounds, PendingRequestRecord, ProgressCallback, Request,
+        RequestExecution, RequestExecutor, RequestTimeoutPolicy, RequestTimeoutSource,
+        ReverseRequest, ReverseRequestCancellation, StdioRequestExecution, StdioRequestExecutor,
+        StdioSubscriptionEvent, SubscriptionFilter, SubscriptionListenCollector,
+        SubscriptionTimeoutPolicy,
+    };
     pub use crate::{
         BearerBindingError, BoundBearerCredential, ConfigError, ConfigLoader, HttpEndpointConfig,
         HttpEndpointConfigError, MAX_MODERN_HTTP_PROBE_BODY_BYTES, MODERN_MCP_ACCEPT,
@@ -304,32 +329,14 @@ pub mod client {
         ModernHttpSubscriptionTermination, ServerConfig, SseEndOfStream, SseLimits, SseParseError,
         claude_desktop_config_path, default_config_paths, validate_response_head,
     };
-    pub use crate::{
-        BoundedListPage, CachePartitionKey, CancellationRequested, Client, ClientBuilder,
-        ClientHttpConnection, ClientHttpConnectionError, ClientHttpNegotiation,
-        ClientHttpNegotiationDecision, ClientHttpNegotiationError, ClientHttpNegotiationState,
-        ClientHttpResponse, ClientProtocolPlan, ClientProtocolPlanError, ClientSession,
-        CollectedCatalog, CompletionContext, CompletionParams, CompletionReference,
-        DEFAULT_FINAL_CACHE_CAPACITY, DEFAULT_FINAL_CACHE_MAX_BYTES, ExecutionTerminalReason,
-        ExecutionTerminalRecord, ExecutionTerminalState, FinalCacheGeneration, FinalCacheInsert,
-        FinalCacheKey, FinalCacheLookup, FinalCacheMiss, FinalCacheResultSet, FinalCacheStats,
-        FinalCacheTtlDiagnostic, FinalResultCache, HttpClient, HttpClientError,
-        HttpSubscriptionListener, ListPageLimits, MAX_FINAL_CACHE_CAPACITY,
-        MAX_FINAL_CACHE_MAX_BYTES, MAX_HTTP_EXECUTION_REQUEST_BYTES, MAX_HTTP_IN_FLIGHT_EXECUTIONS,
-        MAX_HTTP_RETAINED_EXECUTION_BYTES, MemoryClient, MemoryClientBuilder, MemoryExtensionEvent,
-        MemoryExtensionExecution, MemoryRequestEvent, MemoryRequestExecution,
-        MemorySubscriptionEvent, MemorySubscriptionExecution, OpaquePagination, PaginationBounds,
-        PendingRequestRecord, ProgressCallback, Request, RequestExecution, RequestExecutor,
-        RequestTimeoutPolicy, RequestTimeoutSource, ReverseRequest, ReverseRequestCancellation,
-        StdioRequestExecution, StdioRequestExecutor, StdioSubscriptionEvent, SubscriptionFilter,
-        SubscriptionListenCollector, SubscriptionTimeoutPolicy,
-    };
     #[cfg(feature = "tasks")]
     pub use crate::{
-        FinalTask, FinalTaskDrivePolicy, FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
-        FinalTaskStatusNotification, FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch,
-        FinalTaskWatchEvent, FinalToolCallOutcome, FinalUpdateTaskResult,
-        StdioTaskSubscriptionEvent,
+        FinalTask, FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
+        FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses, FinalTaskStatusNotification,
+        FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
+        FinalTaskSubmissionState,
+        FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch, FinalTaskWatchEvent,
+        FinalToolCallOutcome, FinalUpdateTaskResult, StdioTaskSubscriptionEvent,
     };
     /// Exact-2024 client staging is present only with the legacy adapter.
     #[cfg(feature = "legacy-2024-11-05")]
@@ -356,6 +363,8 @@ pub mod client {
         StdioInterruptedRequest, StdioProcessExit, StdioRecovery, StdioRestartError,
         StdioRestartPolicy, StdioSubscriptionRecovery, SupervisedStdioClient,
     };
+    #[cfg(feature = "websocket-experimental")]
+    pub use crate::{WebSocketCatalogSubscriptionOwner, WebSocketResponse};
     #[cfg(feature = "apps")]
     pub use fastmcp_client::mcp_apps;
     pub use fastmcp_client::{http_auth, http_executor, mcp_config, sse};
@@ -512,15 +521,19 @@ pub mod server {
     #[cfg(feature = "tasks")]
     pub use fastmcp_server::{
         ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
-        FinalTaskAcceptedInput, FinalTaskAccessMetadata, FinalTaskExecutionBudget,
-        FinalTaskExecutionLimits, FinalTaskInitialWork, FinalTaskNotificationEmitter,
-        FinalTaskOperation, FinalTaskRetentionAuthority, FinalTaskRetentionDeadline,
-        FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSnapshot, FinalTaskStore,
+        FinalTaskAcceptedInput, FinalTaskAccessMetadata, FinalTaskApplicationControlAdmission,
+        FinalTaskRequestControlAdmission,
+        FinalTaskCreationAdmission,
+        FinalTaskExecutionBudget, FinalTaskExecutionLimits, FinalTaskInitialWork,
+        FinalTaskNotificationEmitter, FinalTaskOperation, FinalTaskRetirementAdmission,
+        FinalTaskRetentionAdmission,
+        FinalTaskRetentionAuthority, FinalTaskRetentionDeadline, FinalTaskRuntime,
+        FinalTaskRuntimeConfig, FinalTaskSnapshot, FinalTaskStore, FinalTaskStoreFuture,
         FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff, FinalTaskWorkDescriptor,
-        InMemoryFinalTaskStore, TaskAccessAction, TaskAccessAuthorizer, TaskExecutionAuthorizer,
-        TaskOperatorHandle, TaskRetentionAdministrator, TaskRetentionAuditPage,
-        TaskRetentionAuthorization, TaskRetentionPolicy, TaskRetentionReason, TaskRetentionReceipt,
-        TaskRetentionReclamation, TaskRetentionTarget,
+        FinalTaskWorkerAdmission, InMemoryFinalTaskStore, TaskAccessAction, TaskAccessAuthorizer,
+        TaskExecutionAuthorizer, TaskOperatorHandle, TaskRetentionAdministrator,
+        TaskRetentionAuditPage, TaskRetentionAuthorization, TaskRetentionPolicy,
+        TaskRetentionReason, TaskRetentionReceipt, TaskRetentionReclamation, TaskRetentionTarget,
     };
     /// WebSocket server listener and lifecycle APIs.
     #[cfg(feature = "websocket-experimental")]
@@ -945,7 +958,8 @@ pub mod transport {
 /// client wrappers and server lifecycle APIs.
 #[cfg(feature = "websocket-experimental")]
 pub use fastmcp_transport::websocket::{
-    AsyncWsClientTransport, AsyncWsServerTransport, WebSocketListener, WebSocketUpgradeAdmission,
+    AsyncWsClientTransport, AsyncWsServerTransport, WebSocketBearerToken, WebSocketListener,
+    WebSocketUpgradeAdmission,
 };
 pub use fastmcp_transport::{event_store, http, memory};
 
@@ -1021,11 +1035,14 @@ pub use fastmcp_server::{
 pub use fastmcp_server::{
     ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
     FinalTaskAcceptedInput, FinalTaskAcceptedInputClaim, FinalTaskAccessMetadata,
-    FinalTaskExecutionBudget, FinalTaskExecutionLimits, FinalTaskInitialWork,
-    FinalTaskInitialWorkClaim, FinalTaskNotificationEmitter, FinalTaskOperation,
-    FinalTaskRetentionAuthority, FinalTaskRetentionDeadline, FinalTaskRuntime,
-    FinalTaskRuntimeConfig, FinalTaskSnapshot, FinalTaskStore, FinalTaskSupervisorFuture,
-    FinalTaskSupervisorHandoff, FinalTaskWorkDescriptor, InMemoryFinalTaskStore, TaskAccessAction,
+    FinalTaskApplicationControlAdmission, FinalTaskRequestControlAdmission,
+    FinalTaskCreationAdmission, FinalTaskExecutionBudget, FinalTaskExecutionLimits,
+    FinalTaskInitialWork, FinalTaskInitialWorkClaim, FinalTaskNotificationEmitter,
+    FinalTaskOperation, FinalTaskRetirementAdmission, FinalTaskRetentionAdmission,
+    FinalTaskRetentionAuthority,
+    FinalTaskRetentionDeadline, FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSnapshot,
+    FinalTaskStore, FinalTaskStoreFuture, FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff,
+    FinalTaskWorkDescriptor, FinalTaskWorkerAdmission, InMemoryFinalTaskStore, TaskAccessAction,
     TaskAccessAuthorizer, TaskExecutionAuthorizer, TaskOperatorHandle, TaskRetentionAdministrator,
     TaskRetentionAuditPage, TaskRetentionAuthorization, TaskRetentionPolicy, TaskRetentionReason,
     TaskRetentionReceipt, TaskRetentionReclamation, TaskRetentionTarget,
@@ -1101,6 +1118,11 @@ pub use fastmcp_server::bidirectional::{
 };
 
 // Re-export server middleware modules (no Docket/Redis in FND-01 surface).
+#[cfg(feature = "enterprise-auth")]
+pub use fastmcp_server::auth::enterprise::{
+    EnterpriseAuthProvider, EnterpriseResourceConfiguration, EnterpriseResourceError,
+    EnterpriseResourcePolicy,
+};
 pub use fastmcp_server::caching::ResponseCachingMiddleware;
 pub use fastmcp_server::providers;
 pub use fastmcp_server::rate_limiting::{
@@ -1147,25 +1169,30 @@ pub use fastmcp_server::{caching, oauth, oidc, rate_limiting, transform};
 pub use fastmcp_server::ResourceSubscriptionMatcher;
 
 // Re-export client types
+#[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+pub use fastmcp_client::WebSocketTaskSubscriptionOwner;
 pub use fastmcp_client::{
-    BoundedListPage, CachePartitionKey, CancellationRequested, Client, ClientBuilder,
-    ClientHttpConnection, ClientHttpConnectionError, ClientHttpNegotiation,
-    ClientHttpNegotiationDecision, ClientHttpNegotiationError, ClientHttpNegotiationState,
-    ClientHttpResponse, ClientProtocolPlan, ClientProtocolPlanError, ClientSession,
-    CollectedCatalog, CompletionContext, CompletionParams, CompletionReference,
-    DEFAULT_FINAL_CACHE_CAPACITY, DEFAULT_FINAL_CACHE_MAX_BYTES, ExecutionTerminalReason,
-    ExecutionTerminalRecord, ExecutionTerminalState, FinalCacheGeneration, FinalCacheInsert,
-    FinalCacheKey, FinalCacheLookup, FinalCacheMiss, FinalCacheResultSet, FinalCacheStats,
-    FinalCacheTtlDiagnostic, FinalResultCache, HttpClient, HttpClientError,
-    HttpSubscriptionListener, ListPageLimits, MAX_FINAL_CACHE_CAPACITY, MAX_FINAL_CACHE_MAX_BYTES,
-    MAX_HTTP_EXECUTION_REQUEST_BYTES, MAX_HTTP_IN_FLIGHT_EXECUTIONS,
+    AsyncStdioClient, AsyncStdioClientBuilder, AsyncStdioExtensionEvent,
+    AsyncStdioExtensionExecution, AsyncStdioRequestEvent, AsyncStdioRequestExecution,
+    AsyncStdioSubscriptionEvent, AsyncStdioSubscriptionExecution, BoundedListPage,
+    CachePartitionKey, CancellationRequested, Client, ClientBuilder, ClientHttpConnection,
+    ClientHttpConnectionError, ClientHttpNegotiation, ClientHttpNegotiationDecision,
+    ClientHttpNegotiationError, ClientHttpNegotiationState, ClientHttpResponse, ClientProtocolPlan,
+    ClientProtocolPlanError, ClientSession, CollectedCatalog, CompletionContext, CompletionParams,
+    CompletionReference, DEFAULT_FINAL_CACHE_CAPACITY, DEFAULT_FINAL_CACHE_MAX_BYTES,
+    ExecutionTerminalReason, ExecutionTerminalRecord, ExecutionTerminalState, FinalCacheGeneration,
+    FinalCacheInsert, FinalCacheKey, FinalCacheLookup, FinalCacheMiss, FinalCacheResultSet,
+    FinalCacheStats, FinalCacheTtlDiagnostic, FinalResultCache, HttpClient, HttpClientError,
+    HttpSubscriptionListener, HttpSubscriptionRecoveryError, HttpSubscriptionRecoveryPolicy,
+    HttpSubscriptionWatch, HttpSubscriptionWatchEvent, ListPageLimits, MAX_FINAL_CACHE_CAPACITY,
+    MAX_FINAL_CACHE_MAX_BYTES, MAX_HTTP_EXECUTION_REQUEST_BYTES, MAX_HTTP_IN_FLIGHT_EXECUTIONS,
     MAX_HTTP_RETAINED_EXECUTION_BYTES, MemoryClient, MemoryClientBuilder, MemoryExtensionEvent,
     MemoryExtensionExecution, MemoryRequestEvent, MemoryRequestExecution, MemorySubscriptionEvent,
-    MemorySubscriptionExecution, OpaquePagination, PaginationBounds, PendingRequestRecord,
-    ProgressCallback, Request, RequestExecution, RequestExecutor, RequestTimeoutPolicy,
-    RequestTimeoutSource, ReverseRequest, ReverseRequestCancellation, StdioRequestExecution,
-    StdioRequestExecutor, StdioSubscriptionEvent, SubscriptionFilter, SubscriptionListenCollector,
-    SubscriptionTimeoutPolicy,
+    MemorySubscriptionExecution, MrtrResponderFuture, OpaquePagination, PaginationBounds,
+    PendingRequestRecord, ProgressCallback, Request, RequestExecution, RequestExecutor,
+    RequestTimeoutPolicy, RequestTimeoutSource, ReverseRequest, ReverseRequestCancellation,
+    StdioRequestExecution, StdioRequestExecutor, StdioSubscriptionEvent, SubscriptionFilter,
+    SubscriptionListenCollector, SubscriptionTimeoutPolicy,
 };
 pub use fastmcp_client::{ResourceSubscriptionRelations, SubscriptionListenRequest};
 #[cfg(unix)]
@@ -1174,13 +1201,16 @@ pub use fastmcp_client::{
     StdioRestartPolicy, StdioSubscriptionRecovery, SupervisedStdioClient,
 };
 #[cfg(feature = "websocket-experimental")]
-pub use fastmcp_client::{WebSocketClient, WebSocketResponse};
+pub use fastmcp_client::{WebSocketCatalogSubscriptionOwner, WebSocketClient, WebSocketResponse};
 
 #[cfg(feature = "tasks")]
 pub use fastmcp_client::FinalTaskStreamWatch;
 #[cfg(feature = "tasks")]
 pub use fastmcp_client::{
-    FinalTask, FinalTaskDrivePolicy, FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
+    FinalTask, FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
+    FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
+    FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
+    FinalTaskSubmissionState,
     FinalTaskStatusNotification, FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch,
     FinalTaskWatchEvent, FinalToolCallOutcome, FinalUpdateTaskResult, StdioTaskSubscriptionEvent,
 };
@@ -1288,8 +1318,11 @@ pub mod auto {
         ClientHttpNegotiationDecision, ClientHttpNegotiationError, ClientHttpNegotiationState,
         ClientHttpResponse, ClientProtocolPlan, ClientProtocolPlanError, ClientSession,
         CollectedCatalog, CompletionContext, CompletionParams, CompletionReference, HttpClient,
-        HttpClientError, HttpSubscriptionListener, MAX_HTTP_EXECUTION_REQUEST_BYTES,
+        HttpClientError, HttpSubscriptionListener, HttpSubscriptionRecoveryError,
+        HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatch, HttpSubscriptionWatchEvent,
+        MAX_HTTP_EXECUTION_REQUEST_BYTES,
         MAX_HTTP_IN_FLIGHT_EXECUTIONS, MAX_HTTP_RETAINED_EXECUTION_BYTES, MrtrInputResponses,
+        MrtrResponderFuture,
         Request, RequestExecution, RequestExecutor, ReverseRequest, ReverseRequestCancellation,
         ReverseRequestHandlers, StdioRequestExecution, StdioRequestExecutor,
         StdioSubscriptionEvent, SubscriptionFilter, SubscriptionListenCollector,
@@ -1307,7 +1340,8 @@ pub mod auto {
     pub use fastmcp_protocol::schema::FINAL_JSON_SCHEMA_DIALECT;
     pub use fastmcp_protocol::{
         AdmittedSchema, ClientCapabilities, ClientInfo, CoreResult, FinalCallToolResult,
-        FinalCoreResultType, FinalGetPromptResult, FinalReadResourceResult, JsonRpcRequest,
+        FinalCoreResult, FinalCoreResultType, FinalGetPromptResult, FinalReadResourceResult,
+        JsonRpcRequest,
         JsonRpcResponse, RequestId, ReversibleResourceTemplate, SchemaAdmissionError,
         TemplateValue, TemplateValues, UriTemplate, UriTemplateError, UriTemplateExpansionLimits,
         ValidationError, ValidationResult, admit_final_schema, validate_final_core_result,
@@ -1321,7 +1355,8 @@ pub mod auto {
     pub use fastmcp_client::McpAppsServerTaskPolicy;
     #[cfg(feature = "tasks")]
     pub use fastmcp_client::{
-        FinalTask, FinalTaskDrivePolicy, FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
+        FinalTask, FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
+        FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
         FinalTaskStatusNotification, FinalTaskWaitOutcome, FinalTaskWaitPolicy,
         FinalToolCallOutcome, FinalUpdateTaskResult,
     };
@@ -1872,6 +1907,38 @@ pub mod auto {
                 .await
         }
 
+        /// Sends an admitted extension request with its request-owned server events.
+        ///
+        /// Only notifications admitted by the frozen descriptor and exact request
+        /// ID reach the callback, before the final result. Delivery is bounded and
+        /// does not extend the idle deadline. Cancellation or callback rejection
+        /// retires this request while preserving unrelated work on the connection.
+        pub async fn request_final_extension_with_notifications(
+            &mut self,
+            cx: &Cx,
+            cancellation: &fastmcp_core::McpRequestCancellation,
+            extension_id: &fastmcp_protocol::ExtensionId,
+            method: &str,
+            parameters: JsonValue,
+            on_notification: &mut (
+                     dyn FnMut(fastmcp_protocol::JsonRpcRequest) -> McpResult<()> + Send
+                 ),
+        ) -> McpResult<JsonValue>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .request_final_extension_with_notifications(
+                    cx,
+                    cancellation,
+                    extension_id,
+                    method,
+                    parameters,
+                    on_notification,
+                )
+                .await
+        }
+
         /// Publishes one configured extension notification with fresh settings proof.
         /// Auto sessions selected to exact 2024 reject before writing a frame.
         /// This does not allocate a request ID or wait for a response.
@@ -1887,6 +1954,116 @@ pub mod auto {
         {
             self.inner
                 .notify_final_extension(cx, extension_id, method, parameters)
+                .await
+        }
+
+
+        /// Calls a modern tool with an asynchronous, operation-local input responder.
+        ///
+        /// The future runs on the supplied context and is dropped on cancellation
+        /// or deadline expiry. Exact-2024 sessions reject before any frame is sent.
+        /// The complete typed result retains its metadata and unknown members.
+        pub async fn call_tool_with_async_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: JsonValue,
+            respond: F,
+        ) -> McpResult<fastmcp_protocol::FinalCoreResult>
+        where
+            F: for<'cx> FnMut(
+                &'cx Cx,
+                &'cx crate::InputRequiredResult,
+            ) -> fastmcp_client::MrtrResponderFuture<'cx>,
+            IO: Send + 'static,
+        {
+            self.inner
+                .call_tool_with_async_mrtr_retry(
+                    cx, cancellation, deadline, name, arguments, respond,
+                )
+                .await
+        }
+
+        /// Reads a modern resource with a caller-owned asynchronous responder.
+        ///
+        /// Capability admission precedes application work; the original URI,
+        /// cancellation token, and absolute deadline apply to every round.
+        /// Metadata and unknown result members remain available to the caller.
+        pub async fn read_resource_with_async_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            deadline: std::time::Instant,
+            uri: &str,
+            respond: F,
+        ) -> McpResult<fastmcp_protocol::FinalCoreResult>
+        where
+            F: for<'cx> FnMut(
+                &'cx Cx,
+                &'cx crate::InputRequiredResult,
+            ) -> fastmcp_client::MrtrResponderFuture<'cx>,
+            IO: Send + 'static,
+        {
+            self.inner
+                .read_resource_with_async_mrtr_retry(cx, cancellation, deadline, uri, respond)
+                .await
+        }
+
+        /// Gets a modern prompt with a caller-owned asynchronous responder.
+        ///
+        /// Invalid or late answers cannot publish a continuation, and a failed
+        /// transport request is never automatically retried. The complete
+        /// typed result preserves metadata and unknown members.
+        pub async fn get_prompt_with_async_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: std::collections::HashMap<String, String>,
+            respond: F,
+        ) -> McpResult<fastmcp_protocol::FinalCoreResult>
+        where
+            F: for<'cx> FnMut(
+                &'cx Cx,
+                &'cx crate::InputRequiredResult,
+            ) -> fastmcp_client::MrtrResponderFuture<'cx>,
+            IO: Send + 'static,
+        {
+            self.inner
+                .get_prompt_with_async_mrtr_retry(
+                    cx, cancellation, deadline, name, arguments, respond,
+                )
+                .await
+        }
+
+        /// Calls a Tasks-capable tool with an asynchronous input responder.
+        ///
+        /// A Task receipt already admitted by the native receiver remains
+        /// available even if cancellation arrives in the same receive poll.
+        #[cfg(feature = "tasks")]
+        pub async fn call_tool_outcome_with_async_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: JsonValue,
+            respond: F,
+        ) -> McpResult<crate::FinalToolCallOutcome>
+        where
+            F: for<'cx> FnMut(
+                &'cx Cx,
+                &'cx crate::InputRequiredResult,
+            ) -> fastmcp_client::MrtrResponderFuture<'cx>,
+            IO: Send + 'static,
+        {
+            self.inner
+                .call_tool_final_outcome_with_async_mrtr_retry(
+                    cx, cancellation, deadline, name, arguments, respond,
+                )
                 .await
         }
 
@@ -1972,6 +2149,63 @@ pub mod auto {
                     "Auto WebSocket MRTR tools/call received a non-terminal result",
                 )),
             }
+        }
+
+        /// Calls a Tasks-capable tool through an Auto-selected modern session,
+        /// answering bounded input-required rounds with installed handlers.
+        ///
+        /// Exact-2024 sessions reject before allocating a request or writing a
+        /// frame. The original capabilities, deadline, and cancellation token
+        /// apply to every round. An admitted Task receipt is returned without
+        /// polling it, including when cancellation arrives in the same poll.
+        #[cfg(feature = "tasks")]
+        pub async fn call_tool_outcome_with_handlers(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            name: &str,
+            arguments: JsonValue,
+        ) -> McpResult<crate::FinalToolCallOutcome>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .call_tool_final_outcome_with_handlers(cx, cancellation, name, arguments)
+                .await
+        }
+
+        /// Calls a Tasks-capable tool through an Auto-selected modern session,
+        /// answering bounded input-required rounds with a local responder.
+        ///
+        /// Exact-2024 sessions reject before allocating a request or writing a
+        /// frame. The deadline can tighten the configured timeout, and the
+        /// original capabilities are checked before invoking the responder.
+        /// The result retains the distinct Complete, Task, and InputRequired
+        /// variants; uncertain sends are never replayed.
+        #[cfg(feature = "tasks")]
+        pub async fn call_tool_outcome_with_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: JsonValue,
+            respond: F,
+        ) -> McpResult<crate::FinalToolCallOutcome>
+        where
+            F: FnMut(&crate::InputRequiredResult) -> McpResult<fastmcp_client::MrtrInputResponses>,
+            IO: Send + 'static,
+        {
+            self.inner
+                .call_tool_final_outcome_with_mrtr_retry(
+                    cx,
+                    cancellation,
+                    deadline,
+                    name,
+                    arguments,
+                    respond,
+                )
+                .await
         }
 
         /// Drains exact final progress notifications received by modern requests.
@@ -2430,6 +2664,30 @@ pub mod auto {
         {
             Self {
                 inner: self.inner.on_shutdown(hook),
+            }
+        }
+
+        /// Registers asynchronous startup owned by the native serving context.
+        #[must_use]
+        pub fn on_startup_async<F, Fut>(self, hook: F) -> Self
+        where
+            F: FnOnce(crate::Cx) -> Fut + Send + 'static,
+            Fut: std::future::Future<Output = crate::McpResult<()>> + Send + 'static,
+        {
+            Self {
+                inner: self.inner.on_startup_async(hook),
+            }
+        }
+
+        /// Registers asynchronous cleanup after native request and Task settlement.
+        #[must_use]
+        pub fn on_shutdown_async<F, Fut>(self, hook: F) -> Self
+        where
+            F: FnOnce(crate::Cx) -> Fut + Send + 'static,
+            Fut: std::future::Future<Output = crate::McpResult<()>> + Send + 'static,
+        {
+            Self {
+                inner: self.inner.on_shutdown_async(hook),
             }
         }
 
@@ -3271,20 +3529,25 @@ pub mod modern {
     };
     pub use fastmcp_client::sse::SseLimits;
     pub use fastmcp_client::{
-        BoundedListPage, CachePartitionKey, CompletionContext, CompletionParams,
-        CompletionReference, DEFAULT_FINAL_CACHE_CAPACITY, DEFAULT_FINAL_CACHE_MAX_BYTES,
-        ExecutionTerminalReason, ExecutionTerminalRecord, ExecutionTerminalState,
-        FinalCacheGeneration, FinalCacheInsert, FinalCacheKey, FinalCacheLookup, FinalCacheMiss,
-        FinalCacheResultSet, FinalCacheStats, FinalCacheTtlDiagnostic, FinalResultCache,
-        HttpClientError, HttpSubscriptionListener, ListPageLimits, MAX_FINAL_CACHE_CAPACITY,
+        AsyncStdioClient, AsyncStdioClientBuilder, AsyncStdioExtensionEvent,
+        AsyncStdioExtensionExecution, AsyncStdioRequestEvent, AsyncStdioRequestExecution,
+        AsyncStdioSubscriptionEvent, AsyncStdioSubscriptionExecution, BoundedListPage,
+        CachePartitionKey, CompletionContext, CompletionParams, CompletionReference,
+        DEFAULT_FINAL_CACHE_CAPACITY, DEFAULT_FINAL_CACHE_MAX_BYTES, ExecutionTerminalReason,
+        ExecutionTerminalRecord, ExecutionTerminalState, FinalCacheGeneration, FinalCacheInsert,
+        FinalCacheKey, FinalCacheLookup, FinalCacheMiss, FinalCacheResultSet, FinalCacheStats,
+        FinalCacheTtlDiagnostic, FinalResultCache, HttpClientError, HttpSubscriptionListener,
+        HttpSubscriptionRecoveryError, HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatch,
+        HttpSubscriptionWatchEvent, ListPageLimits, MAX_FINAL_CACHE_CAPACITY,
         MAX_FINAL_CACHE_MAX_BYTES, MAX_HTTP_EXECUTION_REQUEST_BYTES, MAX_HTTP_IN_FLIGHT_EXECUTIONS,
         MAX_HTTP_RETAINED_EXECUTION_BYTES, MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_INPUT_RESPONSES,
         MAX_MRTR_TOTAL_INPUT_RESPONSES, MemoryClient, MemoryClientBuilder, MemoryExtensionEvent,
         MemoryExtensionExecution, MemoryRequestEvent, MemoryRequestExecution,
-        MemorySubscriptionEvent, MemorySubscriptionExecution, MrtrInputResponses, OpaquePagination,
-        PaginationBounds, PendingRequestRecord, ProgressCallback, RequestTimeoutPolicy,
-        RequestTimeoutSource, ReverseRequestHandlers, StdioSubscriptionEvent, SubscriptionFilter,
-        SubscriptionListenCollector, SubscriptionTimeoutPolicy,
+        MemorySubscriptionEvent, MemorySubscriptionExecution, MrtrInputResponses,
+        MrtrResponderFuture, OpaquePagination, PaginationBounds, PendingRequestRecord,
+        ProgressCallback, RequestTimeoutPolicy, RequestTimeoutSource, ReverseRequestHandlers,
+        StdioSubscriptionEvent, SubscriptionFilter, SubscriptionListenCollector,
+        SubscriptionTimeoutPolicy,
     };
     #[cfg(unix)]
     pub use fastmcp_client::{
@@ -3513,7 +3776,10 @@ pub mod modern {
     pub use fastmcp_client::FinalTaskStreamWatch;
     #[cfg(feature = "tasks")]
     pub use fastmcp_client::{
-        FinalTask, FinalTaskDrivePolicy, FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
+        FinalTask, FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
+        FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
+        FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
+        FinalTaskSubmissionState,
         FinalTaskStatusNotification, FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch,
         FinalTaskWatchEvent, FinalToolCallOutcome, FinalUpdateTaskResult,
     };
@@ -3544,15 +3810,19 @@ pub mod modern {
     #[cfg(feature = "tasks")]
     pub use fastmcp_server::{
         ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
-        FinalTaskAcceptedInput, FinalTaskAccessMetadata, FinalTaskExecutionBudget,
-        FinalTaskExecutionLimits, FinalTaskInitialWork, FinalTaskNotificationEmitter,
-        FinalTaskOperation, FinalTaskRetentionAuthority, FinalTaskRetentionDeadline,
-        FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSnapshot, FinalTaskStore,
+        FinalTaskAcceptedInput, FinalTaskAccessMetadata, FinalTaskApplicationControlAdmission,
+        FinalTaskRequestControlAdmission,
+        FinalTaskCreationAdmission,
+        FinalTaskExecutionBudget, FinalTaskExecutionLimits, FinalTaskInitialWork,
+        FinalTaskNotificationEmitter, FinalTaskOperation, FinalTaskRetirementAdmission,
+        FinalTaskRetentionAdmission,
+        FinalTaskRetentionAuthority, FinalTaskRetentionDeadline, FinalTaskRuntime,
+        FinalTaskRuntimeConfig, FinalTaskSnapshot, FinalTaskStore, FinalTaskStoreFuture,
         FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff, FinalTaskWorkDescriptor,
-        InMemoryFinalTaskStore, TaskAccessAction, TaskAccessAuthorizer, TaskExecutionAuthorizer,
-        TaskOperatorHandle, TaskRetentionAdministrator, TaskRetentionAuditPage,
-        TaskRetentionAuthorization, TaskRetentionPolicy, TaskRetentionReason, TaskRetentionReceipt,
-        TaskRetentionReclamation, TaskRetentionTarget,
+        FinalTaskWorkerAdmission, InMemoryFinalTaskStore, TaskAccessAction, TaskAccessAuthorizer,
+        TaskExecutionAuthorizer, TaskOperatorHandle, TaskRetentionAdministrator,
+        TaskRetentionAuditPage, TaskRetentionAuthorization, TaskRetentionPolicy,
+        TaskRetentionReason, TaskRetentionReceipt, TaskRetentionReclamation, TaskRetentionTarget,
     };
 
     #[cfg(all(feature = "apps", feature = "tasks"))]
@@ -3821,6 +4091,44 @@ pub mod modern {
             .await
         }
 
+        /// Connects a typed extension gateway using a shared managed OAuth login.
+        ///
+        /// The upstream endpoint comes from the login's exact HTTPS resource.
+        /// This builder supplies the upstream identity, TLS and transport policy;
+        /// the managed session acquires and renews its own credentials. Initial
+        /// discovery seals the contract's effective settings, and every forwarded
+        /// operation negotiates them again under its current grant.
+        ///
+        /// Install the returned handle with a `typed_http_proxy_*` route. Requests,
+        /// request-owned notifications and standalone client notifications retain
+        /// independent cancellation lifetimes and bounded admission. The timeout
+        /// covers acquisition, discovery, callbacks and response I/O for each
+        /// operation. A failed operation is never replayed automatically.
+        #[cfg(all(feature = "extension-authoring", feature = "proxy"))]
+        pub async fn connect_managed_extension_http_upstream_with_cx<ClientSettings>(
+            self,
+            cx: &Cx,
+            session: fastmcp_client::http_auth::managed::ManagedOAuthSession,
+            registration: extensions::authoring::ExtensionRegistration,
+            client_settings: &ClientSettings,
+            operation_timeout: std::time::Duration,
+        ) -> McpResult<extensions::authoring::ExtensionHttpUpstream>
+        where
+            ClientSettings: serde::Serialize + Sync + ?Sized,
+        {
+            let plan = modern_http_plan(session.resource().clone()).map_err(|_| {
+                McpError::invalid_params("invalid managed HTTP extension upstream endpoint")
+            })?;
+            Box::pin(registration.connect_managed_http_upstream(
+                cx,
+                session,
+                self.inner.protocol_plan(plan),
+                client_settings,
+                operation_timeout,
+            ))
+            .await
+        }
+
         /// Connects a complete authored contract to a native Unix stdio child.
         ///
         /// Discovery and independent extension settings negotiation finish on
@@ -3855,9 +4163,10 @@ pub mod modern {
         ///
         /// The caller supplies the upgraded transport and owns its TLS policy.
         /// Discovery independently negotiates the complete declaration before
-        /// returning the shared upstream handle. Install it with the typed
-        /// WebSocket proxy request or client-notification routes; request-owned
-        /// server notifications are not supported by this adapter.
+        /// returning the shared upstream handle. Install it with a typed
+        /// WebSocket proxy request, notification-aware request, or
+        /// client-notification route. Notification-aware routes validate each
+        /// server event and rebuild its downstream request correlation.
         #[cfg(all(
             feature = "extension-authoring",
             feature = "proxy",
@@ -4148,6 +4457,29 @@ pub mod modern {
             IO: Send + 'static,
         {
             self.inner.request_with_raw_result(cx, method, params).await
+        }
+
+        /// Sends one typed modern core request under caller-owned cancellation.
+        ///
+        /// Returns `input_required` for manual review without invoking installed
+        /// reverse handlers or issuing a continuation automatically. Keep this
+        /// connection open and submit explicit `inputResponses` and
+        /// `requestState` through the same client; the native server cancels
+        /// retained input state when its original connection closes.
+        /// Continuations bypass the result cache and are never replayed.
+        pub async fn request_final_core_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            method: &str,
+            parameters: JsonValue,
+        ) -> McpResult<FinalCoreResult>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .request_final_core_with_cancellation(cx, cancellation, method, parameters)
+                .await
         }
 
         /// Completes a prompt or resource-template argument through the
@@ -4915,6 +5247,63 @@ pub mod modern {
                 .await
         }
 
+        /// Calls a Tasks-capable tool and answers bounded input-required rounds
+        /// through the installed modern handlers.
+        ///
+        /// The complete operation retains its original capabilities, deadline,
+        /// and cancellation token. Without installed handlers, input-required
+        /// is returned intact. An admitted Task receipt survives simultaneous
+        /// cancellation; the caller owns its subsequent observation or cancellation.
+        #[cfg(feature = "tasks")]
+        pub async fn call_tool_outcome_with_handlers(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            name: &str,
+            arguments: JsonValue,
+        ) -> McpResult<FinalToolCallOutcome>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .call_tool_final_outcome_with_handlers(cx, cancellation, name, arguments)
+                .await
+        }
+
+        /// Calls a Tasks-capable tool and answers bounded input-required rounds
+        /// through an operation-local responder.
+        ///
+        /// The absolute deadline can tighten the configured timeout. Every
+        /// input batch is admitted against the original capabilities before
+        /// the responder runs. Complete and Task results retain their exact
+        /// wire fields; this method neither polls a created Task nor replays
+        /// an uncertain tool call.
+        #[cfg(feature = "tasks")]
+        pub async fn call_tool_outcome_with_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: JsonValue,
+            respond: F,
+        ) -> McpResult<FinalToolCallOutcome>
+        where
+            F: FnMut(&crate::InputRequiredResult) -> McpResult<MrtrInputResponses>,
+            IO: Send + 'static,
+        {
+            self.inner
+                .call_tool_final_outcome_with_mrtr_retry(
+                    cx,
+                    cancellation,
+                    deadline,
+                    name,
+                    arguments,
+                    respond,
+                )
+                .await
+        }
+
         /// Calls one Tasks-capable tool while stamping the caller's progress token.
         #[cfg(feature = "tasks")]
         pub async fn call_tool_outcome_with_progress_marker(
@@ -5141,6 +5530,38 @@ pub mod modern {
                 .await
         }
 
+        /// Sends an admitted extension request with its request-owned server events.
+        ///
+        /// Only notifications admitted by the frozen descriptor and exact request
+        /// ID reach the callback, before the final result. Delivery is bounded and
+        /// does not extend the idle deadline. Cancellation or callback rejection
+        /// retires this request while preserving unrelated work on the connection.
+        pub async fn request_final_extension_with_notifications(
+            &mut self,
+            cx: &Cx,
+            cancellation: &fastmcp_core::McpRequestCancellation,
+            extension_id: &fastmcp_protocol::ExtensionId,
+            method: &str,
+            parameters: JsonValue,
+            on_notification: &mut (
+                     dyn FnMut(fastmcp_protocol::JsonRpcRequest) -> McpResult<()> + Send
+                 ),
+        ) -> McpResult<JsonValue>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .request_final_extension_with_notifications(
+                    cx,
+                    cancellation,
+                    extension_id,
+                    method,
+                    parameters,
+                    on_notification,
+                )
+                .await
+        }
+
         /// Publishes one configured extension notification with fresh settings proof.
         /// This uses the caller's runtime and does not allocate a request ID or
         /// wait for a response. An interrupted frame is never replayed.
@@ -5156,6 +5577,118 @@ pub mod modern {
         {
             self.inner
                 .notify_final_extension(cx, extension_id, method, parameters)
+                .await
+        }
+
+
+        /// Calls a tool with an asynchronous, operation-local input responder.
+        ///
+        /// The responder borrows this round's input and the original caller
+        /// context. Cancellation or deadline expiry drops its pending future
+        /// before another continuation can be sent. The complete typed result
+        /// retains its metadata and unknown members.
+        pub async fn call_tool_with_async_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: JsonValue,
+            respond: F,
+        ) -> McpResult<FinalCoreResult>
+        where
+            F: for<'cx> FnMut(
+                &'cx Cx,
+                &'cx InputRequiredResult,
+            ) -> MrtrResponderFuture<'cx>,
+            IO: Send + 'static,
+        {
+            self.inner
+                .call_tool_with_async_mrtr_retry(
+                    cx, cancellation, deadline, name, arguments, respond,
+                )
+                .await
+        }
+
+        /// Reads a resource with a caller-owned asynchronous responder.
+        ///
+        /// Complete input admission precedes application work; the original
+        /// URI, cancellation token, and absolute deadline cover every round.
+        /// Metadata and unknown result members remain available to the caller.
+        pub async fn read_resource_with_async_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            deadline: std::time::Instant,
+            uri: &str,
+            respond: F,
+        ) -> McpResult<FinalCoreResult>
+        where
+            F: for<'cx> FnMut(
+                &'cx Cx,
+                &'cx InputRequiredResult,
+            ) -> MrtrResponderFuture<'cx>,
+            IO: Send + 'static,
+        {
+            self.inner
+                .read_resource_with_async_mrtr_retry(cx, cancellation, deadline, uri, respond)
+                .await
+        }
+
+        /// Gets a prompt with a caller-owned asynchronous responder.
+        ///
+        /// Invalid or late answers cannot publish a continuation, and a failed
+        /// transport request is never automatically retried. The complete
+        /// typed result preserves metadata and unknown members.
+        pub async fn get_prompt_with_async_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: std::collections::HashMap<String, String>,
+            respond: F,
+        ) -> McpResult<FinalCoreResult>
+        where
+            F: for<'cx> FnMut(
+                &'cx Cx,
+                &'cx InputRequiredResult,
+            ) -> MrtrResponderFuture<'cx>,
+            IO: Send + 'static,
+        {
+            self.inner
+                .get_prompt_with_async_mrtr_retry(
+                    cx, cancellation, deadline, name, arguments, respond,
+                )
+                .await
+        }
+
+        /// Calls a Tasks-capable tool with an asynchronous input responder.
+        ///
+        /// Complete, Task, and input-required outcomes retain their distinct
+        /// types. A Task receipt already admitted by the receiver survives
+        /// cancellation in the same receive poll.
+        #[cfg(feature = "tasks")]
+        pub async fn call_tool_outcome_with_async_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: JsonValue,
+            respond: F,
+        ) -> McpResult<FinalToolCallOutcome>
+        where
+            F: for<'cx> FnMut(
+                &'cx Cx,
+                &'cx InputRequiredResult,
+            ) -> MrtrResponderFuture<'cx>,
+            IO: Send + 'static,
+        {
+            self.inner
+                .call_tool_final_outcome_with_async_mrtr_retry(
+                    cx, cancellation, deadline, name, arguments, respond,
+                )
                 .await
         }
 
@@ -5283,6 +5816,40 @@ pub mod modern {
         {
             self.inner
                 .open_final_task_subscription_listener(cx, notifications)
+                .await
+        }
+
+        /// Opens one Tasks listener with request-local identity and capabilities.
+        /// Dropping the returned owner retires only this listener when native
+        /// ingress next runs; other requests and catalog listeners stay live.
+        #[cfg(feature = "tasks")]
+        pub async fn open_owned_final_task_subscription_listener(
+            &mut self,
+            cx: &Cx,
+            notifications: SubscriptionFilter,
+            metadata: fastmcp_protocol::FinalRequestMeta,
+        ) -> McpResult<crate::WebSocketTaskSubscriptionOwner>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .open_owned_final_task_subscription_listener(cx, notifications, metadata)
+                .await
+        }
+
+        /// Drives one bounded Tasks receive turn, returning `None` when an
+        /// idle listener yields so its connection can serve another request.
+        #[cfg(feature = "tasks")]
+        pub async fn poll_final_task_subscription_event(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+        ) -> McpResult<Option<StdioTaskSubscriptionEvent>>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .poll_final_task_subscription_event(cx, cancellation)
                 .await
         }
 
@@ -5955,6 +6522,90 @@ pub mod modern {
                 "prompts/get",
                 self.inner
                     .get_prompt_with_cx(cx, cancellation, name, arguments)
+                    .await?,
+            )
+        }
+
+        /// Calls a tool over native stdio with an asynchronous operation-local responder.
+        ///
+        /// The responder may borrow the caller and input result across awaits.
+        /// Advertise its capabilities before connecting. Deferred initialization,
+        /// every continuation, and responder work share one cancellation domain
+        /// and the earlier of the supplied and configured absolute deadlines.
+        /// Installed handlers are not invoked; the full final envelope is retained.
+        #[cfg(unix)]
+        pub async fn call_tool_with_async_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: JsonValue,
+            respond: F,
+        ) -> McpResult<FinalCoreResult>
+        where
+            F: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+        {
+            final_stdio_mrtr_result(
+                "tools/call",
+                self.inner
+                    .call_tool_with_async_mrtr_retry_with_cx(
+                        cx, cancellation, deadline, name, arguments, respond,
+                    )
+                    .await?,
+            )
+        }
+
+        /// Reads a resource with an asynchronous operation-local responder.
+        ///
+        /// Shares the caller, cancellation, and deadline contract of
+        /// [Self::call_tool_with_async_mrtr_retry]. Continuations remain uncached.
+        #[cfg(unix)]
+        pub async fn read_resource_with_async_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            deadline: std::time::Instant,
+            uri: &str,
+            respond: F,
+        ) -> McpResult<FinalCoreResult>
+        where
+            F: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+        {
+            final_stdio_mrtr_result(
+                "resources/read",
+                self.inner
+                    .read_resource_with_async_mrtr_retry_with_cx(
+                        cx, cancellation, deadline, uri, respond,
+                    )
+                    .await?,
+            )
+        }
+
+        /// Gets a prompt with an asynchronous operation-local responder.
+        ///
+        /// Shares the caller, cancellation, and deadline contract of
+        /// [Self::call_tool_with_async_mrtr_retry] and retains final metadata
+        /// and unknown members.
+        #[cfg(unix)]
+        pub async fn get_prompt_with_async_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: std::collections::HashMap<String, String>,
+            respond: F,
+        ) -> McpResult<FinalCoreResult>
+        where
+            F: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+        {
+            final_stdio_mrtr_result(
+                "prompts/get",
+                self.inner
+                    .get_prompt_with_async_mrtr_retry_with_cx(
+                        cx, cancellation, deadline, name, arguments, respond,
+                    )
                     .await?,
             )
         }
@@ -6761,6 +7412,96 @@ pub mod modern {
                 .await
         }
 
+        /// Calls a Tasks-capable tool and answers input-required rounds with
+        /// the installed modern handlers on the caller's Unix runtime.
+        ///
+        /// The original cancellation domain and absolute timeout cover discovery,
+        /// requests, and callbacks. Without installed handlers, input-required
+        /// remains a distinct outcome. An admitted Task receipt keeps its Task ID
+        /// even when cancellation becomes visible in the same receive poll.
+        /// This operation does not poll or cancel the returned Task.
+        #[cfg(all(unix, feature = "tasks"))]
+        pub async fn call_tool_outcome_with_handlers(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            name: &str,
+            arguments: JsonValue,
+        ) -> McpResult<FinalToolCallOutcome> {
+            self.inner
+                .call_tool_final_outcome_with_handlers_with_cx(
+                    cx,
+                    cancellation,
+                    name,
+                    arguments,
+                )
+                .await
+        }
+
+        /// Calls a Tasks-capable tool with an operation-local input responder.
+        ///
+        /// The earlier of `deadline` and the configured absolute timeout applies
+        /// to every round. Input batches are admitted before callbacks run, and
+        /// their response keys must match exactly. Each continuation retains the
+        /// original arguments, metadata, and Tasks capability advertisement.
+        /// Complete, Task, and unhandled input-required outcomes stay distinct.
+        #[cfg(all(unix, feature = "tasks"))]
+        pub async fn call_tool_outcome_with_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: JsonValue,
+            respond: F,
+        ) -> McpResult<FinalToolCallOutcome>
+        where
+            F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+        {
+            self.inner
+                .call_tool_final_outcome_with_mrtr_retry_with_cx(
+                    cx,
+                    cancellation,
+                    deadline,
+                    name,
+                    arguments,
+                    respond,
+                )
+                .await
+        }
+
+        /// Calls a Tasks-capable tool with a caller-owned asynchronous responder.
+        ///
+        /// The callback may borrow this round's input batch and caller context.
+        /// Cancellation, deadline expiry, or dropping the operation drops a
+        /// pending responder before it can publish another continuation. An
+        /// already-admitted Task receipt remains available to the caller.
+        /// The operation never starts automatic Task polling or transport replay.
+        #[cfg(all(unix, feature = "tasks"))]
+        pub async fn call_tool_outcome_with_async_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: JsonValue,
+            respond: F,
+        ) -> McpResult<FinalToolCallOutcome>
+        where
+            F: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+        {
+            self.inner
+                .call_tool_final_outcome_with_async_mrtr_retry_with_cx(
+                    cx,
+                    cancellation,
+                    deadline,
+                    name,
+                    arguments,
+                    respond,
+                )
+                .await
+        }
+
         /// Reads one task while yielding between bounded stdio receive turns.
         #[cfg(all(unix, feature = "tasks"))]
         pub async fn get_task_with_cx(
@@ -7304,6 +8045,23 @@ pub mod modern {
             handle.wait(cx, &mut self.inner, cancellation, policy).await
         }
 
+        /// Observes an existing Task across transient native HTTP connection failures.
+        /// Each retry uses one of the original wait policy's polls; cancellation,
+        /// deadline and Task retention remain in force throughout backoff.
+        #[cfg(feature = "tasks")]
+        pub async fn wait_final_task_with_recovery(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            handle: &mut FinalTaskHandle,
+            policy: FinalTaskWaitPolicy,
+            maximum_retries: u8,
+        ) -> Result<FinalTaskWaitOutcome, HttpClientError> {
+            handle
+                .wait_with_http_recovery(cx, &mut self.inner, cancellation, policy, maximum_retries)
+                .await
+        }
+
         /// Drives an existing Task through this client's installed input
         /// callbacks and authoritative reads. Keep the same driver across calls
         /// to retain acknowledged keys and interrupted-input custody.
@@ -7386,6 +8144,106 @@ pub mod modern {
                 .call_tool_final_outcome(cx, request_id, name, arguments, maximum_response_bytes)
                 .await
                 .map_err(HttpClientError::Connection)
+        }
+
+        /// Calls a Tasks-capable tool and answers input rounds with the installed handlers.
+        ///
+        /// Without installed handlers, an input-required result is returned intact.
+        /// The deadline bounds the entire interaction. A received Task is returned
+        /// to the caller without automatic polling, cancellation, or tool replay.
+        #[cfg(feature = "tasks")]
+        pub async fn call_tool_outcome_with_handlers(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: JsonValue,
+            sse_limits: SseLimits,
+            maximum_response_bytes: usize,
+        ) -> Result<FinalToolCallOutcome, HttpClientError> {
+            self.inner
+                .call_tool_final_outcome_with_handlers(
+                    cx,
+                    cancellation,
+                    deadline,
+                    name,
+                    arguments,
+                    sse_limits,
+                    maximum_response_bytes,
+                )
+                .await
+        }
+
+        /// Calls a Tasks-capable tool with an operation-local input responder.
+        ///
+        /// Each continuation retains the original arguments, metadata, and
+        /// negotiated capabilities and uses a fresh request ID. Complete,
+        /// input-required, and Task outcomes retain their full result envelopes.
+        #[cfg(feature = "tasks")]
+        pub async fn call_tool_outcome_with_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: JsonValue,
+            sse_limits: SseLimits,
+            maximum_response_bytes: usize,
+            respond: F,
+        ) -> Result<FinalToolCallOutcome, HttpClientError>
+        where
+            F: FnMut(&crate::InputRequiredResult) -> McpResult<MrtrInputResponses>,
+        {
+            self.inner
+                .call_tool_final_outcome_with_mrtr_retry(
+                    cx,
+                    cancellation,
+                    deadline,
+                    name,
+                    arguments,
+                    sse_limits,
+                    maximum_response_bytes,
+                    respond,
+                )
+                .await
+        }
+
+        /// Awaits input on the caller's runtime before continuing a Tasks-capable call.
+        ///
+        /// One cancellation token and absolute deadline cover transport and input
+        /// handling. Once a Task receipt is admitted, simultaneous cancellation
+        /// does not hide it; adopt the returned Task without repeating the call.
+        #[cfg(feature = "tasks")]
+        pub async fn call_tool_outcome_with_async_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: JsonValue,
+            sse_limits: SseLimits,
+            maximum_response_bytes: usize,
+            respond: F,
+        ) -> Result<FinalToolCallOutcome, HttpClientError>
+        where
+            F: for<'a> FnMut(
+                &'a Cx,
+                &'a crate::InputRequiredResult,
+            ) -> crate::MrtrResponderFuture<'a>,
+        {
+            self.inner
+                .call_tool_final_outcome_with_async_mrtr_retry(
+                    cx,
+                    cancellation,
+                    deadline,
+                    name,
+                    arguments,
+                    sse_limits,
+                    maximum_response_bytes,
+                    respond,
+                )
+                .await
         }
 
         /// Calls one Tasks-capable tool while stamping the caller's progress token.
@@ -8467,6 +9325,115 @@ pub mod modern {
                 .await
         }
 
+        /// Calls a tool through modern HTTP with a caller-owned asynchronous
+        /// responder for every admitted input-required round.
+        ///
+        /// The responder may borrow the caller context and input batch while
+        /// awaiting user approval or another asynchronous operation. Advertise
+        /// its capabilities before connecting the client.
+        ///
+        /// The earlier of `deadline` and the configured absolute timeout bounds
+        /// every request and callback together. Cancellation or dropping this
+        /// future drops a pending responder before another continuation is sent.
+        /// Continuations use fresh request IDs and preserve the original method,
+        /// arguments and metadata. This operation never requests Tasks.
+        ///
+        /// The returned terminal result retains its complete envelope, including
+        /// metadata and admitted open members.
+        pub async fn call_tool_with_async_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: JsonValue,
+            sse_limits: SseLimits,
+            maximum_response_bytes: usize,
+            respond: F,
+        ) -> Result<FinalCoreResult, HttpClientError>
+        where
+            F: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+        {
+            self.inner
+                .call_tool_with_async_mrtr_retry(
+                    cx,
+                    cancellation,
+                    deadline,
+                    name,
+                    arguments,
+                    sse_limits,
+                    maximum_response_bytes,
+                    respond,
+                )
+                .await
+        }
+
+        /// Reads a resource through modern HTTP with a caller-owned
+        /// asynchronous responder.
+        ///
+        /// See [`Self::call_tool_with_async_mrtr_retry`] for the shared deadline,
+        /// cancellation and continuation semantics. The terminal result retains
+        /// its cache hints, metadata and admitted open members.
+        pub async fn read_resource_with_async_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            deadline: std::time::Instant,
+            uri: &str,
+            sse_limits: SseLimits,
+            maximum_response_bytes: usize,
+            respond: F,
+        ) -> Result<FinalCoreResult, HttpClientError>
+        where
+            F: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+        {
+            self.inner
+                .read_resource_with_async_mrtr_retry(
+                    cx,
+                    cancellation,
+                    deadline,
+                    uri,
+                    sse_limits,
+                    maximum_response_bytes,
+                    respond,
+                )
+                .await
+        }
+
+        /// Gets a prompt through modern HTTP with a caller-owned
+        /// asynchronous responder.
+        ///
+        /// See [`Self::call_tool_with_async_mrtr_retry`] for the shared deadline,
+        /// cancellation and continuation semantics. The original prompt name
+        /// and arguments are preserved on every continuation.
+        pub async fn get_prompt_with_async_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: std::collections::HashMap<String, String>,
+            sse_limits: SseLimits,
+            maximum_response_bytes: usize,
+            respond: F,
+        ) -> Result<FinalCoreResult, HttpClientError>
+        where
+            F: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+        {
+            self.inner
+                .get_prompt_with_async_mrtr_retry(
+                    cx,
+                    cancellation,
+                    deadline,
+                    name,
+                    arguments,
+                    sse_limits,
+                    maximum_response_bytes,
+                    respond,
+                )
+                .await
+        }
+
         /// Opens a live final subscriptions listener.
         ///
         /// The listener owns this client's final-result cache borrow until it is
@@ -8498,6 +9465,29 @@ pub mod modern {
             self.inner
                 .open_subscriptions_listener(cx, notifications, limits)
                 .await
+        }
+
+        /// Creates a caller-owned catalog observer with bounded, explicit
+        /// recovery. Each replacement receives a fresh ACK and reports its
+        /// observation gap; the original lifetime cannot be renewed.
+        pub fn watch_subscriptions_recovering(
+            &mut self,
+            cx: &Cx,
+            notifications: impl Into<SubscriptionListenRequest>,
+            limits: SseLimits,
+            policy: HttpSubscriptionRecoveryPolicy,
+        ) -> Result<HttpSubscriptionWatch, HttpSubscriptionRecoveryError> {
+            self.inner
+                .watch_subscriptions_recovering(cx, notifications, limits, policy)
+        }
+
+        /// Drives a recovering observer without exposing the sealed connection.
+        pub async fn next_recovering_subscription_event(
+            &mut self,
+            cx: &Cx,
+            watch: &mut HttpSubscriptionWatch,
+        ) -> Result<Option<HttpSubscriptionWatchEvent>, HttpSubscriptionRecoveryError> {
+            watch.next_event(cx, &mut self.inner).await
         }
 
         /// Starts an incremental HTTP catalog listener on this client.
@@ -8904,6 +9894,30 @@ pub mod modern {
         {
             Self {
                 inner: self.inner.on_shutdown(hook),
+            }
+        }
+
+        /// Registers asynchronous startup owned by the native serving context.
+        #[must_use]
+        pub fn on_startup_async<F, Fut>(self, hook: F) -> Self
+        where
+            F: FnOnce(crate::Cx) -> Fut + Send + 'static,
+            Fut: std::future::Future<Output = crate::McpResult<()>> + Send + 'static,
+        {
+            Self {
+                inner: self.inner.on_startup_async(hook),
+            }
+        }
+
+        /// Registers asynchronous cleanup after native request and Task settlement.
+        #[must_use]
+        pub fn on_shutdown_async<F, Fut>(self, hook: F) -> Self
+        where
+            F: FnOnce(crate::Cx) -> Fut + Send + 'static,
+            Fut: std::future::Future<Output = crate::McpResult<()>> + Send + 'static,
+        {
+            Self {
+                inner: self.inner.on_shutdown_async(hook),
             }
         }
 
@@ -10443,6 +11457,30 @@ pub mod legacy_2024 {
         {
             Self {
                 inner: self.inner.on_shutdown(hook),
+            }
+        }
+
+        /// Registers asynchronous startup owned by the native serving context.
+        #[must_use]
+        pub fn on_startup_async<F, Fut>(self, hook: F) -> Self
+        where
+            F: FnOnce(crate::Cx) -> Fut + Send + 'static,
+            Fut: std::future::Future<Output = crate::McpResult<()>> + Send + 'static,
+        {
+            Self {
+                inner: self.inner.on_startup_async(hook),
+            }
+        }
+
+        /// Registers asynchronous cleanup after native request and Task settlement.
+        #[must_use]
+        pub fn on_shutdown_async<F, Fut>(self, hook: F) -> Self
+        where
+            F: FnOnce(crate::Cx) -> Fut + Send + 'static,
+            Fut: std::future::Future<Output = crate::McpResult<()>> + Send + 'static,
+        {
+            Self {
+                inner: self.inner.on_shutdown_async(hook),
             }
         }
 
@@ -12992,6 +14030,27 @@ pub mod legacy_2024 {
             self.inner.take_legacy_notification()
         }
 
+        /// Receives one exact-2024 notification without sending an ordinary request.
+        ///
+        /// Returns `None` after a 20 ms idle receive turn. Cancellation or a
+        /// dropped poll preserves the connection and any partial peer frame.
+        /// Installed reverse handlers are driven by the same caller-owned turn;
+        /// admitted reverse replies retain their separate bounded control write.
+        pub async fn poll_server_notification(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+        ) -> McpResult<Option<ServerNotification>>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .poll_legacy_notification(cx, Some(cancellation))
+                .await?
+                .map(|notification| ServerNotification::decode(&notification))
+                .transpose()
+        }
+
         /// Pops and direction-checks one typed exact-2024 server notification.
         pub fn take_server_notification(&mut self) -> McpResult<Option<ServerNotification>> {
             self.inner
@@ -13757,11 +14816,21 @@ pub mod testing;
 pub mod prelude {
     #[cfg(all(feature = "proxy", feature = "websocket-experimental"))]
     pub use crate::ProxyWebSocketClient;
+    #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+    pub use crate::WebSocketTaskSubscriptionOwner;
     pub use crate::{
         // Context and errors
         AccessToken,
         AdmittedSchema,
         ArgTransform,
+        AsyncStdioClient,
+        AsyncStdioClientBuilder,
+        AsyncStdioExtensionEvent,
+        AsyncStdioExtensionExecution,
+        AsyncStdioRequestEvent,
+        AsyncStdioRequestExecution,
+        AsyncStdioSubscriptionEvent,
+        AsyncStdioSubscriptionExecution,
         AuthContext,
         BoundHttpServer,
         // Client
@@ -13862,6 +14931,10 @@ pub mod prelude {
         HttpShutdownSettlement,
         HttpStatus,
         HttpSubscriptionListener,
+        HttpSubscriptionRecoveryError,
+        HttpSubscriptionRecoveryPolicy,
+        HttpSubscriptionWatch,
+        HttpSubscriptionWatchEvent,
         // Server
         InboundRequestContext,
         InboundRequestTransport,
@@ -13992,19 +15065,24 @@ pub mod prelude {
     #[cfg(feature = "tasks")]
     pub use crate::{
         ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
-        FinalTask, FinalTaskAcceptedInput, FinalTaskAccessMetadata, FinalTaskCallToolResult,
+        FinalTask, FinalTaskAcceptedInput, FinalTaskAccessMetadata,
+        FinalTaskApplicationControlAdmission, FinalTaskCallToolResult, FinalTaskCreationAdmission,
         FinalTaskExecutionBudget, FinalTaskExecutionLimits, FinalTaskHandle, FinalTaskId,
         FinalTaskInitialWork, FinalTaskInputResponses, FinalTaskNotificationEmitter,
-        FinalTaskOperation, FinalTaskRetentionAuthority, FinalTaskRetentionDeadline,
-        FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSnapshot, FinalTaskStatusNotification,
-        FinalTaskStore, FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff, FinalTaskWatch,
-        FinalTaskWatchEvent, FinalTaskWorkDescriptor, FinalToolCallOutcome, FinalUpdateTaskResult,
-        InMemoryFinalTaskStore, OFFICIAL_TASKS_RESULT_DISCRIMINATOR,
-        OfficialTasksNegotiationResolver, TASK_UPDATE, TaskAccessAction, TaskAccessAuthorizer,
-        TaskExecutionAuthorizer, TaskRetentionAdministrator, TaskRetentionAuditPage,
-        TaskRetentionAuthorization, TaskRetentionPolicy, TaskRetentionReason, TaskRetentionReceipt,
-        TaskRetentionReclamation, TaskRetentionTarget, official_tasks_descriptor,
-        official_tasks_empty_settings, register_official_tasks_extension, tasks_extension,
+        FinalTaskOperation, FinalTaskRequestControlAdmission, FinalTaskRetentionAdmission,
+        FinalTaskRetentionAuthority, FinalTaskRetentionDeadline, FinalTaskRuntime,
+        FinalTaskRuntimeConfig, FinalTaskSnapshot, FinalTaskStatusNotification, FinalTaskStore,
+        FinalTaskStoreFuture, FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff,
+        FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
+        FinalTaskSubmissionState,
+        FinalTaskWatch, FinalTaskWatchEvent, FinalTaskWorkDescriptor, FinalTaskWorkerAdmission,
+        FinalToolCallOutcome, FinalUpdateTaskResult, InMemoryFinalTaskStore,
+        OFFICIAL_TASKS_RESULT_DISCRIMINATOR, OfficialTasksNegotiationResolver, TASK_UPDATE,
+        TaskAccessAction, TaskAccessAuthorizer, TaskExecutionAuthorizer,
+        TaskRetentionAdministrator, TaskRetentionAuditPage, TaskRetentionAuthorization,
+        TaskRetentionPolicy, TaskRetentionReason, TaskRetentionReceipt, TaskRetentionReclamation,
+        TaskRetentionTarget, official_tasks_descriptor, official_tasks_empty_settings,
+        register_official_tasks_extension, tasks_extension,
     };
     pub use crate::{
         BaggageForwardingLimits, OutboundTraceDecision, OutboundTracePolicy, TraceContext,
@@ -14013,8 +15091,8 @@ pub mod prelude {
     };
     #[cfg(feature = "websocket-experimental")]
     pub use crate::{
-        BoundWebSocketServer, WebSocketClient, WebSocketNonquiescentShutdown, WebSocketResponse,
-        WebSocketServerShutdown,
+        BoundWebSocketServer, WebSocketCatalogSubscriptionOwner, WebSocketClient,
+        WebSocketNonquiescentShutdown, WebSocketResponse, WebSocketServerShutdown,
     };
     pub use crate::{
         CachePartitionKey, ClientCapabilityInfo, ClientImplementationInfo,
@@ -14051,7 +15129,10 @@ pub mod prelude {
         ProxyUpstreamBindingRegistry,
     };
     #[cfg(feature = "tasks")]
-    pub use crate::{FinalTaskDrivePolicy, FinalTaskDriver, FinalTaskStreamWatch};
+    pub use crate::{
+        FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
+        FinalTaskDriver, FinalTaskStreamWatch,
+    };
     #[cfg(feature = "apps")]
     pub use crate::{
         MAX_MCP_APPS_CSP_DOMAIN_BYTES, MAX_MCP_APPS_CSP_DOMAINS_PER_DIRECTIVE,
@@ -14752,6 +15833,149 @@ mod tests {
     }
 
     #[cfg(feature = "websocket-experimental")]
+    fn facade_websocket_extension_events_configuration() -> (
+        super::ExtensionId,
+        super::ExtensionDescriptorRegistry,
+        super::ClientExtensionDiscovery,
+    ) {
+        let (id, original, discovery) = facade_websocket_extension_configuration();
+        let mut descriptor = original.descriptor(&id).unwrap().clone();
+        descriptor.notification = Some(super::ExtensionNotificationDescriptor {
+            name: "example/events".to_owned(),
+            direction: super::ExtensionDirection::ServerToClient,
+            activation_proof: None,
+        });
+        descriptor.stdio_correlation = Some(super::StdioCorrelationDescriptor {
+            metadata_key: "com.example/request".to_owned(),
+            methods: vec!["example/events".to_owned()],
+            direction: super::ExtensionDirection::ServerToClient,
+            codec: super::StdioCorrelationCodec::RequestId,
+        });
+        let mut registry = super::ExtensionDescriptorRegistry::new();
+        registry.register(descriptor).unwrap();
+        (id, registry, discovery)
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    async fn write_facade_extension_event_responses(
+        peer: &mut asupersync::net::tcp::VirtualTcpStream,
+    ) {
+        for source in [
+            r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"extensions":{"com.example/facade":{"mode":"facade"}}},"ttlMs":0,"cacheScope":"private"}}"#,
+            r#"{"jsonrpc":"2.0","method":"example/events","params":{"value":"first","_meta":{"com.example/request":2}}}"#,
+            r#"{"jsonrpc":"2.0","method":"example/events","params":{"value":"second","_meta":{"com.example/request":2e0}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"echoed":{"input":"ok"}}}"#,
+        ] {
+            write_facade_server_text_frame(peer, source).await;
+        }
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn facade_modern_websocket_extension_delivers_owned_notifications() {
+        run_test(|| async {
+            let cx = super::Cx::current().unwrap();
+            let (client_io, mut peer_io) = facade_async_websocket_pair();
+            write_facade_extension_event_responses(&mut peer_io).await;
+            let (id, registry, discovery) = facade_websocket_extension_events_configuration();
+            let mut client = super::modern::ClientBuilder::new()
+                .extension_registry(registry, discovery, || {
+                    accept_facade_websocket_extension_settings
+                })
+                .unwrap()
+                .connect_websocket_with_cx(
+                    &cx,
+                    super::AsyncWsClientTransport::from_upgraded(client_io),
+                )
+                .await
+                .unwrap();
+            let cancellation = super::McpRequestCancellation::new();
+            let mut observed = Vec::new();
+            let result = client
+                .request_final_extension_with_notifications(
+                    &cx,
+                    &cancellation,
+                    &id,
+                    "example/facadeEcho",
+                    serde_json::json!({"input": "ok"}),
+                    &mut |notification| {
+                        assert!(notification.id.is_none());
+                        assert_eq!(notification.method, "example/events");
+                        observed.push(notification.params.unwrap()["value"].clone());
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                observed,
+                [serde_json::json!("first"), serde_json::json!("second")]
+            );
+            assert_eq!(result["echoed"]["input"], "ok");
+            assert!(!cancellation.is_cancel_requested());
+            assert!(cx.checkpoint().is_ok());
+            client.close(&cx).await.unwrap();
+        });
+    }
+
+    #[cfg(all(feature = "legacy-2024-11-05", feature = "websocket-experimental"))]
+    #[test]
+    fn facade_auto_modern_websocket_extension_delivers_owned_notifications() {
+        run_test(|| async {
+            let cx = super::Cx::current().unwrap();
+            let (client_io, mut peer_io) = facade_async_websocket_pair();
+            write_facade_extension_event_responses(&mut peer_io).await;
+            let (id, registry, discovery) = facade_websocket_extension_events_configuration();
+            let mut transport = Some(super::AsyncWsClientTransport::from_upgraded(client_io));
+            let mut client = super::auto::client_builder()
+                .extension_registry(registry, discovery, || {
+                    accept_facade_websocket_extension_settings
+                })
+                .unwrap()
+                .connect_websocket_auto_with_cx(&cx, move |_| {
+                    let selected = transport.take();
+                    async move {
+                        selected.ok_or_else(|| {
+                            super::McpError::internal_error("unexpected fallback transport")
+                        })
+                    }
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                client.selected_protocol_era(),
+                super::ProtocolEra::Modern2026
+            );
+            let cancellation = super::McpRequestCancellation::new();
+            let mut observed = Vec::new();
+            let result = client
+                .request_final_extension_with_notifications(
+                    &cx,
+                    &cancellation,
+                    &id,
+                    "example/facadeEcho",
+                    serde_json::json!({"input": "ok"}),
+                    &mut |notification| {
+                        assert!(notification.id.is_none());
+                        assert_eq!(notification.method, "example/events");
+                        observed.push(notification.params.unwrap()["value"].clone());
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                observed,
+                [serde_json::json!("first"), serde_json::json!("second")]
+            );
+            assert_eq!(result["echoed"]["input"], "ok");
+            assert!(!cancellation.is_cancel_requested());
+            assert!(cx.checkpoint().is_ok());
+            client.close(&cx).await.unwrap();
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
     #[test]
     fn facade_modern_websocket_final_extension_uses_bilateral_registry() {
         run_test(|| async {
@@ -14882,6 +16106,25 @@ mod tests {
                 .await
                 .expect_err("exact legacy Auto selection rejects a final extension before contact");
             assert_eq!(error.code, super::McpErrorCode::InvalidParams);
+            let cancellation = super::McpRequestCancellation::new();
+            let mut events = 0;
+            let error = client
+                .request_final_extension_with_notifications(
+                    &cx,
+                    &cancellation,
+                    &extension_id,
+                    "example/facadeEcho",
+                    serde_json::json!({"input": "also-forbidden"}),
+                    &mut |_| {
+                        events += 1;
+                        Ok(())
+                    },
+                )
+                .await
+                .expect_err("the notification-aware API retains the exact-2024 boundary");
+            assert_eq!(error.code, super::McpErrorCode::InvalidParams);
+            assert_eq!(events, 0);
+            assert!(!cancellation.is_cancel_requested());
             client
                 .close(&cx)
                 .await

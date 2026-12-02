@@ -919,6 +919,124 @@ mod interactions {
         }
     }
 
+
+    fn operation_response<'cx>(
+        cx: &'cx Cx,
+        required: &'cx modern::InputRequiredResult,
+    ) -> modern::MrtrResponderFuture<'cx> {
+        Box::pin(async move {
+            assert!(cx.blocking_pool_handle().is_none());
+            // Yield before awaiting the caller's timer so the response cannot
+            // complete in the callback's initial poll.
+            asupersync::runtime::yield_now().await;
+            asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+            cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
+            let mut responses = modern::MrtrInputResponses::new();
+            for request in required.input_requests().unwrap().members() {
+                let response = match request.name.as_str() {
+                    "sample" => json!({
+                        "role": "assistant", "model": "awaited-model",
+                        "content": {"type": "text", "text": "asynchronous sample"},
+                    }),
+                    "roots" => json!({"roots": []}),
+                    "approval" => json!({"action": "accept", "content": {"approved": true}}),
+                    _ => panic!("the real server requested an unexpected input"),
+                };
+                responses.insert(request.name.clone(), response);
+            }
+            Ok(responses)
+        })
+    }
+
+    #[test]
+    fn memory_async_operation_responders_complete_all_verbs_through_the_real_server() {
+        let runtime = RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
+                let server = modern::ServerBuilder::new("memory-async-responders", "1")
+                    .tool(MemoryEcho)
+                    .tool(MemoryInteractiveTool)
+                    .resource(MemoryInteractiveResourceResource)
+                    .prompt(MemoryInteractivePromptPrompt)
+                    .build();
+                let (transport, peer) = create_memory_transport_pair_with_capacity(1);
+                let mut serving = cx
+                    .spawn(move |serve_cx| async move {
+                        server.serve_memory(&serve_cx, peer).await
+                    })
+                    .unwrap();
+                let mut client = modern::MemoryClient::builder(ClientInfo {
+                    name: "memory-async-responder-consumer".to_owned(),
+                    version: "1".to_owned(),
+                })
+                .capabilities(serde_json::from_value(json!({
+                    "sampling": {}, "roots": {}, "elicitation": {"form": {}},
+                })).unwrap())
+                .connect(&cx, transport)
+                .await
+                .unwrap();
+                let cancellation = McpRequestCancellation::new();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let tool = client
+                    .call_tool_with_async_mrtr_retry(
+                        &cx, &cancellation, deadline, "memory_interactive_tool",
+                        json!({"subject": "tool"}), operation_response,
+                    )
+                    .await
+                    .unwrap();
+                let resource = client
+                    .read_resource_with_async_mrtr_retry(
+                        &cx, &cancellation, deadline, "memory://interactive/resource",
+                        operation_response,
+                    )
+                    .await
+                    .unwrap();
+                let prompt = client
+                    .get_prompt_with_async_mrtr_retry(
+                        &cx, &cancellation, deadline, "memory_interactive_prompt",
+                        HashMap::from([("subject".to_owned(), "prompt".to_owned())]),
+                        operation_response,
+                    )
+                    .await
+                    .unwrap();
+                let CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) = tool else {
+                    panic!("the awaited sample must complete the real tool");
+                };
+                assert_eq!(
+                    serde_json::to_value(result.payload).unwrap()["content"][0]["text"],
+                    "tool:awaited-model",
+                );
+                let CoreResult::Final(FinalCoreResult::ResourcesRead { result, .. }) = resource else {
+                    panic!("the awaited roots must complete the real resource");
+                };
+                assert_eq!(
+                    serde_json::to_value(result.payload).unwrap()["contents"][0]["text"],
+                    "resource:0",
+                );
+                let CoreResult::Final(FinalCoreResult::PromptsGet { result, .. }) = prompt else {
+                    panic!("the awaited consent must complete the real prompt");
+                };
+                assert_eq!(
+                    serde_json::to_value(result.payload).unwrap()["messages"][0]["content"]["text"],
+                    "prompt:true",
+                );
+                client
+                    .call_tool(&cx, &cancellation, "memory_echo", json!({"value": "still live"}))
+                    .await
+                    .unwrap();
+                client.close(&cx).unwrap();
+                serving.join(&cx).await.unwrap().unwrap();
+            })
+            .await
+            .expect("async responders must complete through the shipped public facade");
+        });
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+    }
+
     #[cfg(feature = "testing")]
     #[test]
     fn testing_client_handoff_preserves_real_interactions_and_request_ownership() {
@@ -950,7 +1068,7 @@ mod interactions {
                     .unwrap();
                 let calls = Arc::new(AtomicUsize::new(0));
                 let reverse = handlers(&calls);
-                let mut client = TestClient::new_modern(transport, cx.clone())
+                let mut client = TestClient::new_modern(cx.clone(), transport)
                     .with_client_info("testing-handoff-consumer", "1")
                     .connect_modern_with(|builder| Ok(builder.reverse_request_handlers(reverse)))
                     .await
@@ -1326,7 +1444,13 @@ mod typed_tasks {
             Box::pin(async move {
                 assert!(cx.blocking_pool_handle().is_none());
                 match handoff {
-                    FinalTaskSupervisorHandoff::Initial(initial) => {
+                    FinalTaskSupervisorHandoff::Initial(mut initial) => {
+                        initial
+                            .update_status_message_with_cx(
+                                cx,
+                                Some("running on the caller runtime".to_owned()),
+                            )
+                            .await?;
                         let mode = initial.work_descriptor().as_value()["mode"].as_str();
                         if matches!(mode, Some("input" | "input-batch")) {
                             let requests = if mode == Some("input-batch") {
@@ -1340,12 +1464,12 @@ mod typed_tasks {
                             };
                             let requests: FinalTaskInputRequests =
                                 serde_json::from_value(requests).unwrap();
-                            initial.require_input(requests, None)?;
+                            initial.require_input_with_cx(cx, requests, None).await?;
                         } else {
                             self.0.holding.fetch_add(1, Ordering::AcqRel);
                             loop {
-                                if initial.is_cancellation_requested()? {
-                                    initial.honor_cancellation(None)?;
+                                if initial.is_cancellation_requested_with_cx(cx).await? {
+                                    initial.honor_cancellation_with_cx(cx, None).await?;
                                     self.0.cancelled.fetch_add(1, Ordering::AcqRel);
                                     break;
                                 }
@@ -1354,7 +1478,13 @@ mod typed_tasks {
                             }
                         }
                     }
-                    FinalTaskSupervisorHandoff::Resumed(accepted) => {
+                    FinalTaskSupervisorHandoff::Resumed(mut accepted) => {
+                        accepted
+                            .update_status_message_with_cx(
+                                cx,
+                                Some("resuming on the caller runtime".to_owned()),
+                            )
+                            .await?;
                         let expected =
                             if accepted.work_descriptor().as_value()["mode"] == "input-batch" {
                                 json!({
@@ -1375,7 +1505,7 @@ mod typed_tasks {
                             "receipt": {"source": "caller runtime", "items": 0},
                         }))
                         .unwrap();
-                        accepted.complete_task(result, None)?;
+                        accepted.complete_task_with_cx(cx, result, None).await?;
                     }
                 }
                 Ok(())
@@ -1427,13 +1557,15 @@ mod typed_tasks {
                 assert!(cx.blocking_pool_handle().is_none());
                 match handoff {
                     FinalTaskSupervisorHandoff::Initial(initial) => {
-                        initial.require_input(
+                        initial.require_input_with_cx(
+                            cx,
                             serde_json::from_value(json!({
                                 "roots": {"method": "roots/list"},
                             }))
                             .unwrap(),
                             None,
-                        )?;
+                        )
+                        .await?;
                     }
                     FinalTaskSupervisorHandoff::Resumed(accepted) => {
                         assert_eq!(
@@ -1445,7 +1577,7 @@ mod typed_tasks {
                             "L".repeat(self.0),
                         );
                         let result: FinalTaskCallToolResult = serde_json::from_str(&wire).unwrap();
-                        accepted.complete_task(result, None)?;
+                        accepted.complete_task_with_cx(cx, result, None).await?;
                     }
                 }
                 Ok(())
@@ -2341,5 +2473,279 @@ mod retention_administration {
             assert!(cx.checkpoint().is_ok());
         });
         assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn facade_async_task_retention_preserves_authority_and_exact_receipts() {
+        let runtime = RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            assert!(cx.blocking_pool_handle().is_none());
+            let store = Arc::new(InMemoryFinalTaskStore::new(1).unwrap());
+            let operator = Arc::new(Operator {
+                enabled: AtomicBool::new(true),
+            });
+            let tasks = FinalTaskRuntime::new(
+                store.clone(),
+                FinalTaskRuntimeConfig::with_unlimited_ttl(operator.as_ref(), None).unwrap(),
+                Arc::new(|_| {}),
+            );
+            tasks
+                .install_retention_administrator(&cx, operator.clone())
+                .unwrap();
+            let task = retained_task("async-retained-terminal", "retained result");
+            let id = task.base().task_id.clone();
+            retain(store.as_ref(), task).unwrap();
+            let retained_bytes = store.retained_payload_bytes();
+
+            let mut auth = AuthContext::with_subject("operator");
+            auth.scopes.push("tasks:retention:admin".to_owned());
+            let admin = McpContext::new(cx.clone(), 1).with_auth(auth);
+            let owner =
+                McpContext::new(cx.clone(), 2).with_auth(AuthContext::with_subject("task-owner"));
+            assert!(
+                tasks
+                    .inspect_task_retention_with_context(&owner, &id)
+                    .await
+                    .is_err()
+            );
+            let target = tasks
+                .inspect_task_retention_with_context(&admin, &id)
+                .await
+                .unwrap();
+            operator.enabled.store(false, Ordering::Release);
+            assert!(
+                tasks
+                    .reclaim_task_retention_with_context(
+                        &admin,
+                        &target,
+                        TaskRetentionReason::OperatorRequest,
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(store.retained_payload_bytes(), retained_bytes);
+            assert!(store.get_task(&id).unwrap().is_some());
+
+            operator.enabled.store(true, Ordering::Release);
+            let TaskRetentionReclamation::Reclaimed(receipt) = tasks
+                .reclaim_task_retention_with_context(
+                    &admin,
+                    &target,
+                    TaskRetentionReason::OperatorRequest,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("the authorized terminal generation must reclaim");
+            };
+            assert_eq!(receipt.released_payload_bytes(), retained_bytes);
+            assert_eq!(store.retained_payload_bytes(), 0);
+            assert!(store.get_task(&id).unwrap().is_none());
+            assert_eq!(
+                tasks
+                    .reclaim_task_retention_with_context(
+                        &admin,
+                        &target,
+                        TaskRetentionReason::RetentionPolicy,
+                    )
+                    .await
+                    .unwrap(),
+                TaskRetentionReclamation::AlreadyReclaimed(receipt.clone())
+            );
+            let audit = tasks
+                .task_retention_audit_with_context(&admin, None, 1)
+                .await
+                .unwrap();
+            assert_eq!(audit.records(), std::slice::from_ref(&receipt));
+            assert!(
+                tasks
+                    .task_retention_audit_with_context(&owner, None, 1)
+                    .await
+                    .is_err()
+            );
+            assert!(cx.checkpoint().is_ok());
+        });
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+    }
+}
+
+
+#[cfg(feature = "testing")]
+mod testing_catalog_pagination {
+    use super::*;
+    use std::collections::HashMap;
+
+    use fastmcp_rust::testing::{TestClient, TestClientPaginationLimits, TestClientProtocolMode};
+    use fastmcp_rust::{
+        Content, McpErrorCode, Prompt, PromptHandler, PromptMessage, Resource, ResourceContent,
+        ResourceHandler, Role, Tool, ToolHandler,
+    };
+
+    struct CatalogEntry(&'static str);
+
+    impl ToolHandler for CatalogEntry {
+        fn definition(&self) -> Tool {
+            serde_json::from_value(json!({
+                "name": self.0,
+                "inputSchema": {"type": "object"},
+            }))
+            .unwrap()
+        }
+
+        fn call(&self, _ctx: &McpContext, _arguments: JsonValue) -> McpResult<Vec<Content>> {
+            Ok(vec![Content::text(self.0)])
+        }
+    }
+
+    impl ResourceHandler for CatalogEntry {
+        fn definition(&self) -> Resource {
+            serde_json::from_value(json!({
+                "name": self.0,
+                "uri": format!("catalog://{}", self.0),
+            }))
+            .unwrap()
+        }
+
+        fn read(&self, _ctx: &McpContext) -> McpResult<Vec<ResourceContent>> {
+            Ok(vec![ResourceContent {
+                uri: format!("catalog://{}", self.0),
+                mime_type: Some("text/plain".to_owned()),
+                text: Some(self.0.to_owned()),
+                blob: None,
+            }])
+        }
+    }
+
+    impl PromptHandler for CatalogEntry {
+        fn definition(&self) -> Prompt {
+            serde_json::from_value(json!({"name": self.0, "arguments": []})).unwrap()
+        }
+
+        fn get(
+            &self,
+            _ctx: &McpContext,
+            _arguments: HashMap<String, String>,
+        ) -> McpResult<Vec<PromptMessage>> {
+            Ok(vec![PromptMessage {
+                role: Role::User,
+                content: Content::text(self.0),
+            }])
+        }
+    }
+
+    fn exercise_real_catalogs(mode: TestClientProtocolMode, max_pages: usize) {
+        std::thread::scope(|scope| {
+            let (transport, peer) = create_memory_transport_pair_with_capacity(4);
+            let stopped = Arc::new(AtomicBool::new(false));
+            let server_stopped = Arc::clone(&stopped);
+            let serving = scope.spawn(move || {
+                let runtime = RuntimeBuilder::current_thread()
+                    .blocking_threads(0, 0)
+                    .build()
+                    .unwrap();
+                runtime.block_on(async move {
+                    let cx = Cx::current().unwrap();
+                    #[cfg(feature = "legacy-2024-11-05")]
+                    let mut builder = fastmcp_rust::auto::ServerBuilder::new("catalog-pages", "1");
+                    #[cfg(not(feature = "legacy-2024-11-05"))]
+                    let mut builder = modern::ServerBuilder::new("catalog-pages", "1");
+                    builder = builder.list_page_size(1);
+                    for name in ["alpha", "beta", "gamma"] {
+                        builder = builder
+                            .tool(CatalogEntry(name))
+                            .resource(CatalogEntry(name))
+                            .prompt(CatalogEntry(name))
+                            .resource_template(
+                                serde_json::from_value(json!({
+                                    "name": name,
+                                    "uriTemplate": format!("catalog://{name}/{{key}}"),
+                                }))
+                                .unwrap(),
+                            );
+                    }
+                    builder
+                        .on_shutdown(move || server_stopped.store(true, Ordering::Release))
+                        .build()
+                        .serve_memory(&cx, peer)
+                        .await
+                        .unwrap();
+                });
+                assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+            });
+            let clock = Cx::for_testing();
+            let cx =
+                Cx::for_testing_with_budget(clock.budget_for_timeout(Duration::from_secs(10)));
+            let mut client = TestClient::new(transport, cx)
+                .with_protocol_mode(mode)
+                .with_pagination_limits(TestClientPaginationLimits {
+                    max_pages,
+                    ..TestClientPaginationLimits::default()
+                })
+                .unwrap();
+            client.initialize_core().unwrap();
+            let tools = client.list_tools();
+            let resources = client.list_resources();
+            let templates = client.list_resource_templates();
+            let prompts = client.list_prompts();
+            client.close();
+            serving.join().expect("the real server must settle after client close");
+            assert!(stopped.load(Ordering::Acquire));
+
+            if max_pages == 3 {
+                let expected = ["alpha", "beta", "gamma"];
+                assert_eq!(
+                    tools.unwrap().into_iter().map(|item| item.name).collect::<Vec<_>>(),
+                    expected,
+                );
+                assert_eq!(
+                    resources.unwrap().into_iter().map(|item| item.name).collect::<Vec<_>>(),
+                    expected,
+                );
+                assert_eq!(
+                    templates.unwrap().into_iter().map(|item| item.name).collect::<Vec<_>>(),
+                    expected,
+                );
+                assert_eq!(
+                    prompts.unwrap().into_iter().map(|item| item.name).collect::<Vec<_>>(),
+                    expected,
+                );
+            } else {
+                for error in [
+                    tools.unwrap_err(),
+                    resources.unwrap_err(),
+                    templates.unwrap_err(),
+                    prompts.unwrap_err(),
+                ] {
+                    assert_eq!(error.code, McpErrorCode::InternalError);
+                    assert_eq!(error.message, "Automatic pagination page limit exceeded");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn test_client_catalogs_collect_all_real_server_pages() {
+        for mode in [TestClientProtocolMode::Modern2026, TestClientProtocolMode::Auto]
+            .into_iter()
+            .chain(cfg!(feature = "legacy-2024-11-05").then_some(TestClientProtocolMode::Legacy2024))
+        {
+            exercise_real_catalogs(mode, 3);
+        }
+    }
+
+    #[test]
+    fn test_client_catalog_page_limit_never_returns_real_server_prefix_as_success() {
+        for mode in [TestClientProtocolMode::Modern2026, TestClientProtocolMode::Auto]
+            .into_iter()
+            .chain(cfg!(feature = "legacy-2024-11-05").then_some(TestClientProtocolMode::Legacy2024))
+        {
+            // Only the page allowance differs from the positive; all four
+            // catalogs and the real transport/dispatch pipeline are identical.
+            exercise_real_catalogs(mode, 2);
+        }
     }
 }

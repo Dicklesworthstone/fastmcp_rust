@@ -4,22 +4,39 @@
 //! modern capability leaves. The shared MRTR driver admits the entire input
 //! batch before host effects and keeps every callback and continuation inside
 //! the original cancellation domain and absolute deadline. Low-level core
-//! execution and explicit Tasks calls remain single-request operations.
+//! execution and ordinary explicit Tasks calls remain single-request
+//! operations; the dedicated Tasks MRTR entrypoints retain their original
+//! Tasks negotiation through the same bounded continuation driver.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use asupersync::Cx;
-use fastmcp_core::{McpRequestCancellation, McpResult};
-use fastmcp_protocol::{CoreResult, FINAL_CLIENT_CAPABILITIES_META_KEY};
+use fastmcp_core::{McpError, McpRequestCancellation, McpResult};
+use fastmcp_protocol::{CoreResult, FINAL_CLIENT_CAPABILITIES_META_KEY, InputRequiredResult};
 use serde_json::Value;
 
-use super::{MemoryClient, MemoryClientBuilder, checkpoint};
+use super::{MemoryClient, MemoryClientBuilder, MemoryRequestEvent, checkpoint};
 use crate::execution::{MrtrDriver, MrtrDriverLimits};
 use crate::{
-    MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES, ReverseRequestHandlers,
+    MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES, MrtrInputResponses,
+    MrtrResponderFuture, OperationMrtrResponder, ReverseRequestHandlers, SyncMrtrResponderFn,
     check_mrtr_operation, mrtr_input_required_for_method, mrtr_operation_deadline,
     mrtr_retry_parameters, wait_for_mrtr_operation,
 };
+
+#[cfg(feature = "tasks")]
+fn is_task_receipt(result: &CoreResult) -> bool {
+    matches!(
+        result,
+        CoreResult::Final(fastmcp_protocol::FinalCoreResult::ToolsCallTask { .. })
+    )
+}
+
+#[cfg(not(feature = "tasks"))]
+fn is_task_receipt(_result: &CoreResult) -> bool {
+    false
+}
 
 impl MemoryClientBuilder {
     /// Installs modern sampling, roots, and elicitation handlers before discovery.
@@ -31,8 +48,9 @@ impl MemoryClientBuilder {
     ///
     /// `call_tool`, `read_resource`, and `get_prompt` may then follow admitted
     /// input-required results. A complete batch must be supported before any
-    /// handler runs. `request_core`, owned executions, and explicit Tasks calls
-    /// continue to return each result directly without implicit continuation.
+    /// handler runs. `request_core`, owned executions, and the single-request
+    /// Tasks API continue to return each result directly. The Tasks-specific
+    /// `call_tool_final_outcome_with_handlers` opts into this handler set explicitly.
     #[must_use]
     pub fn reverse_request_handlers(mut self, handlers: ReverseRequestHandlers) -> Self {
         self.reverse_request_handlers = handlers;
@@ -41,6 +59,200 @@ impl MemoryClientBuilder {
 }
 
 impl MemoryClient {
+    /// Calls a tool with a responder selected for this operation alone.
+    ///
+    /// Unlike [`Self::call_tool`], this uses only `respond`, never the connection's
+    /// installed reverse handlers. Advertise the capabilities the responder can
+    /// fulfill with [`MemoryClientBuilder::capabilities`] before connecting;
+    /// supplying a callback does not add capabilities to an existing connection.
+    /// Every embedded input request and the cumulative response budget are
+    /// admitted before the callback runs. It must return one response for every
+    /// requested key and may return an empty map for a state-only continuation.
+    ///
+    /// The synchronous callback must return promptly. Cancellation and the
+    /// earlier of `deadline` and the client's absolute timeout are checked
+    /// before and after it runs, so a late response cannot authorize another
+    /// request. Each continuation receives a fresh ID and retains the original
+    /// method, arguments, and capabilities. Failed requests are never retried;
+    /// Tasks are not negotiated. The complete typed result retains metadata and
+    /// open fields. Use [`Self::execute_core`] to drive a single request manually.
+    pub async fn call_tool_with_mrtr_retry<F>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: Value,
+        respond: F,
+    ) -> McpResult<CoreResult>
+    where
+        F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+    {
+        self.follow_mrtr(
+            cx,
+            cancellation,
+            deadline,
+            "tools/call",
+            serde_json::json!({"name": name, "arguments": arguments}),
+            OperationMrtrResponder::<F>::Caller(respond),
+            false,
+        )
+        .await
+    }
+
+    /// Calls a tool with a caller-owned asynchronous input responder.
+    ///
+    /// This has the capability, complete-map, and continuation contract of
+    /// [`Self::call_tool_with_mrtr_retry`]. The responder receives this operation's
+    /// caller context and may await without a blocking worker or private runtime.
+    /// Its future remains owned by this operation: cancellation, deadline expiry,
+    /// or dropping the call drops pending responder work before another request
+    /// can be published. Installed reverse handlers are not invoked.
+    pub async fn call_tool_with_async_mrtr_retry<F>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: Value,
+        respond: F,
+    ) -> McpResult<CoreResult>
+    where
+        F: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+    {
+        self.follow_mrtr(
+            cx,
+            cancellation,
+            deadline,
+            "tools/call",
+            serde_json::json!({"name": name, "arguments": arguments}),
+            OperationMrtrResponder::<SyncMrtrResponderFn, F>::Async(respond),
+            false,
+        )
+        .await
+    }
+
+    /// Reads a resource with a responder selected for this operation alone.
+    ///
+    /// This has the same capability, cancellation, deadline, and complete-map
+    /// response contract as [`Self::call_tool_with_mrtr_retry`]. The original URI
+    /// remains bound across every round. Complete first-round results honor the
+    /// connection's cache policy; input-required results and all continuations
+    /// remain uncached. Installed reverse handlers are not invoked.
+    pub async fn read_resource_with_mrtr_retry<F>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        uri: &str,
+        respond: F,
+    ) -> McpResult<CoreResult>
+    where
+        F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+    {
+        self.follow_mrtr(
+            cx,
+            cancellation,
+            deadline,
+            "resources/read",
+            serde_json::json!({"uri": uri}),
+            OperationMrtrResponder::<F>::Caller(respond),
+            false,
+        )
+        .await
+    }
+
+    /// Reads a resource with a caller-owned asynchronous input responder.
+    ///
+    /// The original URI, caller context, cancellation domain, and absolute
+    /// deadline remain bound across every round. Only a complete first-round
+    /// result may fill the resource cache; input-required results and all
+    /// continuations remain uncached. Pending responder work obeys
+    /// [`Self::call_tool_with_async_mrtr_retry`]'s cancellation contract.
+    pub async fn read_resource_with_async_mrtr_retry<F>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        uri: &str,
+        respond: F,
+    ) -> McpResult<CoreResult>
+    where
+        F: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+    {
+        self.follow_mrtr(
+            cx,
+            cancellation,
+            deadline,
+            "resources/read",
+            serde_json::json!({"uri": uri}),
+            OperationMrtrResponder::<SyncMrtrResponderFn, F>::Async(respond),
+            false,
+        )
+        .await
+    }
+
+    /// Gets a prompt with a responder selected for this operation alone.
+    ///
+    /// This has the same capability, cancellation, deadline, and complete-map
+    /// response contract as [`Self::call_tool_with_mrtr_retry`]. The original name
+    /// and arguments remain unchanged; only the latest response map and opaque
+    /// request state are added to each fresh request. Installed reverse handlers
+    /// are not invoked, and a rejected response never sends a continuation.
+    pub async fn get_prompt_with_mrtr_retry<F>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: HashMap<String, String>,
+        respond: F,
+    ) -> McpResult<CoreResult>
+    where
+        F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+    {
+        self.follow_mrtr(
+            cx,
+            cancellation,
+            deadline,
+            "prompts/get",
+            serde_json::json!({"name": name, "arguments": arguments}),
+            OperationMrtrResponder::<F>::Caller(respond),
+            false,
+        )
+        .await
+    }
+
+    /// Gets a prompt with a caller-owned asynchronous input responder.
+    ///
+    /// The original name and arguments remain unchanged. The responder may
+    /// borrow its caller context and input result while awaiting, subject to
+    /// [`Self::call_tool_with_async_mrtr_retry`]'s cancellation and deadline
+    /// bounds. Its complete response map is checked before any continuation.
+    pub async fn get_prompt_with_async_mrtr_retry<F>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: HashMap<String, String>,
+        respond: F,
+    ) -> McpResult<CoreResult>
+    where
+        F: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+    {
+        self.follow_mrtr(
+            cx,
+            cancellation,
+            deadline,
+            "prompts/get",
+            serde_json::json!({"name": name, "arguments": arguments}),
+            OperationMrtrResponder::<SyncMrtrResponderFn, F>::Async(respond),
+            false,
+        )
+        .await
+    }
+
     /// Reads a resource, fulfilling input-required results through installed handlers.
     ///
     /// The original caller context, cancellation token, absolute deadline, and
@@ -93,14 +305,44 @@ impl MemoryClient {
     ) -> McpResult<CoreResult> {
         self.ensure_open()?;
         checkpoint(cx, cancellation)?;
-        let handlers = self.reverse_request_handlers.clone();
-        if !handlers.has_modern_handlers() {
+        let responder: OperationMrtrResponder =
+            OperationMrtrResponder::Installed(self.reverse_request_handlers.clone());
+        if !responder.has_handler() {
             return self
                 .cached_core_request(cx, cancellation, method, original_parameters, true)
                 .await
                 .map(|(result, _)| result);
         }
         let deadline = mrtr_operation_deadline(cx, self.timeout_policy)?;
+        self.follow_mrtr(
+            cx,
+            cancellation,
+            deadline,
+            method,
+            original_parameters,
+            responder,
+            false,
+        )
+        .await
+    }
+
+    pub(super) async fn follow_mrtr<F, A>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        method: &str,
+        original_parameters: Value,
+        mut responder: OperationMrtrResponder<F, A>,
+        allow_tasks: bool,
+    ) -> McpResult<CoreResult>
+    where
+        F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+        A: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+    {
+        self.ensure_open()?;
+        checkpoint(cx, cancellation)?;
+        let deadline = deadline.min(mrtr_operation_deadline(cx, self.timeout_policy)?);
         let mut driver = MrtrDriver::new(
             cx,
             deadline,
@@ -108,15 +350,43 @@ impl MemoryClient {
         )?;
         // Freeze the exact capability leaves transmitted on the original
         // request. A peer descriptor or a handler's presence never grants a
-        // capability the request withheld. This ordinary path excludes Tasks.
-        let original_parameters = self.parameters_with_tasks(original_parameters, false)?;
+        // capability the request withheld. Tasks may be retained only by the
+        // explicit Tasks entrypoints, after their local negotiation preflight.
+        let original_parameters = self.parameters_with_tasks(original_parameters, allow_tasks)?;
         let capabilities = original_parameters["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY].clone();
-        wait_for_mrtr_operation(cx, Some(cancellation), deadline, async {
+        let mut completed = None;
+        let outcome: McpResult<()> = wait_for_mrtr_operation(cx, Some(cancellation), deadline, async {
             let mut parameters = original_parameters.clone();
             let mut first_round = true;
             loop {
                 driver.before_request()?;
-                let result = if first_round {
+                let result = if allow_tasks {
+                    // Every continuation preserves the original opt-in. Going
+                    // through ordinary request_core would strip Tasks and
+                    // reject a Task that the peer creates after receiving input.
+                    let mut execution = self
+                        .execute_core_admitted(
+                            cx,
+                            cancellation,
+                            method,
+                            parameters,
+                            self.timeout_policy,
+                            true,
+                            None,
+                        )
+                        .await?;
+                    loop {
+                        match self.next_event(cx, cancellation, &mut execution).await? {
+                            Some(MemoryRequestEvent::Result(result)) => break *result,
+                            Some(MemoryRequestEvent::Notification(_)) => {}
+                            None => {
+                                return Err(McpError::internal_error(
+                                    "Memory MRTR execution ended without its result",
+                                ));
+                            }
+                        }
+                    }
+                } else if first_round {
                     first_round = false;
                     self.cached_core_request(cx, cancellation, method, parameters, true)
                         .await?
@@ -125,26 +395,43 @@ impl MemoryClient {
                     self.request_core(cx, cancellation, method, parameters)
                         .await?
                 };
+                if allow_tasks && is_task_receipt(&result) {
+                    // The peer has accepted independently running work. Retain
+                    // its admitted identifier even if cancellation arrives in
+                    // this same poll; no continuation or retry follows it.
+                    completed = Some(result);
+                    return Ok(());
+                }
                 check_mrtr_operation(cx, Some(cancellation), deadline)?;
                 let Some(input_required) = mrtr_input_required_for_method(method, &result) else {
-                    return Ok(result);
+                    completed = Some(result);
+                    return Ok(());
                 };
                 driver.begin_continuation()?;
-                driver.admit_input_responses(
-                    input_required
-                        .input_requests()
-                        .map_or(0, |requests| requests.members().len()),
-                )?;
-                let responses = handlers
-                    .respond_to_input_required_async(cx, &capabilities, input_required, || {
-                        check_mrtr_operation(cx, Some(cancellation), deadline)
-                    })
+                let responses = responder
+                    .respond(
+                        cx,
+                        Some(cancellation),
+                        deadline,
+                        &mut driver,
+                        &capabilities,
+                        input_required,
+                    )
                     .await?;
                 parameters =
                     mrtr_retry_parameters(original_parameters.clone(), input_required, responses)?;
             }
         })
-        .await
+        .await;
+        // The outer deadline guard is deliberately cancellation-first for
+        // callbacks and ordinary results. Its post-poll checkpoint must not
+        // discard an already admitted Task creation receipt.
+        if allow_tasks && completed.as_ref().is_some_and(is_task_receipt) {
+            return completed
+                .ok_or_else(|| McpError::internal_error("Memory Task receipt is absent"));
+        }
+        outcome?;
+        completed.ok_or_else(|| McpError::internal_error("Memory MRTR result is absent"))
     }
 }
 
@@ -158,7 +445,7 @@ mod tests {
     use std::time::Duration;
 
     use asupersync::runtime::RuntimeBuilder;
-    use fastmcp_core::McpErrorCode;
+    use fastmcp_core::{McpError, McpErrorCode};
     use fastmcp_protocol::{
         ClientCapabilities, ClientInfo, FinalCoreResult, JsonRpcMessage, JsonRpcRequest,
         JsonRpcResponse, RequestId,
@@ -346,6 +633,106 @@ mod tests {
             }
         }
 
+        async fn call_with_responder<F>(
+            self,
+            cx: &Cx,
+            client: &mut MemoryClient,
+            cancellation: &McpRequestCancellation,
+            deadline: Instant,
+            respond: F,
+        ) -> McpResult<CoreResult>
+        where
+            F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+        {
+            match self {
+                Self::Tool => {
+                    client
+                        .call_tool_with_mrtr_retry(
+                            cx,
+                            cancellation,
+                            deadline,
+                            "interactive",
+                            json!({"value":"résumé 東京"}),
+                            respond,
+                        )
+                        .await
+                }
+                Self::Resource => {
+                    client
+                        .read_resource_with_mrtr_retry(
+                            cx,
+                            cancellation,
+                            deadline,
+                            "file:///interaction-resource",
+                            respond,
+                        )
+                        .await
+                }
+                Self::Prompt => {
+                    client
+                        .get_prompt_with_mrtr_retry(
+                            cx,
+                            cancellation,
+                            deadline,
+                            "interactive",
+                            HashMap::from([("value".to_owned(), "résumé 東京".to_owned())]),
+                            respond,
+                        )
+                        .await
+                }
+            }
+        }
+
+        async fn call_with_async_responder<F>(
+            self,
+            cx: &Cx,
+            client: &mut MemoryClient,
+            cancellation: &McpRequestCancellation,
+            deadline: Instant,
+            respond: F,
+        ) -> McpResult<CoreResult>
+        where
+            F: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+        {
+            match self {
+                Self::Tool => {
+                    client
+                        .call_tool_with_async_mrtr_retry(
+                            cx,
+                            cancellation,
+                            deadline,
+                            "interactive",
+                            json!({"value":"résumé 東京"}),
+                            respond,
+                        )
+                        .await
+                }
+                Self::Resource => {
+                    client
+                        .read_resource_with_async_mrtr_retry(
+                            cx,
+                            cancellation,
+                            deadline,
+                            "file:///interaction-resource",
+                            respond,
+                        )
+                        .await
+                }
+                Self::Prompt => {
+                    client
+                        .get_prompt_with_async_mrtr_retry(
+                            cx,
+                            cancellation,
+                            deadline,
+                            "interactive",
+                            HashMap::from([("value".to_owned(), "résumé 東京".to_owned())]),
+                            respond,
+                        )
+                        .await
+                }
+            }
+        }
+
         fn assert_completed(self, result: CoreResult) {
             // `encode_complete_result`, not `serde_json::to_string`.
             // `CompleteResult<T>` derives only Debug + Clone -- deliberately,
@@ -387,6 +774,367 @@ mod tests {
             assert_eq!(result["com.example/receipt"]["value"], "résumé 東京");
             assert!(source.contains("7.30e-2"));
         }
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn answer_roots(input: &InputRequiredResult) -> McpResult<MrtrInputResponses> {
+        Ok(input
+            .input_requests()
+            .into_iter()
+            .flat_map(|requests| requests.members())
+            .map(|member| (member.name.clone(), json!({"roots":[]})))
+            .collect())
+    }
+
+    fn explicit_builder() -> MemoryClientBuilder {
+        builder().capabilities(serde_json::from_value(json!({"roots":{}})).unwrap())
+    }
+
+    #[test]
+    fn memory_explicit_mrtr_all_verbs_preserve_request_and_exact_result_across_rounds() {
+        fn assert_send<T: Send>(_: T) {}
+
+        run(|cx| async move {
+            for verb in [Verb::Tool, Verb::Resource, Verb::Prompt] {
+                for installed in [false, true] {
+                    let installed_calls = Arc::new(AtomicUsize::new(0));
+                    let builder = if installed {
+                        explicit_builder().reverse_request_handlers(roots_handler(&installed_calls))
+                    } else {
+                        explicit_builder()
+                    };
+                    let (mut client, mut peer) = connected(&cx, builder, json!({})).await;
+                    // These unpolled futures prove the installed-handler and
+                    // explicit-responder APIs remain Send without dispatching
+                    // another operation or duplicating their runtime tests.
+                    let cancellation = McpRequestCancellation::new();
+                    assert_send(client.call_tool(&cx, &cancellation, "interactive", json!({})));
+                    assert_send(client.call_tool_with_mrtr_retry(
+                        &cx,
+                        &cancellation,
+                        Instant::now() + Duration::from_secs(5),
+                        "interactive",
+                        json!({}),
+                        answer_roots,
+                    ));
+                    let mut serving = cx
+                        .spawn(move |peer_cx| async move {
+                            let original = receive(&peer_cx, &mut peer, verb.method(), 2)
+                                .await
+                                .params
+                                .unwrap();
+                            for (key, value) in verb.original().as_object().unwrap() {
+                                assert_eq!(&original[key], value);
+                            }
+                            let challenges = [
+                                json!({"resultType":"input_required", "requestState":"first",
+                                    "inputRequests":{"first":{"method":"roots/list"}}}),
+                                json!({"resultType":"input_required",
+                                    "inputRequests":{"second":{"method":"roots/list"}}}),
+                                json!({"resultType":"input_required", "requestState":"third"}),
+                            ];
+                            for (round, challenge) in challenges.into_iter().enumerate() {
+                                let id = i64::try_from(round).unwrap() + 2;
+                                peer.send_async(&peer_cx, &response(id, challenge.clone()))
+                                    .await
+                                    .unwrap();
+                                let mut retry = receive(&peer_cx, &mut peer, verb.method(), id + 1)
+                                    .await
+                                    .params
+                                    .unwrap();
+                                assert_eq!(
+                                    retry.get("requestState"),
+                                    challenge.get("requestState")
+                                );
+                                let expected_responses = match round {
+                                    0 => Some(json!({"first":{"roots":[]}})),
+                                    1 => Some(json!({"second":{"roots":[]}})),
+                                    _ => None,
+                                };
+                                assert_eq!(
+                                    retry.get("inputResponses"),
+                                    expected_responses.as_ref()
+                                );
+                                retry.as_object_mut().unwrap().remove("requestState");
+                                retry.as_object_mut().unwrap().remove("inputResponses");
+                                assert_eq!(retry, original);
+                            }
+                            let mut complete = verb.completed();
+                            if matches!(verb, Verb::Resource) {
+                                complete["ttlMs"] = json!(60_000);
+                            }
+                            peer.send_async(&peer_cx, &response(5, complete))
+                                .await
+                                .unwrap();
+                            peer
+                        })
+                        .unwrap();
+                    let mut states = Vec::new();
+                    let result = verb
+                        .call_with_responder(
+                            &cx,
+                            &mut client,
+                            &McpRequestCancellation::new(),
+                            Instant::now() + Duration::from_secs(5),
+                            |input| {
+                                states.push(input.request_state().map(str::to_owned));
+                                answer_roots(input)
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    verb.assert_completed(result);
+                    assert_eq!(
+                        states,
+                        [Some("first".to_owned()), None, Some("third".to_owned())]
+                    );
+                    assert_eq!(installed_calls.load(Ordering::Acquire), 0);
+                    assert_eq!(client.next_id, 6);
+                    assert_eq!(client.final_result_cache_stats().fills, 0);
+                    let _peer = serving.join(&cx).await.unwrap();
+                    client.close(&cx).unwrap();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn memory_explicit_mrtr_admits_the_whole_capability_batch_before_callback() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected(&cx, explicit_builder(), json!({})).await;
+            let mut serving = cx
+                .spawn(move |peer_cx| async move {
+                    receive(&peer_cx, &mut peer, "tools/call", 2).await;
+                    let mut challenge = input("not-replayed");
+                    challenge["inputRequests"]["undeclared"] = json!({
+                        "method":"elicitation/create",
+                        "params":{"mode":"form", "message":"Approve",
+                            "requestedSchema":{"type":"object", "properties":{}}},
+                    });
+                    peer.send_async(&peer_cx, &response(2, challenge))
+                        .await
+                        .unwrap();
+                    receive(&peer_cx, &mut peer, "tools/list", 3).await;
+                    peer.send_async(&peer_cx, &response(3, tools()))
+                        .await
+                        .unwrap();
+                    peer
+                })
+                .unwrap();
+            let mut calls = 0;
+            let error = Verb::Tool
+                .call_with_responder(
+                    &cx,
+                    &mut client,
+                    &McpRequestCancellation::new(),
+                    Instant::now() + Duration::from_secs(5),
+                    |input| {
+                        calls += 1;
+                        answer_roots(input)
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidRequest);
+            assert!(error.message.contains("unadvertised client capability"));
+            assert_eq!(calls, 0);
+            assert_eq!(client.next_id, 3);
+            client
+                .list_tools(&cx, &McpRequestCancellation::new(), None)
+                .await
+                .unwrap();
+            let _peer = serving.join(&cx).await.unwrap();
+            client.close(&cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_explicit_mrtr_rejected_or_cancelled_responder_never_sends_a_continuation() {
+        #[derive(Clone, Copy)]
+        enum Stop {
+            Error,
+            Cancel,
+            MissingKey,
+            WrongKey,
+            Late,
+        }
+        run(|cx| async move {
+            for stop in [
+                Stop::Error,
+                Stop::Cancel,
+                Stop::MissingKey,
+                Stop::WrongKey,
+                Stop::Late,
+            ] {
+                let (mut client, mut peer) = connected(&cx, explicit_builder(), json!({})).await;
+                let mut serving = cx
+                    .spawn(move |peer_cx| async move {
+                        receive(&peer_cx, &mut peer, "tools/call", 2).await;
+                        peer.send_async(&peer_cx, &response(2, input("not-replayed")))
+                            .await
+                            .unwrap();
+                        receive(&peer_cx, &mut peer, "tools/list", 3).await;
+                        peer.send_async(&peer_cx, &response(3, tools()))
+                            .await
+                            .unwrap();
+                        peer
+                    })
+                    .unwrap();
+                let cancellation = McpRequestCancellation::new();
+                let deadline = Instant::now()
+                    + if matches!(stop, Stop::Late) {
+                        Duration::from_millis(250)
+                    } else {
+                        Duration::from_secs(5)
+                    };
+                let mut calls = 0;
+                let error = Verb::Tool
+                    .call_with_responder(&cx, &mut client, &cancellation, deadline, |input| {
+                        calls += 1;
+                        match stop {
+                            Stop::Error => Err(McpError::invalid_request("host declined input")),
+                            Stop::Cancel => {
+                                cancellation.cancel();
+                                answer_roots(input)
+                            }
+                            Stop::MissingKey => Ok(MrtrInputResponses::new()),
+                            Stop::WrongKey => Ok(MrtrInputResponses::from([(
+                                "unrequested".to_owned(),
+                                json!({"roots":[]}),
+                            )])),
+                            Stop::Late => {
+                                // Synchronous callbacks cannot be preempted;
+                                // their late answers must still be discarded.
+                                std::thread::sleep(
+                                    deadline.saturating_duration_since(Instant::now())
+                                        + Duration::from_millis(1),
+                                );
+                                answer_roots(input)
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap_err();
+                match stop {
+                    Stop::Error => assert_eq!(error.message, "host declined input"),
+                    Stop::Cancel => assert_eq!(error.code, McpErrorCode::RequestCancelled),
+                    Stop::MissingKey | Stop::WrongKey => {
+                        assert_eq!(error.code, McpErrorCode::InvalidParams);
+                    }
+                    Stop::Late => assert!(error.message.contains("deadline")),
+                }
+                assert_eq!(calls, 1);
+                assert_eq!(client.next_id, 3);
+                assert!(cx.checkpoint().is_ok());
+                client
+                    .list_tools(&cx, &McpRequestCancellation::new(), None)
+                    .await
+                    .unwrap();
+                let _peer = serving.join(&cx).await.unwrap();
+                client.close(&cx).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn memory_explicit_mrtr_cancelled_or_expired_operation_has_no_effects() {
+        run(|cx| async move {
+            for cancelled in [false, true] {
+                let (mut client, mut peer) = connected(&cx, explicit_builder(), json!({})).await;
+                let cancellation = McpRequestCancellation::new();
+                let deadline = if cancelled {
+                    cancellation.cancel();
+                    Instant::now() + Duration::from_secs(5)
+                } else {
+                    Instant::now()
+                };
+                let mut calls = 0;
+                let error = Verb::Tool
+                    .call_with_responder(&cx, &mut client, &cancellation, deadline, |input| {
+                        calls += 1;
+                        answer_roots(input)
+                    })
+                    .await
+                    .unwrap_err();
+                if cancelled {
+                    assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                } else {
+                    assert!(error.message.contains("deadline"));
+                }
+                assert_eq!(calls, 0);
+                assert_eq!(client.next_id, 2);
+                peer.send_async(&cx, &response(2, tools())).await.unwrap();
+                client
+                    .list_tools(&cx, &McpRequestCancellation::new(), None)
+                    .await
+                    .unwrap();
+                receive(&cx, &mut peer, "tools/list", 2).await;
+                client.close(&cx).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn memory_explicit_mrtr_round_and_total_input_limits_precede_callback_effects() {
+        run(|cx| async move {
+            for total_limit in [false, true] {
+                let (mut client, mut peer) = connected(&cx, explicit_builder(), json!({})).await;
+                let (challenges, keys, expected_calls) = if total_limit {
+                    (2, MAX_MRTR_TOTAL_INPUT_RESPONSES / 2 + 1, 1)
+                } else {
+                    (
+                        MAX_MRTR_CONTINUATION_ROUNDS + 1,
+                        1,
+                        MAX_MRTR_CONTINUATION_ROUNDS,
+                    )
+                };
+                let mut serving = cx
+                    .spawn(move |peer_cx| async move {
+                        for round in 0..challenges {
+                            let id = i64::try_from(round).unwrap() + 2;
+                            receive(&peer_cx, &mut peer, "tools/call", id).await;
+                            let inputs = (0..keys)
+                                .map(|key| (format!("roots-{key}"), json!({"method":"roots/list"})))
+                                .collect::<serde_json::Map<_, _>>();
+                            peer.send_async(&peer_cx, &response(id, json!({
+                                "resultType":"input_required", "requestState":format!("round-{round}"),
+                                "inputRequests":inputs,
+                            }))).await.unwrap();
+                        }
+                        let id = i64::try_from(challenges).unwrap() + 2;
+                        receive(&peer_cx, &mut peer, "tools/list", id).await;
+                        peer.send_async(&peer_cx, &response(id, tools())).await.unwrap();
+                        peer
+                    })
+                    .unwrap();
+                let mut calls = 0;
+                let cancellation = McpRequestCancellation::new();
+                let error = Verb::Tool
+                    .call_with_responder(
+                        &cx,
+                        &mut client,
+                        &cancellation,
+                        Instant::now() + Duration::from_secs(5),
+                        |input| {
+                            calls += 1;
+                            answer_roots(input)
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert!(error.message.contains(if total_limit {
+                    "total input-response limit"
+                } else {
+                    "continuation-round limit"
+                }));
+                assert_eq!(calls, expected_calls);
+                assert_eq!(client.next_id, i64::try_from(challenges).unwrap() + 2);
+                client.list_tools(&cx, &cancellation, None).await.unwrap();
+                let _peer = serving.join(&cx).await.unwrap();
+                client.close(&cx).unwrap();
+            }
+        });
     }
 
     #[test]
@@ -1057,6 +1805,317 @@ mod tests {
             client.list_tools(&cx, &cancellation, None).await.unwrap();
             let _peer = serving.join(&cx).await.unwrap();
             client.close(&cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_async_mrtr_all_verbs_preserve_caller_and_exact_results() {
+        fn assert_send<T: Send>(_: T) {}
+
+        run(|cx| async move {
+            for verb in [Verb::Tool, Verb::Resource, Verb::Prompt] {
+                let installed_calls = Arc::new(AtomicUsize::new(0));
+                let (mut client, mut peer) = connected(
+                    &cx,
+                    explicit_builder().reverse_request_handlers(roots_handler(&installed_calls)),
+                    json!({}),
+                )
+                .await;
+                let cancellation = McpRequestCancellation::new();
+                assert_send(client.call_tool_with_async_mrtr_retry(
+                    &cx,
+                    &cancellation,
+                    Instant::now() + Duration::from_secs(5),
+                    "interactive",
+                    json!({}),
+                    |_, input| Box::pin(async move { answer_roots(input) }),
+                ));
+                let mut serving = cx
+                    .spawn(move |peer_cx| async move {
+                        let original = receive(&peer_cx, &mut peer, verb.method(), 2)
+                            .await
+                            .params
+                            .unwrap();
+                        for (key, value) in verb.original().as_object().unwrap() {
+                            assert_eq!(&original[key], value);
+                        }
+                        for (id, challenge) in [
+                            (2, input("first-async-state")),
+                            (
+                                3,
+                                json!({
+                                    "resultType":"input_required",
+                                    "requestState":"state-only-async",
+                                }),
+                            ),
+                        ] {
+                            peer.send_async(&peer_cx, &response(id, challenge.clone()))
+                                .await
+                                .unwrap();
+                            let mut retry = receive(&peer_cx, &mut peer, verb.method(), id + 1)
+                                .await
+                                .params
+                                .unwrap();
+                            assert_eq!(retry.get("requestState"), challenge.get("requestState"));
+                            let answers = retry.as_object_mut().unwrap().remove("inputResponses");
+                            if id == 2 {
+                                assert_eq!(answers, Some(json!({"roots":{"roots":[]}})));
+                            } else {
+                                assert!(answers.is_none());
+                            }
+                            retry.as_object_mut().unwrap().remove("requestState");
+                            assert_eq!(retry, original);
+                        }
+                        let mut complete = verb.completed();
+                        if matches!(verb, Verb::Resource) {
+                            complete["ttlMs"] = json!(60_000);
+                        }
+                        peer.send_async(&peer_cx, &response(4, complete))
+                            .await
+                            .unwrap();
+                        peer
+                    })
+                    .unwrap();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let pending_polls = Arc::new(AtomicUsize::new(0));
+                let observed_calls = Arc::clone(&calls);
+                let observed_pending = Arc::clone(&pending_polls);
+                let expected_task = cx.task_id();
+                let expected_region = cx.region_id();
+                let result = verb
+                    .call_with_async_responder(
+                        &cx,
+                        &mut client,
+                        &cancellation,
+                        Instant::now() + Duration::from_secs(5),
+                        move |caller, input| {
+                            let observed_calls = Arc::clone(&observed_calls);
+                            let observed_pending = Arc::clone(&observed_pending);
+                            Box::pin(async move {
+                                assert_eq!(caller.task_id(), expected_task);
+                                assert_eq!(caller.region_id(), expected_region);
+                                assert_eq!(Cx::current().unwrap().task_id(), expected_task);
+                                assert!(caller.blocking_pool_handle().is_none());
+                                observed_calls.fetch_add(1, Ordering::AcqRel);
+                                let mut yielded = false;
+                                poll_fn(|task| {
+                                    assert_eq!(Cx::current().unwrap().task_id(), expected_task);
+                                    if yielded {
+                                        Poll::Ready(())
+                                    } else {
+                                        yielded = true;
+                                        observed_pending.fetch_add(1, Ordering::AcqRel);
+                                        task.waker().wake_by_ref();
+                                        Poll::Pending
+                                    }
+                                })
+                                .await;
+                                // These borrowed inputs remain usable after a
+                                // real suspension on the operation's own caller.
+                                assert_eq!(caller.region_id(), expected_region);
+                                answer_roots(input)
+                            })
+                        },
+                    )
+                    .await
+                    .unwrap();
+                verb.assert_completed(result);
+                assert_eq!(calls.load(Ordering::Acquire), 2);
+                assert_eq!(pending_polls.load(Ordering::Acquire), 2);
+                assert_eq!(installed_calls.load(Ordering::Acquire), 0);
+                assert_eq!(client.next_id, 5);
+                assert_eq!(client.final_result_cache_stats().fills, 0);
+                assert!(client.take_cancellation_events().is_empty());
+                let _peer = serving.join(&cx).await.unwrap();
+                client.close(&cx).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn memory_async_mrtr_pending_cancel_deadline_or_drop_publishes_no_continuation() {
+        #[derive(Clone, Copy)]
+        enum Stop {
+            Cancel,
+            Deadline,
+            Drop,
+        }
+
+        struct ResponderDrop(Arc<AtomicUsize>);
+
+        impl Drop for ResponderDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        run(|cx| async move {
+            for stop in [Stop::Cancel, Stop::Deadline, Stop::Drop] {
+                let (mut client, mut peer) = connected(&cx, explicit_builder(), json!({})).await;
+                peer.send_async(&cx, &response(2, input("never-continued")))
+                    .await
+                    .unwrap();
+                let cancellation = McpRequestCancellation::new();
+                let started = Arc::new(AtomicUsize::new(0));
+                let dropped = Arc::new(AtomicUsize::new(0));
+                let observed_started = Arc::clone(&started);
+                let observed_dropped = Arc::clone(&dropped);
+                {
+                    let mut waiting = pin!(client.call_tool_with_async_mrtr_retry(
+                        &cx,
+                        &cancellation,
+                        Instant::now() + Duration::from_secs(1),
+                        "interactive",
+                        json!({}),
+                        move |caller, _| {
+                            let started = Arc::clone(&observed_started);
+                            let guard = ResponderDrop(Arc::clone(&observed_dropped));
+                            Box::pin(async move {
+                                let _guard = guard;
+                                assert!(caller.blocking_pool_handle().is_none());
+                                started.fetch_add(1, Ordering::AcqRel);
+                                std::future::pending::<McpResult<MrtrInputResponses>>().await
+                            })
+                        },
+                    ));
+                    poll_fn(|task| {
+                        assert!(waiting.as_mut().poll(task).is_pending());
+                        if started.load(Ordering::Acquire) == 1 {
+                            Poll::Ready(())
+                        } else {
+                            task.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    receive(&cx, &mut peer, "tools/call", 2).await;
+                    match stop {
+                        Stop::Cancel => {
+                            cancellation.cancel();
+                            assert_eq!(
+                                waiting.await.unwrap_err().code,
+                                McpErrorCode::RequestCancelled,
+                            );
+                        }
+                        Stop::Deadline => {
+                            assert!(waiting.await.unwrap_err().message.contains("deadline"));
+                        }
+                        Stop::Drop => {}
+                    }
+                }
+                assert_eq!(started.load(Ordering::Acquire), 1);
+                assert_eq!(dropped.load(Ordering::Acquire), 1);
+                assert_eq!(client.next_id, 3);
+                assert!(cx.checkpoint().is_ok());
+                assert!(client.take_cancellation_events().is_empty());
+                // The original RPC completed with input_required. A callback
+                // cancellation must not send cancellation for a retired RPC,
+                // allocate a continuation ID, or poison the live connection.
+                peer.send_async(&cx, &response(3, tools())).await.unwrap();
+                client
+                    .list_tools(&cx, &McpRequestCancellation::new(), None)
+                    .await
+                    .unwrap();
+                receive(&cx, &mut peer, "tools/list", 3).await;
+                client.close(&cx).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn memory_async_mrtr_rejected_maps_or_capabilities_have_no_continuation() {
+        #[derive(Clone, Copy)]
+        enum Invalid {
+            MissingKey,
+            WrongKey,
+            Unadvertised,
+        }
+
+        run(|cx| async move {
+            for invalid in [Invalid::MissingKey, Invalid::WrongKey, Invalid::Unadvertised] {
+                let (mut client, mut peer) = connected(&cx, explicit_builder(), json!({})).await;
+                let mut challenge = input("not-replayed");
+                if matches!(invalid, Invalid::Unadvertised) {
+                    challenge["inputRequests"]["undeclared"] = json!({
+                        "method":"elicitation/create",
+                        "params":{
+                            "mode":"form",
+                            "message":"Approve",
+                            "requestedSchema":{"type":"object","properties":{}},
+                        },
+                    });
+                }
+                let mut serving = cx
+                    .spawn(move |peer_cx| async move {
+                        receive(&peer_cx, &mut peer, "tools/call", 2).await;
+                        peer.send_async(&peer_cx, &response(2, challenge))
+                            .await
+                            .unwrap();
+                        receive(&peer_cx, &mut peer, "tools/list", 3).await;
+                        peer.send_async(&peer_cx, &response(3, tools()))
+                            .await
+                            .unwrap();
+                        peer
+                    })
+                    .unwrap();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let observed = Arc::clone(&calls);
+                let error = client
+                    .call_tool_with_async_mrtr_retry(
+                        &cx,
+                        &McpRequestCancellation::new(),
+                        Instant::now() + Duration::from_secs(5),
+                        "interactive",
+                        json!({}),
+                        move |_, _| {
+                            observed.fetch_add(1, Ordering::AcqRel);
+                            Box::pin(async move {
+                                let mut yielded = false;
+                                poll_fn(|task| {
+                                    if yielded {
+                                        Poll::Ready(())
+                                    } else {
+                                        yielded = true;
+                                        task.waker().wake_by_ref();
+                                        Poll::Pending
+                                    }
+                                })
+                                .await;
+                                match invalid {
+                                    Invalid::MissingKey | Invalid::Unadvertised => {
+                                        Ok(MrtrInputResponses::new())
+                                    }
+                                    Invalid::WrongKey => Ok(MrtrInputResponses::from([(
+                                        "unrequested".to_owned(),
+                                        json!({"roots":[]}),
+                                    )])),
+                                }
+                            })
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    error.code,
+                    if matches!(invalid, Invalid::Unadvertised) {
+                        McpErrorCode::InvalidRequest
+                    } else {
+                        McpErrorCode::InvalidParams
+                    },
+                );
+                assert_eq!(
+                    calls.load(Ordering::Acquire),
+                    usize::from(!matches!(invalid, Invalid::Unadvertised)),
+                );
+                assert_eq!(client.next_id, 3);
+                assert!(client.take_cancellation_events().is_empty());
+                client
+                    .list_tools(&cx, &McpRequestCancellation::new(), None)
+                    .await
+                    .unwrap();
+                let _peer = serving.join(&cx).await.unwrap();
+                client.close(&cx).unwrap();
+            }
         });
     }
 }

@@ -1,10 +1,11 @@
-//! Explicit, bounded recovery of an owned modern stdio subprocess.
+//! Explicit, bounded recovery of an owned stdio subprocess.
 //!
-//! Recovery replaces a settled connection and repeats discovery. Explicitly
-//! configured catalog subscriptions are re-established with fresh IDs and a
-//! visible observation gap. It never repeats an application RPC or transfers a
-//! request handle between generations. Applications must reconcile effects
-//! before choosing to reissue.
+//! Recovery replaces a settled connection and negotiates its original protocol
+//! policy again. Auto probes and their fresh legacy fallbacks share the same
+//! recovery limits. Explicitly configured modern catalog subscriptions are
+//! re-established on modern replacements with fresh IDs and a visible gap.
+//! It never repeats an application RPC or transfers a request handle between
+//! generations. Applications must reconcile effects before choosing to reissue.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -21,9 +22,10 @@ use fastmcp_core::{McpError, McpErrorCode, McpRequestCancellation, McpResult};
 use fastmcp_protocol::RequestId;
 use serde::{Deserialize, Serialize};
 
+use crate::execution::SubscriptionLifetime;
 use crate::{
-    Client, ClientBuilder, StdioSubscriptionEvent, SubscriptionListenRequest,
-    SubscriptionTimeoutPolicy, is_cleanup_unverified,
+    Client, ClientBuilder, ProtocolEra, ProtocolPolicy, StdioSubscriptionEvent,
+    SubscriptionListenRequest, SubscriptionTimeoutPolicy, is_cleanup_unverified,
 };
 
 const MAX_ATTEMPTS: u32 = 8;
@@ -34,15 +36,19 @@ const CANCEL_SLICE: Duration = Duration::from_millis(25);
 /// Validated finite restart limits for one supervised connection.
 ///
 /// At most `max_attempts` replacement processes may be started in any `window`.
+/// Each Auto probe and its fresh legacy fallback consumes a separate attempt.
 /// One recovery incident also has that elapsed deadline; cancelling or dropping
-/// recovery does not reset it. Exhausting either bound opens this owner's
-/// circuit permanently. A new owner requires a new explicit connection.
+/// recovery does not reset it. An optional total attempt limit also bounds all
+/// replacements across this owner's lifetime, even after a rolling window
+/// expires. Exhausting any bound opens this owner's circuit permanently. A new
+/// owner requires a new explicit connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StdioRestartPolicy {
     max_attempts: u32,
     window: Duration,
     initial_backoff: Duration,
     max_backoff: Duration,
+    total_attempt_limit: Option<u64>,
 }
 
 impl StdioRestartPolicy {
@@ -71,7 +77,23 @@ impl StdioRestartPolicy {
             window,
             initial_backoff,
             max_backoff,
+            total_attempt_limit: None,
         })
+    }
+
+    /// Also bounds replacement spawn attempts across the owner's entire life.
+    ///
+    /// The limit must be positive. Successful discovery, elapsed rolling
+    /// windows, cancellation, and dropped recovery futures never refund an
+    /// attempt. The initial connection does not count as a replacement.
+    pub fn with_total_attempt_limit(mut self, maximum: u64) -> McpResult<Self> {
+        if maximum == 0 {
+            return Err(McpError::invalid_params(
+                "Stdio total restart attempt limit must be positive",
+            ));
+        }
+        self.total_attempt_limit = Some(maximum);
+        Ok(self)
     }
 
     #[must_use]
@@ -93,6 +115,11 @@ impl StdioRestartPolicy {
     pub const fn max_backoff(self) -> Duration {
         self.max_backoff
     }
+
+    #[must_use]
+    pub const fn total_attempt_limit(self) -> Option<u64> {
+        self.total_attempt_limit
+    }
 }
 
 impl Default for StdioRestartPolicy {
@@ -102,6 +129,7 @@ impl Default for StdioRestartPolicy {
             window: Duration::from_secs(60),
             initial_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(5),
+            total_attempt_limit: None,
         }
     }
 }
@@ -230,8 +258,8 @@ pub struct StdioSubscriptionRecovery {
     pub subscription_id: RequestId,
 }
 
-/// Emitted only after a new subprocess completes fresh modern discovery and
-/// any configured catalog listener receives a valid acknowledgement.
+/// Emitted only after a new subprocess completes fresh protocol selection and
+/// any restorable modern catalog listener receives a valid acknowledgement.
 /// All handles and subscriptions from `previous_generation` remain terminal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StdioRecovery {
@@ -239,8 +267,15 @@ pub struct StdioRecovery {
     pub generation: u64,
     pub process_exit: StdioProcessExit,
     pub attempts: u32,
+    pub previous_protocol_era: ProtocolEra,
+    pub protocol_era: ProtocolEra,
     /// A fresh listener, with an explicit gap requiring application resync.
     pub catalog_subscription: Option<StdioSubscriptionRecovery>,
+    /// A formerly live modern listener that cannot be reissued because Auto
+    /// selected exact-2024 on this replacement. Its original ID stays terminal;
+    /// the caller must choose a legacy resource subscription or refresh path.
+    /// Cancelled or expired listeners are not reported as unavailable.
+    pub unavailable_catalog_subscription: Option<RequestId>,
 }
 
 impl StdioRecovery {
@@ -307,14 +342,20 @@ impl std::error::Error for StdioRestartError {}
 #[derive(Clone, Copy, Debug)]
 enum RecoveryPhase {
     Settling,
-    Waiting { until: Instant },
+    Waiting {
+        until: Instant,
+    },
     Initializing,
+    /// An eligible Auto signal is retained before cleanup's first suspension.
+    /// No legacy process may be spawned until that probe is fully settled.
+    FallingBack,
     Restoring,
 }
 
 #[derive(Debug)]
 struct RecoveryIncident {
     previous_generation: u64,
+    previous_protocol_era: ProtocolEra,
     exit: StdioProcessExit,
     deadline: Instant,
     attempts: u32,
@@ -327,15 +368,18 @@ struct ConfiguredCatalogSubscription {
     request: SubscriptionListenRequest,
     timeout_policy: SubscriptionTimeoutPolicy,
     request_id: RequestId,
+    lifetime: SubscriptionLifetime,
 }
 
 /// A caller-owned Unix subprocess connection with explicit crash recovery.
 ///
-/// Configure [`ClientBuilder`] with an explicit `ModernOnly` stdio plan, then
-/// use [`Self::client_mut`] for ordinary operations. After a naturally observed
+/// Configure [`ClientBuilder`] with a stdio protocol plan, then use
+/// [`Self::client_mut`] for ordinary operations. After a naturally observed
 /// child exit interrupts an operation, [`Self::recover`] settles the old scope,
 /// waits with bounded exponential jitter, spawns from frozen configuration and
-/// performs fresh discovery. It never retries the interrupted operation.
+/// performs fresh selection under the original policy. `Auto` repeats isolated
+/// modern discovery and only its eligible fallback starts a fresh legacy child;
+/// `LegacyOnly` sends initialize first. It never retries the interrupted operation.
 ///
 /// Command resolution, cwd and the complete Unicode environment are frozen at
 /// construction. This freezes configuration, not executable file contents.
@@ -343,8 +387,9 @@ struct ConfiguredCatalogSubscription {
 /// is cancelled or dropped. Explicitly close it to report cleanup failures.
 /// [`Self::open_subscriptions_listener`] opts one catalog/resource listener into
 /// recovery. Recovery acknowledges a fresh listener before publishing the new
-/// generation and reports the observation gap. Legacy/Auto selection and Tasks
-/// listener recovery are not provided.
+/// generation and reports the observation gap. A legacy replacement retires a
+/// modern listener and reports it in [`StdioRecovery::unavailable_catalog_subscription`].
+/// Legacy resource subscriptions and Tasks listeners are not automatically reissued.
 ///
 /// ```no_run
 /// use fastmcp_client::{
@@ -409,8 +454,10 @@ impl fmt::Debug for SupervisedStdioClient {
 }
 
 impl SupervisedStdioClient {
-    /// Connects one eagerly initialized generation. Initial startup is a single
-    /// attempt; the restart policy is used only after an observed connection loss.
+    /// Connects one eagerly initialized generation. Initial startup permits one
+    /// selected-policy attempt, including Auto's single eligible fresh fallback,
+    /// within the initial elapsed window. Replacement attempt accounting starts
+    /// only after an observed connection loss.
     pub async fn connect(
         cx: &Cx,
         builder: ClientBuilder,
@@ -436,7 +483,7 @@ impl SupervisedStdioClient {
             seed.copy_from_slice(&random.as_bytes()[..8]);
             let deadline = bounded_deadline(&caller, policy.window);
             let client = builder
-                .spawn_supervised_stdio(&caller, &command, args, deadline)
+                .spawn_supervised_stdio(&caller, &command, args, deadline, false)
                 .map_err(StdioRestartError::Connection)?;
             let mut owner = Self {
                 builder,
@@ -455,14 +502,38 @@ impl SupervisedStdioClient {
                 circuit: None,
                 closed: false,
             };
-            let initialized = owner
-                .client
-                .ensure_initialized_with_cancellation_until(&caller, None, Some(deadline))
-                .await;
-            if let Err(error) = initialized {
-                return Err(owner
-                    .fail_and_close(&caller, StdioRestartError::Connection(error))
-                    .await);
+            loop {
+                match owner.initialize_candidate(&caller, None, deadline).await {
+                    Ok(Some(_)) => {
+                        if let Err(error) = owner.client.close_with_cx(&caller).await {
+                            return Err(StdioRestartError::Cleanup(error));
+                        }
+                        if !owner.cleanly_settled() {
+                            return Err(StdioRestartError::Cleanup(McpError::internal_error(
+                                "Auto stdio probe is not settled",
+                            )));
+                        }
+                        let caller = admit_caller(&caller, None)?;
+                        if Instant::now() >= deadline {
+                            return Err(StdioRestartError::WindowExpired);
+                        }
+                        owner.retain_request_id_floor();
+                        let fallback = owner
+                            .builder
+                            .spawn_supervised_stdio(&caller, &owner.command, args, deadline, true)
+                            .map_err(StdioRestartError::Connection)?;
+                        fallback
+                            .next_id
+                            .fetch_max(owner.request_id_floor, Ordering::SeqCst);
+                        owner.client = fallback;
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        return Err(owner
+                            .fail_and_close(&caller, StdioRestartError::Connection(error))
+                            .await);
+                    }
+                }
             }
             if caller.checkpoint().is_err() || Instant::now() >= deadline {
                 let error = if caller.checkpoint().is_err() {
@@ -479,6 +550,34 @@ impl SupervisedStdioClient {
         .await
     }
 
+    /// Uses the same exact first-probe classifier as ordinary Auto connect.
+    /// A successful selection restores the frozen origin policy; each candidate
+    /// otherwise retains its own selected-era plan and callback configuration.
+    async fn initialize_candidate(
+        &mut self,
+        cx: &Cx,
+        cancellation: Option<&McpRequestCancellation>,
+        deadline: Instant,
+    ) -> McpResult<Option<crate::AutoStdioFallbackSignal>> {
+        let auto_probe = self.builder.selected_protocol_plan().policy() == ProtocolPolicy::Auto
+            && self.client.protocol_policy() == ProtocolPolicy::ModernOnly;
+        let selection = if auto_probe {
+            self.client
+                .initialize_yielding_until(cx, true, cancellation, Some(deadline))
+                .await?
+        } else {
+            self.client
+                .ensure_initialized_with_cancellation_until(cx, cancellation, Some(deadline))
+                .await?;
+            None
+        };
+        if selection.is_none() {
+            self.client
+                .set_protocol_plan_after_selection(self.builder.selected_protocol_plan().clone());
+        }
+        Ok(selection)
+    }
+
     /// Returns the committed generation, starting at one. It changes only after
     /// complete discovery and never wraps or reuses an earlier generation.
     #[must_use]
@@ -490,6 +589,29 @@ impl SupervisedStdioClient {
     #[must_use]
     pub const fn restart_attempts(&self) -> u64 {
         self.total_attempts
+    }
+
+    /// Returns locally recorded natural exit evidence for the current generation.
+    ///
+    /// This reads the connection owner's OS observation, never peer error data.
+    /// It does not probe a process or settle a pending send failure. Closed
+    /// owners, open circuits, and an incident already being recovered return
+    /// `None`. Evidence permits reporting a connection gap; [`Self::recover`]
+    /// still checks cleanup and the remaining restart budget before replacing
+    /// the process.
+    #[must_use]
+    pub fn restartable_exit(&self) -> Option<StdioProcessExit> {
+        if self.closed || self.circuit.is_some() || self.recovery.is_some() {
+            return None;
+        }
+        match self.client.stdio_restart_observation {
+            Some(StdioRestartObservation::Exited { generation, exit })
+                if generation == self.generation =>
+            {
+                Some(exit)
+            }
+            _ => None,
+        }
     }
 
     /// Exposes the current client's immutable diagnostics, even after failure.
@@ -517,8 +639,11 @@ impl SupervisedStdioClient {
     /// The request and local resource relationships are bounded by the ordinary
     /// subscription admission rules. This commits the initial listen; consume
     /// its acknowledgement through [`Self::next_subscription_event_with_cx`].
-    /// Every replacement uses the same requested filter and timeout policy,
+    /// Every replacement uses the same requested filter and idle policy,
     /// but negotiates a new accepted subset and reports a gap in [`StdioRecovery`].
+    /// The original caller, cancellation token and absolute deadline remain
+    /// authoritative, including time spent disconnected or in recovery. An
+    /// expired or cancelled listener is never re-established by a fresh caller.
     /// Tasks listeners and application requests are never replayed.
     pub async fn open_subscriptions_listener(
         &mut self,
@@ -539,21 +664,33 @@ impl SupervisedStdioClient {
             if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
                 return Err(StdioRestartError::Cancelled);
             }
+            let caller =
+                with_caller_context(cx, || Cx::current().expect("explicit caller installed"));
             self.client
-                .open_subscriptions_listener_with_timeout_policy(request.clone(), timeout_policy)
+                .open_subscriptions_listener_with_retained_lifetime(
+                    &caller,
+                    request.clone(),
+                    timeout_policy,
+                    Some(cancellation),
+                    None,
+                )
                 .map_err(StdioRestartError::Subscription)?;
-            let request_id = self
+            let live = self
                 .client
                 .live_catalog_subscription
                 .as_ref()
-                .expect("a successful listen installs its owner")
+                .expect("a successful listen installs its owner");
+            let request_id = live.execution.request_id().clone();
+            let lifetime = live
                 .execution
-                .request_id()
-                .clone();
+                .execution
+                .subscription_lifetime()
+                .expect("a committed listener retains its original lifetime");
             self.catalog_subscription = Some(ConfiguredCatalogSubscription {
                 request,
                 timeout_policy,
                 request_id: request_id.clone(),
+                lifetime,
             });
             self.retain_request_id_floor();
             Ok(request_id)
@@ -663,7 +800,8 @@ impl SupervisedStdioClient {
             .catalog_subscription
             .as_ref()
             .is_some_and(|configured| {
-                self.client
+                !configured.lifetime.is_stopped()
+                    && self.client
                     .live_catalog_subscription
                     .as_ref()
                     .is_some_and(|live| {
@@ -680,6 +818,65 @@ impl SupervisedStdioClient {
         if !restartable {
             self.catalog_subscription = None;
         }
+    }
+
+    /// Retires a stopped opt-in without granting a new subscription lifetime.
+    /// A provisional listener already sent before expiry still owns its one
+    /// cancellation control; complete that control before publishing recovery.
+    fn retire_stopped_catalog_subscription(&mut self, cx: &Cx) -> McpResult<bool> {
+        if !self
+            .catalog_subscription
+            .as_ref()
+            .is_some_and(|configured| configured.lifetime.is_stopped())
+        {
+            return Ok(false);
+        }
+        if self
+            .recovery
+            .as_ref()
+            .is_some_and(|incident| matches!(incident.phase, RecoveryPhase::Restoring))
+        {
+            self.client.cancel_live_catalog_subscription(cx)?;
+        }
+        self.catalog_subscription = None;
+        if let Some(incident) = self.recovery.as_mut() {
+            incident.acknowledgement_deadline = None;
+        }
+        Ok(true)
+    }
+
+    /// A local listener stop may race the supervisor's preflight check. It
+    /// does not make a healthy provisional connection unusable. Peer errors,
+    /// failed control writes and cleanup failures retain their terminal path.
+    fn retire_local_subscription_stop(
+        &mut self,
+        cx: &Cx,
+        error: &McpError,
+    ) -> McpResult<bool> {
+        let local_stop = error.code == McpErrorCode::RequestCancelled
+            || (error.code == McpErrorCode::InternalError
+                && error.message == "Request timed out at the absolute deadline"
+                && error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("timeoutSource"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("absolute"));
+        if !local_stop
+            || !matches!(
+                self.client.stdio_restart_observation,
+                Some(StdioRestartObservation::Provisional)
+            )
+            || self.client.transport_is_closed()
+            || self.client.has_pending_cleanup_error()
+            || self.client.cleanup_error.is_some()
+            || self.client.multiplexed_executor.as_ref().is_none_or(|executor| {
+                executor.executor.terminal_error().is_some()
+            })
+        {
+            return Ok(false);
+        }
+        self.retire_stopped_catalog_subscription(cx)
     }
 
     /// Recovers only a child exit proven before cleanup began. Protocol errors,
@@ -709,11 +906,10 @@ impl SupervisedStdioClient {
         }
         if self.recovery.is_none() {
             self.client.settle_supervised_stdio_send_failure();
-            let Some(StdioRestartObservation::Exited { generation, exit }) =
-                self.client.stdio_restart_observation
-            else {
+            let Some(exit) = self.restartable_exit() else {
                 return Err(StdioRestartError::NotRestartable);
             };
+            let generation = self.generation;
             self.retain_restartable_catalog_subscription();
             self.retain_request_id_floor();
             let now = Instant::now();
@@ -728,6 +924,10 @@ impl SupervisedStdioClient {
             // cancelling recovery must not manufacture fresh elapsed windows.
             self.recovery = Some(RecoveryIncident {
                 previous_generation: generation,
+                previous_protocol_era: self
+                    .client
+                    .selected_protocol_era()
+                    .expect("an active supervised generation has selected an era"),
                 exit,
                 deadline: bounded_deadline(cx, self.policy.window),
                 attempts: 0,
@@ -744,7 +944,7 @@ impl SupervisedStdioClient {
                 .phase;
             // Settlement runs before cancellation can return. The old client
             // remains owned if an interrupted close needs a later explicit close.
-            if matches!(phase, RecoveryPhase::Settling) {
+            if matches!(phase, RecoveryPhase::Settling | RecoveryPhase::FallingBack) {
                 if let Err(error) = self.client.close_with_cx(cx).await {
                     let error = StdioRestartError::Cleanup(error);
                     self.circuit = Some(error.clone());
@@ -752,12 +952,14 @@ impl SupervisedStdioClient {
                 }
                 if !self.cleanly_settled() {
                     let error = StdioRestartError::Cleanup(McpError::internal_error(
-                        "Previous stdio generation is not settled",
+                        "Previous stdio process is not settled",
                     ));
                     self.circuit = Some(error.clone());
                     return Err(error);
                 }
-                self.schedule_backoff();
+                if matches!(phase, RecoveryPhase::Settling) {
+                    self.schedule_backoff();
+                }
             }
             if matches!(
                 phase,
@@ -783,6 +985,17 @@ impl SupervisedStdioClient {
                 return Err(StdioRestartError::Cancelled);
             }
             let caller = admit_caller(cx, Some(cancellation))?;
+            match self.retire_stopped_catalog_subscription(&caller) {
+                Ok(true) if matches!(phase, RecoveryPhase::Restoring) => {
+                    return self.publish_recovery(&caller, cancellation, None).await;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return Err(self
+                        .fail_and_close(&caller, StdioRestartError::Subscription(error))
+                        .await);
+                }
+            }
             let remaining = caller.budget().remaining_time(caller.now());
             let incident = self.recovery.as_mut().expect("recovery incident retained");
             if let Some(remaining) = remaining {
@@ -797,13 +1010,25 @@ impl SupervisedStdioClient {
             }
             match incident.phase {
                 RecoveryPhase::Settling => unreachable!("settlement advances before admission"),
-                RecoveryPhase::Waiting { until } => {
-                    if self.attempts.len() >= self.policy.max_attempts as usize {
+                phase @ (RecoveryPhase::Waiting { .. } | RecoveryPhase::FallingBack) => {
+                    if self.attempts.len() >= self.policy.max_attempts as usize
+                        || self.total_attempts == u64::MAX
+                        || self
+                            .policy
+                            .total_attempt_limit
+                            .is_some_and(|maximum| self.total_attempts >= maximum)
+                    {
                         return Err(self
                             .fail_and_close(&caller, StdioRestartError::AttemptsExhausted)
                             .await);
                     }
-                    let remaining = until.saturating_duration_since(Instant::now());
+                    let legacy_fallback = matches!(phase, RecoveryPhase::FallingBack);
+                    let remaining = match phase {
+                        RecoveryPhase::Waiting { until } => {
+                            until.saturating_duration_since(Instant::now())
+                        }
+                        _ => Duration::ZERO,
+                    };
                     if !remaining.is_zero() {
                         let delay = remaining
                             .min(CANCEL_SLICE)
@@ -821,6 +1046,7 @@ impl SupervisedStdioClient {
                         &self.command,
                         &args,
                         deadline,
+                        legacy_fallback,
                     ) {
                         Ok(mut client) => {
                             // Store ownership and phase before the handshake's
@@ -849,15 +1075,21 @@ impl SupervisedStdioClient {
                 RecoveryPhase::Initializing => {
                     let deadline = incident.deadline;
                     match self
-                        .client
-                        .ensure_initialized_with_cancellation_until(
-                            &caller,
-                            Some(cancellation),
-                            Some(deadline),
-                        )
+                        .initialize_candidate(&caller, Some(cancellation), deadline)
                         .await
                     {
-                        Ok(()) => {
+                        Ok(Some(_)) => {
+                            // Retain the exact classifier outcome before the
+                            // probe cleanup can suspend. Resuming recovery may
+                            // finish this cleanup but cannot probe on this PID
+                            // again or refund its attempt/deadline.
+                            self.recovery
+                                .as_mut()
+                                .expect("recovery incident retained")
+                                .phase = RecoveryPhase::FallingBack;
+                            continue;
+                        }
+                        Ok(None) => {
                             if cancellation.is_cancel_requested() || caller.checkpoint().is_err() {
                                 // Do not expose a fully initialized provisional
                                 // executor under the previous generation when
@@ -885,13 +1117,45 @@ impl SupervisedStdioClient {
                                     .fail_and_close(&caller, StdioRestartError::WindowExpired)
                                     .await);
                             }
+                            // Discovery can outlive the original subscription
+                            // even when this recovery caller is still live.
+                            if let Err(error) = self.retire_stopped_catalog_subscription(&caller) {
+                                return Err(self
+                                    .fail_and_close(
+                                        &caller,
+                                        StdioRestartError::Subscription(error),
+                                    )
+                                    .await);
+                            }
+                            if self.client.selected_protocol_era() != Some(ProtocolEra::Modern2026) {
+                                return self.publish_recovery(&caller, cancellation, None).await;
+                            }
                             if let Some(configured) = &self.catalog_subscription {
                                 if let Err(error) =
-                                    self.client.open_subscriptions_listener_with_timeout_policy(
+                                    self.client.open_subscriptions_listener_with_retained_lifetime(
+                                        &configured.lifetime.caller,
                                         configured.request.clone(),
                                         configured.timeout_policy,
+                                        configured.lifetime.request_cancellation.as_ref(),
+                                        Some(configured.lifetime.absolute_deadline),
                                     )
                                 {
+                                    match self.retire_local_subscription_stop(&caller, &error) {
+                                        Ok(true) => {
+                                            return self
+                                                .publish_recovery(&caller, cancellation, None)
+                                                .await;
+                                        }
+                                        Ok(false) => {}
+                                        Err(cleanup) => {
+                                            return Err(self
+                                                .fail_and_close(
+                                                    &caller,
+                                                    StdioRestartError::Subscription(cleanup),
+                                                )
+                                                .await);
+                                        }
+                                    }
                                     return Err(self
                                         .fail_and_close(
                                             &caller,
@@ -1024,6 +1288,55 @@ impl SupervisedStdioClient {
                                 .await);
                         }
                         Err(error) => {
+                            match self.retire_local_subscription_stop(&caller, &error) {
+                                Ok(true) => {
+                                    return self
+                                        .publish_recovery(&caller, cancellation, None)
+                                        .await;
+                                }
+                                Ok(false) => {}
+                                Err(cleanup) => {
+                                    return Err(self
+                                        .fail_and_close(
+                                            &caller,
+                                            StdioRestartError::Subscription(cleanup),
+                                        )
+                                        .await);
+                                }
+                            }
+                            // Discovery alone does not publish a replacement.
+                            // A natural exit while restoring its listener may
+                            // spend another attempt in this same incident, but
+                            // only the transport's pre-cleanup OS observation
+                            // can authorize it. Protocol errors and a live
+                            // child closing stdout remain terminal.
+                            let natural_exit = matches!(
+                                self.client.stdio_restart_observation,
+                                Some(StdioRestartObservation::ProvisionalExited { .. })
+                            );
+                            if natural_exit {
+                                if let Err(cleanup) = self.client.close_with_cx(&caller).await {
+                                    let error = StdioRestartError::Cleanup(cleanup);
+                                    self.circuit = Some(error.clone());
+                                    return Err(error);
+                                }
+                                if is_cleanup_unverified(&error) || !self.cleanly_settled() {
+                                    return Err(self
+                                        .fail_and_close(&caller, StdioRestartError::Cleanup(error))
+                                        .await);
+                                }
+                                // Keep the original configured subscription ID
+                                // until publication. Retaining the provisional
+                                // listener here would erase the opt-in because
+                                // it necessarily has a different request ID.
+                                self.schedule_backoff();
+                                if cancellation.is_cancel_requested()
+                                    || caller.checkpoint().is_err()
+                                {
+                                    return Err(StdioRestartError::Cancelled);
+                                }
+                                continue;
+                            }
                             return Err(self
                                 .fail_and_close(&caller, StdioRestartError::Subscription(error))
                                 .await);
@@ -1038,7 +1351,7 @@ impl SupervisedStdioClient {
         &mut self,
         cx: &Cx,
         cancellation: &McpRequestCancellation,
-        catalog_subscription: Option<StdioSubscriptionRecovery>,
+        mut catalog_subscription: Option<StdioSubscriptionRecovery>,
     ) -> Result<StdioRecovery, StdioRestartError> {
         if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
             if let Err(error) = self.client.close_with_cx(cx).await {
@@ -1059,6 +1372,17 @@ impl SupervisedStdioClient {
             self.schedule_backoff();
             return Err(StdioRestartError::Cancelled);
         }
+        if self.catalog_subscription.is_some() {
+            match self.retire_stopped_catalog_subscription(cx) {
+                Ok(true) => catalog_subscription = None,
+                Ok(false) => {}
+                Err(error) => {
+                    return Err(self
+                        .fail_and_close(cx, StdioRestartError::Subscription(error))
+                        .await);
+                }
+            }
+        }
         let incident = self
             .recovery
             .as_ref()
@@ -1077,6 +1401,17 @@ impl SupervisedStdioClient {
                 .fail_and_close(cx, StdioRestartError::AttemptsExhausted)
                 .await);
         };
+        let protocol_era = self
+            .client
+            .selected_protocol_era()
+            .expect("a completed supervised handshake has selected an era");
+        let unavailable_catalog_subscription = if protocol_era == ProtocolEra::Legacy2024 {
+            self.catalog_subscription
+                .take()
+                .map(|configured| configured.request_id)
+        } else {
+            None
+        };
         if let Some(restored) = &catalog_subscription {
             let configured = self
                 .catalog_subscription
@@ -1093,7 +1428,10 @@ impl SupervisedStdioClient {
             generation,
             process_exit: incident.exit,
             attempts: incident.attempts,
+            previous_protocol_era: incident.previous_protocol_era,
+            protocol_era,
             catalog_subscription,
+            unavailable_catalog_subscription,
         })
     }
 
@@ -1149,7 +1487,7 @@ impl SupervisedStdioClient {
 }
 
 impl ClientBuilder {
-    /// Connects an explicitly supervised ModernOnly Unix stdio session.
+    /// Connects a Unix stdio session with bounded, policy-preserving recovery.
     pub async fn connect_supervised_stdio_with_cx(
         self,
         cx: &Cx,
@@ -1235,6 +1573,9 @@ async fn wait_slice(
     .await
 }
 
+#[cfg(all(test, feature = "legacy-2024-11-05"))]
+mod negotiation_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1305,11 +1646,36 @@ while IFS= read -r request; do
             accepted='{"toolsListChanged":true}'
             if [ "$first_process" = no ]; then
                 case "$SUPERVISION_MODE" in
-                    restore-rejected)
+                    restore-rejected-exit|restore-broadens-exit|restore-malformed-exit|restore-live-eof)
+                        printf '%s\n' restore-wait >> "$SUPERVISION_LOG"
+                        while [ ! -f "$SUPERVISION_GATE" ]; do sleep 0.01; done
+                        ;;
+                esac
+                case "$SUPERVISION_MODE" in
+                    restore-rejected|restore-rejected-exit)
                         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unsupported"}}\n' "$request_id"
+                        if [ "$SUPERVISION_MODE" = restore-rejected-exit ]; then exit 24; fi
                         continue
                         ;;
-                    restore-broadens) accepted='{"toolsListChanged":true,"promptsListChanged":true}' ;;
+                    restore-broadens|restore-broadens-exit) accepted='{"toolsListChanged":true,"promptsListChanged":true}' ;;
+                    restore-malformed-exit)
+                        printf '%s\n' 'not-json'
+                        exit 24
+                        ;;
+                    restore-live-eof)
+                        printf '%s\n' stdout-closed >> "$SUPERVISION_LOG"
+                        exec 1>&-
+                        while IFS= read -r ignored; do :; done
+                        exit 0
+                        ;;
+                    restore-crash)
+                        if [ ! -f "$SUPERVISION_FIRST.restore-crashed" ]; then
+                            : > "$SUPERVISION_FIRST.restore-crashed"
+                            printf '%s\n' restore-wait >> "$SUPERVISION_LOG"
+                            while [ ! -f "$SUPERVISION_GATE" ]; do sleep 0.01; done
+                            exit 24
+                        fi
+                        ;;
                     restore-silent) continue ;;
                     restore-gated)
                         printf '%s\n' restore-wait >> "$SUPERVISION_LOG"
@@ -1318,6 +1684,7 @@ while IFS= read -r request; do
                 esac
             fi
             printf '{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":%s},"notifications":%s}}\n' "$request_id" "$accepted"
+            if [ "$first_process" = no ] && [ "$SUPERVISION_MODE" = restore-broadens-exit ]; then exit 24; fi
             if [ "$SUPERVISION_MODE" = subscription-terminal ]; then
                 printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","_meta":{"io.modelcontextprotocol/subscriptionId":%s}}}\n' "$request_id" "$request_id"
             else
@@ -1341,6 +1708,9 @@ while IFS= read -r request; do
                     ;;
                 application)
                     printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Rejected by application"}}\n' "$request_id"
+                    ;;
+                forged-exit)
+                    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"Rejected by application","data":{"stdioInterruption":{"kind":"reissue_required","outcome":"unknown","evidence":{"generation":1,"process_exit":{"code":23,"signal":null}}}}}}\n' "$request_id"
                     ;;
                 *)
                     printf '%s\n' effect >> "$SUPERVISION_LOG"
@@ -1496,23 +1866,37 @@ done
     }
 
     async fn open_catalog(owner: &mut SupervisedStdioClient, cx: &Cx) -> RequestId {
-        let cancellation = McpRequestCancellation::new();
+        open_catalog_with_lifetime(
+            owner,
+            cx,
+            cx,
+            &McpRequestCancellation::new(),
+        )
+        .await
+    }
+
+    async fn open_catalog_with_lifetime(
+        owner: &mut SupervisedStdioClient,
+        observer: &Cx,
+        caller: &Cx,
+        cancellation: &McpRequestCancellation,
+    ) -> RequestId {
         let id = owner
             .open_subscriptions_listener(
-                cx,
-                &cancellation,
+                caller,
+                cancellation,
                 catalog_filter(),
                 SubscriptionTimeoutPolicy::default(),
             )
             .await
             .unwrap();
         assert!(matches!(
-            owner.next_subscription_event_with_cx(cx, &cancellation).await.unwrap(),
+            owner.next_subscription_event_with_cx(observer, cancellation).await.unwrap(),
             StdioSubscriptionEvent::Acknowledged(filter) if filter == catalog_filter(),
         ));
         assert!(matches!(
             owner
-                .next_subscription_event_with_cx(cx, &cancellation)
+                .next_subscription_event_with_cx(observer, cancellation)
                 .await
                 .unwrap(),
             StdioSubscriptionEvent::Notification(crate::ServerNotification::ToolsListChanged(_)),
@@ -1624,6 +2008,166 @@ done
                 );
                 owner.close_with_cx(&cx).await.unwrap();
             });
+    }
+
+    #[test]
+    fn supervised_stdio_subscription_repeated_recovery_preserves_absolute_deadline() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                let fixture = Fixture::new();
+                let mut owner = fixture.connect(&cx, "effect", quick_policy(3)).await;
+                open_catalog(&mut owner, &cx).await;
+                let original_deadline = owner
+                    .catalog_subscription
+                    .as_ref()
+                    .unwrap()
+                    .lifetime
+                    .absolute_deadline;
+                let cancellation = McpRequestCancellation::new();
+                for generation in 2..=3 {
+                    let _ = crash(&mut owner, &cx).await;
+                    let recovered = owner.recover(&cx, &cancellation).await.unwrap();
+                    assert_eq!(recovered.generation, generation);
+                    assert!(recovered.catalog_subscription.is_some());
+                    let live = owner.client.live_catalog_subscription.as_ref().unwrap();
+                    let restored = live.execution.execution.subscription_lifetime().unwrap();
+                    assert_eq!(
+                        restored.absolute_deadline,
+                        original_deadline,
+                        "restarting the process must not renew the listener lifetime"
+                    );
+                    assert_eq!(
+                        owner.catalog_subscription.as_ref().unwrap().lifetime.absolute_deadline,
+                        original_deadline
+                    );
+                    assert!(matches!(
+                        owner.next_subscription_event_with_cx(&cx, &cancellation).await.unwrap(),
+                        StdioSubscriptionEvent::Acknowledged(_)
+                    ));
+                    assert!(matches!(
+                        owner.next_subscription_event_with_cx(&cx, &cancellation).await.unwrap(),
+                        StdioSubscriptionEvent::Notification(_)
+                    ));
+                }
+                assert_eq!(fixture.count("listen"), 3);
+                assert_eq!(fixture.count("effect"), 2);
+                owner.close_with_cx(&cx).await.unwrap();
+            });
+    }
+
+    #[test]
+    fn supervised_stdio_subscription_original_cancellation_during_disconnect_is_terminal() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let subscription_caller = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            for cancel_caller in [false, true] {
+                let fixture = Fixture::new();
+                let mut owner = fixture.connect(&cx, "effect", quick_policy(3)).await;
+                let cancellation = McpRequestCancellation::new();
+                open_catalog_with_lifetime(
+                    &mut owner,
+                    &cx,
+                    &subscription_caller,
+                    &cancellation,
+                )
+                .await;
+                let _ = crash(&mut owner, &cx).await;
+                if cancel_caller {
+                    subscription_caller.set_cancel_requested(true);
+                } else {
+                    cancellation.cancel();
+                }
+                let recovered = owner
+                    .recover(&cx, &McpRequestCancellation::new())
+                    .await
+                    .unwrap();
+                assert_eq!(recovered.generation, 2);
+                assert!(recovered.catalog_subscription.is_none());
+                assert!(owner.catalog_subscription.is_none());
+                assert!(owner.client.live_catalog_subscription.is_none());
+                assert_eq!(
+                    fixture.count("listen"),
+                    1,
+                    "fresh recovery authority cannot revive the original cancelled listener"
+                );
+                assert!(cx.checkpoint().is_ok());
+                owner.close_with_cx(&cx).await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn supervised_stdio_subscription_original_clock_expiring_during_discovery_is_terminal() {
+        use asupersync::time::{TimerDriverHandle, VirtualClock};
+        use asupersync::{Budget, Time};
+        use std::sync::Arc;
+
+        let clock = Arc::new(VirtualClock::new());
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_timer_driver(TimerDriverHandle::with_virtual_clock(Arc::clone(&clock)))
+            .build()
+            .unwrap();
+        let original_deadline = Time::from_nanos(3_600_000_000_000);
+        let subscription_caller =
+            runtime.request_cx_with_budget(Budget::INFINITE.with_deadline(original_deadline));
+        let mut scenario = Box::pin(async {
+            let cx = Cx::current().unwrap();
+            let fixture = Fixture::new();
+            let mut owner = fixture.connect(&cx, "gated", quick_policy(3)).await;
+            let cancellation = McpRequestCancellation::new();
+            open_catalog_with_lifetime(
+                &mut owner,
+                &cx,
+                &subscription_caller,
+                &cancellation,
+            )
+            .await;
+            let _ = crash(&mut owner, &cx).await;
+            let recovery_cancellation = McpRequestCancellation::new();
+            let mut recovery = Box::pin(owner.recover(&cx, &recovery_cancellation));
+            let fixture_deadline = Instant::now() + Duration::from_secs(3);
+            while fixture.count("discovery") < 2 {
+                poll_fn(|task_cx| {
+                    assert!(recovery.as_mut().poll(task_cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert!(Instant::now() < fixture_deadline);
+                asupersync::time::sleep(cx.now(), Duration::from_millis(2)).await;
+            }
+            // Both contexts use one runtime. Only the original has this
+            // finite budget; the fresh recovery caller cannot replace it.
+            assert!(subscription_caller.now() < original_deadline);
+            clock.advance(original_deadline.duration_since(subscription_caller.now()));
+            assert!(subscription_caller.now() >= original_deadline);
+            std::fs::write(&fixture.gate, b"discovery").unwrap();
+            let recovered = recovery.await.unwrap();
+            assert_eq!(recovered.generation, 2);
+            assert!(recovered.catalog_subscription.is_none());
+            assert!(owner.client.live_catalog_subscription.is_none());
+            assert_eq!(fixture.count("listen"), 1);
+            assert!(cx.checkpoint().is_ok());
+            owner.close_with_cx(&cx).await.unwrap();
+        });
+        // This test owns virtual time. Advance between polls while the real
+        // subprocess reaches each gate; no second runtime lends I/O authority.
+        runtime.block_on(poll_fn(|task_cx| {
+            let result = scenario.as_mut().poll(task_cx);
+            if result.is_pending() {
+                clock.advance(1_000_000);
+                task_cx.waker().wake_by_ref();
+            }
+            result
+        }));
+        drop(scenario);
+        drop(subscription_caller);
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
     }
 
     #[test]
@@ -1899,6 +2443,151 @@ done
     }
 
     #[test]
+    fn supervised_stdio_subscription_restoration_crash_uses_original_attempt_budget() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                for attempts in [1, 2] {
+                    let fixture = Fixture::new();
+                    let mut owner = fixture
+                        .connect(&cx, "restore-crash", quick_policy(attempts))
+                        .await;
+                    let old_id = open_catalog(&mut owner, &cx).await;
+                    let _ = crash(&mut owner, &cx).await;
+                    let cancellation = McpRequestCancellation::new();
+                    drop_recovery_after_listen(&mut owner, &cx, &cancellation, &fixture).await;
+                    let original_deadline = owner.recovery.as_ref().unwrap().deadline;
+                    assert!(matches!(
+                        owner.recovery.as_ref().unwrap().phase,
+                        RecoveryPhase::Restoring
+                    ));
+                    assert_eq!(owner.generation(), 1);
+                    assert_eq!(owner.restart_attempts(), 1);
+                    assert_eq!(owner.catalog_subscription.as_ref().unwrap().request_id, old_id);
+                    std::fs::write(&fixture.gate, b"exit").unwrap();
+                    wait_for_exit(&mut owner, &cx).await;
+
+                    let result = owner.recover(&cx, &cancellation).await;
+                    if attempts == 1 {
+                        assert!(matches!(result, Err(StdioRestartError::AttemptsExhausted)));
+                        assert_eq!(owner.generation(), 1);
+                        assert_eq!(owner.recovery.as_ref().unwrap().deadline, original_deadline);
+                        assert!(owner.cleanly_settled());
+                        assert!(matches!(
+                            owner.recover(&cx, &McpRequestCancellation::new()).await,
+                            Err(StdioRestartError::AttemptsExhausted)
+                        ));
+                        assert_eq!(fixture.count("start"), 2);
+                    } else {
+                        let recovery = result.unwrap();
+                        assert_eq!((recovery.previous_generation, recovery.generation), (1, 2));
+                        assert_eq!(recovery.attempts, 2);
+                        // The failed replacement's exit is not substituted for
+                        // the original interrupted generation's crash evidence.
+                        assert_eq!(recovery.process_exit.code, Some(23));
+                        let restored = recovery.catalog_subscription.unwrap();
+                        assert_eq!(restored.previous_subscription_id, old_id);
+                        let discoveries = fixture.ids("discovery");
+                        let listeners = fixture.ids("listen");
+                        assert_eq!(discoveries.len(), 3);
+                        assert_eq!(listeners.len(), 3);
+                        assert!(discoveries.windows(2).all(|pair| pair[0] < pair[1]));
+                        assert!(listeners.windows(2).all(|pair| pair[0] < pair[1]));
+                        assert!(discoveries[2] > listeners[1]);
+                        assert_eq!(restored.subscription_id, RequestId::Number(listeners[2]));
+                        assert!(matches!(
+                            owner
+                                .next_subscription_event_with_cx(&cx, &cancellation)
+                                .await
+                                .unwrap(),
+                            StdioSubscriptionEvent::Acknowledged(filter) if filter == catalog_filter()
+                        ));
+                        assert!(matches!(
+                            owner
+                                .next_subscription_event_with_cx(&cx, &cancellation)
+                                .await
+                                .unwrap(),
+                            StdioSubscriptionEvent::Notification(
+                                crate::ServerNotification::ToolsListChanged(_)
+                            )
+                        ));
+                        owner
+                            .client_mut()
+                            .unwrap()
+                            .request_core_with_cx(&cx, &cancellation, "tools/list", json!({}))
+                            .await
+                            .unwrap();
+                        assert_eq!(fixture.count("list"), 1);
+                    }
+                    assert_eq!(owner.restart_attempts(), u64::from(attempts));
+                    assert_eq!(fixture.count("effect"), 1);
+                    owner.close_with_cx(&cx).await.unwrap();
+                }
+            });
+    }
+
+    #[test]
+    fn supervised_stdio_subscription_protocol_exit_or_live_eof_never_authorizes_retry() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                for mode in [
+                    "restore-rejected-exit",
+                    "restore-broadens-exit",
+                    "restore-malformed-exit",
+                    "restore-live-eof",
+                ] {
+                    let fixture = Fixture::new();
+                    let mut owner = fixture.connect(&cx, mode, quick_policy(3)).await;
+                    open_catalog(&mut owner, &cx).await;
+                    let _ = crash(&mut owner, &cx).await;
+                    let cancellation = McpRequestCancellation::new();
+                    drop_recovery_after_listen(&mut owner, &cx, &cancellation, &fixture).await;
+                    std::fs::write(&fixture.gate, b"respond").unwrap();
+                    if mode == "restore-live-eof" {
+                        let deadline = Instant::now() + Duration::from_secs(3);
+                        while fixture.count("stdout-closed") == 0 {
+                            assert!(Instant::now() < deadline, "fixture did not close stdout");
+                            asupersync::time::sleep(cx.now(), Duration::from_millis(2)).await;
+                        }
+                        assert!(
+                            owner
+                                .client
+                                .child
+                                .as_mut()
+                                .unwrap()
+                                .try_wait()
+                                .unwrap()
+                                .is_none()
+                        );
+                    } else {
+                        // Even a proven exit cannot turn an earlier malformed
+                        // or rejected acknowledgement into restart authority.
+                        wait_for_exit(&mut owner, &cx).await;
+                    }
+                    assert!(matches!(
+                        owner.recover(&cx, &cancellation).await,
+                        Err(StdioRestartError::Subscription(_))
+                    ));
+                    assert_eq!(owner.generation(), 1);
+                    assert!(owner.cleanly_settled());
+                    assert!(matches!(
+                        owner.recover(&cx, &McpRequestCancellation::new()).await,
+                        Err(StdioRestartError::Subscription(_))
+                    ));
+                    assert_eq!(owner.restart_attempts(), 1);
+                    assert_eq!(fixture.count("listen"), 2);
+                    assert_eq!(fixture.count("effect"), 1);
+                    owner.close_with_cx(&cx).await.unwrap();
+                }
+            });
+    }
+
+    #[test]
     fn supervised_stdio_subscription_expired_ack_or_recovery_budget_never_publishes() {
         asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -1994,10 +2683,12 @@ done
                 let fixture = Fixture::new();
                 let mut owner = fixture.connect(&cx, "effect", quick_policy(3)).await;
                 assert!(std::path::Path::new(&owner.command).is_absolute());
+                assert!(owner.restartable_exit().is_none());
                 let (old_executor, mut old_request, error) = crash(&mut owner, &cx).await;
                 let interrupted = StdioInterruptedRequest::from_error(&error).unwrap();
                 assert_eq!(interrupted.generation, 1);
                 assert_eq!(interrupted.process_exit.unwrap().code, Some(23));
+                assert_eq!(owner.restartable_exit(), interrupted.process_exit);
                 assert_eq!(fixture.count("effect"), 1);
                 let event = owner
                     .recover(&cx, &McpRequestCancellation::new())
@@ -2008,6 +2699,7 @@ done
                     (1, 2, 1)
                 );
                 assert_eq!(owner.generation(), 2);
+                assert!(owner.restartable_exit().is_none());
                 assert_eq!(fixture.count("start"), 2);
                 assert_eq!(fixture.count("discovery"), 2);
                 assert_eq!(
@@ -2038,6 +2730,7 @@ done
                 assert_eq!(fixture.count("effect"), 1);
                 owner.close_with_cx(&cx).await.unwrap();
                 assert!(owner.client().child_cleanup_complete());
+                assert!(owner.restartable_exit().is_none());
             });
     }
 
@@ -2186,10 +2879,15 @@ done
             .unwrap()
             .block_on(async {
                 let cx = Cx::current().unwrap();
-                for attempts in [1, 2] {
+                for (policy, attempts) in [
+                    (quick_policy(1), 1_u32),
+                    (quick_policy(2), 2),
+                    (quick_policy(3).with_total_attempt_limit(1).unwrap(), 1),
+                    (quick_policy(3).with_total_attempt_limit(2).unwrap(), 2),
+                ] {
                     let fixture = Fixture::new();
                     let mut owner = fixture
-                        .connect(&cx, "recover-discovery-crash", quick_policy(attempts))
+                        .connect(&cx, "recover-discovery-crash", policy)
                         .await;
                     let _ = crash(&mut owner, &cx).await;
                     let token = McpRequestCancellation::new();
@@ -2295,6 +2993,65 @@ done
                 assert_eq!(owner.restart_attempts(), 1);
                 assert_eq!(fixture.count("start"), 2);
                 owner.close_with_cx(&cx).await.unwrap();
+            });
+    }
+
+    #[test]
+    fn supervised_stdio_total_attempt_limit_survives_expired_rolling_windows() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                for total_limit in [None, Some(1)] {
+                    let fixture = Fixture::new();
+                    let policy = match total_limit {
+                        Some(limit) => quick_policy(1).with_total_attempt_limit(limit).unwrap(),
+                        None => quick_policy(1),
+                    };
+                    let mut owner = fixture.connect(&cx, "effect", policy).await;
+                    let _ = crash(&mut owner, &cx).await;
+                    owner
+                        .recover(&cx, &McpRequestCancellation::new())
+                        .await
+                        .unwrap();
+                    assert_eq!(owner.restart_attempts(), 1);
+                    assert_eq!(owner.attempts.len(), 1);
+                    // Age only the rolling timestamp. Real replacement, discovery,
+                    // and subsequent exit still run through the public owner.
+                    *owner.attempts.front_mut().unwrap() = Instant::now()
+                        .checked_sub(policy.window() + Duration::from_millis(1))
+                        .unwrap();
+                    let _ = crash(&mut owner, &cx).await;
+                    assert_eq!(owner.restartable_exit().unwrap().code, Some(23));
+                    let recovery = owner.recover(&cx, &McpRequestCancellation::new()).await;
+                    if total_limit.is_some() {
+                        assert!(matches!(
+                            recovery,
+                            Err(StdioRestartError::AttemptsExhausted)
+                        ));
+                        assert!(owner.attempts.is_empty(), "the rolling limit has expired");
+                        assert_eq!(owner.restart_attempts(), 1);
+                        assert_eq!(owner.generation(), 2);
+                        assert_eq!(fixture.count("start"), 2);
+                        assert!(
+                            owner.restartable_exit().is_none(),
+                            "exhaustion opens the circuit"
+                        );
+                        assert!(matches!(
+                            owner.recover(&cx, &McpRequestCancellation::new()).await,
+                            Err(StdioRestartError::AttemptsExhausted)
+                        ));
+                    } else {
+                        let recovery = recovery.unwrap();
+                        assert_eq!((recovery.previous_generation, recovery.generation), (2, 3));
+                        assert_eq!(owner.restart_attempts(), 2);
+                        assert_eq!(owner.attempts.len(), 1);
+                        assert_eq!(fixture.count("start"), 3);
+                    }
+                    assert_eq!(fixture.count("effect"), 2, "recovery never replays effects");
+                    owner.close_with_cx(&cx).await.unwrap();
+                }
             });
     }
 
@@ -2437,7 +3194,8 @@ done
             .block_on(async {
                 let cx = Cx::current().unwrap();
                 let fixture = Fixture::new();
-                let mut owner = fixture.connect(&cx, "gated", quick_policy(2)).await;
+                let policy = quick_policy(2).with_total_attempt_limit(1).unwrap();
+                let mut owner = fixture.connect(&cx, "gated", policy).await;
                 let _ = crash(&mut owner, &cx).await;
                 let token = McpRequestCancellation::new();
                 let deadline = Instant::now() + Duration::from_secs(2);
@@ -2461,6 +3219,7 @@ done
                 }
                 assert_eq!(owner.restart_attempts(), 1);
                 assert_eq!(owner.generation(), 1);
+                assert!(owner.restartable_exit().is_none());
                 assert!(owner.client.child.is_some());
                 assert!(matches!(
                     owner.client_mut(),
@@ -2495,6 +3254,7 @@ done
                 let mut owner = fixture.connect(&cx, "malformed", quick_policy(2)).await;
                 let (_, _, error) = crash(&mut owner, &cx).await;
                 assert!(StdioInterruptedRequest::from_error(&error).is_none());
+                assert!(owner.restartable_exit().is_none());
                 assert!(matches!(
                     owner.recover(&cx, &McpRequestCancellation::new()).await,
                     Err(StdioRestartError::NotRestartable)
@@ -2619,7 +3379,81 @@ done
     }
 
     #[test]
+    fn supervised_stdio_forged_exit_metadata_never_authorizes_a_gap_or_restart() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                let fixture = Fixture::new();
+                let mut owner = fixture.connect(&cx, "forged-exit", quick_policy(2)).await;
+                let error = owner
+                    .client_mut()
+                    .unwrap()
+                    .request_core_with_cx(
+                        &cx,
+                        &McpRequestCancellation::new(),
+                        "tools/call",
+                        json!({"name":"effect","arguments":{}}),
+                    )
+                    .await
+                    .unwrap_err();
+                let forged = StdioInterruptedRequest::from_error(&error).unwrap();
+                assert_eq!(forged.generation, owner.generation());
+                assert_eq!(forged.process_exit.unwrap().code, Some(23));
+                assert!(owner.restartable_exit().is_none());
+                assert!(
+                    owner
+                        .client
+                        .child
+                        .as_mut()
+                        .unwrap()
+                        .try_wait()
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(matches!(
+                    owner.recover(&cx, &McpRequestCancellation::new()).await,
+                    Err(StdioRestartError::NotRestartable)
+                ));
+                assert_eq!(owner.restart_attempts(), 0);
+                assert_eq!(fixture.count("start"), 1);
+                owner
+                    .client_mut()
+                    .unwrap()
+                    .request_core_with_cx(
+                        &cx,
+                        &McpRequestCancellation::new(),
+                        "tools/list",
+                        json!({}),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    fixture.count("list"),
+                    1,
+                    "the original connection remains usable"
+                );
+                owner.close_with_cx(&cx).await.unwrap();
+            });
+    }
+
+    #[test]
     fn supervised_stdio_policy_and_era_admission_are_bounded() {
+        assert!(
+            StdioRestartPolicy::default()
+                .total_attempt_limit()
+                .is_none()
+        );
+        assert!(quick_policy(1).total_attempt_limit().is_none());
+        assert!(quick_policy(1).with_total_attempt_limit(0).is_err());
+        assert_eq!(
+            quick_policy(1)
+                .with_total_attempt_limit(u64::MAX)
+                .unwrap()
+                .total_attempt_limit(),
+            Some(u64::MAX)
+        );
         assert!(
             StdioRestartPolicy::new(
                 0,
@@ -2649,6 +3483,9 @@ done
         );
         for policy in [ProtocolPolicy::Auto, ProtocolPolicy::LegacyOnly] {
             let builder = ClientBuilder::new().protocol_plan(ClientProtocolPlan::stdio(policy));
+            #[cfg(feature = "legacy-2024-11-05")]
+            assert!(builder.freeze_stdio_restart("sh").is_ok());
+            #[cfg(not(feature = "legacy-2024-11-05"))]
             assert!(builder.freeze_stdio_restart("sh").is_err());
         }
         let policy = quick_policy(3);

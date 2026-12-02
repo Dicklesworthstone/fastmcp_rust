@@ -19,12 +19,12 @@
   <img src="https://img.shields.io/badge/MCP%202026--07--28-under%20implementation-yellow.svg" alt="MCP status">
 </p>
 
-> **Protocol status (2026-11-20):** MCP 2026-07-28 support is under
+> **Protocol status (2026-11-22):** MCP 2026-07-28 support is under
 > implementation and remains unverified. The root compatibility
 > `PROTOCOL_VERSION` is `2024-11-05`; the modern facade's
 > `modern::PROTOCOL_VERSION` is `2026-07-28`. Source presence, examples, and
 > historical parity rows are not conformance or release evidence. Versions
-> through 0.13.0 have been published, but publication and source edits alone do
+> through 0.14.0 have been published, but publication and source edits alone do
 > not prove historical workflow identities, queued runs, or credentials inert;
 > provider-side release-safety evidence is still required.
 
@@ -361,8 +361,17 @@ scenarios, including every input-required one, so a measurement taken without
 - **Authentication admission is incomplete:** native HTTP accepts credentials
   only from `Authorization`; recognized body/meta and query credential fields
   are rejected before the provider or application runs. Other adapters retain
-  a stripped legacy JSON-RPC credential fallback. Complete authorization,
-  lease/revocation, and OAuth challenge qualification remain open.
+  a stripped legacy JSON-RPC credential fallback. Providers can attach bounded,
+  clone-shared live policy constraints with
+  `AuthContext::with_verification_cancellation`. Revoking a constraint denies
+  queued authentication receipts, the next guarded request or Task operation,
+  and retained SSE delivery, including revocation during an asynchronous
+  revalidation. `ManagedJwtResourceVerifier` retires previously returned facts
+  on successful key replacement or explicit trust revocation. Facts keep their
+  original expiry and identity; policy constraints do not become cache keys,
+  serialize as authority, or cancel sibling requests. Already-running
+  application code is not preempted. Complete authorization and OAuth challenge
+  qualification remain open.
 - **Legacy Tasks RPC stays dead:** `tasks/list` and `tasks/submit` return
   JSON-RPC `MethodNotFound`. Official MCP 2026-07-28 methods `tasks/get`,
   `tasks/update`, and `tasks/cancel` are served by default (process-local
@@ -386,6 +395,19 @@ scenarios, including every input-required one, so a measurement taken without
   Descendants must cooperate with cancellation; dropping the service requests
   cleanup owned by the caller's runtime, and abrupt runtime destruction does not
   prove cleanup completed.
+- **Running Tasks can publish status messages.** An elected mutable
+  `FinalTaskInitialWork` or `FinalTaskAcceptedInput` can call
+  `update_status_message(Some("Processing the next batch".into()))` while
+  continuing its work. Passing `None` clears the message. Each accepted update
+  advances the record version, refreshes `lastUpdatedAt`, and publishes the
+  matching Tasks status notification. It preserves the invocation's input,
+  execution permit, lease and deadlines, so the same worker can later request
+  input or finish. Current authorization, cancellation and the elected fence
+  are checked before a write. The built-in store supports this path; custom
+  stores must implement the atomic working-status and handoff-continuity hooks.
+  For stores that need to await I/O, both handoff types also provide
+  `update_status_message_with_cx` and the other
+  [asynchronous worker transitions](#asynchronous-task-worker-transitions).
 - **Authenticated local Tasks retain their caller:** task creation atomically
   stores a private principal binding, original tool registration, and immutable
   creation generation. Protected task-producing tools require both
@@ -488,7 +510,7 @@ scenarios, including every input-required one, so a measurement taken without
 
 ```bash
 # Current published package; publication is not aggregate conformance evidence
-cargo add fastmcp-rust@0.13.0
+cargo add fastmcp-rust@0.14.0
 
 # Or use the git dependency for bleeding-edge changes
 cargo add fastmcp-rust --git https://github.com/Dicklesworthstone/fastmcp_rust
@@ -760,15 +782,15 @@ These are FastMCP Rust design surfaces, not benchmark results or an MCP 2026-07-
 
 ## Installation
 
-### From crates.io (current 0.13.0 package)
+### From crates.io (current 0.14.0 package)
 
-The `0.13.0` package was published on 2026-10-12. Publication does
+The `0.14.0` package was published on 2026-11-22. Publication does
 not establish aggregate MCP 2026-07-28 conformance, production readiness, or
 qualification of every in-tree feature.
 
 ```toml
 [dependencies]
-fastmcp-rust = "0.13.0"
+fastmcp-rust = "0.14.0"
 ```
 
 ### As a Git Dependency
@@ -776,7 +798,7 @@ fastmcp-rust = "0.13.0"
 ```toml
 [dependencies]
 fastmcp-rust = { git = "https://github.com/Dicklesworthstone/fastmcp_rust" }
-asupersync = "=0.6.2"
+asupersync = { version = "=0.7.0", default-features = false }
 ```
 
 ### Headless server embeddings (current source tree)
@@ -799,13 +821,62 @@ a global logger or render banners, traffic previews, or statistics panels.
 `console`. The idempotent `without_banner()` and `plain_mode()` helpers work
 in both profiles.
 
-This removes the direct server's `fastmcp-console` / `rich_rust` rendering
-dependency. It does not promise a `chrono`-free graph: Tasks and OAuth use
-timestamps for protocol and security behavior. The `fastmcp-rust` facade
-retains its existing console-enabled behavior, so depend on `fastmcp-server`
-directly when that dependency boundary is required.
+The direct headless server builds without `fastmcp-console`, `rich_rust`, or
+`chrono`. This also applies when enabling just `legacy-2024-11-05`. The
+`log-timestamps` feature adds an RFC 3339 prefix to framework-generated legacy
+log messages and is included with `console`. The `tasks` feature uses
+`chrono` for Task timestamps and retention. The `fastmcp-rust` facade enables
+the console by default. Use `fastmcp-server` directly for a headless build.
 This feature selection does not change the transport qualification boundaries
 described above.
+
+### Asynchronous server startup and cleanup (current source tree)
+
+The modern, Auto and exact-2024 server builders provide `on_startup_async` and
+`on_shutdown_async` for application initialization and cleanup that await I/O.
+Each callback receives an owned `Cx` derived from the serving caller and
+returns a `Send` future with an `McpResult<()>` result:
+
+```rust
+use fastmcp_rust::modern;
+
+let server = modern::ServerBuilder::new("application", "1")
+    .on_startup_async(|cx| async move {
+        // Await initialization using this caller-owned context.
+        let _ = cx;
+        Ok(())
+    })
+    .on_shutdown_async(|cx| async move {
+        // Await application cleanup after request and Task work settles.
+        let _ = cx;
+        Ok(())
+    })
+    .build();
+```
+
+Native memory, stdio, HTTP (including secured HTTP/HTTPS) and WebSocket serving
+await startup before admitting requests or starting the hosted Task service.
+`bind_secured_http` and `bind_secured_https` only bind and validate configuration;
+their `serve` method awaits startup before accepting connections or TLS
+handshakes. A startup error prevents protocol admission. If the startup callback
+was entered, configured asynchronous cleanup is attempted before that error
+returns, so partially initialized resources can be released. A refusal before
+startup entry does not invoke cleanup.
+
+Shutdown follows request and hosted Task quiescence. Pending cleanup remains
+owned by the caller's runtime; HTTP and WebSocket shutdown handles retain its
+completion when the transport reports a nonquiescent exit. Secured HTTP/HTTPS
+also retains pending cleanup when every connection has already closed. Each hook
+has one 30-second work bound, capped by the original caller deadline. Child-region
+settlement is still awaited or retained after that bound, so a timeout does not
+certify that noncooperative child work finished. Dropping a serve or shutdown
+observer requests abandonment and does not run cleanup over live handlers.
+
+The hooks use the caller's task and timer capabilities and do not create a
+runtime or blocking pool. Synchronous hooks remain available. Registering a
+sync or async hook replaces the previous hook for the same phase. Blocking
+server runners reject asynchronous lifespan configuration before startup;
+use a native serving method for these hooks.
 
 ### Native HTTP readiness and draining (current source tree)
 
@@ -877,17 +948,21 @@ snapshot returns 503. Metrics share the single bounded diagnostic lane with
 health/readiness and release protocol admission before capture. Secured HTTP
 and HTTPS preserve their Host, Origin, framing, and diagnostic I/O limits.
 
-The same `prometheus_text()` and `prometheus_text_with_limit(bytes)` methods
-are available on HTTP, client-executor, and stdio-output snapshots for
-application-owned exporters. Each contributor has 30 fixed series, prefixed
-`fastmcp_operator_http_`, `fastmcp_operator_executor_`, or
-`fastmcp_operator_stdio_`. The only label is the closed protocol `profile`;
-configuration generations, schema versions, lifecycle, readiness, capacity,
-and overflow are values. No endpoint, tool, principal, request, token, or error
-text becomes a metric label. Encoding performs no I/O, takes no admission
-permit, and never writes to protocol stdout. The built-in route exports the
-HTTP connection contributor; it does not infer Task, authentication, or
-upstream health from that snapshot.
+With the `tasks` feature, add `.with_task_store()` to the metrics configuration
+to include Task state counts, retained payload and reservation bytes, execution
+slots, and reclamation receipt storage in the same scrape. The Task series use
+the prefix `fastmcp_operator_tasks_`. Counts of saturated owner partitions
+let operators distinguish an individual quota from a full store without
+exposing owner identities. A missing or busy Task observer returns 503 when
+this option is enabled. The combined response shares the 16 KiB ceiling.
+
+Application-owned exporters can use `prometheus_text()` and
+`prometheus_text_with_limit(bytes)` on HTTP, client-executor, stdio-output,
+and Task-store snapshots. The existing 30-series HTTP, executor, and stdio
+contributors retain their prefixes `fastmcp_operator_http_`,
+`fastmcp_operator_executor_`, and `fastmcp_operator_stdio_`. Each snapshot
+carries its own protocol profile and configuration generation. Encoding uses
+fixed metric names and takes no admission permit.
 
 ### Modern subscription admission (current source tree)
 
@@ -933,7 +1008,7 @@ cargo build --release
 
 ### CLI binaries (GitHub Releases)
 
-The latest published release, v0.13.0, provides prebuilt `fastmcp` binaries on
+The latest published release, v0.14.0, provides prebuilt `fastmcp` binaries on
 GitHub Releases. The `fastmcp-cli` source package is also available from
 crates.io for Cargo-based installation. Archives follow a `fastmcp-<os>-<arch>`
 pattern (`.tar.xz` on Unix, `.zip` on Windows).
@@ -941,7 +1016,7 @@ pattern (`.tar.xz` on Unix, `.zip` on Windows).
 **This repository does not establish what the published archives are named.**
 The checked-in release workflow is a quarantined verification surface and does
 not publish new GitHub Releases: it has held `contents: read` since 2026-08-02,
-and that permission cannot create a Release. v0.13.0 was built and published
+and that permission cannot create a Release. v0.14.0 was built and published
 with the maintainer's local release tooling, not this workflow, so this
 repository does not establish whether those archives are downloadable either,
 and nothing in it can. That workflow's build matrix — the
@@ -950,15 +1025,15 @@ and nothing in it can. That workflow's build matrix — the
 workflow *would* produce, which is not evidence of what the release contains;
 do not read it as the published filenames.
 
-Take the exact filename from the v0.13.0 release page. The command below pins
+Take the exact filename from the v0.14.0 release page. The command below pins
 the tag rather than `releases/latest` — under a workflow that does not publish,
 `latest` is a moving pointer whose meaning is not stated anywhere.
 **If the download does not resolve, build from source as shown above; that path
 is verified by this repository and the download is not.**
 
 ```bash
-# Replace <asset> with the exact filename listed on the v0.13.0 release page.
-curl -fsSL -O https://github.com/Dicklesworthstone/fastmcp_rust/releases/download/v0.13.0/<asset>
+# Replace <asset> with the exact filename listed on the v0.14.0 release page.
+curl -fsSL -O https://github.com/Dicklesworthstone/fastmcp_rust/releases/download/v0.14.0/<asset>
 tar -xJf <asset>
 ./fastmcp --version
 ```
@@ -967,8 +1042,46 @@ tar -xJf <asset>
 
 ```bash
 rustup toolchain install nightly-2026-08-25
-cargo +nightly-2026-08-25 install fastmcp-cli --version 0.13.0 --locked
+cargo +nightly-2026-08-25 install fastmcp-cli --version 0.14.0 --locked
 ```
+
+### Completing prompt and resource-template arguments (current source tree)
+
+`fastmcp complete` sends one `completion/complete` request and returns suggestions
+in the provider's order. Select an exact prompt name or RFC 6570 resource-template
+URI, the argument to complete, and its partial value (which may be empty):
+
+```bash
+fastmcp complete --prompt deploy --argument environment --value sta \
+  --server ./my-server --protocol-policy modern-only --json
+
+fastmcp complete --resource-template 'files:///{region}/{name}' \
+  --argument name --value '' --context '{"arguments":{"region":"us-east-1"}}' \
+  --http-url https://mcp.example/mcp --protocol-policy modern-only --json
+```
+
+Build the current checkout to use this command; for example:
+
+```bash
+cargo run -p fastmcp-cli -- complete --prompt deploy --argument environment \
+  --value sta --server ./my-server --protocol-policy modern-only --json
+```
+
+Use `--context-file context.json` for sensitive or larger context. Omitted context,
+`{}`, and `{"arguments":{}}` remain distinct; values are strings and the existing
+protocol bounds apply (256 sibling arguments, 1 KiB keys, 16 KiB values, and
+256 KiB of encoded argument data). The file must be regular and at most 1 MiB.
+Prompt and argument names are bounded to 1 KiB; the partial value is bounded
+to 16 KiB.
+
+The existing connection options also support `--websocket-url` with
+`websocket-experimental` and explicit `modern-only`. Context requires
+`modern-only` on every transport. Context-free stdio and configured HTTP
+connections retain existing Auto and exact MCP 2024-11-05 behavior when the
+legacy feature is enabled. Completion does not accept input-capability or
+resume-file flags. `--json` preserves the admitted result, including metadata,
+exact numeric values, and the selected era's envelope. The existing
+`--timeout` budget and connection cleanup apply.
 
 ### Manual CLI input continuations (current source tree)
 
@@ -1020,10 +1133,56 @@ repeated operation and caller.
 
 Both files must be readable regular files without duplicate JSON members.
 The saved result is limited to 6 MiB and answers to 1 MiB. `--json` preserves
-unredacted result content, including continuation state. Resume files and manual
-input capabilities require an explicit HTTP endpoint with `modern-only` policy;
-they cannot be used with Auto negotiation, legacy routes, or a newly spawned
-stdio server. Timeouts and peer errors exit nonzero without replaying the action.
+unredacted result content, including continuation state. Saved resume files
+require an explicit HTTP endpoint with `modern-only` policy; they cannot be
+used with Auto negotiation, legacy routes, or a newly spawned stdio server.
+Without `--interactive-input`, input capabilities have the same HTTP-only
+restriction. Timeouts and peer errors exit nonzero without replaying the action.
+
+### Interactive CLI input on the same connection (current source tree, Unix)
+
+Add `--interactive-input` to `call`, `read`, or `prompt` to review and answer
+modern input requests while retaining the same stdio child or HTTP client:
+
+```bash
+fastmcp call publish-report \
+  --server ./my-mcp-server --protocol-policy modern-only \
+  --input-capability elicitation-form --interactive-input \
+  --arguments-file arguments.json --timeout 120 --json
+```
+
+The CLI opens its controlling terminal before contacting the server. Each
+round displays the configured server, operation, and complete input requests
+as escaped JSON. Type one JSON object keyed by every request ID, then press
+Enter to submit it. For an approval form, an answer might be
+`{"approval":{"action":"accept","content":{"approved":true}}}`. Use
+`{"approval":{"action":"decline"}}` or `{"approval":{"action":"cancel"}}`
+to answer that elicitation without content, or `/cancel` to stop the entire
+operation without sending another continuation.
+
+Answers must cover the complete current batch and match each request's type.
+Form answers are checked against the requested schema and cannot include
+unrequested fields. Invalid answers can be corrected before anything is sent.
+The command must own the terminal's foreground process group, with canonical
+line editing and visible echo enabled. Pending input is flushed after each
+new review so a pasted answer cannot silently approve a later round. The
+complete escaped review must fit within 64 KiB.
+Prompts use the terminal, while stdout remains available for the final result.
+
+Select only the capabilities you intend to answer: `elicitation-form`, `roots`,
+or `sampling`. Roots and sampling use manually supplied typed JSON; the CLI
+does not scan directories or call a model. Live URL elicitation requires a
+transaction policy that this command does not yet provide, so
+`elicitation-url` is refused before contact in interactive mode.
+
+The SDK retains opaque continuation state, preserves the original operation
+and deadline, assigns fresh request IDs, and enforces cumulative round and
+byte limits. Time spent reviewing input consumes the original `--timeout`.
+Cancellation and signals close the retained operation and its owned process.
+Interactive mode requires `modern-only` and an attached Unix controlling
+terminal; it cannot be combined with saved resume files, Tasks, completion,
+WebSocket, or legacy negotiation. If no suitable controlling terminal is
+available, this mode fails before spawning a server or opening a connection.
 
 ### Client request deadlines (current source tree)
 
@@ -1168,6 +1327,26 @@ catalog. Stdio writes and individual receive turns retain their synchronous
 I/O limits. Backends without an upstream binding retain their synchronous
 catalog implementation.
 
+Exact-2024 HTTP/SSE callers can observe progress before the terminal response
+with `ClientHttpConnection::start_legacy_request_with_progress`, or
+`LegacySsePersistentReceiver::start_request_with_progress`. Include the request's
+`_meta.progressToken`, then drive its returned `LegacyHttpRequest` with
+`wait_with_progress` or `wait_with_progress_and_cancellation`. Progress ownership
+is reserved before the POST, so an early SSE update cannot escape into the
+connection's ordinary notification queue. Only valid, increasing updates for
+that exact token reach the callback, which runs on the waiting caller's task
+outside shared locks.
+
+Each observed request retains at most 64 undelivered progress events and 1 MiB
+of serialized JSON. A stalled consumer receives `LegacyProgressQueueFull` for
+its own request while the shared reader and sibling requests continue. Retired
+request tokens cannot be captured by a new observer until the corresponding
+late terminal response drains. The legacy HTTP proxy uses this path for live
+downstream progress, assigns a fresh upstream token to each invocation, and
+preserves the original downstream context's deadline, cancellation, and token.
+An already-owned terminal response survives cancellation raised by its final
+progress callback.
+
 With `proxy` and `websocket-experimental` enabled, an idle modern WebSocket
 client can also become a proxy upstream:
 
@@ -1192,9 +1371,53 @@ while a request is running, without accumulating them in the retained queue. Req
 share one cancellation-aware connection owner. Cancelling a queued request has
 no upstream effect, and an active request retains ownership until its native
 cancellation cleanup finishes. Keep the caller runtime alive for the connection.
-This adapter currently provides core requests; catalog/resource subscription
-relays and Tasks are not advertised. `ProxyClient::from_websocket` exposes the
-same adapter for callers using the lower-level native client.
+Catalog and resource subscriptions share bounded ingress turns with ordinary
+requests. With `tasks`, complete upstream Tasks discovery and an explicit
+`ProxyTaskRetentionPolicy` also enable Task creation, get/update/cancel controls,
+and status subscriptions. Task handles remain bound to their original route,
+caller and authorized tool, including when an input-required call later creates
+a Task. `ProxyClient::from_websocket` exposes the same adapter for callers using
+the lower-level native client.
+
+With `proxy-legacy` and `websocket-experimental`, `ProxyClient::from_websocket`
+also accepts an exact MCP 2024-11-05 connection, including one selected by Auto.
+Its asynchronous APIs forward legacy catalogs, tool calls, resource reads,
+prompts, completion, logging controls, and resource subscribe/unsubscribe.
+Configured roots and sampling handlers stay attached to the upstream connection.
+Live progress and logs retain native cancellation and do not fill the retained
+notification queue. Resource updates use the proxy's acknowledged URI mapping,
+including idle updates received through its caller-owned polling API.
+Logging changes are acknowledged before the associated request runs. Legacy
+identity and capabilities remain those negotiated during initialization.
+Modern completion-only fields are rejected before sending. This legacy adapter
+does not provide Tasks or a background catalog listener.
+
+Exact-2024 native WebSocket clients can receive notifications while no ordinary
+request is in flight. Call
+`WebSocketClient::poll_legacy_notification(cx, Some(&cancellation))`, or the
+sealed `legacy_2024::WebSocketClient::poll_server_notification(cx, &cancellation)`
+for typed events. A call returns a retained or newly received notification, or
+`None` after a 20 ms ingress turn. Keep the caller's runtime and timer alive.
+Cancellation or dropping the receive preserves partial frames and does not
+unsubscribe. Configured roots and sampling callbacks keep their connection
+owner; an admitted immediate reverse reply and existing cleanup retain their
+separate native bounds.
+
+For an exact-2024 native WebSocket proxy, repeatedly call
+`ProxyClient::poll_legacy_resource_updates(&context)` from a caller-owned driver
+to receive idle resource changes. Each turn releases the route mutex before
+waiting for the connection and forwards original or acknowledged rewritten
+URIs through that context's live subscription or publisher. The return value
+counts accepted URI emissions. The application owns this driver's lifetime,
+cancellation, and yielding between turns.
+
+Task subscription acknowledgement and event waits honor the opening operation's
+deadline and cancellation together with the listener owner's cancellation.
+Cancellation finishes the native control write before releasing the connection
+for reuse. A control rejected before dispatch leaves sibling requests usable;
+an interrupted partial request send retires the uncertain connection instead of
+appending another request to it. Request-specific Task identity and capabilities
+never replace the shared session's metadata.
 
 Exact-2024 proxy invocations preserve complete upstream `tools/call`,
 `resources/read`, and `prompts/get` results, including content annotations,
@@ -1237,6 +1460,20 @@ core result for ordinary catalog and invocation traffic. HTTP and WebSocket
 caller-owned cancellation domain for those ordinary verbs.
 Exact MCP 2024-11-05 HTTP+SSE clients use `Client::sse_with_cx` when the GET
 event stream and POST message endpoints are already known.
+
+For caller-managed modern WebSocket input, the native and `modern` clients expose
+`request_final_core_with_cancellation`. It sends one typed request, preserves
+explicit `inputResponses` and `requestState`, and returns `input_required` without
+invoking installed input handlers or automatically sending a continuation. Keep
+the same connection open while reviewing the input, then send the answers through
+that client. Native WebSocket continuation state expires when its connection
+closes, so it cannot be resumed by a new CLI invocation.
+
+The native `request_with_raw_result_and_progress_and_logs` callback API also
+supports exact-2024 connections. Legacy log delivery uses the last successfully
+acknowledged `logging/setLevel` floor. An interrupted change suppresses delivery
+until a new acknowledgement; a late response cannot activate another request's
+logs. Filtered logs are consumed without being retained.
 
 With `websocket-experimental`, high-level modern WebSocket catalog calls and
 initial resource reads reuse complete results while their peer TTL remains
@@ -1291,7 +1528,7 @@ same client. An already-admitted valid task result survives caller cancellation;
 other results remain cancellation-first. Input-required results are returned
 without automatic continuation. Pipe writes remain synchronous.
 
-The published 0.13.0 CLI includes these flags. From a current source checkout,
+The published 0.14.0 CLI includes these flags. From a current source checkout,
 run the CLI through the workspace to configure the two limits independently:
 
 ```bash
@@ -1360,6 +1597,136 @@ exit status; use `--verbose` for detailed text output.
 
 **Requirements:**
 - Rust nightly-2026-08-25 (see `rust-toolchain.toml`) for Edition 2024. The last FND-01 evidence snapshot still records `nightly-2026-07-11` until that harness is re-attested.
+
+### Test native WebSocket connectivity (current source tree)
+
+Build the CLI with `websocket-experimental` to run the same connectivity
+diagnostics against a native WebSocket endpoint:
+
+```bash
+cargo run -p fastmcp-cli --features websocket-experimental -- test \
+  --protocol-policy modern-only \
+  --websocket-url wss://mcp.example/mcp \
+  --idle-timeout 10 --absolute-timeout 30 \
+  --json
+```
+
+This path requires explicit `modern-only` and accepts `ws://` or `wss://`.
+Omit a subprocess command, HTTP/legacy endpoint flags, and bearer-token files.
+Invalid transport combinations and unavailable feature builds fail before
+opening a socket.
+
+The command reports negotiation, fresh `server/discover` liveness, one uncached
+page of each advertised tools/resources/prompts catalog, and explicit connection
+cleanup. Unadvertised catalogs are skipped without sending their list requests.
+The absolute bound covers connection setup and each probe; it is not one
+deadline for the whole command. Cleanup retains the native client's bounded
+close procedure, including after probe failure. JSON uses the existing
+`fastmcp.cli.test/v1` schema and records timeout sources only when established
+locally; peer-supplied error metadata cannot impersonate local diagnostics.
+
+### Watch catalog and resource changes (current source tree, Unix)
+
+`fastmcp watch` streams tool, resource, and prompt catalog changes, plus
+updates for exact resource URIs. Select a stdio server with `--server`, an HTTP
+endpoint with `--http-url`, or an experimental WebSocket endpoint with
+`--websocket-url`. The default policy is `modern-only`; stdio and HTTP require
+that policy. Each admitted acknowledgement and selected notification is emitted
+immediately.
+
+```bash
+cargo run -p fastmcp-cli -- watch \
+  --http-url https://mcp.example/mcp \
+  --tools --resources --prompts \
+  --resource 'file:///workspace/notes.md' \
+  --reconnect-attempts 3 --timeout 120 --max-events 100 --json
+```
+
+HTTP reconnection is explicitly enabled by `--reconnect-attempts` (1–8;
+the default is 0). A previously acknowledged stream may be reopened after an
+admitted transport interruption between events. Reconnection preserves the
+original endpoint, credentials, requested filters, timeout, and total event
+count. Each replacement uses a fresh request ID and must acknowledge its own
+filter before it can deliver notifications. The CLI emits an `observation-gap`
+record when continuity is lost and a `recovered` record only after the new
+acknowledgement. Both records state that a refresh is required: refresh the
+affected catalogs or resources because events during the gap may have been
+lost. No `Last-Event-ID` or event replay is used.
+
+Malformed or unowned records, partial SSE events, HTTP authorization failures,
+and server completion or cancellation do not trigger recovery. Reconnection
+attempts use bounded backoff under the original `--timeout`; neither a new
+stream nor an acknowledgement resets `--max-events`. JSON lines use
+`fastmcp.cli.watch/v1`, preserving admitted notification content. Successful
+completion ends with an `ended` record; timeout or failed recovery returns a
+nonzero exit status without claiming complete observation.
+
+For a stdio server, enable bounded process replacement with
+`--restart-attempts` (1–8; the default is 0):
+
+```bash
+cargo run -p fastmcp-cli -- watch \
+  --server /path/to/mcp-server \
+  --tools --resources --resource 'file:///workspace/notes.md' \
+  --restart-attempts 3 --timeout 120 --max-events 100 --json
+```
+
+This option requires `--server`. After an acknowledged listener loses its
+process, locally observed natural exit evidence can authorize a replacement.
+The supervisor preserves the original executable, environment, working
+directory, and filters, performs fresh discovery, and requires a fresh
+subscription acknowledgement. Stdio `observation-gap` and `recovered` records
+include the previous request ID and process generation; `recovered` also
+identifies the new request and generation. Refresh affected data after a gap,
+because recovery cannot reconstruct notifications that were missed.
+
+The restart limit applies to the whole command, including replacement
+processes that exit before acknowledging. Failed provisional starts consume
+attempts without producing a `recovered` record. Every generation shares the
+original timeout and notification count. The CLI never replays ordinary RPCs,
+and malformed protocol data, EOF from a still-live process, and completed
+subscriptions do not authorize replacement. Every retained process group is
+closed when the command finishes, times out, or receives a termination signal.
+
+SDK callers can add the same lifetime bound with
+`StdioRestartPolicy::with_total_attempt_limit`, independently of its rolling
+window. `SupervisedStdioClient::restartable_exit` exposes locally recorded exit
+evidence for reporting a gap; `recover` still enforces cleanup, cancellation,
+and the remaining restart budget before replacing a process.
+
+Library callers can construct an `HttpSubscriptionWatch` with
+`HttpClient::watch_subscriptions_recovering` and a finite
+`HttpSubscriptionRecoveryPolicy`. Drive it through `next_event` on the same
+client and caller context. The watch retains its deadline and attempt budget,
+clears the client's cached results when an observation gap occurs, and allows
+ordinary client requests between event polls. `close` releases only the
+watch's response. Dropping an already-polled event future closes that watch;
+constructing a new one is an explicit new observation decision.
+
+The sealed `modern::HttpClient` facade exposes the same constructor. Drive its
+watch with `client.next_recovering_subscription_event(cx, &mut watch).await`.
+
+With `websocket-experimental` and `legacy-2024-11-05`, WebSocket watch also
+accepts `--protocol-policy legacy-only` or `auto`:
+
+```bash
+cargo run -p fastmcp-cli --features websocket-experimental,legacy-2024-11-05 -- watch \
+  --websocket-url ws://127.0.0.1:8080/mcp --protocol-policy legacy-only \
+  --tools --resource 'file:///workspace/notes.md' \
+  --timeout 120 --max-events 100 --json
+```
+
+For a negotiated exact-2024 peer, the CLI validates every selected capability
+before sending any resource subscription, then waits for each subscription's
+strict acknowledgement. It emits a local `ready` record, with
+`data.source: "local"`, before receiving idle notifications on that same
+connection. Readiness describes local setup; legacy catalog observation has no
+modern subscription acknowledgement. Every output record carries
+`protocolVersion: "2024-11-05"`. Only selected catalog categories and exact
+resource URI matches count toward `--max-events`; other valid notifications
+still consume the original timeout. A closed or malformed stream before the
+event limit reports incomplete observation. WebSocket watch closes its
+connection on exit and does not reconnect after observation begins.
 
 ### Caller-owned modern stdio workflows (current source tree, Unix)
 
@@ -1607,6 +1974,14 @@ the task. It does not reconnect or promise replay across disconnects.
 emits one document per event; human output bounds and sanitizes fields and
 redacts recognizable credentials.
 
+For a polling-only peer, add `--poll` to `tasks watch` over HTTP, stdio, or
+WebSocket. The command uses only `tasks/get` after discovery. It waits for
+the interval in each snapshot, using one second when the peer omits
+`pollIntervalMs`. Only changed snapshots count toward `--max-events`.
+A finite Task TTL, the command timeout, and a ceiling of 4,096 follow-up
+reads bound observation. Polling continues through `input_required` so
+another client can supply input while the watch remains open.
+
 Use `--server EXECUTABLE` and repeat `--server-arg ARGUMENT` for stdio. Each
 command starts a fresh process, so previously issued task IDs require a store
 retained outside the prior process. For authenticated HTTPS, Tasks commands and
@@ -1623,6 +1998,52 @@ own token acquisition and refresh. Credentials require HTTPS and a modern or
 auto protocol policy. Core-only builds omit Tasks from help and explain
 the required feature when a Tasks command is attempted.
 
+### Awaiting application input during a request
+
+The memory client offers `call_tool_with_async_mrtr_retry`,
+`read_resource_with_async_mrtr_retry`, and
+`get_prompt_with_async_mrtr_retry` for operation-local responders that need
+to await consent, model calls, or other asynchronous input sources. Pass the
+caller `Cx`, a request cancellation token, one absolute deadline, and a
+responder returning `MrtrResponderFuture`. The responder receives the same
+caller context and a borrowed `InputRequiredResult`; return
+`Box::pin(async move { ... })` with the complete response map.
+
+Configure the responder's capabilities before connecting. The client admits
+the entire input batch before invoking application code, checks the returned
+keys before sending a continuation, and retains the original request arguments,
+capabilities, and deadline across fresh request IDs. Cancellation, deadline
+expiry, or dropping the operation drops a pending responder. Responders should
+await cooperative operations; blocking inside a future's poll cannot be
+preempted. No responder task or runtime is created.
+
+With `tasks` enabled, use
+`call_tool_final_outcome_with_async_mrtr_retry` to retain explicit Tasks
+negotiation through the same continuation driver. An admitted Task receipt
+still survives cancellation in the same final poll. This method does not
+observe or cancel the resulting Task.
+
+With `websocket-experimental` enabled, native WebSocket clients expose the
+same three async responder methods, including the `modern::WebSocketClient`
+and `auto::WebSocketClient` facades. They accept the explicit cancellation
+token and keep one absolute deadline across the entire exchange, capped by the
+configured request timeout. Auto sessions selected to exact 2024 reject these
+modern-only operations before writing a frame.
+
+With `tasks` enabled as well, the WebSocket facades expose
+`call_tool_outcome_with_async_mrtr_retry`; the underlying client calls it
+`call_tool_final_outcome_with_async_mrtr_retry`. Tasks capability negotiation
+and accepted receipt handling follow the same rules as their synchronous
+responder counterparts.
+
+On Unix, `modern::Client` exposes the same three async responder methods
+over native stdio. The underlying `Client` and the Auto client expose them
+with a `_with_cx` suffix. Deferred initialization and every continuation share
+the caller's cancellation token and absolute deadline. Exact legacy results
+pass through the underlying and Auto clients without invoking the responder;
+the Modern facade retains the complete modern result envelope. Ordinary
+stdio responder operations do not opt into Tasks.
+
 ### Observing a Task returned by a tool
 
 With `tasks` enabled, a Tasks-aware tool call returns
@@ -1632,6 +2053,42 @@ that the peer supports Tasks before dispatch and returns the complete, Task,
 or input-required outcome from exactly one tool call. It does not invoke
 installed input callbacks. Unix stdio offers the corresponding
 `call_tool_final_outcome_with_cx` method.
+
+In the current source, configure the memory client with
+`MemoryClient::builder(client_info).with_tasks()` before connecting.
+`MemoryClient::call_tool_final_outcome` likewise returns one outcome without
+automatic continuation. Use `call_tool_final_outcome_with_handlers` to fulfill
+MRTR inputs through installed modern sampling, roots, and elicitation handlers,
+or `call_tool_final_outcome_with_mrtr_retry` to supply a responder and an absolute
+deadline for this operation. Advertise the responder's capabilities before
+connecting; supplying it does not expand the connection's capabilities.
+
+Both memory continuation methods retain the original tool, arguments, and Tasks
+negotiation across fresh request IDs. They admit each complete input batch
+before callbacks, bound continuation rounds and answers, and preserve the
+original cancellation domain and operation deadline. A server can complete
+normally or create a Task on any round. Without installed handlers, the handler
+variant returns input-required directly. An already-admitted Task receipt
+survives cancellation in the same final poll; these methods do not poll or
+persist the Task, or repeat a call after uncertain delivery.
+
+With `tasks` and `websocket-experimental` enabled, `modern::WebSocketClient`
+also exposes `call_tool_outcome_with_handlers` and
+`call_tool_outcome_with_mrtr_retry`. The underlying
+`fastmcp_client::WebSocketClient` exposes the corresponding
+`call_tool_final_outcome_with_handlers` and
+`call_tool_final_outcome_with_mrtr_retry` methods. These submit the original
+tool and each input continuation through the native WebSocket request owner,
+preserving the initial capability advertisement, arguments, and absolute
+deadline. A server may create a Task after any input round. Task receipts and
+complete results retain their original result fields, metadata, and numeric
+spellings. A Task receipt already admitted by the receiver survives
+cancellation in the same receive poll; other outcomes still observe the
+operation's cancellation and timeout. The caller owns subsequent Task
+observation and cancellation. These calls neither use the result cache nor
+repeat an uncertain send. The `auto::WebSocketClient` wrapper provides the
+same two methods when legacy interoperability is enabled; a connection
+selected to exact 2024 rejects them before sending a request.
 
 Use `FinalTaskHandle::from_created(&created)` to retain that Task on the same
 client without sending an extra `tasks/get` or repeating the tool call.
@@ -1664,6 +2121,15 @@ acknowledged input updates, ambiguous notification timestamps, and silent
 streams. Reads respect the Task's latest `pollIntervalMs`. One invocation
 budget covers subscription setup, waiting, reads, callbacks, and updates;
 `with_maximum_notifications` also bounds repeated notifications.
+
+For native HTTP, select `with_http_poll_fallback()` on
+the policy passed to `into_driver` to continue after an acknowledged SSE
+response loses its connection, ends early with a fixed content length, or ends
+between events without a terminal response. The driver retires the listener
+and reads `tasks/get` on the original poll schedule before answering any more
+input. The original deadline, retention bound, and answered-input ledger
+remain in force. An invalid MCP record, a partial SSE event at clean EOF,
+a chunk framing error, or a failed input update still returns an error.
 
 Keep the same driver when continuing a Task. Its lifetime input ledger prevents
 an already answered input key from invoking a callback again, including after
@@ -1789,6 +2255,11 @@ response admission and local identity resolution separate:
   persistent MAC derivation, a registered restore-authority write intent, an
   atomic assertion-use store, and independent commit acknowledgment. It returns
   an exclusive reserved assertion only after the complete transaction succeeds.
+- `credentials::EnterpriseClientCredentialProvider` reads a confidential-client
+  secret from an exact, independently selected `PersistentBlobStore` revision.
+  Its protected record binds the complete profile, current identity snapshot,
+  credential role and generation. Rotation and revocation invalidate pending
+  reads and exchanges as well as credentials already acquired by the driver.
 
 The native OIDC sequence is
 `OidcCodeFlowConfiguration::prepare` →
@@ -1808,14 +2279,55 @@ code's original expiry, the caller's budget and the fetch policy. Redirects and
 automatic retries are refused; each outcome consumes the code grant.
 
 A successful identity still needs `IdentityAssertionReplay::reserve` before
-`exchange_identity_for_id_jag` can redeem it. The subsequent
-`exchange_id_jag_for_access_token` returns a credential bound to the configured
-MCP resource. Code redemption does not bypass that durable replay boundary.
+`exchange_identity_for_id_jag` can redeem it. Its sealed result retains the
+original verified OIDC identity alongside the verified ID-JAG. The subsequent
+`exchange_id_jag_for_access_token` requires the current
+`EnterpriseSubjectMappingTable` and an independently selected expected snapshot.
+It resolves that exact same-flow subject pair before constructing the
+resource-AS authenticated request, and checks the mapping again through
+dispatch and response admission. An absent row, changed subject, expired review
+or mismatched snapshot prevents redemption. Unequal pairwise subjects work
+only through an explicit preexisting row.
+
+The resulting resource-bound credential retains the resolved local subject,
+snapshot and signed-token binding digests. Its usable lifetime cannot exceed
+either signed assertion or the mapping review. Code redemption does not bypass
+the durable replay boundary, and successful mapping does not create or link an
+account.
+
+For protected credential custody, provision separate IdP and resource-AS records
+using `EnterpriseCredentialBinding::new` and `encode_record`, then commit them
+with the registered protected store's `create` or `replace` operation. Retain
+each exact returned revision in trusted configuration and pass it, its
+credential generation and a monotonic validity deadline to
+`EnterpriseClientCredentialProvider::new`. The IdP role serves code redemption
+and ID-JAG exchange; the resource-AS role serves final JWT-bearer redemption.
+The backend cannot select a newer record or substitute another role or profile.
+
+Use the driver's `exchange_oidc_code_for_identity_with_provider`,
+`exchange_identity_for_id_jag_with_provider`, and
+`exchange_id_jag_for_access_token_with_provider` methods to consume those
+providers. Each requires the independently current identity snapshot. Input,
+key and subject-mapping admission precedes credential access, and acquisition,
+serialization, POST and response admission retain the original deadline and
+caller capability ceiling. A provider error ends the operation; these entry
+points do not accept a fallback plaintext secret.
+
+After committing a replacement record, `provider.rotate` selects its exact
+revision and a strictly higher credential generation. It immediately invalidates
+the prior generation, including exchanges waiting for a response.
+`provider.revoke` permanently revokes that provider. Neither operation cancels
+sibling caller contexts, and a refused exchange does not retry its grant.
+The protected store's external envelope, blob and restore-authority providers
+remain deployment trust boundaries. This component does not establish durable
+browser-flow custody or activate the complete enterprise authorization profile.
 
 To use that result with the native MCP HTTP client, create an
-`http::EnterpriseHttpPolicy` from the same admitted `EnterpriseProfile` and
-the independently established monotonic freshness deadlines for the IdP and
-resource-AS metadata. Then consume the exchanged token with
+`http::EnterpriseHttpPolicy` from the same admitted `EnterpriseProfile`, the
+independently selected current identity snapshot, and the independently
+established monotonic freshness deadlines for the IdP and resource-AS metadata.
+The token's subject binding must match that policy snapshot exactly. Then consume
+the exchanged token with
 `EnterpriseBoundAccessToken::into_http_credential(&policy, now, wall_now)` and
 pass the result to `modern::ClientBuilder::http_bearer_credential`.
 
@@ -1829,8 +2341,10 @@ a `server/discover` capability or extension descriptor.
 Keep the policy owner alive for the client's lifetime. Revoking, replacing, or
 dropping it invalidates every credential lease, including a request prepared
 before revocation. Policy replacement must advance its policy generation and
-cannot roll back metadata, registration, or key generations. The complete
-exchange profile and original metadata document identities must match, and the
+cannot roll back metadata, registration, key or identity snapshot generations.
+Changing the identity snapshot requires advancing its generation; a rejected
+replacement leaves existing leases unchanged. The complete exchange profile,
+identity snapshot and original metadata document identities must match, and the
 earlier metadata deadline can only shorten the token's original lifetime.
 Raw HTTP requests must carry the exact current declaration in their encoded
 metadata before the credential can be attached; the target-only credential
@@ -1838,6 +2352,54 @@ accessor withholds policy-bound enterprise tokens. Raw notifications and replies
 use `ModernHttpRequest::control` to omit request-only routing headers. This is the
 post-exchange MCP HTTP path; browser custody, deployment-provider qualification, SAML, and
 built-in enterprise token issuance retain their separate implementation gates.
+
+#### Protecting a native HTTP resource
+
+The facade's `enterprise-auth` feature also enables the resource-server path.
+Create an `EnterpriseResourceConfiguration` with the exact IdP and resource-AS
+issuer/token-endpoint pairs, the canonical MCP resource, and nonzero policy and
+metadata generations. `EnterpriseResourcePolicy::new` admits both bounded,
+duplicate-free metadata documents and their original monotonic freshness
+deadlines. The IdP must advertise token exchange and the ID-JAG requested token
+type; the resource AS must advertise the ID-JAG grant profile and JWT bearer
+grant. Metadata provenance remains the deployment's responsibility.
+
+Install the policy through the ordinary authentication hook:
+
+```rust
+use fastmcp_rust::{
+    EnterpriseResourceError, EnterpriseResourcePolicy, modern::ServerBuilder,
+    providers::JwtResourceVerifier,
+};
+
+fn protected_server(
+    policy: &EnterpriseResourcePolicy,
+    verifier: JwtResourceVerifier,
+) -> Result<ServerBuilder, EnterpriseResourceError> {
+    Ok(ServerBuilder::new("enterprise-resource", "1.0")
+        .auth_provider(policy.provider(verifier)?))
+}
+```
+
+The independently provisioned `JwtResourceVerifier` must match the configured
+resource-AS issuer and MCP resource. It verifies the real RS256 signature,
+`at+jwt` token type, issuer, resource audience and lifetime on each access token.
+Every modern MCP request must also carry the exact official enterprise
+declaration with `{}` settings. The provider accepts only native HTTP
+`Authorization`; an extension declaration, ID Token, or ID-JAG cannot substitute
+for a verified resource access token. This profile adds no `server/discover`
+RPC extension descriptor.
+
+Keep the policy owner alive while the server is serving. Revocation, owner drop
+or successful policy replacement invalidates previously issued authentication
+leases as well as new admission. Replacement advances the policy generation,
+rejects metadata generation rollback, and cannot change the resource or its
+token issuer. JWT key replacement and revocation independently retire leases
+from the old key generation. Refreshed authorization preserves the same verified
+owner identity, so rotation does not strand an otherwise authorized Task. These
+leases are enforced at request, Task and output checkpoints; already completed
+application effects cannot be recalled. SAML, browser custody, built-in
+enterprise issuance and durable deployment qualification remain separate work.
 
 The lower-level `OidcCodeGrant::write_token_form` and
 `OidcCodeResponseAdmission::admit_token_response` remain available to embeddings
@@ -2220,7 +2782,7 @@ cd my-mcp-server
 # Cargo.toml
 [dependencies]
 fastmcp-rust = { git = "https://github.com/Dicklesworthstone/fastmcp_rust" }
-asupersync = "=0.6.2"
+asupersync = { version = "=0.7.0", default-features = false }
 ```
 
 ### 3. Write Your Server
@@ -2802,6 +3364,147 @@ surface. These client observations cover the executor-backed stdio and memory
 paths; they do not imply readiness of other client transports, durable task
 workers, credentials, or the entire application.
 
+### Asynchronous Task worker transitions
+
+With `tasks` enabled, an elected `FinalTaskInitialWork` or
+`FinalTaskAcceptedInput` can await storage through the caller's `Cx` when
+publishing progress, requesting input, completing, failing, or honoring
+cancellation. Each method preserves the original execution authorization,
+claim generation, owner, and dispatch fence across suspension. For example,
+an application supervisor can publish a result through its elected handoff:
+
+```rust
+async fn publish_result(
+    cx: &fastmcp_rust::Cx,
+    mut work: fastmcp_rust::FinalTaskInitialWork,
+    result: fastmcp_rust::FinalTaskCallToolResult,
+) -> fastmcp_rust::McpResult<fastmcp_rust::FinalTask> {
+    work.update_status_message_with_cx(cx, Some("Publishing result".into()))
+        .await?;
+    if work.is_cancellation_requested_with_cx(cx).await? {
+        return work.honor_cancellation_with_cx(cx, None).await;
+    }
+    work.complete_task_with_cx(cx, result, None).await
+}
+```
+
+Use `require_input_with_cx` to suspend for a validated input batch, or
+`fail_task_with_cx` to retain a typed failure. The same methods are available
+on resumed work. Cancellation-intent reads check the exact Task incarnation
+before and after awaiting storage, so a reused identifier cannot substitute
+another Task's cancellation state.
+
+An asynchronous `FinalTaskStore` overrides the snapshot, access-metadata,
+handoff-metadata, and cancellation-read hooks, plus
+`replace_task_and_clear_input_for_handoff_with_context` and
+`update_working_status_for_handoff_with_context`. The mutation hooks receive
+a sealed `FinalTaskWorkerAdmission`. Use its context for I/O and call
+`checkpoint_before_write()` immediately before the first irreversible write,
+including after suspension. The store must atomically compare the expected
+record, claim, owner, dispatch fence, cancellation disposition, and execution
+budgets while enforcing the existing quotas and input-history rules.
+
+Pending reads and unadmitted writes observe caller cancellation and deadlines.
+Each elected handoff admits at most one pending asynchronous mutation. Once a
+write may have committed, a framework-owned slot retains that provider
+operation independently of the application's observing future. Cancellation,
+revocation, execution expiry, and application drop cannot discard its pending
+receipt. During shutdown the framework closes application admission before
+settling the provider alone; it does not resume application code merely to
+learn whether a write committed.
+
+A validated commit receipt survives late cancellation or policy revocation,
+and a notification-delivery failure cannot undo it. Working-status receipts
+preserve the live claim; terminal and input-required receipts consume it.
+An ambiguous admitted error, invalid receipt, or provider panic leaves an
+uncertain outcome. The framework suppresses restoration of that invocation
+as though rollback were established; reconcile the exact fenced operation
+before retrying it. Providers must settle their original operation and must
+not leave detached writes running after returning. The bounded
+`retention_clock_now` hook must remain nonblocking and perform no storage I/O.
+
+The built-in in-memory store uses bounded synchronous defaults for these
+hooks. Application stores may also suspend dispatch election, lease renewal,
+and final settlement on the caller's runtime.
+
+### Asynchronous Task service recovery
+
+Application stores can suspend startup and periodic recovery, signaled Task
+lookups, and owner-bound handoff claims on the service's caller-owned `Cx`.
+Override the `FinalTaskStore` hooks `next_initial_work_snapshot_after_with_cx`,
+`next_accepted_input_snapshot_after_with_cx`,
+`next_expired_execution_snapshot_with_cx`, `get_task_snapshot_with_cx`,
+`take_initial_work_handoff_for_owner_if_current_with_cx`,
+`take_input_handoff_for_owner_if_current_with_cx`, and
+`expire_task_execution_if_current_with_cx`. Notification delivery also uses
+`get_task_access_metadata_with_cx` to recheck each observer's current Task
+incarnation without a synchronous metadata read. The default implementations
+retain the bounded in-memory behavior.
+
+The runner keeps existing handoffs progressing while recovery storage is
+pending, including at full configured concurrency. It preserves scan cursors,
+initial/resumed fairness, active-task exclusions, and bounded retry work.
+Caller cancellation, deadlines, and permission restrictions are checked even
+when a storage provider never wakes.
+
+A running worker also uses these async hooks for its bulk execution-expiry
+maintenance. While that scan is pending, it renews its own exact dispatch lease
+and lets unrelated tasks progress. Task cancellation returns to the existing
+cooperative cleanup window; lease loss prevents further application polls and
+keeps restoration bound to the original owner and generation.
+
+A returned claim stays under restoration custody while the runtime awaits a
+fresh snapshot and checks its exact Task, generation, owner, principal, and
+originating operation. Cancellation or abandonment during that check restores
+only the known claim through the existing fenced cleanup path. If a provider
+is dropped before its claim outcome is known, it must keep the original
+payload behind its finite owner lease so another service can recover it after
+expiry. It must not treat cancellation as proof of rollback or start detached
+writes. A committed execution-expiry result remains committed if notification
+delivery is cancelled or an observer fails.
+
+After the application region and its descendants have stopped, the service
+awaits the store's owner- and fence-bound finish or restoration. A failed
+initial attempt returns its original work descriptor. A failed resumed attempt
+returns its exact accepted inputs. Stores can override
+`finish_handoff_dispatch_for_owner_if_current_with_cx`,
+`restore_initial_work_for_owner_if_current_with_cx`, and
+`restore_input_for_owner_if_current_with_cx` to perform that work asynchronously.
+A missing receipt leaves recovery with the backend's finite lease. The
+framework never reissues the admitted final mutation from a destructor.
+
+A handoff abandoned before final settlement still uses the bounded synchronous
+restoration path. Per-attempt authorization and cancellation checks also retain
+synchronous store operations. The built-in store remains process-local.
+
+### Tasks retention administration
+
+With `tasks` enabled, install a `TaskRetentionAdministrator` on the
+`FinalTaskRuntime` to inspect and reclaim a terminal Task under separate,
+current administrative authority. The asynchronous methods
+`inspect_task_retention_with_context`, `reclaim_task_retention_with_context`,
+and `task_retention_audit_with_context` run on the caller's `McpContext` and
+allow an application store to suspend its I/O without blocking sibling work.
+The inspection returns an exact generation-bound target; reusing an old
+target cannot remove a successor Task with the same identifier.
+
+An asynchronous `FinalTaskStore` overrides `get_task_snapshot_with_context`,
+`reclaim_terminal_task_with_context`, and `task_retention_audit_with_context`.
+The reclamation hook receives a sealed `FinalTaskRetentionAdmission`. Use
+its context for I/O and call `checkpoint_before_write()` immediately before
+the first irreversible write, including after a suspension. Once a write may
+have committed, settle its original receipt. A verified committed receipt is
+preserved if cancellation arrives afterward; cancellation does not imply that
+the Task was retained. Repeated reclamation within the journal's lifetime
+returns the original receipt and reason. Audit reads remain bounded and
+require current administrative authorization.
+
+The built-in `InMemoryFinalTaskStore` supports these methods through bounded
+synchronous operations. Retention and handoff-lease expiry checks use ordered
+deadlines to inspect only due entries; renewing a lease replaces its previous
+deadline entry. Storage and the reclamation journal remain process-local;
+these APIs do not add a durable or distributed backend.
+
 ### Tasks store observations
 
 With `tasks` enabled, `FinalTaskRuntime::task_operator_handle()` returns an
@@ -3033,7 +3736,7 @@ fn commit_revision(
 | **Authentication Admission** | Native HTTP requires `Authorization` for protected requests and rejects recognized body/meta and query credential fields before provider invocation. Other adapters retain a stripped legacy fallback. Complete authorization, lease/revocation, and OAuth challenge qualification remain open |
 | **Tasks RPC** | `tasks/list` and `tasks/submit` stay `MethodNotFound`. Official `tasks/get`, `tasks/update`, and `tasks/cancel` run by default on a process-local in-memory store; `ServerBuilder::final_tasks` replaces that store. `ServerBuilder::task_supervisor(Arc::new(supervisor))` hosts the application's task service during each serve, waits for bounded readiness, and settles the service before returning. Without a ready service, task creation is refused |
 | **MCP Apps (opt-in `apps` feature)** | Off by default. The facade `apps` feature adds the official MCP Apps extension: server `ServerBuilder::mcp_apps` (bilateral capability negotiation and `server/discover` metadata; Apps owns no client-to-server method), `mcp_apps_ui_resource` for final-only `ui://` HTML documents and `mcp_apps_tool` for tools linked to one; client `ClientBuilder::mcp_apps` and the `mcp_apps` host bridge (`McpAppsHost`, `McpAppsBridgeTransport`). These are unit-tested (for example `builder_mcp_apps_ui_resource_binds_a_final_only_ui_catalog_entry`); Apps media rendering and Apps conformance are not claimed |
-| **Feature flags that gate nothing** | `fastmcp-server`'s `enterprise-auth` gates no server code; it only enables `fastmcp-protocol`'s `jose` feature. Its `jwt-resource-auth` **does** gate code and this row claimed the opposite until 2026-10-20: since 2026-10-14 it gates `providers::jwt_resource` and `providers::managed_jwks` (3,735 lines and 45 tests as of 2026-11-20) implementing two `TokenVerifier`s that install through the ordinary `TokenAuthProvider` hook, so an inbound-JWT resource-server path does exist for it to reach. A consumer reaches them as `fastmcp_rust::providers::JwtResourceVerifier` once the facade's own `jwt-resource-auth` equation — added 2026-10-20, because until then the published facade declared no such feature and Cargo refused to resolve it — is enabled. `fastmcp-server`'s `websocket-experimental` is also inert: it forwards only to `fastmcp-transport`'s empty feature and is a *different* feature from `fastmcp-server/websocket`, which does gate code. The CLI's `jwt-resource-auth` forwards to the server feature above and carries `dep:fastmcp-server`, linking the server crate into the CLI. `fastmcp-console`'s `enterprise-auth`, `oauth-client-credentials`, `builtin-auth-server`, `jwt-resource-auth`, `proxy` and `websocket-experimental` are empty, so its `proxy-legacy` and `proxy-tasks` reduce to `legacy-2024-11-05` and `tasks`. `fastmcp-transport`'s `websocket-experimental` is empty because `fastmcp_transport::websocket` is compiled unconditionally — but see **Experimental WebSocket framing** below: the always-compiled frame codec is not the one that ships. By contrast `fastmcp-server`'s `oauth-client-credentials` is **not** inert: together with `builtin-auth-server` it gates 34 sites, including the `client_credentials` arm of the token endpoint and the advertised `grant_types_supported` list. The facade and client `websocket-experimental` features gate code: `WebSocketClient`, `ClientBuilder::connect_websocket_with_cx`, and (through `fastmcp-server/websocket`) `bind_websocket`. This list is complete as measured 2026-11-05 over every declared feature in the nine crates that declare any (`fastmcp-core` declares exactly one, `test-runtime`, added 2026-11-02 by `0035bc4d`; it is not inert, carrying eight `cfg(feature = "test-runtime")` sites): the seven user-enableable features with zero `cfg(feature = ...)` sites in their own crate's `src` **and** an empty value list are exactly `fastmcp-console`'s six above plus `fastmcp-transport`'s `websocket-experimental` |
+| **Feature flags that gate nothing** | `fastmcp-server`'s `enterprise-auth` now gates `auth::enterprise` and enables `jwt-resource-auth`; the facade enables both the client exchange and resource-server policy. Its `jwt-resource-auth` **does** gate code and this row claimed the opposite until 2026-10-20: since 2026-10-14 it gates `providers::jwt_resource` and `providers::managed_jwks` (3,735 lines and 45 tests as of 2026-11-20) implementing two `TokenVerifier`s that install through the ordinary `TokenAuthProvider` hook, so an inbound-JWT resource-server path does exist for it to reach. A consumer reaches them as `fastmcp_rust::providers::JwtResourceVerifier` once the facade's own `jwt-resource-auth` equation — added 2026-10-20, because until then the published facade declared no such feature and Cargo refused to resolve it — is enabled. `fastmcp-server`'s `websocket-experimental` is also inert: it forwards only to `fastmcp-transport`'s empty feature and is a *different* feature from `fastmcp-server/websocket`, which does gate code. The CLI's `jwt-resource-auth` forwards to the server feature above and carries `dep:fastmcp-server`, linking the server crate into the CLI. `fastmcp-console`'s `enterprise-auth`, `oauth-client-credentials`, `builtin-auth-server`, `jwt-resource-auth`, `proxy` and `websocket-experimental` are empty, so its `proxy-legacy` and `proxy-tasks` reduce to `legacy-2024-11-05` and `tasks`. `fastmcp-transport`'s `websocket-experimental` is empty because `fastmcp_transport::websocket` is compiled unconditionally — but see **Experimental WebSocket framing** below: the always-compiled frame codec is not the one that ships. By contrast `fastmcp-server`'s `oauth-client-credentials` is **not** inert: together with `builtin-auth-server` it gates 34 sites, including the `client_credentials` arm of the token endpoint and the advertised `grant_types_supported` list. The facade and client `websocket-experimental` features gate code: `WebSocketClient`, `ClientBuilder::connect_websocket_with_cx`, and (through `fastmcp-server/websocket`) `bind_websocket`. This list is complete as measured 2026-11-05 over every declared feature in the nine crates that declare any (`fastmcp-core` declares exactly one, `test-runtime`, added 2026-11-02 by `0035bc4d`; it is not inert, carrying eight `cfg(feature = "test-runtime")` sites): the seven user-enableable features with zero `cfg(feature = ...)` sites in their own crate's `src` **and** an empty value list are exactly `fastmcp-console`'s six above plus `fastmcp-transport`'s `websocket-experimental` |
 | **HTTP as_proxy auto-follow** | A gateway HTTP `as_proxy` does not auto-follow an upstream server `input_required` task across POSTs; per-request dispatch is stateless and upstream request state cannot resume. Callers resume such upstream tasks through an explicit matching `tasks/update` |
 | **OAuth/OIDC Promotion** | Public source APIs exist, but production security and profile conformance remain unverified; they are quarantined from production-support claims |
 | **Early Development** | API may change before 1.0 |
@@ -3063,6 +3766,39 @@ Results are validated against the original request before disclosure, preserve
 the View's request ID, and carry no modern MCP `resultType`. This is a
 browser-neutral Host capability: the embedder still supplies its model provider
 and rendering environment.
+
+### MCP Apps Task cancellation and input lifetime
+
+With `apps` and `tasks`, a Host can override
+`McpAppsWireHostEffects::approve_server_task_cancellation` to authorize one
+remote `tasks/cancel` when a matching View cancellation stops observation of an
+approved, nonterminal server Task. The default returns `false`, so existing
+Hosts retain local-only cancellation. The synchronous hook checks the current
+View, origin, principal and consent policy; ordinary cancellation observers run
+first. When effects are composed, only the most recently installed effects can
+grant remote cancellation.
+
+The framework supplies the original View parameters and the last approved Task
+snapshot to that hook. It obtains the Task ID from the authenticated MCP peer,
+never from the View's cancellation frame. HTTP, Unix stdio, WebSocket and Memory
+use their existing typed Task methods, including the independently negotiated
+`tasks/cancel` permission, a fresh MCP request ID, and the original caller's
+authority. The grant expires within five seconds and cannot extend the original
+request deadline. Native transport cleanup retires the abandoned observation
+before dispatch where necessary.
+
+An authorized cancellation is attempted once. Losing its response or dropping
+cleanup does not replay the mutation; acknowledgement does not establish that
+the Task has reached a terminal state. Arbitrary future drop, timeout and View
+disconnect do not grant cancellation. Denial or an approval-hook error leaves
+cancellation local. A failure during authorized native cleanup closes that
+View through the existing transport-failure path.
+
+For `input_required` Tasks, the Host checks retention before invoking consent,
+sampling or elicitation effects. A finite remaining lifetime shortens the
+operation's monotonic deadline, including pending Host callbacks and subsequent
+updates or reads. An expired snapshot cannot disclose input to a Host callback,
+and later wall-clock rollback cannot extend an already admitted deadline.
 
 ---
 

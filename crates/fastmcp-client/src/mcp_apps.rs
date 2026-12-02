@@ -951,6 +951,9 @@ impl McpAppsInMemoryViewTransport {
 /// Raw JSON-RPC carrier for the closed Apps wire protocol. The carrier owns
 /// browser/native delivery only; every frame is admitted by
 /// [`McpAppsBridgeAdmission`] before the Host acts on it.
+/// Delivery failure does not prove that the peer failed to observe the frame.
+/// The Host fences terminal replies and notifications after a failed or
+/// abandoned send to prevent reuse of ambiguous state.
 #[allow(async_fn_in_trait)]
 pub trait McpAppsWireBridgeTransport: Send {
     async fn send_to_view(&mut self, cx: &Cx, frame: String) -> Result<(), McpAppsHostError>;
@@ -1208,10 +1211,11 @@ pub trait McpAppsWireHostPolicy {
 
     /// Observes one exact View-originated request cancellation.
     ///
-    /// Returning success commits the bridge-side cancellation by releasing
-    /// that request correlation. This is deliberately a synchronous immediate
-    /// hook: the bridge has already dropped the request-owned forwarding
-    /// future and must not suspend before committing its cancellation control.
+    /// The bridge releases the exact request correlation before this hook:
+    /// the request-owned forwarding future has already been dropped, so a
+    /// bookkeeping error cannot leave it pending or replay this callback.
+    /// This is deliberately a synchronous immediate hook; returning an error
+    /// reports cleanup failure without undoing the local cancellation.
     /// Implementations may perform only immediate, bounded bookkeeping here.
     /// An absent-ID cancellation remains the protocol's explicit inert no-op
     /// and never reaches this hook.
@@ -1222,6 +1226,21 @@ pub trait McpAppsWireHostPolicy {
         _params: &McpAppsCancelledControlParams,
     ) -> Result<(), McpAppsHostError> {
         Ok(())
+    }
+
+    /// Applies cancellation bookkeeping before any separately authorized
+    /// server Task cleanup. Wrappers delegate the originating View's effects
+    /// here; custom policies retain the ordinary local-only cancellation.
+    fn cancelled_with_effects<E: McpAppsWireHostEffects>(
+        &mut self,
+        cx: &Cx,
+        request_id: &McpAppsJsonRpcRequestId,
+        params: &McpAppsCancelledControlParams,
+        effects: &mut E,
+    ) -> Result<(), McpAppsHostError> {
+        let forwarding = self.cancelled(cx, request_id, params);
+        let observation = effects.cancelled(cx, request_id, params);
+        forwarding.and(observation)
     }
 
     /// Returns retained native transport cleanup after request work is dropped.
@@ -1254,8 +1273,8 @@ pub trait McpAppsWireHostPolicy {
 
     /// Forwards with this View's own server-input consent policy.
     ///
-    /// The ready HTTP and Unix stdio policies use this hook to finish bounded
-    /// core MRTR continuations before projecting a terminal Apps response.
+    /// Ready native forwarding policies use this hook to finish bounded core
+    /// MRTR continuations before projecting a terminal Apps response.
     /// Custom forwarding policies keep their existing dispatch behavior unless
     /// they explicitly implement this composition seam.
     async fn dispatch_reused_request_with_effects<E: McpAppsWireHostEffects>(
@@ -1373,8 +1392,8 @@ pub trait McpAppsWireHostEffects {
     /// Resolves one server-input round belonging to this View's admitted
     /// `tools/call` or `resources/read` operation.
     ///
-    /// The ready HTTP and Unix stdio forwarding policies call this only after
-    /// every embedded request has passed the capabilities actually advertised
+    /// Ready native forwarding policies call this only after every embedded
+    /// request has passed the capabilities actually advertised
     /// by the MCP client. Configure those capabilities with
     /// [`crate::ClientBuilder::capabilities`]. Advertising a capability grants
     /// no consent: the default refuses every round, including state-only
@@ -1413,8 +1432,9 @@ pub trait McpAppsWireHostEffects {
     ///
     /// All observation stays inside the original request future. Cancelling
     /// or timing out that future stops reads, updates and pending effects; it
-    /// does not implicitly cancel the durable server Task. Remote cancellation
-    /// requires separate Host authorization and is not performed by this API.
+    /// does not implicitly cancel the durable server Task. Matching View
+    /// cancellation can request remote cancellation only through the separate
+    /// [`Self::approve_server_task_cancellation`] hook.
     #[cfg(feature = "tasks")]
     async fn server_task_policy(
         &mut self,
@@ -1439,6 +1459,35 @@ pub trait McpAppsWireHostEffects {
         _task: &crate::FinalTask,
     ) -> Result<(), McpAppsHostError> {
         Err(wire_policy_denied())
+    }
+
+    /// Authorizes one `tasks/cancel` for this View's last admitted, approved
+    /// nonterminal server Task after matching View cancellation has won.
+    ///
+    /// The default refuses. This immediate hook runs after ordinary
+    /// cancellation bookkeeping and must only check current View, origin,
+    /// principal and consent policy; it must not perform I/O or detach work.
+    /// An error also denies remote cancellation without reopening the local
+    /// request. The Task ID comes from this operation's MCP peer, never from
+    /// the View's cancellation frame. Terminal Tasks and unapproved snapshots
+    /// do not reach this hook.
+    ///
+    /// A true result authorizes one attempt on the same authenticated client,
+    /// under the original caller's effects and deadline. The grant expires
+    /// no later than five seconds after approval; native transport settlement
+    /// keeps its existing bounds. A stopped Host, expired authorization,
+    /// deadline or failed transport can still prevent that attempt. Dropping
+    /// cleanup or losing its response never repeats it. Success acknowledges
+    /// cancellation only; it does not prove terminal Task state. Timeout,
+    /// arbitrary future drop and View disconnect do not invoke this hook.
+    #[cfg(feature = "tasks")]
+    fn approve_server_task_cancellation(
+        &mut self,
+        _cx: &Cx,
+        _params: &Value,
+        _task: &crate::FinalTask,
+    ) -> Result<bool, McpAppsHostError> {
+        Ok(false)
     }
 
     /// Atomically accepts one complete model-context replacement, including
@@ -1512,6 +1561,41 @@ impl McpAppsWireHostEffects for () {}
 pub struct McpAppsWireHostWithEffects<P, E> {
     forwarding: P,
     effects: E,
+}
+
+// Cancellation keeps prior observers, but only the currently installed
+// effects owner may grant a new remote Task cancellation attempt.
+struct McpAppsCancellationEffects<'a, E, E2> {
+    previous: &'a mut E,
+    current: &'a mut E2,
+}
+
+impl<E: McpAppsWireHostEffects, E2: McpAppsWireHostEffects> McpAppsWireHostEffects
+    for McpAppsCancellationEffects<'_, E, E2>
+{
+    fn cancelled(
+        &mut self,
+        cx: &Cx,
+        request_id: &McpAppsJsonRpcRequestId,
+        params: &McpAppsCancelledControlParams,
+    ) -> Result<(), McpAppsHostError> {
+        // Every owner has already lost its request future. An earlier
+        // observer's failure cannot skip a later owner's bounded cleanup.
+        let previous = self.previous.cancelled(cx, request_id, params);
+        let current = self.current.cancelled(cx, request_id, params);
+        previous.and(current)
+    }
+
+    #[cfg(feature = "tasks")]
+    fn approve_server_task_cancellation(
+        &mut self,
+        cx: &Cx,
+        params: &Value,
+        task: &crate::FinalTask,
+    ) -> Result<bool, McpAppsHostError> {
+        self.current
+            .approve_server_task_cancellation(cx, params, task)
+    }
 }
 
 impl<P: McpAppsWireHostPolicy, E: McpAppsWireHostEffects> McpAppsWireHostPolicy
@@ -1598,8 +1682,26 @@ impl<P: McpAppsWireHostPolicy, E: McpAppsWireHostEffects> McpAppsWireHostPolicy
         request_id: &McpAppsJsonRpcRequestId,
         params: &McpAppsCancelledControlParams,
     ) -> Result<(), McpAppsHostError> {
-        self.forwarding.cancelled(cx, request_id, params)?;
-        self.effects.cancelled(cx, request_id, params)
+        self.forwarding
+            .cancelled_with_effects(cx, request_id, params, &mut self.effects)
+    }
+
+    fn cancelled_with_effects<E2: McpAppsWireHostEffects>(
+        &mut self,
+        cx: &Cx,
+        request_id: &McpAppsJsonRpcRequestId,
+        params: &McpAppsCancelledControlParams,
+        effects: &mut E2,
+    ) -> Result<(), McpAppsHostError> {
+        self.forwarding.cancelled_with_effects(
+            cx,
+            request_id,
+            params,
+            &mut McpAppsCancellationEffects {
+                previous: &mut self.effects,
+                current: effects,
+            },
+        )
     }
 
     fn transport_cleanup(&mut self) -> McpAppsWireHostCleanup<'_> {
@@ -1705,15 +1807,15 @@ struct WirePreparedCatalogPage {
     omitted_sizes: u64,
 }
 
-/// A carrier may commit bytes before its send future is cancelled. Such a
-/// send must fence the View rather than leave a remotely visible handle with
-/// no corresponding committed local owner.
-struct WireCatalogSendGuard<'a> {
+/// A carrier may commit bytes before its send future fails or is cancelled.
+/// Fence the View on uncertain delivery so a remotely visible response,
+/// notification or handle cannot leave a reusable, inconsistent local owner.
+struct WireDeliveryGuard<'a> {
     disconnected: &'a mut bool,
     committed: bool,
 }
 
-impl Drop for WireCatalogSendGuard<'_> {
+impl Drop for WireDeliveryGuard<'_> {
     fn drop(&mut self) {
         if !self.committed {
             *self.disconnected = true;
@@ -2645,7 +2747,9 @@ impl<T: McpAppsWireBridgeTransport, P: McpAppsWireHostPolicy> McpAppsWireHost<T,
     /// to future effects; already accepted host state remains unchanged.
     /// When composed repeatedly, ordinary effects use the latest callbacks,
     /// while cancellation retains every prior cleanup and observer in order
-    /// before invoking the new observer.
+    /// before invoking the new observer. Only the latest effects can grant a
+    /// new remote Task cancellation; a previously committed grant retains its
+    /// original caller and bounded cleanup until settlement.
     #[must_use]
     pub fn with_effects<E: McpAppsWireHostEffects>(
         self,
@@ -3549,21 +3653,22 @@ impl<T: McpAppsWireBridgeTransport, P: McpAppsWireHostPolicy> McpAppsWireHost<T,
             };
             McpAppsJsonRpcEnvelope::validate_response_for(method, &result)
                 .map_err(McpAppsHostError::Bridge)?;
-            if catalog.is_some() || method == McpAppsRoutedMethod::SamplingCreateMessage {
-                // A typed sampling result can satisfy each content-block bound
-                // while exceeding the complete frame budget. Reject it through
-                // the sanitized terminal-error path before touching the carrier.
-                McpAppsJsonRpcEnvelope::Response {
-                    id: id.clone(),
-                    result: result.clone(),
-                }
-                .encode(McpAppsBridgeDirection::HostToView)
-                .map_err(McpAppsHostError::Bridge)?;
+            // Individual content fields may all be valid while their complete
+            // frame exceeds the carrier bound. This also applies to ordinary
+            // tool/resource results and completed Tasks, whose effects have
+            // already committed. Preflight once, before choosing the terminal
+            // branch, so a refused result still gets one sanitized error and
+            // releases its View correlation without replaying the operation.
+            let frame = McpAppsJsonRpcEnvelope::Response {
+                id: id.clone(),
+                result: result.clone(),
             }
-            Ok(result)
+            .encode(McpAppsBridgeDirection::HostToView)
+            .map_err(McpAppsHostError::Bridge)?;
+            Ok((result, frame))
         });
         match result {
-            Ok(result) => {
+            Ok((result, frame)) => {
                 let initialization = if method == McpAppsRoutedMethod::Initialize {
                     let response: McpAppsPinnedInitializeResult = decode_params(Some(&result))?;
                     let request: McpAppsPinnedInitializeParams = decode_params(params)?;
@@ -3575,22 +3680,15 @@ impl<T: McpAppsWireBridgeTransport, P: McpAppsWireHostPolicy> McpAppsWireHost<T,
                 } else {
                     None
                 };
-                let response = McpAppsJsonRpcEnvelope::Response {
-                    id: id.clone(),
-                    result: result.clone(),
-                };
                 if let (Some(request), Some(prepared)) = (catalog, prepared_catalog) {
                     // Preflight every fallible encode, quota and correlation
                     // step before entering the carrier. A dropped/failed send
                     // fences the Host; success has one synchronous commit.
-                    let frame = response
-                        .encode(McpAppsBridgeDirection::HostToView)
-                        .map_err(McpAppsHostError::Bridge)?;
                     let mut admission = self.admission.clone();
                     admission
                         .complete_response(McpAppsBridgeDirection::ViewToHost, &id, &result)
                         .map_err(McpAppsHostError::Bridge)?;
-                    let mut guard = WireCatalogSendGuard {
+                    let mut guard = WireDeliveryGuard {
                         disconnected: &mut self.disconnected,
                         committed: false,
                     };
@@ -3612,7 +3710,7 @@ impl<T: McpAppsWireBridgeTransport, P: McpAppsWireHostPolicy> McpAppsWireHost<T,
                     guard.committed = true;
                     return Ok(());
                 }
-                self.send_envelope(cx, response).await?;
+                self.send_frame(cx, frame).await?;
                 if method == McpAppsRoutedMethod::Initialize {
                     self.admission
                         .initialization_response_committed()
@@ -3820,11 +3918,13 @@ impl<T: McpAppsWireBridgeTransport, P: McpAppsWireHostPolicy> McpAppsWireHost<T,
         request_id: &McpAppsJsonRpcRequestId,
         params: &McpAppsCancelledControlParams,
     ) -> Result<(), McpAppsHostError> {
-        self.policy.cancelled(cx, request_id, params)?;
+        // The forwarding future is already gone. Retire its correlation
+        // before calling embedder code, including when that code fails or
+        // unwinds, so later controls cannot repeat cancellation bookkeeping.
         self.admission
             .complete_error(McpAppsBridgeDirection::ViewToHost, request_id)
-            .map_err(McpAppsHostError::Bridge)
-            .map(|_| ())
+            .map_err(McpAppsHostError::Bridge)?;
+        self.policy.cancelled(cx, request_id, params)
     }
 
     async fn handle_view_notification(
@@ -4265,10 +4365,23 @@ impl<T: McpAppsWireBridgeTransport, P: McpAppsWireHostPolicy> McpAppsWireHost<T,
         let frame = envelope
             .encode(McpAppsBridgeDirection::HostToView)
             .map_err(McpAppsHostError::Bridge)?;
-        await_wire_operation(cx, &WireHostDeadline::new(cx), async {
+        self.send_frame(cx, frame).await
+    }
+
+    async fn send_frame(&mut self, cx: &Cx, frame: String) -> Result<(), McpAppsHostError> {
+        // Encoding failures above never enter the carrier and leave the View
+        // usable. Once delivery begins, an error or dropped future cannot
+        // prove whether the peer observed this terminal/control frame.
+        let mut guard = WireDeliveryGuard {
+            disconnected: &mut self.disconnected,
+            committed: false,
+        };
+        let sent = await_wire_operation(cx, &WireHostDeadline::new(cx), async {
             self.transport.send_to_view(cx, frame).await
         })
-        .await
+        .await;
+        guard.committed = sent.is_ok();
+        sent
     }
 }
 
@@ -4448,6 +4561,121 @@ pub(crate) fn project_reused_core_result(
     Ok(result)
 }
 
+// One serial View operation may retain one already-approved nonterminal Task.
+// Dropping observation alone never grants cancellation: only the exact View
+// control and its separate, current Host policy can arm this retained state.
+#[derive(Default)]
+pub(crate) struct AppsServerTaskCancellationState {
+    #[cfg(feature = "tasks")]
+    pending: Option<AppsServerTaskCancellation>,
+}
+
+#[cfg(feature = "tasks")]
+struct AppsServerTaskCancellation {
+    owner: Cx,
+    cancellation: McpRequestCancellation,
+    deadline: std::time::Instant,
+    params: Value,
+    task: crate::FinalTask,
+    approved: bool,
+}
+
+impl AppsServerTaskCancellationState {
+    pub(crate) fn clear(&mut self) {
+        #[cfg(feature = "tasks")]
+        {
+            self.pending = None;
+        }
+    }
+
+    #[cfg(feature = "tasks")]
+    fn retain(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: std::time::Instant,
+        params: &Value,
+        task: &crate::FinalTask,
+    ) {
+        self.pending = matches!(
+            task,
+            crate::FinalTask::Working(_) | crate::FinalTask::InputRequired { .. }
+        )
+        .then(|| AppsServerTaskCancellation {
+            owner: wire_caller_snapshot(cx),
+            cancellation: cancellation.clone(),
+            deadline,
+            params: params.clone(),
+            task: task.clone(),
+            approved: false,
+        });
+    }
+
+    #[cfg(feature = "tasks")]
+    pub(crate) fn authorize<E: McpAppsWireHostEffects>(&mut self, cx: &Cx, effects: &mut E) {
+        let Some(mut pending) = self.pending.take() else {
+            return;
+        };
+        // An abandoned drive can leave a snapshot, but not the request-local
+        // cancellation election. A later/foreign control cannot adopt it.
+        if pending.approved || !pending.cancellation.is_cancel_requested() {
+            return;
+        }
+        let owner = with_caller_context(cx, || wire_caller_snapshot(&pending.owner));
+        let allowed = with_caller_context(&owner, || {
+            if crate::check_mrtr_operation(&owner, None, pending.deadline).is_err()
+                || crate::task_wait::admit_input_retention(&pending.task).is_err()
+            {
+                return false;
+            }
+            matches!(
+                effects.approve_server_task_cancellation(&owner, &pending.params, &pending.task),
+                Ok(true)
+            ) && crate::check_mrtr_operation(&owner, None, pending.deadline).is_ok()
+                && crate::task_wait::admit_input_retention(&pending.task).is_ok()
+        });
+        if allowed {
+            let Some(cleanup_deadline) =
+                std::time::Instant::now().checked_add(std::time::Duration::from_secs(5))
+            else {
+                return;
+            };
+            pending.owner = owner;
+            pending.deadline = pending.deadline.min(cleanup_deadline);
+            pending.approved = true;
+            self.pending = Some(pending);
+        }
+    }
+
+    #[cfg(feature = "tasks")]
+    pub(crate) async fn settle<C: McpAppsServerInputClient + Send>(
+        &mut self,
+        client: &mut C,
+    ) -> Result<(), McpAppsHostError> {
+        // Consume before any asynchronous dispatch. Cancellation/response loss
+        // cannot recreate this Task request; native request cleanup owns only
+        // its transport correlation, never a second tasks/cancel attempt.
+        let Some(pending) = self.pending.take().filter(|pending| pending.approved) else {
+            return Ok(());
+        };
+        let owner = wire_caller_snapshot(&pending.owner);
+        let cancellation = McpRequestCancellation::new();
+        crate::wait_for_mrtr_operation(&owner, Some(&cancellation), pending.deadline, async {
+            crate::task_wait::admit_input_retention(&pending.task)?;
+            client
+                .cancel_apps_task(
+                    &owner,
+                    &cancellation,
+                    pending.deadline,
+                    pending.task.base().task_id.clone(),
+                )
+                .await
+                .map_err(McpAppsHostError::Core)
+        })
+        .await
+    }
+}
+
 // This adapter keeps the composition on the existing client request paths:
 // they own fresh IDs, exact selected-era decoding, and transport cleanup on
 // drop. The Host owns consent and one bounded MRTR/Task observation operation.
@@ -4490,6 +4718,15 @@ pub(crate) trait McpAppsServerInputClient {
         task: &crate::FinalTask,
         responses: crate::FinalTaskInputResponses,
     ) -> McpResult<()>;
+
+    #[cfg(feature = "tasks")]
+    fn cancel_apps_task(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: std::time::Instant,
+        task_id: crate::FinalTaskId,
+    ) -> impl Future<Output = McpResult<()>> + Send;
 }
 
 #[cfg(feature = "tasks")]
@@ -4609,6 +4846,25 @@ impl McpAppsServerInputClient for crate::Client {
     ) -> McpResult<()> {
         crate::check_mrtr_operation(cx, Some(cancellation), deadline)?;
         self.update_task_final_with_cx(cx, cancellation, task, responses)
+            .await
+            .map(|_| ())
+    }
+
+    #[cfg(feature = "tasks")]
+    async fn cancel_apps_task(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: std::time::Instant,
+        task_id: crate::FinalTaskId,
+    ) -> McpResult<()> {
+        crate::check_mrtr_operation(cx, Some(cancellation), deadline)?;
+        if !self.mcp_apps_active() {
+            return Err(McpError::invalid_request(
+                "Apps stdio connection is inactive",
+            ));
+        }
+        self.cancel_task_final_with_cx(cx, cancellation, task_id)
             .await
             .map(|_| ())
     }
@@ -4789,6 +5045,26 @@ impl McpAppsServerInputClient for crate::HttpClient {
             .map(|_| ())
             .map_err(|error| McpError::invalid_request(error.to_string()))
     }
+
+    #[cfg(feature = "tasks")]
+    async fn cancel_apps_task(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: std::time::Instant,
+        task_id: crate::FinalTaskId,
+    ) -> McpResult<()> {
+        crate::check_mrtr_operation(cx, Some(cancellation), deadline)?;
+        if !self.mcp_apps_active() {
+            return Err(McpError::invalid_request(
+                "Apps HTTP connection is inactive",
+            ));
+        }
+        self.cancel_final_task(cx, task_id)
+            .await
+            .map(|_| ())
+            .map_err(|error| McpError::invalid_request(error.to_string()))
+    }
 }
 
 struct AppsServerInputOperation<'operation, E> {
@@ -4801,6 +5077,8 @@ struct AppsServerInputOperation<'operation, E> {
     driver: crate::MrtrDriver<'operation>,
     response_bytes: usize,
     effects: &'operation mut E,
+    #[cfg(feature = "tasks")]
+    task_cancellation: &'operation mut AppsServerTaskCancellationState,
 }
 
 impl<E: McpAppsWireHostEffects> AppsServerInputOperation<'_, E> {
@@ -4822,16 +5100,23 @@ impl<E: McpAppsWireHostEffects> AppsServerInputOperation<'_, E> {
         // Admit the complete batch before any consent or model effect. Never
         // dispatch this View's embedded input to connection-wide callbacks.
         crate::admit_mrtr_input_required(&self.capabilities, input_required)?;
-        let responses = self
-            .effects
-            .resolve_server_input(
-                self.cx,
-                self.cancellation,
-                self.method,
-                self.params,
-                input_required,
-            )
-            .await?;
+        let responses = crate::wait_for_mrtr_operation(
+            self.cx,
+            Some(self.cancellation),
+            self.deadline,
+            async {
+                self.effects
+                    .resolve_server_input(
+                        self.cx,
+                        self.cancellation,
+                        self.method,
+                        self.params,
+                        input_required,
+                    )
+                    .await
+            },
+        )
+        .await?;
         self.checkpoint()?;
         if input_required.input_requests().is_some() {
             responses
@@ -4861,11 +5146,23 @@ impl<E: McpAppsWireHostEffects> AppsServerInputOperation<'_, E> {
 
     #[cfg(feature = "tasks")]
     async fn approve_task(&mut self, task: &crate::FinalTask) -> Result<(), McpAppsHostError> {
+        self.task_cancellation.clear();
         self.checkpoint()?;
-        self.effects
-            .approve_server_task(self.cx, self.cancellation, self.params, task)
-            .await?;
+        if matches!(task, crate::FinalTask::InputRequired { .. }) {
+            crate::task_wait::admit_input_retention(task)?;
+        }
+        crate::wait_for_mrtr_operation(self.cx, Some(self.cancellation), self.deadline, async {
+            self.effects
+                .approve_server_task(self.cx, self.cancellation, self.params, task)
+                .await
+        })
+        .await?;
         self.checkpoint()?;
+        if matches!(task, crate::FinalTask::InputRequired { .. }) {
+            crate::task_wait::admit_input_retention(task)?;
+        }
+        self.task_cancellation
+            .retain(self.cx, self.cancellation, self.deadline, self.params, task);
         Ok(())
     }
 
@@ -4884,6 +5181,7 @@ impl<E: McpAppsWireHostEffects> AppsServerInputOperation<'_, E> {
         // the same input key cannot repeat an effect or resend its response.
         let mut answered = BTreeMap::<String, Value>::new();
         loop {
+            self.task_cancellation.clear();
             self.checkpoint()?;
             if task.base().task_id != task_id || task.base().created_at != created_at {
                 return Err(McpError::invalid_request(
@@ -4924,6 +5222,19 @@ impl<E: McpAppsWireHostEffects> AppsServerInputOperation<'_, E> {
                 .map_err(|_| McpError::invalid_request("Apps Task poll interval is too large"))?;
             let next_poll = self.cx.now().saturating_add_nanos(interval_nanos);
             if let crate::FinalTask::InputRequired { input_requests, .. } = &task {
+                // A stale input snapshot grants no Host consent or model
+                // effect. Freeze finite retention into this operation's
+                // monotonic deadline so a silent callback cannot outlive it
+                // or gain more time from a later wall-clock rollback.
+                if let Some(remaining) = crate::task_wait::input_retention_remaining(&task)? {
+                    let now = std::time::Instant::now();
+                    let remaining = remaining.min(self.deadline.saturating_duration_since(now));
+                    self.deadline = now.checked_add(remaining).ok_or_else(|| {
+                        McpError::invalid_request(
+                            "Apps Task retention deadline is not representable",
+                        )
+                    })?;
+                }
                 // Capability admission precedes even the Host consent hook;
                 // a forbidden sibling cannot hide behind an answered key.
                 let all = apps_task_input_required(input_requests)?;
@@ -4970,15 +5281,19 @@ impl<E: McpAppsWireHostEffects> AppsServerInputOperation<'_, E> {
                             McpError::invalid_params("Invalid Apps Task input responses")
                         })?;
                         self.approve_task(&task).await?;
-                        client
-                            .update_apps_task(
+                        crate::wait_for_mrtr_operation(
+                            self.cx,
+                            Some(self.cancellation),
+                            self.deadline,
+                            client.update_apps_task(
                                 self.cx,
                                 self.cancellation,
                                 self.deadline,
                                 &task,
                                 responses,
-                            )
-                            .await?;
+                            ),
+                        )
+                        .await?;
                         self.checkpoint()?;
                         answered.extend(descriptors);
                     }
@@ -4992,13 +5307,26 @@ impl<E: McpAppsWireHostEffects> AppsServerInputOperation<'_, E> {
                 if self.cx.timer_driver().is_none() {
                     return Err(McpAppsHostError::TimerUnavailable);
                 }
-                Sleep::new(next_poll).await;
+                crate::wait_for_mrtr_operation(
+                    self.cx,
+                    Some(self.cancellation),
+                    self.deadline,
+                    async {
+                        Sleep::new(next_poll).await;
+                        Ok::<(), McpError>(())
+                    },
+                )
+                .await?;
             }
             self.approve_task(&task).await?;
             polls += 1;
-            task = client
-                .get_apps_task(self.cx, self.cancellation, self.deadline, task_id.clone())
-                .await?;
+            task = crate::wait_for_mrtr_operation(
+                self.cx,
+                Some(self.cancellation),
+                self.deadline,
+                client.get_apps_task(self.cx, self.cancellation, self.deadline, task_id.clone()),
+            )
+            .await?;
         }
     }
 }
@@ -5036,7 +5364,6 @@ async fn admit_apps_server_tool<C: McpAppsServerInputClient>(
     prepared_parameters: &Value,
 ) -> Result<(), McpAppsHostError> {
     let mut names = BTreeSet::new();
-    let mut cursors = BTreeSet::new();
     let mut next_cursor = None;
     let mut remaining_bytes = MAX_MCP_APPS_VIEW_TOOL_STATE_BYTES;
     let mut eligible = false;
@@ -5094,7 +5421,10 @@ async fn admit_apps_server_tool<C: McpAppsServerInputClient>(
                 Err(wire_policy_denied())
             };
         };
-        if cursor.len() > MAX_APPS_CATALOG_CURSOR_BYTES || !cursors.insert(cursor.clone()) {
+        // Cursors are opaque continuations, including empty, repeated and
+        // cyclic values. Only absence ends the catalog; the page, item, byte
+        // and operation deadline budgets bound a nonterminating peer.
+        if cursor.len() > MAX_APPS_CATALOG_CURSOR_BYTES {
             return Err(wire_policy_denied());
         }
         next_cursor = Some(cursor);
@@ -5112,7 +5442,9 @@ pub(crate) async fn dispatch_apps_server_input<
     method: McpAppsRoutedMethod,
     params: Option<Value>,
     effects: &mut E,
+    task_cancellation: &mut AppsServerTaskCancellationState,
 ) -> Result<Value, McpAppsHostError> {
+    task_cancellation.clear();
     wire_policy_checkpoint(cx, cancellation)?;
     let params = params.ok_or_else(|| McpError::invalid_params("Apps request needs parameters"))?;
     let invalid = || McpError::invalid_params("Invalid Apps server-input request parameters");
@@ -5140,7 +5472,7 @@ pub(crate) async fn dispatch_apps_server_input<
             crate::MAX_MRTR_TOTAL_INPUT_RESPONSES,
         )?,
     )?;
-    crate::wait_for_mrtr_operation(cx, Some(cancellation), deadline, async {
+    let result = crate::wait_for_mrtr_operation(cx, Some(cancellation), deadline, async {
         if method == McpAppsRoutedMethod::ToolsCall {
             let request: fastmcp_protocol::McpAppsToolCallParams =
                 serde_json::from_value(params.clone()).map_err(|_| invalid())?;
@@ -5164,6 +5496,8 @@ pub(crate) async fn dispatch_apps_server_input<
             driver,
             response_bytes: 0,
             effects,
+            #[cfg(feature = "tasks")]
+            task_cancellation: &mut *task_cancellation,
         };
         #[cfg(feature = "tasks")]
         let task_policy = if method == McpAppsRoutedMethod::ToolsCall {
@@ -5217,7 +5551,12 @@ pub(crate) async fn dispatch_apps_server_input<
             )?;
         }
     })
-    .await
+    .await;
+    // Only abandonment after an admitted Task preserves the snapshot for the
+    // immediate, matching View-cancellation hook. Every ordinary completion,
+    // refusal or expiry destroys it before another request can adopt it.
+    task_cancellation.clear();
+    result
 }
 
 /// Concrete policy that forwards only standard-reused View methods through a
@@ -5232,11 +5571,15 @@ pub(crate) async fn dispatch_apps_server_input<
 /// other platforms refuse these calls before contacting the server.
 pub struct McpAppsClientWirePolicy<'client> {
     client: &'client mut crate::Client,
+    task_cancellation: AppsServerTaskCancellationState,
 }
 
 impl<'client> McpAppsClientWirePolicy<'client> {
     pub(crate) fn new(client: &'client mut crate::Client) -> Self {
-        Self { client }
+        Self {
+            client,
+            task_cancellation: AppsServerTaskCancellationState::default(),
+        }
     }
 }
 
@@ -5254,6 +5597,33 @@ impl McpAppsWireHostPolicy for McpAppsClientWirePolicy<'_> {
         self.client
             .service_multiplexed_stdio(cx)
             .map_err(McpAppsHostError::Core)
+    }
+
+    fn cancelled_with_effects<E: McpAppsWireHostEffects>(
+        &mut self,
+        cx: &Cx,
+        request_id: &McpAppsJsonRpcRequestId,
+        params: &McpAppsCancelledControlParams,
+        effects: &mut E,
+    ) -> Result<(), McpAppsHostError> {
+        let forwarding = self.cancelled(cx, request_id, params);
+        let observation = effects.cancelled(cx, request_id, params);
+        forwarding.and(observation)?;
+        #[cfg(feature = "tasks")]
+        self.task_cancellation.authorize(cx, effects);
+        Ok(())
+    }
+
+    fn transport_cleanup(&mut self) -> McpAppsWireHostCleanup<'_> {
+        #[cfg(all(unix, feature = "tasks"))]
+        {
+            McpAppsWireHostCleanup::native(self.task_cancellation.settle(self.client))
+        }
+        #[cfg(not(all(unix, feature = "tasks")))]
+        {
+            self.task_cancellation.clear();
+            McpAppsWireHostCleanup::default()
+        }
     }
 
     async fn dispatch_reused_request(
@@ -5275,6 +5645,7 @@ impl McpAppsWireHostPolicy for McpAppsClientWirePolicy<'_> {
                 method,
                 params,
                 &mut (),
+                &mut self.task_cancellation,
             )
             .await;
         }
@@ -5303,7 +5674,16 @@ impl McpAppsWireHostPolicy for McpAppsClientWirePolicy<'_> {
             method,
             McpAppsRoutedMethod::ToolsCall | McpAppsRoutedMethod::ResourcesRead
         ) {
-            dispatch_apps_server_input(self.client, cx, cancellation, method, params, effects).await
+            dispatch_apps_server_input(
+                self.client,
+                cx,
+                cancellation,
+                method,
+                params,
+                effects,
+                &mut self.task_cancellation,
+            )
+            .await
         } else {
             self.dispatch_reused_request(cx, cancellation, method, params)
                 .await
@@ -5315,15 +5695,46 @@ impl McpAppsWireHostPolicy for McpAppsClientWirePolicy<'_> {
 /// the ready connection's fresh request-ID allocator and selected-era decoder.
 pub struct McpAppsHttpClientWirePolicy<'client> {
     client: &'client mut crate::HttpClient,
+    task_cancellation: AppsServerTaskCancellationState,
 }
 
 impl<'client> McpAppsHttpClientWirePolicy<'client> {
     pub(crate) fn new(client: &'client mut crate::HttpClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            task_cancellation: AppsServerTaskCancellationState::default(),
+        }
     }
 }
 
 impl McpAppsWireHostPolicy for McpAppsHttpClientWirePolicy<'_> {
+    fn cancelled_with_effects<E: McpAppsWireHostEffects>(
+        &mut self,
+        cx: &Cx,
+        request_id: &McpAppsJsonRpcRequestId,
+        params: &McpAppsCancelledControlParams,
+        effects: &mut E,
+    ) -> Result<(), McpAppsHostError> {
+        let forwarding = self.cancelled(cx, request_id, params);
+        let observation = effects.cancelled(cx, request_id, params);
+        forwarding.and(observation)?;
+        #[cfg(feature = "tasks")]
+        self.task_cancellation.authorize(cx, effects);
+        Ok(())
+    }
+
+    fn transport_cleanup(&mut self) -> McpAppsWireHostCleanup<'_> {
+        #[cfg(feature = "tasks")]
+        {
+            McpAppsWireHostCleanup::native(self.task_cancellation.settle(self.client))
+        }
+        #[cfg(not(feature = "tasks"))]
+        {
+            self.task_cancellation.clear();
+            McpAppsWireHostCleanup::default()
+        }
+    }
+
     async fn dispatch_reused_request(
         &mut self,
         cx: &Cx,
@@ -5342,6 +5753,7 @@ impl McpAppsWireHostPolicy for McpAppsHttpClientWirePolicy<'_> {
                 method,
                 params,
                 &mut (),
+                &mut self.task_cancellation,
             )
             .await;
         }
@@ -5363,7 +5775,16 @@ impl McpAppsWireHostPolicy for McpAppsHttpClientWirePolicy<'_> {
             method,
             McpAppsRoutedMethod::ToolsCall | McpAppsRoutedMethod::ResourcesRead
         ) {
-            dispatch_apps_server_input(self.client, cx, cancellation, method, params, effects).await
+            dispatch_apps_server_input(
+                self.client,
+                cx,
+                cancellation,
+                method,
+                params,
+                effects,
+                &mut self.task_cancellation,
+            )
+            .await
         } else {
             self.dispatch_reused_request(cx, cancellation, method, params)
                 .await
@@ -6196,6 +6617,46 @@ exec sleep 10
         json!({"resultType": "complete", "content": [{"type": "text", "text": "completed core operation"}]})
     }
 
+    // Keep every content block individually admissible. One extra block is
+    // enough to cross only the complete bridge frame's byte bound.
+    fn large_apps_complete_result(method: McpAppsRoutedMethod, oversized: bool) -> Value {
+        let marker = "private-completed-operation:";
+        let text = format!(
+            "{marker}{}",
+            "x".repeat(fastmcp_protocol::MAX_MCP_APPS_BRIDGE_TEXT_BYTES - marker.len())
+        );
+        let blocks = fastmcp_protocol::MAX_MCP_APPS_BRIDGE_MESSAGE_BYTES
+            / fastmcp_protocol::MAX_MCP_APPS_BRIDGE_TEXT_BYTES
+            - usize::from(!oversized);
+        match method {
+            McpAppsRoutedMethod::ToolsCall => {
+                json!({"content": vec![json!({"type": "text", "text": text}); blocks]})
+            }
+            McpAppsRoutedMethod::ResourcesRead => {
+                json!({"contents": vec![json!({"uri": "test://private", "text": text}); blocks]})
+            }
+            _ => panic!("large completion fixture requires a tool or resource"),
+        }
+    }
+
+    fn assert_large_apps_frame_admission(
+        method: McpAppsRoutedMethod,
+        result: &Value,
+        oversized: bool,
+    ) {
+        McpAppsJsonRpcEnvelope::validate_response_for(method, result).unwrap();
+        let encoded = McpAppsJsonRpcEnvelope::Response {
+            id: McpAppsJsonRpcRequestId::string("completed-operation".into()).unwrap(),
+            result: result.clone(),
+        }
+        .encode(McpAppsBridgeDirection::HostToView);
+        if oversized {
+            assert!(matches!(encoded, Err(McpAppsBridgeError::MessageTooLarge)));
+        } else {
+            assert!(encoded.is_ok());
+        }
+    }
+
     fn apps_server_tool_page(names: &[&str]) -> Value {
         json!({
             "resultType": "complete",
@@ -6533,6 +6994,80 @@ exec sleep 10
     }
 
     #[test]
+    fn public_http_apps_tool_visibility_preserves_empty_repeated_and_cyclic_cursors() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for sse in [false, true] {
+                let cursors = [
+                    Some(""),
+                    Some(" \topaque/雪?x=%2f "),
+                    Some(" \topaque/雪?x=%2f "),
+                    Some("cycle"),
+                    Some(" \topaque/雪?x=%2f "),
+                    Some(""),
+                    None,
+                ];
+                let mut results = Vec::new();
+                for (index, cursor) in cursors.iter().enumerate() {
+                    let mut page = if index == 0 {
+                        apps_server_tool_page(&["selected"])
+                    } else {
+                        apps_server_tool_page(&[])
+                    };
+                    if let Some(cursor) = cursor {
+                        page["nextCursor"] = json!(cursor);
+                    }
+                    results.push(page);
+                }
+                results.push(server_input_complete());
+                let (address, peer) =
+                    server_input_http_peer_with_catalog(results, false, sse, false);
+                let cx = Cx::current().unwrap();
+                let mut client = server_input_http_client(&cx, address).await;
+                let (transport, mut view) = mcp_apps_in_memory_wire_pair(8);
+                let mut host = client
+                    .mcp_apps_wire_host(transport, wire_configuration())
+                    .unwrap();
+                activate_stateful_wire_host(&mut host, &mut view, &cx, None).await;
+                let response = stateful_wire_request(
+                    &mut host,
+                    &mut view,
+                    &cx,
+                    "opaque-cursor-view",
+                    "tools/call",
+                    json!({"name": "selected", "arguments": {"value": 7}}),
+                )
+                .await;
+                assert_eq!(
+                    response["result"],
+                    json!({"content": [{"type": "text", "text": "completed core operation"}]})
+                );
+                assert_eq!(host.lifecycle(), McpAppsBridgeLifecycle::Active);
+                assert!(!response.to_string().contains("opaque/"));
+                let requests = peer.join().unwrap();
+                assert_eq!(requests.len(), cursors.len() + 2);
+                for (index, request) in requests[1..=cursors.len()].iter().enumerate() {
+                    assert_eq!(request["method"], "tools/list");
+                    assert_eq!(
+                        request["params"].get("cursor").and_then(Value::as_str),
+                        index.checked_sub(1).and_then(|previous| cursors[previous]),
+                    );
+                    assert_eq!(request["params"]["_meta"], requests[1]["params"]["_meta"]);
+                    assert!(request["params"].get("name").is_none());
+                    assert!(request["params"].get("arguments").is_none());
+                }
+                let call = requests.last().unwrap();
+                assert_eq!(call["method"], "tools/call");
+                assert_eq!(call["params"]["name"], "selected");
+                assert_eq!(call["params"]["arguments"], json!({"value": 7}));
+                assert!(call["params"].get("cursor").is_none());
+            }
+        });
+    }
+
+    #[test]
     fn public_http_apps_tool_visibility_rejects_missing_ambiguous_and_unbounded_catalogs() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -6564,12 +7099,17 @@ exec sleep 10
                         page["tools"][1]["_meta"] = json!({"ui": {"visibility": ["unknown"]}});
                         vec![page]
                     }
-                    "cursor-cycle" => {
-                        page["nextCursor"] = json!("same");
-                        let mut next = apps_server_tool_page(&[]);
-                        next["nextCursor"] = json!("same");
-                        vec![page, next]
-                    }
+                    "cursor-cycle" => (0..MAX_APPS_CATALOG_PAGES)
+                        .map(|index| {
+                            let mut page = if index == 0 {
+                                apps_server_tool_page(&["selected"])
+                            } else {
+                                apps_server_tool_page(&[])
+                            };
+                            page["nextCursor"] = json!(if index % 2 == 0 { "one" } else { "two" });
+                            page
+                        })
+                        .collect(),
                     "page-floor" | "pages" => (0..MAX_APPS_CATALOG_PAGES)
                         .map(|index| {
                             let mut page = if index == 0 {
@@ -6578,7 +7118,10 @@ exec sleep 10
                                 apps_server_tool_page(&[])
                             };
                             if index + 1 < MAX_APPS_CATALOG_PAGES || !allowed {
-                                page["nextCursor"] = json!(format!("page-{index}"));
+                                // The pair differs only in whether the final
+                                // page terminates. Repetition grants no extra
+                                // page and must not prematurely refuse one.
+                                page["nextCursor"] = json!("");
                             }
                             page
                         })
@@ -6767,6 +7310,10 @@ exec sleep 10
         revoke_after: Option<usize>,
         snapshots: Arc<Mutex<Vec<Value>>>,
         input: ServerInputEffects,
+        cancellation_allowed: bool,
+        cancellation_error: bool,
+        revoke_cancellation: bool,
+        cancellation_reviews: Arc<Mutex<Vec<Value>>>,
     }
 
     #[cfg(feature = "tasks")]
@@ -6788,6 +7335,10 @@ exec sleep 10
                     server_input_response(),
                     ServerInputDecision::Respond,
                 ),
+                cancellation_allowed: false,
+                cancellation_error: false,
+                revoke_cancellation: false,
+                cancellation_reviews: Arc::new(Mutex::new(Vec::new())),
             }
         }
     }
@@ -6843,6 +7394,35 @@ exec sleep 10
                 .resolve_server_input(cx, cancellation, method, params, input_required)
                 .await
         }
+
+        fn cancelled(
+            &mut self,
+            _cx: &Cx,
+            _request_id: &McpAppsJsonRpcRequestId,
+            _params: &McpAppsCancelledControlParams,
+        ) -> Result<(), McpAppsHostError> {
+            if self.revoke_cancellation {
+                self.cancellation_allowed = false;
+            }
+            Ok(())
+        }
+
+        fn approve_server_task_cancellation(
+            &mut self,
+            cx: &Cx,
+            params: &Value,
+            task: &crate::FinalTask,
+        ) -> Result<bool, McpAppsHostError> {
+            assert!(cx.checkpoint().is_ok());
+            self.cancellation_reviews.lock().unwrap().push(json!({
+                "params": params, "taskId": task.base().task_id, "status": task.base().status
+            }));
+            if self.cancellation_error {
+                Err(wire_policy_denied())
+            } else {
+                Ok(self.cancellation_allowed)
+            }
+        }
     }
 
     #[cfg(feature = "tasks")]
@@ -6892,6 +7472,114 @@ exec sleep 10
                     assert!(!request.to_string().contains("view-task-id"));
                 }
                 assert_eq!(requests[4]["params"]["inputResponses"], server_input_response());
+            }
+        });
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
+    fn public_http_apps_task_completion_obeys_the_complete_frame_budget() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for oversized in [false, true] {
+                let result = large_apps_complete_result(McpAppsRoutedMethod::ToolsCall, oversized);
+                assert_large_apps_frame_admission(
+                    McpAppsRoutedMethod::ToolsCall,
+                    &result,
+                    oversized,
+                );
+                let mut completed = server_task_snapshot("completed", false);
+                completed["result"] = result.clone();
+                let (address, peer) = server_input_http_peer_with_extensions(
+                    vec![
+                        server_task_snapshot("working", true),
+                        server_task_snapshot("input_required", false),
+                        json!({"resultType": "complete"}),
+                        completed,
+                    ],
+                    true,
+                    false,
+                );
+                let cx = Cx::current().unwrap();
+                let mut client = server_input_http_client(&cx, address).await;
+                let mut effects = ServerTaskEffects::new();
+                // Permit the complete snapshot so this exercises publication
+                // after actual Task completion, not the observation quota.
+                effects.policy = Some(
+                    McpAppsServerTaskPolicy::new(
+                        std::time::Duration::from_millis(10),
+                        16,
+                        4 * 1024 * 1024,
+                    )
+                    .unwrap(),
+                );
+                let calls = Arc::clone(&effects.input.calls);
+                let snapshots = Arc::clone(&effects.snapshots);
+                let (transport, mut view) = mcp_apps_in_memory_wire_pair(4);
+                let mut host = client
+                    .mcp_apps_wire_host(transport, wire_configuration())
+                    .unwrap()
+                    .with_effects(effects);
+                activate_stateful_wire_host(&mut host, &mut view, &cx, None).await;
+                let response = stateful_wire_request(
+                    &mut host,
+                    &mut view,
+                    &cx,
+                    "completed-operation",
+                    "tools/call",
+                    json!({"name": "server_task"}),
+                )
+                .await;
+                if oversized {
+                    assert_eq!(
+                        response,
+                        json!({
+                            "jsonrpc": "2.0", "id": "completed-operation",
+                            "error": {"code": -32000, "message": "MCP Apps request rejected"}
+                        })
+                    );
+                } else {
+                    assert_eq!(response["result"], result);
+                }
+                assert!(!response.to_string().contains("private-server-task"));
+                assert_eq!(calls.lock().unwrap().len(), 1);
+                assert_eq!(
+                    snapshots.lock().unwrap().last().unwrap()["status"],
+                    "completed"
+                );
+                assert_eq!(
+                    stateful_wire_request(
+                        &mut host,
+                        &mut view,
+                        &cx,
+                        "completed-operation",
+                        "ping",
+                        json!({}),
+                    )
+                    .await["result"],
+                    json!({})
+                );
+                assert_eq!(host.lifecycle(), McpAppsBridgeLifecycle::Active);
+                let requests = peer.join().unwrap();
+                assert_eq!(
+                    requests
+                        .iter()
+                        .map(|request| request["method"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    vec![
+                        "server/discover",
+                        "tools/call",
+                        "tasks/get",
+                        "tasks/update",
+                        "tasks/get"
+                    ]
+                );
+                assert_eq!(
+                    requests[3]["params"]["inputResponses"],
+                    server_input_response()
+                );
             }
         });
     }
@@ -7169,6 +7857,242 @@ exec sleep 10
 
     #[cfg(feature = "tasks")]
     #[test]
+    fn public_http_apps_remote_task_cancellation_requires_current_outer_host_grant() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for decision in ["allow", "deny", "error", "revoke", "abandon"] {
+                let mut results = vec![server_task_snapshot("input_required", true)];
+                if decision == "allow" {
+                    results.push(json!({"resultType": "complete"}));
+                }
+                results.push(server_input_complete());
+                let (address, peer) =
+                    server_input_http_peer_with_extensions(results, true, false);
+                let cx = Cx::current().unwrap();
+                let mut client = server_input_http_client(&cx, address).await;
+                let mut inner = ServerTaskEffects::new();
+                inner.cancellation_allowed = true;
+                let inner_reviews = Arc::clone(&inner.cancellation_reviews);
+                let mut effects = ServerTaskEffects::new();
+                effects.input.decision = ServerInputDecision::Pending;
+                effects.cancellation_allowed = decision != "deny";
+                effects.cancellation_error = decision == "error";
+                effects.revoke_cancellation = decision == "revoke";
+                let reviews = Arc::clone(&effects.cancellation_reviews);
+                let calls = Arc::clone(&effects.input.calls);
+                let dropped = Arc::clone(&effects.input.dropped);
+                let (transport, mut view) = mcp_apps_in_memory_wire_pair(8);
+                let mut host = client
+                    .mcp_apps_wire_host(transport, wire_configuration())
+                    .unwrap()
+                    .with_effects(inner)
+                    .with_effects(effects);
+                activate_stateful_wire_host(&mut host, &mut view, &cx, None).await;
+                let params = json!({"name": "needs-task-input", "arguments": {"value": 7}});
+                view.send_to_host(
+                    &cx,
+                    json!({"jsonrpc": "2.0", "id": "private-view-cancel", "method": "tools/call", "params": params}).to_string(),
+                )
+                .await
+                .unwrap();
+                let mut pending = Box::pin(host.process_next(&cx));
+                poll_fn(|task| {
+                    assert!(pending.as_mut().poll(task).is_pending());
+                    if calls.lock().unwrap().is_empty() {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                })
+                .await;
+                view.send_to_host(
+                    &cx,
+                    json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "private-view-cancel"}}).to_string(),
+                )
+                .await
+                .unwrap();
+                if decision == "abandon" {
+                    // Dropping an arbitrary drive does not preserve remote
+                    // cancellation authority for a later control frame.
+                    drop(pending);
+                    host.process_next(&cx).await.unwrap();
+                } else {
+                    pending.await.unwrap();
+                }
+                assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+                if decision == "abandon" {
+                    assert!(reviews.lock().unwrap().is_empty());
+                } else {
+                    assert_eq!(reviews.lock().unwrap().as_slice(), &[json!({
+                        "params": params, "taskId": "private-server-task", "status": "input_required"
+                    })]);
+                }
+                assert!(inner_reviews.lock().unwrap().is_empty());
+                let successor = stateful_wire_request(
+                    &mut host,
+                    &mut view,
+                    &cx,
+                    "private-view-cancel",
+                    "tools/call",
+                    json!({"name": "healthy"}),
+                )
+                .await;
+                assert!(successor.get("result").is_some(), "{decision}");
+                let requests = peer.join().unwrap();
+                let cancellations: Vec<_> = requests
+                    .iter()
+                    .filter(|request| request["method"] == "tasks/cancel")
+                    .collect();
+                assert_eq!(cancellations.len(), usize::from(decision == "allow"));
+                if let Some(request) = cancellations.first() {
+                    assert_eq!(request["params"]["taskId"], "private-server-task");
+                    assert_eq!(request["id"], 4);
+                }
+                assert!(requests.iter().all(|request| {
+                    request["method"] != "tasks/update"
+                        && !request.to_string().contains("private-view-cancel")
+                }));
+                assert_eq!(requests.last().unwrap()["params"]["name"], "healthy");
+            }
+        });
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
+    fn public_http_apps_cancellation_observer_error_denies_task_mutation_and_retires_view() {
+        struct CancellationObserver {
+            fail: bool,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl McpAppsWireHostEffects for CancellationObserver {
+            fn cancelled(
+                &mut self,
+                _cx: &Cx,
+                _request_id: &McpAppsJsonRpcRequestId,
+                _params: &McpAppsCancelledControlParams,
+            ) -> Result<(), McpAppsHostError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.fail {
+                    Err(McpError::invalid_request("cancellation observer failed").into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for fail in [false, true] {
+                let mut results = vec![server_task_snapshot("input_required", true)];
+                if !fail {
+                    results.push(json!({"resultType": "complete"}));
+                }
+                results.push(server_input_complete());
+                let (address, peer) = server_input_http_peer_with_extensions(results, true, false);
+                let cx = Cx::current().unwrap();
+                let mut client = server_input_http_client(&cx, address).await;
+                let observer_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let mut effects = ServerTaskEffects::new();
+                effects.input.decision = ServerInputDecision::Pending;
+                effects.cancellation_allowed = true;
+                let input_calls = Arc::clone(&effects.input.calls);
+                let dropped = Arc::clone(&effects.input.dropped);
+                let reviews = Arc::clone(&effects.cancellation_reviews);
+                let (transport, mut view) = mcp_apps_in_memory_wire_pair(8);
+                let mut host = client
+                    .mcp_apps_wire_host(transport, wire_configuration())
+                    .unwrap()
+                    .with_effects(CancellationObserver {
+                        fail,
+                        calls: Arc::clone(&observer_calls),
+                    })
+                    .with_effects(effects);
+                activate_stateful_wire_host(&mut host, &mut view, &cx, None).await;
+                view.send_to_host(
+                    &cx,
+                    json!({
+                        "jsonrpc": "2.0", "id": "view-call", "method": "tools/call",
+                        "params": {"name": "needs-task-input"}
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap();
+                let mut pending = Box::pin(host.process_next(&cx));
+                poll_fn(|task| {
+                    assert!(pending.as_mut().poll(task).is_pending());
+                    if input_calls.lock().unwrap().is_empty() {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                })
+                .await;
+                let cancelled = json!({
+                    "jsonrpc": "2.0", "method": "notifications/cancelled",
+                    "params": {"requestId": "view-call"}
+                })
+                .to_string();
+                view.send_to_host(&cx, cancelled.clone()).await.unwrap();
+                let result = pending.await;
+                if fail {
+                    assert!(matches!(
+                        result,
+                        Err(McpAppsHostError::Core(error))
+                            if error.message == "cancellation observer failed"
+                    ));
+                } else {
+                    result.unwrap();
+                }
+                assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+                assert_eq!(reviews.lock().unwrap().len(), usize::from(!fail));
+                view.send_to_host(&cx, cancelled).await.unwrap();
+                assert!(matches!(
+                    host.process_next(&cx).await,
+                    Err(McpAppsHostError::Bridge(
+                        McpAppsBridgeError::UnknownCorrelation
+                    ))
+                ));
+                assert_eq!(observer_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+                assert!(
+                    stateful_wire_request(
+                        &mut host,
+                        &mut view,
+                        &cx,
+                        "view-call",
+                        "tools/call",
+                        json!({"name": "healthy"})
+                    )
+                    .await
+                    .get("result")
+                    .is_some()
+                );
+                let requests = peer.join().unwrap();
+                let cancellations: Vec<_> = requests
+                    .iter()
+                    .filter(|request| request["method"] == "tasks/cancel")
+                    .collect();
+                assert_eq!(cancellations.len(), usize::from(!fail));
+                if let Some(request) = cancellations.first() {
+                    assert_eq!(request["params"]["taskId"], "private-server-task");
+                }
+                assert!(
+                    requests
+                        .iter()
+                        .all(|request| request["method"] != "tasks/update")
+                );
+                assert_eq!(requests.last().unwrap()["params"]["name"], "healthy");
+            }
+        });
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
     fn public_http_apps_server_task_keeps_original_deadline_during_wait_and_input() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -7231,6 +8155,96 @@ exec sleep 10
                 assert_eq!(requests.len(), 3);
                 assert_eq!(requests[2]["method"], "tools/call");
                 assert_eq!(requests[2]["params"]["name"], "healthy");
+            }
+        });
+    }
+
+    #[test]
+    fn public_http_apps_core_completion_obeys_the_complete_frame_budget() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (method, wire_method, params) in [
+                (
+                    McpAppsRoutedMethod::ToolsCall,
+                    "tools/call",
+                    json!({"name": "server_echo"}),
+                ),
+                (
+                    McpAppsRoutedMethod::ResourcesRead,
+                    "resources/read",
+                    json!({"uri": "test://private"}),
+                ),
+            ] {
+                let oversized = large_apps_complete_result(method, true);
+                let bounded = large_apps_complete_result(method, false);
+                assert_large_apps_frame_admission(method, &oversized, true);
+                assert_large_apps_frame_admission(method, &bounded, false);
+                let mut oversized_core = oversized;
+                oversized_core["resultType"] = json!("complete");
+                let mut bounded_core = bounded.clone();
+                bounded_core["resultType"] = json!("complete");
+                let (address, peer) = server_input_http_peer(vec![
+                    server_input_required("private-round"),
+                    oversized_core,
+                    bounded_core,
+                ]);
+                let cx = Cx::current().unwrap();
+                let mut client = server_input_http_client(&cx, address).await;
+                let effects =
+                    ServerInputEffects::new(server_input_response(), ServerInputDecision::Respond);
+                let calls = Arc::clone(&effects.calls);
+                let (transport, mut view) = mcp_apps_in_memory_wire_pair(4);
+                let mut host = client
+                    .mcp_apps_wire_host(transport, wire_configuration())
+                    .unwrap()
+                    .with_effects(effects);
+                activate_stateful_wire_host(&mut host, &mut view, &cx, None).await;
+
+                let refused = stateful_wire_request(
+                    &mut host,
+                    &mut view,
+                    &cx,
+                    "completed-operation",
+                    wire_method,
+                    params.clone(),
+                )
+                .await;
+                assert_eq!(
+                    refused,
+                    json!({
+                        "jsonrpc": "2.0", "id": "completed-operation",
+                        "error": {"code": -32000, "message": "MCP Apps request rejected"}
+                    })
+                );
+                assert!(!refused.to_string().contains("private-completed-operation"));
+                assert_eq!(calls.lock().unwrap().len(), 1);
+
+                // A new explicit request reuses the retired View correlation.
+                // The completed effect must not be retried by the Host.
+                let accepted = stateful_wire_request(
+                    &mut host,
+                    &mut view,
+                    &cx,
+                    "completed-operation",
+                    wire_method,
+                    params,
+                )
+                .await;
+                assert_eq!(accepted["result"], bounded);
+                assert_eq!(calls.lock().unwrap().len(), 1);
+                assert_eq!(host.lifecycle(), McpAppsBridgeLifecycle::Active);
+                let requests = peer.join().unwrap();
+                assert_eq!(requests.len(), 4);
+                assert_eq!(requests[0]["method"], "server/discover");
+                assert!(
+                    requests[1..]
+                        .iter()
+                        .all(|request| request["method"] == wire_method)
+                );
+                assert_eq!(requests[2]["params"]["requestState"], "private-round");
+                assert!(requests[3]["params"].get("requestState").is_none());
             }
         });
     }
@@ -7620,6 +8634,130 @@ exec sleep 10
                 .unwrap();
             assert_eq!(fallback["content"][0]["text"], "fallback call completed");
             client.close_with_cx(&cx).await.unwrap();
+        });
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn public_stdio_apps_remote_task_cancellation_uses_private_handle_and_fresh_request() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for allowed in [false, true] {
+                let cx = Cx::current().unwrap();
+                let script = r#"
+IFS= read -r discovery || exit 91
+case "$discovery" in *server/discover*io.modelcontextprotocol/ui*) ;; *) exit 92 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{},"extensions":{"io.modelcontextprotocol/ui":{},"io.modelcontextprotocol/tasks":{}}},"ttlMs":0,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"apps-cancel-stdio","version":"1"}}}}'
+IFS= read -r catalog || exit 93
+case "$catalog" in *'"method":"tools/list"'*'"id":2'*) ;; *) exit 94 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","tools":[{"name":"server_task","inputSchema":{"type":"object"}}],"ttlMs":0,"cacheScope":"private"}}'
+IFS= read -r call || exit 95
+case "$call" in *'"method":"tools/call"'*'"id":3'*) ;; *) exit 96 ;; esac
+case "$call" in *'"io.modelcontextprotocol/tasks":{}'*) ;; *) exit 97 ;; esac
+case "$call" in *private-view-cancel*) exit 98 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"resultType":"task","taskId":"private-server-task","status":"input_required","createdAt":"2026-07-28T12:00:00.000Z","lastUpdatedAt":"2026-07-28T12:00:01.000Z","ttlMs":null,"pollIntervalMs":1,"inputRequests":{"sample":{"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"Review this View"}}],"maxTokens":32}}}}}'
+catalog_id=4
+call_id=5
+if [ "$1" = yes ]; then
+    IFS= read -r cancel || exit 99
+    case "$cancel" in *'"method":"tasks/cancel"'*'"id":4'*) ;; *) exit 100 ;; esac
+    case "$cancel" in *'"taskId":"private-server-task"'*) ;; *) exit 101 ;; esac
+    case "$cancel" in *private-view-cancel*|*inputResponses*) exit 102 ;; esac
+    printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"resultType":"complete"}}'
+    catalog_id=5
+    call_id=6
+fi
+IFS= read -r healthy_catalog || exit 103
+case "$healthy_catalog" in *'"method":"tools/list"'*"\"id\":$catalog_id"*) ;; *) exit 104 ;; esac
+printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","tools":[{"name":"healthy","inputSchema":{"type":"object"}}],"ttlMs":0,"cacheScope":"private"}}\n' "$catalog_id"
+IFS= read -r healthy || exit 105
+case "$healthy" in *'"method":"tools/call"'*"\"id\":$call_id"*) ;; *) exit 106 ;; esac
+case "$healthy" in *'"name":"healthy"'*) ;; *) exit 107 ;; esac
+case "$healthy" in *private-server-task*|*inputResponses*) exit 108 ;; esac
+printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","content":[{"type":"text","text":"healthy after cancellation"}]}}\n' "$call_id"
+exec sleep 10
+"#;
+                let mut client = crate::ClientBuilder::new()
+                    .protocol_plan(crate::ClientProtocolPlan::stdio(
+                        fastmcp_protocol::protocol_policy::ProtocolPolicy::ModernOnly,
+                    ))
+                    .capabilities(fastmcp_protocol::ClientCapabilities {
+                        sampling: Some(fastmcp_protocol::SamplingCapability::default()),
+                        ..fastmcp_protocol::ClientCapabilities::default()
+                    })
+                    .mcp_apps(
+                        fastmcp_protocol::extensions::McpAppsClientSettings::new(vec![
+                            fastmcp_protocol::MCP_APPS_HTML_MIME_TYPE.into(),
+                        ])
+                        .unwrap(),
+                    )
+                    .request_timeout_policy(
+                        crate::RequestTimeoutPolicy::new(
+                            std::time::Duration::from_secs(5),
+                            std::time::Duration::from_secs(5),
+                        )
+                        .unwrap(),
+                    )
+                    .connect_stdio_with_cx(
+                        &cx,
+                        "sh",
+                        &["-c", script, "apps-cancel-peer", if allowed { "yes" } else { "no" }],
+                    )
+                    .await
+                    .unwrap();
+                let mut effects = ServerTaskEffects::new();
+                effects.input.decision = ServerInputDecision::Pending;
+                effects.cancellation_allowed = allowed;
+                let calls = Arc::clone(&effects.input.calls);
+                let reviews = Arc::clone(&effects.cancellation_reviews);
+                let dropped = Arc::clone(&effects.input.dropped);
+                let (transport, mut view) = mcp_apps_in_memory_wire_pair(8);
+                let mut host = client
+                    .mcp_apps_wire_host(transport, wire_configuration())
+                    .unwrap()
+                    .with_effects(effects);
+                activate_stateful_wire_host(&mut host, &mut view, &cx, None).await;
+                view.send_to_host(
+                    &cx,
+                    json!({"jsonrpc":"2.0","id":"private-view-cancel","method":"tools/call","params":{"name":"server_task"}}).to_string(),
+                )
+                .await
+                .unwrap();
+                let mut pending = Box::pin(host.process_next(&cx));
+                poll_fn(|task| {
+                    assert!(pending.as_mut().poll(task).is_pending());
+                    if calls.lock().unwrap().is_empty() {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                })
+                .await;
+                view.send_to_host(
+                    &cx,
+                    json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"private-view-cancel"}}).to_string(),
+                )
+                .await
+                .unwrap();
+                pending.await.unwrap();
+                assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+                assert_eq!(reviews.lock().unwrap().len(), 1);
+                let successor = stateful_wire_request(
+                    &mut host,
+                    &mut view,
+                    &cx,
+                    "private-view-cancel",
+                    "tools/call",
+                    json!({"name":"healthy"}),
+                )
+                .await;
+                assert_eq!(successor["result"]["content"][0]["text"], "healthy after cancellation");
+                assert_eq!(reviews.lock().unwrap().len(), 1);
+                drop(host);
+                client.close_with_cx(&cx).await.unwrap();
+            }
         });
     }
 
@@ -8049,6 +9187,179 @@ exec sleep 10
                     "the subprocess must observe exact core cancellation before its next request",
                 );
             client.close_with_cx(&cx).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn closed_wire_cancellation_errors_retire_once_and_notify_every_owner() {
+        struct CancellationStep {
+            name: &'static str,
+            fail: bool,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl McpAppsWireHostEffects for CancellationStep {
+            fn cancelled(
+                &mut self,
+                _cx: &Cx,
+                _request_id: &McpAppsJsonRpcRequestId,
+                _params: &McpAppsCancelledControlParams,
+            ) -> Result<(), McpAppsHostError> {
+                self.events.lock().unwrap().push(self.name);
+                if self.fail {
+                    Err(McpError::invalid_request(self.name).into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        struct PendingCancellationPolicy {
+            cancellation: CancellationStep,
+            entered: Arc<std::sync::atomic::AtomicBool>,
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl McpAppsWireHostPolicy for PendingCancellationPolicy {
+            async fn dispatch_reused_request(
+                &mut self,
+                _cx: &Cx,
+                _cancellation: &McpRequestCancellation,
+                _method: McpAppsRoutedMethod,
+                _params: Option<Value>,
+            ) -> Result<Value, McpAppsHostError> {
+                let _drop = ServerInputDrop(Arc::clone(&self.dropped));
+                self.entered
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending().await
+            }
+
+            fn cancelled(
+                &mut self,
+                cx: &Cx,
+                request_id: &McpAppsJsonRpcRequestId,
+                params: &McpAppsCancelledControlParams,
+            ) -> Result<(), McpAppsHostError> {
+                assert!(self.dropped.load(std::sync::atomic::Ordering::SeqCst));
+                self.cancellation.cancelled(cx, request_id, params)
+            }
+        }
+
+        run_view_operation_deadline_lab(async {
+            let cx = Cx::current().unwrap();
+            for failures in [0_u8, 1, 2, 4, 8, 15] {
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let step = |name, bit| CancellationStep {
+                    name,
+                    fail: failures & bit != 0,
+                    events: Arc::clone(&events),
+                };
+                let (transport, mut view) = mcp_apps_in_memory_wire_pair(8);
+                let mut host = McpAppsWireHost::new_negotiated(
+                    transport,
+                    wire_configuration(),
+                    PendingCancellationPolicy {
+                        cancellation: step("forwarding", 1),
+                        entered: Arc::clone(&entered),
+                        dropped: Arc::clone(&dropped),
+                    },
+                    activation_proof(),
+                )
+                .with_effects(step("first", 2))
+                .with_effects(step("second", 4))
+                .with_effects(step("outer", 8));
+                activate_stateful_wire_host(&mut host, &mut view, &cx, None).await;
+                let sibling = host
+                    .send_host_request(
+                        &cx,
+                        McpAppsHostRequest::Ping(fastmcp_protocol::McpAppsPingParams::default()),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let _ = view.receive_from_host(&cx).await.unwrap();
+                view.send_to_host(
+                    &cx,
+                    json!({
+                        "jsonrpc": "2.0", "id": "view-call", "method": "tools/call",
+                        "params": {"name": "pending"}
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap();
+                let mut pending = Box::pin(host.process_next(&cx));
+                poll_fn(|task| {
+                    assert!(pending.as_mut().poll(task).is_pending());
+                    if entered.load(std::sync::atomic::Ordering::SeqCst) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                let cancelled = json!({
+                    "jsonrpc": "2.0", "method": "notifications/cancelled",
+                    "params": {"requestId": "view-call"}
+                })
+                .to_string();
+                view.send_to_host(&cx, cancelled.clone()).await.unwrap();
+                let result = pending.await;
+                if failures == 0 {
+                    result.unwrap();
+                } else {
+                    let expected = ["forwarding", "first", "second", "outer"]
+                        [failures.trailing_zeros() as usize];
+                    assert!(matches!(
+                        result,
+                        Err(McpAppsHostError::Core(error)) if error.message == expected
+                    ));
+                }
+                assert_eq!(
+                    events.lock().unwrap().as_slice(),
+                    ["forwarding", "first", "second", "outer"],
+                    "one failed observer must not suppress any later owner"
+                );
+                assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+
+                // A repeated control has no live correlation and cannot repeat
+                // bookkeeping, even if every previous hook failed.
+                view.send_to_host(&cx, cancelled).await.unwrap();
+                assert!(matches!(
+                    host.process_next(&cx).await,
+                    Err(McpAppsHostError::Bridge(
+                        McpAppsBridgeError::UnknownCorrelation
+                    ))
+                ));
+                assert_eq!(events.lock().unwrap().len(), 4);
+                assert_eq!(
+                    stateful_wire_request(
+                        &mut host,
+                        &mut view,
+                        &cx,
+                        "view-call",
+                        "ping",
+                        json!({})
+                    )
+                    .await["result"],
+                    json!({}),
+                    "the retired View ID is reusable and has no late response"
+                );
+
+                // A failure in this direction cannot retire a sibling Host
+                // request or make the otherwise healthy View unusable.
+                view.send_to_host(
+                    &cx,
+                    json!({"jsonrpc": "2.0", "id": sibling, "result": {}}).to_string(),
+                )
+                .await
+                .unwrap();
+                host.process_next(&cx).await.unwrap();
+                assert!(host.take_host_response(&sibling).is_some());
+                assert_eq!(host.lifecycle(), McpAppsBridgeLifecycle::Active);
+            }
         });
     }
 
@@ -11205,7 +12516,7 @@ exec sleep 10
 
     fn run_view_operation_deadline_lab(operation: impl Future<Output = ()> + Send + 'static) {
         let mut lab = asupersync::lab::LabRuntime::new(
-            asupersync::lab::LabConfig::new(859_04)
+            asupersync::lab::LabConfig::new(85_904)
                 .with_auto_advance()
                 .max_steps(512),
         );
@@ -12324,6 +13635,227 @@ exec sleep 10
         }
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum WireSendDisposition {
+        Complete,
+        FailAfterDelivery,
+        PendingAfterDelivery,
+    }
+
+    struct DeliveredWireTransport {
+        inner: McpAppsInMemoryWireHostTransport,
+        disposition: WireSendDisposition,
+        delivered: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl McpAppsWireBridgeTransport for DeliveredWireTransport {
+        async fn send_to_view(&mut self, cx: &Cx, frame: String) -> Result<(), McpAppsHostError> {
+            self.inner.send_to_view(cx, frame).await?;
+            self.delivered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.disposition {
+                WireSendDisposition::Complete => Ok(()),
+                WireSendDisposition::FailAfterDelivery => Err(McpAppsHostError::Transport(
+                    "carrier failed after delivery".into(),
+                )),
+                WireSendDisposition::PendingAfterDelivery => std::future::pending().await,
+            }
+        }
+
+        async fn receive_from_view(&mut self, cx: &Cx) -> Result<String, McpAppsHostError> {
+            self.inner.receive_from_view(cx).await
+        }
+    }
+
+    #[test]
+    fn closed_wire_uncertain_terminal_delivery_fences_committed_effects() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for disposition in [
+                WireSendDisposition::Complete,
+                WireSendDisposition::FailAfterDelivery,
+                WireSendDisposition::PendingAfterDelivery,
+            ] {
+                for accepted in [false, true] {
+                    let cx = Cx::current().unwrap();
+                    let (transport, mut view) = mcp_apps_in_memory_wire_pair(4);
+                    let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let mut policy = state_recording_policy();
+                    policy.context = if accepted {
+                        ContextDecision::Accept
+                    } else {
+                        ContextDecision::Refuse
+                    };
+                    let entries = Arc::clone(&policy.entries);
+                    let changes = Arc::clone(&policy.changes);
+                    let mut host = McpAppsWireHost::new_negotiated(
+                        DeliveredWireTransport {
+                            inner: transport,
+                            disposition: WireSendDisposition::Complete,
+                            delivered: Arc::clone(&delivered),
+                        },
+                        stateful_wire_configuration(),
+                        policy,
+                        activation_proof(),
+                    );
+                    activate_stateful_wire_host(&mut host, &mut view, &cx, None).await;
+                    host.transport.disposition = disposition;
+                    let request = json!({
+                        "jsonrpc": "2.0", "id": "effect", "method": "ui/update-model-context",
+                        "params": {"content": [{"type": "text", "text": "committed context"}]}
+                    })
+                    .to_string();
+                    view.send_to_host(&cx, request.clone()).await.unwrap();
+                    if disposition == WireSendDisposition::PendingAfterDelivery {
+                        let mut sending = Box::pin(host.process_next(&cx));
+                        poll_fn(|task| {
+                            assert!(sending.as_mut().poll(task).is_pending());
+                            Poll::Ready(())
+                        })
+                        .await;
+                        // Prove the abandoned future had already published its
+                        // terminal frame, not merely started receiving input.
+                        assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 2);
+                        drop(sending);
+                    } else {
+                        assert_eq!(
+                            host.process_next(&cx).await.is_ok(),
+                            disposition == WireSendDisposition::Complete
+                        );
+                    }
+                    let response: Value =
+                        serde_json::from_str(&view.receive_from_host(&cx).await.unwrap()).unwrap();
+                    assert_eq!(response["id"], "effect");
+                    assert_eq!(response.get("result").is_some(), accepted);
+                    assert_eq!(response.get("error").is_some(), !accepted);
+                    assert_eq!(entries.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    assert_eq!(changes.lock().unwrap().len(), usize::from(accepted));
+                    if disposition == WireSendDisposition::Complete {
+                        assert_eq!(
+                            stateful_wire_request(
+                                &mut host,
+                                &mut view,
+                                &cx,
+                                "effect",
+                                "ping",
+                                json!({}),
+                            )
+                            .await["result"],
+                            json!({})
+                        );
+                        assert_eq!(host.lifecycle(), McpAppsBridgeLifecycle::Active);
+                    } else {
+                        assert_eq!(host.lifecycle(), McpAppsBridgeLifecycle::Closed);
+                        view.send_to_host(&cx, request).await.unwrap();
+                        assert!(host.process_next(&cx).await.is_err());
+                        assert!(
+                            host.send_notification(&cx, McpAppsHostNotification::ToolsListChanged)
+                                .await
+                                .is_err()
+                        );
+                    }
+                    assert_eq!(entries.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    assert_eq!(changes.lock().unwrap().len(), usize::from(accepted));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn closed_wire_uncertain_notification_delivery_fences_host_context() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for disposition in [
+                WireSendDisposition::Complete,
+                WireSendDisposition::FailAfterDelivery,
+                WireSendDisposition::PendingAfterDelivery,
+            ] {
+                let cx = Cx::current().unwrap();
+                let (transport, mut view) = mcp_apps_in_memory_wire_pair(4);
+                let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let mut host = McpAppsWireHost::new_negotiated(
+                    DeliveredWireTransport {
+                        inner: transport,
+                        disposition: WireSendDisposition::Complete,
+                        delivered: Arc::clone(&delivered),
+                    },
+                    stateful_wire_configuration(),
+                    WirePolicy,
+                    activation_proof(),
+                );
+                activate_stateful_wire_host(&mut host, &mut view, &cx, None).await;
+                // A local encoding refusal has not touched the carrier and
+                // must leave the View usable.
+                assert!(
+                    host.send_notification(
+                        &cx,
+                        McpAppsHostNotification::ToolCancelled {
+                            reason: Some(
+                                "x".repeat(fastmcp_protocol::MAX_MCP_APPS_BRIDGE_TEXT_BYTES + 1,)
+                            ),
+                        },
+                    )
+                    .await
+                    .is_err()
+                );
+                assert_eq!(host.lifecycle(), McpAppsBridgeLifecycle::Active);
+                assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+                let notification =
+                    McpAppsHostNotification::HostContextChanged(McpAppsHostContext {
+                        display_mode: Some(McpAppsDisplayMode::Fullscreen),
+                        available_display_modes: vec![
+                            McpAppsDisplayMode::Fullscreen,
+                            McpAppsDisplayMode::Pip,
+                        ],
+                        locale: None,
+                    });
+                host.transport.disposition = disposition;
+                if disposition == WireSendDisposition::PendingAfterDelivery {
+                    let mut sending = Box::pin(host.send_notification(&cx, notification.clone()));
+                    poll_fn(|task| {
+                        assert!(sending.as_mut().poll(task).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                    assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 2);
+                    drop(sending);
+                } else {
+                    assert_eq!(
+                        host.send_notification(&cx, notification.clone())
+                            .await
+                            .is_ok(),
+                        disposition == WireSendDisposition::Complete
+                    );
+                }
+                let response: Value =
+                    serde_json::from_str(&view.receive_from_host(&cx).await.unwrap()).unwrap();
+                assert!(response.get("id").is_none());
+                assert_eq!(response["params"]["displayMode"], "fullscreen");
+                if disposition == WireSendDisposition::Complete {
+                    assert_eq!(host.display_mode(), Some(McpAppsDisplayMode::Fullscreen));
+                    assert_eq!(host.state.host_context.locale.as_deref(), Some("en-US"));
+                    assert_eq!(host.lifecycle(), McpAppsBridgeLifecycle::Active);
+                } else {
+                    assert_eq!(host.lifecycle(), McpAppsBridgeLifecycle::Closed);
+                    assert_eq!(host.display_mode(), None);
+                    assert_eq!(
+                        host.state.host_context.display_mode,
+                        Some(McpAppsDisplayMode::Inline)
+                    );
+                    host.transport.disposition = WireSendDisposition::Complete;
+                    assert!(host.send_notification(&cx, notification).await.is_err());
+                    assert!(host.process_next(&cx).await.is_err());
+                    assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 2);
+                }
+            }
+        });
+    }
+
     #[test]
     fn closed_wire_host_context_notification_commits_partial_state_only_after_send() {
         block_on(async {
@@ -12347,15 +13879,6 @@ exec sleep 10
                 ],
                 locale: None,
             });
-            host.transport.fail = true;
-            assert!(
-                host.send_notification(&cx, notification.clone())
-                    .await
-                    .is_err()
-            );
-            assert_eq!(host.display_mode(), Some(McpAppsDisplayMode::Inline));
-            assert!(host.state.permits_mode(McpAppsDisplayMode::Inline));
-            host.transport.fail = false;
             host.send_notification(&cx, notification).await.unwrap();
             let _ = view.receive_from_host(&cx).await.unwrap();
             assert_eq!(host.display_mode(), Some(McpAppsDisplayMode::Fullscreen));

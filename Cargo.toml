@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 license-file = "LICENSE"
 # Cargo lower-bound check only; the supported compiler is the dated nightly
@@ -36,13 +36,14 @@ strip = true
 # owners install an ambient context only at their top-level runtime boundary.
 # Test-only constructors remain opt-in at the test or facade-lab boundary and
 # must not leak into the workspace production graph.
-# 0.5.0 preserves runtime capability ceilings when caller-owned contexts are
-# installed by server polling. Test-only constructors remain opt-in above.
+# Keep the public Cx boundary on the 0.7 line shared with FrankenGraphDB
+# and FastAPI. Host applications must also unify the runtime's package source.
+# Spell out the host capabilities so another consumer's slim profile cannot
+# remove process or service APIs. Outcome's experimental nightly Try support
+# is not required by FastMCP; test-only constructors remain opt-in above.
 # Bounded shutdown migration and product-profile verification: UPGRADE_LOG.md.
-# 0.6.2: consumers that pass a Cx into fastmcp (frankenterm) moved to 0.6.2,
-# and a Cx from one asupersync version is not a Cx of another.
-asupersync = { version = "=0.6.2" }
-rich_rust = { version = "=0.2.3" }
+asupersync = { version = "=0.7.0", default-features = false, features = ["proc-macros", "runtime-core", "native-runtime", "process", "service-protocols"] }
+rich_rust = { version = "=0.2.4" }
 # Safe readiness polling for interruptible Unix child-stdout reads and
 # signal-free process-group existence probes after a managed leader is reaped.
 # The non-Unix std::process pipe path remains explicitly frame-boundary-only.
@@ -75,15 +76,15 @@ glob = { version = "=0.3.4" }
 console = { version = "=0.16.6" }
 
 # Configuration file parsing
-toml = { version = "=1.2.1" }
+toml = { version = "=1.2.3" }
 dirs = { version = "=7.0.0" }
 
 # FND-01 foundation pins (exact feature surfaces)
-url = { version = "=2.5.8", default-features = false, features = ["std"] }
+url = { version = "=2.5.9", default-features = false, features = ["std"] }
 getrandom = { version = "=0.4.3", default-features = false }
 sha2 = { version = "=0.11.1", default-features = false }
 hmac = { version = "=0.13.0", default-features = false }
-zeroize = { version = "=1.9.1", default-features = false, features = ["alloc", "derive"] }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc", "derive"] }
 # FND-08 ephemeral protection, using the frozen FND-01 envelope candidate.
 # Entropy stays in fastmcp-core; no cipher RNG or reduced-round features.
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
@@ -101,23 +102,23 @@ cap-std = { version = "=4.0.3", default-features = false }
 cap-fs-ext = { version = "=4.0.3", default-features = false, features = ["std"] }
 
 # Regex (JSON Schema `pattern` validation)
-regex = { version = "=1.13.1" }
+regex = { version = "=1.13.2" }
 
 # CLI argument parsing
-clap = { version = "=4.6.7", features = ["derive", "env", "wrap_help"] }
+clap = { version = "=4.6.10", features = ["derive", "env", "wrap_help"] }
 
 # Testing
-trybuild = { version = "=1.0.122", default-features = false }
+trybuild = { version = "=1.0.125", default-features = false }
 
 # Internal crates
-fastmcp-rust = { version = "0.13.0", path = "crates/fastmcp" }
-fastmcp-core = { version = "0.13.0", path = "crates/fastmcp-core" }
-fastmcp-transport = { version = "0.13.0", path = "crates/fastmcp-transport" }
-fastmcp-protocol = { version = "0.13.0", path = "crates/fastmcp-protocol" }
-fastmcp-server = { version = "0.13.0", path = "crates/fastmcp-server", default-features = false }
-fastmcp-client = { version = "0.13.0", path = "crates/fastmcp-client", default-features = false }
-fastmcp-derive = { version = "0.13.0", path = "crates/fastmcp-macros" }
-fastmcp-console = { version = "0.13.0", path = "crates/fastmcp-console" }
+fastmcp-rust = { version = "0.14.0", path = "crates/fastmcp" }
+fastmcp-core = { version = "0.14.0", path = "crates/fastmcp-core" }
+fastmcp-transport = { version = "0.14.0", path = "crates/fastmcp-transport" }
+fastmcp-protocol = { version = "0.14.0", path = "crates/fastmcp-protocol" }
+fastmcp-server = { version = "0.14.0", path = "crates/fastmcp-server", default-features = false }
+fastmcp-client = { version = "0.14.0", path = "crates/fastmcp-client", default-features = false }
+fastmcp-derive = { version = "0.14.0", path = "crates/fastmcp-macros" }
+fastmcp-console = { version = "0.14.0", path = "crates/fastmcp-console" }
 fastmcp-cli = { version = "0.13.0", path = "crates/fastmcp-cli" }
 
 [workspace.lints.rust]

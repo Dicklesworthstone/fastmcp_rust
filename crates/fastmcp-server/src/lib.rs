@@ -73,7 +73,7 @@
 extern crate self as fastmcp_server;
 
 mod async_stdio;
-mod auth;
+pub mod auth;
 pub mod bidirectional;
 mod builder;
 pub mod caching;
@@ -85,6 +85,7 @@ pub mod http_admission;
 mod http_metrics;
 #[cfg(feature = "legacy-2024-11-05")]
 pub mod legacy_2024;
+mod lifespan;
 mod middleware;
 pub mod oauth;
 pub mod oidc;
@@ -147,6 +148,8 @@ pub use handler::{
 };
 use http_metrics::HttpDiagnosticRoute;
 pub use http_metrics::HttpMetricsConfig;
+use lifespan::AsyncLifespanOwner;
+pub use lifespan::{AsyncLifespanFuture, AsyncLifespanHook};
 pub use middleware::continuation_replay::{
     ContinuationReplayAuthority, ContinuationReplayLimits, ContinuationReplayMiddleware,
 };
@@ -207,11 +210,14 @@ use session::{
 pub use tasks::{
     ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
     FinalTaskAcceptedInput, FinalTaskAcceptedInputClaim, FinalTaskAccessMetadata,
-    FinalTaskExecutionBudget, FinalTaskExecutionLimits, FinalTaskInitialWork,
-    FinalTaskInitialWorkClaim, FinalTaskNotificationEmitter, FinalTaskOperation,
-    FinalTaskRetentionAuthority, FinalTaskRetentionDeadline, FinalTaskRuntime,
-    FinalTaskRuntimeConfig, FinalTaskSnapshot, FinalTaskStore, FinalTaskSupervisorFuture,
-    FinalTaskSupervisorHandoff, FinalTaskWorkDescriptor, InMemoryFinalTaskStore,
+    FinalTaskApplicationControlAdmission, FinalTaskRequestControlAdmission,
+    FinalTaskCreationAdmission, FinalTaskExecutionBudget, FinalTaskExecutionLimits,
+    FinalTaskInitialWork, FinalTaskInitialWorkClaim, FinalTaskNotificationEmitter,
+    FinalTaskOperation, FinalTaskRetirementAdmission, FinalTaskRetentionAdmission,
+    FinalTaskRetentionAuthority,
+    FinalTaskRetentionDeadline, FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSnapshot,
+    FinalTaskStore, FinalTaskStoreFuture, FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff,
+    FinalTaskWorkDescriptor, FinalTaskWorkerAdmission, InMemoryFinalTaskStore,
     MAX_IN_MEMORY_FINAL_TASK_INPUT_KEY_BYTES, MAX_IN_MEMORY_FINAL_TASK_INPUT_KEYS,
     TaskAccessAction, TaskAccessAuthorizer, TaskExecutionAuthorizer, TaskOperatorHandle,
     TaskRetentionAdministrator, TaskRetentionAuditPage, TaskRetentionAuthorization,
@@ -608,7 +614,7 @@ use fastmcp_protocol::tasks_extension::{
     TaskStatusNotification as FinalTaskStatusNotification, set_task_subscription_ids,
 };
 use fastmcp_protocol::{
-    CallToolParams, CancellationSender, CancellationWireMessage, CancelledParams,
+    CacheTtl, CallToolParams, CancellationSender, CancellationWireMessage, CancelledParams,
     ClientCapabilities, ClientExtensionDiscovery, ClientNotification, CoreRequest, CoreResult,
     CorrelationKey, DiscoveryCacheHints, ExtensionDescriptor, ExtensionId, ExtensionRegistryError,
     ExtensionRegistryReceipt, ExtensionSettings, FINAL_CLIENT_CAPABILITIES_META_KEY,
@@ -666,7 +672,7 @@ const MAX_DISPATCH_QUEUE_DEPTH: usize = 64;
 const RETURNING_PUMP_WATCHDOG_NANOS: u64 = 30_000_000_000;
 const MAX_DISPATCH_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const DISPATCH_QUEUE_CAPACITY_MESSAGE: &str = "Server request queue capacity exhausted";
-const DISCOVERY_CACHE_MAX_AGE_SECONDS: u32 = 60;
+const DISCOVERY_CACHE_TTL_MS: u64 = 60_000;
 const MODERN_ONLY_INITIALIZE_MESSAGE: &str = "Initialization-based MCP is not enabled";
 /// Typed refusal for a modern (discovery-era) request on a `LegacyOnly`
 /// endpoint. Plan §1.7: a `LegacyOnly` endpoint exposes no modern method, so
@@ -980,6 +986,46 @@ impl ExtensionSettingsCompatibilityResolver for BoxedExtensionSettingsResolver {
     }
 }
 
+/// Routes one sealed registration by its exact capability owner while
+/// preserving every previously installed resolver's activation disposition.
+#[cfg(feature = "extension-authoring")]
+struct ComposedExtensionSettingsResolver {
+    extension_id: ExtensionId,
+    selected: BoxedExtensionSettingsResolver,
+    fallback: BoxedExtensionSettingsResolver,
+}
+
+#[cfg(feature = "extension-authoring")]
+impl ExtensionSettingsCompatibilityResolver for ComposedExtensionSettingsResolver {
+    fn resolve(
+        &mut self,
+        descriptor: &ExtensionDescriptor,
+        client: &ExtensionSettings,
+        server: &ExtensionSettings,
+    ) -> Result<ExtensionSettings, ExtensionNegotiationError> {
+        if descriptor.id == self.extension_id {
+            self.selected.resolve(descriptor, client, server)
+        } else {
+            self.fallback.resolve(descriptor, client, server)
+        }
+    }
+
+    fn resolve_with_disposition(
+        &mut self,
+        descriptor: &ExtensionDescriptor,
+        client: &ExtensionSettings,
+        server: &ExtensionSettings,
+    ) -> Result<ExtensionSettingsResolution, ExtensionNegotiationError> {
+        if descriptor.id == self.extension_id {
+            self.selected
+                .resolve_with_disposition(descriptor, client, server)
+        } else {
+            self.fallback
+                .resolve_with_disposition(descriptor, client, server)
+        }
+    }
+}
+
 /// Immutable server-owned extension runtime retained after builder freeze.
 pub(crate) struct ServerExtensionRuntime {
     handlers: ExtensionHandlerRegistry,
@@ -1061,6 +1107,59 @@ impl ServerExtensionRuntime {
             server_discovery,
             resolver: Mutex::new(resolver),
         })
+    }
+
+    /// Composes one sealed typed registration before the shared registry freezes.
+    ///
+    /// Raw caller registries keep their single-install contract. This path only
+    /// accepts a complete authoring registration, whose descriptor binds every
+    /// handler, notification schema, discovery setting, and resolver together.
+    #[cfg(feature = "extension-authoring")]
+    pub(crate) fn install_typed_extension(
+        &mut self,
+        registration: extensions::authoring::ExtensionRegistration,
+    ) -> Result<(), ServerExtensionConfigurationError> {
+        let extension_id = ExtensionId::parse(registration.descriptor().id())
+            .map_err(ServerExtensionConfigurationError::Registry)?;
+        let (handlers, discovery, resolver) = registration.into_parts();
+        let incoming = Self::new(handlers, discovery, resolver)?;
+        let selected = incoming
+            .resolver
+            .into_inner()
+            .map_err(|_| ServerExtensionConfigurationError::ResolverPoisoned)?;
+        // Check the lock before the transactional handler merge. Everything
+        // after that merge is an infallible transfer of the sealed owner.
+        let resolver = self
+            .resolver
+            .get_mut()
+            .map_err(|_| ServerExtensionConfigurationError::ResolverPoisoned)?;
+        self.handlers
+            .merge_authoring(incoming.handlers)
+            .map_err(ServerExtensionConfigurationError::Handler)?;
+        self.server_discovery
+            .extensions
+            .extend(incoming.server_discovery.extensions);
+        self.local_enablement.enable(extension_id.clone());
+
+        let fallback = std::mem::replace(
+            resolver,
+            BoxedExtensionSettingsResolver(Box::new(
+                |descriptor: &ExtensionDescriptor,
+                 _client: &ExtensionSettings,
+                 _server: &ExtensionSettings|
+                 -> Result<ExtensionSettings, ExtensionNegotiationError> {
+                    Err(ExtensionNegotiationError::SettingsCompatibilityRejected(
+                        descriptor.id.to_string(),
+                    ))
+                },
+            )),
+        );
+        *resolver = BoxedExtensionSettingsResolver(Box::new(ComposedExtensionSettingsResolver {
+            extension_id,
+            selected,
+            fallback,
+        }));
+        Ok(())
     }
 
     #[cfg(feature = "apps")]
@@ -1166,33 +1265,48 @@ impl ServerExtensionRuntime {
 
         let get_runtime = task_runtime.clone();
         self.handlers
-            .register(
+            .register_async(
                 tasks_id.clone(),
                 fastmcp_protocol::tasks_extension::TASK_GET,
                 move |context: &McpContext, parameters: serde_json::Value| {
-                    tasks::dispatch_final_tasks_get(&get_runtime, context, parameters)
+                    let runtime = get_runtime.clone();
+                    Box::pin(async move {
+                        tasks::dispatch_final_tasks_get(&runtime, context, parameters).await
+                    })
                 },
             )
             .map_err(ServerExtensionConfigurationError::Handler)?;
 
         let update_runtime = task_runtime.clone();
         self.handlers
-            .register(
+            .register_local_task_control(
                 tasks_id.clone(),
                 fastmcp_protocol::tasks_extension::TASK_UPDATE,
-                move |context: &McpContext, parameters: serde_json::Value| {
-                    tasks::dispatch_final_tasks_update(&update_runtime, context, parameters)
+                move |context: &McpContext,
+                      parameters: serde_json::Value,
+                      receipt: extensions::TaskControlReceipt| {
+                    let runtime = update_runtime.clone();
+                    Box::pin(async move {
+                        tasks::dispatch_final_tasks_update(&runtime, context, parameters, receipt)
+                            .await
+                    })
                 },
             )
             .map_err(ServerExtensionConfigurationError::Handler)?;
 
         let cancel_runtime = task_runtime.clone();
         self.handlers
-            .register(
+            .register_local_task_control(
                 tasks_id.clone(),
                 fastmcp_protocol::tasks_extension::TASK_CANCEL,
-                move |context: &McpContext, parameters: serde_json::Value| {
-                    tasks::dispatch_final_tasks_cancel(&cancel_runtime, context, parameters)
+                move |context: &McpContext,
+                      parameters: serde_json::Value,
+                      receipt: extensions::TaskControlReceipt| {
+                    let runtime = cancel_runtime.clone();
+                    Box::pin(async move {
+                        tasks::dispatch_final_tasks_cancel(&runtime, context, parameters, receipt)
+                            .await
+                    })
                 },
             )
             .map_err(ServerExtensionConfigurationError::Handler)?;
@@ -2104,12 +2218,33 @@ fn recover_request_trace_context(context: McpContext, request: &mut JsonRpcReque
     context.with_recovered_trace_context(trace, recovery)
 }
 
-/// Re-admits a middleware-produced final core response through the request's
-/// exact result algebra and returns its canonical wire representation.
-/// A response-cache hit may complete a final core method. Arbitrary
-/// middleware still cannot invent a typed final result. Only the sealed
-/// continuation replay journal may also answer with the router-minted
-/// `input_required` reply it captured, and only with a nonempty requestState.
+/// Admit ordinary middleware replies and sealed final-core replays. A replay
+/// bypasses router dispatch, so an HTTP tool call must still compare the
+/// current request's parameter mirrors with the registered tool's schema.
+fn admit_middleware_reply(
+    router: &Router,
+    ctx: &McpContext,
+    middleware: &dyn crate::Middleware,
+    request: Option<&CoreRequest>,
+    value: serde_json::Value,
+) -> McpResult<serde_json::Value> {
+    if let Some(request) = request {
+        if !middleware_may_complete_final_core_from_cache(ctx, middleware, &value) {
+            return Err(McpError::internal_error(
+                "middleware cannot short-circuit a final core response",
+            ));
+        }
+        if let CoreRequest::Final(FinalCoreRequest::ToolsCall(params)) = request
+            && let Some(headers) = ctx.http_parameter_headers()
+        {
+            router.validate_replayed_tool_headers(ctx, params, headers)?;
+        }
+    }
+    Ok(value)
+}
+
+/// Only cache middleware may replay complete results, and only the sealed
+/// continuation journal may replay a router-minted input request.
 fn middleware_may_complete_final_core_from_cache(
     ctx: &McpContext,
     middleware: &dyn crate::Middleware,
@@ -2128,6 +2263,39 @@ fn middleware_may_complete_final_core_from_cache(
                     .is_some_and(|state| !state.is_empty())
         }
         _ => false,
+    }
+}
+
+// Each response callback sees the previous callback's output, including
+// middleware that may store it. Enforce the ceiling at each handoff.
+fn check_private_cache_step(
+    method: &str,
+    value: &serde_json::Value,
+    ceiling: Option<&CacheTtl>,
+) -> McpResult<Option<CacheTtl>> {
+    let invalid = || McpError::internal_error("middleware violated private response cache policy");
+    // Discovery accepts an omitted discriminator as complete. A present
+    // non-string remains invalid, just as it is in the discovery wire parser.
+    let kind = match value.get("resultType") {
+        None if method == SERVER_DISCOVER_METHOD => Some("complete"),
+        other => other.and_then(serde_json::Value::as_str),
+    };
+    match (ceiling, kind) {
+        (None, Some("input_required")) => Ok(None),
+        (Some(ceiling), Some("complete"))
+            if value.get("cacheScope").and_then(serde_json::Value::as_str) == Some("private") =>
+        {
+            let number = value
+                .get("ttlMs")
+                .and_then(serde_json::Value::as_number)
+                .ok_or_else(invalid)?;
+            let ttl = serde_json::from_str::<CacheTtl>(number.as_str()).map_err(|_| invalid())?;
+            if ttl.capped_by(ceiling) != &ttl {
+                return Err(invalid());
+            }
+            Ok(Some(ttl))
+        }
+        _ => Err(invalid()),
     }
 }
 
@@ -4020,6 +4188,147 @@ fn server_run_error(stage: &'static str, kind: &'static str, message: &'static s
     )
 }
 
+#[cfg(unix)]
+fn process_stdio_uses_native_pipes(
+    cx: &Cx,
+    input: &impl std::os::fd::AsFd,
+    output: &impl std::os::fd::AsFd,
+) -> McpResult<bool> {
+    use std::os::unix::fs::FileTypeExt;
+
+    // Classification must not read a frame, mutate shared descriptor flags,
+    // or probe descriptors through a wider caller than the surrounding host.
+    // Only a known non-pipe pair selects the compatibility pump. An inspection
+    // failure is not evidence that falling back to blocking I/O is safe.
+    fastmcp_core::runtime::with_caller_context(cx, || {
+        let caller = Cx::current().ok_or_else(|| {
+            server_run_error(
+                "startup",
+                "stdio_caller",
+                "Process stdio caller is unavailable",
+            )
+        })?;
+        caller
+            .checkpoint()
+            .map_err(|_| McpError::request_cancelled())?;
+        if !caller.capabilities().io {
+            return Err(server_run_error(
+                "startup",
+                "stdio_capability",
+                "Process stdio requires the caller's I/O capability",
+            ));
+        }
+        let input = std::fs::File::from(input.as_fd().try_clone_to_owned().map_err(|_| {
+            server_run_error(
+                "startup",
+                "stdio_input_probe",
+                "Could not inspect process stdin",
+            )
+        })?);
+        let input_is_pipe = input
+            .metadata()
+            .map_err(|_| {
+                server_run_error(
+                    "startup",
+                    "stdio_input_probe",
+                    "Could not inspect process stdin",
+                )
+            })?
+            .file_type()
+            .is_fifo();
+        let output = std::fs::File::from(output.as_fd().try_clone_to_owned().map_err(|_| {
+            server_run_error(
+                "startup",
+                "stdio_output_probe",
+                "Could not inspect process stdout",
+            )
+        })?);
+        let output_is_pipe = output
+            .metadata()
+            .map_err(|_| {
+                server_run_error(
+                    "startup",
+                    "stdio_output_probe",
+                    "Could not inspect process stdout",
+                )
+            })?
+            .file_type()
+            .is_fifo();
+        Ok(input_is_pipe && output_is_pipe)
+    })
+}
+
+#[cfg(all(test, unix))]
+mod native_process_stdio_admission_tests {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsFd, BorrowedFd};
+
+    use asupersync::cx::cap::CapMask;
+
+    use super::{CancelKind, Cx, McpErrorCode, process_stdio_uses_native_pipes};
+
+    struct UnavailableDescriptor;
+
+    impl AsFd for UnavailableDescriptor {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            panic!("descriptor inspection must follow caller admission");
+        }
+    }
+
+    #[test]
+    fn pipe_classification_does_not_consume_input_or_require_a_reactor() {
+        let cx = Cx::for_testing();
+        let (mut input, mut input_peer) = std::io::pipe().unwrap();
+        let (_output_peer, output) = std::io::pipe().unwrap();
+        input_peer
+            .write_all(b"opening frame remains owned\n")
+            .unwrap();
+        drop(input_peer);
+
+        assert!(process_stdio_uses_native_pipes(&cx, &input, &output).unwrap());
+        let mut preserved = Vec::new();
+        input.read_to_end(&mut preserved).unwrap();
+        assert_eq!(preserved, b"opening frame remains owned\n");
+    }
+
+    #[test]
+    fn either_non_pipe_endpoint_selects_the_compatibility_pump() {
+        let cx = Cx::for_testing();
+        let regular =
+            std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+        let (input, input_peer) = std::io::pipe().unwrap();
+        let (output_peer, output) = std::io::pipe().unwrap();
+
+        assert!(!process_stdio_uses_native_pipes(&cx, &regular, &output).unwrap());
+        assert!(!process_stdio_uses_native_pipes(&cx, &input, &regular).unwrap());
+        drop((input_peer, output_peer));
+    }
+
+    #[test]
+    fn ambient_io_restriction_refuses_before_descriptor_inspection() {
+        let cx = Cx::for_testing();
+        let _host = Cx::set_current(Some(Cx::for_testing()));
+        let _restriction = Cx::push_restriction(CapMask::none());
+
+        let error =
+            process_stdio_uses_native_pipes(&cx, &UnavailableDescriptor, &UnavailableDescriptor)
+                .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InternalError);
+        assert_eq!(error.data.unwrap()["kind"], "stdio_capability");
+    }
+
+    #[test]
+    fn cancelled_caller_refuses_before_descriptor_inspection() {
+        let cx = Cx::for_testing();
+        cx.cancel_with(CancelKind::User, None);
+
+        let error =
+            process_stdio_uses_native_pipes(&cx, &UnavailableDescriptor, &UnavailableDescriptor)
+                .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+    }
+}
+
 fn returning_send_result_with_connection_failure(
     error: &TransportError,
     connection_failure: &Option<Arc<AtomicBool>>,
@@ -4159,6 +4468,10 @@ pub struct LifespanHooks {
     pub on_startup: Option<StartupHook>,
     /// Hook called when the server is shutting down.
     pub on_shutdown: Option<ShutdownHook>,
+    /// Asynchronous initialization for native serving lifecycles.
+    pub on_startup_async: Option<AsyncLifespanHook>,
+    /// Asynchronous cleanup, invoked only after serving work quiesces.
+    pub on_shutdown_async: Option<AsyncLifespanHook>,
 }
 
 impl LifespanHooks {
@@ -4339,6 +4652,16 @@ pub struct HttpServerConfig {
     /// that stops reading loses its connection and the requests it owns when
     /// an outstanding write reaches this deadline.
     pub response_write_timeout: Duration,
+    /// Native-listener idle interval between comments on an acknowledged modern
+    /// subscription SSE response (default: 15 seconds). `None` disables comments.
+    ///
+    /// Comments keep quiet subscriptions observable without inventing an MCP
+    /// event, event ID, replay cursor, or notification. They also let the
+    /// bounded writer discover departed peers and release their subscriptions.
+    /// They never extend request, credential, or response-write deadlines.
+    /// A configured interval must be nonzero. Ordinary request SSE responses
+    /// retain their separate two-second, progress-neutral liveness probe.
+    pub subscription_keepalive_interval: Option<Duration>,
     /// Inner HTTP handler configuration (endpoint path, CORS, and body size).
     pub handler_config: HttpHandlerConfig,
     /// Maximum requests buffered for one live HTTP session.
@@ -4434,6 +4757,7 @@ impl Default for HttpServerConfig {
             max_connections: 64,
             request_read_timeout: DEFAULT_HTTP_REQUEST_READ_TIMEOUT,
             response_write_timeout: DEFAULT_HTTP_RESPONSE_WRITE_TIMEOUT,
+            subscription_keepalive_interval: Some(Duration::from_secs(15)),
             handler_config: HttpHandlerConfig {
                 base_path: "/mcp".to_string(),
                 ..HttpHandlerConfig::default()
@@ -4532,6 +4856,17 @@ impl HttpServerConfig {
     #[must_use]
     pub fn response_write_timeout(mut self, timeout: Duration) -> Self {
         self.response_write_timeout = timeout;
+        self
+    }
+
+    /// Configures idle comments for modern HTTP/HTTPS subscription responses.
+    ///
+    /// `None` disables comments; a zero interval is rejected before binding.
+    /// An acknowledgement is always flushed first, and a successful event or
+    /// comment restarts only this idle interval, never the request's lifetime.
+    #[must_use]
+    pub fn subscription_keepalive_interval(mut self, interval: Option<Duration>) -> Self {
+        self.subscription_keepalive_interval = interval;
         self
     }
 
@@ -4657,6 +4992,15 @@ pub struct ServerHttpEndpoint {
 fn validate_server_http_route_configuration(
     server: &Server,
 ) -> Result<(), ServerHttpEndpointError> {
+    if server
+        .http_config
+        .subscription_keepalive_interval
+        .is_some_and(|interval| interval.is_zero())
+    {
+        return Err(ServerHttpEndpointError::InvalidConfiguration(
+            "HTTP subscription keepalive interval must be nonzero".to_owned(),
+        ));
+    }
     let mut occupied = vec![server.http_config.handler_config.base_path.as_str()];
     #[cfg(feature = "legacy-2024-11-05")]
     {
@@ -4820,6 +5164,10 @@ const FINAL_TERMINAL_FAILED: u8 = 3;
 
 #[derive(Default)]
 struct FinalSubscriptionTerminalDelivery {
+    // Only native asynchronous writers select this path. Synchronous embedding
+    // adapters retain their bounded synchronous Task-store contract.
+    #[cfg(feature = "tasks")]
+    asynchronous_task_reads: bool,
     state: AtomicU8,
     completion_state: AtomicU8,
     // Cancellation claims both slots, while a response claims them in two
@@ -4830,6 +5178,9 @@ struct FinalSubscriptionTerminalDelivery {
     // Only the request-owned SSE writer, after its Stream election, uses
     // this flag to retain an admitted listen across listener cancellation.
     subscription_request: AtomicBool,
+    // Only an admitted native proxy listener can authorize its transport
+    // driver to finish selected cleanup after normal request cancellation.
+    native_proxy_cleanup: AtomicBool,
     native_shutdown_deadline: Mutex<Option<Instant>>,
     // Retained independently of registry membership so an already-buffered
     // event cannot outlive the provider authority that admitted it.
@@ -4837,6 +5188,39 @@ struct FinalSubscriptionTerminalDelivery {
 }
 
 impl FinalSubscriptionTerminalDelivery {
+    fn for_async_transport() -> Self {
+        Self {
+            #[cfg(feature = "tasks")]
+            asynchronous_task_reads: true,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(feature = "tasks")]
+    async fn allows_subscription_message_async(
+        &self,
+        message: &JsonRpcMessage,
+        validate_payload: bool,
+    ) -> bool {
+        let admission = self
+            .subscription_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(admission) = admission else {
+            return true;
+        };
+        if self.asynchronous_task_reads {
+            admission.allows_async(message, validate_payload).await
+        } else {
+            admission.allows(message)
+        }
+    }
+
+    pub(crate) fn has_native_proxy_cleanup(&self) -> bool {
+        self.native_proxy_cleanup.load(Ordering::Acquire)
+    }
+
     /// Rechecks data at the real transport boundary, after its outbox wait.
     /// Never call this while holding an outbox, registry, or election lock:
     /// provider callbacks may reenter the server.
@@ -5227,6 +5611,82 @@ fn subscription_sse_message(event: &SseEvent) -> Option<JsonRpcMessage> {
         .ok()
 }
 
+/// Native writers consume their existing bounded mailbox on the request's
+/// asynchronous storage path. The synchronous public body adapter keeps its
+/// original contract. Superseded data is discarded before any bytes are sent.
+fn pop_async_guarded_sse_body_event<'a>(
+    response: &'a DualEraHttpSseResponse,
+    delivery: &'a FinalSubscriptionTerminalDelivery,
+) -> impl Future<Output = Result<Option<SseEvent>, DualEraHttpEndpointError>> + Send + 'a {
+    async move {
+        #[cfg(feature = "tasks")]
+        if delivery.asynchronous_task_reads {
+            loop {
+                let Some(event) = pop_sse_body_event(response)? else {
+                    return Ok(None);
+                };
+                if response.is_finished()
+                    && !response
+                        .cancellation()
+                        .request_cancellation()
+                        .is_peer_cancel_requested()
+                    && final_subscription_terminal_event(&event)
+                {
+                    delivery.mark_cancellation_enqueued();
+                    return Ok(Some(event));
+                }
+                let Some(message) = subscription_sse_message(&event) else {
+                    continue;
+                };
+                if delivery
+                    .allows_subscription_message_async(&message, true)
+                    .await
+                {
+                    return Ok(Some(event));
+                }
+            }
+        }
+        pop_guarded_sse_body_event(response, delivery)
+    }
+}
+
+/// Keep one storage validation pending until it settles, then poll the same
+/// write once. Backpressure invalidates that verdict before the next write
+/// poll. Payload equality is intentionally checked only before writing starts:
+/// a valid later status must not truncate a partially written earlier event.
+#[cfg(feature = "tasks")]
+async fn guard_async_task_subscription_write<F>(
+    admission: &FinalSubscriptionTransportAdmission,
+    message: &JsonRpcMessage,
+    write: F,
+) -> Result<(), ()>
+where
+    F: Future<Output = Result<(), ()>>,
+{
+    let mut write = std::pin::pin!(write);
+    let mut validation = std::pin::pin!(admission.allows_async(message, false));
+    let mut outcome = None;
+    std::future::poll_fn(|task| {
+        loop {
+            match validation.as_mut().poll(task) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(false) => return std::task::Poll::Ready(Err(())),
+                std::task::Poll::Ready(true) => {}
+            }
+            if let Some(result) = outcome.take() {
+                return std::task::Poll::Ready(result);
+            }
+            let polled = write.as_mut().poll(task);
+            validation.set(admission.allows_async(message, false));
+            match polled {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(result) => outcome = Some(result),
+            }
+        }
+    })
+    .await
+}
+
 /// A dequeue verdict cannot authorize a socket write resumed after backpressure.
 /// Parse once, retain the exact body admission, and recheck before every poll.
 /// Refusal after a partial write fails the body; it cannot fabricate a clean
@@ -5248,6 +5708,10 @@ where
         return write.await;
     };
     let message = subscription_sse_message(event).ok_or(())?;
+    #[cfg(feature = "tasks")]
+    if delivery.asynchronous_task_reads {
+        return guard_async_task_subscription_write(&admission, &message, write).await;
+    }
     let mut write = std::pin::pin!(write);
     std::future::poll_fn(|task| {
         if !admission.allows(&message) {
@@ -5258,6 +5722,127 @@ where
             return std::task::Poll::Ready(Err(()));
         }
         polled
+    })
+    .await
+}
+
+/// Native writers share one idle schedule, but ordinary responses deliberately
+/// omit the blank line: their liveness probe must not reset a progress-based
+/// client idle deadline. Subscription comments are complete SSE keepalives.
+struct HttpSseKeepalive {
+    interval: Option<Duration>,
+    subscription: bool,
+    acknowledged: bool,
+    last_write: asupersync::Time,
+}
+
+impl HttpSseKeepalive {
+    fn new(config: &HttpServerConfig, subscription: bool, now: asupersync::Time) -> Self {
+        Self {
+            interval: if subscription {
+                config.subscription_keepalive_interval
+            } else {
+                Some(Duration::from_secs(2))
+            },
+            subscription,
+            acknowledged: !subscription,
+            last_write: now,
+        }
+    }
+
+    fn event_written(&mut self, event: &SseEvent, now: asupersync::Time) {
+        if !self.acknowledged {
+            self.acknowledged = matches!(
+                subscription_sse_message(event),
+                Some(JsonRpcMessage::Request(notification))
+                    if final_subscription_acknowledgement_notification(&notification)
+            );
+        }
+        self.last_write = now;
+    }
+
+    fn due_chunk(&self, now: asupersync::Time) -> Option<&'static [u8]> {
+        let interval = self.interval?;
+        if !self.acknowledged
+            || u128::from(now.duration_since(self.last_write)) < interval.as_nanos()
+        {
+            return None;
+        }
+        Some(if self.subscription {
+            b"D\r\n: keepalive\n\n\r\n"
+        } else {
+            b"2\r\n:\n\r\n"
+        })
+    }
+}
+
+/// A heartbeat has no terminal-drain authority. Recheck its original request
+/// and subscription on every write poll; a late election suppresses an unpolled
+/// comment, while a potentially partial comment fails the body rather than
+/// splicing a cancellation frame into it. No lock crosses the actual I/O poll.
+async fn guard_http_sse_keepalive<F>(
+    cx: &Cx,
+    shutdown: &HttpListenerShutdown,
+    cancellation: &McpRequestCancellation,
+    delivery: &FinalSubscriptionTerminalDelivery,
+    write: F,
+) -> Result<bool, ()>
+where
+    F: Future<Output = Result<(), ()>>,
+{
+    let admission = delivery
+        .subscription_admission
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let authority = || {
+        if shutdown.is_requested()
+            || cancellation.is_cancel_requested()
+            || delivery.is_settled()
+            || delivery.completion_state.load(Ordering::Acquire) != FINAL_TERMINAL_OPEN
+            || delivery.subscription_request.load(Ordering::Acquire)
+                && delivery.state.load(Ordering::Acquire) != FINAL_TERMINAL_OPEN
+        {
+            return Ok(false);
+        }
+        cx.checkpoint().map_err(|_| ())?;
+        if delivery.subscription_request.load(Ordering::Acquire) && admission.is_none() {
+            return Ok(false);
+        }
+        if let Some(admission) = &admission {
+            if admission.refused.load(Ordering::Acquire)
+                || Server::request_context_error(&admission.resources.context).is_some()
+            {
+                return Err(());
+            }
+            let phase = admission
+                .election
+                .phase
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !matches!(
+                *phase,
+                FinalSubscriptionPhase::Active | FinalSubscriptionPhase::EventDelivery(_)
+            ) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let mut write = std::pin::pin!(write);
+    let mut polled = false;
+    std::future::poll_fn(|task| {
+        match authority() {
+            Ok(true) => {}
+            Ok(false) if !polled => return std::task::Poll::Ready(Ok(false)),
+            Ok(false) | Err(()) => return std::task::Poll::Ready(Err(())),
+        }
+        polled = true;
+        let result = write.as_mut().poll(task);
+        if !matches!(authority(), Ok(true)) {
+            return std::task::Poll::Ready(Err(()));
+        }
+        result.map(|result| result.map(|()| true))
     })
     .await
 }
@@ -5521,6 +6106,10 @@ impl Drop for FinalSubscriptionReservation {
 /// own subscription. These encoded-byte limits do not promise decoded heap
 /// sizes or replace the receiving transport's independent admission.
 const MAX_FINAL_SUBSCRIPTION_QUEUED_EVENTS: usize = 64;
+// A bounded queue alone cannot bound a synchronous drain: a sender can
+// replenish one event on every callback without ever filling that queue.
+// Charge every admission until the active callback and its FIFO quiesce.
+const MAX_FINAL_SUBSCRIPTION_EVENTS_PER_TURN: usize = 64;
 const MAX_FINAL_SUBSCRIPTION_EVENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FINAL_SUBSCRIPTION_QUEUED_BYTES: usize = 9 * 1024 * 1024;
 const MAX_FINAL_SUBSCRIPTION_PRINCIPAL_EVENT_BYTES: usize = 64 * 1024 * 1024;
@@ -5680,6 +6269,9 @@ struct FinalSubscriptionRegistry {
     max_event_bytes: usize,
     max_event_bytes_per_principal: usize,
     terminating: AtomicBool,
+    /// The server owns middleware. Publishers and retained listen handles must
+    /// not keep it alive after the server's own lifetime has ended.
+    cache_invalidation_middleware: std::sync::Weak<Vec<Box<dyn Middleware>>>,
     /// The server and its live listen handles own Task observation. The
     /// runtime keeps only a weak reference; this observer also reaches this
     /// registry weakly so neither edge can retain a retired subscription.
@@ -5743,6 +6335,42 @@ struct FinalSubscriptionTaskAdmission {
 
 #[cfg(feature = "tasks")]
 impl FinalSubscriptionTaskAdmission {
+    async fn allows_async(
+        &self,
+        context: &McpContext,
+        notification: &JsonRpcRequest,
+        validate_payload: bool,
+    ) -> Result<bool, ()> {
+        if notification.method != fastmcp_protocol::TASK_STATUS_NOTIFICATION {
+            return Ok(true);
+        }
+        let task_id = notification
+            .params
+            .as_ref()
+            .and_then(|params| params.get("taskId"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|task_id| fastmcp_protocol::FinalTaskId::parse(task_id).ok())
+            .ok_or(())?;
+        let admitted = self.tasks.get(&task_id).ok_or(())?;
+        if validate_payload {
+            let event = serde_json::to_value(notification)
+                .and_then(serde_json::from_value::<FinalTaskStatusNotification>)
+                .map_err(|_| ())?;
+            self.runtime
+                .notification_matches_task_access_async(context, admitted, &event)
+                .await
+                .map_err(|_| ())
+        } else if self
+            .runtime
+            .task_access_is_current_async(context, admitted)
+            .await
+        {
+            Ok(true)
+        } else {
+            Err(())
+        }
+    }
+
     fn allows(&self, context: &McpContext, notification: &JsonRpcRequest) -> bool {
         if notification.method != fastmcp_protocol::TASK_STATUS_NOTIFICATION {
             return true;
@@ -5781,6 +6409,44 @@ struct FinalSubscriptionTransportAdmission {
 
 impl FinalSubscriptionTransportAdmission {
     fn allows(&self, message: &JsonRpcMessage) -> bool {
+        self.allows_with_task_verdict(message, None)
+    }
+
+    #[cfg(feature = "tasks")]
+    async fn allows_async(&self, message: &JsonRpcMessage, validate_payload: bool) -> bool {
+        // Check the request/election before entering storage. A pending read
+        // retains no registry, queue, or election mutex and has the original
+        // caller's cancellation, deadline, and capability ceiling.
+        if !self.allows_with_task_verdict(message, Some(true)) {
+            return false;
+        }
+        if let JsonRpcMessage::Request(notification) = message
+            && let Some(admission) = &self.resources.task_access
+        {
+            match admission
+                .allows_async(&self.resources.context, notification, validate_payload)
+                .await
+            {
+                Ok(true) => {}
+                // A newer status can supersede a queued event before its
+                // first write without withdrawing this listener's authority.
+                Ok(false) => return false,
+                Err(()) => {
+                    self.refuse();
+                    return false;
+                }
+            }
+        }
+        self.allows_with_task_verdict(message, Some(true))
+    }
+
+    fn allows_with_task_verdict(
+        &self,
+        message: &JsonRpcMessage,
+        task_verdict: Option<bool>,
+    ) -> bool {
+        #[cfg(not(feature = "tasks"))]
+        let _ = task_verdict;
         let JsonRpcMessage::Request(notification) = message else {
             // Existing response/terminal elections own responses, including
             // admission errors that never established a subscription.
@@ -5824,7 +6490,7 @@ impl FinalSubscriptionTransportAdmission {
             return true;
         }
         let allowed = !self.refused.load(Ordering::Acquire)
-            && self.resources.context.ensure_live().is_ok()
+            && Server::request_context_error(&self.resources.context).is_none()
             && if let Some(owned) = self.request_notification_matches(notification) {
                 // Progress and logs belong to the request carrying this body,
                 // not to its selected subscription event filter. An explicit
@@ -5859,7 +6525,9 @@ impl FinalSubscriptionTransportAdmission {
                 #[cfg(feature = "tasks")]
                 {
                     self.resources.task_access.as_ref().is_none_or(|admission| {
-                        admission.allows(&self.resources.context, notification)
+                        task_verdict.unwrap_or_else(|| {
+                            admission.allows(&self.resources.context, notification)
+                        })
                     })
                 }
                 #[cfg(not(feature = "tasks"))]
@@ -5868,22 +6536,26 @@ impl FinalSubscriptionTransportAdmission {
                 }
             };
         if !allowed {
-            self.refused.store(true, Ordering::Release);
-            if let Some(registry) = self.registry.upgrade() {
-                let entry = registry
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .entries
-                    .get(&self.registry_key)
-                    .filter(|entry| Arc::ptr_eq(&entry.election, &self.election))
-                    .cloned();
-                if let Some(entry) = entry {
-                    registry.retire_guarded_subscription(&entry);
-                }
-            }
+            self.refuse();
         }
         allowed
+    }
+
+    fn refuse(&self) {
+        self.refused.store(true, Ordering::Release);
+        if let Some(registry) = self.registry.upgrade() {
+            let entry = registry
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entries
+                .get(&self.registry_key)
+                .filter(|entry| Arc::ptr_eq(&entry.election, &self.election))
+                .cloned();
+            if let Some(entry) = entry {
+                registry.retire_guarded_subscription(&entry);
+            }
+        }
     }
 
     /// Only request-scoped progress and opted-in logs may omit subscription
@@ -6012,6 +6684,7 @@ struct FinalSubscriptionEventQueue {
     events: VecDeque<FinalSubscriptionQueuedEvent>,
     retained_events: usize,
     retained_bytes: usize,
+    admitted_in_turn: usize,
 }
 
 struct FinalSubscriptionQueuedEvent {
@@ -6030,7 +6703,7 @@ impl FinalSubscriptionQueuedEvent {
     fn is_authorized(&self) -> bool {
         self.admission
             .as_ref()
-            .is_none_or(|admission| admission.context.ensure_live().is_ok())
+            .is_none_or(|admission| Server::request_context_error(&admission.context).is_none())
             && self
                 .resource
                 .as_ref()
@@ -6042,12 +6715,14 @@ impl FinalSubscriptionEventQueue {
     fn try_push(&mut self, event: FinalSubscriptionQueuedEvent) -> bool {
         let bytes = event.reservation.bytes;
         if self.retained_events >= MAX_FINAL_SUBSCRIPTION_QUEUED_EVENTS
+            || self.admitted_in_turn >= MAX_FINAL_SUBSCRIPTION_EVENTS_PER_TURN
             || bytes > MAX_FINAL_SUBSCRIPTION_QUEUED_BYTES.saturating_sub(self.retained_bytes)
         {
             return false;
         }
         self.retained_events += 1;
         self.retained_bytes += bytes;
+        self.admitted_in_turn += 1;
         self.events.push_back(event);
         true
     }
@@ -6061,12 +6736,16 @@ impl FinalSubscriptionEventQueue {
     fn finish_delivery(&mut self, bytes: usize) {
         self.retained_events = self.retained_events.saturating_sub(1);
         self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
+        if self.retained_events == 0 {
+            self.admitted_in_turn = 0;
+        }
     }
 
     fn clear(&mut self) {
         self.events.clear();
         self.retained_events = 0;
         self.retained_bytes = 0;
+        self.admitted_in_turn = 0;
     }
 }
 
@@ -6420,9 +7099,15 @@ impl FinalSubscriptionRegistry {
             max_event_bytes: MAX_FINAL_SUBSCRIPTION_TOTAL_EVENT_BYTES,
             max_event_bytes_per_principal: MAX_FINAL_SUBSCRIPTION_PRINCIPAL_EVENT_BYTES,
             terminating: AtomicBool::new(false),
+            cache_invalidation_middleware: std::sync::Weak::new(),
             #[cfg(feature = "tasks")]
             task_notification_emitter: OnceLock::new(),
         }
+    }
+
+    fn with_cache_invalidation(mut self, middleware: &Arc<Vec<Box<dyn Middleware>>>) -> Self {
+        self.cache_invalidation_middleware = Arc::downgrade(middleware);
+        self
     }
 
     fn reserve(&self, principal: Option<[u8; 32]>) -> McpResult<Arc<FinalSubscriptionReservation>> {
@@ -6591,7 +7276,7 @@ impl FinalSubscriptionRegistry {
         }
 
         if let Some(admission) = &resource_admission {
-            admission.context.ensure_live()?;
+            Server::enforce_request_context(&admission.context)?;
             if request_cancellation.is_cancel_requested() {
                 return Err(McpError::request_cancelled());
             }
@@ -6951,6 +7636,17 @@ impl FinalSubscriptionRegistry {
                 "subscription event byte limit exceeded",
             )
         })?;
+        if target_subscription.is_none()
+            && let Some(middleware) = self.cache_invalidation_middleware.upgrade()
+        {
+            // Only trusted application-wide publishers carry invalidation
+            // authority. A proxy's per-listener upstream event may not flush
+            // another owner's cache. Run before any recipient callback (and
+            // even with no listeners), outside the subscription registry lock.
+            for entry in middleware.iter() {
+                entry.invalidate_for_server_notification(&notification, middleware::seal::Sealed);
+            }
+        }
         let targets = {
             let state = self
                 .inner
@@ -6973,11 +7669,9 @@ impl FinalSubscriptionRegistry {
         // metadata contract, no recipient observes a partial publication.
         let mut deliveries = Vec::with_capacity(targets.len());
         for entry in targets {
-            if entry
-                .resource_admission
-                .as_ref()
-                .is_some_and(|admission| admission.context.ensure_live().is_err())
-            {
+            if entry.resource_admission.as_ref().is_some_and(|admission| {
+                Server::request_context_error(&admission.context).is_some()
+            }) {
                 self.retire_guarded_subscription(&entry);
                 continue;
             }
@@ -7131,11 +7825,9 @@ impl FinalSubscriptionRegistry {
     ) -> usize {
         let mut count = 0;
         for (entry, event) in deliveries {
-            if entry
-                .resource_admission
-                .as_ref()
-                .is_some_and(|admission| admission.context.ensure_live().is_err())
-            {
+            if entry.resource_admission.as_ref().is_some_and(|admission| {
+                Server::request_context_error(&admission.context).is_some()
+            }) {
                 self.retire_guarded_subscription(&entry);
                 continue;
             }
@@ -9227,6 +9919,7 @@ fn http_diagnostic_response(
                 http_readiness_response(operator, http_task_store_observation(server))
             }
             HttpDiagnosticRoute::Metrics => http_metrics::metrics_response(
+                server,
                 operator,
                 server.http_config.metrics.as_ref().is_some_and(|metrics| {
                     metrics.authorizes(
@@ -9887,7 +10580,7 @@ enum HttpConnectionShutdown {
 /// asupersync region. It was neither detached nor transferred to global state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HttpShutdownSettlement {
-    /// Every retained connection child has completed and been observed.
+    /// Every retained connection, hosted Task service and cleanup has settled.
     Settled,
     /// Every retained child has reached a terminal state, but one or more
     /// children panicked or violated the handle's single-consumption contract.
@@ -9898,8 +10591,8 @@ pub enum HttpShutdownSettlement {
 
 /// Caller-owned settlement authority for a bounded, nonquiescent HTTP stop.
 ///
-/// This handle retains every connection child that did not cooperate with the
-/// listener's shutdown cancellation before its bounded drain elapsed. Call
+/// This handle retains connection children and the hosted Task service that
+/// outlive the listener's bounded shutdown drain. Call
 /// [`Self::poll_settlement`] or [`Self::settle_for`] for bounded observation,
 /// or [`Self::settle`] when the caller deliberately elects to await eventual
 /// quiescence. Dropping the handle does not create FastMCP global retention;
@@ -9910,14 +10603,26 @@ pub struct HttpNonquiescentShutdown {
     server: Arc<Server>,
     listener_error: Option<McpError>,
     shutdown_complete: bool,
+    lifespan: Option<AsyncLifespanOwner>,
+    #[cfg(feature = "tasks")]
+    hosted_task_service: Option<tasks::HostedTaskService>,
 }
 
 impl HttpNonquiescentShutdown {
-    fn finish_shutdown(&mut self) {
+    fn finish_shutdown(&mut self) -> bool {
         if !self.shutdown_complete {
+            if let Some(lifespan) = self.lifespan.as_mut() {
+                lifespan.request_shutdown();
+                match lifespan.poll_result() {
+                    None => return false,
+                    Some(Err(error)) => self.children.terminal_failures.push(error.to_string()),
+                    Some(Ok(())) => {}
+                }
+            }
             self.server.graceful_shutdown_returning();
             self.shutdown_complete = true;
         }
+        true
     }
 
     /// Returns the listener failure that accompanied this shutdown, if any.
@@ -9928,13 +10633,26 @@ impl HttpNonquiescentShutdown {
 
     /// Reaps completed children without waiting for live children.
     ///
-    /// Once all children are terminal, runs the shutdown lifecycle hook
-    /// synchronously, exactly once across settlement observations.
+    /// Once all children and the hosted Task service are terminal, starts
+    /// asynchronous cleanup and polls its retained owner. `Pending` counts a
+    /// retained service, or one lifecycle owner while cleanup or its
+    /// child-region close is unfinished. Synchronous cleanup still runs
+    /// exactly once after asynchronous settlement.
     #[must_use]
     pub fn poll_settlement(&mut self) -> HttpShutdownSettlement {
         self.children.reap_finished();
-        if self.children.tasks.is_empty() {
-            self.finish_shutdown();
+        #[cfg(feature = "tasks")]
+        let service_pending = usize::from(!Server::poll_hosted_task_service(
+            &mut self.hosted_task_service,
+            &mut self.listener_error,
+        ));
+        #[cfg(not(feature = "tasks"))]
+        let service_pending = 0;
+        let remaining = self.children.tasks.len() + service_pending;
+        if remaining == 0 {
+            if !self.finish_shutdown() {
+                return HttpShutdownSettlement::Pending { remaining: 1 };
+            }
             if self.children.terminal_failures.is_empty() {
                 HttpShutdownSettlement::Settled
             } else {
@@ -9943,16 +10661,15 @@ impl HttpNonquiescentShutdown {
                 }
             }
         } else {
-            HttpShutdownSettlement::Pending {
-                remaining: self.children.tasks.len(),
-            }
+            HttpShutdownSettlement::Pending { remaining }
         }
     }
 
     /// Waits no longer than `timeout` for cooperative child completion.
     ///
-    /// Once the children are terminal, shutdown finalization runs synchronously;
-    /// the application's shutdown hook is outside the child-wait bound.
+    /// The bound includes asynchronous cleanup observation. Repeated calls
+    /// retain the same callback future and its original deadline. A legacy
+    /// synchronous hook is still outside this asynchronous observation bound.
     pub async fn settle_for(&mut self, timeout: Duration) -> HttpShutdownSettlement {
         let deadline = Instant::now() + timeout;
         loop {
@@ -9973,6 +10690,10 @@ impl HttpNonquiescentShutdown {
     /// This is intentionally an explicit caller choice: synchronous code can
     /// ignore cancellation indefinitely, so FastMCP never performs this
     /// unbounded join inside the public listener shutdown path.
+    ///
+    /// Child or lifecycle failures take precedence over an earlier listener
+    /// failure. Once cleanup succeeds, any retained listener or hosted Task
+    /// service failure is returned unchanged instead of becoming success.
     pub async fn settle(mut self, cx: &Cx) -> McpResult<()> {
         self.children.reap_finished();
         let mut failures = std::mem::take(&mut self.children.terminal_failures);
@@ -9982,15 +10703,27 @@ impl HttpNonquiescentShutdown {
                 Err(error) => failures.push(error.to_string()),
             }
         }
+        #[cfg(feature = "tasks")]
+        if let Err(error) =
+            Server::settle_hosted_task_service(self.hosted_task_service.take(), cx).await
+        {
+            self.listener_error.get_or_insert(error);
+        }
+        if let Some(lifespan) = self.lifespan.as_mut() {
+            let _ = lifespan.finish().await;
+        }
         self.finish_shutdown();
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(McpError::internal_error(format!(
+        failures.extend(std::mem::take(&mut self.children.terminal_failures));
+        if !failures.is_empty() {
+            return Err(McpError::internal_error(format!(
                 "nonquiescent HTTP child settlement failed: {}",
                 failures.join("; ")
-            )))
+            )));
         }
+        if let Some(error) = self.listener_error.take() {
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -10001,11 +10734,98 @@ impl HttpNonquiescentShutdown {
 /// to the caller, preserving structured ownership without a global registry.
 #[must_use = "a nonquiescent HTTP shutdown transfers child handles that must be settled"]
 pub enum HttpServerShutdown {
-    /// The listener stopped and every connection child was joined.
+    /// The listener stopped and all connections, hosted Tasks and cleanup settled.
     Quiescent,
-    /// The listener stopped, but this caller now owns explicit settlement of
-    /// the retained connection children.
+    /// The listener stopped and transferred its remaining connection, hosted
+    /// Task service or cleanup ownership to the caller.
     Nonquiescent(HttpNonquiescentShutdown),
+}
+
+/// Application resources owned by a serving HTTP or HTTPS listener.
+struct HttpListenerLifespan {
+    owner: Option<AsyncLifespanOwner>,
+    #[cfg(feature = "tasks")]
+    hosted_task_service: Option<tasks::HostedTaskService>,
+}
+
+impl HttpListenerLifespan {
+    async fn start(server: &Server, cx: &Cx) -> McpResult<Self> {
+        #[cfg(feature = "console")]
+        server.init_rich_logging();
+        if let Some(stats) = &server.stats {
+            stats.connection_opened();
+        }
+        let owner = match server.start_native_lifespan(cx).await {
+            Ok(owner) => owner,
+            Err(error) => {
+                server.graceful_shutdown_returning();
+                return Err(error);
+            }
+        };
+        #[cfg(feature = "tasks")]
+        let hosted_task_service = match server.start_hosted_task_service(cx).await {
+            Ok(hosted) => hosted,
+            Err(error) => {
+                if let Some(mut owner) = owner {
+                    let _ = owner.finish().await;
+                }
+                server.graceful_shutdown_returning();
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            owner,
+            #[cfg(feature = "tasks")]
+            hosted_task_service,
+        })
+    }
+
+    async fn finish(
+        self,
+        server: Arc<Server>,
+        children: HttpConnectionChildren,
+        result: McpResult<()>,
+        cx: &Cx,
+    ) -> McpResult<HttpServerShutdown> {
+        #[cfg(feature = "tasks")]
+        let mut hosted_task_service = self.hosted_task_service;
+        #[cfg(feature = "tasks")]
+        let result = result
+            .and(Server::settle_hosted_task_service_bounded(&mut hosted_task_service, cx).await);
+        #[cfg(not(feature = "tasks"))]
+        let _ = cx;
+        let mut shutdown = HttpNonquiescentShutdown {
+            children,
+            server,
+            listener_error: result.err(),
+            shutdown_complete: false,
+            lifespan: self.owner,
+            #[cfg(feature = "tasks")]
+            hosted_task_service,
+        };
+        // After the connection drain, cleanup gets one bounded observation.
+        // A slow callback stays in this handle, even if no sockets remain.
+        let observation = if shutdown.children.tasks.is_empty() {
+            shutdown.settle_for(HTTP_CONNECTION_SHUTDOWN_TIMEOUT).await
+        } else {
+            shutdown.poll_settlement()
+        };
+        match observation {
+            HttpShutdownSettlement::Settled => {
+                if let Some(error) = shutdown.listener_error.take() {
+                    return Err(error);
+                }
+                Ok(HttpServerShutdown::Quiescent)
+            }
+            HttpShutdownSettlement::Failed { .. } => Err(McpError::internal_error(format!(
+                "HTTP connection shutdown observed terminal child failure(s): {}",
+                shutdown.children.terminal_failures.join("; ")
+            ))),
+            HttpShutdownSettlement::Pending { .. } => {
+                Ok(HttpServerShutdown::Nonquiescent(shutdown))
+            }
+        }
+    }
 }
 
 impl HttpConnectionChildren {
@@ -10232,6 +11052,16 @@ pub struct BoundHttpServer {
 }
 
 impl BoundHttpServer {
+    // Both accept loops wake at HTTP_ACCEPT_CANCEL_POLL. Reaping there avoids
+    // joining a separate timer task during listener shutdown (bd-f2ndd).
+    fn reap_sessions_if_due(&self, now: asupersync::Time, last_reap: &mut asupersync::Time) {
+        if Duration::from_nanos(now.duration_since(*last_reap)) >= MODERN_HTTP_SESSION_REAP_INTERVAL
+        {
+            expire_live_modern_http_sessions(&self.modern_sessions);
+            *last_reap = now;
+        }
+    }
+
     /// Retains bounded listener observations and optional real connection probes.
     ///
     /// A bound listener reports `Starting` until `serve` completes startup.
@@ -10262,6 +11092,9 @@ impl BoundHttpServer {
     /// the bounded connection-shutdown wait instead of claiming a clean
     /// shutdown. The caller owns the returned settlement handle and chooses a
     /// further bounded observation or eventual join.
+    /// A hosted Task service receives its four-second shutdown grace period.
+    /// If it remains live, the same nonquiescent handle retains the service
+    /// and defers application cleanup until the service actually retires.
     ///
     /// The returned future is `Send`; this crate verifies that contract so
     /// downstream runtimes need not expand the listener's internal task graph.
@@ -10272,33 +11105,11 @@ impl BoundHttpServer {
     pub fn serve(self, cx: &Cx) -> impl Future<Output = McpResult<HttpServerShutdown>> + Send + '_ {
         async move {
             let server = Arc::clone(&self.endpoint.server);
-            #[cfg(feature = "console")]
-            server.init_rich_logging();
-            if let Some(stats) = &server.stats {
-                stats.connection_opened();
-            }
-            if !server.run_startup_hook() {
-                server.graceful_shutdown_returning();
-                return Err(McpError::internal_error("HTTP server startup hook failed"));
-            }
-            #[cfg(feature = "tasks")]
-            let hosted_task_service = match server.start_hosted_task_service(cx).await {
-                Ok(hosted) => hosted,
-                Err(error) => {
-                    server.graceful_shutdown_returning();
-                    return Err(error);
-                }
-            };
+            let lifespan = HttpListenerLifespan::start(&server, cx).await?;
 
             let connection_scope = cx.scope();
             let connection_shutdown = HttpListenerShutdown::new(cx)
                 .with_response_write_timeout(server.http_config.response_write_timeout);
-            // Expired modern sessions are reaped from this accept loop, which
-            // already wakes every HTTP_ACCEPT_CANCEL_POLL. A dedicated reaper
-            // task had to be aborted and joined during shutdown, and that join
-            // parked the whole listener shutdown (bd-f2ndd).
-            let reap_interval_nanos =
-                u64::try_from(MODERN_HTTP_SESSION_REAP_INTERVAL.as_nanos()).unwrap_or(u64::MAX);
             let mut last_session_reap = cx.now();
             let mut connection_children = HttpConnectionChildren::default();
             self.connection_limiter.start_serving(cx);
@@ -10308,16 +11119,12 @@ impl BoundHttpServer {
                     break Ok(());
                 }
                 #[cfg(feature = "tasks")]
-                if let Some(hosted) = hosted_task_service.as_ref()
+                if let Some(hosted) = lifespan.hosted_task_service.as_ref()
                     && let Err(error) = hosted.check_running()
                 {
                     break Err(error);
                 }
-                let now = cx.now();
-                if now.duration_since(last_session_reap) >= reap_interval_nanos {
-                    last_session_reap = now;
-                    expire_live_modern_http_sessions(&self.modern_sessions);
-                }
+                self.reap_sessions_if_due(cx.now(), &mut last_session_reap);
                 #[cfg(test)]
                 lib_unit_tests::record_live_http_listener_wait();
                 let accepted = match asupersync::time::timeout(
@@ -10432,44 +11239,16 @@ impl BoundHttpServer {
             connection_children
                 .tasks
                 .extend(unsettled_modern_dispatches);
-            let connection_shutdown = connection_children.drain_cooperative_shutdown().await;
+            connection_children.drain_cooperative_shutdown().await;
             connection_children
                 .tasks
                 .extend(take_unsettled_retired_modern_http_dispatches(
                     &self.modern_sessions,
                 ));
             connection_children.reap_finished();
-            #[cfg(feature = "tasks")]
-            let task_service_result =
-                Server::settle_hosted_task_service(hosted_task_service, cx).await;
-            #[cfg(not(feature = "tasks"))]
-            let task_service_result: McpResult<()> = Ok(());
-            // Live children may need this runtime to finish their cleanup.
-            // Preserve their server lifecycle with the retained settlement
-            // authority instead of synchronously waiting on those same children.
-            if connection_children.tasks.is_empty() {
-                server.graceful_shutdown_returning();
-            }
-            let result = result.and(task_service_result);
-            match (connection_shutdown, connection_children.tasks.len()) {
-                (_, 0) if connection_children.terminal_failures.is_empty() => {
-                    result?;
-                    Ok(HttpServerShutdown::Quiescent)
-                }
-                (_, 0) => Err(McpError::internal_error(format!(
-                    "HTTP connection shutdown observed terminal child failure(s): {}",
-                    connection_children.terminal_failures.join("; ")
-                ))),
-                (_, remaining) => {
-                    debug_assert!(remaining > 0);
-                    Ok(HttpServerShutdown::Nonquiescent(HttpNonquiescentShutdown {
-                        children: connection_children,
-                        server,
-                        listener_error: result.err(),
-                        shutdown_complete: false,
-                    }))
-                }
-            }
+            lifespan
+                .finish(server, connection_children, result, cx)
+                .await
         }
     }
 }
@@ -10525,7 +11304,8 @@ pub enum WebSocketServerShutdown {
     Nonquiescent(WebSocketNonquiescentShutdown),
 }
 
-/// Caller-owned WebSocket connection work that outlived bounded shutdown.
+/// Caller-owned WebSocket connections, hosted Tasks and pending cleanup that
+/// outlived bounded shutdown.
 #[cfg(feature = "websocket")]
 #[must_use = "settle retained WebSocket connection children before discarding this outcome"]
 pub struct WebSocketNonquiescentShutdown {
@@ -10533,11 +11313,33 @@ pub struct WebSocketNonquiescentShutdown {
     server: Arc<Server>,
     listener_error: Option<McpError>,
     shutdown_complete: bool,
+    lifespan: Option<AsyncLifespanOwner>,
+    #[cfg(feature = "tasks")]
+    hosted_task_service: Option<tasks::HostedTaskService>,
 }
 
 #[cfg(feature = "websocket")]
 impl WebSocketNonquiescentShutdown {
+    fn finish_shutdown(&mut self) -> bool {
+        if !self.shutdown_complete {
+            if let Some(lifespan) = self.lifespan.as_mut() {
+                lifespan.request_shutdown();
+                match lifespan.poll_result() {
+                    None => return false,
+                    Some(Err(error)) => self.children.record_failure(error.to_string()),
+                    Some(Ok(())) => {}
+                }
+            }
+            self.server.graceful_shutdown_returning();
+            self.shutdown_complete = true;
+        }
+        true
+    }
+
     /// Number of accepted connections that still require caller-owned settlement.
+    ///
+    /// A zero count can still leave a hosted Task service or cleanup pending;
+    /// use [`Self::settle_for`] to observe the complete shutdown.
     #[must_use]
     pub const fn remaining_connections(&self) -> usize {
         self.children.tasks.len()
@@ -10557,28 +11359,28 @@ impl WebSocketNonquiescentShutdown {
     /// retains caller-owned work.
     pub async fn settle_for(&mut self, timeout: Duration) -> McpResult<bool> {
         let deadline = Instant::now() + timeout;
-        while !self.children.tasks.is_empty() && Instant::now() < deadline {
+        loop {
             self.children.reap_finished();
-            if !self.children.tasks.is_empty() {
-                asupersync::runtime::yield_now().await;
+            #[cfg(feature = "tasks")]
+            let service_settled = Server::poll_hosted_task_service(
+                &mut self.hosted_task_service,
+                &mut self.listener_error,
+            );
+            #[cfg(not(feature = "tasks"))]
+            let service_settled = true;
+            if self.children.tasks.is_empty() && service_settled && self.finish_shutdown() {
+                return if let Some(error) = self.children.terminal_failure() {
+                    Err(error)
+                } else if let Some(error) = self.listener_error.clone() {
+                    Err(error)
+                } else {
+                    Ok(true)
+                };
             }
-        }
-        if self.children.tasks.is_empty() {
-            let terminal_failure = self.children.terminal_failure();
-            let listener_error = self.listener_error.clone();
-            if !self.shutdown_complete {
-                self.server.graceful_shutdown_returning();
-                self.shutdown_complete = true;
+            if Instant::now() >= deadline {
+                return Ok(false);
             }
-            if let Some(error) = terminal_failure {
-                Err(error)
-            } else if let Some(error) = listener_error {
-                Err(error)
-            } else {
-                Ok(true)
-            }
-        } else {
-            Ok(false)
+            asupersync::runtime::yield_now().await;
         }
     }
 
@@ -10592,11 +11394,17 @@ impl WebSocketNonquiescentShutdown {
                 Err(error) => self.children.record_failure(error.to_string()),
             }
         }
-        let terminal_failure = self.children.terminal_failure();
-        if !self.shutdown_complete {
-            self.server.graceful_shutdown_returning();
-            self.shutdown_complete = true;
+        #[cfg(feature = "tasks")]
+        if let Err(error) =
+            Server::settle_hosted_task_service(self.hosted_task_service.take(), cx).await
+        {
+            self.listener_error.get_or_insert(error);
         }
+        if let Some(lifespan) = self.lifespan.as_mut() {
+            let _ = lifespan.finish().await;
+        }
+        self.finish_shutdown();
+        let terminal_failure = self.children.terminal_failure();
         if let Some(error) = terminal_failure {
             return Err(error);
         }
@@ -10623,16 +11431,20 @@ impl BoundWebSocketServer {
         if let Some(stats) = &self.server.stats {
             stats.connection_opened();
         }
-        if !self.server.run_startup_hook() {
-            self.server.graceful_shutdown_returning();
-            return Err(McpError::internal_error(
-                "WebSocket server startup hook failed",
-            ));
-        }
+        let mut lifespan = match self.server.start_native_lifespan(cx).await {
+            Ok(lifespan) => lifespan,
+            Err(error) => {
+                self.server.graceful_shutdown_returning();
+                return Err(error);
+            }
+        };
         #[cfg(feature = "tasks")]
-        let hosted_task_service = match self.server.start_hosted_task_service(cx).await {
+        let mut hosted_task_service = match self.server.start_hosted_task_service(cx).await {
             Ok(hosted) => hosted,
             Err(error) => {
+                if let Some(lifespan) = lifespan.as_mut() {
+                    let _ = lifespan.finish().await;
+                }
                 self.server.graceful_shutdown_returning();
                 return Err(error);
             }
@@ -10717,28 +11529,28 @@ impl BoundWebSocketServer {
             }
         }
         #[cfg(feature = "tasks")]
-        let task_service_result = Server::settle_hosted_task_service(hosted_task_service, cx).await;
+        let task_service_result =
+            Server::settle_hosted_task_service_bounded(&mut hosted_task_service, cx).await;
         #[cfg(not(feature = "tasks"))]
         let task_service_result: McpResult<()> = Ok(());
         let accept_result = accept_result.and(task_service_result);
-        if children.tasks.is_empty() {
-            let terminal_failure = children.terminal_failure();
-            self.server.graceful_shutdown_returning();
-            if let Some(error) = terminal_failure {
-                return Err(error);
-            }
-            accept_result?;
-            Ok(WebSocketServerShutdown::Quiescent)
-        } else {
-            Ok(WebSocketServerShutdown::Nonquiescent(
-                WebSocketNonquiescentShutdown {
-                    children,
-                    server: Arc::clone(&self.server),
-                    listener_error: accept_result.err(),
-                    shutdown_complete: false,
-                },
-            ))
+        let mut shutdown = WebSocketNonquiescentShutdown {
+            children,
+            server: Arc::clone(&self.server),
+            listener_error: accept_result.err(),
+            shutdown_complete: false,
+            lifespan,
+            #[cfg(feature = "tasks")]
+            hosted_task_service,
+        };
+        if shutdown.children.tasks.is_empty()
+            && shutdown
+                .settle_for(WEBSOCKET_CONNECTION_SHUTDOWN_TIMEOUT)
+                .await?
+        {
+            return Ok(WebSocketServerShutdown::Quiescent);
         }
+        Ok(WebSocketServerShutdown::Nonquiescent(shutdown))
     }
 }
 
@@ -15532,9 +16344,13 @@ async fn send_modern_sse_stream(
     response: DualEraHttpSseResponse,
 ) -> Result<(), ()> {
     let sender = response.sender();
-    let ordinary_request = request.method != SUBSCRIPTIONS_LISTEN;
+    let mut keepalive = HttpSseKeepalive::new(
+        &server.http_config,
+        request.method == SUBSCRIPTIONS_LISTEN,
+        cx.now(),
+    );
     let request_cancellation = sender.request_cancellation();
-    let terminal_delivery = Arc::new(FinalSubscriptionTerminalDelivery::default());
+    let terminal_delivery = Arc::new(FinalSubscriptionTerminalDelivery::for_async_transport());
     // Every modern SSE representation waits for this request-owned election.
     // A durable subscription elects `Stream` only after its dynamic middleware
     // and admission acknowledgement succeed; ordinary requests elect after
@@ -15599,7 +16415,7 @@ async fn send_modern_sse_stream(
             &[&response_head],
         )
         .await?;
-        let mut last_frame_write = cx.now();
+        keepalive.last_write = cx.now();
         let (terminal_control, terminal_response) = loop {
             // A failed request-scoped progress/log/terminal commit retires
             // this body even when response finalization had already claimed
@@ -15607,7 +16423,7 @@ async fn send_modern_sse_stream(
             if terminal_delivery.is_settled() {
                 return Err(());
             }
-            match pop_guarded_sse_body_event(&response, &terminal_delivery) {
+            match pop_async_guarded_sse_body_event(&response, &terminal_delivery).await {
                 Ok(Some(event)) => {
                     let terminal_control =
                         response.is_finished() && final_subscription_terminal_event(&event);
@@ -15632,7 +16448,7 @@ async fn send_modern_sse_stream(
                         ),
                     )
                     .await?;
-                    last_frame_write = cx.now();
+                    keepalive.event_written(&event, cx.now());
                     if terminal_control || terminal_response {
                         // The listener must still own this response while
                         // its terminating HTTP chunk is pending or partial.
@@ -15670,28 +16486,27 @@ async fn send_modern_sse_stream(
                         // used by the header, partial frames and HTTP trailer.
                         asupersync::runtime::yield_now().await;
                     } else {
-                        if ordinary_request
-                            && cx.now().duration_since(last_frame_write) >= 2_000_000_000
-                        {
-                            // A quiet handler still needs an output write to
-                            // observe a peer that has closed its response body.
-                            // One inert comment line every two idle seconds
-                            // detects that closure without treating a legal
-                            // request write-half EOF as cancellation. No blank
-                            // line is added: this consumes one caller keepalive
-                            // line and cannot create an MCP event or reset an
-                            // ordinary response's progress-based idle deadline.
-                            // Subscriptions retain their separate long-lived
-                            // activity and keepalive policies.
-                            write_native_http_response_parts(
+                        if let Some(chunk) = keepalive.due_chunk(cx.now()) {
+                            // Keep one pinned, bounded write. In particular,
+                            // shutdown cannot turn an idle comment into an
+                            // elected subscription terminal's drain prefix.
+                            if guard_http_sse_keepalive(
                                 cx,
                                 listener_shutdown,
-                                Some(&terminal_delivery),
-                                &mut writer,
-                                &[b"2\r\n:\n\r\n"],
+                                &request_cancellation,
+                                &terminal_delivery,
+                                write_native_http_response_parts(
+                                    cx,
+                                    listener_shutdown,
+                                    Some(&terminal_delivery),
+                                    &mut writer,
+                                    &[chunk],
+                                ),
                             )
-                            .await?;
-                            last_frame_write = cx.now();
+                            .await?
+                            {
+                                keepalive.last_write = cx.now();
+                            }
                         }
                         asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
                     }
@@ -17271,6 +18086,9 @@ pub struct Server {
     console: FastMcpConsole,
     /// Lifecycle hooks (wrapped in Option so they can be taken once).
     lifespan: Mutex<Option<LifespanHooks>>,
+    /// Consumed async hooks must not make concurrent or later serves appear
+    /// initialized. Keep this custody outside the public hook configuration.
+    async_lifespan_claimed: AtomicBool,
     /// Optional authentication provider.
     auth_provider: Option<Arc<dyn AuthProvider>>,
     /// Registered middleware.
@@ -17421,6 +18239,41 @@ impl Server {
         }
     }
 
+    /// Records grace expiry while retaining the service in its slot.
+    /// Native listeners transfer that slot to their nonquiescent outcome.
+    #[cfg(feature = "tasks")]
+    async fn settle_hosted_task_service_bounded(
+        hosted: &mut Option<tasks::HostedTaskService>,
+        cx: &Cx,
+    ) -> McpResult<()> {
+        let Some(service) = hosted.as_mut() else {
+            return Ok(());
+        };
+        let Some(result) = service.settle_bounded(cx).await else {
+            return Err(tasks::hosted_task_service_unsettled());
+        };
+        *hosted = None;
+        result
+    }
+
+    #[cfg(feature = "tasks")]
+    fn poll_hosted_task_service(
+        hosted: &mut Option<tasks::HostedTaskService>,
+        listener_error: &mut Option<McpError>,
+    ) -> bool {
+        let Some(service) = hosted.as_mut() else {
+            return true;
+        };
+        let Some(result) = service.poll_settlement() else {
+            return false;
+        };
+        *hosted = None;
+        if let Err(error) = result {
+            listener_error.get_or_insert(error);
+        }
+        true
+    }
+
     #[cfg(feature = "tasks")]
     fn settle_hosted_task_service_blocking(
         hosted: Option<tasks::HostedTaskService>,
@@ -17437,11 +18290,17 @@ impl Server {
     /// The server tags each delivered notification with that request's exact
     /// subscription ID. Request-scoped notifications such as progress and
     /// messages are rejected rather than being broadcast.
+    /// A valid trusted change also invalidates affected response-cache entries
+    /// before delivery, including when no listener accepts the notification.
     ///
-    /// Each listener retains at most 64 events and 256 KiB of encoded event
+    /// Each listener retains at most 64 events and 9 MiB of encoded event
     /// data, including its active callback. Concurrent and reentrant publishes
     /// queue in admission order behind that callback; their return count means
     /// queue admission. Overflow cancels and unregisters only that listener.
+    /// At most 64 events may join one uninterrupted drain, including an opening
+    /// acknowledgement's queued events. Continuous refill beyond that bound
+    /// cancels only that listener, even if its queue never fills. Once all its
+    /// callbacks and queued events finish, a new drain receives a fresh budget.
     /// The caller that starts a drain invokes callbacks synchronously, so an
     /// application callback must still bound its own work.
     ///
@@ -17570,7 +18429,7 @@ impl Server {
         notifications
             .validate_resource_subscriptions()
             .map_err(|error| McpError::invalid_params(error.to_string()))?;
-        request_ctx.ensure_live()?;
+        Self::enforce_request_context(request_ctx)?;
         let Some(uris) = notifications.resource_subscriptions.as_ref() else {
             return Ok(Vec::new());
         };
@@ -17584,7 +18443,7 @@ impl Server {
                 bindings.push(Arc::new(binding));
             }
         }
-        request_ctx.ensure_live()?;
+        Self::enforce_request_context(request_ctx)?;
         notifications.resource_subscriptions = Some(accepted);
         Ok(bindings)
     }
@@ -17742,7 +18601,7 @@ impl Server {
             capabilities,
             self.info.clone(),
             instructions,
-            DiscoveryCacheHints::private_ttl_ms(u64::from(DISCOVERY_CACHE_MAX_AGE_SECONDS) * 1_000),
+            DiscoveryCacheHints::private_ttl_ms(DISCOVERY_CACHE_TTL_MS),
         );
         let Some(mut implementation) = fastmcp_protocol::common_types::Implementation::try_new(
             self.info.name.clone(),
@@ -18058,9 +18917,12 @@ impl Server {
                 for middleware in self.middleware.iter() {
                     Self::enforce_request_context(context)?;
                     entered_middleware.push(middleware.as_ref());
-                    let decision =
-                        catch_extension_unwind(|| middleware.on_request(context, &notification))
-                            .map_err(|_| extension_panic_error("middleware_on_request"))??;
+                    let decision = middleware::asynchronous::request(
+                        middleware.as_ref(),
+                        context,
+                        &notification,
+                    )
+                    .await?;
                     if !matches!(decision, MiddlewareDecision::Continue) {
                         return Err(McpError::invalid_request(
                             "Notification middleware cannot acknowledge incomplete work",
@@ -18121,10 +18983,14 @@ impl Server {
                     &notification,
                     serde_json::Value::Null,
                     true,
+                    None,
                 )
+                .await
                 .map(|_| ()),
             Err(error) => {
-                Err(self.apply_middleware_error(&entered_middleware, context, &notification, error))
+                Err(self
+                    .apply_middleware_error(&entered_middleware, context, &notification, error)
+                    .await)
             }
         };
         result?;
@@ -18263,7 +19129,7 @@ impl Server {
         // itself. Its request lease and cancellation remain shared with dispatch.
         let frame_context = context.clone();
         context.with_request_extension_notification_sender(Arc::new(move |mut parameters| {
-            frame_context.ensure_live()?;
+            Self::enforce_request_context(&frame_context)?;
             if cancellation.is_cancel_requested() || cancellation.is_finalizing() {
                 return Err(McpError::request_cancelled());
             }
@@ -18328,13 +19194,13 @@ impl Server {
             // Serialization and schema validation can run application code.
             // Recheck immediately before entering the transport's bounded,
             // request-owned output gate. That gate performs the final race check.
-            frame_context.ensure_live()?;
+            Self::enforce_request_context(&frame_context)?;
             if cancellation.is_cancel_requested() || cancellation.is_finalizing() {
                 return Err(McpError::request_cancelled());
             }
             catch_extension_unwind(|| sender(notification))
                 .map_err(|_| extension_panic_error("request_extension_notification_sender"))?;
-            frame_context.ensure_live()?;
+            Self::enforce_request_context(&frame_context)?;
             Ok(())
         }))
     }
@@ -18455,13 +19321,21 @@ impl Server {
                 "Extension request is not admitted",
             ));
         }
-        self.invoke_negotiated_extension_async(request_ctx, &current, extension_id, request, None)
-            .await
-            .and_then(|response| {
-                response.result.ok_or_else(|| {
-                    McpError::internal_error("extension handler omitted its response result")
-                })
+        let receipt = extensions::TaskControlReceipt::default();
+        self.invoke_negotiated_extension_async(
+            request_ctx,
+            &current,
+            extension_id,
+            request,
+            None,
+            &receipt,
+        )
+        .await
+        .and_then(|response| {
+            response.result.ok_or_else(|| {
+                McpError::internal_error("extension handler omitted its response result")
             })
+        })
     }
 
     fn validate_extension_request_binding(
@@ -18502,6 +19376,7 @@ impl Server {
         extension_id: &ExtensionId,
         request: &JsonRpcRequest,
         handler_admission: Option<FinalHandlerAdmission>,
+        receipt: &extensions::TaskControlReceipt,
     ) -> McpResult<JsonRpcResponse> {
         let mut request = request.clone();
         remove_modern_protocol_metadata(&mut request);
@@ -18518,6 +19393,7 @@ impl Server {
                 extension_id,
                 &request,
                 handler_admission,
+                receipt,
             )
             .await
             .map_err(|error| match error {
@@ -18542,12 +19418,14 @@ impl Server {
     ) -> McpResult<serde_json::Value> {
         require_exact_modern_extension_metadata(request)?;
         let admission = self.admit_extension_request(request_ctx, request)?;
+        let receipt = extensions::TaskControlReceipt::default();
         self.dispatch_admitted_extension_fallback_async(
             request_ctx,
             request,
             admission.as_ref(),
             retained_response,
             None,
+            &receipt,
         )
         .await
     }
@@ -18559,6 +19437,7 @@ impl Server {
         admission: Option<&ServerExtensionRequestAdmission>,
         retained_response: &mut Option<JsonRpcResponse>,
         handler_admission: Option<FinalHandlerAdmission>,
+        receipt: &extensions::TaskControlReceipt,
     ) -> McpResult<serde_json::Value> {
         require_exact_modern_extension_metadata(request)?;
         request_ctx.ensure_live()?;
@@ -18570,6 +19449,7 @@ impl Server {
                 &admission.extension_id,
                 request,
                 handler_admission,
+                receipt,
             )
             .await?;
         let value = response.result.clone().ok_or_else(|| {
@@ -18605,7 +19485,7 @@ impl Server {
         )
     }
 
-    fn maybe_dispatch_extension_fallback(
+    async fn maybe_dispatch_extension_fallback(
         &self,
         request_ctx: &McpContext,
         request: &JsonRpcRequest,
@@ -18618,12 +19498,19 @@ impl Server {
                     && modern_protocol_version(request) == Some(MODERN_PROTOCOL_VERSION) =>
             {
                 match admission {
-                    Some(admission) => self.invoke_negotiated_extension(
-                        request_ctx,
-                        &admission.negotiated,
-                        &admission.extension_id,
-                        request,
-                    ),
+                    Some(admission) => {
+                        let receipt = extensions::TaskControlReceipt::default();
+                        let mut retained_response = None;
+                        self.dispatch_admitted_extension_fallback_async(
+                            request_ctx,
+                            request,
+                            Some(admission),
+                            &mut retained_response,
+                            None,
+                            &receipt,
+                        )
+                        .await
+                    }
                     None => Err(error),
                 }
             }
@@ -18955,30 +19842,31 @@ impl Server {
 
         let mut entered_middleware: Vec<&dyn crate::Middleware> = Vec::new();
         let mut retained_extension_response = None;
+        let task_control_receipt = extensions::TaskControlReceipt::default();
         let mut extension_admission = None;
         let result: McpResult<serde_json::Value> = async {
             extension_admission = self.admit_extension_request(&request_ctx, &admission_request)?;
             for middleware in self.middleware.iter() {
                 Self::enforce_request_context(&request_ctx)?;
                 entered_middleware.push(middleware.as_ref());
-                match catch_extension_unwind(|| middleware.on_request(&request_ctx, &request)) {
-                    Ok(Ok(MiddlewareDecision::Continue)) => {}
-                    Ok(Ok(MiddlewareDecision::Respond(value))) => {
-                        if final_core_request.is_some()
-                            && !middleware_may_complete_final_core_from_cache(
-                                &request_ctx,
-                                middleware.as_ref(),
-                                &value,
-                            )
-                        {
-                            return Err(McpError::internal_error(
-                                "middleware cannot short-circuit a final core response",
-                            ));
-                        }
-                        return Ok(value);
+                match middleware::asynchronous::request(
+                    middleware.as_ref(),
+                    &request_ctx,
+                    &request,
+                )
+                .await
+                {
+                    Ok(MiddlewareDecision::Continue) => {}
+                    Ok(MiddlewareDecision::Respond(value)) => {
+                        return admit_middleware_reply(
+                            &self.router,
+                            &request_ctx,
+                            middleware.as_ref(),
+                            final_core_request.as_ref(),
+                            value,
+                        );
                     }
-                    Ok(Err(error)) => return Err(error),
-                    Err(_payload) => return Err(extension_panic_error("middleware_on_request")),
+                    Err(error) => return Err(error),
                 }
             }
             if request.method == SERVER_DISCOVER_METHOD {
@@ -18998,7 +19886,7 @@ impl Server {
                     inbound.mrtr_continuation_cancellation().unwrap_or_default();
                 match self
                     .router
-                    .dispatch_stateless_with_continuation_cancellation_and_raw_params(
+                    .dispatch_stateless_with_task_receipt(
                         &request_ctx,
                         &admission_request,
                         retained_raw_params(
@@ -19007,6 +19895,7 @@ impl Server {
                             admission_request.params.as_ref(),
                         ),
                         &continuation_cancellation,
+                        &task_control_receipt,
                     )
                     .await
                 {
@@ -19017,6 +19906,7 @@ impl Server {
                             extension_admission.as_ref(),
                             &mut retained_extension_response,
                             None,
+                            &task_control_receipt,
                         )
                         .await
                     }
@@ -19026,7 +19916,7 @@ impl Server {
         }
         .await;
         let result = match result {
-            Ok(value) => {
+            Ok(value) => async {
                 let metadata_seal = if entered_middleware.is_empty() {
                     // No response callback can change protected metadata.
                     // Keep typed validation and liveness below, without
@@ -19039,51 +19929,47 @@ impl Server {
                         &value,
                     )
                 };
-                metadata_seal
-                    .and_then(|metadata_seal| {
-                        self.apply_middleware_response(
-                            &entered_middleware,
-                            &request_ctx,
-                            &request,
-                            value,
-                        )
-                        .and_then(|value| {
-                            validate_final_core_middleware_response(
-                                final_core_request.as_ref(),
-                                &request,
-                                value,
-                            )
-                        })
-                        .and_then(|value| {
-                            validate_final_core_middleware_metadata_seal(
-                                metadata_seal.as_ref(),
-                                final_core_request.as_ref(),
-                                &request,
-                                &value,
-                            )?;
-                            self.validate_extension_middleware_response(
-                                extension_admission.as_ref(),
-                                &admission_request,
-                                &value,
-                                retained_extension_response.as_ref(),
-                            )?;
-                            Ok(value)
-                        })
-                    })
-                    .map_err(|error| {
-                        self.apply_middleware_error(
-                            &entered_middleware,
-                            &request_ctx,
-                            &request,
-                            error,
-                        )
-                    })
+                let metadata_seal = metadata_seal?;
+                let value = self
+                    .apply_middleware_response_with_liveness(
+                        &entered_middleware,
+                        &request_ctx,
+                        &request,
+                        value,
+                        true,
+                        final_core_request.as_ref(),
+                    )
+                    .await?;
+                let value = validate_final_core_middleware_response(
+                    final_core_request.as_ref(),
+                    &request,
+                    value,
+                )?;
+                validate_final_core_middleware_metadata_seal(
+                    metadata_seal.as_ref(),
+                    final_core_request.as_ref(),
+                    &request,
+                    &value,
+                )?;
+                self.validate_extension_middleware_response(
+                    extension_admission.as_ref(),
+                    &admission_request,
+                    &value,
+                    retained_extension_response.as_ref(),
+                )?;
+                Ok(value)
             }
-            Err(error) => {
-                Err(self.apply_middleware_error(&entered_middleware, &request_ctx, &request, error))
-            }
+            .await,
+            Err(error) => Err(error),
         };
-        let result = Self::request_context_error(&request_ctx).map_or(result, Err);
+        let result = match result {
+            Ok(value) => Ok(value),
+            Err(error) => Err(self
+                .apply_middleware_error(&entered_middleware, &request_ctx, &request, error)
+                .await),
+        };
+        let result = task_control_receipt
+            .resolve_liveness(result, Self::request_context_error(&request_ctx));
 
         let succeeded = result.is_ok();
         if let Some(stats) = &self.stats {
@@ -19126,7 +20012,9 @@ impl Server {
                 }
             }
             Err(error) => {
-                let masked = mask_peer_error(error, self.mask_error_details);
+                let masked = task_control_receipt
+                    .fixed_uncertainty_error()
+                    .unwrap_or_else(|| mask_peer_error(error, self.mask_error_details));
                 JsonRpcResponse::error(
                     Some(response_id),
                     JsonRpcError {
@@ -19151,6 +20039,7 @@ impl Server {
         terminal_delivery: Option<Arc<FinalSubscriptionTerminalDelivery>>,
         notification_sender: NotificationSender,
         handler_admission: Option<FinalHandlerAdmission>,
+        task_control_receipt: extensions::TaskControlReceipt,
     ) -> Option<JsonRpcResponse> {
         // The value the raw sidecar was admitted with, before authentication
         // may strip credentials from this request.
@@ -19325,8 +20214,10 @@ impl Server {
                         // cancellation from winning, but an ordinary peer or
                         // body-drop cancellation must suppress every queued
                         // progress frame at the callback boundary.
+                        // Queue admission cannot extend the retained
+                        // authentication verdict through a later flush.
                         if !frame_cancellation.is_cancel_requested()
-                            && frame_context.ensure_live().is_ok()
+                            && Self::request_context_error(&frame_context).is_none()
                         {
                             sender(notification);
                         }
@@ -19364,27 +20255,22 @@ impl Server {
                 break;
             }
             entered_middleware.push(middleware.as_ref());
-            let decision = catch_extension_unwind(|| middleware.on_request(&request_ctx, &request))
-                .map_err(|_payload| extension_panic_error("middleware_on_request"))
-                .and_then(|result| result);
+            let decision = middleware::asynchronous::request(
+                middleware.as_ref(),
+                &request_ctx,
+                &request,
+            )
+            .await;
             match decision {
                 Ok(MiddlewareDecision::Continue) => {}
                 Ok(MiddlewareDecision::Respond(value)) => {
-                    middleware_result = Some(
-                        if final_core_request.is_some()
-                            && !middleware_may_complete_final_core_from_cache(
-                                &request_ctx,
-                                middleware.as_ref(),
-                                &value,
-                            )
-                        {
-                            Err(McpError::internal_error(
-                                "middleware cannot short-circuit a final core response",
-                            ))
-                        } else {
-                            Ok(value)
-                        },
-                    );
+                    middleware_result = Some(admit_middleware_reply(
+                        &self.router,
+                        &request_ctx,
+                        middleware.as_ref(),
+                        final_core_request.as_ref(),
+                        value,
+                    ));
                     break;
                 }
                 Err(error) => {
@@ -19411,6 +20297,8 @@ impl Server {
         // Bound the dispatch state and its Send proof before the progress
         // timer and transport futures wrap it. The same owner still polls
         // and drops the request; no extra task or cancellation scope is added.
+        // The outer response writer retains this invocation's private Task
+        // receipt through its own final cancellation fence.
         let mut retained_extension_response = None;
         let dispatch: std::pin::Pin<
             Box<dyn Future<Output = McpResult<Option<serde_json::Value>>> + Send + '_>,
@@ -19444,7 +20332,7 @@ impl Server {
                     .await
                     .map(|()| None),
                 None => match Arc::clone(&self.router)
-                    .dispatch_stateless_owned_with_handler_admission(
+                    .dispatch_stateless_owned_with_task_receipt(
                         request_ctx.clone(),
                         request.clone(),
                         retained_raw_params(
@@ -19455,6 +20343,7 @@ impl Server {
                         .map(Arc::<str>::from),
                         inbound.mrtr_continuation_cancellation().unwrap_or_default(),
                         handler_admission.clone(),
+                        task_control_receipt.clone(),
                     )
                     .await
                 {
@@ -19465,6 +20354,7 @@ impl Server {
                             extension_admission.as_ref(),
                             &mut retained_extension_response,
                             handler_admission,
+                            &task_control_receipt,
                         )
                         .await
                     }
@@ -19508,7 +20398,7 @@ impl Server {
                 final_subscription_completion_result(value, request.id.as_ref())
             });
         let result = match result {
-            Ok(value) => {
+            Ok(value) => async {
                 let metadata_seal = if entered_middleware.is_empty() {
                     // No response callback can change protected metadata.
                     // Keep typed validation and liveness below, without
@@ -19521,50 +20411,44 @@ impl Server {
                         &value,
                     )
                 };
-                metadata_seal
-                    .and_then(|metadata_seal| {
-                        self.apply_middleware_response_with_liveness(
-                            &entered_middleware,
-                            &request_ctx,
-                            &request,
-                            value,
-                            !raw_graceful_completion,
-                        )
-                        .and_then(|value| {
-                            validate_final_core_middleware_response(
-                                final_core_request.as_ref(),
-                                &request,
-                                value,
-                            )
-                        })
-                        .and_then(|value| {
-                            validate_final_core_middleware_metadata_seal(
-                                metadata_seal.as_ref(),
-                                final_core_request.as_ref(),
-                                &request,
-                                &value,
-                            )?;
-                            self.validate_extension_middleware_response(
-                                extension_admission.as_ref(),
-                                &request,
-                                &value,
-                                retained_extension_response.as_ref(),
-                            )?;
-                            Ok(value)
-                        })
-                    })
-                    .map_err(|error| {
-                        self.apply_middleware_error(
-                            &entered_middleware,
-                            &request_ctx,
-                            &request,
-                            error,
-                        )
-                    })
+                let metadata_seal = metadata_seal?;
+                let value = self
+                    .apply_middleware_response_with_liveness(
+                        &entered_middleware,
+                        &request_ctx,
+                        &request,
+                        value,
+                        !raw_graceful_completion,
+                        final_core_request.as_ref(),
+                    )
+                    .await?;
+                let value = validate_final_core_middleware_response(
+                    final_core_request.as_ref(),
+                    &request,
+                    value,
+                )?;
+                validate_final_core_middleware_metadata_seal(
+                    metadata_seal.as_ref(),
+                    final_core_request.as_ref(),
+                    &request,
+                    &value,
+                )?;
+                self.validate_extension_middleware_response(
+                    extension_admission.as_ref(),
+                    &request,
+                    &value,
+                    retained_extension_response.as_ref(),
+                )?;
+                Ok(value)
             }
-            Err(error) => {
-                Err(self.apply_middleware_error(&entered_middleware, &request_ctx, &request, error))
-            }
+            .await,
+            Err(error) => Err(error),
+        };
+        let result = match result {
+            Ok(value) => Ok(value),
+            Err(error) => Err(self
+                .apply_middleware_error(&entered_middleware, &request_ctx, &request, error)
+                .await),
         };
         let graceful_subscription_completion = request.method == SUBSCRIPTIONS_LISTEN
             && result.as_ref().is_ok_and(|value| {
@@ -19585,14 +20469,15 @@ impl Server {
         let upstream_task_state_unknown = result
             .as_ref()
             .is_err_and(is_upstream_proxy_task_state_unknown_error);
-        let result = if graceful_subscription_completion
+        let interruption = if graceful_subscription_completion
             || graceful_subscription_canonical_substitution
             || upstream_task_state_unknown
         {
-            result
+            None
         } else {
-            Self::request_context_error(&request_ctx).map_or(result, Err)
+            Self::request_context_error(&request_ctx)
         };
+        let result = task_control_receipt.resolve_liveness(result, interruption);
         // Elect terminal ownership before final progress, logging, or a
         // response writer can run. A cancellation result, or cancellation
         // already elected by response-body drop, suppresses every trailing
@@ -19612,7 +20497,7 @@ impl Server {
         if let Some(stats) = &self.stats {
             stats.record_request(&method, started_at.elapsed(), result.is_ok());
         }
-        if finalization_won {
+        if finalization_won && Self::request_context_error(&request_ctx).is_none() {
             self.maybe_emit_final_log_notification(&request, &notification_sender, result.is_ok());
         }
         if is_notification {
@@ -19644,7 +20529,9 @@ impl Server {
                 }
             }
             Err(error) => {
-                let masked = mask_peer_error(error, self.mask_error_details);
+                let masked = task_control_receipt
+                    .fixed_uncertainty_error()
+                    .unwrap_or_else(|| mask_peer_error(error, self.mask_error_details));
                 JsonRpcResponse::error(
                     Some(response_id),
                     JsonRpcError {
@@ -19757,15 +20644,25 @@ impl Server {
                 .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?
                 .unwrap_or_default()
             {
-                let metadata = runtime.admit_task_for_request(
+                let metadata = runtime.admit_task_for_request_async(
                     request_ctx,
                     &task_id,
                     TaskAccessAction::Listen,
-                )?;
+                ).await?;
                 admitted_tasks.insert(task_id, metadata);
             }
             let admitted_tasks = Arc::new(admitted_tasks);
             task_access_revalidation = Some((runtime.clone(), Arc::clone(&admitted_tasks)));
+            if terminal_delivery
+                .as_ref()
+                .is_some_and(|delivery| delivery.asynchronous_task_reads)
+            {
+                // Native transports already own a bounded outbox. Enqueue
+                // without performing storage I/O inside the producer callback;
+                // the owning writer admits the payload and current authority
+                // asynchronously immediately before its actual write.
+                notification_sender
+            } else {
             let runtime = runtime.clone();
             let task_context = request_ctx.clone();
             let task_cancellation = request_cancellation.clone();
@@ -19794,6 +20691,7 @@ impl Server {
                 notification_sender(notification);
             });
             guarded
+            }
         } else {
             notification_sender
         };
@@ -19901,6 +20799,18 @@ impl Server {
             catalog_relay_listener = Some(listener);
         }
 
+        #[cfg(all(feature = "proxy", feature = "websocket"))]
+        if let Some(delivery) = terminal_delivery.as_ref()
+            && catalog_relay_listener
+                .as_ref()
+                .is_some_and(|listener| listener.native_cleanup().is_some())
+        {
+            // The receipt is constructed only by the native adapter and
+            // propagated by its retaining wrappers. An arbitrary backend
+            // cannot turn cancellation into permission for extra polling.
+            delivery.native_proxy_cleanup.store(true, Ordering::Release);
+        }
+
         #[cfg(all(feature = "proxy", feature = "tasks"))]
         let mut mixed_relay_listener = match (catalog_relay_listener.take(), relay_listener.take())
         {
@@ -19945,11 +20855,10 @@ impl Server {
                     "Task subscriptions require the caller's timer driver",
                 ));
             }
-            if !admitted
-                .values()
-                .all(|metadata| runtime.task_access_is_current(request_ctx, metadata))
-            {
-                return Err(McpError::invalid_params("Task not found"));
+            for metadata in admitted.values() {
+                if !runtime.task_access_is_current_async(request_ctx, metadata).await {
+                    return Err(McpError::invalid_params("Task not found"));
+                }
             }
         }
         let lease = self.final_subscriptions.open_with_resource_bindings(
@@ -19974,298 +20883,327 @@ impl Server {
             }),
         )?;
 
-        #[cfg(feature = "tasks")]
-        let mut task_access_check_at = request_ctx.cx().now();
-
-        while !self.final_subscriptions.is_terminating() {
+        // Every routine exit must release native proxy I/O only after its
+        // already selected, bounded control write finishes. A multiplexed
+        // listener can retain that write while a sibling event is published,
+        // so cleanup cannot live solely inside its next-event wait.
+        let outcome = async {
             #[cfg(feature = "tasks")]
-            if request_ctx.cx().now() >= task_access_check_at {
-                task_access_check_at = request_ctx.cx().now().saturating_add_nanos(1_000_000_000);
-                if let Some((runtime, admitted)) = task_access_revalidation.as_ref()
-                    && !admitted
-                        .values()
-                        .all(|metadata| runtime.task_access_is_current(request_ctx, metadata))
-                {
-                    request_cancellation.cancel();
+            let mut task_access_check_at = request_ctx.cx().now();
+
+            while !self.final_subscriptions.is_terminating() {
+                #[cfg(feature = "tasks")]
+                if request_ctx.cx().now() >= task_access_check_at {
+                    task_access_check_at =
+                        request_ctx.cx().now().saturating_add_nanos(1_000_000_000);
+                    if let Some((runtime, admitted)) = task_access_revalidation.as_ref() {
+                        for metadata in admitted.values() {
+                            if !runtime
+                                .task_access_is_current_async(request_ctx, metadata)
+                                .await
+                            {
+                                request_cancellation.cancel();
+                                break;
+                            }
+                        }
+                    }
                 }
-            }
-            if request_cancellation.is_cancel_requested() {
-                if lease.server_termination_completed(request_ctx.cx()).await {
-                    return Ok(());
+                if request_cancellation.is_cancel_requested() {
+                    if lease.server_termination_completed(request_ctx.cx()).await {
+                        return Ok(());
+                    }
+                    if let Some(delivery) = &terminal_delivery {
+                        delivery.mark_failed();
+                    }
+                    return Err(McpError::request_cancelled());
                 }
-                if let Some(delivery) = &terminal_delivery {
-                    delivery.mark_failed();
-                }
-                return Err(McpError::request_cancelled());
-            }
-            if request_ctx.ensure_live().is_err() {
-                // Listener cancellation can become visible before its owning
-                // serve loop collects terminal receipts. Keep this exact
-                // lease registered until that election; otherwise Drop could
-                // remove the only authority for its required control. An
-                // embedding without a lifecycle owner still has a bound.
-                let deadline = Instant::now() + HTTP_TERMINAL_DRAIN_TIMEOUT;
-                while !self.final_subscriptions.is_terminating()
-                    && !request_cancellation.is_cancel_requested()
-                {
-                    if Instant::now() >= deadline
-                        || request_ctx
-                            .budget()
-                            .deadline
-                            .is_some_and(|deadline| request_ctx.cx().now() >= deadline)
+                if request_ctx.ensure_live().is_err() {
+                    // Listener cancellation can become visible before its owning
+                    // serve loop collects terminal receipts. Keep this exact
+                    // lease registered until that election; otherwise Drop could
+                    // remove the only authority for its required control. An
+                    // embedding without a lifecycle owner still has a bound.
+                    let deadline = Instant::now() + HTTP_TERMINAL_DRAIN_TIMEOUT;
+                    while !self.final_subscriptions.is_terminating()
+                        && !request_cancellation.is_cancel_requested()
                     {
+                        if Instant::now() >= deadline
+                            || request_ctx
+                                .budget()
+                                .deadline
+                                .is_some_and(|deadline| request_ctx.cx().now() >= deadline)
+                        {
+                            if let Some(delivery) = &terminal_delivery {
+                                delivery.mark_failed();
+                            }
+                            request_cancellation.cancel();
+                            return Err(McpError::request_cancelled());
+                        }
+                        asupersync::runtime::yield_now().await;
+                    }
+                    break;
+                }
+                #[cfg(all(feature = "proxy", feature = "tasks"))]
+                if let Some(listener) = mixed_relay_listener.as_mut() {
+                    let operation = listener.next_event(request_ctx.cx(), &request_cancellation);
+                    let event = if let Some((runtime, admitted)) = task_access_revalidation.as_ref()
+                    {
+                        runtime
+                            .guard_task_subscription_operation(
+                                request_ctx.cx(),
+                                request_ctx,
+                                admitted,
+                                &request_cancellation,
+                                operation,
+                            )
+                            .await
+                    } else {
+                        operation.await
+                    };
+                    match event {
+                        Ok(proxy::ProxyMixedSubscriptionEvent::Catalog(notification)) => {
+                            if lease.publish(notification).is_err() {
+                                return lease
+                                    .terminate(request_ctx.cx(), &request_cancellation)
+                                    .await;
+                            }
+                            continue;
+                        }
+                        Ok(proxy::ProxyMixedSubscriptionEvent::Task(notification)) => {
+                            if lease.publish_task(notification).is_err() {
+                                return lease
+                                    .terminate(request_ctx.cx(), &request_cancellation)
+                                    .await;
+                            }
+                            continue;
+                        }
+                        Ok(proxy::ProxyMixedSubscriptionEvent::Terminal) => {
+                            return lease
+                                .terminate(request_ctx.cx(), &request_cancellation)
+                                .await;
+                        }
+                        Err(_) if request_ctx.ensure_live().is_err() => continue,
+                        Err(_) => {
+                            return lease
+                                .terminate(request_ctx.cx(), &request_cancellation)
+                                .await;
+                        }
+                    }
+                }
+                #[cfg(all(feature = "proxy", feature = "tasks"))]
+                if let Some(listener) = relay_listener.as_mut() {
+                    let operation = listener.next_async(request_ctx.cx(), &request_cancellation);
+                    let event = if let Some((runtime, admitted)) = task_access_revalidation.as_ref()
+                    {
+                        runtime
+                            .guard_task_subscription_operation(
+                                request_ctx.cx(),
+                                request_ctx,
+                                admitted,
+                                &request_cancellation,
+                                operation,
+                            )
+                            .await
+                    } else {
+                        operation.await
+                    };
+                    match event {
+                        Ok(ProxyFinalTaskListenerEvent::Notification(notification)) => {
+                            if lease.publish_task(notification).is_err() {
+                                return lease
+                                    .terminate(request_ctx.cx(), &request_cancellation)
+                                    .await;
+                            }
+                            continue;
+                        }
+                        Ok(ProxyFinalTaskListenerEvent::Terminal) => {
+                            return lease
+                                .terminate(request_ctx.cx(), &request_cancellation)
+                                .await;
+                        }
+                        Ok(ProxyFinalTaskListenerEvent::Acknowledged(_)) => {
+                            return lease
+                                .terminate(request_ctx.cx(), &request_cancellation)
+                                .await;
+                        }
+                        Err(_) if request_ctx.ensure_live().is_err() => continue,
+                        Err(_) => {
+                            return lease
+                                .terminate(request_ctx.cx(), &request_cancellation)
+                                .await;
+                        }
+                    }
+                }
+                #[cfg(feature = "proxy")]
+                if let Some(listener) = catalog_relay_listener.as_mut() {
+                    let operation = listener.next_async(request_ctx.cx(), &request_cancellation);
+                    #[cfg(feature = "tasks")]
+                    let event = if let Some((runtime, admitted)) = task_access_revalidation.as_ref()
+                    {
+                        runtime
+                            .guard_task_subscription_operation(
+                                request_ctx.cx(),
+                                request_ctx,
+                                admitted,
+                                &request_cancellation,
+                                operation,
+                            )
+                            .await
+                    } else {
+                        operation.await
+                    };
+                    #[cfg(not(feature = "tasks"))]
+                    let event = operation.await;
+                    match event {
+                        Ok(ProxyCatalogListenerEvent::Notification(notification)) => {
+                            // This upstream request belongs to one downstream
+                            // lease. Publishing globally duplicates overlapping
+                            // listeners and crosses their authorization boundary.
+                            if lease.publish(notification).is_err() {
+                                return lease
+                                    .terminate(request_ctx.cx(), &request_cancellation)
+                                    .await;
+                            }
+                            continue;
+                        }
+                        Ok(ProxyCatalogListenerEvent::Terminal) => {
+                            return lease
+                                .terminate(request_ctx.cx(), &request_cancellation)
+                                .await;
+                        }
+                        Ok(ProxyCatalogListenerEvent::Acknowledged(_)) => {
+                            return lease
+                                .terminate(request_ctx.cx(), &request_cancellation)
+                                .await;
+                        }
+                        Err(_) if request_ctx.ensure_live().is_err() => continue,
+                        Err(_) => {
+                            return lease
+                                .terminate(request_ctx.cx(), &request_cancellation)
+                                .await;
+                        }
+                    }
+                }
+                if request_cancellation.is_cancel_requested() {
+                    // A server-side election cancels this request as its wake;
+                    // the already committed control owns its only wire terminal.
+                    if lease.server_termination_completed(request_ctx.cx()).await {
+                        return Ok(());
+                    }
+                    if let Some(delivery) = &terminal_delivery {
+                        delivery.mark_failed();
+                    }
+                    return Err(McpError::request_cancelled());
+                }
+                if request_ctx.ensure_live().is_err() {
+                    continue;
+                }
+                // The registry is intentionally transport-neutral. Polling uses
+                // the caller-owned clock and never creates a detached wake task;
+                // a request cancellation wakes its transport-owned dispatch task.
+                // Race the poll against `cancelled()` so two live HTTP listens
+                // wake as soon as `terminate_with_receipt` elects cancellation,
+                // instead of remaining parked on a cancelled-Cx timer.
+                if request_ctx.ensure_live().is_err() {
+                    asupersync::runtime::yield_now().await;
+                } else {
+                    let next_poll = request_ctx.cx().now().saturating_add_nanos(1_000_000);
+                    let wake_at = request_ctx
+                        .budget()
+                        .deadline
+                        .map_or(next_poll, |deadline| deadline.min(next_poll));
+                    let mut sleep = std::pin::pin!(asupersync::time::sleep_until(wake_at));
+                    let cancellation = request_cancellation.clone();
+                    let mut cancelled = std::pin::pin!(async move {
+                        cancellation.cancelled().await;
+                    });
+                    let time_authorized = std::future::poll_fn(|task_cx| {
+                        if self.final_subscriptions.is_terminating()
+                            || request_cancellation.is_cancel_requested()
+                        {
+                            return std::task::Poll::Ready(true);
+                        }
+                        if cancelled.as_mut().poll(task_cx).is_ready() {
+                            return std::task::Poll::Ready(true);
+                        }
+                        // Observe request liveness on every poll, including a
+                        // shared ceiling tightened after this timer was armed.
+                        if request_ctx.ensure_live().is_err() {
+                            return std::task::Poll::Ready(true);
+                        }
+                        // Sleep discovers its timer through the ambient Cx. The
+                        // deadline above belongs to this request, which may be
+                        // polled by an embedding with no ambient context or a
+                        // different clock. Check the host's time ceiling before
+                        // replacing it: set_current preserves the held Cx's mask,
+                        // not restrictions on the ambient context it replaces.
+                        // Sleep's driverless fallback must not supply denied time
+                        // authority. Recheck on every poll because the host may
+                        // resume a suspended listen in a narrower scope.
+                        if !request_ctx.cx().capabilities().time
+                            || Cx::current().is_some_and(|host| !host.capabilities().time)
+                        {
+                            return std::task::Poll::Ready(false);
+                        }
+                        // No application callback runs under this binding; the
+                        // prior ambient context is restored before yielding.
+                        let _current = Cx::set_current(Some(request_ctx.cx().clone()));
+                        // A still-future tightened ceiling must also move the
+                        // wake earlier. Never extend the already registered wait.
+                        if let Some(deadline) = request_ctx.budget().deadline
+                            && deadline < sleep.deadline()
+                        {
+                            sleep.as_mut().get_mut().reset(deadline);
+                        }
+                        if sleep.as_mut().poll(task_cx).is_ready() {
+                            return std::task::Poll::Ready(true);
+                        }
+                        std::task::Poll::Pending
+                    })
+                    .await;
+                    if !time_authorized {
                         if let Some(delivery) = &terminal_delivery {
                             delivery.mark_failed();
                         }
                         request_cancellation.cancel();
                         return Err(McpError::request_cancelled());
                     }
-                    asupersync::runtime::yield_now().await;
-                }
-                break;
-            }
-            #[cfg(all(feature = "proxy", feature = "tasks"))]
-            if let Some(listener) = mixed_relay_listener.as_mut() {
-                let operation = listener.next_event(request_ctx.cx(), &request_cancellation);
-                let event = if let Some((runtime, admitted)) = task_access_revalidation.as_ref() {
-                    runtime
-                        .guard_task_subscription_operation(
-                            request_ctx.cx(),
-                            request_ctx,
-                            admitted,
-                            &request_cancellation,
-                            operation,
-                        )
-                        .await
-                } else {
-                    operation.await
-                };
-                match event {
-                    Ok(proxy::ProxyMixedSubscriptionEvent::Catalog(notification)) => {
-                        if lease.publish(notification).is_err() {
-                            return lease
-                                .terminate(request_ctx.cx(), &request_cancellation)
-                                .await;
-                        }
-                        continue;
-                    }
-                    Ok(proxy::ProxyMixedSubscriptionEvent::Task(notification)) => {
-                        if lease.publish_task(notification).is_err() {
-                            return lease
-                                .terminate(request_ctx.cx(), &request_cancellation)
-                                .await;
-                        }
-                        continue;
-                    }
-                    Ok(proxy::ProxyMixedSubscriptionEvent::Terminal) => {
-                        return lease
-                            .terminate(request_ctx.cx(), &request_cancellation)
-                            .await;
-                    }
-                    Err(_) if request_ctx.ensure_live().is_err() => continue,
-                    Err(_) => {
-                        return lease
-                            .terminate(request_ctx.cx(), &request_cancellation)
-                            .await;
-                    }
                 }
             }
-            #[cfg(all(feature = "proxy", feature = "tasks"))]
-            if let Some(listener) = relay_listener.as_mut() {
-                let operation = listener.next_async(request_ctx.cx(), &request_cancellation);
-                let event = if let Some((runtime, admitted)) = task_access_revalidation.as_ref() {
-                    runtime
-                        .guard_task_subscription_operation(
-                            request_ctx.cx(),
-                            request_ctx,
-                            admitted,
-                            &request_cancellation,
-                            operation,
-                        )
-                        .await
-                } else {
-                    operation.await
-                };
-                match event {
-                    Ok(ProxyFinalTaskListenerEvent::Notification(notification)) => {
-                        if lease.publish_task(notification).is_err() {
-                            return lease
-                                .terminate(request_ctx.cx(), &request_cancellation)
-                                .await;
-                        }
-                        continue;
-                    }
-                    Ok(ProxyFinalTaskListenerEvent::Terminal) => {
-                        return lease
-                            .terminate(request_ctx.cx(), &request_cancellation)
-                            .await;
-                    }
-                    Ok(ProxyFinalTaskListenerEvent::Acknowledged(_)) => {
-                        return lease
-                            .terminate(request_ctx.cx(), &request_cancellation)
-                            .await;
-                    }
-                    Err(_) if request_ctx.ensure_live().is_err() => continue,
-                    Err(_) => {
-                        return lease
-                            .terminate(request_ctx.cx(), &request_cancellation)
-                            .await;
-                    }
-                }
-            }
-            #[cfg(feature = "proxy")]
-            if let Some(listener) = catalog_relay_listener.as_mut() {
-                let operation = listener.next_async(request_ctx.cx(), &request_cancellation);
-                #[cfg(feature = "tasks")]
-                let event = if let Some((runtime, admitted)) = task_access_revalidation.as_ref() {
-                    runtime
-                        .guard_task_subscription_operation(
-                            request_ctx.cx(),
-                            request_ctx,
-                            admitted,
-                            &request_cancellation,
-                            operation,
-                        )
-                        .await
-                } else {
-                    operation.await
-                };
-                #[cfg(not(feature = "tasks"))]
-                let event = operation.await;
-                match event {
-                    Ok(ProxyCatalogListenerEvent::Notification(notification)) => {
-                        // This upstream request belongs to one downstream
-                        // lease. Publishing globally duplicates overlapping
-                        // listeners and crosses their authorization boundary.
-                        if lease.publish(notification).is_err() {
-                            return lease
-                                .terminate(request_ctx.cx(), &request_cancellation)
-                                .await;
-                        }
-                        continue;
-                    }
-                    Ok(ProxyCatalogListenerEvent::Terminal) => {
-                        return lease
-                            .terminate(request_ctx.cx(), &request_cancellation)
-                            .await;
-                    }
-                    Ok(ProxyCatalogListenerEvent::Acknowledged(_)) => {
-                        return lease
-                            .terminate(request_ctx.cx(), &request_cancellation)
-                            .await;
-                    }
-                    Err(_) if request_ctx.ensure_live().is_err() => continue,
-                    Err(_) => {
-                        return lease
-                            .terminate(request_ctx.cx(), &request_cancellation)
-                            .await;
-                    }
-                }
-            }
-            if request_cancellation.is_cancel_requested() {
-                // A server-side election cancels this request as its wake;
-                // the already committed control owns its only wire terminal.
-                if lease.server_termination_completed(request_ctx.cx()).await {
-                    return Ok(());
-                }
-                if let Some(delivery) = &terminal_delivery {
-                    delivery.mark_failed();
-                }
-                return Err(McpError::request_cancelled());
-            }
-            if request_ctx.ensure_live().is_err() {
-                continue;
-            }
-            // The registry is intentionally transport-neutral. Polling uses
-            // the caller-owned clock and never creates a detached wake task;
-            // a request cancellation wakes its transport-owned dispatch task.
-            // Race the poll against `cancelled()` so two live HTTP listens
-            // wake as soon as `terminate_with_receipt` elects cancellation,
-            // instead of remaining parked on a cancelled-Cx timer.
-            if request_ctx.ensure_live().is_err() {
+
+            // `terminate_with_receipt` publishes its global terminating bit before
+            // it acquires each lease election. Do not let that brief ordering
+            // window turn a server-owned graceful close into peer cancellation:
+            // wait until this exact lease records which terminal owner won.
+            while self.final_subscriptions.is_terminating()
+                && !lease.has_graceful_completion()
+                && !lease.is_peer_terminated()
+                && !request_cancellation.is_cancel_requested()
+            {
                 asupersync::runtime::yield_now().await;
-            } else {
-                let next_poll = request_ctx.cx().now().saturating_add_nanos(1_000_000);
-                let wake_at = request_ctx
-                    .budget()
-                    .deadline
-                    .map_or(next_poll, |deadline| deadline.min(next_poll));
-                let mut sleep = std::pin::pin!(asupersync::time::sleep_until(wake_at));
-                let cancellation = request_cancellation.clone();
-                let mut cancelled = std::pin::pin!(async move {
-                    cancellation.cancelled().await;
-                });
-                let time_authorized = std::future::poll_fn(|task_cx| {
-                    if self.final_subscriptions.is_terminating()
-                        || request_cancellation.is_cancel_requested()
-                    {
-                        return std::task::Poll::Ready(true);
-                    }
-                    if cancelled.as_mut().poll(task_cx).is_ready() {
-                        return std::task::Poll::Ready(true);
-                    }
-                    // Observe request liveness on every poll, including a
-                    // shared ceiling tightened after this timer was armed.
-                    if request_ctx.ensure_live().is_err() {
-                        return std::task::Poll::Ready(true);
-                    }
-                    // Sleep discovers its timer through the ambient Cx. The
-                    // deadline above belongs to this request, which may be
-                    // polled by an embedding with no ambient context or a
-                    // different clock. Check the host's time ceiling before
-                    // replacing it: set_current preserves the held Cx's mask,
-                    // not restrictions on the ambient context it replaces.
-                    // Sleep's driverless fallback must not supply denied time
-                    // authority. Recheck on every poll because the host may
-                    // resume a suspended listen in a narrower scope.
-                    if !request_ctx.cx().capabilities().time
-                        || Cx::current().is_some_and(|host| !host.capabilities().time)
-                    {
-                        return std::task::Poll::Ready(false);
-                    }
-                    // No application callback runs under this binding; the
-                    // prior ambient context is restored before yielding.
-                    let _current = Cx::set_current(Some(request_ctx.cx().clone()));
-                    // A still-future tightened ceiling must also move the
-                    // wake earlier. Never extend the already registered wait.
-                    if let Some(deadline) = request_ctx.budget().deadline
-                        && deadline < sleep.deadline()
-                    {
-                        sleep.as_mut().get_mut().reset(deadline);
-                    }
-                    if sleep.as_mut().poll(task_cx).is_ready() {
-                        return std::task::Poll::Ready(true);
-                    }
-                    std::task::Poll::Pending
-                })
-                .await;
-                if !time_authorized {
-                    if let Some(delivery) = &terminal_delivery {
-                        delivery.mark_failed();
-                    }
-                    request_cancellation.cancel();
-                    return Err(McpError::request_cancelled());
-                }
             }
-        }
 
-        // `terminate_with_receipt` publishes its global terminating bit before
-        // it acquires each lease election. Do not let that brief ordering
-        // window turn a server-owned graceful close into peer cancellation:
-        // wait until this exact lease records which terminal owner won.
-        while self.final_subscriptions.is_terminating()
-            && !lease.has_graceful_completion()
-            && !lease.is_peer_terminated()
-            && !request_cancellation.is_cancel_requested()
-        {
-            asupersync::runtime::yield_now().await;
-        }
+            if lease.server_termination_completed(request_ctx.cx()).await {
+                return Ok(());
+            }
 
-        if lease.server_termination_completed(request_ctx.cx()).await {
-            return Ok(());
+            Err(McpError::request_cancelled())
         }
+        .await;
 
-        Err(McpError::request_cancelled())
+        #[cfg(feature = "proxy")]
+        if let Some(listener) = catalog_relay_listener.as_mut() {
+            proxy::finish_proxy_catalog_listener(listener.as_mut()).await;
+        }
+        #[cfg(all(feature = "proxy", feature = "tasks"))]
+        if let Some(listener) = relay_listener.as_mut() {
+            proxy::finish_proxy_task_listener(listener.as_mut()).await;
+        }
+        #[cfg(all(feature = "proxy", feature = "tasks"))]
+        if let Some(listener) = mixed_relay_listener.as_mut() {
+            listener.finish_native_cleanup().await;
+        }
+        outcome
     }
 
     #[cfg(test)]
@@ -20595,6 +21533,38 @@ impl Server {
         notification_sender: NotificationSender,
         handler_admission: Option<FinalHandlerAdmission>,
     ) -> Option<JsonRpcResponse> {
+        self.dispatch_with_protocol_policy_owned_and_task_receipt(
+            policy,
+            inbound,
+            request,
+            raw_params,
+            auth_receipt,
+            websocket_connection_generation,
+            modern_http_owner,
+            request_cancellation,
+            terminal_delivery,
+            notification_sender,
+            handler_admission,
+            extensions::TaskControlReceipt::default(),
+        )
+        .await
+    }
+
+    async fn dispatch_with_protocol_policy_owned_and_task_receipt(
+        self: Arc<Self>,
+        policy: ProtocolPolicy,
+        inbound: &InboundRequestContext,
+        request: JsonRpcRequest,
+        raw_params: Option<Arc<str>>,
+        auth_receipt: Option<AuthDispatchCustody>,
+        websocket_connection_generation: Option<u64>,
+        modern_http_owner: Option<u64>,
+        request_cancellation: McpRequestCancellation,
+        terminal_delivery: Option<Arc<FinalSubscriptionTerminalDelivery>>,
+        notification_sender: NotificationSender,
+        handler_admission: Option<FinalHandlerAdmission>,
+        task_control_receipt: extensions::TaskControlReceipt,
+    ) -> Option<JsonRpcResponse> {
         if matches!(policy, ProtocolPolicy::ModernOnly)
             && request.method == "initialize"
             && request.validate().is_ok()
@@ -20616,6 +21586,7 @@ impl Server {
             terminal_delivery,
             notification_sender,
             handler_admission,
+            task_control_receipt,
         )
         .await
     }
@@ -20767,13 +21738,16 @@ impl Server {
                 for middleware in self.middleware.iter() {
                     Self::enforce_request_context(&request_ctx)?;
                     entered_middleware.push(middleware.as_ref());
-                    match catch_extension_unwind(|| middleware.on_request(&request_ctx, &request)) {
-                        Ok(Ok(MiddlewareDecision::Continue)) => {}
-                        Ok(Ok(MiddlewareDecision::Respond(value))) => return Ok(value),
-                        Ok(Err(error)) => return Err(error),
-                        Err(_payload) => {
-                            return Err(extension_panic_error("middleware_on_request"));
-                        }
+                    match middleware::asynchronous::request(
+                        middleware.as_ref(),
+                        &request_ctx,
+                        &request,
+                    )
+                    .await
+                    {
+                        Ok(MiddlewareDecision::Continue) => {}
+                        Ok(MiddlewareDecision::Respond(value)) => return Ok(value),
+                        Err(error) => return Err(error),
                     }
                 }
 
@@ -20909,13 +21883,15 @@ impl Server {
             }
             .await;
 
-            let result = self.finalize_middleware_result(
-                &request_cancellation,
-                &entered_middleware,
-                &request_ctx,
-                &request,
-                result,
-            );
+            let result = self
+                .finalize_middleware_result(
+                    &request_cancellation,
+                    &entered_middleware,
+                    &request_ctx,
+                    &request,
+                    result,
+                )
+                .await;
 
             if let Some(runtime) = runtime {
                 self.maybe_emit_log_notification_for_level(
@@ -21164,25 +22140,58 @@ impl Server {
             .await
     }
 
-    /// Runs the server on stdio with a provided Cx.
+    /// Runs the server on process stdio and exits after serving has settled.
     ///
-    /// The application owns the runtime and must configure a blocking pool
-    /// for the receive pump. This method does not create or re-enter a runtime.
+    /// On Unix, when both stdin and stdout are pipes, this uses the same native
+    /// asynchronous dispatcher as [`Self::serve_stdio_io`]. The application
+    /// supplies a reactor, timer and their capabilities through `cx`. Async
+    /// handlers and lifecycle hooks need no blocking-pool workers; handlers
+    /// explicitly declared blocking still require the caller's blocking pool.
+    /// ModernOnly, Auto and LegacyOnly retain their configured era policy.
     ///
-    /// On Unix, the receive pump uses readiness polling so cancellation from a
-    /// failed dispatch worker remains observable while stdin is silent or a
-    /// pipe frame is incomplete. Unix responses use nonblocking writes with a
-    /// bounded commit deadline for ordinary pipes and sockets; regular files
-    /// and some devices may ignore `O_NONBLOCK`. Other targets use the
-    /// sequential server loop: that avoids a worker failing while the receive
-    /// side is blocked, but generic blocking stdin reads and stdout writes
-    /// remain observable only at frame boundaries or I/O completion.
+    /// Dedicate both process streams to this connection for its lifetime. Do
+    /// not mix other stdin readers, stdout writers, buffered output, or aliases
+    /// that change descriptor flags with MCP serving. Native pipe ownership
+    /// temporarily enables `O_NONBLOCK` and restores the original flags during
+    /// cleanup; it never closes or replaces process descriptors 0 and 1. Send
+    /// application diagnostics to stderr. Startup, Task-service readiness,
+    /// request draining and shutdown use the native lifecycle in that order.
+    /// A native admission or serving failure is terminal and never retries the
+    /// connection through the compatibility pump.
     ///
-    /// If an arbitrary handler does not quiesce within the bounded worker
-    /// shutdown deadline, the process exits unsuccessfully without running the
-    /// shutdown hook; running a hook concurrently with a live handler would
-    /// violate the hook's quiescence contract.
+    /// Non-pipe stdio and non-Unix targets retain the compatibility pump and
+    /// require a caller-owned blocking pool. That path cannot run async
+    /// lifecycle hooks. Unix input uses readiness polling and ordinary pipe or
+    /// socket output has a bounded commit deadline; regular files and devices
+    /// may still block. Other targets observe cancellation only at frame
+    /// boundaries or I/O completion. An uncooperative compatibility worker
+    /// prevents the shutdown hook and causes unsuccessful process exit.
+    ///
+    /// This method creates no runtime. Use [`Self::serve_stdio_io`] when the
+    /// application needs a returning lifecycle instead of process exit.
     pub async fn run_stdio_with_cx(self, cx: &Cx) -> ! {
+        #[cfg(unix)]
+        match process_stdio_uses_native_pipes(cx, &std::io::stdin(), &std::io::stdout()) {
+            Ok(true) => {
+                let exit_code = match self.run_native_process_stdio(cx).await {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        error!(target: targets::SERVER, "Native process stdio failed: {error}");
+                        1
+                    }
+                };
+                std::process::exit(exit_code);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                error!(target: targets::SERVER, "Could not select process stdio: {error}");
+                std::process::exit(1);
+            }
+        }
+        if let Err(error) = self.admit_blocking_lifespan() {
+            error!(target: targets::SERVER, "{error}");
+            std::process::exit(1);
+        }
         let dispatch_cx = cx.clone();
         let pump_task: Box<dyn FnOnce(Cx) -> i32 + Send> =
             Box::new(move |pump_cx| self.run_stdio_pump(&pump_cx, &dispatch_cx));
@@ -21207,6 +22216,67 @@ impl Server {
             }
         };
         std::process::exit(exit_code)
+    }
+
+    #[cfg(unix)]
+    async fn run_native_process_stdio(self, cx: &Cx) -> McpResult<()> {
+        fastmcp_core::runtime::CallerContextFuture::new(cx, async move {
+            let caller = Cx::current().ok_or_else(|| {
+                server_run_error(
+                    "startup",
+                    "stdio_caller",
+                    "Native stdio caller is unavailable",
+                )
+            })?;
+            caller
+                .checkpoint()
+                .map_err(|_| McpError::request_cancelled())?;
+            if !caller.capabilities().time || caller.timer_driver().is_none() {
+                return Err(server_run_error(
+                    "startup",
+                    "stdio_timer",
+                    "Native process stdio requires the caller's time capability and timer",
+                ));
+            }
+            let mut input =
+                fastmcp_transport::NativePipeReader::from_stdin(&caller).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotConnected {
+                        server_run_error(
+                            "startup",
+                            "stdio_reactor",
+                            "Native process stdio requires the caller's I/O reactor",
+                        )
+                    } else {
+                        server_run_error(
+                            "startup",
+                            "stdio_input_claim",
+                            "Could not acquire native process stdin",
+                        )
+                    }
+                })?;
+            let output = match fastmcp_transport::NativePipeWriter::from_stdout(&caller) {
+                Ok(output) => output,
+                Err(_) => {
+                    // No frame has been read and startup has not run. Report
+                    // failed rollback explicitly rather than dropping an
+                    // uncertain lease and retrying with blocking descriptors.
+                    input.close().map_err(|_| {
+                        server_run_error(
+                            "startup",
+                            "stdio_input_cleanup",
+                            "Could not acquire native stdout or restore process stdin",
+                        )
+                    })?;
+                    return Err(server_run_error(
+                        "startup",
+                        "stdio_output_claim",
+                        "Could not acquire native process stdout",
+                    ));
+                }
+            };
+            self.serve_stdio_io(&caller, input, output).await
+        })
+        .await
     }
 
     fn run_stdio_pump(self, cx: &Cx, dispatch_cx: &Cx) -> i32 {
@@ -21331,6 +22401,10 @@ impl Server {
     where
         T: Transport + Send + 'static,
     {
+        if let Err(error) = self.admit_blocking_lifespan() {
+            error!(target: targets::SERVER, "{error}");
+            std::process::exit(1);
+        }
         #[cfg(feature = "console")]
         self.init_rich_logging();
 
@@ -21454,6 +22528,7 @@ impl Server {
     where
         T: Transport + Send + 'static,
     {
+        self.admit_blocking_lifespan()?;
         #[cfg(feature = "console")]
         self.init_rich_logging();
 
@@ -21538,6 +22613,7 @@ impl Server {
         R: TransportRecvHalf + Send + 'static,
         S: TransportSendHalf + 'static,
     {
+        self.admit_blocking_lifespan()?;
         #[cfg(feature = "console")]
         self.init_rich_logging();
         let recv_half = SharedRecvHalf::new(recv_half);
@@ -21627,56 +22703,6 @@ impl Server {
         combine_split_transport_results(run_result, recv_close, send_close)
     }
 
-    #[cfg(feature = "legacy-2024-11-05")]
-    async fn run_split_transport_with_label<R, S>(
-        self,
-        cx: &Cx,
-        recv_half: R,
-        send_half: S,
-        transport_label: &'static str,
-    ) -> !
-    where
-        R: TransportRecvHalf + Send + 'static,
-        S: TransportSendHalf + 'static,
-    {
-        let dispatch_cx = cx.clone();
-        let mut pump = match cx.spawn_blocking(move |pump_cx| {
-            self.run_split_transport_returning_with_dispatch_cx(
-                &pump_cx,
-                &dispatch_cx,
-                recv_half,
-                send_half,
-            )
-        }) {
-            Ok(pump) => pump,
-            Err(error) => {
-                error!(
-                    target: targets::SERVER,
-                    "Could not admit the {transport_label} split transport pump into the caller runtime: {error}"
-                );
-                std::process::exit(1);
-            }
-        };
-        let exit_code = match pump.join(cx).await {
-            Ok(Ok(())) => 0,
-            Ok(Err(error)) => {
-                error!(
-                    target: targets::SERVER,
-                    "{transport_label} split transport pump failed: {error}"
-                );
-                1
-            }
-            Err(error) => {
-                error!(
-                    target: targets::SERVER,
-                    "Caller-owned {transport_label} split transport pump ended without a final status: {error:?}"
-                );
-                1
-            }
-        };
-        std::process::exit(exit_code)
-    }
-
     /// Runs the server using SSE transport with a provided Cx.
     ///
     /// ```compile_fail
@@ -21703,10 +22729,74 @@ impl Server {
         W: Write + Send + 'static,
         R: Iterator<Item = JsonRpcRequest> + Send + 'static,
     {
-        let (recv_half, send_half) =
-            SseServerTransport::new(writer, request_source, endpoint_url).into_split();
-        self.run_split_transport_with_label(cx, recv_half, send_half, "sse")
-            .await
+        self.run_sse_messages_with_cx(
+            cx,
+            writer,
+            request_source.map(JsonRpcMessage::Request),
+            endpoint_url,
+        )
+        .await
+    }
+
+    /// Runs an embedded SSE server with typed ingress from the advertised POST
+    /// handler. Client replies to server requests use the same ingress as
+    /// calls and notifications.
+    #[cfg(feature = "legacy-2024-11-05")]
+    pub async fn run_sse_messages_with_cx<W, R>(
+        self,
+        cx: &Cx,
+        writer: W,
+        messages: R,
+        endpoint_url: impl Into<String>,
+    ) -> !
+    where
+        W: Write + Send + 'static,
+        R: Iterator<Item = JsonRpcMessage> + Send + 'static,
+    {
+        if let Err(error) = self.admit_blocking_lifespan() {
+            error!(target: targets::SERVER, "{error}");
+            std::process::exit(1);
+        }
+        let transport = SseServerTransport::from_messages(writer, messages, endpoint_url);
+        let dispatch_cx = cx.clone();
+        let mut pump = match cx.spawn_blocking(move |pump_cx| {
+            let (recv_half, send_half) = transport
+                .open_into_split(&pump_cx)
+                .map_err(|error| transport_run_error("sse_open", &error))?;
+            self.run_split_transport_returning_with_dispatch_cx(
+                &pump_cx,
+                &dispatch_cx,
+                recv_half,
+                send_half,
+            )
+        }) {
+            Ok(pump) => pump,
+            Err(error) => {
+                error!(
+                    target: targets::SERVER,
+                    "Could not admit the SSE split transport pump into the caller runtime: {error}"
+                );
+                std::process::exit(1);
+            }
+        };
+        let exit_code = match pump.join(cx).await {
+            Ok(Ok(())) => 0,
+            Ok(Err(error)) => {
+                error!(
+                    target: targets::SERVER,
+                    "SSE split transport pump failed: {error}"
+                );
+                1
+            }
+            Err(error) => {
+                error!(
+                    target: targets::SERVER,
+                    "Caller-owned SSE split transport pump ended without a final status: {error:?}"
+                );
+                1
+            }
+        };
+        std::process::exit(exit_code)
     }
 
     // =========================================================================
@@ -22024,6 +23114,10 @@ impl Server {
         S: FnMut(&Cx, &JsonRpcMessage) -> Result<(), TransportError> + Send + Sync + 'static,
     {
         let server = self;
+        if owns_server_lifecycle && server.admit_blocking_lifespan().is_err() {
+            error!(target: targets::SERVER, "Asynchronous lifespan requires native serving");
+            return 1;
+        }
         let auth_custody_generation = websocket_connection_generation;
         #[cfg(not(feature = "console"))]
         let _ = transport_label;
@@ -22303,6 +23397,7 @@ impl Server {
             let dispatch = move |request_cx: Cx| async move {
                 let mut reservation = reservation;
                 let cancellation = reservation.cancellation();
+                let task_control_receipt = extensions::TaskControlReceipt::default();
                 let subscription_request = request.method == SUBSCRIPTIONS_LISTEN;
                 let subscription_terminal = subscription_request
                     .then(|| Arc::new(FinalSubscriptionTerminalDelivery::default()));
@@ -22361,7 +23456,7 @@ impl Server {
                     }),
                     ModernDispatchStart::Ready => {
                         Arc::clone(&request_server)
-                            .dispatch_with_protocol_policy_owned(
+                            .dispatch_with_protocol_policy_owned_and_task_receipt(
                                 request_server.protocol_policy,
                                 &inbound,
                                 request,
@@ -22372,6 +23467,8 @@ impl Server {
                                 cancellation.clone(),
                                 subscription_terminal,
                                 committed_notifications,
+                                None,
+                                task_control_receipt.clone(),
                             )
                             .await
                     }
@@ -22398,13 +23495,22 @@ impl Server {
                     let suppress_peer_cancelled =
                         !finalized && cancellation.is_peer_cancel_requested();
                     if !finalized && !suppress_peer_cancelled {
+                        let error = task_control_receipt
+                            .resolve_liveness::<()>(
+                                Err(McpError::new(
+                                    McpErrorCode::RequestCancelled,
+                                    "Request cancelled before response finalization",
+                                )),
+                                None,
+                            )
+                            .err()
+                            .unwrap_or_else(McpError::request_cancelled);
                         response = JsonRpcResponse::error(
                             response.id,
                             JsonRpcError {
-                                code: McpErrorCode::RequestCancelled.into(),
-                                message: "Request cancelled before response finalization"
-                                    .to_owned(),
-                                data: None,
+                                code: error.code.into(),
+                                message: error.message,
+                                data: error.data,
                             },
                         );
                     }
@@ -22536,6 +23642,10 @@ impl Server {
         R: FnMut(&Cx, &AtomicBool) -> Result<JsonRpcMessage, TransportError>,
         S: FnMut(&Cx, &JsonRpcMessage) -> Result<(), TransportError> + Send + Sync + 'static,
     {
+        if owns_server_lifecycle && self.admit_blocking_lifespan().is_err() {
+            error!(target: targets::SERVER, "Asynchronous lifespan requires native serving");
+            return 1;
+        }
         if let Some(ref stats) = self.stats {
             stats.connection_opened();
         }
@@ -23584,10 +24694,12 @@ impl Server {
                                                     }
                                                 },
                                             );
+                                            let task_control_receipt =
+                                                extensions::TaskControlReceipt::default();
                                             let response = poll_on_cx(
                                                 &request_cx,
                                                 Arc::clone(&request_server)
-                                                    .dispatch_with_protocol_policy_owned(
+                                                    .dispatch_with_protocol_policy_owned_and_task_receipt(
                                                         request_server.protocol_policy,
                                                         &inbound,
                                                         request.clone(),
@@ -23598,6 +24710,8 @@ impl Server {
                                                         request_cancellation.clone(),
                                                         subscription_terminal,
                                                         notification_sender,
+                                                        None,
+                                                        task_control_receipt.clone(),
                                                     ),
                                             );
                                             response.map_or(Ok(()), |mut response| {
@@ -23629,14 +24743,22 @@ impl Server {
                                                     && request_cancellation
                                                         .is_peer_cancel_requested();
                                                 if !finalized && !suppress_peer_cancelled {
+                                                    let error = task_control_receipt
+                                                        .resolve_liveness::<()>(
+                                                            Err(McpError::new(
+                                                                McpErrorCode::RequestCancelled,
+                                                                "Request cancelled before response finalization",
+                                                            )),
+                                                            None,
+                                                        )
+                                                        .err()
+                                                        .unwrap_or_else(McpError::request_cancelled);
                                                     response = JsonRpcResponse::error(
                                                         response.id.clone(),
                                                         JsonRpcError {
-                                                            code: McpErrorCode::RequestCancelled
-                                                                .into(),
-                                                            message: "Request cancelled before response finalization"
-                                                                .to_string(),
-                                                            data: None,
+                                                            code: error.code.into(),
+                                                            message: error.message,
+                                                            data: error.data,
                                                         },
                                                     );
                                                 }
@@ -24026,6 +25148,7 @@ impl Server {
         R: FnMut(&Cx) -> Result<JsonRpcMessage, TransportError>,
         S: FnMut(&Cx, &JsonRpcMessage) -> Result<(), TransportError> + Send + Sync + 'static,
     {
+        self.admit_blocking_lifespan()?;
         let server = Arc::new(self);
         #[cfg(feature = "legacy-2024-11-05")]
         let mut session = Session::new(server.info.clone(), server.capabilities.clone());
@@ -24933,7 +26056,7 @@ impl Server {
             }
             return Some(McpError::request_cancelled());
         }
-        None
+        Self::enforce_authentication_freshness(ctx.auth().as_ref()).err()
     }
 
     fn enforce_request_context(ctx: &McpContext) -> McpResult<()> {
@@ -25189,8 +26312,9 @@ impl Server {
         auth::strip_recognized_access_credentials(&mut request.params);
         if let Err(err) = auth_result {
             let err = Self::request_context_error(&mw_ctx).unwrap_or(err);
-            let err =
-                self.finalize_global_middleware_error(request_cancellation, &mw_ctx, &request, err);
+            let err = self
+                .finalize_global_middleware_error(request_cancellation, &mw_ctx, &request, err)
+                .await;
             let result = Err(err);
             self.maybe_emit_log_notification(
                 session,
@@ -25204,12 +26328,14 @@ impl Server {
         let extension_admission = match self.admit_extension_request(&mw_ctx, &request) {
             Ok(admission) => admission,
             Err(error) => {
-                let result = Err(self.finalize_global_middleware_error(
-                    request_cancellation,
-                    &mw_ctx,
-                    &request,
-                    error,
-                ));
+                let result = Err(self
+                    .finalize_global_middleware_error(
+                        request_cancellation,
+                        &mw_ctx,
+                        &request,
+                        error,
+                    )
+                    .await);
                 self.maybe_emit_log_notification(
                     session,
                     notification_sender,
@@ -25227,13 +26353,15 @@ impl Server {
 
         for m in self.middleware.iter() {
             if let Some(error) = Self::request_context_error(&mw_ctx) {
-                let result = self.finalize_middleware_result(
-                    request_cancellation,
-                    &entered_middleware,
-                    &mw_ctx,
-                    &request,
-                    Err(error),
-                );
+                let result = self
+                    .finalize_middleware_result(
+                        request_cancellation,
+                        &entered_middleware,
+                        &mw_ctx,
+                        &request,
+                        Err(error),
+                    )
+                    .await;
                 self.maybe_emit_log_notification(
                     session,
                     notification_sender,
@@ -25243,18 +26371,17 @@ impl Server {
                 return result;
             }
             entered_middleware.push(m.as_ref());
-            let decision = match catch_extension_unwind(|| m.on_request(&mw_ctx, &request)) {
-                Ok(decision) => decision,
-                Err(_payload) => Err(extension_panic_error("middleware_on_request")),
-            };
+            let decision = middleware::asynchronous::request(m.as_ref(), &mw_ctx, &request).await;
             if let Some(error) = Self::request_context_error(&mw_ctx) {
-                let result = self.finalize_middleware_result(
-                    request_cancellation,
-                    &entered_middleware,
-                    &mw_ctx,
-                    &request,
-                    Err(error),
-                );
+                let result = self
+                    .finalize_middleware_result(
+                        request_cancellation,
+                        &entered_middleware,
+                        &mw_ctx,
+                        &request,
+                        Err(error),
+                    )
+                    .await;
                 self.maybe_emit_log_notification(
                     session,
                     notification_sender,
@@ -25273,14 +26400,16 @@ impl Server {
                     } else {
                         Ok(v)
                     };
-                    let result = self.finalize_middleware_result_with_extension(
-                        request_cancellation,
-                        &entered_middleware,
-                        &mw_ctx,
-                        &request,
-                        short_circuit_result,
-                        extension_admission.as_ref(),
-                    );
+                    let result = self
+                        .finalize_middleware_result_with_extension(
+                            request_cancellation,
+                            &entered_middleware,
+                            &mw_ctx,
+                            &request,
+                            short_circuit_result,
+                            extension_admission.as_ref(),
+                        )
+                        .await;
                     self.maybe_emit_log_notification(
                         session,
                         notification_sender,
@@ -25290,13 +26419,15 @@ impl Server {
                     return result;
                 }
                 Err(e) => {
-                    let result = self.finalize_middleware_result(
-                        request_cancellation,
-                        &entered_middleware,
-                        &mw_ctx,
-                        &request,
-                        Err(e),
-                    );
+                    let result = self
+                        .finalize_middleware_result(
+                            request_cancellation,
+                            &entered_middleware,
+                            &mw_ctx,
+                            &request,
+                            Err(e),
+                        )
+                        .await;
                     self.maybe_emit_log_notification(
                         session,
                         notification_sender,
@@ -25495,20 +26626,24 @@ impl Server {
             }
         }
         .await;
-        let result = self.maybe_dispatch_extension_fallback(
-            &mw_ctx,
-            &request,
-            extension_admission.as_ref(),
-            result,
-        );
-        let final_result = self.finalize_middleware_result_with_extension(
-            request_cancellation,
-            &entered_middleware,
-            &mw_ctx,
-            &request,
-            result,
-            extension_admission.as_ref(),
-        );
+        let result = self
+            .maybe_dispatch_extension_fallback(
+                &mw_ctx,
+                &request,
+                extension_admission.as_ref(),
+                result,
+            )
+            .await;
+        let final_result = self
+            .finalize_middleware_result_with_extension(
+                request_cancellation,
+                &entered_middleware,
+                &mw_ctx,
+                &request,
+                result,
+                extension_admission.as_ref(),
+            )
+            .await;
 
         if final_result.is_err()
             && let Some(rollback) = session_mutation_rollback.take()
@@ -25526,47 +26661,94 @@ impl Server {
         final_result
     }
 
-    fn apply_middleware_response(
+    async fn apply_middleware_response(
         &self,
         stack: &[&dyn crate::Middleware],
         ctx: &McpContext,
         request: &JsonRpcRequest,
         value: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
-        self.apply_middleware_response_with_liveness(stack, ctx, request, value, true)
+        self.apply_middleware_response_with_liveness(stack, ctx, request, value, true, None)
+            .await
     }
 
-    fn apply_middleware_response_with_liveness(
+    async fn apply_middleware_response_with_liveness(
         &self,
         stack: &[&dyn crate::Middleware],
         ctx: &McpContext,
         request: &JsonRpcRequest,
         value: serde_json::Value,
         enforce_liveness: bool,
+        core_request: Option<&CoreRequest>,
     ) -> Result<serde_json::Value, McpError> {
         if enforce_liveness && let Some(error) = Self::request_context_error(ctx) {
             return Err(error);
         }
+        if stack.is_empty() {
+            return Ok(value);
+        }
         let mut response = value;
+        let discovery_ceiling;
+        let (protect_cache, ceiling) = match core_request {
+            Some(core) if core.method() == SERVER_DISCOVER_METHOD => {
+                // Public discovery scope can originate on the peer wire. The
+                // local discovery authority issues private hints only, even
+                // when middleware serves a cached response on its behalf.
+                discovery_ceiling = CacheTtl::milliseconds(DISCOVERY_CACHE_TTL_MS);
+                (true, Some(&discovery_ceiling))
+            }
+            Some(CoreRequest::Final(FinalCoreRequest::ResourcesRead(_))) => {
+                let ceiling = (response.get("resultType").and_then(serde_json::Value::as_str)
+                    != Some("input_required"))
+                    .then(|| self.router.final_cache_hint_policy().1);
+                (true, ceiling)
+            }
+            Some(CoreRequest::Final(
+                FinalCoreRequest::ToolsList(_)
+                | FinalCoreRequest::ResourcesList(_)
+                | FinalCoreRequest::ResourceTemplatesList(_)
+                | FinalCoreRequest::PromptsList(_),
+            )) => {
+                // The immutable registry can produce a public catalog. A
+                // response callback receives the caller's context and can
+                // personalize that catalog, so narrow it before any callback
+                // (including a cache) observes it.
+                if let Some(scope) = response.get_mut("cacheScope")
+                    && scope.as_str() == Some("public")
+                {
+                    *scope = serde_json::Value::String("private".to_owned());
+                }
+                (true, Some(self.router.final_cache_hint_policy().0))
+            }
+            _ => (false, None),
+        };
+        let mut ttl = if protect_cache {
+            // Cache hits take this path as well as freshly dispatched results.
+            check_private_cache_step(&request.method, &response, ceiling)?
+        } else {
+            None
+        };
         for m in stack.iter().rev() {
-            let invocation = catch_extension_unwind(|| m.on_response(ctx, request, response));
-            match invocation {
-                Ok(Ok(next)) => {
-                    response = next;
-                    if enforce_liveness && let Some(error) = Self::request_context_error(ctx) {
-                        return Err(error);
-                    }
-                }
-                Ok(Err(err)) => return Err(err),
-                Err(_payload) => {
-                    return Err(extension_panic_error("middleware_on_response"));
-                }
+            let next = middleware::asynchronous::response(
+                *m,
+                ctx,
+                request,
+                response,
+                enforce_liveness,
+            )
+            .await?;
+            if protect_cache {
+                ttl = check_private_cache_step(&request.method, &next, ttl.as_ref())?;
+            }
+            response = next;
+            if enforce_liveness && let Some(error) = Self::request_context_error(ctx) {
+                return Err(error);
             }
         }
         Ok(response)
     }
 
-    fn finalize_middleware_result(
+    async fn finalize_middleware_result(
         &self,
         request_cancellation: &McpRequestCancellation,
         stack: &[&dyn crate::Middleware],
@@ -25582,10 +26764,11 @@ impl Server {
             result,
             None,
         )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finalize_middleware_result_with_extension(
+    async fn finalize_middleware_result_with_extension(
         &self,
         request_cancellation: &McpRequestCancellation,
         stack: &[&dyn crate::Middleware],
@@ -25601,6 +26784,7 @@ impl Server {
         let (result, error_hooks_applied) = match initial {
             Ok(value) => match self
                 .apply_middleware_response(stack, ctx, request, value)
+                .await
                 .and_then(|value| {
                     self.validate_extension_middleware_response(
                         extension_admission,
@@ -25614,13 +26798,13 @@ impl Server {
                 Err(error) => {
                     terminal_cancellation |= error.code == McpErrorCode::RequestCancelled;
                     (
-                        Err(self.apply_middleware_error(stack, ctx, request, error)),
+                        Err(self.apply_middleware_error(stack, ctx, request, error).await),
                         true,
                     )
                 }
             },
             Err(error) => (
-                Err(self.apply_middleware_error(stack, ctx, request, error)),
+                Err(self.apply_middleware_error(stack, ctx, request, error).await),
                 true,
             ),
         };
@@ -25634,8 +26818,9 @@ impl Server {
             || request_cancellation.is_cancel_requested();
         if cancellation_observed {
             if !error_hooks_applied {
-                let _ =
-                    self.apply_middleware_error(stack, ctx, request, McpError::request_cancelled());
+                let _ = self
+                    .apply_middleware_error(stack, ctx, request, McpError::request_cancelled())
+                    .await;
             }
             return Err(McpError::request_cancelled());
         }
@@ -25643,7 +26828,7 @@ impl Server {
         result
     }
 
-    fn apply_middleware_error(
+    async fn apply_middleware_error(
         &self,
         stack: &[&dyn crate::Middleware],
         ctx: &McpContext,
@@ -25652,19 +26837,14 @@ impl Server {
     ) -> McpError {
         let mut err = error;
         for m in stack.iter().rev() {
-            err = match catch_extension_unwind(|| m.on_error(ctx, request, err)) {
-                Ok(next) => next,
-                // A panicking error hook must not prevent earlier middleware
-                // from running their reverse-order cleanup. Replace the
-                // in-flight error with the fixed peer-safe failure and keep
-                // unwinding the entered middleware stack.
-                Err(_payload) => extension_panic_error("middleware_on_error"),
-            };
+            // A failed or panicking hook must not prevent earlier middleware
+            // from completing their reverse-order cleanup.
+            err = middleware::asynchronous::error(*m, ctx, request, err).await;
         }
         err
     }
 
-    fn apply_global_middleware_error(
+    async fn apply_global_middleware_error(
         &self,
         ctx: &McpContext,
         request: &JsonRpcRequest,
@@ -25672,17 +26852,13 @@ impl Server {
     ) -> McpError {
         let mut err = error;
         for m in self.middleware.iter().rev() {
-            err = match catch_extension_unwind(|| m.on_error(ctx, request, err)) {
-                Ok(next) => next,
-                // Auth and other pre-entry failures use the full registered
-                // stack. Preserve reverse cleanup even if one hook panics.
-                Err(_payload) => extension_panic_error("middleware_on_error"),
-            };
+            // Auth and other pre-entry failures use the registered stack.
+            err = middleware::asynchronous::error(m.as_ref(), ctx, request, err).await;
         }
         err
     }
 
-    fn finalize_global_middleware_error(
+    async fn finalize_global_middleware_error(
         &self,
         request_cancellation: &McpRequestCancellation,
         ctx: &McpContext,
@@ -25690,7 +26866,7 @@ impl Server {
         error: McpError,
     ) -> McpError {
         let terminal_cancellation = error.code == McpErrorCode::RequestCancelled;
-        let mapped = self.apply_global_middleware_error(ctx, request, error);
+        let mapped = self.apply_global_middleware_error(ctx, request, error).await;
         if terminal_cancellation
             || Self::request_context_error(ctx).is_some()
             || request_cancellation.is_cancel_requested()
@@ -26101,10 +27277,7 @@ impl Server {
     }
 
     fn enforce_authentication_freshness(auth: Option<&AuthContext>) -> McpResult<()> {
-        if auth
-            .and_then(AuthContext::verification_valid_until)
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
+        if auth.is_some_and(|facts| !facts.verification_is_current()) {
             return Err(McpError::new(
                 McpErrorCode::ResourceForbidden,
                 "Authentication failed",
@@ -26761,8 +27934,9 @@ impl Server {
             return;
         }
 
-        let ts = chrono::Utc::now().to_rfc3339();
-        let text = format!("{ts} {}", message.into());
+        let text = message.into();
+        #[cfg(feature = "log-timestamps")]
+        let text = format!("{} {text}", chrono::Utc::now().to_rfc3339());
         let params = LogMessageParams {
             level,
             logger: Some("fastmcp_rust::server".to_string()),
@@ -27946,6 +29120,11 @@ impl TestHttpEndpoint for ServerBuilder {
 
 #[cfg(test)]
 mod lib_unit_tests {
+    #[cfg(feature = "tasks")]
+    mod async_task_control_http_tests {
+        include!("tasks/control/http_tests.rs");
+    }
+
     use super::*;
     use asupersync::io::AsyncReadExt;
     use asupersync::runtime::RuntimeBuilder;
@@ -30407,6 +31586,9 @@ mod lib_unit_tests {
                 server,
                 listener_error: None,
                 shutdown_complete: false,
+                lifespan: None,
+                #[cfg(feature = "tasks")]
+                hosted_task_service: None,
             };
             if retained.remaining_connections() != 1 {
                 return Err("successful retained child was not caller-owned".to_owned());
@@ -30490,6 +31672,9 @@ mod lib_unit_tests {
                 server,
                 listener_error: None,
                 shutdown_complete: false,
+                lifespan: None,
+                #[cfg(feature = "tasks")]
+                hosted_task_service: None,
             });
             let WebSocketServerShutdown::Nonquiescent(retained) = retained else {
                 return Err("forced WebSocket retained work did not report Nonquiescent".to_owned());
@@ -30551,6 +31736,9 @@ mod lib_unit_tests {
                 server,
                 listener_error: Some(McpError::internal_error("forced accept-loop failure")),
                 shutdown_complete: false,
+                lifespan: None,
+                #[cfg(feature = "tasks")]
+                hosted_task_service: None,
             };
             let error = retained
                 .settle_for(Duration::ZERO)
@@ -31318,6 +32506,11 @@ mod lib_unit_tests {
             remaining = &suffix[2..];
             let event = std::str::from_utf8(chunk)
                 .map_err(|error| format!("live SSE event was not UTF-8: {error}"))?;
+            if matches!(event, ": keepalive\n\n" | ":\n") {
+                // Native liveness comments carry no message. Keep the parser
+                // strict about chunk framing and all actual JSON-RPC events.
+                continue;
+            }
             if !event.starts_with("event: message\n") || !event.ends_with("\n\n") {
                 return Err(format!(
                     "live SSE chunk was not one message event: {event:?}"
@@ -31339,6 +32532,57 @@ mod lib_unit_tests {
                 data[0],
             ));
         }
+    }
+
+    #[test]
+    fn live_http_sse_keepalive_parser_preserves_strict_framing_and_message_counts() {
+        fn framed(chunks: &[&[u8]]) -> Vec<u8> {
+            let mut response =
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            for chunk in chunks {
+                response.extend_from_slice(format!("{:X}\r\n", chunk.len()).as_bytes());
+                response.extend_from_slice(chunk);
+                response.extend_from_slice(b"\r\n");
+            }
+            response.extend_from_slice(b"0\r\n\r\n");
+            response
+        }
+
+        let message = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n";
+        let bare = live_http_chunked_sse_messages(&framed(&[message])).unwrap();
+        let with_comments = live_http_chunked_sse_messages(&framed(&[
+            b": keepalive\n\n",
+            message,
+            b":\n",
+        ]))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&with_comments).unwrap(),
+            serde_json::to_value(&bare).unwrap(),
+        );
+        assert_eq!(with_comments.len(), 1);
+        let repeated = live_http_chunked_sse_messages(&framed(&[
+            message,
+            b": keepalive\n\n",
+            message,
+        ]))
+        .unwrap();
+        assert_eq!(repeated.len(), 2, "comments cannot hide a second RPC frame");
+
+        for invalid in [
+            b": keepalive\n\ndata: hidden\n\n".as_slice(),
+            b": keepalive\n\nid: forged\n\n".as_slice(),
+            b":\nretry: 1\n\n".as_slice(),
+            b"event: message\ndata: not-json\n\n".as_slice(),
+        ] {
+            assert!(live_http_chunked_sse_messages(&framed(&[invalid])).is_err());
+        }
+        let mut trailing = framed(&[message]);
+        trailing.extend_from_slice(b"D\r\n: keepalive\n\n\r\n");
+        assert!(live_http_chunked_sse_messages(&trailing).is_err());
+        let malformed_size =
+            b"HTTP/1.1 200 OK\r\n\r\nE\r\n: keepalive\n\n\r\n0\r\n\r\n";
+        assert!(live_http_chunked_sse_messages(malformed_size).is_err());
     }
 
     fn live_http_response_header(response: &[u8], name: &str) -> Result<String, String> {
@@ -33587,6 +34831,267 @@ mod lib_unit_tests {
         assert!(response.result.is_none());
     }
 
+    #[test]
+    fn private_read_and_discovery_cache_ceilings_survive_hits_and_each_response_callback() {
+        struct CachedResponse(&'static str, u64);
+        impl Middleware for CachedResponse {
+            fn on_request(
+                &self,
+                ctx: &McpContext,
+                request: &JsonRpcRequest,
+            ) -> McpResult<MiddlewareDecision> {
+                assert!(ctx.mark_response_cache_hit(1));
+                let mut response = if request.method == SERVER_DISCOVER_METHOD {
+                    serde_json::json!({
+                        "supportedVersions": [MODERN_PROTOCOL_VERSION], "capabilities": {},
+                    })
+                } else {
+                    serde_json::json!({"contents": []})
+                };
+                response["resultType"] = "complete".into();
+                response["cacheScope"] = self.0.into();
+                response["ttlMs"] = self.1.into();
+                Ok(MiddlewareDecision::Respond(response))
+            }
+
+            fn on_response(
+                &self,
+                _ctx: &McpContext,
+                _request: &JsonRpcRequest,
+                mut value: serde_json::Value,
+            ) -> McpResult<serde_json::Value> {
+                // A later callback must respect this shorter lifetime.
+                value["ttlMs"] = 9.into();
+                Ok(value)
+            }
+        }
+
+        struct Rewrite(&'static str, u64);
+        impl Middleware for Rewrite {
+            fn on_response(
+                &self,
+                _ctx: &McpContext,
+                _request: &JsonRpcRequest,
+                mut value: serde_json::Value,
+            ) -> McpResult<serde_json::Value> {
+                value["cacheScope"] = self.0.into();
+                value["ttlMs"] = self.1.into();
+                Ok(value)
+            }
+        }
+
+        struct Observe(Arc<AtomicUsize>);
+        impl Middleware for Observe {
+            fn on_response(
+                &self,
+                _ctx: &McpContext,
+                _request: &JsonRpcRequest,
+                value: serde_json::Value,
+            ) -> McpResult<serde_json::Value> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(value)
+            }
+        }
+
+        for (method, ceiling) in [
+            ("resources/read", crate::handler::DEFAULT_FINAL_RESOURCE_TTL_MS),
+            (SERVER_DISCOVER_METHOD, DISCOVERY_CACHE_TTL_MS),
+        ] {
+            for owned in [false, true] {
+                for (cached_scope, cached_ttl, new_scope, new_ttl, allowed) in [
+                    ("private", 100, "private", 8, true),
+                    ("private", 100, "private", 9, true),
+                    ("private", 100, "private", 10, false),
+                    ("private", 100, "public", 8, false),
+                    ("public", 100, "private", 8, false),
+                    ("private", ceiling + 1, "private", 8, false),
+                ] {
+                    let observed = Arc::new(AtomicUsize::new(0));
+                    let server = Arc::new(
+                        Server::new("private-resource-middleware", "1.0")
+                            .middleware(Observe(Arc::clone(&observed)))
+                            .middleware(Rewrite(new_scope, new_ttl))
+                            .middleware(CachedResponse(cached_scope, cached_ttl))
+                            .build(),
+                    );
+                    let inbound = InboundRequestContext::new(
+                        Cx::for_testing(), 1, InboundRequestTransport::Memory,
+                    );
+                    let mut params = serde_json::json!({
+                        "_meta": {
+                            MODERN_PROTOCOL_VERSION_METADATA_KEY: MODERN_PROTOCOL_VERSION,
+                            FINAL_CLIENT_CAPABILITIES_META_KEY: {},
+                        },
+                    });
+                    if method == "resources/read" {
+                        params["uri"] = "file:///report".into();
+                    }
+                    let request = JsonRpcRequest::new(method, Some(params), 1_i64);
+                    let response = if owned {
+                        block_on(Arc::clone(&server).dispatch_with_protocol_policy_owned(
+                            ProtocolPolicy::ModernOnly, &inbound, request, None, None, None, None,
+                            McpRequestCancellation::new(), None, Arc::new(|_| {}),
+                        ))
+                    } else {
+                        block_on(server.dispatch_stateless(&inbound, &request))
+                    }.expect("the request has a response");
+                    assert_eq!(observed.load(Ordering::SeqCst), usize::from(allowed));
+                    if allowed {
+                        let value = response.result.unwrap();
+                        assert_eq!(value["ttlMs"], new_ttl);
+                        assert_eq!(value["cacheScope"], "private");
+                    } else {
+                        assert!(response.result.is_none());
+                        assert_eq!(
+                            response.error.unwrap().code,
+                            i32::from(McpErrorCode::InternalError).into(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn public_catalogs_become_private_before_caller_aware_middleware() {
+        #[derive(Clone, Copy)]
+        enum Change {
+            Personalize,
+            Publish,
+            Extend,
+        }
+        struct CatalogMiddleware {
+            cache_hit: bool,
+            change: Change,
+        }
+
+        impl Middleware for CatalogMiddleware {
+            fn on_request(
+                &self,
+                ctx: &McpContext,
+                request: &JsonRpcRequest,
+            ) -> McpResult<MiddlewareDecision> {
+                if !self.cache_hit {
+                    return Ok(MiddlewareDecision::Continue);
+                }
+                let field = match request.method.as_str() {
+                    "tools/list" => "tools",
+                    "resources/list" => "resources",
+                    "resources/templates/list" => "resourceTemplates",
+                    "prompts/list" => "prompts",
+                    _ => unreachable!("test sends only list methods"),
+                };
+                assert!(ctx.mark_response_cache_hit(1));
+                let mut value = serde_json::json!({
+                    "resultType": "complete", "ttlMs": 10, "cacheScope": "public",
+                });
+                value[field] = serde_json::json!([]);
+                Ok(MiddlewareDecision::Respond(value))
+            }
+
+            fn on_response(
+                &self,
+                ctx: &McpContext,
+                _request: &JsonRpcRequest,
+                mut value: serde_json::Value,
+            ) -> McpResult<serde_json::Value> {
+                assert_eq!(value["cacheScope"], "private");
+                value["_meta"]["com.example/request"] = ctx.request_id().into();
+                match self.change {
+                    Change::Personalize => value["ttlMs"] = 8.into(),
+                    Change::Publish => value["cacheScope"] = "public".into(),
+                    Change::Extend => value["ttlMs"] = 11.into(),
+                }
+                Ok(value)
+            }
+        }
+
+        for change in [None, Some(Change::Personalize), Some(Change::Publish), Some(Change::Extend)] {
+            for cache_hit in [false, true] {
+                if change.is_none() && cache_hit {
+                    continue;
+                }
+                let builder = Server::new("public-catalog", "1.0");
+                let mut server = match change {
+                    None => builder,
+                    Some(change) => builder.middleware(CatalogMiddleware { cache_hit, change }),
+                }.build();
+                Arc::get_mut(&mut server.router).unwrap().set_final_cache_hint_policy(
+                    CacheTtl::milliseconds(10),
+                    CacheTtl::milliseconds(10),
+                    fastmcp_protocol::CacheScope::Public,
+                );
+                let server = Arc::new(server);
+                for method in ["tools/list", "resources/list", "resources/templates/list", "prompts/list"] {
+                    for owned in [false, true] {
+                        let inbound = InboundRequestContext::new(
+                            Cx::for_testing(), 11, InboundRequestTransport::Memory,
+                        );
+                        let request = JsonRpcRequest::new(method, Some(serde_json::json!({
+                            "_meta": {
+                                MODERN_PROTOCOL_VERSION_METADATA_KEY: MODERN_PROTOCOL_VERSION,
+                                FINAL_CLIENT_CAPABILITIES_META_KEY: {},
+                            },
+                        })), 11_i64);
+                        let response = if owned {
+                            block_on(Arc::clone(&server).dispatch_with_protocol_policy_owned(
+                                ProtocolPolicy::ModernOnly, &inbound, request, None, None, None, None,
+                                McpRequestCancellation::new(), None, Arc::new(|_| {}),
+                            ))
+                        } else {
+                            block_on(server.dispatch_stateless(&inbound, &request))
+                        }.expect("catalog request has a response");
+                        match change {
+                            None => {
+                                let result = response.result.unwrap();
+                                assert_eq!(result["cacheScope"], "public");
+                                assert_eq!(result["ttlMs"], 10);
+                            }
+                            Some(Change::Personalize) => {
+                                let result = response.result.unwrap();
+                                assert_eq!(result["cacheScope"], "private");
+                                assert_eq!(result["ttlMs"], 8);
+                                assert_eq!(result["_meta"]["com.example/request"], 11);
+                            }
+                            Some(Change::Publish | Change::Extend) => {
+                                assert!(response.result.is_none());
+                                assert_eq!(
+                                    response.error.unwrap().code,
+                                    i32::from(McpErrorCode::InternalError).into(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_response_cache_accepts_only_a_missing_or_complete_discriminator() {
+        let ceiling = CacheTtl::milliseconds(DISCOVERY_CACHE_TTL_MS);
+        let mut value = serde_json::json!({"ttlMs": 5, "cacheScope": "private"});
+        assert!(check_private_cache_step(SERVER_DISCOVER_METHOD, &value, Some(&ceiling)).is_ok());
+        assert!(check_private_cache_step("resources/read", &value, Some(&ceiling)).is_err());
+        for invalid in [serde_json::Value::Null, serde_json::json!(false), serde_json::json!("task")] {
+            value["resultType"] = invalid;
+            assert!(check_private_cache_step(SERVER_DISCOVER_METHOD, &value, Some(&ceiling)).is_err());
+        }
+    }
+
+    #[test]
+    fn input_required_resource_middleware_has_no_ttl_authority() {
+        let challenge = serde_json::json!({
+            "resultType": "input_required", "ttlMs": 100, "cacheScope": "public",
+        });
+        assert_eq!(check_private_cache_step("resources/read", &challenge, None).unwrap(), None);
+        assert!(check_private_cache_step("resources/read", &challenge, Some(&CacheTtl::milliseconds(1))).is_err());
+        let complete = serde_json::json!({
+            "resultType": "complete", "ttlMs": 0, "cacheScope": "private",
+        });
+        assert!(check_private_cache_step("resources/read", &complete, None).is_err());
+    }
+
     #[cfg(feature = "tasks")]
     #[test]
     fn final_core_middleware_preserves_open_response_metadata() {
@@ -35710,10 +37215,24 @@ mod lib_unit_tests {
         let runner = runtime
             .install_task_service(1, Arc::new(FinalTasksTestSupervisor))
             .expect("test final Tasks service must install");
-        // Readiness-only fixtures may stay detached. Tests that execute work
-        // enter with_final_tasks_test_runtime before calling this helper.
-        let service_cx = Cx::current().unwrap_or_else(Cx::for_testing);
-        let mut service = Box::pin(async move { runner.run(&service_cx).await });
+        // Task services require a caller timer driver; synthesize a dedicated
+        // current-thread runtime when called from a synchronous test outside
+        // `with_final_tasks_test_runtime`.
+        let (owned_runtime, service_cx) = match Cx::current() {
+            Some(cx) if cx.timer_driver().is_some() => (None, cx),
+            _ => {
+                let rt = RuntimeBuilder::current_thread()
+                    .blocking_threads(0, 0)
+                    .build()
+                    .expect("build current-thread runtime for final Tasks test service");
+                let cx = rt.block_on(async { Cx::current().unwrap() });
+                (Some(rt), cx)
+            }
+        };
+        let mut service = Box::pin(async move {
+            let _keep_runtime_alive = owned_runtime;
+            runner.run(&service_cx).await
+        });
         let mut poll_cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(
             Future::poll(service.as_mut(), &mut poll_cx).is_pending(),
@@ -35890,7 +37409,11 @@ mod lib_unit_tests {
                 }),
             )
             .expect("test task service installs");
-        let service_cx = Cx::for_testing();
+        let service_runtime = RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .expect("build current-thread runtime for final Tasks test service");
+        let service_cx = service_runtime.block_on(async { Cx::current().unwrap() });
         let mut service = Box::pin(runner.run(&service_cx));
 
         assert!(matches!(
@@ -56121,6 +57644,172 @@ mod lib_unit_tests {
         });
     }
 
+    async fn live_http_subscription_keepalive_probe(
+        cx: &Cx,
+        enabled: bool,
+        depart: bool,
+    ) -> Result<(), String> {
+        let bound = Server::new("subscription-keepalive", "1")
+            .protocol_policy(ProtocolPolicy::ModernOnly)
+            .unwrap()
+            .http_config(HttpServerConfig::new().subscription_keepalive_interval(
+                enabled.then_some(Duration::from_millis(40)),
+            ))
+            .build()
+            .bind_http(cx, "127.0.0.1:0")
+            .await
+            .map_err(|error| error.to_string())?;
+        let address = bound.local_addr().map_err(|error| error.to_string())?;
+        let registry = Arc::clone(&bound.endpoint.server.final_subscriptions);
+        let limiter = Arc::clone(&bound.connection_limiter);
+        let client_registry = Arc::clone(&registry);
+        let client_limiter = Arc::clone(&limiter);
+        let owner = cx.clone();
+        let controller = thread::spawn(move || {
+            struct Stop(Cx);
+            impl Drop for Stop {
+                fn drop(&mut self) {
+                    self.0.cancel_with(CancelKind::User, Some("keepalive peer settled"));
+                }
+            }
+            fn line(peer: &mut std::net::TcpStream, ending: &[u8]) -> Vec<u8> {
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(ending) {
+                    let mut byte = [0_u8; 1];
+                    std::io::Read::read_exact(peer, &mut byte).unwrap();
+                    bytes.push(byte[0]);
+                    assert!(bytes.len() <= 8192);
+                }
+                bytes
+            }
+            fn chunk(peer: &mut std::net::TcpStream) -> Vec<u8> {
+                let size = line(peer, b"\r\n");
+                let size = usize::from_str_radix(
+                    std::str::from_utf8(&size[..size.len() - 2]).unwrap(), 16,
+                ).unwrap();
+                assert!(size <= 8192);
+                let mut bytes = vec![0_u8; size + 2];
+                std::io::Read::read_exact(peer, &mut bytes).unwrap();
+                assert_eq!(&bytes[size..], b"\r\n");
+                bytes.truncate(size);
+                bytes
+            }
+            fn notification(bytes: &[u8]) -> JsonRpcMessage {
+                let frame = std::str::from_utf8(bytes).unwrap();
+                assert!(frame.starts_with("event: message\n"));
+                assert!(frame.ends_with("\n\n"));
+                assert!(!frame.lines().any(|line| line.starts_with("id:") || line.starts_with("retry:")));
+                let data = frame.lines().filter_map(|line| line.strip_prefix("data: "))
+                    .collect::<Vec<_>>();
+                assert_eq!(data.len(), 1);
+                Codec::new().decode_complete_message(data[0].as_bytes()).unwrap()
+            }
+            let _stop = Stop(owner.clone());
+            let mut peer = std::net::TcpStream::connect(address).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            peer.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+            let body = serde_json::to_vec(&JsonRpcRequest::new(
+                SUBSCRIPTIONS_LISTEN,
+                Some(serde_json::json!({
+                    "notifications": {"toolsListChanged": true},
+                    "_meta": {
+                        MODERN_PROTOCOL_VERSION_METADATA_KEY: MODERN_PROTOCOL_VERSION,
+                        FINAL_CLIENT_CAPABILITIES_META_KEY: {},
+                    },
+                })),
+                947_i64,
+            )).unwrap();
+            std::io::Write::write_all(&mut peer, &live_http_post("/mcp", &body, &[
+                ("Accept", "text/event-stream"),
+                ("MCP-Protocol-Version", MODERN_PROTOCOL_VERSION),
+                ("Mcp-Method", SUBSCRIPTIONS_LISTEN),
+            ])).unwrap();
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            let head = line(&mut peer, b"\r\n\r\n");
+            assert!(head.starts_with(b"HTTP/1.1 200"));
+            let acknowledgement = notification(&chunk(&mut peer));
+            assert!(matches!(
+                acknowledgement,
+                JsonRpcMessage::Request(ref value)
+                    if final_subscription_acknowledgement_notification(value),
+            ));
+
+            if depart {
+                peer.shutdown(std::net::Shutdown::Both).unwrap();
+                drop(peer);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !client_registry.inner.lock().unwrap().entries.is_empty()
+                    || client_limiter.active.load(Ordering::Acquire) != 0
+                    || client_registry.admission.lock().unwrap().total != 0
+                {
+                    assert!(Instant::now() < deadline, "quiet departed peer retained capacity");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                assert!(owner.checkpoint().is_ok());
+                assert_eq!(client_registry.admission.lock().unwrap().total, 0);
+                return;
+            }
+            if enabled {
+                for _ in 0..2 {
+                    assert_eq!(chunk(&mut peer), b": keepalive\n\n");
+                }
+            } else {
+                peer.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+                let mut byte = [0_u8; 1];
+                let error = std::io::Read::read(&mut peer, &mut byte).unwrap_err();
+                assert!(matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+                peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            }
+            assert_eq!(client_registry.inner.lock().unwrap().entries.len(), 1);
+            owner.cancel_with(CancelKind::User, Some("keepalive graceful terminal"));
+            let mut terminal_seen = false;
+            for _ in 0..16 {
+                let bytes = chunk(&mut peer);
+                if bytes.is_empty() {
+                    assert!(terminal_seen);
+                    let mut byte = [0_u8; 1];
+                    assert_eq!(std::io::Read::read(&mut peer, &mut byte).unwrap(), 0);
+                    return;
+                }
+                assert!(!terminal_seen, "no heartbeat or data may follow the terminal");
+                if bytes == b": keepalive\n\n" {
+                    assert!(enabled);
+                    continue;
+                }
+                assert!(subscription_cancellation_for(&notification(&bytes), 947));
+                terminal_seen = true;
+            }
+            panic!("keepalive stream did not finish its terminal framing");
+        });
+        let serving = bound.serve(cx).await.map_err(|error| error.to_string())?;
+        controller.join().map_err(|_| "keepalive peer panicked".to_owned())?;
+        require_quiescent_http_shutdown(serving, "subscription keepalive").await?;
+        assert_eq!(limiter.active.load(Ordering::Acquire), 0);
+        assert_eq!(registry.admission.lock().unwrap().total, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn live_http_subscription_keepalives_follow_acknowledgement_and_end_at_terminal() {
+        run_live_http_test(|cx| async move {
+            live_http_subscription_keepalive_probe(&cx, true, false).await
+        });
+    }
+
+    #[test]
+    fn live_http_subscription_keepalives_can_be_disabled_without_closing_the_stream() {
+        run_live_http_test(|cx| async move {
+            live_http_subscription_keepalive_probe(&cx, false, false).await
+        });
+    }
+
+    #[test]
+    fn live_http_subscription_keepalives_reclaim_departed_peer_without_stopping_listener() {
+        run_live_http_test(|cx| async move {
+            live_http_subscription_keepalive_probe(&cx, true, true).await
+        });
+    }
+
     #[test]
     fn live_http_subscription_cancellation_cannot_be_replaced_by_response_middleware() {
         run_live_http_test(|cx| async move {
@@ -59071,6 +60760,154 @@ mod lib_unit_tests {
     }
 
     #[test]
+    fn http_sse_keepalive_requires_acknowledgement_and_keeps_distinct_idle_semantics() {
+        let config = HttpServerConfig::new();
+        assert_eq!(config.subscription_keepalive_interval, Some(Duration::from_secs(15)));
+        let mut subscription = HttpSseKeepalive::new(&config, true, asupersync::Time::ZERO);
+        assert!(subscription.due_chunk(asupersync::Time::from_secs(60)).is_none());
+        let acknowledgement = SseEvent::message(
+            serde_json::to_string(&JsonRpcRequest::notification(
+                "notifications/subscriptions/acknowledged",
+                Some(serde_json::json!({
+                    "notifications": {"toolsListChanged": true},
+                    "_meta": {FINAL_SUBSCRIPTION_ID_META_KEY: 937},
+                })),
+            ))
+            .unwrap(),
+        );
+        subscription.event_written(&acknowledgement, asupersync::Time::from_secs(60));
+        assert!(subscription.due_chunk(asupersync::Time::from_secs(74)).is_none());
+        assert_eq!(
+            subscription.due_chunk(asupersync::Time::from_secs(75)),
+            Some(b"D\r\n: keepalive\n\n\r\n".as_slice()),
+        );
+        subscription.event_written(
+            &SseEvent::message("an application event was flushed"),
+            asupersync::Time::from_secs(75),
+        );
+        assert!(subscription.due_chunk(asupersync::Time::from_secs(89)).is_none());
+        assert!(subscription.due_chunk(asupersync::Time::from_secs(90)).is_some());
+
+        let disabled = config.subscription_keepalive_interval(None);
+        let mut subscription = HttpSseKeepalive::new(&disabled, true, asupersync::Time::ZERO);
+        subscription.event_written(&acknowledgement, asupersync::Time::ZERO);
+        assert!(subscription.due_chunk(asupersync::Time::from_secs(60)).is_none());
+        let ordinary = HttpSseKeepalive::new(&disabled, false, asupersync::Time::ZERO);
+        assert!(ordinary.due_chunk(asupersync::Time::from_secs(1)).is_none());
+        assert_eq!(
+            ordinary.due_chunk(asupersync::Time::from_secs(2)),
+            Some(b"2\r\n:\n\r\n".as_slice()),
+            "ordinary probes have no blank line and do not reset progress-based idle",
+        );
+    }
+
+    #[test]
+    fn http_sse_keepalive_late_authority_loss_never_resumes_a_partial_chunk() {
+        for boundary in 0..5 {
+            for partial in [false, true] {
+                let cx = Cx::for_testing();
+                let listener = Cx::for_testing();
+                let shutdown = HttpListenerShutdown::new(&listener);
+                let fixture = request_notification_admission_fixture(&cx, None, None);
+                let cancellation = fixture.admission.request_cancellation.clone();
+                let revoked = McpRequestCancellation::new();
+                assert!(fixture.context.set_auth(
+                    fastmcp_core::AuthContext::with_subject("keepalive-owner")
+                        .with_verification_cancellation(revoked.clone()),
+                ));
+                let polls = AtomicUsize::new(0);
+                let written = Mutex::new(Vec::new());
+                let operation = std::future::poll_fn(|_| {
+                    let count = polls.fetch_add(1, Ordering::AcqRel);
+                    written.lock().unwrap().extend_from_slice(if count == 0 {
+                        b"D\r\n: keep".as_slice()
+                    } else {
+                        b"alive\n\n\r\n".as_slice()
+                    });
+                    if count == 0 {
+                        std::task::Poll::Pending
+                    } else {
+                        std::task::Poll::Ready(Ok(()))
+                    }
+                });
+                let mut write = Box::pin(guard_http_sse_keepalive(
+                    &cx,
+                    &shutdown,
+                    &cancellation,
+                    &fixture.delivery,
+                    operation,
+                ));
+                let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+                if partial {
+                    assert!(write.as_mut().poll(&mut task).is_pending());
+                    assert_eq!(polls.load(Ordering::Acquire), 1);
+                }
+                match boundary {
+                    0 => {}
+                    1 => { cancellation.cancel_by_peer(); }
+                    2 => { assert!(fixture.delivery.mark_cancellation_enqueued()); }
+                    3 => { shutdown.request(); }
+                    _ => { revoked.cancel(); }
+                }
+                if boundary == 0 {
+                    if !partial {
+                        assert!(write.as_mut().poll(&mut task).is_pending());
+                    }
+                    assert_eq!(write.as_mut().poll(&mut task), std::task::Poll::Ready(Ok(true)));
+                    assert_eq!(written.lock().unwrap().as_slice(), b"D\r\n: keepalive\n\n\r\n");
+                    assert_eq!(polls.load(Ordering::Acquire), 2);
+                } else {
+                    let expected = if partial || boundary == 4 { Err(()) } else { Ok(false) };
+                    assert_eq!(write.as_mut().poll(&mut task), std::task::Poll::Ready(expected));
+                    assert_eq!(polls.load(Ordering::Acquire), usize::from(partial));
+                    assert_eq!(
+                        written.lock().unwrap().as_slice(),
+                        if partial { b"D\r\n: keep".as_slice() } else { b"".as_slice() },
+                        "revoked output cannot append either a comment suffix or a terminal",
+                    );
+                }
+                assert!(cx.checkpoint().is_ok());
+                assert!(listener.checkpoint().is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn http_sse_keepalive_refuses_unacknowledged_and_expired_request_authority() {
+        for boundary in 0..3 {
+            let cx = Cx::for_testing();
+            let shutdown = HttpListenerShutdown::new(&cx);
+            let mut fixture = request_notification_admission_fixture(&cx, None, None);
+            let cancellation = fixture.admission.request_cancellation.clone();
+            match boundary {
+                0 => {
+                    *fixture.admission.election.phase.lock().unwrap() =
+                        FinalSubscriptionPhase::Opening;
+                }
+                1 => { drop(fixture.scope.take()); }
+                _ => {
+                    assert!(fixture.context.set_auth(
+                        fastmcp_core::AuthContext::with_subject("expired-keepalive")
+                            .with_verification_valid_until(Instant::now()),
+                    ));
+                }
+            }
+            let polls = AtomicUsize::new(0);
+            let mut write = Box::pin(guard_http_sse_keepalive(
+                &cx, &shutdown, &cancellation, &fixture.delivery,
+                async { polls.fetch_add(1, Ordering::AcqRel); Ok(()) },
+            ));
+            let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+            assert_eq!(
+                write.as_mut().poll(&mut task),
+                std::task::Poll::Ready(if boundary == 0 { Ok(false) } else { Err(()) }),
+            );
+            assert_eq!(polls.load(Ordering::Acquire), 0);
+            assert!(cx.checkpoint().is_ok());
+        }
+    }
+
+    #[test]
     fn subscription_transport_admits_request_progress_and_opted_in_logs() {
         for (expected, actual) in [
             (serde_json::json!("marker"), serde_json::json!("marker")),
@@ -59212,6 +61049,242 @@ mod lib_unit_tests {
                         .delivery
                         .allows_subscription_message(&JsonRpcMessage::Request(notification),)
                 );
+            }
+        }
+    }
+
+    mod subscription_authorization_tests {
+        use super::*;
+        use fastmcp_core::AuthContext;
+
+        fn filter() -> SubscriptionFilter {
+            SubscriptionFilter {
+                tools_list_changed: Some(true),
+                ..SubscriptionFilter::default()
+            }
+        }
+
+        fn context(cx: &Cx, id: u64, revocation: &McpRequestCancellation) -> McpContext {
+            McpContext::new(cx.clone(), id).with_auth(
+                AuthContext::with_subject("subscription-owner")
+                    .with_verification_cancellation(revocation.clone()),
+            )
+        }
+
+        #[test]
+        fn subscription_transport_request_notifications_recheck_auth_authority() {
+            for progress in [false, true] {
+                for expired in [false, true] {
+                    let cx = Cx::for_testing();
+                    let fixture = request_notification_admission_fixture(
+                        &cx,
+                        Some("marker".into()),
+                        Some(McpLogLevel::Info),
+                    );
+                    let revocation = McpRequestCancellation::new();
+                    let mut auth = AuthContext::with_subject("subscription-owner")
+                        .with_verification_cancellation(revocation.clone());
+                    if expired {
+                        auth = auth.with_verification_valid_until(Instant::now());
+                    }
+                    assert!(fixture.context.set_auth(auth));
+                    let notification = if progress {
+                        request_progress_notification(serde_json::json!("marker"))
+                    } else {
+                        request_log_notification("info")
+                    };
+                    let message = JsonRpcMessage::Request(notification);
+                    if !expired {
+                        assert!(fixture.delivery.allows_subscription_message(&message));
+                        assert!(revocation.cancel());
+                    }
+                    assert!(!fixture.delivery.allows_subscription_message(&message));
+                    assert!(fixture.admission.refused.load(Ordering::Acquire));
+                    assert!(fixture.context.ensure_live().is_ok());
+                    assert!(cx.checkpoint().is_ok());
+                }
+            }
+        }
+
+        #[test]
+        fn subscription_stale_auth_refuses_admission_before_acknowledgement() {
+            for expired in [false, true] {
+                let server = Server::new("subscription-auth", "1").build();
+                let cx = Cx::for_testing();
+                let revocation = McpRequestCancellation::new();
+                let mut auth = AuthContext::with_subject("subscription-owner")
+                    .with_verification_cancellation(revocation.clone());
+                if expired {
+                    auth = auth.with_verification_valid_until(Instant::now());
+                } else {
+                    assert!(revocation.cancel());
+                }
+                let ctx = McpContext::new(cx.clone(), 101).with_auth(auth);
+                let seen = Arc::new(AtomicUsize::new(0));
+                let callback_seen = Arc::clone(&seen);
+                let error = server
+                    .open_subscription_listen_in_context(
+                        &ctx,
+                        RequestId::Number(101),
+                        filter(),
+                        Arc::new(move |_| {
+                            callback_seen.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    )
+                    .err()
+                    .expect("stale authentication must refuse before acknowledgement");
+                assert_eq!(error.code, McpErrorCode::ResourceForbidden);
+                assert_eq!(error.message, "Authentication failed");
+                assert!(error.data.is_none());
+                assert_eq!(seen.load(Ordering::SeqCst), 0);
+                assert!(
+                    server
+                        .final_subscriptions
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .entries
+                        .is_empty()
+                );
+                assert_eq!(
+                    server.final_subscriptions.admission.lock().unwrap().total,
+                    0
+                );
+                assert!(ctx.ensure_live().is_ok());
+                assert!(cx.checkpoint().is_ok());
+            }
+        }
+
+        #[test]
+        fn subscription_revocation_stops_catalog_delivery_without_cancelling_siblings() {
+            let server = Server::new("subscription-auth", "1").build();
+            let cx = Cx::for_testing();
+            let revoked = McpRequestCancellation::new();
+            let healthy = McpRequestCancellation::new();
+            let contexts = [context(&cx, 101, &revoked), context(&cx, 102, &healthy)];
+            let seen = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+            let mut handles = Vec::new();
+            for (index, ctx) in contexts.iter().enumerate() {
+                let callback_seen = Arc::clone(&seen[index]);
+                handles.push(
+                    server
+                        .open_subscription_listen_in_context(
+                            ctx,
+                            RequestId::Number(if index == 0 { 101 } else { 102 }),
+                            filter(),
+                            Arc::new(move |_| {
+                                callback_seen.fetch_add(1, Ordering::SeqCst);
+                            }),
+                        )
+                        .unwrap(),
+                );
+            }
+            assert_eq!(
+                server
+                    .publish_subscription_notification(ServerNotification::ToolsListChanged(None))
+                    .unwrap(),
+                2
+            );
+            assert_eq!(seen[0].load(Ordering::SeqCst), 2);
+            assert_eq!(seen[1].load(Ordering::SeqCst), 2);
+
+            assert!(revoked.cancel());
+            assert_eq!(
+                server
+                    .publish_subscription_notification(ServerNotification::ToolsListChanged(None))
+                    .unwrap(),
+                1
+            );
+            assert_eq!(seen[0].load(Ordering::SeqCst), 2);
+            assert_eq!(seen[1].load(Ordering::SeqCst), 3);
+            assert_eq!(
+                server
+                    .final_subscriptions
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .entries
+                    .len(),
+                1
+            );
+            assert!(contexts.iter().all(|ctx| ctx.ensure_live().is_ok()));
+            assert!(cx.checkpoint().is_ok());
+            assert!(!healthy.is_cancel_requested());
+            drop(handles);
+            let admission = server.final_subscriptions.admission.lock().unwrap();
+            assert_eq!(admission.total, 0);
+            assert!(admission.principals.is_empty());
+        }
+
+        #[test]
+        fn subscription_queued_catalog_event_rechecks_auth_after_acknowledgement() {
+            for revoke_after_enqueue in [false, true] {
+                let server = Arc::new(Server::new("subscription-auth", "1").build());
+                let cx = Cx::for_testing();
+                let revocation = McpRequestCancellation::new();
+                let ctx = context(&cx, 101, &revocation);
+                let seen = Arc::new(Mutex::new(Vec::new()));
+                let callback_seen = Arc::clone(&seen);
+                let callback_server = Arc::downgrade(&server);
+                let callback_revocation = revocation.clone();
+                let opened = server.open_subscription_listen_in_context(
+                    &ctx,
+                    RequestId::Number(101),
+                    filter(),
+                    Arc::new(move |notification| {
+                        let acknowledged =
+                            notification.method == "notifications/subscriptions/acknowledged";
+                        callback_seen.lock().unwrap().push(notification.method);
+                        if acknowledged {
+                            assert_eq!(
+                                callback_server
+                                    .upgrade()
+                                    .unwrap()
+                                    .publish_subscription_notification(
+                                        ServerNotification::ToolsListChanged(None),
+                                    )
+                                    .unwrap(),
+                                1
+                            );
+                            if revoke_after_enqueue {
+                                assert!(callback_revocation.cancel());
+                            }
+                        }
+                    }),
+                );
+                if revoke_after_enqueue {
+                    assert_eq!(
+                        opened.err().expect("queued event lost its authority").code,
+                        McpErrorCode::RequestCancelled
+                    );
+                    assert_eq!(
+                        *seen.lock().unwrap(),
+                        vec!["notifications/subscriptions/acknowledged".to_owned()]
+                    );
+                } else {
+                    assert_eq!(
+                        *seen.lock().unwrap(),
+                        vec![
+                            "notifications/subscriptions/acknowledged".to_owned(),
+                            "notifications/tools/list_changed".to_owned(),
+                        ]
+                    );
+                    drop(opened.unwrap());
+                }
+                assert!(
+                    server
+                        .final_subscriptions
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .entries
+                        .is_empty()
+                );
+                let admission = server.final_subscriptions.admission.lock().unwrap();
+                assert_eq!(admission.total, 0);
+                assert!(admission.principals.is_empty());
+                assert!(ctx.ensure_live().is_ok());
+                assert!(cx.checkpoint().is_ok());
             }
         }
     }
@@ -64452,6 +66525,160 @@ mod lib_unit_tests {
                 .response(201)
                 .is_some_and(|response| response.error.is_none())
         );
+    }
+
+    #[test]
+    fn owned_dispatch_rechecks_auth_before_flushing_progress_and_final_logs() {
+        #[derive(Debug)]
+        struct RevocableAuth(McpRequestCancellation);
+
+        impl AuthProvider for RevocableAuth {
+            fn authenticate(
+                &self,
+                _ctx: &McpContext,
+                _request: AuthRequest<'_>,
+            ) -> McpResult<AuthContext> {
+                Ok(AuthContext::with_subject("progress-owner")
+                    .with_verification_cancellation(self.0.clone()))
+            }
+        }
+
+        struct QueuedProgress {
+            revocation: McpRequestCancellation,
+            revoke: bool,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl ToolHandler for QueuedProgress {
+            fn definition(&self) -> Tool {
+                Tool {
+                    name: "queued_auth_progress".to_owned(),
+                    description: None,
+                    input_schema: serde_json::json!({"type": "object"}),
+                    output_schema: None,
+                    icon: None,
+                    version: None,
+                    tags: Vec::new(),
+                    annotations: None,
+                }
+            }
+
+            fn execution_mode(&self) -> ToolExecutionMode {
+                ToolExecutionMode::Async
+            }
+
+            fn call(
+                &self,
+                ctx: &McpContext,
+                _arguments: serde_json::Value,
+            ) -> McpResult<Vec<Content>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                // Admission occurs while authentication is current. The
+                // request owner flushes this slot only after the tool returns.
+                ctx.report_progress(1.0, Some("private queued progress"));
+                if self.revoke {
+                    assert!(self.revocation.cancel());
+                }
+                assert!(ctx.ensure_live().is_ok());
+                Ok(vec![Content::text("finished")])
+            }
+
+            fn call_final_outcome_async_in_request<'a>(
+                &'a self,
+                ctx: &'a McpContext,
+                _request_cx: &'a Cx,
+                arguments: serde_json::Value,
+            ) -> BoxFuture<'a, fastmcp_core::McpOutcome<FinalToolOutcome>> {
+                Box::pin(async move {
+                    match self
+                        .call(ctx, arguments)
+                        .and_then(crate::handler::promote_legacy_tool_content)
+                    {
+                        Ok(result) => fastmcp_core::Outcome::Ok(FinalToolOutcome::Complete(result)),
+                        Err(error) => fastmcp_core::Outcome::Err(error),
+                    }
+                })
+            }
+        }
+
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            for revoke in [false, true] {
+                let cx = Cx::current().unwrap();
+                let revocation = McpRequestCancellation::new();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let server = Arc::new(
+                    Server::new("queued-progress-auth", "1")
+                        .log_level(Level::Debug)
+                        .auth_provider(RevocableAuth(revocation.clone()))
+                        .tool(QueuedProgress {
+                            revocation,
+                            revoke,
+                            calls: Arc::clone(&calls),
+                        })
+                        .build(),
+                );
+                let inbound =
+                    InboundRequestContext::new(cx.clone(), 701, InboundRequestTransport::Memory);
+                let request = JsonRpcRequest::new(
+                    "tools/call",
+                    Some(serde_json::json!({
+                        "name": "queued_auth_progress",
+                        "arguments": {},
+                        "_meta": {
+                            MODERN_PROTOCOL_VERSION_METADATA_KEY: MODERN_PROTOCOL_VERSION,
+                            FINAL_CLIENT_CAPABILITIES_META_KEY: {},
+                            "progressToken": "auth-progress",
+                            "io.modelcontextprotocol/logLevel": "info",
+                        },
+                    })),
+                    701_i64,
+                );
+                let seen = Arc::new(Mutex::new(Vec::new()));
+                let callback_seen = Arc::clone(&seen);
+                let response = server
+                    .dispatch_stateless_owned_with_cancellation(
+                        &inbound,
+                        request,
+                        None,
+                        None,
+                        None,
+                        None,
+                        McpRequestCancellation::new(),
+                        None,
+                        Arc::new(move |notification| {
+                            callback_seen.lock().unwrap().push(notification);
+                        }),
+                        None,
+                        extensions::TaskControlReceipt::default(),
+                    )
+                    .await
+                    .expect("an id-bearing tool call returns its terminal response");
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert!(cx.checkpoint().is_ok());
+                let notifications = seen.lock().unwrap();
+                if revoke {
+                    assert_eq!(
+                        response.error.unwrap().code,
+                        i32::from(McpErrorCode::ResourceForbidden).into()
+                    );
+                    assert!(notifications.is_empty());
+                } else {
+                    assert!(response.error.is_none(), "{response:?}");
+                    assert_eq!(
+                        notifications
+                            .iter()
+                            .map(|notification| notification.method.as_str())
+                            .collect::<Vec<_>>(),
+                        vec!["notifications/progress", "notifications/message"]
+                    );
+                    assert_eq!(
+                        notifications[0].params.as_ref().unwrap()["message"],
+                        "private queued progress"
+                    );
+                }
+            }
+        });
     }
 
     #[test]
@@ -70773,6 +73000,182 @@ mod lib_unit_tests {
                 assert!(queue.events.is_empty());
                 assert_eq!((queue.retained_events, queue.retained_bytes), (0, 0));
             }
+        }
+    }
+
+    fn assert_final_subscription_refill_turn(opening: bool, over_limit: bool) {
+        fn event(sequence: usize) -> ServerNotification {
+            ServerNotification::ToolsListChanged(Some(
+                fastmcp_protocol::FinalEmptyNotificationParams {
+                    additional: [("sequence".to_owned(), serde_json::json!(sequence))]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+            ))
+        }
+
+        let server = Arc::new(Server::new("bounded-subscription-turn", "1.0.0").build());
+        let sibling_frames = Arc::new(Mutex::new(Vec::new()));
+        let sibling_sender = Arc::clone(&sibling_frames);
+        let sibling = server
+            .open_subscription_listen(
+                RequestId::Number(735),
+                SubscriptionFilter {
+                    resources_list_changed: Some(true),
+                    ..SubscriptionFilter::default()
+                },
+                Arc::new(move |notification| sibling_sender.lock().unwrap().push(notification)),
+            )
+            .expect("an independent subscription remains available");
+
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let sender_frames = Arc::clone(&frames);
+        let sender_server = Arc::downgrade(&server);
+        let refused = Arc::new(AtomicUsize::new(0));
+        let sender_refused = Arc::clone(&refused);
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let sender_max_active = Arc::clone(&max_active);
+        let active = AtomicUsize::new(0);
+        // The negative changes only the requested burst length. This finite
+        // cap also makes a regression fail without hanging the test process.
+        let requested_events = MAX_FINAL_SUBSCRIPTION_EVENTS_PER_TURN + usize::from(over_limit);
+        let sender: NotificationSender = Arc::new(move |notification| {
+            let active_count = active.fetch_add(1, Ordering::AcqRel) + 1;
+            sender_max_active.fetch_max(active_count, Ordering::AcqRel);
+            let next = if notification.method == "notifications/subscriptions/acknowledged" {
+                opening.then_some(0)
+            } else {
+                assert_eq!(notification.method, "notifications/tools/list_changed");
+                let sequence = usize::try_from(
+                    notification.params.as_ref().unwrap()["sequence"]
+                        .as_u64()
+                        .unwrap(),
+                )
+                .unwrap();
+                (sequence + 1 < requested_events).then_some(sequence + 1)
+            };
+            sender_frames.lock().unwrap().push(notification);
+            if let Some(next) = next {
+                let delivered = sender_server
+                    .upgrade()
+                    .expect("the synchronous publisher is still owned")
+                    .publish_subscription_notification(event(next))
+                    .expect("bounded catalog event remains valid");
+                if delivered == 0 {
+                    sender_refused.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    assert_eq!(delivered, 1);
+                }
+            }
+            active.fetch_sub(1, Ordering::AcqRel);
+        });
+        let opened = server.open_subscription_listen(
+            RequestId::Number(736),
+            SubscriptionFilter {
+                tools_list_changed: Some(true),
+                ..SubscriptionFilter::default()
+            },
+            sender,
+        );
+        let target = if opening && over_limit {
+            match opened {
+                Err(error) => assert_eq!(error.code, McpError::request_cancelled().code),
+                Ok(_) => panic!("continuously refilled opening must terminate within its turn"),
+            }
+            None
+        } else {
+            Some(opened.expect("an admissible opening returns its lifetime handle"))
+        };
+        if !opening {
+            assert_eq!(
+                server.publish_subscription_notification(event(0)).unwrap(),
+                1,
+                "the original event was delivered before any stream-local overflow"
+            );
+        }
+
+        let assert_frames = |bursts: usize| {
+            let frames = frames.lock().unwrap();
+            assert_eq!(frames.len(), 1 + bursts * MAX_FINAL_SUBSCRIPTION_EVENTS_PER_TURN);
+            assert_eq!(frames[0].method, "notifications/subscriptions/acknowledged");
+            for (index, frame) in frames.iter().skip(1).enumerate() {
+                assert_eq!(frame.method, "notifications/tools/list_changed");
+                let params = frame.params.as_ref().unwrap();
+                assert_eq!(
+                    params["sequence"],
+                    serde_json::json!(index % MAX_FINAL_SUBSCRIPTION_EVENTS_PER_TURN),
+                    "every admitted burst keeps its exact FIFO ordering"
+                );
+                assert_eq!(params["_meta"][FINAL_SUBSCRIPTION_ID_META_KEY], 736);
+            }
+        };
+        assert_frames(1);
+        assert_eq!(refused.load(Ordering::Acquire), usize::from(over_limit));
+        assert_eq!(max_active.load(Ordering::Acquire), 1);
+        if let Some(target) = &target {
+            assert_eq!(
+                *target.lease().election.phase.lock().unwrap(),
+                if over_limit {
+                    FinalSubscriptionPhase::PeerTerminated
+                } else {
+                    FinalSubscriptionPhase::Active
+                }
+            );
+            let queue = target.lease().election.opening_events.lock().unwrap();
+            assert!(queue.events.is_empty());
+            assert_eq!(
+                (queue.retained_events, queue.retained_bytes, queue.admitted_in_turn),
+                (0, 0, 0)
+            );
+        }
+        if !over_limit {
+            assert_eq!(server.publish_subscription_notification(event(0)).unwrap(), 1);
+            assert_frames(2);
+        }
+        assert_eq!(
+            server
+                .publish_subscription_notification(ServerNotification::ResourcesListChanged(None))
+                .unwrap(),
+            1,
+            "overflow cannot retire an unrelated listener"
+        );
+        assert_eq!(sibling_frames.lock().unwrap().len(), 2);
+        assert_eq!(
+            *sibling.lease().election.phase.lock().unwrap(),
+            FinalSubscriptionPhase::Active
+        );
+        assert_eq!(
+            server.final_subscriptions.inner.lock().unwrap().entries.len(),
+            1 + usize::from(!over_limit)
+        );
+        {
+            let admission = server.final_subscriptions.admission.lock().unwrap();
+            assert_eq!(admission.event_bytes, 0);
+            assert!(admission.principal_event_bytes.is_empty());
+            assert_eq!(admission.total, 1 + usize::from(target.is_some()));
+        }
+        drop(target);
+        assert_eq!(server.final_subscriptions.admission.lock().unwrap().total, 1);
+        drop(sibling);
+        let admission = server.final_subscriptions.admission.lock().unwrap();
+        assert_eq!(admission.total, 0);
+        assert!(admission.principals.is_empty());
+        assert_eq!(admission.event_bytes, 0);
+        assert!(admission.principal_event_bytes.is_empty());
+    }
+
+    #[test]
+    fn final_subscription_reentrant_turn_limit_preserves_bounded_bursts() {
+        for opening in [false, true] {
+            assert_final_subscription_refill_turn(opening, false);
+        }
+    }
+
+    #[test]
+    fn final_subscription_reentrant_turn_limit_terminates_only_refilling_stream() {
+        for opening in [false, true] {
+            assert_final_subscription_refill_turn(opening, true);
         }
     }
 

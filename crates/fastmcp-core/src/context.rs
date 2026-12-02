@@ -1141,69 +1141,90 @@ pub trait ResourceReader: Send + Sync {
 /// Maximum depth for nested tool calls to prevent infinite recursion.
 pub const MAX_TOOL_CALL_DEPTH: u32 = 10;
 
-/// A single item of content returned from a tool call.
+/// Complete content returned from a local tool call or prompt message.
 ///
-/// Mirrors the protocol's Content type but lives in core to avoid
-/// circular dependencies.
-#[derive(Debug, Clone)]
-pub enum ToolContentItem {
-    /// Text content.
-    Text {
-        /// The text content.
-        text: String,
-    },
-    /// Image content (base64-encoded).
-    Image {
-        /// Base64-encoded image data.
-        data: String,
-        /// MIME type of the image.
-        mime_type: String,
-    },
-    /// Audio content (base64-encoded).
-    Audio {
-        /// Base64-encoded audio data.
-        data: String,
-        /// MIME type of the audio.
-        mime_type: String,
-    },
-    /// Embedded resource reference.
-    Resource {
-        /// Resource URI.
-        uri: String,
-        /// MIME type.
-        mime_type: Option<String>,
-        /// Text content.
-        text: Option<String>,
-        /// Binary content (base64 blob).
-        blob: Option<String>,
-    },
-}
+/// Modern router calls validate content with the protocol's canonical codec.
+/// This protocol-independent container retains that JSON value, including
+/// annotations, metadata, resource-link fields and embedded-resource members.
+/// It does not redefine a narrower content schema or turn a resource link into
+/// an embedded resource.
+///
+/// Use [`Self::decode`] to obtain the protocol crate's canonical `ContentBlock`
+/// (or the selected legacy content type). This core crate cannot depend on
+/// protocol types because the protocol crate already depends on core.
+/// Serialization retains the canonical JSON value, not original whitespace,
+/// key order, or every equivalent number spelling. The workspace's arbitrary-
+/// precision representation avoids narrowing open numeric values to floating
+/// point. Deserializing this local container alone is not protocol admission.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct ToolContentItem(serde_json::Value);
 
 impl ToolContentItem {
     /// Creates a text content item.
     #[must_use]
     pub fn text(text: impl Into<String>) -> Self {
-        Self::Text { text: text.into() }
+        Self(serde_json::json!({"type": "text", "text": text.into()}))
+    }
+
+    /// Retains the complete JSON representation of a locally supplied value.
+    ///
+    /// This conversion does not validate a protocol schema. Application callers
+    /// remain responsible for selecting and validating their protocol type;
+    /// this conversion grants no wire authority.
+    pub fn from_serializable<T: serde::Serialize + ?Sized>(content: &T) -> McpResult<Self> {
+        serde_json::to_value(content).map(Self).map_err(|_| {
+            McpError::internal_error("Nested content could not be represented as JSON")
+        })
+    }
+
+    /// Decodes the complete content into a canonical protocol or application type.
+    ///
+    /// A wrong content shape is an error; it never falls back to text or drops
+    /// non-text fields to make the requested type fit.
+    pub fn decode<T: serde::de::DeserializeOwned>(&self) -> McpResult<T> {
+        T::deserialize(&self.0).map_err(|_| {
+            McpError::internal_error("Nested content does not match the requested content type")
+        })
+    }
+
+    /// Borrows every retained content member without a second serialization.
+    #[must_use]
+    pub const fn as_value(&self) -> &serde_json::Value {
+        &self.0
+    }
+
+    /// Takes the complete content value without cloning its payload.
+    #[must_use]
+    pub fn into_value(self) -> serde_json::Value {
+        self.0
+    }
+
+    /// Returns the exact content discriminator, including `resource_link`.
+    #[must_use]
+    pub fn kind(&self) -> Option<&str> {
+        self.0.get("type").and_then(serde_json::Value::as_str)
     }
 
     /// Returns the text content, if this is a text item.
     #[must_use]
     pub fn as_text(&self) -> Option<&str> {
-        match self {
-            Self::Text { text } => Some(text),
-            _ => None,
+        if self.is_text() {
+            self.0.get("text").and_then(serde_json::Value::as_str)
+        } else {
+            None
         }
     }
 
     /// Returns true if this is a text content item.
     #[must_use]
     pub fn is_text(&self) -> bool {
-        matches!(self, Self::Text { .. })
+        self.kind() == Some("text")
     }
 }
 
 /// Result of calling a tool.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolCallResult {
     /// The content items returned by the tool.
     pub content: Vec<ToolContentItem>,
@@ -1213,9 +1234,36 @@ pub struct ToolCallResult {
     /// the tool did not provide structured content. Legacy calls leave this
     /// absent. Modern local calls validate any declared output schema before
     /// returning this value to the calling handler.
+    #[serde(
+        rename = "structuredContent",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nested_structured_content"
+    )]
     pub structured_content: Option<serde_json::Value>,
     /// Whether the tool returned an error.
+    #[serde(
+        rename = "isError",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub is_error: bool,
+    /// All remaining admitted result-envelope fields.
+    ///
+    /// Modern calls retain `resultType`, cache hints, `_meta`, and inert open
+    /// members here. These values are data, never authorization. Legacy calls
+    /// and locally constructed results leave this empty.
+    #[serde(flatten)]
+    pub additional: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+fn deserialize_nested_structured_content<'de, D>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <serde_json::Value as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
 impl ToolCallResult {
@@ -1226,6 +1274,7 @@ impl ToolCallResult {
             content,
             structured_content: None,
             is_error: false,
+            additional: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1236,6 +1285,7 @@ impl ToolCallResult {
             content: vec![ToolContentItem::text(text)],
             structured_content: None,
             is_error: false,
+            additional: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1246,6 +1296,7 @@ impl ToolCallResult {
             content: vec![ToolContentItem::text(message)],
             structured_content: None,
             is_error: true,
+            additional: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1259,7 +1310,7 @@ impl ToolCallResult {
     /// Returns the first text content, if present.
     #[must_use]
     pub fn first_text(&self) -> Option<&str> {
-        self.content.first().and_then(|c| c.as_text())
+        self.content.iter().find_map(ToolContentItem::as_text)
     }
 }
 
@@ -1302,7 +1353,8 @@ pub trait ToolCaller: Send + Sync {
 pub const MAX_PROMPT_GET_DEPTH: u32 = 10;
 
 /// Role of one prompt message returned through [`McpContext::get_prompt`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PromptMessageRole {
     /// User-authored prompt turn.
     User,
@@ -1311,12 +1363,12 @@ pub enum PromptMessageRole {
 }
 
 /// One prompt message returned through [`McpContext::get_prompt`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PromptMessageItem {
     /// Message role.
     pub role: PromptMessageRole,
-    /// Text content when the handler authored a text block.
-    pub text: Option<String>,
+    /// Complete content block, including non-text content and its metadata.
+    pub content: ToolContentItem,
 }
 
 impl PromptMessageItem {
@@ -1325,24 +1377,29 @@ impl PromptMessageItem {
     pub fn user_text(text: impl Into<String>) -> Self {
         Self {
             role: PromptMessageRole::User,
-            text: Some(text.into()),
+            content: ToolContentItem::text(text),
         }
     }
 
     /// Returns the text content, if present.
     #[must_use]
     pub fn as_text(&self) -> Option<&str> {
-        self.text.as_deref()
+        self.content.as_text()
     }
 }
 
 /// Result of getting a prompt from within a handler.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PromptGetResult {
     /// Optional prompt description from the catalog definition.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Messages returned by the prompt handler.
     pub messages: Vec<PromptMessageItem>,
+    /// Remaining admitted result-envelope fields, including modern cache
+    /// hints, `_meta`, `resultType`, and inert open members.
+    #[serde(flatten)]
+    pub additional: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl PromptGetResult {
@@ -1352,6 +1409,7 @@ impl PromptGetResult {
         Self {
             description: None,
             messages,
+            additional: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1677,6 +1735,12 @@ impl std::fmt::Debug for ProgressReporter {
 /// `McpContext` and applying consuming builders; constructing a new context
 /// around a cloned [`Cx`] would reset FastMCP's request-local accounting.
 ///
+/// Client requests and cross-component calls check the current authentication
+/// verdict before invoking their provider and before returning its result.
+/// Request-owned notifications and shared catalog changes also require a
+/// current verdict. Expiry or policy revocation denies these effects without cancelling
+/// the caller's runtime or granting a cancellation mask new authority.
+///
 /// # Example
 ///
 /// ```ignore
@@ -1712,6 +1776,8 @@ pub struct McpContext {
     /// This is composed with `cx.budget()` on every read so an inner operation
     /// can tighten, but never relax, the caller's current budget.
     budget_state: Arc<Mutex<FrameworkBudgetState>>,
+    /// Wakes deadline observers when a clone tightens the shared ceiling.
+    deadline_changed: Arc<Notify>,
     /// Debits already included in this Cx's initial budget when request
     /// execution moved into a child region. Later debits remain clone-shared.
     budget_debit_origin: (u32, u64),
@@ -2032,6 +2098,7 @@ impl McpContext {
         Self {
             cx,
             budget_state: Arc::new(Mutex::new(FrameworkBudgetState::default())),
+            deadline_changed: Arc::new(Notify::new()),
             budget_debit_origin: (0, 0),
             framework_mask_depth: Arc::new(AtomicU32::new(0)),
             framework_mask_released: Arc::new(Notify::new()),
@@ -2083,6 +2150,7 @@ impl McpContext {
         Self {
             cx,
             budget_state: Arc::new(Mutex::new(FrameworkBudgetState::default())),
+            deadline_changed: Arc::new(Notify::new()),
             budget_debit_origin: (0, 0),
             framework_mask_depth: Arc::new(AtomicU32::new(0)),
             framework_mask_released: Arc::new(Notify::new()),
@@ -2135,6 +2203,7 @@ impl McpContext {
         Self {
             cx,
             budget_state: Arc::new(Mutex::new(FrameworkBudgetState::default())),
+            deadline_changed: Arc::new(Notify::new()),
             budget_debit_origin: (0, 0),
             framework_mask_depth: Arc::new(AtomicU32::new(0)),
             framework_mask_released: Arc::new(Notify::new()),
@@ -2191,6 +2260,7 @@ impl McpContext {
         Self {
             cx,
             budget_state: Arc::new(Mutex::new(FrameworkBudgetState::default())),
+            deadline_changed: Arc::new(Notify::new()),
             budget_debit_origin: (0, 0),
             framework_mask_depth: Arc::new(AtomicU32::new(0)),
             framework_mask_released: Arc::new(Notify::new()),
@@ -2308,7 +2378,7 @@ impl McpContext {
     /// Returns an error if the request is no longer live or has no output sink.
     #[doc(hidden)]
     pub fn ensure_request_extension_notifications_available(&self) -> McpResult<()> {
-        self.ensure_live()?;
+        self.ensure_capability_live()?;
         if self.request_extension_notification_sender.is_none() {
             return Err(McpError::invalid_request(
                 "Request-owned extension notifications are unavailable",
@@ -2324,7 +2394,7 @@ impl McpContext {
         &self,
         parameters: serde_json::Value,
     ) -> McpResult<()> {
-        self.ensure_live()?;
+        self.ensure_capability_live()?;
         let sender = self
             .request_extension_notification_sender
             .as_ref()
@@ -2334,9 +2404,9 @@ impl McpContext {
         // A streamed notification must never be replayed through response caching.
         // Mark before calling the sink because it can fail after publication.
         self.note_notification_emission();
-        sender(parameters)?;
-        self.ensure_live()?;
-        Ok(())
+        let result = sender(parameters);
+        self.ensure_capability_live()?;
+        result
     }
 
     /// Sets the client-selected minimum log level for this request.
@@ -2413,16 +2483,22 @@ impl McpContext {
     /// tightening one clone is therefore visible to all of them.
     #[must_use]
     pub fn with_budget_ceiling(self, ceiling: Budget) -> Self {
-        {
+        let deadline_changed = {
             let mut current = self
                 .budget_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            current.ceiling = Some(
-                current
-                    .ceiling
-                    .map_or(ceiling, |budget| budget.meet(ceiling)),
-            );
+            let previous = current.ceiling.and_then(|budget| budget.deadline);
+            let next = current.ceiling.map_or(ceiling, |budget| budget.meet(ceiling));
+            current.ceiling = Some(next);
+            previous != next.deadline
+        };
+        if deadline_changed {
+            // The ceiling is committed. Never invoke arbitrary task wakers
+            // under the budget lock or let a waker panic undo the update.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.deadline_changed.notify_waiters();
+            }));
         }
         self
     }
@@ -2731,7 +2807,7 @@ impl McpContext {
     /// }
     /// ```
     pub fn report_progress(&self, progress: f64, message: Option<&str>) {
-        if self.ensure_live().is_ok()
+        if self.ensure_capability_live().is_ok()
             && let Some(ref reporter) = self.progress_reporter
         {
             self.note_notification_emission();
@@ -2762,7 +2838,7 @@ impl McpContext {
     /// }
     /// ```
     pub fn report_progress_with_total(&self, progress: f64, total: f64, message: Option<&str>) {
-        if self.ensure_live().is_ok()
+        if self.ensure_capability_live().is_ok()
             && let Some(ref reporter) = self.progress_reporter
         {
             self.note_notification_emission();
@@ -2781,7 +2857,7 @@ impl McpContext {
         total: Option<serde_json::Number>,
         message: Option<&str>,
     ) {
-        if self.ensure_live().is_ok()
+        if self.ensure_capability_live().is_ok()
             && let Some(ref reporter) = self.progress_reporter
         {
             self.note_notification_emission();
@@ -2862,15 +2938,93 @@ impl McpContext {
         self.request_cancellation.clone()
     }
 
-    /// Waits for request-local cancellation to become visible outside a
-    /// framework mask. Completion is the visibility observation; callers
+    /// Waits for request-local or caller cancellation to become visible outside
+    /// a framework mask. Completion is the visibility observation; callers
     /// must act on it rather than rechecking a possibly newly entered mask.
+    ///
+    /// Observing the caller does not cancel it or copy its cancellation into
+    /// the request-local domain. Independently cancelled sibling requests keep
+    /// their own authority. Deadline-only waits still require a caller timer.
     #[doc(hidden)]
     pub async fn request_cancelled(&self) {
-        self.request_cancellation.cancelled().await;
+        let mut request = std::pin::pin!(self.request_cancellation.cancelled());
+        let mut caller = std::pin::pin!(self.cx.cancelled());
+        std::future::poll_fn(|poll| {
+            if request.as_mut().poll(poll).is_ready() || caller.as_mut().poll(poll).is_ready() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
         self.framework_mask_released
             .wait_until(|| self.ensure_live().is_err())
             .await;
+    }
+
+    /// Waits for this request's effective deadline to become observable.
+    ///
+    /// Uses the original caller's clock and timer driver, including after a
+    /// clone tightens the shared ceiling. No deadline means no timer. Framework
+    /// masks defer observation until release. This never cancels the caller or
+    /// rewrites the request's cancellation cause. Consumers should poll it only
+    /// while waiting on work that can still be abandoned.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a future deadline needs unavailable caller time
+    /// authority or a timer driver; no global fallback timer is used.
+    #[doc(hidden)]
+    pub fn request_deadline_elapsed(&self) -> impl Future<Output = McpResult<()>> + Send + '_ {
+        crate::runtime::CallerContextFuture::new(&self.cx, async move {
+            loop {
+                let elapsed = {
+                    let observed_deadline = self.budget().deadline;
+                    let mut changed = std::pin::pin!(self.deadline_changed.wait_until(|| {
+                        self.budget().deadline != observed_deadline
+                    }));
+                    let mut timer = None;
+                    std::future::poll_fn(|poll| {
+                        // The predicate recheck closes the race between reading
+                        // the deadline and registering for a shared tightening.
+                        if changed.as_mut().poll(poll).is_ready() {
+                            return std::task::Poll::Ready(Ok(false));
+                        }
+                        let Some(deadline) = observed_deadline else {
+                            return std::task::Poll::Pending;
+                        };
+                        if self.cx.now() >= deadline {
+                            return std::task::Poll::Ready(Ok(true));
+                        }
+                        let Some(caller) = Cx::current() else {
+                            return std::task::Poll::Ready(Err(McpError::internal_error(
+                                "Request deadline wait has no installed caller",
+                            )));
+                        };
+                        if !caller.capabilities().time || caller.timer_driver().is_none() {
+                            return std::task::Poll::Ready(Err(McpError::internal_error(
+                                "Request deadline wait requires the caller's timer driver",
+                            )));
+                        }
+                        let timer = timer.get_or_insert_with(|| {
+                            Box::pin(asupersync::time::Sleep::new(deadline))
+                        });
+                        timer.as_mut().poll(poll).map(|()| Ok(true))
+                    })
+                    .await?
+                };
+                // The previous timer and change waiter are already dropped.
+                if elapsed {
+                    break;
+                }
+                // Repeated concurrent tightenings cannot monopolize one poll.
+                asupersync::runtime::yield_now().await;
+            }
+            self.framework_mask_released
+                .wait_until(|| self.ensure_live().is_err())
+                .await;
+            Ok(())
+        })
     }
 
     /// Checks terminal request liveness without charging a poll or cost unit.
@@ -2915,6 +3069,27 @@ impl McpContext {
         {
             state.deadline_refused |= self.refusal_is_deadline(past_deadline);
             return Err(CancelledError);
+        }
+        Ok(())
+    }
+
+    /// Admission and delivery fence for request-owned capabilities. Keep this
+    /// separate from cooperative cancellation: a mask may defer cancellation,
+    /// but it cannot extend an expired or revoked authentication verdict.
+    fn ensure_capability_live(&self) -> crate::McpResult<()> {
+        self.ensure_live()
+            .map_err(|_| crate::McpError::request_cancelled())?;
+        if self
+            .auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|auth| !auth.verification_is_current())
+        {
+            return Err(crate::McpError::new(
+                crate::McpErrorCode::ResourceForbidden,
+                "Authentication failed",
+            ));
         }
         Ok(())
     }
@@ -3254,8 +3429,8 @@ impl McpContext {
 
     /// Emits one MCP log notification if the client floor admits `level`.
     ///
-    /// Missing floor, missing sender, or a cancelled request are silent
-    /// no-ops so handlers can log without branching on transport wiring.
+    /// Missing floor, missing sender, cancellation, or stale authentication are
+    /// silent no-ops so handlers can log without branching on transport wiring.
     pub fn log(&self, level: McpLogLevel, message: impl AsRef<str>) {
         self.log_data(
             level,
@@ -3265,7 +3440,7 @@ impl McpContext {
 
     /// Emits one MCP log notification with caller-owned JSON data.
     pub fn log_data(&self, level: McpLogLevel, data: serde_json::Value) {
-        if self.ensure_live().is_err() {
+        if self.ensure_capability_live().is_err() {
             return;
         }
         let Some(min_level) = self.min_log_level else {
@@ -3286,26 +3461,28 @@ impl McpContext {
     /// `notifications/resources/updated` or at least one modern
     /// `subscriptions/listen` stream accepted the event.
     pub fn notify_resource_updated(&self, uri: impl AsRef<str>) -> bool {
-        if self.ensure_live().is_err() {
+        if self.ensure_capability_live().is_err() {
             return false;
         }
         let uri = uri.as_ref();
         let mut delivered = false;
-        if self
-            .resource_subscriptions
-            .as_ref()
-            .is_some_and(|uris| uris.contains(uri))
+        // The server-wide publisher retires stale memoized data before it
+        // fans out the change. It must run before either era's subscriber can
+        // react by issuing another read, including a reentrant session sink.
+        if let Some(publisher) = self.catalog_publisher.as_ref() {
+            self.note_notification_emission();
+            delivered |= publisher.publish_resource_updated(uri);
+        }
+        if self.ensure_capability_live().is_ok()
+            && self
+                .resource_subscriptions
+                .as_ref()
+                .is_some_and(|uris| uris.contains(uri))
             && let Some(sender) = self.log_sender.as_ref()
         {
             self.note_notification_emission();
             sender.send_resource_updated(uri);
             delivered = true;
-        }
-        if let Some(publisher) = self.catalog_publisher.as_ref() {
-            // Mark before calling a user-supplied sink: it may deliver an
-            // event before returning, or fail after partial delivery.
-            self.note_notification_emission();
-            delivered |= publisher.publish_resource_updated(uri);
         }
         delivered
     }
@@ -3997,7 +4174,7 @@ impl McpContext {
 
     // Helper: Add a name to a disabled set
     fn add_to_disabled_set(&self, key: &str, name: String, kind: McpCatalogKind) -> bool {
-        if self.ensure_live().is_err() {
+        if self.ensure_capability_live().is_err() {
             return false;
         }
         let Some(state) = self.state.as_ref() else {
@@ -4014,7 +4191,7 @@ impl McpContext {
 
     // Helper: Remove a name from a disabled set
     fn remove_from_disabled_set(&self, key: &str, name: &str, kind: McpCatalogKind) -> bool {
-        if self.ensure_live().is_err() {
+        if self.ensure_capability_live().is_err() {
             return false;
         }
         let Some(state) = self.state.as_ref() else {
@@ -4030,17 +4207,27 @@ impl McpContext {
     }
 
     fn emit_catalog_changed(&self, kind: McpCatalogKind) {
+        if self.ensure_capability_live().is_err() {
+            return;
+        }
         // Both sinks are notified: a session may install a notification
         // sender, a `subscriptions/listen` catalog publisher, or both, and
         // each owns its own delivery decision. Suppressing either one here
         // silently drops catalog changes for the sessions that rely on it.
-        if let Some(sender) = self.log_sender.as_ref() {
-            self.note_notification_emission();
-            sender.send_catalog_changed(kind);
-        }
+        // The server-wide publisher also invalidates response caches. Retire
+        // the old catalog before either sink can observe the change and issue
+        // another request; both sinks still receive exactly one event.
         if let Some(publisher) = self.catalog_publisher.as_ref() {
             self.note_notification_emission();
             let _ = publisher.publish_catalog_changed(kind);
+        }
+        // The first callback can revoke the producer's authority before
+        // this independent publication enters a different installed sink.
+        if self.ensure_capability_live().is_ok()
+            && let Some(sender) = self.log_sender.as_ref()
+        {
+            self.note_notification_emission();
+            sender.send_catalog_changed(kind);
         }
     }
 
@@ -4074,7 +4261,7 @@ impl McpContext {
     /// Returns whether client roots are available in this context.
     #[must_use]
     pub fn can_list_roots(&self) -> bool {
-        self.ensure_live().is_ok() && self.roots_provider.is_some()
+        self.ensure_capability_live().is_ok() && self.roots_provider.is_some()
     }
 
     /// Lists the filesystem roots exposed by the connected client.
@@ -4084,8 +4271,7 @@ impl McpContext {
     /// Returns an error when the client did not advertise roots, the transport
     /// cannot complete the reverse request, or this request is cancelled.
     pub async fn list_roots(&self) -> crate::McpResult<Vec<ClientRoot>> {
-        self.ensure_live()
-            .map_err(|_| crate::McpError::request_cancelled())?;
+        self.ensure_capability_live()?;
         let provider = self.roots_provider.as_ref().ok_or_else(|| {
             crate::McpError::new(
                 crate::McpErrorCode::InvalidRequest,
@@ -4097,10 +4283,9 @@ impl McpContext {
             return Err(peer_request_bridge_would_deadlock("Listing roots"));
         }
 
-        let roots = provider.list_roots().await?;
-        self.ensure_live()
-            .map_err(|_| crate::McpError::request_cancelled())?;
-        Ok(roots)
+        let roots = provider.list_roots().await;
+        self.ensure_capability_live()?;
+        roots
     }
 
     // ========================================================================
@@ -4113,7 +4298,7 @@ impl McpContext {
     /// capability and a sampling sender has been configured.
     #[must_use]
     pub fn can_sample(&self) -> bool {
-        self.ensure_live().is_ok() && self.sampling_sender.is_some()
+        self.ensure_capability_live().is_ok() && self.sampling_sender.is_some()
     }
 
     /// Requests an LLM completion from the client.
@@ -4184,8 +4369,7 @@ impl McpContext {
         &self,
         request: SamplingRequest,
     ) -> crate::McpResult<SamplingResponse> {
-        self.ensure_live()
-            .map_err(|_| crate::McpError::request_cancelled())?;
+        self.ensure_capability_live()?;
         let sender = self.sampling_sender.as_ref().ok_or_else(|| {
             crate::McpError::new(
                 crate::McpErrorCode::InvalidRequest,
@@ -4207,10 +4391,9 @@ impl McpContext {
             return Err(peer_request_bridge_would_deadlock("Sampling"));
         }
 
-        let response = sender.create_message(request).await?;
-        self.ensure_live()
-            .map_err(|_| crate::McpError::request_cancelled())?;
-        Ok(response)
+        let response = sender.create_message(request).await;
+        self.ensure_capability_live()?;
+        response
     }
 
     // ========================================================================
@@ -4223,7 +4406,7 @@ impl McpContext {
     /// capability and an elicitation sender has been configured.
     #[must_use]
     pub fn can_elicit(&self) -> bool {
-        self.ensure_live().is_ok() && self.elicitation_sender.is_some()
+        self.ensure_capability_live().is_ok() && self.elicitation_sender.is_some()
     }
 
     /// Requests user input via a form.
@@ -4330,8 +4513,7 @@ impl McpContext {
         &self,
         request: ElicitationRequest,
     ) -> crate::McpResult<ElicitationResponse> {
-        self.ensure_live()
-            .map_err(|_| crate::McpError::request_cancelled())?;
+        self.ensure_capability_live()?;
         let sender = self.elicitation_sender.as_ref().ok_or_else(|| {
             crate::McpError::new(
                 crate::McpErrorCode::InvalidRequest,
@@ -4343,10 +4525,9 @@ impl McpContext {
             return Err(peer_request_bridge_would_deadlock("Elicitation"));
         }
 
-        let response = sender.elicit(request).await?;
-        self.ensure_live()
-            .map_err(|_| crate::McpError::request_cancelled())?;
-        Ok(response)
+        let response = sender.elicit(request).await;
+        self.ensure_capability_live()?;
+        response
     }
 
     // ========================================================================
@@ -4359,7 +4540,7 @@ impl McpContext {
     /// been attached to this context.
     #[must_use]
     pub fn can_read_resources(&self) -> bool {
-        self.ensure_live().is_ok() && self.resource_reader.is_some()
+        self.ensure_capability_live().is_ok() && self.resource_reader.is_some()
     }
 
     /// Returns the current resource read depth.
@@ -4399,8 +4580,7 @@ impl McpContext {
     /// }
     /// ```
     pub async fn read_resource(&self, uri: &str) -> crate::McpResult<ResourceReadResult> {
-        self.ensure_live()
-            .map_err(|_| crate::McpError::request_cancelled())?;
+        self.ensure_capability_live()?;
         // Check if we have a resource reader
         let reader = self.resource_reader.as_ref().ok_or_else(|| {
             crate::McpError::new(
@@ -4426,10 +4606,9 @@ impl McpContext {
         // Read the resource with incremented depth
         let result = reader
             .read_resource(self, uri, nested_dispatch_depth + 1)
-            .await?;
-        self.ensure_live()
-            .map_err(|_| crate::McpError::request_cancelled())?;
-        Ok(result)
+            .await;
+        self.ensure_capability_live()?;
+        result
     }
 
     /// Reads a resource and extracts the text content.
@@ -4505,7 +4684,7 @@ impl McpContext {
     /// been attached to this context.
     #[must_use]
     pub fn can_call_tools(&self) -> bool {
-        self.ensure_live().is_ok() && self.tool_caller.is_some()
+        self.ensure_capability_live().is_ok() && self.tool_caller.is_some()
     }
 
     /// Returns the current tool call depth.
@@ -4548,8 +4727,7 @@ impl McpContext {
         name: &str,
         args: serde_json::Value,
     ) -> crate::McpResult<ToolCallResult> {
-        self.ensure_live()
-            .map_err(|_| crate::McpError::request_cancelled())?;
+        self.ensure_capability_live()?;
         // Check if we have a tool caller
         let caller = self.tool_caller.as_ref().ok_or_else(|| {
             crate::McpError::new(
@@ -4574,10 +4752,9 @@ impl McpContext {
         // Call the tool with incremented depth
         let result = caller
             .call_tool(self, name, args, nested_dispatch_depth + 1)
-            .await?;
-        self.ensure_live()
-            .map_err(|_| crate::McpError::request_cancelled())?;
-        Ok(result)
+            .await;
+        self.ensure_capability_live()?;
+        result
     }
 
     /// Calls a tool and extracts the text content.
@@ -4686,7 +4863,7 @@ impl McpContext {
     /// Returns whether prompt getting is available in this context.
     #[must_use]
     pub fn can_get_prompts(&self) -> bool {
-        self.ensure_live().is_ok() && self.prompt_caller.is_some()
+        self.ensure_capability_live().is_ok() && self.prompt_caller.is_some()
     }
 
     /// Returns the current prompt get depth.
@@ -4710,8 +4887,7 @@ impl McpContext {
         name: &str,
         arguments: std::collections::HashMap<String, String>,
     ) -> crate::McpResult<PromptGetResult> {
-        self.ensure_live()
-            .map_err(|_| crate::McpError::request_cancelled())?;
+        self.ensure_capability_live()?;
         let caller = self.prompt_caller.as_ref().ok_or_else(|| {
             crate::McpError::new(
                 crate::McpErrorCode::InternalError,
@@ -4732,10 +4908,9 @@ impl McpContext {
 
         let result = caller
             .get_prompt(self, name, arguments, nested_dispatch_depth + 1)
-            .await?;
-        self.ensure_live()
-            .map_err(|_| crate::McpError::request_cancelled())?;
-        Ok(result)
+            .await;
+        self.ensure_capability_live()?;
+        result
     }
 
     /// Gets a prompt and extracts the first text message.
@@ -5102,6 +5277,108 @@ mod tests {
 
         assert!(checkpoint.is_ok());
         assert!(ctx.ensure_live().is_err());
+    }
+
+    #[test]
+    fn request_cancelled_wakes_for_both_cancellation_domains() {
+        struct WakeFlag(AtomicBool);
+
+        impl std::task::Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        for cancel_caller in [false, true] {
+            let cx = Cx::for_testing();
+            let request = McpContext::new(cx.clone(), 1);
+            let sibling = McpContext::new(cx.clone(), 2);
+            let wake_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+            let waker = std::task::Waker::from(Arc::clone(&wake_flag));
+            let mut poll = std::task::Context::from_waker(&waker);
+            let mut cancelled = std::pin::pin!(request.request_cancelled());
+            let mut sibling_cancelled = std::pin::pin!(sibling.request_cancelled());
+
+            assert!(cancelled.as_mut().poll(&mut poll).is_pending());
+            assert!(sibling_cancelled.as_mut().poll(&mut poll).is_pending());
+            assert!(!wake_flag.0.load(Ordering::Acquire));
+            if cancel_caller {
+                cx.set_cancel_requested(true);
+            } else {
+                assert!(request.request_cancellation().cancel());
+            }
+
+            assert!(
+                wake_flag.0.load(Ordering::Acquire),
+                "cancellation must wake a parked caller without a provider wake"
+            );
+            assert!(cancelled.as_mut().poll(&mut poll).is_ready());
+            assert_eq!(
+                sibling_cancelled.as_mut().poll(&mut poll).is_ready(),
+                cancel_caller,
+                "request-local cancellation must leave its sibling pending"
+            );
+            assert_eq!(cx.is_cancel_requested(), cancel_caller);
+            assert_eq!(
+                request.request_cancellation().is_cancel_requested(),
+                !cancel_caller,
+                "observing caller cancellation must not mutate request-local authority"
+            );
+            assert!(!sibling.request_cancellation().is_cancel_requested());
+        }
+    }
+
+    #[test]
+    fn request_cancelled_observes_preexisting_caller_cancellation() {
+        let cx = Cx::for_testing();
+        cx.set_cancel_requested(true);
+        let request = McpContext::new(cx, 1);
+        let mut cancelled = std::pin::pin!(request.request_cancelled());
+        let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+
+        assert!(cancelled.as_mut().poll(&mut poll).is_ready());
+        assert!(!request.request_cancellation().is_cancel_requested());
+    }
+
+    #[test]
+    fn request_cancelled_defers_both_domains_until_framework_mask_release() {
+        struct WakeFlag(AtomicBool);
+
+        impl std::task::Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        for cancel_caller in [false, true] {
+            let cx = Cx::for_testing();
+            let request = McpContext::new(cx.clone(), 1);
+            let wake_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+            let waker = std::task::Waker::from(Arc::clone(&wake_flag));
+            let mut poll = std::task::Context::from_waker(&waker);
+            let mut cancelled = std::pin::pin!(request.request_cancelled());
+
+            assert!(cancelled.as_mut().poll(&mut poll).is_pending());
+            request
+                .masked(|| {
+                    if cancel_caller {
+                        cx.set_cancel_requested(true);
+                    } else {
+                        assert!(request.request_cancellation().cancel());
+                    }
+                    assert!(request.ensure_live().is_ok());
+                    assert!(cancelled.as_mut().poll(&mut poll).is_pending());
+                    wake_flag.0.store(false, Ordering::Release);
+                })
+                .expect("the critical section was admitted before cancellation");
+
+            assert!(
+                wake_flag.0.load(Ordering::Acquire),
+                "releasing the mask must wake a deferred cancellation observer"
+            );
+            assert!(cancelled.as_mut().poll(&mut poll).is_ready());
+            assert!(request.ensure_live().is_err());
+        }
     }
 
     #[test]
@@ -6751,34 +7028,97 @@ mod tests {
 
     #[test]
     fn test_tool_content_item_image() {
-        let item = ToolContentItem::Image {
-            data: "base64img".to_string(),
-            mime_type: "image/png".to_string(),
-        };
+        let value = serde_json::json!({
+            "type": "image",
+            "data": "aGk=",
+            "mimeType": "image/png",
+            "annotations": {"priority": 0.75},
+            "_meta": {"com.example/source": "camera"},
+        });
+        let item = ToolContentItem::from_serializable(&value).expect("image content serializes");
         assert!(item.as_text().is_none());
         assert!(!item.is_text());
+        assert_eq!(item.kind(), Some("image"));
+        assert_eq!(item.decode::<serde_json::Value>().unwrap(), value);
     }
 
     #[test]
     fn test_tool_content_item_audio() {
-        let item = ToolContentItem::Audio {
-            data: "base64audio".to_string(),
-            mime_type: "audio/wav".to_string(),
-        };
+        let value = serde_json::json!({
+            "type": "audio",
+            "data": "aGk=",
+            "mimeType": "audio/wav",
+            "com.example/transcript": "hi",
+        });
+        let item = ToolContentItem::from_serializable(&value).expect("audio content serializes");
         assert!(item.as_text().is_none());
         assert!(!item.is_text());
+        assert_eq!(item.kind(), Some("audio"));
+        assert_eq!(item.into_value(), value);
     }
 
     #[test]
     fn test_tool_content_item_resource() {
-        let item = ToolContentItem::Resource {
-            uri: "file://test".to_string(),
-            mime_type: Some("text/plain".to_string()),
-            text: Some("embedded".to_string()),
-            blob: None,
-        };
+        let value = serde_json::json!({
+            "type": "resource",
+            "resource": {
+                "uri": "https://example.test/resource",
+                "mimeType": "text/plain",
+                "text": "embedded",
+                "_meta": {"com.example/revision": 7},
+            },
+            "text": "inert sibling, not a text content block",
+        });
+        let item = ToolContentItem::from_serializable(&value).expect("resource content serializes");
         assert!(item.as_text().is_none());
         assert!(!item.is_text());
+        assert_eq!(item.kind(), Some("resource"));
+        assert_eq!(item.as_value(), &value);
+        assert!(item.decode::<String>().is_err());
+    }
+
+    #[test]
+    fn nested_content_retains_wide_numbers_and_absent_structured_content() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{
+                "type": "resource_link",
+                "uri": "https://example.test/link",
+                "name": "report",
+                "com.example/sequence": 9007199254740993123456789,
+                "_meta": {"com.example/cost": 1.234567890123456789e+100}
+            }"#,
+        )
+        .expect("arbitrary-precision content parses");
+        let item = ToolContentItem::from_serializable(&value).expect("link content serializes");
+        assert_eq!(item.kind(), Some("resource_link"));
+        assert_eq!(item.decode::<serde_json::Value>().unwrap(), value);
+        assert_eq!(
+            item.as_value()["com.example/sequence"].to_string(),
+            "9007199254740993123456789"
+        );
+        assert_eq!(
+            item.as_value()["_meta"]["com.example/cost"].to_string(),
+            "1.234567890123456789e+100"
+        );
+
+        let result = ToolCallResult::success(vec![item, ToolContentItem::text("later text")]);
+        assert_eq!(result.first_text(), Some("later text"));
+        let absent = serde_json::to_value(&result).expect("nested result serializes");
+        assert!(absent.get("structuredContent").is_none());
+        assert_eq!(
+            serde_json::from_value::<ToolCallResult>(absent.clone())
+                .unwrap()
+                .structured_content,
+            None
+        );
+        let mut explicit_null = absent;
+        explicit_null["structuredContent"] = serde_json::Value::Null;
+        assert_eq!(
+            serde_json::from_value::<ToolCallResult>(explicit_null)
+                .unwrap()
+                .structured_content,
+            Some(serde_json::Value::Null)
+        );
     }
 
     // ========================================================================
@@ -7169,6 +7509,539 @@ mod tests {
             error.message,
             "Roots not available: client does not support roots capability"
         );
+    }
+
+    struct NotificationAuthorityProbe {
+        events: Mutex<Vec<&'static str>>,
+        revocation: McpRequestCancellation,
+        revoke_on_send: bool,
+        fail_extension: bool,
+    }
+
+    impl NotificationAuthorityProbe {
+        fn record(&self, event: &'static str) {
+            self.events.lock().unwrap().push(event);
+            if self.revoke_on_send {
+                self.revocation.cancel();
+            }
+        }
+
+        fn context(self: &Arc<Self>, auth: Option<AuthContext>) -> (McpContext, SessionState) {
+            let state = SessionState::new();
+            for key in [
+                McpContext::DISABLED_TOOLS_KEY,
+                McpContext::DISABLED_RESOURCES_KEY,
+                McpContext::DISABLED_PROMPTS_KEY,
+            ] {
+                assert!(state.set(key, std::collections::HashSet::from(["blocked".to_owned()]),));
+            }
+            let extension = self.clone();
+            let context = McpContext::with_state(Cx::for_testing(), 1, state.clone())
+                .with_progress_reporter(ProgressReporter::new(self.clone()))
+                .with_log_sender(self.clone())
+                .with_min_log_level(Some(McpLogLevel::Info))
+                .with_resource_subscriptions(["file:///private"])
+                .with_catalog_publisher(self.clone())
+                .with_request_extension_notification_sender(Arc::new(move |_| {
+                    extension.record("extension");
+                    if extension.fail_extension {
+                        Err(McpError::invalid_params("private-extension-error"))
+                    } else {
+                        Ok(())
+                    }
+                }));
+            let context = match auth {
+                Some(auth) => context.with_auth(auth),
+                None => {
+                    assert!(context.commit_anonymous_auth());
+                    context
+                }
+            };
+            (context, state)
+        }
+    }
+
+    impl NotificationSender for NotificationAuthorityProbe {
+        fn send_progress(&self, _progress: f64, _total: Option<f64>, _message: Option<&str>) {
+            self.record("progress");
+        }
+
+        fn send_progress_exact(
+            &self,
+            _progress: serde_json::Number,
+            _total: Option<serde_json::Number>,
+            _message: Option<&str>,
+        ) {
+            self.record("exact_progress");
+        }
+
+        fn send_log(&self, _level: McpLogLevel, _logger: Option<&str>, _data: serde_json::Value) {
+            self.record("log");
+        }
+
+        fn send_catalog_changed(&self, _kind: McpCatalogKind) {
+            self.record("catalog_sender");
+        }
+
+        fn send_resource_updated(&self, _uri: &str) {
+            self.record("resource_sender");
+        }
+    }
+
+    impl CatalogChangePublisher for NotificationAuthorityProbe {
+        fn publish_catalog_changed(&self, _kind: McpCatalogKind) -> bool {
+            self.record("catalog_publisher");
+            true
+        }
+
+        fn publish_resource_updated(&self, _uri: &str) -> bool {
+            self.record("resource_publisher");
+            true
+        }
+    }
+
+    fn notification_authority_probe(
+        revoke_on_send: bool,
+        fail_extension: bool,
+    ) -> Arc<NotificationAuthorityProbe> {
+        Arc::new(NotificationAuthorityProbe {
+            events: Mutex::new(Vec::new()),
+            revocation: McpRequestCancellation::new(),
+            revoke_on_send,
+            fail_extension,
+        })
+    }
+
+    fn exercise_notification_authority(context: &McpContext, allowed: bool) {
+        context.report_progress(0.5, Some("private progress"));
+        context.report_progress_with_total(1.0, 2.0, Some("private progress"));
+        context.report_progress_exact(1_u64.into(), Some(2_u64.into()), Some("private progress"));
+        context.log_data(McpLogLevel::Info, serde_json::json!({"private": "log"}));
+        assert_eq!(context.notify_resource_updated("file:///private"), allowed);
+        assert_eq!(context.disable_tool("later"), allowed);
+        assert_eq!(context.enable_tool("blocked"), allowed);
+        assert_eq!(context.disable_resource("later"), allowed);
+        assert_eq!(context.enable_resource("blocked"), allowed);
+        assert_eq!(context.disable_prompt("later"), allowed);
+        assert_eq!(context.enable_prompt("blocked"), allowed);
+        assert_eq!(
+            context
+                .ensure_request_extension_notifications_available()
+                .is_ok(),
+            allowed
+        );
+        let result =
+            context.emit_request_extension_notification(serde_json::json!({"private": "event"}));
+        if allowed {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, crate::McpErrorCode::ResourceForbidden);
+            assert_eq!(error.message, "Authentication failed");
+        }
+    }
+
+    #[test]
+    fn notification_authority_preserves_current_and_anonymous_effects() {
+        for authenticated in [false, true] {
+            let probe = notification_authority_probe(false, false);
+            let auth = authenticated.then(|| {
+                AuthContext::with_subject("approved")
+                    .with_verification_cancellation(probe.revocation.clone())
+            });
+            let (context, state) = probe.context(auth);
+            exercise_notification_authority(&context, true);
+            let mut expected = vec![
+                "progress",
+                "progress",
+                "exact_progress",
+                "log",
+                "resource_publisher",
+                "resource_sender",
+            ];
+            for _ in 0..6 {
+                expected.extend(["catalog_publisher", "catalog_sender"]);
+            }
+            expected.push("extension");
+            assert_eq!(*probe.events.lock().unwrap(), expected);
+            for key in [
+                McpContext::DISABLED_TOOLS_KEY,
+                McpContext::DISABLED_RESOURCES_KEY,
+                McpContext::DISABLED_PROMPTS_KEY,
+            ] {
+                assert_eq!(
+                    state.get::<std::collections::HashSet<String>>(key),
+                    Some(std::collections::HashSet::from(["later".to_owned()]))
+                );
+            }
+            assert!(context.response_has_notifications());
+            assert!(context.ensure_live().is_ok());
+        }
+    }
+
+    #[test]
+    fn notification_authority_refuses_stale_clones_even_inside_a_mask() {
+        for expired in [false, true] {
+            for masked in [false, true] {
+                let probe = notification_authority_probe(false, false);
+                let mut auth = AuthContext::with_subject("approved")
+                    .with_verification_cancellation(probe.revocation.clone());
+                if expired {
+                    auth = auth.with_verification_valid_until(std::time::Instant::now());
+                }
+                let (context, state) = probe.context(Some(auth));
+                let retained = context.clone();
+                if !expired {
+                    probe.revocation.cancel();
+                }
+                if masked {
+                    retained
+                        .masked(|| exercise_notification_authority(&retained, false))
+                        .unwrap();
+                } else {
+                    exercise_notification_authority(&retained, false);
+                }
+                assert!(probe.events.lock().unwrap().is_empty());
+                assert!(!context.response_has_notifications());
+                for key in [
+                    McpContext::DISABLED_TOOLS_KEY,
+                    McpContext::DISABLED_RESOURCES_KEY,
+                    McpContext::DISABLED_PROMPTS_KEY,
+                ] {
+                    assert_eq!(
+                        state.get::<std::collections::HashSet<String>>(key),
+                        Some(std::collections::HashSet::from(["blocked".to_owned()]))
+                    );
+                }
+                // Revocation stops new external effects without changing the
+                // caller's runtime or its admitted local cleanup authority.
+                assert!(context.ensure_live().is_ok());
+                assert!(!context.cx().is_cancel_requested());
+                assert!(context.set_state("cleanup", true));
+                assert_eq!(
+                    context.remove_state("cleanup"),
+                    Some(serde_json::json!(true))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn notification_authority_rechecks_before_a_second_installed_sink() {
+        for resource_update in [false, true] {
+            let probe = notification_authority_probe(true, false);
+            let (context, state) = probe.context(Some(
+                AuthContext::with_subject("approved")
+                    .with_verification_cancellation(probe.revocation.clone()),
+            ));
+            if resource_update {
+                assert!(context.notify_resource_updated("file:///private"));
+                assert_eq!(*probe.events.lock().unwrap(), vec!["resource_publisher"]);
+            } else {
+                assert!(context.disable_tool("later"));
+                assert_eq!(*probe.events.lock().unwrap(), vec!["catalog_publisher"]);
+                assert_eq!(
+                    state.get::<std::collections::HashSet<String>>(McpContext::DISABLED_TOOLS_KEY),
+                    Some(std::collections::HashSet::from([
+                        "blocked".to_owned(),
+                        "later".to_owned(),
+                    ]))
+                );
+            }
+            assert!(!context.disable_prompt("after-revocation"));
+            assert!(context.response_has_notifications());
+            assert!(context.ensure_live().is_ok());
+            assert!(!context.cx().is_cancel_requested());
+        }
+    }
+
+    #[test]
+    fn notification_authority_withholds_extension_success_and_error_after_revocation() {
+        for fail_extension in [false, true] {
+            let probe = notification_authority_probe(true, fail_extension);
+            let (context, _) = probe.context(Some(
+                AuthContext::with_subject("approved")
+                    .with_verification_cancellation(probe.revocation.clone()),
+            ));
+            let error = context
+                .emit_request_extension_notification(serde_json::json!({"private": "event"}))
+                .unwrap_err();
+            assert_eq!(error.code, crate::McpErrorCode::ResourceForbidden);
+            assert_eq!(error.message, "Authentication failed");
+            assert_eq!(*probe.events.lock().unwrap(), vec!["extension"]);
+            assert!(context.response_has_notifications());
+            assert!(context.ensure_live().is_ok());
+            assert!(!context.cx().is_cancel_requested());
+        }
+    }
+
+    struct CapabilityAuthorityProbe {
+        calls: std::sync::atomic::AtomicUsize,
+        revocation: McpRequestCancellation,
+        revoke_on_call: bool,
+        fail_on_call: bool,
+    }
+
+    impl CapabilityAuthorityProbe {
+        fn finish<T>(&self, result: T) -> crate::McpResult<T> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.revoke_on_call {
+                self.revocation.cancel();
+            }
+            if self.fail_on_call {
+                Err(crate::McpError::invalid_params("private-provider-error"))
+            } else {
+                Ok(result)
+            }
+        }
+
+        fn context(self: &Arc<Self>, auth: Option<AuthContext>) -> McpContext {
+            let context = McpContext::new(Cx::for_testing(), 1)
+                .with_roots_provider(self.clone())
+                .with_sampling(self.clone())
+                .with_elicitation(self.clone())
+                .with_resource_reader(self.clone())
+                .with_tool_caller(self.clone())
+                .with_prompt_caller(self.clone());
+            match auth {
+                Some(auth) => context.with_auth(auth),
+                None => context,
+            }
+        }
+    }
+
+    impl RootsProvider for CapabilityAuthorityProbe {
+        fn list_roots(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = crate::McpResult<Vec<ClientRoot>>> + Send + '_>> {
+            Box::pin(async {
+                self.finish(vec![ClientRoot::with_name(
+                    "file:///private",
+                    "private-result",
+                )])
+            })
+        }
+    }
+
+    impl SamplingSender for CapabilityAuthorityProbe {
+        fn create_message(
+            &self,
+            _request: SamplingRequest,
+        ) -> Pin<Box<dyn Future<Output = crate::McpResult<SamplingResponse>> + Send + '_>> {
+            Box::pin(async { self.finish(SamplingResponse::new("private-result", "model")) })
+        }
+    }
+
+    impl ElicitationSender for CapabilityAuthorityProbe {
+        fn elicit(
+            &self,
+            _request: ElicitationRequest,
+        ) -> Pin<Box<dyn Future<Output = crate::McpResult<ElicitationResponse>> + Send + '_>>
+        {
+            Box::pin(async {
+                self.finish(ElicitationResponse::accept(
+                    std::collections::HashMap::from([(
+                        "answer".to_owned(),
+                        serde_json::json!("private-result"),
+                    )]),
+                ))
+            })
+        }
+    }
+
+    impl ResourceReader for CapabilityAuthorityProbe {
+        fn read_resource<'a>(
+            &'a self,
+            _context: &'a McpContext,
+            uri: &'a str,
+            _depth: u32,
+        ) -> Pin<Box<dyn Future<Output = crate::McpResult<ResourceReadResult>> + Send + 'a>>
+        {
+            Box::pin(async move { self.finish(ResourceReadResult::text(uri, "private-result")) })
+        }
+    }
+
+    impl ToolCaller for CapabilityAuthorityProbe {
+        fn call_tool<'a>(
+            &'a self,
+            _context: &'a McpContext,
+            _name: &'a str,
+            _args: serde_json::Value,
+            _depth: u32,
+        ) -> Pin<Box<dyn Future<Output = crate::McpResult<ToolCallResult>> + Send + 'a>> {
+            Box::pin(async { self.finish(ToolCallResult::text("private-result")) })
+        }
+    }
+
+    impl PromptCaller for CapabilityAuthorityProbe {
+        fn get_prompt<'a>(
+            &'a self,
+            _context: &'a McpContext,
+            _name: &'a str,
+            _arguments: std::collections::HashMap<String, String>,
+            _depth: u32,
+        ) -> Pin<Box<dyn Future<Output = crate::McpResult<PromptGetResult>> + Send + 'a>> {
+            Box::pin(async {
+                self.finish(PromptGetResult::new(vec![PromptMessageItem::user_text(
+                    "private-result",
+                )]))
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum GuardedCapability {
+        Roots,
+        Sampling,
+        Elicitation,
+        Resource,
+        Tool,
+        Prompt,
+    }
+
+    const GUARDED_CAPABILITIES: [GuardedCapability; 6] = [
+        GuardedCapability::Roots,
+        GuardedCapability::Sampling,
+        GuardedCapability::Elicitation,
+        GuardedCapability::Resource,
+        GuardedCapability::Tool,
+        GuardedCapability::Prompt,
+    ];
+
+    impl GuardedCapability {
+        fn available(self, context: &McpContext) -> bool {
+            match self {
+                Self::Roots => context.can_list_roots(),
+                Self::Sampling => context.can_sample(),
+                Self::Elicitation => context.can_elicit(),
+                Self::Resource => context.can_read_resources(),
+                Self::Tool => context.can_call_tools(),
+                Self::Prompt => context.can_get_prompts(),
+            }
+        }
+
+        async fn invoke(self, context: &McpContext) -> crate::McpResult<String> {
+            match self {
+                Self::Roots => Ok(context.list_roots().await?[0].name.clone().unwrap()),
+                Self::Sampling => context.sample("request", 10).await?.into_text(),
+                Self::Elicitation => Ok(context
+                    .elicit_form("request", serde_json::json!({"type":"object"}))
+                    .await?
+                    .get_string("answer")
+                    .unwrap()
+                    .to_owned()),
+                Self::Resource => context.read_resource_text("test://private").await,
+                Self::Tool => {
+                    context
+                        .call_tool_text("private", serde_json::json!({}))
+                        .await
+                }
+                Self::Prompt => {
+                    context
+                        .get_prompt_text("private", std::collections::HashMap::default())
+                        .await
+                }
+            }
+        }
+    }
+
+    fn capability_authority_probe(
+        revoke_on_call: bool,
+        fail_on_call: bool,
+    ) -> Arc<CapabilityAuthorityProbe> {
+        Arc::new(CapabilityAuthorityProbe {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            revocation: McpRequestCancellation::new(),
+            revoke_on_call,
+            fail_on_call,
+        })
+    }
+
+    #[test]
+    fn capability_calls_preserve_current_and_anonymous_authority() {
+        for capability in GUARDED_CAPABILITIES {
+            for authenticated in [false, true] {
+                let probe = capability_authority_probe(false, false);
+                let auth = authenticated.then(|| {
+                    AuthContext::with_subject("approved")
+                        .with_verification_cancellation(probe.revocation.clone())
+                });
+                let context = probe.context(auth);
+                assert!(capability.available(&context), "{capability:?}");
+                let result = crate::block_on(capability.invoke(&context)).unwrap();
+                assert_eq!(result, "private-result", "{capability:?}");
+                assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+                assert!(context.ensure_live().is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn capability_calls_refuse_stale_authority_before_provider_effects() {
+        for capability in GUARDED_CAPABILITIES {
+            for expired in [false, true] {
+                let probe = capability_authority_probe(false, false);
+                let mut auth = AuthContext::with_subject("approved")
+                    .with_verification_cancellation(probe.revocation.clone());
+                if expired {
+                    auth = auth.with_verification_valid_until(std::time::Instant::now());
+                }
+                let context = probe.context(Some(auth));
+                let retained = context.clone();
+                if !expired {
+                    probe.revocation.cancel();
+                }
+                assert!(!capability.available(&retained), "{capability:?}");
+                let error = crate::block_on(capability.invoke(&retained)).unwrap_err();
+                assert_eq!(error.code, crate::McpErrorCode::ResourceForbidden);
+                assert_eq!(error.message, "Authentication failed");
+                assert_eq!(probe.calls.load(Ordering::SeqCst), 0, "{capability:?}");
+                assert!(context.ensure_live().is_ok());
+                assert!(!context.cx().is_cancel_requested());
+            }
+        }
+    }
+
+    #[test]
+    fn capability_calls_withhold_success_and_error_after_revocation() {
+        for capability in GUARDED_CAPABILITIES {
+            for fail_on_call in [false, true] {
+                let probe = capability_authority_probe(true, fail_on_call);
+                let context = probe.context(Some(
+                    AuthContext::with_subject("approved")
+                        .with_verification_cancellation(probe.revocation.clone()),
+                ));
+                assert!(capability.available(&context));
+                let error = crate::block_on(capability.invoke(&context)).unwrap_err();
+                assert_eq!(error.code, crate::McpErrorCode::ResourceForbidden);
+                assert_eq!(error.message, "Authentication failed");
+                assert_eq!(probe.calls.load(Ordering::SeqCst), 1, "{capability:?}");
+                assert!(!capability.available(&context));
+                assert!(context.ensure_live().is_ok());
+                assert!(!context.cx().is_cancel_requested());
+            }
+        }
+    }
+
+    #[test]
+    fn capability_revocation_is_not_deferred_by_a_cancellation_mask() {
+        for capability in GUARDED_CAPABILITIES {
+            let probe = capability_authority_probe(false, false);
+            let context = probe.context(Some(
+                AuthContext::with_subject("approved")
+                    .with_verification_cancellation(probe.revocation.clone()),
+            ));
+            probe.revocation.cancel();
+            let error = context
+                .masked(|| {
+                    assert!(context.ensure_live().is_ok());
+                    crate::block_on(capability.invoke(&context))
+                })
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.code, crate::McpErrorCode::ResourceForbidden);
+            assert_eq!(probe.calls.load(Ordering::SeqCst), 0, "{capability:?}");
+        }
     }
 
     #[test]

@@ -79,6 +79,27 @@ pub const MAX_SCHEMA_INSTANCE_DEPTH: usize = 64;
 /// member names, and container punctuation. Matches the LIMIT-01 default.
 pub const MAX_SCHEMA_INSTANCE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Encodes schema-bound tool output once and checks its member names before
+/// any conversion into a JSON map. Legacy tools use the admitted text directly.
+#[doc(hidden)]
+pub fn encode_tool_output<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<String> {
+    let bytes = crate::jsonrpc::encode_admitted_json(value, MAX_SCHEMA_INSTANCE_BYTES)
+        .map_err(<serde_json::Error as serde::ser::Error>::custom)?;
+    String::from_utf8(bytes).map_err(<serde_json::Error as serde::ser::Error>::custom)
+}
+
+/// Converts admitted tool output using the final result codec. Its exact
+/// object representation preserves ordinary keys even when they resemble
+/// serde_json's private arbitrary-precision number marker.
+#[doc(hidden)]
+pub fn serialize_tool_output<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<Value> {
+    let text = encode_tool_output(value)?;
+    let exact = crate::result::parse_exact_json(&text)
+        .map_err(<serde_json::Error as serde::ser::Error>::custom)?;
+    crate::result::exact_json_to_serde(&exact)
+        .map_err(<serde_json::Error as serde::ser::Error>::custom)
+}
+
 /// Maximum UTF-8 bytes in one instance string. The complete instance must also
 /// fit [`MAX_SCHEMA_INSTANCE_BYTES`] after JSON encoding.
 pub const MAX_SCHEMA_INSTANCE_STRING_BYTES: usize = MAX_SCHEMA_INSTANCE_BYTES;
@@ -116,6 +137,20 @@ pub const MAX_PATTERN_PROPERTY_BYTES: usize = 4 * 1024;
 
 /// Maximum UTF-8 bytes in one locally compiled `pattern` expression.
 pub const MAX_PATTERN_BYTES: usize = 4 * 1024;
+
+/// Maximum distinct regular expressions retained by one admitted schema.
+/// Identical sources share one program without removing schema applications
+/// or their validation-work charges.
+pub const MAX_SCHEMA_COMPILED_PATTERNS: usize = 128;
+
+/// Maximum aggregate source bytes retained by the admitted pattern collection.
+pub const MAX_SCHEMA_PATTERN_SOURCE_BYTES: usize = 256 * 1024;
+
+/// Approximate compiled-size ceiling for each admitted regular expression.
+pub const MAX_SCHEMA_PATTERN_COMPILED_BYTES: usize = 1024 * 1024;
+
+/// DFA cache ceiling for each admitted regular expression.
+pub const MAX_SCHEMA_PATTERN_DFA_CACHE_BYTES: usize = 1024 * 1024;
 
 // Preserve regex's existing source nesting limit. Normalization introduces
 // at most a bracket class and a union, or a scoped flag group, below a leaf.
@@ -229,6 +264,17 @@ impl std::error::Error for SchemaGenerationError {}
 pub trait JsonSchemaType: 'static {
     /// Builds this type's schema body within the current document.
     fn schema_body(context: &mut SchemaGenerator) -> Value;
+
+    /// Whether Serde can deserialize this type from a missing named field.
+    ///
+    /// This is distinct from accepting JSON null. The default is conservative:
+    /// unit values, arbitrary JSON values, ordinary newtypes, and handwritten
+    /// providers remain required unless they explicitly declare otherwise.
+    /// Transparent implementations must delegate through
+    /// [`SchemaGenerator::accepts_missing_for`] to retain the generation bounds.
+    fn accepts_missing(_context: &mut SchemaGenerator) -> bool {
+        false
+    }
 }
 
 macro_rules! impl_scalar_schema {
@@ -281,6 +327,10 @@ impl_integer_schema!(serde_json::json!({"type": "integer"}); i8, i16, i32, i64, 
 impl_integer_schema!(serde_json::json!({"type": "integer", "minimum": 0}); u8, u16, u32, u64, u128, usize);
 
 impl<T: JsonSchemaType> JsonSchemaType for Option<T> {
+    fn accepts_missing(_context: &mut SchemaGenerator) -> bool {
+        true
+    }
+
     fn schema_body(context: &mut SchemaGenerator) -> Value {
         let mut inner = context.subschema_for::<T>();
         // Preserve every payload constraint, including schemas that already
@@ -359,6 +409,10 @@ macro_rules! impl_transparent_schema {
     ($($wrapper:ty),* $(,)?) => {
         $(
             impl<T: JsonSchemaType + ?Sized> JsonSchemaType for $wrapper {
+                fn accepts_missing(context: &mut SchemaGenerator) -> bool {
+                    context.accepts_missing_for::<T>()
+                }
+
                 fn schema_body(context: &mut SchemaGenerator) -> Value {
                     context.subschema_for::<T>()
                 }
@@ -374,6 +428,14 @@ where
     T: JsonSchemaType + ToOwned + ?Sized,
     T::Owned: 'static,
 {
+    fn accepts_missing(context: &mut SchemaGenerator) -> bool {
+        // Serde deserializes the owned form, which custom ToOwned providers
+        // may represent differently. Delegate only when both forms are the
+        // same type, without requiring a new schema bound on T::Owned.
+        TypeId::of::<T>() == TypeId::of::<T::Owned>()
+            && context.accepts_missing_for::<T>()
+    }
+
     fn schema_body(context: &mut SchemaGenerator) -> Value {
         context.subschema_for::<T>()
     }
@@ -512,6 +574,25 @@ impl SchemaGenerator {
             .expect("a generated type keeps its reserved definition")
             .body = Some(body.clone());
         body
+    }
+
+    /// Determines missing-field behavior without inspecting JSON nullability.
+    ///
+    /// Transparent pointer and derived-wrapper chains share the generation
+    /// depth limit. Recursive wrappers therefore fail the complete generation
+    /// instead of overflowing the stack or publishing a partially inferred schema.
+    pub fn accepts_missing_for<T: JsonSchemaType + ?Sized>(&mut self) -> bool {
+        if self.error.is_some() {
+            return false;
+        }
+        if self.depth >= self.limits.max_depth {
+            self.error = Some(SchemaGenerationError::DepthLimit);
+            return false;
+        }
+        self.depth += 1;
+        let accepts_missing = T::accepts_missing(self);
+        self.depth -= 1;
+        accepts_missing
     }
 
     /// Accounts for a nested handwritten schema returned within this operation.
@@ -910,9 +991,9 @@ fn check_generated_reference_resources(
 
 /// Autoref dispatch adapter used by generated code for custom field types.
 #[derive(Debug)]
-pub struct SchemaTypeDispatch<T>(PhantomData<T>);
+pub struct SchemaTypeDispatch<T: ?Sized>(PhantomData<T>);
 
-impl<T> SchemaTypeDispatch<T> {
+impl<T: ?Sized> SchemaTypeDispatch<T> {
     /// Constructs a dispatch adapter without constructing the Rust type.
     #[must_use]
     pub const fn new() -> Self {
@@ -920,7 +1001,7 @@ impl<T> SchemaTypeDispatch<T> {
     }
 }
 
-impl<T> Default for SchemaTypeDispatch<T> {
+impl<T: ?Sized> Default for SchemaTypeDispatch<T> {
     fn default() -> Self {
         Self::new()
     }
@@ -956,15 +1037,32 @@ impl<T: JsonSchemaType> SchemaTypeFallback for T {
 pub trait DispatchSchema {
     /// Resolves a schema within the caller's current generation operation.
     fn schema(self, context: &mut SchemaGenerator, fallback: impl FnOnce() -> Value) -> Value;
-}
 
-impl<T: JsonSchemaType> DispatchSchema for &SchemaTypeDispatch<T> {
-    fn schema(self, context: &mut SchemaGenerator, _fallback: impl FnOnce() -> Value) -> Value {
-        context.subschema_for::<T>()
+    /// Resolves missing-field behavior, conservatively retaining requiredness
+    /// for an inherent-only handwritten provider or an existing adapter.
+    fn accepts_missing(self, _context: &mut SchemaGenerator) -> bool
+    where
+        Self: Sized,
+    {
+        false
     }
 }
 
-impl<T> DispatchSchema for &&SchemaTypeDispatch<T> {
+impl<T: JsonSchemaType + ?Sized> DispatchSchema for &SchemaTypeDispatch<T> {
+    fn schema(self, context: &mut SchemaGenerator, _fallback: impl FnOnce() -> Value) -> Value {
+        context.subschema_for::<T>()
+    }
+
+    fn accepts_missing(self, context: &mut SchemaGenerator) -> bool {
+        context.accepts_missing_for::<T>()
+    }
+}
+
+impl<T: ?Sized> DispatchSchema for &&SchemaTypeDispatch<T> {
+    fn accepts_missing(self, _context: &mut SchemaGenerator) -> bool {
+        false
+    }
+
     fn schema(self, context: &mut SchemaGenerator, fallback: impl FnOnce() -> Value) -> Value {
         if context.error.is_some() {
             Value::Bool(false)
@@ -1043,7 +1141,10 @@ impl SchemaAdmissionError {
     /// Stable category without retaining the rejected schema or reference.
     #[must_use]
     pub fn code(&self) -> &'static str {
-        if self.reason == "unsupported schema dialect" {
+        if matches!(
+            self.reason,
+            "unsupported schema dialect" | "cross-dialect meta-schema traversal is unsupported"
+        ) {
             "UnsupportedSchemaDialect"
         } else if self.reason.contains("limit") || self.reason.contains("exceeds") {
             "SchemaResourceLimit"
@@ -1067,9 +1168,61 @@ impl std::error::Error for SchemaAdmissionError {}
 ///
 /// Construction is intentionally restricted to [`admit_final_schema`] so a
 /// caller cannot present malformed schema syntax as a validated schema.
+/// Pattern programs are compiled once during admission and shared by clones;
+/// validation retains the original document and never consults a global cache.
 #[derive(Clone)]
 pub struct AdmittedSchema {
     schema: Value,
+    patterns: Arc<CompiledSchemaPatterns>,
+}
+
+/// Immutable after admission. The collection owns its exact source keys and
+/// programs, so neither another schema nor a later registry revision can
+/// replace a validator. Only schema-valued locations populate this collection.
+#[derive(Default)]
+struct CompiledSchemaPatterns {
+    programs: BTreeMap<String, Arc<Regex>>,
+    source_bytes: usize,
+}
+
+impl CompiledSchemaPatterns {
+    fn admit(
+        &mut self,
+        source: &str,
+        path: &str,
+        invalid_reason: &'static str,
+    ) -> Result<(), SchemaAdmissionError> {
+        if self.programs.contains_key(source) {
+            return Ok(());
+        }
+        if self.programs.len() >= MAX_SCHEMA_COMPILED_PATTERNS {
+            return Err(SchemaAdmissionError::new(
+                path,
+                "schema compiled pattern count limit exceeded",
+            ));
+        }
+        let source_bytes = self
+            .source_bytes
+            .checked_add(source.len())
+            .filter(|bytes| *bytes <= MAX_SCHEMA_PATTERN_SOURCE_BYTES)
+            .ok_or_else(|| {
+                SchemaAdmissionError::new(path, "schema pattern source byte limit exceeded")
+            })?;
+        let program = compile_schema_pattern_with_limits(source, true).map_err(|error| {
+            SchemaAdmissionError::new(
+                path,
+                match error {
+                    regex::Error::CompiledTooBig(_) => {
+                        "schema pattern compiled size limit exceeded"
+                    }
+                    _ => invalid_reason,
+                },
+            )
+        })?;
+        self.programs.insert(source.to_owned(), Arc::new(program));
+        self.source_bytes = source_bytes;
+        Ok(())
+    }
 }
 
 impl fmt::Debug for AdmittedSchema {
@@ -1089,7 +1242,7 @@ impl AdmittedSchema {
 
     /// Validates an instance using this admitted schema.
     pub fn validate(&self, value: &Value) -> ValidationResult {
-        validate_admitted_final_schema(&self.schema, value)
+        validate_admitted_final_schema(&self.schema, value, &self.patterns)
     }
 
     /// Validates an instance with the admitted vocabulary in strict mode.
@@ -1099,7 +1252,7 @@ impl AdmittedSchema {
     /// semantics retain the same behavior as [`Self::validate`].
     pub fn validate_strict(&self, value: &Value) -> ValidationResult {
         let strict_schema = make_strict_schema(&self.schema);
-        validate_admitted_final_schema(&strict_schema, value)
+        validate_admitted_final_schema(&strict_schema, value, &self.patterns)
     }
 }
 
@@ -1173,23 +1326,124 @@ impl FinalCoreResultType {
     }
 }
 
+struct SchemaDialectCheck<'a> {
+    schema: &'a Value,
+    dialect: &'a str,
+    path: String,
+}
+
+#[derive(Default)]
+struct SchemaAdmissionContext<'a> {
+    node_count: usize,
+    dialect_checks: Vec<SchemaDialectCheck<'a>>,
+    patterns: CompiledSchemaPatterns,
+}
+
 /// Validates a final-dialect schema before any caller uses it for tool input,
 /// tool output, or another final core schema-bearing field.
 ///
 /// The final wire boundary accepts only JSON Schema booleans or objects. A
-/// present `$schema` must identify the canonical Draft 2020-12 dialect, and
-/// every structural keyword consumed by this validator is checked before the
+/// present `$schema` must identify the canonical Draft 2020-12 dialect or a
+/// locally bundled meta-schema using the supported vocabulary. Every
+/// structural keyword consumed by this validator is checked before the
 /// schema can be retained. External references are refused rather than being
 /// interpreted as I/O authority. Under the canonical/default dialect, unknown
 /// keywords are retained as bounded annotations, never interpreted as schemas.
 /// Locally selected custom dialects retain their existing closed keyword policy.
+/// Each resource is also checked against its effective local meta-schema after
+/// structural admission. Resource lookup and evaluation share one work budget.
+/// A custom meta-schema cannot recursively inspect an embedded resource using
+/// a different dialect: this bounded evaluator refuses that traversal instead
+/// of applying the enclosing dialect's constraints to the embedded resource.
 pub fn admit_final_schema(schema: Value) -> Result<AdmittedSchema, SchemaAdmissionError> {
     bound_schema_document(&schema)?;
-    let mut node_count = 0;
-    validate_final_schema_node(&schema, &schema, "$", true, true, 0, &mut node_count)?;
+    let mut admission = SchemaAdmissionContext::default();
+    validate_final_schema_node(
+        &schema,
+        &schema,
+        "$",
+        true,
+        FINAL_JSON_SCHEMA_DIALECT,
+        0,
+        &mut admission,
+    )?;
     validate_unique_local_anchors(&schema, "$", 0, &mut HashSet::new())?;
     validate_unique_local_resource_ids(&schema, "$", 0, None, &mut HashSet::new())?;
-    Ok(AdmittedSchema { schema })
+    let patterns = Arc::new(admission.patterns);
+    validate_schema_dialect_checks(&schema, admission.dialect_checks, &patterns)?;
+    Ok(AdmittedSchema { schema, patterns })
+}
+
+fn validate_schema_dialect_checks<'a>(
+    root_schema: &'a Value,
+    checks: Vec<SchemaDialectCheck<'a>>,
+    patterns: &CompiledSchemaPatterns,
+) -> Result<(), SchemaAdmissionError> {
+    let mut remaining_work = MAX_SCHEMA_VALIDATION_WORK;
+    for check in &checks {
+        if check.dialect == FINAL_JSON_SCHEMA_DIALECT {
+            continue;
+        }
+        // A new resource starts with empty reference and dynamic scopes, but
+        // consumes the same monotonic fuel remaining from earlier resources.
+        let mut context = ValidationContext::new(root_schema, true);
+        context.patterns = Some(patterns);
+        context.remaining_work = remaining_work;
+        let mut charge = || {if context.consume_work() {
+                Ok(())
+            } else {
+                Err("schema meta-validation work limit exceeded")
+            };
+        let meta_schema =
+            find_local_schema_resource_with_charge(root_schema, check.dialect, &mut charge)
+                .map_err(|reason| SchemaAdmissionError::new(&check.path, reason))?
+                .ok_or_else(|| {
+                    SchemaAdmissionError::new(&check.path, "unsupported schema dialect")
+                })?;
+        context.meta_validation = Some(MetaSchemaValidationScope {
+            resource: check.schema,
+            dialect: check.dialect,
+            resources: &checks,
+        });
+
+        // Keep the entire admitted document as the reference-resolution root.
+        // A selected meta-schema can refer to its own resource or a sibling;
+        // validating a detached clone would change those reference identities.
+        // Do not call admission recursively: self-describing dialects are
+        // finite validation inputs, while evaluation cycles use the ordinary
+        // reference/depth limits and cannot acquire a fresh work budget.
+        let result = validate_with_context(meta_schema, check.schema, &mut context);
+        let limited = context.work_exhausted
+            || context.pattern_input_exceeded
+            || context.recursion_limit_exceeded.is_some()
+            || result.as_ref().err().is_some_and(|issues| {
+                issues
+                    .iter()
+                    .any(|issue| issue.code() == "SchemaResourceLimit")
+            });
+        if limited {
+            return Err(SchemaAdmissionError::new(
+                &check.path,
+                "schema meta-validation resource limit exceeded",
+            ));
+        }
+        // Speculative branches discard ordinary mismatches. They must never
+        // turn an unsupported resource boundary into successful admission.
+        if context.unsupported_meta_resource {
+            return Err(SchemaAdmissionError::new(
+                &check.path,
+                "cross-dialect meta-schema traversal is unsupported",
+            ));
+        }
+        if result.is_err() {
+            return Err(SchemaAdmissionError::new(
+                &check.path,
+                "schema does not satisfy its declared dialect",
+            ));
+        }
+        remaining_work = context.remaining_work;
+    }
+    Ok(())
 }
 
 pub(crate) fn bound_schema_document(schema: &Value) -> Result<(), SchemaAdmissionError> {
@@ -1437,14 +1691,14 @@ pub fn validate_final_core_result(
     }
 }
 
-fn validate_final_schema_node(
-    schema: &Value,
+fn validate_final_schema_node<'a>(
+    schema: &'a Value,
     root_schema: &Value,
     path: &str,
     root: bool,
-    unknown_annotations: bool,
+    inherited_dialect: &'a str,
     depth: usize,
-    node_count: &mut usize,
+    admission: &mut SchemaAdmissionContext<'a>,
 ) -> Result<(), SchemaAdmissionError> {
     if depth >= MAX_SCHEMA_VALIDATION_DEPTH {
         return Err(SchemaAdmissionError::new(
@@ -1452,8 +1706,8 @@ fn validate_final_schema_node(
             "schema admission nesting limit exceeded",
         ));
     }
-    *node_count += 1;
-    if *node_count > MAX_SCHEMA_ADMISSION_NODES {
+    admission.node_count += 1;
+    if admission.node_count > MAX_SCHEMA_ADMISSION_NODES {
         return Err(SchemaAdmissionError::new(
             path,
             "schema admission node limit exceeded",
@@ -1466,17 +1720,33 @@ fn validate_final_schema_node(
         .as_object()
         .ok_or_else(|| SchemaAdmissionError::new(path, "schema must be an object or boolean"))?;
 
-    // A selected custom meta-schema may impose a closed keyword contract.
-    // Preserve that existing restriction until custom-dialect admission also
-    // enforces its complete meta-schema; do not infer it from $vocabulary alone.
+    // Preserve the selected dialect's keyword policy through ordinary
+    // subschemas. A resource can explicitly select the canonical dialect;
+    // $vocabulary alone never changes the inherited dialect.
     let unknown_annotations = object
         .get("$schema")
-        .map_or(unknown_annotations, |dialect| {
+        .map_or(inherited_dialect == FINAL_JSON_SCHEMA_DIALECT, |dialect| {
             dialect.as_str() == Some(FINAL_JSON_SCHEMA_DIALECT)
         });
     validate_supported_schema_keywords(object, path, root, unknown_annotations)?;
     validate_schema_id_keyword(object, path)?;
     validate_schema_dialect_keyword(object, root_schema, path)?;
+
+    let dialect = object
+        .get("$schema")
+        .and_then(Value::as_str)
+        .unwrap_or(inherited_dialect);
+    if root || object.contains_key("$id") {
+        // Retain borrowed resource identities, not clones. All structural
+        // checks and duplicate-resource checks finish before these run.
+        // Ordinary subschemas are governed by the meta-schema's applicators;
+        // an embedded resource separately inherits or declares its dialect.
+        admission.dialect_checks.push(SchemaDialectCheck {
+            schema,
+            dialect,
+            path: bounded_diagnostic_path(&format!("{path}.$schema"), "$"),
+        });
+    }
 
     validate_local_reference_keyword(object, "$ref", root_schema, path)?;
     validate_local_reference_keyword(object, "$dynamicRef", root_schema, path)?;
@@ -1525,7 +1795,12 @@ fn validate_final_schema_node(
     validate_boolean_keywords(object, path, &["uniqueItems"])?;
     validate_enum_keyword(object, path)?;
     if let Some(value) = object.get("const") {
-        validate_exact_equality_value(value, &format!("{path}.const"), depth + 1, node_count)?;
+        validate_exact_equality_value(
+            value,
+            &format!("{path}.const"),
+            depth + 1,
+            &mut admission.node_count,
+        )?;
     }
     if let Some(values) = object.get("enum").and_then(Value::as_array) {
         for (index, value) in values.iter().enumerate() {
@@ -1533,11 +1808,11 @@ fn validate_final_schema_node(
                 value,
                 &format!("{path}.enum[{index}]"),
                 depth + 1,
-                node_count,
+                &mut admission.node_count,
             )?;
         }
     }
-    validate_pattern_keyword(object, path)?;
+    validate_pattern_keyword(object, path, &mut admission.patterns)?;
     validate_format_keyword(object, path)?;
     validate_content_annotation_keywords(object, path)?;
 
@@ -1570,12 +1845,11 @@ fn validate_final_schema_node(
                             "patternProperties pattern exceeds byte limit",
                         ));
                     }
-                    if compile_schema_pattern(pattern).is_err() {
-                        return Err(SchemaAdmissionError::new(
-                            format!("{path}.{keyword}"),
-                            "invalid patternProperties pattern",
-                        ));
-                    }
+                    admission.patterns.admit(
+                        pattern,
+                        &format!("{path}.{keyword}"),
+                        "invalid patternProperties pattern",
+                    )?;
                 }
             }
             for (name, subschema) in subschemas {
@@ -1589,9 +1863,9 @@ fn validate_final_schema_node(
                     root_schema,
                     &diagnostic_schema_member_path(path, keyword, name),
                     false,
-                    unknown_annotations,
+                    dialect,
                     depth + 1,
-                    node_count,
+                    admission,
                 )?;
             }
         }
@@ -1616,9 +1890,9 @@ fn validate_final_schema_node(
                 root_schema,
                 &format!("{path}.{keyword}"),
                 false,
-                unknown_annotations,
+                dialect,
                 depth + 1,
-                node_count,
+                admission,
             )?;
         }
     }
@@ -1651,9 +1925,9 @@ fn validate_final_schema_node(
                     root_schema,
                     &format!("{path}.{keyword}[{index}]"),
                     false,
-                    unknown_annotations,
+                    dialect,
                     depth + 1,
-                    node_count,
+                    admission,
                 )?;
             }
         }
@@ -2647,6 +2921,7 @@ fn validate_exact_equality_value(
 fn validate_pattern_keyword(
     object: &serde_json::Map<String, Value>,
     path: &str,
+    patterns: &mut CompiledSchemaPatterns,
 ) -> Result<(), SchemaAdmissionError> {
     let Some(pattern) = object.get("pattern") else {
         return Ok(());
@@ -2660,14 +2935,16 @@ fn validate_pattern_keyword(
             "pattern exceeds byte limit",
         ));
     }
-    if compile_schema_pattern(pattern).is_ok() {
-        Ok(())
-    } else {
-        Err(SchemaAdmissionError::new(
-            format!("{path}.pattern"),
-            "invalid schema pattern",
-        ))
-    }
+    patterns.admit(
+        pattern,
+        &format!("{path}.pattern"),
+        "invalid schema pattern",
+    )
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SCHEMA_PATTERN_COMPILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Compiles the bounded pattern subset without inheriting Rust regex's
@@ -2689,6 +2966,16 @@ fn validate_pattern_keyword(
 /// ECMAScript modifier parity.
 /// Rust-only modes that disable Unicode are outside this schema pattern subset.
 fn compile_schema_pattern(source: &str) -> Result<Regex, regex::Error> {
+    compile_schema_pattern_with_limits(source, false)
+}
+
+/// Raw validation retains its historical compiler defaults. Admitted schemas
+/// retain their programs, so both compilation passes and the retained matcher
+/// use explicit LIMIT-01 program/cache ceilings in addition to source bounds.
+fn compile_schema_pattern_with_limits(source: &str, retained: bool) -> Result<Regex, regex::Error> {
+    #[cfg(test)]
+    SCHEMA_PATTERN_COMPILE_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+
     if source.len() > MAX_PATTERN_BYTES {
         return Err(regex::Error::Syntax(
             "schema pattern exceeds byte limit".to_owned(),
@@ -2839,16 +3126,35 @@ fn compile_schema_pattern(source: &str) -> Result<Regex, regex::Error> {
     // nested bracket class: otherwise invalid ranges such as [\d-a] could
     // become valid unions. Release that bounded compilation before compiling
     // the normalized form, which needs only its generated AST depth allowance.
-    let original = regex::RegexBuilder::new(&syntax_source)
-        .nest_limit(SCHEMA_PATTERN_SOURCE_NEST_LIMIT)
-        .build()?;
-    if normalized == syntax_source {
-        return Ok(original);
+    let mut original_builder = regex::RegexBuilder::new(&syntax_source);
+    original_builder.nest_limit(SCHEMA_PATTERN_SOURCE_NEST_LIMIT);
+    if retained {
+        original_builder
+            .size_limit(MAX_SCHEMA_PATTERN_COMPILED_BYTES)
+            .dfa_size_limit(MAX_SCHEMA_PATTERN_DFA_CACHE_BYTES);
     }
-    drop(original);
-    regex::RegexBuilder::new(&normalized)
-        .nest_limit(SCHEMA_PATTERN_NORMALIZED_NEST_LIMIT)
-        .build()
+    match original_builder.build() {
+        Ok(original) => {
+            if normalized == syntax_source {
+                return Ok(original);
+            }
+        }
+        Err(regex::Error::CompiledTooBig(_)) if retained && normalized != syntax_source => {
+            // A size refusal follows successful syntax admission. Unicode
+            // shorthand classes can exceed this temporary compiler's budget
+            // even when their normalized ECMAScript program is small. Only
+            // the normalized program is retained, under the same bound.
+        }
+        Err(error) => return Err(error),
+    }
+    let mut normalized_builder = regex::RegexBuilder::new(&normalized);
+    normalized_builder.nest_limit(SCHEMA_PATTERN_NORMALIZED_NEST_LIMIT);
+    if retained {
+        normalized_builder
+            .size_limit(MAX_SCHEMA_PATTERN_COMPILED_BYTES)
+            .dfa_size_limit(MAX_SCHEMA_PATTERN_DFA_CACHE_BYTES);
+    }
+    normalized_builder.build()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -3034,8 +3340,14 @@ fn bound_raw_validation_schema(schema: &Value) -> ValidationResult {
 
 /// Validates an instance with the final-schema vocabulary accepted by
 /// [`admit_final_schema`].
-fn validate_admitted_final_schema(schema: &Value, value: &Value) -> ValidationResult {
-    validate_with_schema_features(schema, value, true)
+fn validate_admitted_final_schema(
+    schema: &Value,
+    value: &Value,
+    patterns: &CompiledSchemaPatterns,
+) -> ValidationResult {
+    let mut context = ValidationContext::new(schema, true);
+    context.patterns = Some(patterns);
+    validate_with_context(schema, value, &mut context)
 }
 
 fn validate_with_schema_features(
@@ -3043,8 +3355,17 @@ fn validate_with_schema_features(
     value: &Value,
     enforce_unevaluated_properties: bool,
 ) -> ValidationResult {
-    let mut errors = Vec::new();
     let mut context = ValidationContext::new(schema, enforce_unevaluated_properties);
+    validate_with_context(schema, value, &mut context)
+}
+
+fn validate_with_context<'a>(
+    schema: &'a Value,
+    value: &Value,
+    context: &mut ValidationContext<'a>,
+) -> ValidationResult {
+    let enforce_unevaluated_properties = context.enforce_unevaluated_properties;
+    let mut errors = Vec::new();
     let mut instance_nodes = 0;
     let mut instance_string_work = 0;
     if !validate_instance_bounds(
@@ -3068,10 +3389,10 @@ fn validate_with_schema_features(
         } else {
             0
         };
-    if !consume_required_work_units(&mut context, preflight_work, "root", &mut errors) {
+    if !consume_required_work_units(context, preflight_work, "root", &mut errors) {
         return Err(errors);
     }
-    validate_internal(schema, value, "root", &mut errors, &mut context);
+    validate_internal(schema, value, "root", &mut errors, context);
     if context.work_exhausted
         && !errors
             .iter()
@@ -3085,6 +3406,11 @@ fn validate_with_schema_features(
             .any(|error| error.message == "pattern input byte limit exceeded")
     {
         push_error(&mut errors, "root", "pattern input byte limit exceeded");
+    }
+    if context.pattern_not_admitted {
+        // A speculative branch may discard ordinary mismatches, but it may
+        // never turn an absent admitted program into successful validation.
+        push_error(&mut errors, "root", "invalid unadmitted schema pattern");
     }
     if let Some(message) = context.recursion_limit_exceeded
         && !errors.iter().any(|error| error.message == message)
@@ -3214,30 +3540,61 @@ fn make_strict_schema(schema: &Value) -> Value {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MetaSchemaValidationScope<'a> {
+    resource: &'a Value,
+    dialect: &'a str,
+    resources: &'a [SchemaDialectCheck<'a>],
+}
+
 struct ValidationContext<'a> {
     root_schema: &'a Value,
+    patterns: Option<&'a CompiledSchemaPatterns>,
     schema_depth: usize,
     reference_depth: usize,
     dynamic_scope: Vec<&'a serde_json::Map<String, Value>>,
     remaining_work: usize,
     work_exhausted: bool,
     pattern_input_exceeded: bool,
+    pattern_not_admitted: bool,
     recursion_limit_exceeded: Option<&'static str>,
     enforce_unevaluated_properties: bool,
+    meta_validation: Option<MetaSchemaValidationScope<'a>>,
+    unsupported_meta_resource: bool,
 }
 
 impl<'a> ValidationContext<'a> {
     const fn new(root_schema: &'a Value, enforce_unevaluated_properties: bool) -> Self {
         Self {
             root_schema,
+            patterns: None,
             schema_depth: 0,
             reference_depth: 0,
             dynamic_scope: Vec::new(),
             remaining_work: MAX_SCHEMA_VALIDATION_WORK,
             work_exhausted: false,
             pattern_input_exceeded: false,
+            pattern_not_admitted: false,
             recursion_limit_exceeded: None,
             enforce_unevaluated_properties,
+            meta_validation: None,
+            unsupported_meta_resource: false,
+        }
+    }
+
+    fn pattern(&mut self, source: &str) -> Result<Arc<Regex>, regex::Error> {
+        match self.patterns {
+            Some(patterns) => patterns
+                .programs
+                .get(source)
+                .map(Arc::clone)
+                .ok_or_else(|| {
+                    // No hidden compile-on-miss path: admitted validators may use
+                    // only the immutable programs accepted with their document.
+                    self.pattern_not_admitted = true;
+                    regex::Error::Syntax("schema pattern was not admitted".to_owned())
+                }),
+            None => compile_schema_pattern(source).map(Arc::new),
         }
     }
 
@@ -3248,6 +3605,28 @@ impl<'a> ValidationContext<'a> {
         };
         self.remaining_work = remaining_work;
         true
+    }
+
+    fn meta_resource_error(&mut self, value: &Value) -> Option<&'static str> {
+        let scope = self.meta_validation?;
+        if std::ptr::eq(value, scope.resource) || value.get("$id").is_none() {
+            return None;
+        }
+        for resource in scope.resources {
+            if !self.consume_work() {
+                return Some("schema validation work limit exceeded");
+            }
+            // Only the structural admission walk establishes resource roots.
+            // An annotation containing an identical $id remains ordinary data.
+            if std::ptr::eq(value, resource.schema) {
+                if resource.dialect != scope.dialect {
+                    self.unsupported_meta_resource = true;
+                    return Some("cross-dialect meta-schema traversal is unsupported");
+                }
+                return None;
+            }
+        }
+        None
     }
 
     fn enter_schema(&mut self) -> bool {
@@ -3589,6 +3968,12 @@ fn validate_internal<'a>(
         context.leave_schema();
         return; // Invalid schema, skip validation
     };
+
+    if let Some(reason) = context.meta_resource_error(value) {
+        push_error(errors, path, reason);
+        context.leave_schema();
+        return;
+    }
 
     // Check type constraint
     if let Some(type_val) = schema_obj.get("type") {
@@ -5040,7 +5425,7 @@ fn compile_pattern_properties<'a>(
     path: &str,
     errors: &mut Vec<ValidationError>,
     context: &mut ValidationContext<'_>,
-) -> Vec<(Regex, &'a Value)> {
+) -> Vec<(Arc<Regex>, &'a Value)> {
     let Some(pattern_properties) = schema.get("patternProperties").and_then(Value::as_object)
     else {
         return Vec::new();
@@ -5059,7 +5444,7 @@ fn compile_pattern_properties<'a>(
             push_error(errors, path, "patternProperties pattern exceeds byte limit");
             continue;
         }
-        match compile_schema_pattern(source) {
+        match context.pattern(source) {
             Ok(pattern) => patterns.push((pattern, pattern_schema)),
             Err(_) => push_error(errors, path, "invalid patternProperties pattern"),
         }
@@ -5596,7 +5981,7 @@ fn validate_string(
             push_error(errors, path, "pattern exceeds byte limit");
             return;
         }
-        match compile_schema_pattern(pattern) {
+        match context.pattern(pattern) {
             Ok(re) => {
                 let Some(matches) = charged_regex_is_match(&re, s, path, errors, context) else {
                     return;
@@ -6138,6 +6523,22 @@ fn validate_exact_number(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn structured_output_preserves_literal_members_and_refuses_nested_duplicates() {
+        let literal = BTreeMap::from([("$serde_json::private::Number", "123")]);
+        let structured = serialize_tool_output(&literal).unwrap();
+        assert_eq!(structured.as_object().unwrap()["$serde_json::private::Number"], "123");
+
+        let duplicate = serde_json::value::RawValue::from_string(
+            r#"{"entries":[{"kind":"first","kind":"second"}]}"#.to_owned(),
+        ).unwrap();
+        assert!(encode_tool_output(&duplicate).is_err());
+        assert!(serialize_tool_output(&duplicate).is_err());
+        for value in [json!(null), json!(true), json!(42), json!([{}, "text"])] {
+            assert_eq!(serialize_tool_output(&value).unwrap(), value);
+        }
+    }
 
     struct GeneratedText;
 
@@ -8247,6 +8648,335 @@ mod tests {
         assert!(admit_final_schema(dialect).is_err());
     }
 
+    fn custom_dialect_annotated_schema() -> Value {
+        json!({
+            "$id": "https://schemas.example.test/annotated",
+            "$schema": "https://schemas.example.test/meta",
+            "$defs": {"meta": {
+                "$id": "https://schemas.example.test/meta",
+                "$schema": FINAL_JSON_SCHEMA_DIALECT,
+                "$vocabulary": {
+                    CORE_VOCABULARY_URI: true,
+                    APPLICATOR_VOCABULARY_URI: true,
+                    VALIDATION_VOCABULARY_URI: true
+                },
+                "type": "object",
+                "properties": {"default": {
+                    "type": "object",
+                    "properties": {"label": {"const": "approved"}},
+                    "required": ["label"]
+                }},
+                "required": ["default"]
+            }},
+            "type": "object",
+            "properties": {"value": {"type": "integer"}},
+            "required": ["value"],
+            "default": {
+                "$id": "https://schemas.example.test/meta",
+                "label": "approved", "type": 17
+            }
+        })
+    }
+
+    #[test]
+    fn admitted_custom_dialect_meta_schema_positive() {
+        let source = custom_dialect_annotated_schema();
+        let admitted = admit_final_schema(source.clone()).unwrap();
+        assert_eq!(admitted.schema(), &source);
+        assert!(admitted.validate(&json!({"value": 3})).is_ok());
+        assert!(admitted.validate(&json!({"value": "3"})).is_err());
+        assert_eq!(admitted.schema()["default"]["type"], 17);
+    }
+
+    #[test]
+    fn admitted_custom_dialect_meta_schema_planted_negative() {
+        let source = custom_dialect_annotated_schema();
+        let admitted = admit_final_schema(source.clone()).unwrap();
+        let mut planted = source.clone();
+        let secret = "private-schema-default-canary";
+        planted["default"]["label"] = json!(secret);
+        let error = admit_final_schema(planted)
+            .expect_err("an annotation that violates the declared meta-schema must not admit");
+        assert_eq!(error.code(), "InvalidSchema");
+        assert_eq!(error.path(), "$.$schema");
+        assert_eq!(
+            error.reason(),
+            "schema does not satisfy its declared dialect"
+        );
+        assert!(!format!("{error} {error:?}").contains(secret));
+        assert_eq!(admitted.schema(), &source);
+        assert!(admitted.validate(&json!({"value": 3})).is_ok());
+
+        let mut rejecting_meta = source;
+        rejecting_meta["$defs"]["meta"]["const"] = json!(false);
+        assert_eq!(
+            admit_final_schema(rejecting_meta).unwrap_err().code(),
+            "InvalidSchema"
+        );
+    }
+
+    #[test]
+    fn admitted_custom_dialect_meta_references_keep_original_resource_scope() {
+        let source = json!({
+            "$id": "https://schemas.example.test/root",
+            "$schema": "https://schemas.example.test/meta",
+            "$defs": {
+                "meta": {
+                    "$id": "meta", "$schema": FINAL_JSON_SCHEMA_DIALECT,
+                    "$ref": "constraints#/$defs/rule"
+                },
+                "constraints": {
+                    "$id": "constraints", "$schema": FINAL_JSON_SCHEMA_DIALECT,
+                    "$defs": {"rule": {
+                        "type": "object",
+                        "properties": {"title": {"const": "approved"}},
+                        "required": ["title"]
+                    }}
+                }
+            },
+            "type": "object", "title": "approved"
+        });
+        let admitted = admit_final_schema(source.clone())
+            .expect("relative sibling resources resolve from the complete schema document");
+        assert_eq!(admitted.schema(), &source);
+        assert!(admitted.validate(&json!({})).is_ok());
+        let mut planted = source;
+        planted["title"] = json!("refused");
+        assert_eq!(
+            admit_final_schema(planted).unwrap_err().reason(),
+            "schema does not satisfy its declared dialect"
+        );
+    }
+
+    #[test]
+    fn admitted_custom_dialect_meta_constraints_follow_resource_inheritance() {
+        let source = json!({
+            "$id": "https://schemas.example.test/root",
+            "$schema": "https://schemas.example.test/meta",
+            "$defs": {"meta": {
+                "$id": "https://schemas.example.test/meta",
+                "$schema": FINAL_JSON_SCHEMA_DIALECT,
+                "type": "object",
+                "properties": {"title": {"type": "string", "minLength": 3}},
+                "required": ["title"]
+            }},
+            "type": "object", "title": "root",
+            "properties": {"value": {
+                "$id": "child", "type": "integer", "title": "child"
+            }}
+        });
+        let admitted = admit_final_schema(source.clone()).unwrap();
+        assert!(admitted.validate(&json!({"value": 3})).is_ok());
+
+        let mut planted = source;
+        planted["properties"]["value"]["title"] = json!("x");
+        let error = admit_final_schema(planted.clone())
+            .expect_err("an embedded resource inherits its enclosing custom dialect");
+        assert_eq!(error.code(), "InvalidSchema");
+        assert_eq!(error.path(), "$.properties.value.$schema");
+
+        planted["properties"]["value"]["$schema"] = json!(FINAL_JSON_SCHEMA_DIALECT);
+        let reset = admit_final_schema(planted)
+            .expect("an explicit canonical dialect resets inherited meta constraints");
+        assert!(reset.validate(&json!({"value": 3})).is_ok());
+        assert!(reset.validate(&json!({"value": "3"})).is_err());
+    }
+
+    fn recursive_custom_dialect_schema(reference_keyword: &str) -> Value {
+        json!({
+            "$id": "https://schemas.example.test/root",
+            "$schema": "https://schemas.example.test/meta",
+            "$defs": {"meta": {
+                "$id": "https://schemas.example.test/meta",
+                "$schema": FINAL_JSON_SCHEMA_DIALECT,
+                "$dynamicAnchor": "meta",
+                "type": "object",
+                "required": ["title"],
+                "properties": {"properties": {
+                    "type": "object",
+                    "additionalProperties": {reference_keyword: "#meta"}
+                }}
+            }},
+            "type": "object", "title": "root",
+            "properties": {"value": {
+                "$id": "child", "type": "integer", "title": "child"
+            }}
+        })
+    }
+
+    #[test]
+    fn admitted_custom_dialect_recursive_resource_boundaries_fail_closed() {
+        for reference_keyword in ["$ref", "$dynamicRef"] {
+            let source = recursive_custom_dialect_schema(reference_keyword);
+            let admitted = admit_final_schema(source.clone())
+                .expect("same-dialect resources support recursive meta validation");
+            assert_eq!(admitted.schema(), &source);
+            assert!(admitted.validate(&json!({"value": 3})).is_ok());
+            assert!(admitted.validate(&json!({"value": "3"})).is_err());
+
+            let mut mixed = source.clone();
+            mixed["properties"]["value"]["$schema"] = json!(FINAL_JSON_SCHEMA_DIALECT);
+            mixed["properties"]["value"]
+                .as_object_mut()
+                .unwrap()
+                .remove("title");
+            let error = admit_final_schema(mixed)
+                .expect_err("mixed-dialect recursive meta traversal is explicitly unsupported");
+            assert_eq!(error.code(), "UnsupportedSchemaDialect");
+            assert_eq!(error.path(), "$.$schema");
+            assert_eq!(
+                error.reason(),
+                "cross-dialect meta-schema traversal is unsupported"
+            );
+
+            let mut inherited = source;
+            inherited["properties"]["value"]
+                .as_object_mut()
+                .unwrap()
+                .remove("title");
+            assert_eq!(
+                admit_final_schema(inherited).unwrap_err().code(),
+                "InvalidSchema"
+            );
+            assert!(admitted.validate(&json!({"value": 3})).is_ok());
+        }
+    }
+
+    #[test]
+    fn admitted_custom_dialect_resource_boundary_refusal_survives_branch_probes() {
+        for branch_keyword in ["anyOf", "not"] {
+            let mut source = recursive_custom_dialect_schema("$dynamicRef");
+            source["properties"]["value"]["$schema"] = json!(FINAL_JSON_SCHEMA_DIALECT);
+            let meta = source["$defs"]["meta"].as_object_mut().unwrap();
+            let recursive_properties = meta.remove("properties").unwrap();
+            let probe = json!({"properties": recursive_properties});
+            meta.insert(
+                branch_keyword.to_owned(),
+                if branch_keyword == "anyOf" {
+                    json!([probe, true])
+                } else {
+                    probe
+                },
+            );
+            let error = admit_final_schema(source)
+                .expect_err("a speculative mismatch cannot authorize an unsupported traversal");
+            assert_eq!(error.code(), "UnsupportedSchemaDialect");
+            assert_eq!(
+                error.reason(),
+                "cross-dialect meta-schema traversal is unsupported"
+            );
+        }
+
+        let mut direct_false = recursive_custom_dialect_schema("$ref");
+        direct_false["properties"]["value"]["$schema"] = json!(FINAL_JSON_SCHEMA_DIALECT);
+        direct_false["$defs"]["meta"]["properties"]["properties"]["additionalProperties"] =
+            json!(false);
+        assert_eq!(
+            admit_final_schema(direct_false).unwrap_err().code(),
+            "InvalidSchema",
+            "resource identity must not bypass a literal rejecting constraint"
+        );
+
+        let mut limited = recursive_custom_dialect_schema("$ref");
+        limited["properties"]["value"]["$schema"] = json!(FINAL_JSON_SCHEMA_DIALECT);
+        let meta = limited["$defs"]["meta"].as_object_mut().unwrap();
+        let recursive_properties = meta.remove("properties").unwrap();
+        meta.insert(
+            "anyOf".to_owned(),
+            json!([
+                {"properties": recursive_properties},
+                {"$ref": "#"}
+            ]),
+        );
+        assert_eq!(
+            admit_final_schema(limited).unwrap_err().code(),
+            "SchemaResourceLimit",
+            "exhausted work or recursion takes precedence over a crossed resource boundary"
+        );
+    }
+
+    #[test]
+    fn admitted_custom_dialect_self_description_does_not_reenter_admission() {
+        let source = json!({
+            "$id": "https://schemas.example.test/self-meta",
+            "$schema": "https://schemas.example.test/self-meta",
+            "type": "object",
+            "properties": {"type": {"const": "object"}},
+            "required": ["type"]
+        });
+        let admitted = admit_final_schema(source.clone())
+            .expect("a self-describing schema is one bounded meta-validation input");
+        assert_eq!(admitted.schema(), &source);
+        assert!(admitted.validate(&json!({"type": "object"})).is_ok());
+        assert!(admitted.validate(&json!({"type": "string"})).is_err());
+    }
+
+    #[test]
+    fn admitted_custom_dialect_meta_evaluation_cycles_fail_closed() {
+        let source = json!({
+            "$id": "https://schemas.example.test/root",
+            "$schema": "https://schemas.example.test/meta",
+            "$defs": {"meta": {
+                "$id": "https://schemas.example.test/meta",
+                "$schema": FINAL_JSON_SCHEMA_DIALECT,
+                "$defs": {"rule": {"type": "object"}},
+                "$ref": "#/$defs/rule"
+            }},
+            "type": "object"
+        });
+        let admitted = admit_final_schema(source.clone()).unwrap();
+        assert!(admitted.validate(&json!({})).is_ok());
+        let mut planted = source;
+        planted["$defs"]["meta"]["$ref"] = json!("#");
+        let error = admit_final_schema(planted)
+            .expect_err("a meta-schema evaluation cycle cannot become successful admission");
+        assert_eq!(error.code(), "SchemaResourceLimit");
+        assert_eq!(error.path(), "$.$schema");
+        assert_eq!(
+            error.reason(),
+            "schema meta-validation resource limit exceeded"
+        );
+        assert!(admitted.validate(&json!({})).is_ok());
+    }
+
+    fn shared_meta_schema_resource_document(count: usize) -> Value {
+        let mut definitions = serde_json::Map::new();
+        for index in 0..count {
+            definitions.insert(
+                format!("item_{index:03}"),
+                json!({
+                    "$id": format!("item_{index}"),
+                    "$schema": "https://schemas.example.test/shared-meta",
+                    "type": "object"
+                }),
+            );
+        }
+        definitions.insert(
+            "zz_meta".to_owned(),
+            json!({
+                "$id": "https://schemas.example.test/shared-meta",
+                "$schema": FINAL_JSON_SCHEMA_DIALECT,
+                "type": "object"
+            }),
+        );
+        json!({
+            "$id": "https://schemas.example.test/root",
+            "type": "object",
+            "$defs": definitions
+        })
+    }
+
+    #[test]
+    fn admitted_custom_dialect_meta_resources_share_one_work_budget() {
+        let admitted = admit_final_schema(shared_meta_schema_resource_document(60))
+            .expect("bounded custom resources fit the shared lookup and validation budget");
+        assert!(admitted.validate(&json!({})).is_ok());
+        let error = admit_final_schema(shared_meta_schema_resource_document(61))
+            .expect_err("resource fan-out must not refresh the meta-validation budget");
+        assert_eq!(error.code(), "SchemaResourceLimit");
+        assert!(admitted.validate(&json!({})).is_ok());
+    }
+
     #[test]
     fn custom_dialect_keyword_policy_is_inherited_until_canonical_resource_reset() {
         let source = json!({
@@ -10188,6 +10918,210 @@ mod tests {
             }),
             json!({"nested": "ready"}),
         );
+    }
+
+    #[test]
+    fn admitted_patterns_compile_once_across_references_and_annotation_paths() {
+        let source = json!({
+            "$defs": {
+                "code": {"type": "string", "pattern": r"^[A-Z]{2}\d{2}$"},
+                "record": {
+                    "type": "object",
+                    "properties": {"name": {"$ref": "#/$defs/code"}},
+                    "patternProperties": {"^x_": {"$ref": "#/$defs/code"}},
+                    "required": ["name"],
+                    "unevaluatedProperties": false
+                }
+            },
+            "allOf": [
+                {"$ref": "#/$defs/record"},
+                {"properties": {"name": {"pattern": r"^[A-Z]{2}\d{2}$"}}}
+            ],
+            "unevaluatedProperties": false,
+            "x-annotation": {"pattern": "(", "patternProperties": {"[": false}}
+        });
+        let before = SCHEMA_PATTERN_COMPILE_CALLS.get();
+        let admitted = admit_final_schema(source.clone()).expect("bounded compound schema admits");
+        let after_admission = SCHEMA_PATTERN_COMPILE_CALLS.get();
+        assert_eq!(
+            after_admission - before,
+            2,
+            "each distinct source compiles once"
+        );
+        assert_eq!(admitted.patterns.programs.len(), 2);
+        assert_eq!(admitted.schema(), &source, "wire schema stays unchanged");
+        let cloned = admitted.clone();
+        assert!(Arc::ptr_eq(&admitted.patterns, &cloned.patterns));
+
+        for _ in 0..8 {
+            for schema in [&admitted, &cloned] {
+                for (instance, valid) in [
+                    (json!({"name": "AB42", "x_extra": "CD07"}), true),
+                    (json!({"name": "Ab42", "x_extra": "CD07"}), false),
+                    (json!({"name": "AB42", "x_extra": "Cd07"}), false),
+                    (json!({"name": "AB42", "other": "CD07"}), false),
+                ] {
+                    assert_eq!(schema.validate(&instance).is_ok(), valid);
+                    assert_eq!(schema.validate_strict(&instance).is_ok(), valid);
+                }
+            }
+        }
+        assert_eq!(
+            SCHEMA_PATTERN_COMPILE_CALLS.get(),
+            after_admission,
+            "normal, strict, cloned, reference and annotation evaluations never recompile"
+        );
+    }
+
+    #[test]
+    fn admitted_patterns_are_reused_during_custom_meta_schema_validation() {
+        let mut source = custom_dialect_annotated_schema();
+        source["$defs"]["meta"]["properties"]["default"]["properties"]["label"] =
+            json!({"pattern": "^approved$"});
+        source["properties"]["value"] = json!({"type": "string", "pattern": "^value$"});
+        let before = SCHEMA_PATTERN_COMPILE_CALLS.get();
+        let admitted = admit_final_schema(source.clone()).expect("meta-schema pattern accepts");
+        let after_admission = SCHEMA_PATTERN_COMPILE_CALLS.get();
+        assert_eq!(after_admission - before, 2);
+        assert!(admitted.validate(&json!({"value": "value"})).is_ok());
+        assert!(admitted.validate(&json!({"value": "other"})).is_err());
+        assert_eq!(SCHEMA_PATTERN_COMPILE_CALLS.get(), after_admission);
+
+        let mut rejected = source;
+        rejected["default"]["label"] = json!("private-meta-schema-canary");
+        let error = admit_final_schema(rejected).expect_err("one changed annotation is refused");
+        assert_eq!(SCHEMA_PATTERN_COMPILE_CALLS.get() - after_admission, 2);
+        assert_eq!(error.code(), "InvalidSchema");
+        assert!(!format!("{error:?} {error}").contains("private-meta-schema-canary"));
+        assert!(admitted.validate(&json!({"value": "value"})).is_ok());
+    }
+
+    #[test]
+    fn admitted_patterns_enforce_aggregate_program_and_source_limits() {
+        let definitions: serde_json::Map<String, Value> = (0..MAX_SCHEMA_COMPILED_PATTERNS)
+            .map(|index| {
+                (
+                    format!("code-{index}"),
+                    json!({"pattern": format!("^code-{index}$")}),
+                )
+            })
+            .collect();
+        let source = json!({"$defs": definitions, "$ref": "#/$defs/code-0"});
+        let admitted =
+            admit_final_schema(source.clone()).expect("exact program-count bound admits");
+        assert_eq!(
+            admitted.patterns.programs.len(),
+            MAX_SCHEMA_COMPILED_PATTERNS
+        );
+        assert!(admitted.validate(&json!("code-0")).is_ok());
+        assert!(admitted.validate(&json!("code-1")).is_err());
+        let mut excessive = source;
+        excessive["$defs"]["extra"] = json!({"pattern": "^extra$"});
+        let error = admit_final_schema(excessive).expect_err("one additional program refuses");
+        assert_eq!(error.code(), "SchemaResourceLimit");
+        assert_eq!(
+            error.reason(),
+            "schema compiled pattern count limit exceeded"
+        );
+
+        // Extended-mode comments fill the source limit without constructing
+        // oversized programs. The distinct index keeps every source unique.
+        let source_count = MAX_SCHEMA_PATTERN_SOURCE_BYTES / MAX_PATTERN_BYTES;
+        let definitions: serde_json::Map<String, Value> = (0..source_count)
+            .map(|index| {
+                let prefix = format!("(?x)^ready$ # {index:03} ");
+                let pattern = format!("{prefix}{}", "a".repeat(MAX_PATTERN_BYTES - prefix.len()));
+                (format!("code-{index}"), json!({"pattern": pattern}))
+            })
+            .collect();
+        let source = json!({"$defs": definitions, "$ref": "#/$defs/code-0"});
+        let admitted =
+            admit_final_schema(source.clone()).expect("exact aggregate-source bound admits");
+        assert_eq!(
+            admitted.patterns.source_bytes,
+            MAX_SCHEMA_PATTERN_SOURCE_BYTES
+        );
+        assert!(admitted.validate(&json!("ready")).is_ok());
+        assert!(admitted.validate(&json!("other")).is_err());
+        let mut excessive = source;
+        excessive["$defs"]["extra"] = json!({"pattern": "^"});
+        let error = admit_final_schema(excessive).expect_err("one additional source byte refuses");
+        assert_eq!(error.code(), "SchemaResourceLimit");
+        assert_eq!(error.reason(), "schema pattern source byte limit exceeded");
+        assert!(admitted.validate(&json!("ready")).is_ok());
+    }
+
+    #[test]
+    fn admitted_patterns_refuse_invalid_and_oversized_programs_without_disclosure() {
+        let admitted = admit_final_schema(json!({"pattern": "^a{128}$"})).unwrap();
+        assert!(admitted.validate(&json!("a".repeat(128))).is_ok());
+        assert!(admitted.validate(&json!("a".repeat(127))).is_err());
+        for source in [
+            json!({"pattern": "^a{1000000}$"}),
+            json!({"patternProperties": {"^a{1000000}$": true}}),
+        ] {
+            let error = admit_final_schema(source).expect_err("compiled-size ceiling refuses");
+            assert_eq!(error.code(), "SchemaResourceLimit");
+            assert_eq!(
+                error.reason(),
+                "schema pattern compiled size limit exceeded"
+            );
+            assert!(!format!("{error:?} {error}").contains("1000000"));
+        }
+        for source in [
+            json!({"pattern": "private-pattern-canary("}),
+            json!({"patternProperties": {"private-pattern-canary(": true}}),
+        ] {
+            let error = admit_final_schema(source).expect_err("malformed source still refuses");
+            assert_eq!(error.code(), "InvalidSchema");
+            assert!(!format!("{error:?} {error}").contains("private-pattern-canary"));
+        }
+    }
+
+    #[test]
+    fn admitted_patterns_bound_normalized_programs_without_refusing_small_ecmascript_classes() {
+        let source = r"^\w{1000}$";
+        assert!(matches!(
+            regex::RegexBuilder::new(source)
+                .size_limit(MAX_SCHEMA_PATTERN_COMPILED_BYTES)
+                .build(),
+            Err(regex::Error::CompiledTooBig(_))
+        ));
+        let admitted = admit_final_schema(json!({"pattern": source}))
+            .expect("a bounded normalized ASCII word class remains usable");
+        assert!(admitted.validate(&json!("a".repeat(1000))).is_ok());
+        assert!(admitted.validate(&json!("a".repeat(999))).is_err());
+        assert!(admitted.validate(&json!("é".repeat(1000))).is_err());
+        assert!(admit_final_schema(json!({"pattern": r"^[\w-a]{1000}$"})).is_err());
+        assert!(admit_final_schema(json!({"pattern": r"^\w{1000000}$"})).is_err());
+    }
+
+    #[test]
+    fn admitted_pattern_collection_cannot_fall_back_on_missing_programs() {
+        let admitted = admit_final_schema(json!({"not": {"pattern": "^blocked$"}})).unwrap();
+        assert!(admitted.validate(&json!("allowed")).is_ok());
+        assert!(admitted.validate(&json!("blocked")).is_err());
+        let before = SCHEMA_PATTERN_COMPILE_CALLS.get();
+        let missing = AdmittedSchema {
+            schema: admitted.schema.clone(),
+            patterns: Arc::new(CompiledSchemaPatterns::default()),
+        };
+        let errors = missing.validate(&json!("allowed")).expect_err(
+            "removing only the admitted program cannot become a successful negated mismatch",
+        );
+        assert!(errors.iter().any(|error| error.code() == "InvalidSchema"));
+        assert_eq!(
+            SCHEMA_PATTERN_COMPILE_CALLS.get(),
+            before,
+            "there is no compile-on-miss fallback"
+        );
+
+        let separate = admit_final_schema(admitted.schema.clone()).unwrap();
+        assert!(!Arc::ptr_eq(&admitted.patterns, &separate.patterns));
+        assert!(!Arc::ptr_eq(
+            admitted.patterns.programs.get("^blocked$").unwrap(),
+            separate.patterns.programs.get("^blocked$").unwrap(),
+        ));
     }
 
     fn pattern_property_work_schema() -> AdmittedSchema {

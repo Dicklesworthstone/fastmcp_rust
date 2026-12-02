@@ -2,6 +2,17 @@
 //! Only public key material and compact signatures are retained here.
 
 use super::*;
+use crate::http_auth::enterprise::credentials::EnterpriseCredentialBinding;
+use crate::http_auth::enterprise::credentials::tests::CredentialStoreFixture;
+use crate::http_auth::enterprise::identity::{
+    EnterpriseClientIdModel, EnterpriseGlobalClientRegistration, EnterpriseIdentityConfiguration,
+    EnterpriseIdentitySnapshotConfiguration, EnterpriseIdentityTrustDomains,
+    EnterpriseIdpTenancyConfiguration, EnterpriseOidcRelyingPartyConfiguration,
+    EnterpriseOidcSubjectType, EnterpriseResourceAsTenancyConfiguration,
+    EnterpriseTenantRelationshipConfiguration, PreexistingEnterpriseSubjectMapping,
+    ResourceAsIdpRelyingPartyConfiguration,
+};
+use crate::http_auth::enterprise::oidc::persistence::tests::browser_grant_for_exchange;
 use crate::http_auth::enterprise::oidc::tests::{
     grant_for_exchange, token_body as oidc_token_body,
 };
@@ -11,6 +22,7 @@ use crate::http_auth::enterprise::policy::{
     TOKEN_EXCHANGE_GRANT,
 };
 use crate::http_auth::enterprise::replay::tests::ExchangeReplayFixture;
+use asupersync::cx::CapSetRuntimeMask;
 use fastmcp_core::{CanonicalHttpUrl, CanonicalResourceId, CanonicalResourceIdPolicy};
 use serde_json::{Value, json};
 
@@ -20,6 +32,33 @@ fn fixtures() -> Value {
 fn now() -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000)
 }
+// Preserve the signed fixture's issuer, audience, times, subject and at_hash,
+// while binding its real RSA signature to this browser flow's generated nonce.
+fn oidc_token_body_with_nonce(nonce: &str) -> Vec<u8> {
+    signed_oidc_body_with_nonce(
+        serde_json::from_slice(&oidc_token_body()).unwrap(),
+        nonce,
+    )
+}
+
+fn signed_oidc_body_with_nonce(mut body: Value, nonce: &str) -> Vec<u8> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let compact = body["id_token"].as_str().unwrap();
+    let mut segments = compact.split('.');
+    let header = URL_SAFE_NO_PAD.decode(segments.next().unwrap()).unwrap();
+    let payload = URL_SAFE_NO_PAD.decode(segments.next().unwrap()).unwrap();
+    let mut claims: Value = serde_json::from_slice(&payload).unwrap();
+    claims["nonce"] = Value::String(nonce.to_owned());
+    body["id_token"] = Value::String(
+        crate::http_auth::enterprise::oidc::browser::tests::signed_json(
+            &header,
+            &serde_json::to_vec(&claims).unwrap(),
+        ),
+    );
+    serde_json::to_vec(&body).unwrap()
+}
+
 fn headers() -> Vec<(String, String)> {
     vec![
         ("Content-Type".to_owned(), "application/json".to_owned()),
@@ -27,7 +66,7 @@ fn headers() -> Vec<(String, String)> {
         ("Pragma".to_owned(), "no-cache".to_owned()),
     ]
 }
-fn profile(requested: &[&str]) -> EnterpriseProfile {
+pub(in crate::http_auth::enterprise) fn profile(requested: &[&str]) -> EnterpriseProfile {
     profile_with_authentication(
         requested,
         EnterpriseClientAuthentication::ClientSecretBasic,
@@ -138,6 +177,82 @@ fn profile_for_http_resource(
     EnterpriseProfile::from_documents(cfg, &docs[0], &docs[1], &docs[2], &docs[3], &docs[4])
         .unwrap()
 }
+fn subject_configuration(profile: &EnterpriseProfile) -> EnterpriseIdentityConfiguration {
+    EnterpriseIdentityConfiguration {
+        snapshot: EnterpriseIdentitySnapshotConfiguration {
+            id: "reviewed-directory".into(),
+            generation: 41,
+            reviewed_at: now(),
+            review_expires_at: now() + Duration::from_secs(600),
+        },
+        profile_policy_generation: profile.policy_generation(),
+        trust_domains: EnterpriseIdentityTrustDomains {
+            client: "idp-organization".into(),
+            idp: "idp-organization".into(),
+            resource_as: "resource-organization".into(),
+        },
+        idp_tenancy: EnterpriseIdpTenancyConfiguration::SingleTenant,
+        resource_as_tenancy: EnterpriseResourceAsTenancyConfiguration::SingleTenant {
+            identity: "resource-single".into(),
+        },
+        client_id_model: EnterpriseClientIdModel::Global {
+            registrations: vec![EnterpriseGlobalClientRegistration {
+                client_id: profile.resource_as_client_id().into(),
+                resource_as_tenant: "resource-single".into(),
+                registration_generation: profile.resource_as_registration_generation(),
+            }],
+        },
+        client_relying_party: EnterpriseOidcRelyingPartyConfiguration {
+            issuer: profile.idp_issuer().into(),
+            tenant: None,
+            client_id: profile.idp_client_id().into(),
+            registration_generation: profile.idp_registration_generation(),
+            subject_type: EnterpriseOidcSubjectType::Pairwise,
+            redirect_uris: vec!["https://client.example/callback".into()],
+        },
+        resource_as_relying_party: ResourceAsIdpRelyingPartyConfiguration {
+            relying_party: EnterpriseOidcRelyingPartyConfiguration {
+                issuer: profile.idp_issuer().into(),
+                tenant: None,
+                client_id: "resource-as-sso-rp".into(),
+                registration_generation: 51,
+                subject_type: EnterpriseOidcSubjectType::Pairwise,
+                redirect_uris: vec!["https://as.example/oidc/callback".into()],
+            },
+            resource_as_issuer: profile.resource_as_issuer().into(),
+            resource_as_tenant: "resource-single".into(),
+        },
+        tenant_relationship: EnterpriseTenantRelationshipConfiguration {
+            idp_tenant: None,
+            resource_as_tenant: "resource-single".into(),
+            generation: 52,
+        },
+        cross_domain_binding_generation: 53,
+        subject_continuity_generation: 54,
+    }
+}
+
+fn subject_mapping() -> PreexistingEnterpriseSubjectMapping {
+    PreexistingEnterpriseSubjectMapping {
+        client_subject: "client-facing".into(),
+        resource_subject: "resource-facing".into(),
+        resource_audience_subject: None,
+        local_subject: "preexisting-local-account".into(),
+    }
+}
+
+pub(in crate::http_auth::enterprise) fn subject_mappings(
+    profile: &EnterpriseProfile,
+) -> EnterpriseSubjectMappingTable {
+    EnterpriseSubjectMappingTable::from_trusted_configuration(
+        profile,
+        subject_configuration(profile),
+        vec![subject_mapping()],
+        now(),
+    )
+    .unwrap()
+}
+
 fn keys() -> (OidcVerificationKeys, IdJagVerificationKeys) {
     let jwks = serde_json::to_vec(&fixtures()["jwks"]).unwrap();
     (
@@ -779,6 +894,7 @@ struct ScriptedExchangePoster {
     >,
     recorded: std::sync::Mutex<Vec<RecordedPost>>,
     quarantine_before_reply: Option<Arc<ExchangeReplayFixture>>,
+    origin_quarantine_before_reply: Option<Arc<ProtectedOriginFixture>>,
 }
 
 impl ScriptedExchangePoster {
@@ -787,6 +903,7 @@ impl ScriptedExchangePoster {
             responses: std::sync::Mutex::new(responses.into()),
             recorded: std::sync::Mutex::new(Vec::new()),
             quarantine_before_reply: None,
+            origin_quarantine_before_reply: None,
         })
     }
 
@@ -824,6 +941,9 @@ impl ExchangePoster for ScriptedExchangePoster {
         Box::pin(async move {
             if let Some(fixture) = &self.quarantine_before_reply {
                 fixture.quarantine(cx).await;
+            }
+            if let Some(origin) = &self.origin_quarantine_before_reply {
+                origin.quarantine(cx).await;
             }
             next
         })
@@ -899,6 +1019,772 @@ fn run_exchange_async<T>(f: impl Future<Output = T>) -> T {
     rt.block_on(f)
 }
 
+async fn protected_exchange_provider(
+    cx: &Cx,
+    fixture: &CredentialStoreFixture,
+    selected: &EnterpriseProfile,
+    snapshot: &EnterpriseIdentitySnapshotKey,
+    role: EnterpriseCredentialRole,
+    secret: &str,
+) -> (
+    EnterpriseClientCredentialProvider,
+    fastmcp_core::persistent::PersistentBlobRevision,
+) {
+    let binding =
+        EnterpriseCredentialBinding::new(selected.clone(), snapshot.clone(), role).unwrap();
+    let record = binding
+        .encode_record(EnterpriseClientSecret::try_new(secret).unwrap(), 1)
+        .unwrap();
+    let store = fixture.store();
+    let revision = store
+        .create(cx, record, cx.now().saturating_add_nanos(5_000_000_000))
+        .await
+        .unwrap();
+    let provider = EnterpriseClientCredentialProvider::new(
+        binding,
+        store,
+        revision,
+        1,
+        Instant::now() + Duration::from_secs(60),
+    )
+    .unwrap();
+    (provider, revision)
+}
+
+/// Keeps the real browser store and independently provisioned IdP credential
+/// available for lifetime, substitution and quarantine tests.
+struct ProtectedOriginFixture {
+    flow: Arc<CredentialStoreFixture>,
+    credentials: CredentialStoreFixture,
+    idp: EnterpriseClientCredentialProvider,
+    code_revision: fastmcp_core::persistent::PersistentBlobRevision,
+}
+
+impl ProtectedOriginFixture {
+    async fn quarantine(&self, cx: &Cx) {
+        self.flow.corrupt_next_read_receipt();
+        let revision = self.flow.current_revision(self.code_revision.record_id());
+        assert!(
+            self.flow
+                .store()
+                .read(cx, &revision, cx.now().saturating_add_nanos(5_000_000_000))
+                .await
+                .is_err()
+        );
+        assert!(self.flow.store().is_quarantined());
+        assert!(!self.credentials.store().is_quarantined());
+    }
+}
+
+/// Produces protected origin only through the actual browser and native code
+/// redeemer. The original signed subject fixture remains unchanged; only the
+/// generated nonce is replaced and signed again with the public example key.
+async fn protected_identity_for_exchange(
+    cx: &Cx,
+    selected: &EnterpriseProfile,
+    snapshot: &EnterpriseIdentitySnapshotKey,
+) -> (EnterpriseIdentityAssertion, ProtectedOriginFixture) {
+    let credentials = CredentialStoreFixture::new(cx).await;
+    let (idp, idp_revision) = protected_exchange_provider(
+        cx,
+        &credentials,
+        selected,
+        snapshot,
+        EnterpriseCredentialRole::Idp,
+        "protected-origin-idp-secret",
+    )
+    .await;
+    let (flow, grant, nonce) = browser_grant_for_exchange(
+        cx,
+        selected.clone(),
+        EnterpriseResponsePolicy::default(),
+        snapshot,
+    )
+    .await;
+    let code_revision = grant.persistent_revision().unwrap();
+    let launch_receipt = *grant.browser_launch_receipt_digest().unwrap();
+    let callback_receipt = *grant.authorization_callback_receipt_digest().unwrap();
+    let body = signed_oidc_body_with_nonce(
+        json!({
+            "access_token": "temporary-access",
+            "token_type": "Bearer",
+            "scope": "openid",
+            "id_token": fixtures()["oidc"],
+        }),
+        &nonce,
+    );
+    let fetcher = test_fetcher();
+    let poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+        "idp.example",
+        fetcher.root_identity(),
+        body,
+    ))]);
+    let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
+    let (oidc_keys, _) = keys();
+    let (outcome, _) = driver
+        .exchange_oidc_code_for_identity_with_provider(
+            cx,
+            grant,
+            &idp,
+            snapshot,
+            &oidc_keys,
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(credentials.read_count(), 1);
+    let posted = poster.take_recorded();
+    assert_eq!(posted.len(), 1);
+    assert!(!driver.inner.busy.load(Ordering::Acquire));
+    let identity = success(outcome);
+    assert_eq!(identity.identity().subject().as_str(), "client-facing");
+    let evidence = identity.authorization_code_evidence().unwrap();
+    assert_eq!(
+        evidence.identity_token_digest(),
+        identity.identity().compact_digest().as_bytes(),
+    );
+    assert_eq!(
+        evidence.temporary_access_token_digest(),
+        fastmcp_core::sha256_bounded(b"temporary-access", 64).unwrap().as_bytes(),
+    );
+    assert_eq!(
+        evidence.token_request_digest(),
+        fastmcp_core::sha256_bounded(posted[0].body.as_bytes(), 64 * 1024)
+            .unwrap()
+            .as_bytes(),
+    );
+    assert_eq!(evidence.browser_launch_receipt_digest(), &launch_receipt);
+    assert_eq!(evidence.authorization_callback_receipt_digest(), &callback_receipt);
+    assert_eq!(evidence.terminal_revision().generation(), code_revision.generation() + 1);
+    assert_eq!(
+        evidence.terminal_revision().encode(),
+        flow.current_revision(code_revision.record_id()).encode(),
+    );
+    assert_eq!(evidence.idp_credential_revision().encode(), idp_revision.encode());
+    assert_eq!(evidence.idp_credential_generation(), 1);
+    assert_eq!(evidence.identity_snapshot(), snapshot);
+    (
+        identity,
+        ProtectedOriginFixture {
+            flow: Arc::new(flow),
+            credentials,
+            idp,
+            code_revision,
+        },
+    )
+}
+
+async fn protected_exchanged_for_test(
+    cx: &Cx,
+    selected: &EnterpriseProfile,
+    snapshot: &EnterpriseIdentitySnapshotKey,
+) -> (
+    EnterpriseExchangedIdJag,
+    ExchangeReplayFixture,
+    ProtectedOriginFixture,
+) {
+    let (identity, origin) = protected_identity_for_exchange(cx, selected, snapshot).await;
+    let replay = ExchangeReplayFixture::new(cx);
+    let reserved = replay
+        .reserve(cx, selected, identity, now() + Duration::from_secs(1))
+        .await
+        .unwrap();
+    let fetcher = test_fetcher();
+    let poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+        "idp.example",
+        fetcher.root_identity(),
+        serde_json::to_vec(&jag_body()).unwrap(),
+    ))]);
+    let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
+    let (_, jag_keys) = keys();
+    let (outcome, _) = driver
+        .exchange_identity_for_id_jag_with_provider(
+            cx,
+            reserved,
+            &origin.idp,
+            snapshot,
+            &jag_keys,
+            TenantExpectation::SingleTenant,
+            ResourceTenantExpectation::SingleTenant,
+            now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(poster.take_recorded().len(), 1);
+    assert_eq!(origin.credentials.read_count(), 2);
+    assert!(!driver.inner.busy.load(Ordering::Acquire));
+    let exchanged = success(outcome);
+    assert!(exchanged.authorization_code_evidence().is_some());
+    (exchanged, replay, origin)
+}
+
+struct ProtectedChainFixture {
+    origin: ProtectedOriginFixture,
+    replay: ExchangeReplayFixture,
+    _resource_credentials: CredentialStoreFixture,
+    _resource_provider: EnterpriseClientCredentialProvider,
+}
+
+async fn protected_final_token_for_http_binding(
+    cx: &Cx,
+    selected: &EnterpriseProfile,
+) -> (EnterpriseBoundAccessToken, ProtectedChainFixture) {
+    let mappings = subject_mappings(selected);
+    let (exchanged, replay, origin) =
+        protected_exchanged_for_test(cx, selected, mappings.snapshot()).await;
+    let credentials = CredentialStoreFixture::new(cx).await;
+    let (resource_provider, _) = protected_exchange_provider(
+        cx,
+        &credentials,
+        selected,
+        mappings.snapshot(),
+        EnterpriseCredentialRole::ResourceAuthorizationServer,
+        "protected-origin-resource-secret",
+    )
+    .await;
+    let fetcher = test_fetcher();
+    let poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+        "as.example",
+        fetcher.root_identity(),
+        serde_json::to_vec(&access_body()).unwrap(),
+    ))]);
+    let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
+    let (outcome, _) = driver
+        .exchange_id_jag_for_access_token_with_provider(
+            cx,
+            exchanged,
+            &mappings,
+            mappings.snapshot(),
+            &resource_provider,
+            now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(credentials.read_count(), 1);
+    assert_eq!(poster.take_recorded().len(), 1);
+    assert!(!driver.inner.busy.load(Ordering::Acquire));
+    let token = success(outcome);
+    assert!(token.authorization_code_evidence().is_some());
+    (
+        token,
+        ProtectedChainFixture {
+            origin,
+            replay,
+            _resource_credentials: credentials,
+            _resource_provider: resource_provider,
+        },
+    )
+}
+
+#[test]
+fn enterprise_protected_credentials_drive_all_three_posts_with_both_authentication_methods() {
+    let (oidc_keys, jag_keys) = keys();
+    for method in [
+        EnterpriseClientAuthentication::ClientSecretBasic,
+        EnterpriseClientAuthentication::ClientSecretPost,
+    ] {
+        run_exchange_async(async {
+            let cx = Cx::current().unwrap();
+            let selected = profile_with_authentication(&["read"], method, method);
+            let mut row = subject_mapping();
+            row.client_subject = "client-subject".into();
+            let mappings = EnterpriseSubjectMappingTable::from_trusted_configuration(
+                &selected,
+                subject_configuration(&selected),
+                vec![row],
+                now(),
+            )
+            .unwrap();
+            let fixture = CredentialStoreFixture::new(&cx).await;
+            let (idp, _) = protected_exchange_provider(
+                &cx,
+                &fixture,
+                &selected,
+                mappings.snapshot(),
+                EnterpriseCredentialRole::Idp,
+                "protected-idp +/=",
+            )
+            .await;
+            let (resource_as, _) = protected_exchange_provider(
+                &cx,
+                &fixture,
+                &selected,
+                mappings.snapshot(),
+                EnterpriseCredentialRole::ResourceAuthorizationServer,
+                "protected-resource +/=",
+            )
+            .await;
+            let (_flow_fixture, grant, nonce) = browser_grant_for_exchange(
+                &cx,
+                selected.clone(),
+                EnterpriseResponsePolicy::default(),
+                mappings.snapshot(),
+            )
+            .await;
+            let fetcher = test_fetcher();
+            let poster = ScriptedExchangePoster::new(vec![
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    fetcher.root_identity(),
+                    oidc_token_body_with_nonce(&nonce),
+                )),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    fetcher.root_identity(),
+                    serde_json::to_vec(&jag_body()).unwrap(),
+                )),
+                Ok(ok_exchange_response(
+                    "as.example",
+                    fetcher.root_identity(),
+                    serde_json::to_vec(&access_body()).unwrap(),
+                )),
+            ]);
+            let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
+            let (outcome, _) = driver
+                .exchange_oidc_code_for_identity_with_provider(
+                    &cx,
+                    grant,
+                    &idp,
+                    mappings.snapshot(),
+                    &oidc_keys,
+                    now(),
+                )
+                .await
+                .unwrap();
+            let identity = success(outcome);
+            let oidc_digest = identity.identity().compact_digest();
+            let replay = ExchangeReplayFixture::new(&cx);
+            let reserved = replay
+                .reserve(&cx, &selected, identity, now() + Duration::from_secs(1))
+                .await
+                .unwrap();
+            let (outcome, _) = driver
+                .exchange_identity_for_id_jag_with_provider(
+                    &cx,
+                    reserved,
+                    &idp,
+                    mappings.snapshot(),
+                    &jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    now() + Duration::from_secs(1),
+                )
+                .await
+                .unwrap();
+            let (outcome, _) = driver
+                .exchange_id_jag_for_access_token_with_provider(
+                    &cx,
+                    success(outcome),
+                    &mappings,
+                    mappings.snapshot(),
+                    &resource_as,
+                    now() + Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            let token = success(outcome);
+            assert_eq!(token.subject_binding().oidc_digest(), oidc_digest);
+            assert_eq!(token.subject_binding().snapshot(), mappings.snapshot());
+            let bearer = token
+                .into_bound_bearer_credential(Instant::now(), now() + Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(
+                bearer
+                    .authorization_for_target(
+                        &CanonicalHttpUrl::parse("https://mcp.example/mcp").unwrap(),
+                    )
+                    .as_deref(),
+                Some("Bearer final-opaque-token")
+            );
+            assert_eq!(fixture.read_count(), 3);
+            assert_eq!(replay.reserved_aliases(), 2);
+            let posted = poster.take_recorded();
+            assert_eq!(posted.len(), 3);
+            assert_eq!(
+                (&*posted[0].host, &*posted[1].host, &*posted[2].host),
+                ("idp.example", "idp.example", "as.example")
+            );
+            assert!(posted[0].body.starts_with("grant_type=authorization_code&"));
+            assert!(posted[1].body.contains(
+                "subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aid_token"
+            ));
+            assert!(posted[2].body.starts_with(
+                "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion="
+            ));
+            for (index, post) in posted.iter().enumerate() {
+                assert_eq!(
+                    post.has_authorization,
+                    method == EnterpriseClientAuthentication::ClientSecretBasic
+                );
+                if method == EnterpriseClientAuthentication::ClientSecretPost {
+                    assert!(post.body.ends_with(if index == 2 {
+                        "&client_id=native-resource&client_secret=protected-resource+%2B%2F%3D"
+                    } else {
+                        "&client_id=native-idp&client_secret=protected-idp+%2B%2F%3D"
+                    }));
+                } else {
+                    assert!(!post.body.contains("client_secret="));
+                }
+            }
+            assert!(!driver.inner.busy.load(Ordering::Acquire));
+        });
+    }
+}
+
+#[test]
+fn enterprise_protected_credentials_refuse_role_profile_snapshot_and_input_drift_before_read() {
+    let (oidc_keys, _) = keys();
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let selected = profile(&["read"]);
+        let mappings = subject_mappings(&selected);
+        let fixture = CredentialStoreFixture::new(&cx).await;
+        for defect in 0..4 {
+            let binding_profile = if defect == 1 {
+                profile_with_authentication(
+                    &["read"],
+                    EnterpriseClientAuthentication::ClientSecretPost,
+                    EnterpriseClientAuthentication::ClientSecretPost,
+                )
+            } else {
+                selected.clone()
+            };
+            let mut configuration = subject_configuration(&binding_profile);
+            if defect == 2 {
+                configuration.snapshot.generation += 1;
+            }
+            let binding_mappings = EnterpriseSubjectMappingTable::from_trusted_configuration(
+                &binding_profile,
+                configuration,
+                vec![subject_mapping()],
+                now(),
+            )
+            .unwrap();
+            let binding_snapshot = if defect == 2 {
+                binding_mappings.snapshot()
+            } else {
+                mappings.snapshot()
+            };
+            let role = if defect == 0 {
+                EnterpriseCredentialRole::ResourceAuthorizationServer
+            } else {
+                EnterpriseCredentialRole::Idp
+            };
+            let (provider, _) = protected_exchange_provider(
+                &cx,
+                &fixture,
+                &binding_profile,
+                binding_snapshot,
+                role,
+                "never-disclosed",
+            )
+            .await;
+            let grant_profile = if defect == 3 {
+                profile(&["read", "write"])
+            } else {
+                selected.clone()
+            };
+            let (_flow_fixture, grant, _nonce) = browser_grant_for_exchange(
+                &cx,
+                grant_profile,
+                EnterpriseResponsePolicy::default(),
+                mappings.snapshot(),
+            )
+            .await;
+            let poster = ScriptedExchangePoster::new(vec![]);
+            let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
+            let result = driver
+                .exchange_oidc_code_for_identity_with_provider(
+                    &cx,
+                    grant,
+                    &provider,
+                    mappings.snapshot(),
+                    &oidc_keys,
+                    now(),
+                )
+                .await;
+            assert_eq!(
+                result.err(),
+                Some(if defect == 3 {
+                    EnterpriseExchangeError::ResponseRejected(
+                        EnterpriseResponseError::PolicyBindingMismatch,
+                    )
+                } else {
+                    EnterpriseExchangeError::CredentialRejected(
+                        EnterpriseCredentialError::BindingMismatch,
+                    )
+                })
+            );
+            assert_eq!(fixture.read_count(), 0);
+            assert!(poster.take_recorded().is_empty());
+            assert!(!driver.inner.busy.load(Ordering::Acquire));
+        }
+    });
+}
+
+#[test]
+fn enterprise_protected_credentials_keep_replay_and_mapping_gates_before_provider_access() {
+    let (_, jag_keys) = keys();
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let selected = profile(&["read"]);
+        let mappings = subject_mappings(&selected);
+        let fixture = CredentialStoreFixture::new(&cx).await;
+        let (resource_as, _) = protected_exchange_provider(
+            &cx,
+            &fixture,
+            &selected,
+            mappings.snapshot(),
+            EnterpriseCredentialRole::ResourceAuthorizationServer,
+            "resource-stage-only",
+        )
+        .await;
+        let (identity, _origin) =
+            protected_identity_for_exchange(&cx, &selected, mappings.snapshot()).await;
+        let replay = ExchangeReplayFixture::new(&cx);
+        let reserved = replay
+            .reserve(&cx, &selected, identity, now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+        let poster = ScriptedExchangePoster::new(vec![]);
+        let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
+        assert_eq!(
+            driver
+                .exchange_identity_for_id_jag_with_provider(
+                    &cx,
+                    reserved,
+                    &resource_as,
+                    mappings.snapshot(),
+                    &jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    now() + Duration::from_secs(1),
+                )
+                .await
+                .err(),
+            Some(EnterpriseExchangeError::CredentialRejected(
+                EnterpriseCredentialError::BindingMismatch,
+            ))
+        );
+        assert_eq!(replay.reserved_aliases(), 2);
+        let absent = EnterpriseSubjectMappingTable::from_trusted_configuration(
+            &selected,
+            subject_configuration(&selected),
+            vec![],
+            now(),
+        )
+        .unwrap();
+        // Keep the origin and provider bound to this same empty mapping
+        // snapshot so the refusal continues to exercise missing subject lookup.
+        let (exchanged, replay, _origin) =
+            protected_exchanged_for_test(&cx, &selected, absent.snapshot()).await;
+        let (resource_as, _) = protected_exchange_provider(
+            &cx,
+            &fixture,
+            &selected,
+            absent.snapshot(),
+            EnterpriseCredentialRole::ResourceAuthorizationServer,
+            "resource-stage-only",
+        )
+        .await;
+        assert_eq!(
+            driver
+                .exchange_id_jag_for_access_token_with_provider(
+                    &cx,
+                    exchanged,
+                    &absent,
+                    absent.snapshot(),
+                    &resource_as,
+                    now() + Duration::from_secs(2),
+                )
+                .await
+                .err(),
+            Some(EnterpriseExchangeError::SubjectMappingRejected(
+                EnterpriseIdentityError::MappingUnavailable,
+            ))
+        );
+        assert_eq!(fixture.read_count(), 0);
+        assert_eq!(replay.reserved_aliases(), 2);
+        assert!(poster.take_recorded().is_empty());
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+    });
+}
+
+#[test]
+fn enterprise_protected_credential_acquisition_keeps_deadline_cancellation_and_effect_ceiling() {
+    #[derive(Clone, Copy)]
+    enum Stop {
+        Cancel,
+        Deadline,
+        Revoke,
+        Restricted,
+        Rotate,
+    }
+    let (oidc_keys, _) = keys();
+    for stop in [
+        Stop::Cancel,
+        Stop::Deadline,
+        Stop::Revoke,
+        Stop::Restricted,
+        Stop::Rotate,
+    ] {
+        let clock = Arc::new(asupersync::time::VirtualClock::new());
+        let timer = asupersync::time::TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .with_timer_driver(timer)
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            let selected = profile(&["read"]);
+            let mappings = subject_mappings(&selected);
+            let fixture = CredentialStoreFixture::new(&cx).await;
+            let (provider, revision) = protected_exchange_provider(
+                &cx,
+                &fixture,
+                &selected,
+                mappings.snapshot(),
+                EnterpriseCredentialRole::Idp,
+                "pending-acquisition-secret",
+            )
+            .await;
+            let (_flow_fixture, grant, _nonce) = browser_grant_for_exchange(
+                &cx,
+                selected.clone(),
+                EnterpriseResponsePolicy::default(),
+                mappings.snapshot(),
+            )
+            .await;
+            let gate = fixture.pause_next_read();
+            let poster = ScriptedExchangePoster::new(vec![]);
+            let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
+            {
+                let mut pending =
+                    std::pin::pin!(driver.exchange_oidc_code_for_identity_with_provider(
+                        &cx,
+                        grant,
+                        &provider,
+                        mappings.snapshot(),
+                        &oidc_keys,
+                        now(),
+                    ));
+                poll_fn(|task| {
+                    assert!(pending.as_mut().poll(task).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert_eq!(fixture.read_count(), 1);
+                assert!(poster.take_recorded().is_empty());
+                let expected = match stop {
+                    Stop::Cancel => {
+                        cx.set_cancel_requested(true);
+                        EnterpriseExchangeError::Cancelled
+                    }
+                    Stop::Deadline => {
+                        clock.advance(6_000_000_000);
+                        EnterpriseExchangeError::TimedOut
+                    }
+                    Stop::Revoke => {
+                        provider.revoke();
+                        EnterpriseExchangeError::CredentialRejected(
+                            EnterpriseCredentialError::Revoked,
+                        )
+                    }
+                    Stop::Restricted => EnterpriseExchangeError::RuntimeUnavailable,
+                    Stop::Rotate => {
+                        let binding = EnterpriseCredentialBinding::new(
+                            selected.clone(),
+                            mappings.snapshot().clone(),
+                            EnterpriseCredentialRole::Idp,
+                        )
+                        .unwrap();
+                        let record = binding
+                            .encode_record(
+                                EnterpriseClientSecret::try_new("replacement-during-read").unwrap(),
+                                2,
+                            )
+                            .unwrap();
+                        let next = fixture
+                            .store()
+                            .replace(
+                                &cx,
+                                &revision,
+                                record,
+                                cx.now().saturating_add_nanos(5_000_000_000),
+                            )
+                            .await
+                            .unwrap();
+                        provider
+                            .rotate(&revision, next, 2, Instant::now() + Duration::from_secs(60))
+                            .unwrap();
+                        EnterpriseExchangeError::CredentialRejected(
+                            EnterpriseCredentialError::Revoked,
+                        )
+                    }
+                };
+                if matches!(stop, Stop::Restricted) {
+                    poll_fn(|task| {
+                        let _restriction = Cx::push_restriction(
+                            asupersync::cx::cap::CapSet::<true, true, true, false, true>::MASK,
+                        );
+                        match pending.as_mut().poll(task) {
+                            Poll::Ready(result) => assert_eq!(result.err(), Some(expected)),
+                            Poll::Pending => {
+                                panic!("attenuated caller remained parked on credential storage")
+                            }
+                        }
+                        Poll::Ready(())
+                    })
+                    .await;
+                } else {
+                    assert_eq!(pending.await.err(), Some(expected));
+                }
+            }
+            gate.release();
+            assert_eq!(fixture.read_count(), 1);
+            assert!(poster.take_recorded().is_empty());
+            assert!(!driver.inner.busy.load(Ordering::Acquire));
+            if !matches!(stop, Stop::Revoke) {
+                // The failed operation did not cancel a fresh caller or consume
+                // another code. A later admitted operation reads its own record.
+                let sibling = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+                let (_next_flow_fixture, grant, nonce) = browser_grant_for_exchange(
+                    &sibling,
+                    selected.clone(),
+                    EnterpriseResponsePolicy::default(),
+                    mappings.snapshot(),
+                )
+                .await;
+                let fetcher = test_fetcher();
+                let poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+                    "idp.example",
+                    fetcher.root_identity(),
+                    oidc_token_body_with_nonce(&nonce),
+                ))]);
+                let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
+                let result = driver
+                    .exchange_oidc_code_for_identity_with_provider(
+                        &sibling,
+                        grant,
+                        &provider,
+                        mappings.snapshot(),
+                        &oidc_keys,
+                        now(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    result.0,
+                    EnterpriseResponseOutcome::Success { .. }
+                ));
+                assert_eq!(fixture.read_count(), 2);
+                assert_eq!(poster.take_recorded().len(), 1);
+            }
+        });
+    }
+}
+
 #[test]
 fn enterprise_oidc_code_redemption_reaches_bearer_through_both_confidential_methods() {
     let (oidc_keys, jag_keys) = keys();
@@ -948,6 +1834,7 @@ fn enterprise_oidc_code_redemption_reaches_bearer_through_both_confidential_meth
             assert_eq!(identity.identity().subject().as_str(), "client-subject");
             assert_eq!(identity.identity().client_id(), "native-idp");
             assert_eq!(identity.identity().generation(), 21);
+            let original_oidc_digest = identity.identity().compact_digest();
             let replay = ExchangeReplayFixture::new(&cx);
             let reserved = replay
                 .reserve(&cx, &selected, identity, now() + Duration::from_secs(1))
@@ -965,16 +1852,32 @@ fn enterprise_oidc_code_redemption_reaches_bearer_through_both_confidential_meth
                 )
                 .await
                 .unwrap();
+            let exchanged = success(outcome);
+            assert_eq!(exchanged.identity().compact_digest(), original_oidc_digest);
+            let mut row = subject_mapping();
+            row.client_subject = "client-subject".into();
+            let mappings = EnterpriseSubjectMappingTable::from_trusted_configuration(
+                &selected,
+                subject_configuration(&selected),
+                vec![row],
+                now(),
+            )
+            .unwrap();
             let (outcome, _) = driver
                 .exchange_id_jag_for_access_token(
                     &cx,
-                    success(outcome),
+                    exchanged,
+                    &mappings,
+                    mappings.snapshot(),
                     &secret,
                     now() + Duration::from_secs(2),
                 )
                 .await
                 .unwrap();
-            let bearer = success(outcome)
+            let token = success(outcome);
+            assert_eq!(token.subject_binding().oidc_digest(), original_oidc_digest);
+            assert_eq!(token.subject_binding().snapshot(), mappings.snapshot());
+            let bearer = token
                 .into_bound_bearer_credential(Instant::now(), now() + Duration::from_secs(3))
                 .unwrap();
             assert_eq!(
@@ -1328,6 +2231,249 @@ impl ExchangePoster for ParkedCodePoster {
 }
 
 #[test]
+fn enterprise_protected_credential_rotation_revokes_pending_post_and_next_post_uses_new_secret() {
+    let (oidc_keys, _) = keys();
+    for rotate in [false, true] {
+        run_exchange_async(async {
+            let cx = Cx::current().unwrap();
+            let selected = profile_with_authentication(
+                &["read"],
+                EnterpriseClientAuthentication::ClientSecretPost,
+                EnterpriseClientAuthentication::ClientSecretPost,
+            );
+            let mappings = subject_mappings(&selected);
+            let fixture = CredentialStoreFixture::new(&cx).await;
+            let (provider, revision) = protected_exchange_provider(
+                &cx,
+                &fixture,
+                &selected,
+                mappings.snapshot(),
+                EnterpriseCredentialRole::Idp,
+                "old-protected-secret",
+            )
+            .await;
+            let (_flow_fixture, grant, _nonce) = browser_grant_for_exchange(
+                &cx,
+                selected.clone(),
+                EnterpriseResponsePolicy::default(),
+                mappings.snapshot(),
+            )
+            .await;
+            let parked = Arc::new(ParkedCodePoster {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                held_lifetime: std::sync::Mutex::new(None),
+            });
+            let mut driver = EnterpriseExchangeDriver::new(
+                selected.clone(),
+                test_fetcher(),
+                EnterpriseResponsePolicy::default(),
+            )
+            .unwrap();
+            Arc::get_mut(&mut driver.inner).unwrap().test_post = Some(parked.clone());
+            {
+                let mut pending =
+                    std::pin::pin!(driver.exchange_oidc_code_for_identity_with_provider(
+                        &cx,
+                        grant,
+                        &provider,
+                        mappings.snapshot(),
+                        &oidc_keys,
+                        now(),
+                    ));
+                poll_fn(|task| {
+                    assert!(pending.as_mut().poll(task).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert_eq!(fixture.read_count(), 1);
+                assert_eq!(parked.calls.load(Ordering::SeqCst), 1);
+                if rotate {
+                    let binding = EnterpriseCredentialBinding::new(
+                        selected.clone(),
+                        mappings.snapshot().clone(),
+                        EnterpriseCredentialRole::Idp,
+                    )
+                    .unwrap();
+                    let record = binding
+                        .encode_record(
+                            EnterpriseClientSecret::try_new("new-protected-secret").unwrap(),
+                            2,
+                        )
+                        .unwrap();
+                    let next = fixture
+                        .store()
+                        .replace(
+                            &cx,
+                            &revision,
+                            record,
+                            cx.now().saturating_add_nanos(5_000_000_000),
+                        )
+                        .await
+                        .unwrap();
+                    provider
+                        .rotate(&revision, next, 2, Instant::now() + Duration::from_secs(60))
+                        .unwrap();
+                } else {
+                    provider.revoke();
+                }
+                assert_eq!(
+                    pending.await.err(),
+                    Some(EnterpriseExchangeError::CredentialRejected(
+                        EnterpriseCredentialError::Revoked,
+                    ))
+                );
+            }
+            assert_eq!(parked.calls.load(Ordering::SeqCst), 1);
+            // The transport seam deliberately retains the dispatch permit.
+            // Revocation releases this caller but cannot invent quiescence.
+            assert!(driver.inner.busy.load(Ordering::Acquire));
+            drop(parked.held_lifetime.lock().unwrap().take());
+            assert!(!driver.inner.busy.load(Ordering::Acquire));
+            let (_next_flow_fixture, grant, nonce) = browser_grant_for_exchange(
+                &cx,
+                selected.clone(),
+                EnterpriseResponsePolicy::default(),
+                mappings.snapshot(),
+            )
+            .await;
+            let poster = ScriptedExchangePoster::new(if rotate {
+                vec![Ok(ok_exchange_response(
+                    "idp.example",
+                    driver.inner.fetcher.root_identity(),
+                    oidc_token_body_with_nonce(&nonce),
+                ))]
+            } else {
+                vec![]
+            });
+            Arc::get_mut(&mut driver.inner).unwrap().test_post = Some(poster.clone());
+            let next = driver
+                .exchange_oidc_code_for_identity_with_provider(
+                    &cx,
+                    grant,
+                    &provider,
+                    mappings.snapshot(),
+                    &oidc_keys,
+                    now(),
+                )
+                .await;
+            if rotate {
+                assert!(matches!(
+                    next.unwrap().0,
+                    EnterpriseResponseOutcome::Success { .. }
+                ));
+                assert_eq!(fixture.read_count(), 2);
+                let posted = poster.take_recorded();
+                assert_eq!(posted.len(), 1);
+                assert!(
+                    posted[0]
+                        .body
+                        .ends_with("client_secret=new-protected-secret")
+                );
+                assert!(!posted[0].body.contains("old-protected-secret"));
+            } else {
+                assert_eq!(
+                    next.err(),
+                    Some(EnterpriseExchangeError::CredentialRejected(
+                        EnterpriseCredentialError::Revoked,
+                    ))
+                );
+                assert_eq!(fixture.read_count(), 1);
+                assert!(poster.take_recorded().is_empty());
+            }
+        });
+    }
+}
+
+#[test]
+fn enterprise_protected_credential_revocation_discards_a_ready_valid_signed_response() {
+    struct RevokingPoster {
+        inner: Arc<ScriptedExchangePoster>,
+        provider: Arc<EnterpriseClientCredentialProvider>,
+    }
+    impl ExchangePoster for RevokingPoster {
+        fn post<'a>(
+            &'a self,
+            cx: &'a Cx,
+            url: &'a GuardedHttpsUrl,
+            request: &'a GuardedHttpRequest,
+            lifetime: Arc<dyn Send + Sync>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<Output = Result<GuardedHttpFetchResponse, GuardedHttpFetchError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let response = self.inner.post(cx, url, request, lifetime);
+            Box::pin(async move {
+                let result = response.await;
+                self.provider.revoke();
+                result
+            })
+        }
+    }
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let selected = profile(&["read"]);
+        let mappings = subject_mappings(&selected);
+        let fixture = CredentialStoreFixture::new(&cx).await;
+        let (provider, _) = protected_exchange_provider(
+            &cx,
+            &fixture,
+            &selected,
+            mappings.snapshot(),
+            EnterpriseCredentialRole::Idp,
+            "revoked-at-response",
+        )
+        .await;
+        let provider = Arc::new(provider);
+        let (_flow_fixture, grant, nonce) = browser_grant_for_exchange(
+            &cx,
+            selected.clone(),
+            EnterpriseResponsePolicy::default(),
+            mappings.snapshot(),
+        )
+        .await;
+        let fetcher = test_fetcher();
+        let poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+            "idp.example",
+            fetcher.root_identity(),
+            oidc_token_body_with_nonce(&nonce),
+        ))]);
+        let mut driver = EnterpriseExchangeDriver::new(
+            selected.clone(),
+            fetcher,
+            EnterpriseResponsePolicy::default(),
+        )
+        .unwrap();
+        Arc::get_mut(&mut driver.inner).unwrap().test_post = Some(Arc::new(RevokingPoster {
+            inner: Arc::clone(&poster),
+            provider: Arc::clone(&provider),
+        }));
+        let (oidc_keys, _) = keys();
+        assert_eq!(
+            driver
+                .exchange_oidc_code_for_identity_with_provider(
+                    &cx,
+                    grant,
+                    &provider,
+                    mappings.snapshot(),
+                    &oidc_keys,
+                    now(),
+                )
+                .await
+                .err(),
+            Some(EnterpriseExchangeError::CredentialRejected(
+                EnterpriseCredentialError::Revoked,
+            ))
+        );
+        assert_eq!(fixture.read_count(), 1);
+        assert_eq!(poster.take_recorded().len(), 1);
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+    });
+}
+
+#[test]
 fn enterprise_oidc_code_redemption_cancellation_and_deadline_retain_dispatch_custody() {
     let selected = profile(&["read"]);
     let (oidc_keys, _) = keys();
@@ -1419,7 +2565,7 @@ impl VerifiedExchangeGrant {
     fn assert_signed_authority(&self) {
         match self {
             Self::Identity(value) => {
-                assert_eq!(value.identity().subject().as_str(), "client-subject");
+                assert_eq!(value.identity().subject().as_str(), "client-facing");
                 assert_eq!(value.identity().client_id(), "native-idp");
             }
             Self::IdJag(value) => {
@@ -1622,12 +2768,15 @@ fn enterprise_exchange_driver_confidential_response_preserves_verification_and_r
             )
             .unwrap();
             let permit = Arc::new(ExchangePermit::acquire(Arc::clone(&driver.inner.busy)).unwrap());
+            let secret = EnterpriseClientSecret::try_new("request-secret").unwrap();
+            let credential = ExchangeCredential::Local(&secret);
             let result = driver
                 .dispatch_post(
                     &cx,
                     &driver.inner.idp_token_url,
                     &request,
                     deadline,
+                    &credential,
                     Arc::clone(&permit),
                     || Ok(()),
                 )
@@ -1753,10 +2902,13 @@ fn enterprise_exchange_driver_full_two_stage_flow_positive_and_planted_negatives
         let id_jag = success(jag_outcome);
         assert_eq!(id_jag.granted_scopes(), ["read"]);
 
+        let mappings = subject_mappings(&selected);
         let (token_outcome, token_obs) = driver
             .exchange_id_jag_for_access_token(
                 &cx,
                 id_jag,
+                &mappings,
+                mappings.snapshot(),
                 &as_secret,
                 now() + Duration::from_secs(1),
             )
@@ -2001,6 +3153,273 @@ async fn exchanged_for_test(
     (success(outcome), replay)
 }
 
+/// These tests exercise the production driver and real signed assertions with
+/// an explicitly scripted external POST boundary, not a live IdP attestation.
+#[test]
+fn enterprise_exchange_requires_reviewed_pairwise_subject_binding_before_redemption() {
+    let selected = profile(&["read"]);
+    let secret = EnterpriseClientSecret::try_new("subject-gate-resource-secret").unwrap();
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        for wrong_resource_subject in [false, true] {
+            let (exchanged, replay) = exchanged_for_test(&cx, &selected).await;
+            let oidc_digest = exchanged.identity().compact_digest();
+            let id_jag_digest = exchanged.response().assertion().compact_digest();
+            assert_eq!(
+                oidc_digest,
+                identity_for_exchange(&selected).identity().compact_digest()
+            );
+            assert_ne!(
+                exchanged.identity().subject().as_str(),
+                exchanged.response().assertion().subject().as_str()
+            );
+            let original_expiry = exchanged.effective_expires_at();
+            let original_jag_deadline = exchanged.expires_at_monotonic;
+            let original_oidc_deadline = exchanged.reservation.identity_deadline();
+            let mut row = subject_mapping();
+            if wrong_resource_subject {
+                // The signed inputs, profile and all other row fields stay the
+                // same. No equality-based or just-in-time mapping is allowed.
+                row.resource_subject = "different-resource-subject".into();
+            }
+            let mappings = EnterpriseSubjectMappingTable::from_trusted_configuration(
+                &selected,
+                subject_configuration(&selected),
+                vec![row],
+                now(),
+            )
+            .unwrap();
+            let original_snapshot = mappings.snapshot().clone();
+            let expected_binding = if wrong_resource_subject {
+                None
+            } else {
+                Some(
+                    mappings
+                        .resolve(
+                            &selected,
+                            exchanged.identity(),
+                            exchanged.response().assertion(),
+                            &original_snapshot,
+                            now(),
+                        )
+                        .unwrap()
+                        .binding_digest(),
+                )
+            };
+            let fetcher = test_fetcher();
+            let poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+                "as.example",
+                fetcher.root_identity(),
+                serde_json::to_vec(&access_body()).unwrap(),
+            ))]);
+            let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
+            let result = driver
+                .exchange_id_jag_for_access_token(
+                    &cx,
+                    exchanged,
+                    &mappings,
+                    &original_snapshot,
+                    &secret,
+                    now() + Duration::from_secs(1),
+                )
+                .await;
+            if wrong_resource_subject {
+                assert_eq!(
+                    result.err(),
+                    Some(EnterpriseExchangeError::SubjectMappingRejected(
+                        EnterpriseIdentityError::MappingUnavailable,
+                    ))
+                );
+                assert!(poster.take_recorded().is_empty());
+                assert_eq!(poster.responses.lock().unwrap().len(), 1);
+            } else {
+                let (outcome, _) = result.unwrap();
+                let token = success(outcome);
+                let binding = token.subject_binding();
+                assert_eq!(
+                    binding.local_subject().as_str(),
+                    "preexisting-local-account"
+                );
+                assert_eq!(binding.snapshot(), &original_snapshot);
+                assert_eq!(binding.oidc_digest(), oidc_digest);
+                assert_eq!(binding.id_jag_digest(), id_jag_digest);
+                assert_eq!(Some(binding.binding_digest()), expected_binding);
+                assert_eq!(binding.expires_at(), original_expiry);
+                assert_eq!(token.response().expires_at(), original_expiry);
+                assert!(token.expires_at_monotonic <= original_jag_deadline);
+                assert!(token.expires_at_monotonic <= original_oidc_deadline);
+                assert!(token.expires_at_monotonic <= mappings.review_deadline());
+                let credential = token
+                    .into_bound_bearer_credential(Instant::now(), now() + Duration::from_secs(2))
+                    .unwrap();
+                assert_eq!(
+                    credential
+                        .authorization_for_target(
+                            &CanonicalHttpUrl::parse("https://mcp.example/mcp").unwrap()
+                        )
+                        .as_deref(),
+                    Some("Bearer final-opaque-token")
+                );
+                let recorded = poster.take_recorded();
+                assert_eq!(recorded.len(), 1);
+                assert_eq!(recorded[0].host, "as.example");
+            }
+            assert_eq!(mappings.snapshot(), &original_snapshot);
+            assert_eq!(replay.reserved_aliases(), 2);
+            assert!(!driver.inner.busy.load(Ordering::Acquire));
+        }
+    });
+}
+
+#[test]
+fn enterprise_exchange_refuses_missing_stale_or_noncurrent_mapping_before_post() {
+    let selected = profile(&["read"]);
+    let secret = EnterpriseClientSecret::try_new("subject-gate-resource-secret").unwrap();
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        for expected_error in [
+            EnterpriseIdentityError::MappingUnavailable,
+            EnterpriseIdentityError::SnapshotMismatch,
+            EnterpriseIdentityError::ExpiredSnapshot,
+        ] {
+            let (exchanged, replay) = exchanged_for_test(&cx, &selected).await;
+            let mut configuration = subject_configuration(&selected);
+            let mut rows = vec![subject_mapping()];
+            if expected_error == EnterpriseIdentityError::MappingUnavailable {
+                rows.clear();
+            }
+            if expected_error == EnterpriseIdentityError::ExpiredSnapshot {
+                configuration.snapshot.review_expires_at = now() + Duration::from_secs(1);
+            }
+            let mappings = EnterpriseSubjectMappingTable::from_trusted_configuration(
+                &selected,
+                configuration,
+                rows,
+                now(),
+            )
+            .unwrap();
+            let original_snapshot = mappings.snapshot().clone();
+            let expected_snapshot = if expected_error == EnterpriseIdentityError::SnapshotMismatch {
+                let mut current = subject_configuration(&selected);
+                current.snapshot.generation = 42;
+                EnterpriseSubjectMappingTable::from_trusted_configuration(
+                    &selected,
+                    current,
+                    vec![subject_mapping()],
+                    now(),
+                )
+                .unwrap()
+                .snapshot()
+                .clone()
+            } else {
+                original_snapshot.clone()
+            };
+            let fetcher = test_fetcher();
+            let poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+                "as.example",
+                fetcher.root_identity(),
+                serde_json::to_vec(&access_body()).unwrap(),
+            ))]);
+            let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
+            assert_eq!(
+                driver
+                    .exchange_id_jag_for_access_token(
+                        &cx,
+                        exchanged,
+                        &mappings,
+                        &expected_snapshot,
+                        &secret,
+                        now() + Duration::from_secs(2),
+                    )
+                    .await
+                    .err(),
+                Some(EnterpriseExchangeError::SubjectMappingRejected(
+                    expected_error
+                ))
+            );
+            assert!(poster.take_recorded().is_empty());
+            assert_eq!(poster.responses.lock().unwrap().len(), 1);
+            assert_eq!(mappings.snapshot(), &original_snapshot);
+            assert_eq!(replay.reserved_aliases(), 2);
+            assert!(!driver.inner.busy.load(Ordering::Acquire));
+        }
+    });
+}
+
+#[test]
+fn enterprise_exchange_preserves_original_mapping_review_ceiling_after_dispatch() {
+    let selected = profile(&["read"]);
+    let secret = EnterpriseClientSecret::try_new("subject-gate-resource-secret").unwrap();
+    let clock = Arc::new(asupersync::time::VirtualClock::new());
+    let timer = asupersync::time::TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+        .with_timer_driver(timer)
+        .build()
+        .unwrap();
+    let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+    let poster = Arc::new(ParkedCodePoster {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        held_lifetime: std::sync::Mutex::new(None),
+    });
+    let fetch_policy = fastmcp_transport::GuardedHttpFetchPolicy::new(
+        MAX_ENTERPRISE_EXCHANGE_RESPONSE_BYTES,
+        Duration::from_secs(30),
+        Duration::from_secs(2),
+        "test-root-rev-1",
+    )
+    .unwrap();
+    let mut driver = EnterpriseExchangeDriver::new(
+        selected.clone(),
+        GuardedHttpFetcher::new(fetch_policy).unwrap(),
+        EnterpriseResponsePolicy::default(),
+    )
+    .unwrap();
+    Arc::get_mut(&mut driver.inner).unwrap().test_post = Some(poster.clone());
+    runtime.block_on(async {
+        let (exchanged, replay) = exchanged_for_test(&cx, &selected).await;
+        let mut configuration = subject_configuration(&selected);
+        configuration.snapshot.review_expires_at = now() + Duration::from_secs(60);
+        // Only ten seconds remained when this reviewed table was imported.
+        // A later caller's older wall sample must not recreate sixty seconds.
+        let mappings = EnterpriseSubjectMappingTable::from_trusted_configuration(
+            &selected,
+            configuration,
+            vec![subject_mapping()],
+            now() + Duration::from_secs(50),
+        )
+        .unwrap();
+        let snapshot = mappings.snapshot().clone();
+        let mut exchange = std::pin::pin!(driver.exchange_id_jag_for_access_token(
+            &cx,
+            exchanged,
+            &mappings,
+            &snapshot,
+            &secret,
+            now() + Duration::from_secs(1),
+        ));
+        poll_fn(|task| {
+            assert!(exchange.as_mut().poll(task).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(poster.calls.load(Ordering::SeqCst), 1);
+        clock.advance(11_000_000_000);
+        let result = poll_fn(|task| match exchange.as_mut().poll(task) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => panic!("original review deadline must stop the pending redemption"),
+        })
+        .await;
+        assert_eq!(result.err(), Some(EnterpriseExchangeError::TimedOut));
+        assert_eq!(mappings.snapshot(), &snapshot);
+        assert_eq!(replay.reserved_aliases(), 2);
+    });
+    assert_eq!(poster.calls.load(Ordering::SeqCst), 1);
+    assert!(driver.inner.busy.load(Ordering::Acquire));
+    drop(poster.held_lifetime.lock().unwrap().take());
+    assert!(!driver.inner.busy.load(Ordering::Acquire));
+}
+
 #[test]
 fn enterprise_exchange_preflight_binds_profile_keys_and_tenancy_before_post() {
     let selected = profile(&["read"]);
@@ -2078,10 +3497,13 @@ fn enterprise_exchange_preflight_binds_profile_keys_and_tenancy_before_post() {
         let poster = ScriptedExchangePoster::new(vec![]);
         let (driver, _) = driver_with_poster(changed, Arc::clone(&poster));
         let (original, _) = exchanged_for_test(&cx, &selected).await;
+        let mappings = subject_mappings(&selected);
         let result = driver
             .exchange_id_jag_for_access_token(
                 &cx,
                 original,
+                &mappings,
+                mappings.snapshot(),
                 &secret,
                 now() + Duration::from_secs(1),
             )
@@ -2126,8 +3548,16 @@ fn enterprise_exchange_preflight_checks_input_lifetime_and_singleflight_before_p
             } else {
                 now() - Duration::from_secs(1)
             };
+            let mappings = subject_mappings(&selected);
             let result = driver
-                .exchange_id_jag_for_access_token(&cx, original, &secret, time)
+                .exchange_id_jag_for_access_token(
+                    &cx,
+                    original,
+                    &mappings,
+                    mappings.snapshot(),
+                    &secret,
+                    time,
+                )
                 .await;
             assert!(matches!(result, Err(error) if error == invalid_lifetime));
         }
@@ -2178,8 +3608,16 @@ fn enterprise_exchange_bearer_conversion_cannot_restart_or_backdate_lifetime() {
         let cx = Cx::current().unwrap();
         let (original, _) = exchanged_for_test(&cx, &selected).await;
         let stage_two_at = now() + Duration::from_secs(1);
+        let mappings = subject_mappings(&selected);
         let (outcome, _) = driver
-            .exchange_id_jag_for_access_token(&cx, original, &secret, stage_two_at)
+            .exchange_id_jag_for_access_token(
+                &cx,
+                original,
+                &mappings,
+                mappings.snapshot(),
+                &secret,
+                stage_two_at,
+            )
             .await
             .unwrap();
         let token = success(outcome);
@@ -2191,7 +3629,14 @@ fn enterprise_exchange_bearer_conversion_cannot_restart_or_backdate_lifetime() {
 
         let (original, _) = exchanged_for_test(&cx, &selected).await;
         let (outcome, _) = driver
-            .exchange_id_jag_for_access_token(&cx, original, &secret, stage_two_at)
+            .exchange_id_jag_for_access_token(
+                &cx,
+                original,
+                &mappings,
+                mappings.snapshot(),
+                &secret,
+                stage_two_at,
+            )
             .await
             .unwrap();
         assert!(matches!(
@@ -2293,12 +3738,15 @@ fn enterprise_exchange_restore_quarantine_fences_each_disclosure_and_credential_
         assert_eq!(replay.reserved_aliases(), 2);
 
         let (exchanged, replay) = exchanged_for_test(&cx, &selected).await;
+        let mappings = subject_mappings(&selected);
         replay.quarantine(&cx).await;
         assert!(matches!(
             driver
                 .exchange_id_jag_for_access_token(
                     &cx,
                     exchanged,
+                    &mappings,
+                    mappings.snapshot(),
                     &secret,
                     now() + Duration::from_secs(1),
                 )
@@ -2320,6 +3768,8 @@ fn enterprise_exchange_restore_quarantine_fences_each_disclosure_and_credential_
             .exchange_id_jag_for_access_token(
                 &cx,
                 exchanged,
+                &mappings,
+                mappings.snapshot(),
                 &secret,
                 now() + Duration::from_secs(1),
             )
@@ -2353,7 +3803,8 @@ pub(in crate::http_auth) fn http_policy_credential_for_test(
         30,
     );
     let expiry = Instant::now() + Duration::from_secs(90);
-    let owner = EnterpriseHttpPolicy::new(selected, expiry, expiry).unwrap();
+    let snapshot = subject_mappings(&selected).snapshot().clone();
+    let owner = EnterpriseHttpPolicy::new(selected, snapshot, expiry, expiry).unwrap();
     let mut credential =
         BoundBearerCredential::bind_with_expiry(resource.clone(), "enterprise-http-secret", expiry)
             .unwrap()
@@ -2557,12 +4008,23 @@ fn enterprise_http_policy_rotation_and_drop_revoke_prepared_requests_and_clones(
     let fresh = Instant::now() + Duration::from_secs(90);
     for (idp_deadline, as_deadline) in [(Instant::now(), fresh), (fresh, Instant::now())] {
         assert_eq!(
-            EnterpriseHttpPolicy::new(owner.profile().clone(), idp_deadline, as_deadline).err(),
+            EnterpriseHttpPolicy::new(
+                owner.profile().clone(),
+                owner.identity_snapshot().clone(),
+                idp_deadline,
+                as_deadline,
+            )
+            .err(),
             Some(EnterpriseHttpPolicyError::StaleMetadata)
         );
     }
     assert_eq!(
-        owner.replace(owner.profile().clone(), fresh, fresh),
+        owner.replace(
+            owner.profile().clone(),
+            owner.identity_snapshot().clone(),
+            fresh,
+            fresh,
+        ),
         Err(EnterpriseHttpPolicyError::GenerationRollback)
     );
     assert!(has_enterprise_header(&request));
@@ -2573,12 +4035,59 @@ fn enterprise_http_policy_rotation_and_drop_revoke_prepared_requests_and_clones(
         resource.as_str(),
         31,
     );
+    let original_snapshot = owner.identity_snapshot().clone();
+    for generation in [40, 41] {
+        let mut configuration = subject_configuration(&replacement);
+        configuration.snapshot.generation = generation;
+        let rejected = EnterpriseSubjectMappingTable::from_trusted_configuration(
+            &replacement,
+            configuration,
+            vec![subject_mapping()],
+            now(),
+        )
+        .unwrap();
+        assert_eq!(
+            owner.replace(
+                replacement.clone(),
+                rejected.snapshot().clone(),
+                fresh,
+                fresh,
+            ),
+            Err(EnterpriseHttpPolicyError::GenerationRollback)
+        );
+        assert_eq!(owner.identity_snapshot(), &original_snapshot);
+        assert_eq!(owner.profile().policy_generation(), 30);
+        assert!(has_enterprise_header(&request));
+    }
+    let mut configuration = subject_configuration(&replacement);
+    configuration.snapshot.generation = 42;
+    let replacement_mappings = EnterpriseSubjectMappingTable::from_trusted_configuration(
+        &replacement,
+        configuration,
+        vec![subject_mapping()],
+        now(),
+    )
+    .unwrap();
     assert_eq!(
-        owner.replace(replacement.clone(), Instant::now(), fresh),
+        owner.replace(
+            replacement.clone(),
+            replacement_mappings.snapshot().clone(),
+            Instant::now(),
+            fresh,
+        ),
         Err(EnterpriseHttpPolicyError::StaleMetadata)
     );
+    assert_eq!(owner.identity_snapshot(), &original_snapshot);
     assert!(has_enterprise_header(&request));
-    owner.replace(replacement, fresh, fresh).unwrap();
+    owner
+        .replace(
+            replacement,
+            replacement_mappings.snapshot().clone(),
+            fresh,
+            fresh,
+        )
+        .unwrap();
+    assert_eq!(owner.identity_snapshot(), replacement_mappings.snapshot());
     assert!(credential.is_revoked());
     assert!(!has_enterprise_header(&request));
 
@@ -2607,20 +4116,18 @@ fn enterprise_http_policy_rotation_and_drop_revoke_prepared_requests_and_clones(
         resource.as_str(),
         u64::MAX,
     );
-    let mut exhausted = EnterpriseHttpPolicy::new(exhausted_profile, fresh, fresh).unwrap();
+    let exhausted_snapshot = subject_mappings(&exhausted_profile).snapshot().clone();
+    let mut exhausted =
+        EnterpriseHttpPolicy::new(exhausted_profile, exhausted_snapshot, fresh, fresh).unwrap();
     assert_eq!(
-        exhausted.replace(profile(&["read"]), fresh, fresh),
+        exhausted.replace(
+            profile(&["read"]),
+            exhausted.identity_snapshot().clone(),
+            fresh,
+            fresh,
+        ),
         Err(EnterpriseHttpPolicyError::GenerationRollback)
     );
-}
-
-async fn final_token_for_http_binding(
-    cx: &Cx,
-    selected: &EnterpriseProfile,
-) -> EnterpriseBoundAccessToken {
-    final_token_and_replay_for_http_binding(cx, selected)
-        .await
-        .0
 }
 
 async fn final_token_and_replay_for_http_binding(
@@ -2636,12 +4143,176 @@ async fn final_token_and_replay_for_http_binding(
     ))]);
     let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
     let secret = EnterpriseClientSecret::try_new("fixture-resource-secret").unwrap();
+    let mappings = subject_mappings(selected);
     let (outcome, _) = driver
-        .exchange_id_jag_for_access_token(cx, exchanged, &secret, now())
+        .exchange_id_jag_for_access_token(
+            cx,
+            exchanged,
+            &mappings,
+            mappings.snapshot(),
+            &secret,
+            now() + Duration::from_secs(1),
+        )
         .await
         .unwrap();
     assert_eq!(poster.take_recorded().len(), 1);
     (success(outcome), replay)
+}
+
+/// Retains the real exchange guard while a local TLS test exercises HTTP and
+/// cache admission. The scripted signed exchange still targets `mcp.example`;
+/// only the already-converted credential's test endpoint is localized here.
+/// This fixture does not claim that the IdP exchange ran against the TLS peer.
+pub(in crate::http_auth) struct HttpExchangeCredentialFixture {
+    credential: BoundBearerCredential,
+    replay: ExchangeReplayFixture,
+}
+
+impl HttpExchangeCredentialFixture {
+    pub(in crate::http_auth) fn credential(&self) -> BoundBearerCredential {
+        self.credential.clone()
+    }
+
+    pub(in crate::http_auth) async fn quarantine(&self, cx: &Cx) {
+        self.replay.quarantine(cx).await;
+    }
+}
+
+pub(in crate::http_auth) async fn http_exchange_credential_for_test(
+    cx: &Cx,
+    resource: &CanonicalHttpUrl,
+) -> HttpExchangeCredentialFixture {
+    let (token, replay) = final_token_and_replay_for_http_binding(cx, &profile(&["read"])).await;
+    let mut credential = token
+        .into_bound_bearer_credential(Instant::now(), now() + Duration::from_secs(1))
+        .unwrap();
+    credential.resource = resource.clone();
+    assert!(!credential.requires_enterprise_declaration());
+    HttpExchangeCredentialFixture { credential, replay }
+}
+
+#[test]
+fn enterprise_exchange_bearer_conversion_retains_restore_fence_across_clones() {
+    use crate::http_executor::{ModernHttpExecutor, ModernHttpExecutorError};
+
+    let selected = profile(&["read"]);
+    let resource = CanonicalHttpUrl::parse("https://mcp.example/mcp").unwrap();
+    let other_resource = CanonicalHttpUrl::parse("https://other.example/mcp").unwrap();
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let (token, replay) = final_token_and_replay_for_http_binding(&cx, &selected).await;
+        let original = token
+            .into_bound_bearer_credential(Instant::now(), now() + Duration::from_secs(1))
+            .unwrap();
+        let sibling = original.clone();
+        let owner = fastmcp_core::McpRequestCancellation::new();
+        let owned = original.for_owner(&owner).unwrap();
+        let prepared = enterprise_raw_request(
+            resource.as_str(),
+            enterprise_http_request_body(json!({})),
+            &original,
+        );
+        let prepared_clone = prepared.clone();
+        drop(original);
+
+        let (other_token, other_replay) =
+            final_token_and_replay_for_http_binding(&cx, &selected).await;
+        let independent = other_token
+            .into_bound_bearer_credential(Instant::now(), now() + Duration::from_secs(1))
+            .unwrap();
+        for credential in [&sibling, &owned, &independent] {
+            assert!(!credential.is_revoked());
+            assert_eq!(
+                credential.authorization_for_target(&resource).as_deref(),
+                Some("Bearer final-opaque-token")
+            );
+            assert!(
+                credential
+                    .authorization_for_target(&other_resource)
+                    .is_none()
+            );
+        }
+        assert!(
+            prepared.headers().iter().any(
+                |(name, value)| name == "Authorization" && value == "Bearer final-opaque-token"
+            )
+        );
+
+        // Change only the original reservation's restore state after conversion.
+        // Dropping the original credential must not detach any surviving lease.
+        replay.quarantine(&cx).await;
+        for credential in [&sibling, &owned] {
+            assert!(credential.is_revoked());
+            assert!(credential.authorization_for_target(&resource).is_none());
+            assert!(!format!("{credential:?}").contains("final-opaque-token"));
+        }
+        for request in [&prepared, &prepared_clone] {
+            assert!(
+                !request
+                    .headers()
+                    .iter()
+                    .any(|(name, _)| name == "Authorization")
+            );
+            assert!(matches!(
+                ModernHttpExecutor::new().execute(&cx, request).await,
+                Err(ModernHttpExecutorError::CredentialUnavailable)
+            ));
+        }
+        let cloned_after_quarantine = sibling.clone();
+        let owned_after_quarantine = sibling
+            .for_owner(&fastmcp_core::McpRequestCancellation::new())
+            .unwrap();
+        for credential in [&cloned_after_quarantine, &owned_after_quarantine] {
+            assert!(credential.is_revoked());
+            assert!(credential.authorization_for_target(&resource).is_none());
+        }
+        assert!(!independent.is_revoked());
+        assert_eq!(
+            independent.authorization_for_target(&resource).as_deref(),
+            Some("Bearer final-opaque-token")
+        );
+        assert_eq!(replay.reserved_aliases(), 2);
+        assert_eq!(other_replay.reserved_aliases(), 2);
+    });
+}
+
+#[test]
+fn enterprise_exchange_bearer_conversion_preserves_owner_isolation_and_redaction() {
+    let selected = profile(&["read"]);
+    let resource = CanonicalHttpUrl::parse("https://mcp.example/mcp").unwrap();
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let (token, replay) = final_token_and_replay_for_http_binding(&cx, &selected).await;
+        assert!(!format!("{token:?}").contains("final-opaque-token"));
+        let credential = token
+            .into_bound_bearer_credential(Instant::now(), now() + Duration::from_secs(1))
+            .unwrap();
+        let owner = fastmcp_core::McpRequestCancellation::new();
+        let owned = credential.for_owner(&owner).unwrap();
+        let owned_clone = owned.clone();
+        assert!(owned.for_owner(&owner).is_none());
+        for lease in [&credential, &owned, &owned_clone] {
+            assert_eq!(
+                lease.authorization_for_target(&resource).as_deref(),
+                Some("Bearer final-opaque-token")
+            );
+            assert!(!format!("{lease:?}").contains("final-opaque-token"));
+        }
+
+        owner.cancel();
+        for lease in [&owned, &owned_clone] {
+            assert!(lease.is_revoked());
+            assert!(lease.authorization_for_target(&resource).is_none());
+        }
+        assert!(!credential.is_revoked());
+        assert_eq!(
+            credential.authorization_for_target(&resource).as_deref(),
+            Some("Bearer final-opaque-token")
+        );
+        credential.revoke();
+        assert!(credential.authorization_for_target(&resource).is_none());
+        assert_eq!(replay.reserved_aliases(), 2);
+    });
 }
 
 #[test]
@@ -2652,10 +4323,26 @@ fn enterprise_http_binding_retains_exchange_profile_scope_and_original_deadlines
         let cx = Cx::current().unwrap();
         let idp_expiry = Instant::now() + Duration::from_secs(20);
         let as_expiry = idp_expiry + Duration::from_secs(10);
-        let owner = EnterpriseHttpPolicy::new(selected.clone(), idp_expiry, as_expiry).unwrap();
-        let token = final_token_for_http_binding(&cx, &selected).await;
+        let current_snapshot = subject_mappings(&selected).snapshot().clone();
+        let owner = EnterpriseHttpPolicy::new(
+            selected.clone(),
+            current_snapshot.clone(),
+            idp_expiry,
+            as_expiry,
+        )
+        .unwrap();
+        let (token, _initial_chain) =
+            protected_final_token_for_http_binding(&cx, &selected).await;
+        assert_eq!(token.subject_binding().snapshot(), &current_snapshot);
+        // Use the exact stage-two entry sample again: subsecond admission work
+        // must not turn this valid conversion into a wall-clock rollback.
+        assert_eq!(token.received_at, now() + Duration::from_secs(2));
         let credential = token
-            .into_http_credential(&owner, Instant::now() + Duration::from_hours(1), now())
+            .into_http_credential(
+                &owner,
+                Instant::now() + Duration::from_hours(1),
+                now() + Duration::from_secs(2),
+            )
             .unwrap();
         assert_eq!(credential.expires_at(), Some(idp_expiry));
         let request = enterprise_raw_request(
@@ -2686,47 +4373,93 @@ fn enterprise_http_binding_retains_exchange_profile_scope_and_original_deadlines
                 31,
             ),
         ] {
+            let other_snapshot = subject_mappings(&wrong_profile).snapshot().clone();
             let other_owner =
-                EnterpriseHttpPolicy::new(wrong_profile, idp_expiry, as_expiry).unwrap();
-            let token = final_token_for_http_binding(&cx, &selected).await;
+                EnterpriseHttpPolicy::new(wrong_profile, other_snapshot, idp_expiry, as_expiry)
+                    .unwrap();
+            let (token, _other_chain) =
+                protected_final_token_for_http_binding(&cx, &selected).await;
             assert_eq!(
                 token
-                    .into_http_credential(&other_owner, Instant::now(), now())
+                    .into_http_credential(
+                        &other_owner,
+                        Instant::now(),
+                        now() + Duration::from_secs(2),
+                    )
                     .err(),
                 Some(EnterpriseHttpPolicyError::ProfileMismatch)
             );
         }
-        let token = final_token_for_http_binding(&cx, &selected).await;
+        let mut different_row = subject_mapping();
+        different_row.local_subject = "another-preexisting-local-account".into();
+        let other_mappings = EnterpriseSubjectMappingTable::from_trusted_configuration(
+            &selected,
+            subject_configuration(&selected),
+            vec![different_row],
+            now(),
+        )
+        .unwrap();
+        let other_owner = EnterpriseHttpPolicy::new(
+            selected.clone(),
+            other_mappings.snapshot().clone(),
+            idp_expiry,
+            as_expiry,
+        )
+        .unwrap();
+        let (token, _different_snapshot_chain) =
+            protected_final_token_for_http_binding(&cx, &selected).await;
+        assert_eq!(
+            token
+                .into_http_credential(&other_owner, Instant::now(), now() + Duration::from_secs(2),)
+                .err(),
+            Some(EnterpriseHttpPolicyError::IdentitySnapshotMismatch)
+        );
+        assert!(
+            request.headers().iter().any(
+                |(name, value)| name == "Authorization" && value == "Bearer final-opaque-token"
+            )
+        );
+        assert_eq!(owner.identity_snapshot(), &current_snapshot);
+
+        let (token, _backdated_chain) =
+            protected_final_token_for_http_binding(&cx, &selected).await;
         assert_eq!(
             token
                 .into_http_credential(&owner, Instant::now(), now() - Duration::from_secs(1))
                 .err(),
             Some(EnterpriseHttpPolicyError::CredentialUnavailable)
         );
-        let mut expired = final_token_for_http_binding(&cx, &selected).await;
+        let (mut expired, _expired_chain) =
+            protected_final_token_for_http_binding(&cx, &selected).await;
         expired.expires_at_monotonic = Instant::now();
         assert_eq!(
             expired
-                .into_http_credential(&owner, Instant::now() - Duration::from_secs(60), now())
+                .into_http_credential(
+                    &owner,
+                    Instant::now() - Duration::from_secs(60),
+                    now() + Duration::from_secs(2),
+                )
                 .err(),
             Some(EnterpriseHttpPolicyError::CredentialUnavailable)
         );
-        let (token, replay) = final_token_and_replay_for_http_binding(&cx, &selected).await;
-        replay.quarantine(&cx).await;
+        let (token, quarantined_chain) =
+            protected_final_token_for_http_binding(&cx, &selected).await;
+        quarantined_chain.replay.quarantine(&cx).await;
         assert_eq!(
             token
-                .into_http_credential(&owner, Instant::now(), now())
+                .into_http_credential(&owner, Instant::now(), now() + Duration::from_secs(2),)
                 .err(),
             Some(EnterpriseHttpPolicyError::CredentialUnavailable)
         );
         assert_eq!(
-            replay.reserved_aliases(),
+            quarantined_chain.replay.reserved_aliases(),
             2,
             "HTTP binding never reopens consumed identity aliases"
         );
-        let (token, replay) = final_token_and_replay_for_http_binding(&cx, &selected).await;
+        let (token, guarded_chain) =
+            protected_final_token_for_http_binding(&cx, &selected).await;
         let guarded = token
-            .into_http_credential(&owner, Instant::now(), now())
+            .into_http_credential(&owner, Instant::now(), now() + Duration::from_secs(2))
             .unwrap();
         let guarded_request = enterprise_raw_request(
             "https://mcp.example/mcp",
@@ -2739,7 +4472,7 @@ fn enterprise_http_binding_retains_exchange_profile_scope_and_original_deadlines
                 .iter()
                 .any(|(name, _)| name == "Authorization")
         );
-        replay.quarantine(&cx).await;
+        guarded_chain.replay.quarantine(&cx).await;
         assert!(guarded.is_revoked());
         assert!(
             !guarded_request
@@ -2747,7 +4480,7 @@ fn enterprise_http_binding_retains_exchange_profile_scope_and_original_deadlines
                 .iter()
                 .any(|(name, _)| name == "Authorization")
         );
-        assert_eq!(replay.reserved_aliases(), 2);
+        assert_eq!(guarded_chain.replay.reserved_aliases(), 2);
         owner.revoke();
         assert!(
             !request
@@ -2755,10 +4488,11 @@ fn enterprise_http_binding_retains_exchange_profile_scope_and_original_deadlines
                 .iter()
                 .any(|(name, _)| name == "Authorization")
         );
-        let token = final_token_for_http_binding(&cx, &selected).await;
+        let (token, _revoked_chain) =
+            protected_final_token_for_http_binding(&cx, &selected).await;
         assert_eq!(
             token
-                .into_http_credential(&owner, Instant::now(), now())
+                .into_http_credential(&owner, Instant::now(), now() + Duration::from_secs(2),)
                 .err(),
             Some(EnterpriseHttpPolicyError::Revoked)
         );
@@ -2821,5 +4555,937 @@ fn enterprise_exchange_restore_quarantine_during_post_discards_the_reply() {
         assert_eq!(poster.take_recorded().len(), 1);
         assert_eq!(replay.reserved_aliases(), 2);
         assert!(!driver.inner.busy.load(Ordering::Acquire));
+    });
+}
+
+
+async fn resumed_protected_code(
+    cx: &Cx,
+    fixture: &CredentialStoreFixture,
+    configuration: crate::http_auth::enterprise::oidc::OidcCodeFlowConfiguration,
+    snapshot: &EnterpriseIdentitySnapshotKey,
+    resume_at: SystemTime,
+    callback_at: SystemTime,
+) -> (OidcCodeGrant, fastmcp_core::persistent::PersistentBlobRevision) {
+    use crate::http_auth::enterprise::oidc::{
+        OidcCallbackOutcome,
+        browser::tests::{SESSION, SigningBrowser, configuration as browser_configuration},
+        persistence::OidcPendingFlowStore,
+    };
+
+    let browser_configuration = browser_configuration();
+    let flows = OidcPendingFlowStore::new(
+        configuration.clone(), snapshot.clone(), fixture.store(),
+        Arc::clone(&browser_configuration),
+    ).unwrap();
+    let pending = flows.prepare(
+        cx, now(), Duration::from_secs(300), SESSION, Time::MAX,
+    ).await.unwrap();
+    let browser = SigningBrowser::default();
+    let pending = pending.launch(cx, &browser, now(), Time::MAX).await.unwrap();
+    let revision = pending.revision();
+    let url = browser.authorization_url();
+    let parsed = CanonicalHttpUrl::parse(&url).unwrap();
+    let state = parsed.query().unwrap().split('&')
+        .find_map(|field| field.strip_prefix("state=")).unwrap();
+    let callback = format!(
+        "https://client.example/callback?state={state}&iss=https%3A%2F%2Fidp.example&code=resumed-code",
+    );
+    drop(pending);
+    let pending = flows.resume(cx, revision, resume_at, Time::MAX).await.unwrap();
+    let outcome = pending.admit_callback(
+        cx, &callback, SESSION, callback_at, Time::MAX,
+    ).await.unwrap();
+    let (code_revision, launch_receipt, callback_receipt) = match outcome {
+        OidcCallbackOutcome::Code(grant) => {
+            let revision = grant.persistent_revision().unwrap();
+            let launch_receipt = *grant.browser_launch_receipt_digest().unwrap();
+            let callback_receipt = *grant.authorization_callback_receipt_digest().unwrap();
+            drop(grant);
+            (revision, launch_receipt, callback_receipt)
+        }
+        OidcCallbackOutcome::Denied(_) => panic!("expected persisted code grant"),
+    };
+    drop(flows);
+    let flows = OidcPendingFlowStore::new(
+        configuration, snapshot.clone(), fixture.store(), browser_configuration,
+    ).unwrap();
+    let grant = flows.resume_code(
+        cx, code_revision, resume_at.max(callback_at), Time::MAX,
+    ).await.unwrap();
+    assert_eq!(grant.browser_launch_receipt_digest(), Some(&launch_receipt));
+    assert_eq!(grant.authorization_callback_receipt_digest(), Some(&callback_receipt));
+    (grant, code_revision)
+}
+
+#[test]
+fn enterprise_persisted_oidc_grant_requires_original_snapshot_at_native_provider_consumer() {
+    let (oidc_keys, _) = keys();
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        for mode in 0..3 {
+            let (configuration, selected) =
+                crate::http_auth::enterprise::oidc::tests::configuration_and_profile();
+            let mappings = subject_mappings(&selected);
+            let flow_fixture = CredentialStoreFixture::new(&cx).await;
+            let (grant, _) = resumed_protected_code(
+                &cx, &flow_fixture, configuration, mappings.snapshot(), now(), now(),
+            ).await;
+            let credential_fixture = CredentialStoreFixture::new(&cx).await;
+            let mut changed = subject_configuration(&selected);
+            changed.snapshot.generation += 1;
+            let changed_mappings = EnterpriseSubjectMappingTable::from_trusted_configuration(
+                &selected, changed, vec![subject_mapping()], now(),
+            ).unwrap();
+            let expected_snapshot = if mode == 1 { changed_mappings.snapshot() } else { mappings.snapshot() };
+            let (provider, _) = protected_exchange_provider(
+                &cx, &credential_fixture, &selected, expected_snapshot,
+                EnterpriseCredentialRole::Idp, "protected-native-secret",
+            ).await;
+
+            let fetcher = test_fetcher();
+            let mut response = ok_exchange_response(
+                "idp.example", fetcher.root_identity(), br#"{"error":"invalid_grant"}"#.to_vec(),
+            );
+            response.status = 400;
+            let poster = ScriptedExchangePoster::new(if mode == 0 { vec![Ok(response)] } else { vec![] });
+            let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
+            let result = if mode == 2 {
+                let raw = EnterpriseClientSecret::try_new("unbound-secret").unwrap();
+                driver.exchange_oidc_code_for_identity(&cx, grant, &raw, &oidc_keys, now()).await
+            } else {
+                driver.exchange_oidc_code_for_identity_with_provider(
+                    &cx, grant, &provider, expected_snapshot, &oidc_keys, now(),
+                ).await
+            };
+            if mode == 0 {
+                assert!(matches!(result, Ok((EnterpriseResponseOutcome::Denied { denial, .. }, _))
+                    if denial.code() == EnterpriseOAuthErrorCode::InvalidGrant));
+                let recorded = poster.take_recorded();
+                assert_eq!(recorded.len(), 1);
+                assert!(recorded[0].body.contains("code=resumed-code"));
+                assert!(recorded[0].body.contains("code_verifier="));
+                assert_eq!(credential_fixture.read_count(), 1);
+            } else {
+                assert_eq!(result.err(), Some(EnterpriseExchangeError::CodeFlowRejected(
+                    OidcCodeFlowError::PersistentCustodyUnavailable,
+                )));
+                assert_eq!(credential_fixture.read_count(), 0, "refused binding read a secret");
+                assert!(poster.take_recorded().is_empty());
+            }
+            assert!(!driver.inner.busy.load(Ordering::Acquire));
+        }
+    });
+}
+
+#[test]
+fn enterprise_persisted_oidc_quarantine_during_post_withholds_the_response() {
+    struct QuarantinePoster {
+        flow: Arc<CredentialStoreFixture>,
+        consumed: fastmcp_core::persistent::PersistentBlobRevision,
+        response: std::sync::Mutex<Option<GuardedHttpFetchResponse>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl ExchangePoster for QuarantinePoster {
+        fn post<'a>(
+            &'a self, cx: &'a Cx, _url: &'a GuardedHttpsUrl, _request: &'a GuardedHttpRequest,
+            _lifetime: Arc<dyn Send + Sync>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<GuardedHttpFetchResponse, GuardedHttpFetchError>> + Send + 'a>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                self.flow.corrupt_next_read_receipt();
+                let consumed = self.flow.current_revision(self.consumed.record_id());
+                assert!(self.flow.store().read(cx, &consumed, Time::MAX).await.is_err());
+                assert!(self.flow.store().is_quarantined());
+                Ok(self.response.lock().unwrap().take().unwrap())
+            })
+        }
+    }
+
+    let (oidc_keys, _) = keys();
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let (configuration, selected) =
+            crate::http_auth::enterprise::oidc::tests::configuration_and_profile();
+        let mappings = subject_mappings(&selected);
+        let flow_fixture = Arc::new(CredentialStoreFixture::new(&cx).await);
+        let (grant, consumed) = resumed_protected_code(
+            &cx, &flow_fixture, configuration, mappings.snapshot(), now(), now(),
+        ).await;
+        let credential_fixture = CredentialStoreFixture::new(&cx).await;
+        let (provider, _) = protected_exchange_provider(
+            &cx, &credential_fixture, &selected, mappings.snapshot(),
+            EnterpriseCredentialRole::Idp, "independently-live-client-secret",
+        ).await;
+        let fetcher = test_fetcher();
+        let mut response = ok_exchange_response(
+            "idp.example", fetcher.root_identity(), br#"{"error":"invalid_grant"}"#.to_vec(),
+        );
+        response.status = 400;
+        let poster = Arc::new(QuarantinePoster {
+            flow: flow_fixture, consumed, response: std::sync::Mutex::new(Some(response)),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut driver = EnterpriseExchangeDriver::new(
+            selected, fetcher, EnterpriseResponsePolicy::default(),
+        ).unwrap();
+        Arc::get_mut(&mut driver.inner).unwrap().test_post = Some(poster.clone());
+        let result = driver.exchange_oidc_code_for_identity_with_provider(
+            &cx, grant, &provider, mappings.snapshot(), &oidc_keys, now(),
+        ).await;
+        assert_eq!(result.err(), Some(EnterpriseExchangeError::CodeFlowRejected(
+            OidcCodeFlowError::PersistentCustodyUnavailable,
+        )));
+        assert_eq!(poster.calls.load(Ordering::SeqCst), 1);
+        assert!(!credential_fixture.store().is_quarantined());
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+    });
+}
+
+#[test]
+fn enterprise_persisted_oidc_original_expiry_caps_native_timer_despite_stale_wall_sample() {
+    let clock = Arc::new(asupersync::time::VirtualClock::new());
+    let timer = asupersync::time::TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+        .with_timer_driver(timer).build().unwrap();
+    let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+    runtime.block_on(async {
+        let (configuration, selected) =
+            crate::http_auth::enterprise::oidc::tests::configuration_and_profile();
+        let mappings = subject_mappings(&selected);
+        let flow_fixture = CredentialStoreFixture::new(&cx).await;
+        let (grant, _) = resumed_protected_code(
+            &cx, &flow_fixture, configuration, mappings.snapshot(),
+            now() + Duration::from_secs(280), now(),
+        ).await;
+        let credential_fixture = CredentialStoreFixture::new(&cx).await;
+        let (provider, _) = protected_exchange_provider(
+            &cx, &credential_fixture, &selected, mappings.snapshot(),
+            EnterpriseCredentialRole::Idp, "still-live-secret",
+        ).await;
+        let policy = fastmcp_transport::GuardedHttpFetchPolicy::new(
+            MAX_ENTERPRISE_EXCHANGE_RESPONSE_BYTES, Duration::from_secs(30),
+            Duration::from_secs(2), "original-flow-expiry",
+        ).unwrap();
+        let fetcher = GuardedHttpFetcher::new(policy).unwrap();
+        let poster = Arc::new(ParkedCodePoster {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            held_lifetime: std::sync::Mutex::new(None),
+        });
+        let mut driver = EnterpriseExchangeDriver::new(
+            selected, fetcher, EnterpriseResponsePolicy::default(),
+        ).unwrap();
+        Arc::get_mut(&mut driver.inner).unwrap().test_post = Some(poster.clone());
+        let (oidc_keys, _) = keys();
+        {
+            let mut exchange = std::pin::pin!(driver.exchange_oidc_code_for_identity_with_provider(
+                &cx, grant, &provider, mappings.snapshot(), &oidc_keys, now(),
+            ));
+            poll_fn(|task| {
+                assert!(exchange.as_mut().poll(task).is_pending());
+                Poll::Ready(())
+            }).await;
+            assert_eq!(poster.calls.load(Ordering::SeqCst), 1);
+            // Earlier than the 30s network/credential deadline but later than
+            // the original pending flow's remaining 20s. No socket wake occurs.
+            clock.advance(21_000_000_000);
+            poll_fn(|task| {
+                let Poll::Ready(result) = exchange.as_mut().poll(task) else {
+                    panic!("persisted flow expiry did not wake its parked token exchange");
+                };
+                assert_eq!(result.err(), Some(EnterpriseExchangeError::TimedOut));
+                Poll::Ready(())
+            }).await;
+        }
+        assert!(driver.inner.busy.load(Ordering::Acquire));
+        drop(poster.held_lifetime.lock().unwrap().take());
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+    });
+}
+
+#[test]
+fn enterprise_code_ready_competing_restarts_emit_exactly_one_native_post() {
+    use crate::http_auth::enterprise::oidc::persistence::OidcPendingFlowStore;
+
+    let (oidc_keys, _) = keys();
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let (configuration, selected) =
+            crate::http_auth::enterprise::oidc::tests::configuration_and_profile();
+        let mappings = subject_mappings(&selected);
+        let flow_fixture = CredentialStoreFixture::new(&cx).await;
+        let (first, revision) = resumed_protected_code(
+            &cx, &flow_fixture, configuration.clone(), mappings.snapshot(), now(), now(),
+        ).await;
+        let flows = OidcPendingFlowStore::new(
+            configuration, mappings.snapshot().clone(), flow_fixture.store(),
+            crate::http_auth::enterprise::oidc::browser::tests::configuration(),
+        ).unwrap();
+        let second = flows.resume_code(&cx, revision, now(), Time::MAX).await.unwrap();
+        let credential_fixture = CredentialStoreFixture::new(&cx).await;
+        let (provider, _) = protected_exchange_provider(
+            &cx, &credential_fixture, &selected, mappings.snapshot(),
+            EnterpriseCredentialRole::Idp, "restart-bound-client-secret",
+        ).await;
+
+        let losing_poster = ScriptedExchangePoster::new(vec![]);
+        let (losing_driver, _) = driver_with_poster(selected.clone(), Arc::clone(&losing_poster));
+        let fetcher = test_fetcher();
+        let mut response = ok_exchange_response(
+            "idp.example", fetcher.root_identity(), br#"{"error":"invalid_grant"}"#.to_vec(),
+        );
+        response.status = 400;
+        let winning_poster = ScriptedExchangePoster::new(vec![Ok(response)]);
+        let (winning_driver, _) = driver_with_poster(selected, Arc::clone(&winning_poster));
+
+        let gate = flow_fixture.pause_next_commit();
+        let mut losing = std::pin::pin!(losing_driver.exchange_oidc_code_for_identity_with_provider(
+            &cx, first, &provider, mappings.snapshot(), &oidc_keys, now(),
+        ));
+        poll_fn(|task| {
+            assert!(losing.as_mut().poll(task).is_pending());
+            Poll::Ready(())
+        }).await;
+        assert!(losing_poster.take_recorded().is_empty());
+        let won = winning_driver.exchange_oidc_code_for_identity_with_provider(
+            &cx, second, &provider, mappings.snapshot(), &oidc_keys, now(),
+        ).await;
+        assert!(matches!(won, Ok((EnterpriseResponseOutcome::Denied { denial, .. }, _))
+            if denial.code() == EnterpriseOAuthErrorCode::InvalidGrant));
+        gate.release();
+        assert_eq!(losing.await.err(), Some(EnterpriseExchangeError::CodeFlowRejected(
+            OidcCodeFlowError::PersistentCustodyUnavailable,
+        )));
+        assert!(losing_poster.take_recorded().is_empty());
+        let posted = winning_poster.take_recorded();
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].body.contains("code=resumed-code"));
+        assert!(posted[0].body.contains("code_verifier="));
+        assert_eq!(flow_fixture.current_revision(revision.record_id()).generation(), revision.generation() + 1);
+        assert!(flows.resume_code(&cx, revision, now(), Time::MAX).await.is_err());
+        assert!(!flow_fixture.store().is_quarantined());
+        assert!(!losing_driver.inner.busy.load(Ordering::Acquire));
+        assert!(!winning_driver.inner.busy.load(Ordering::Acquire));
+    });
+}
+
+#[test]
+fn enterprise_code_ready_uncertain_redemption_claim_never_posts() {
+    let (oidc_keys, _) = keys();
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let (configuration, selected) =
+            crate::http_auth::enterprise::oidc::tests::configuration_and_profile();
+        let mappings = subject_mappings(&selected);
+        let flow_fixture = CredentialStoreFixture::new(&cx).await;
+        let (grant, revision) = resumed_protected_code(
+            &cx, &flow_fixture, configuration, mappings.snapshot(), now(), now(),
+        ).await;
+        let credential_fixture = CredentialStoreFixture::new(&cx).await;
+        let (provider, _) = protected_exchange_provider(
+            &cx, &credential_fixture, &selected, mappings.snapshot(),
+            EnterpriseCredentialRole::Idp, "live-client-secret",
+        ).await;
+        let poster = ScriptedExchangePoster::new(vec![]);
+        let (driver, _) = driver_with_poster(selected, Arc::clone(&poster));
+        flow_fixture.lose_next_commit_response();
+        let result = driver.exchange_oidc_code_for_identity_with_provider(
+            &cx, grant, &provider, mappings.snapshot(), &oidc_keys, now(),
+        ).await;
+        assert!(result.is_err());
+        assert!(poster.take_recorded().is_empty());
+        assert!(flow_fixture.store().is_quarantined());
+        assert_eq!(flow_fixture.current_revision(revision.record_id()).generation(), revision.generation() + 1);
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+    });
+}
+
+#[test]
+fn enterprise_code_ready_pending_redemption_claim_observes_cancellation_expiry_and_revocation() {
+    for mode in 0..3 {
+        let clock = Arc::new(asupersync::time::VirtualClock::new());
+        let timer = asupersync::time::TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .with_timer_driver(timer).build().unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            let (configuration, selected) =
+                crate::http_auth::enterprise::oidc::tests::configuration_and_profile();
+            let mappings = subject_mappings(&selected);
+            let flow_fixture = CredentialStoreFixture::new(&cx).await;
+            let (grant, revision) = resumed_protected_code(
+                &cx, &flow_fixture, configuration, mappings.snapshot(), now(), now(),
+            ).await;
+            let credential_fixture = CredentialStoreFixture::new(&cx).await;
+            let (provider, _) = protected_exchange_provider(
+                &cx, &credential_fixture, &selected, mappings.snapshot(),
+                EnterpriseCredentialRole::Idp, "bounded-client-secret",
+            ).await;
+            let poster = ScriptedExchangePoster::new(vec![]);
+            let (driver, _) = driver_with_poster(selected, Arc::clone(&poster));
+            let (oidc_keys, _) = keys();
+            let gate = flow_fixture.pause_next_commit();
+            let mut exchange = std::pin::pin!(driver.exchange_oidc_code_for_identity_with_provider(
+                &cx, grant, &provider, mappings.snapshot(), &oidc_keys, now(),
+            ));
+            poll_fn(|task| {
+                assert!(exchange.as_mut().poll(task).is_pending());
+                Poll::Ready(())
+            }).await;
+            assert_eq!(credential_fixture.read_count(), 1);
+            assert!(poster.take_recorded().is_empty());
+            match mode {
+                0 => { cx.set_cancel_requested(true); }
+                1 => { clock.advance(31_000_000_000); }
+                2 => { provider.revoke(); }
+                _ => unreachable!(),
+            }
+            let error = exchange.await.err().expect("pending claim must stop without a storage wake");
+            match mode {
+                0 => assert_eq!(error, EnterpriseExchangeError::Cancelled),
+                1 => assert_eq!(error, EnterpriseExchangeError::TimedOut),
+                2 => assert_eq!(error, EnterpriseExchangeError::CredentialRejected(EnterpriseCredentialError::Revoked)),
+                _ => unreachable!(),
+            }
+            gate.release();
+            assert!(poster.take_recorded().is_empty());
+            assert_eq!(flow_fixture.current_revision(revision.record_id()).encode(), revision.encode());
+            assert!(!driver.inner.busy.load(Ordering::Acquire));
+        });
+    }
+}
+
+#[test]
+fn enterprise_protected_oidc_code_refuses_local_grant_before_read_and_accepts_browser_grant() {
+    let (oidc_keys, _) = keys();
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let selected = profile(&["read"]);
+        let mappings = subject_mappings(&selected);
+        let fixture = CredentialStoreFixture::new(&cx).await;
+        let (provider, _) = protected_exchange_provider(
+            &cx,
+            &fixture,
+            &selected,
+            mappings.snapshot(),
+            EnterpriseCredentialRole::Idp,
+            "browser-bound-client-secret",
+        )
+        .await;
+        let refused_poster = ScriptedExchangePoster::new(vec![]);
+        let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&refused_poster));
+        let refused = driver
+            .exchange_oidc_code_for_identity_with_provider(
+                &cx,
+                grant_for_exchange(selected.clone(), EnterpriseResponsePolicy::default(), 0x22),
+                &provider,
+                mappings.snapshot(),
+                &oidc_keys,
+                now(),
+            )
+            .await;
+        assert_eq!(
+            refused.err(),
+            Some(EnterpriseExchangeError::CodeFlowRejected(
+                OidcCodeFlowError::PersistentCustodyUnavailable,
+            ))
+        );
+        assert_eq!(fixture.read_count(), 0);
+        assert!(refused_poster.take_recorded().is_empty());
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+
+        let (_flow_fixture, grant, nonce) = browser_grant_for_exchange(
+            &cx,
+            selected.clone(),
+            EnterpriseResponsePolicy::default(),
+            mappings.snapshot(),
+        )
+        .await;
+        assert!(grant.persistent_revision().is_some());
+        assert!(grant.browser_launch_receipt_digest().is_some());
+        assert!(grant.authorization_callback_receipt_digest().is_some());
+        let fetcher = test_fetcher();
+        let accepted_poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+            "idp.example",
+            fetcher.root_identity(),
+            oidc_token_body_with_nonce(&nonce),
+        ))]);
+        let (driver, _) = driver_with_poster(selected, Arc::clone(&accepted_poster));
+        let accepted = driver
+            .exchange_oidc_code_for_identity_with_provider(
+                &cx,
+                grant,
+                &provider,
+                mappings.snapshot(),
+                &oidc_keys,
+                now(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(accepted.0, EnterpriseResponseOutcome::Success { .. }));
+        assert_eq!(fixture.read_count(), 1);
+        let posted = accepted_poster.take_recorded();
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].body.starts_with("grant_type=authorization_code&"));
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+    });
+}
+
+#[test]
+fn enterprise_protected_consumers_refuse_local_origin_before_credentials_or_headers() {
+    use super::super::http::{EnterpriseHttpPolicy, EnterpriseHttpPolicyError};
+
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let selected = profile(&["read"]);
+        let mappings = subject_mappings(&selected);
+        let credentials = CredentialStoreFixture::new(&cx).await;
+        let (idp, _) = protected_exchange_provider(
+            &cx, &credentials, &selected, mappings.snapshot(),
+            EnterpriseCredentialRole::Idp, "unused-idp-credential",
+        ).await;
+        let (resource_as, _) = protected_exchange_provider(
+            &cx, &credentials, &selected, mappings.snapshot(),
+            EnterpriseCredentialRole::ResourceAuthorizationServer, "unused-resource-credential",
+        ).await;
+        let (_, jag_keys) = keys();
+        let replay = ExchangeReplayFixture::new(&cx);
+        let reserved = replay.reserve(
+            &cx, &selected, identity_for_exchange(&selected), now(),
+        ).await.unwrap();
+        let poster = ScriptedExchangePoster::new(vec![]);
+        let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
+        assert_eq!(
+            driver.exchange_identity_for_id_jag_with_provider(
+                &cx, reserved, &idp, mappings.snapshot(), &jag_keys,
+                TenantExpectation::SingleTenant, ResourceTenantExpectation::SingleTenant,
+                now(),
+            ).await.err(),
+            Some(EnterpriseExchangeError::CodeFlowRejected(
+                OidcCodeFlowError::PersistentCustodyUnavailable,
+            )),
+        );
+        assert_eq!(credentials.read_count(), 0);
+        assert_eq!(replay.reserved_aliases(), 2);
+        assert!(poster.take_recorded().is_empty());
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+
+        let (local_exchange, local_replay) = exchanged_for_test(&cx, &selected).await;
+        assert_eq!(
+            driver.exchange_id_jag_for_access_token_with_provider(
+                &cx, local_exchange, &mappings, mappings.snapshot(), &resource_as,
+                now() + Duration::from_secs(1),
+            ).await.err(),
+            Some(EnterpriseExchangeError::CodeFlowRejected(
+                OidcCodeFlowError::PersistentCustodyUnavailable,
+            )),
+        );
+        assert_eq!(credentials.read_count(), 0);
+        assert_eq!(local_replay.reserved_aliases(), 2);
+        assert!(poster.take_recorded().is_empty());
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+
+        let metadata_deadline = Instant::now() + Duration::from_secs(90);
+        let owner = EnterpriseHttpPolicy::new(
+            selected.clone(), mappings.snapshot().clone(),
+            metadata_deadline, metadata_deadline,
+        ).unwrap();
+        let (local_token, _local_replay) =
+            final_token_and_replay_for_http_binding(&cx, &selected).await;
+        assert_eq!(
+            local_token.into_http_credential(
+                &owner, Instant::now(), now() + Duration::from_secs(1),
+            ).err(),
+            Some(EnterpriseHttpPolicyError::CredentialUnavailable),
+        );
+
+        // The explicit local component remains usable without acquiring the
+        // browser-backed enterprise declaration.
+        let (local_token, _local_replay) =
+            final_token_and_replay_for_http_binding(&cx, &selected).await;
+        let local = local_token.into_bound_bearer_credential(
+            Instant::now(), now() + Duration::from_secs(1),
+        ).unwrap();
+        let resource = CanonicalHttpUrl::parse("https://mcp.example/mcp").unwrap();
+        assert!(!local.requires_enterprise_declaration());
+        assert_eq!(
+            local.authorization_for_target(&resource).as_deref(),
+            Some("Bearer final-opaque-token"),
+        );
+
+        let (protected_token, _chain) =
+            protected_final_token_for_http_binding(&cx, &selected).await;
+        let protected = protected_token.into_http_credential(
+            &owner, Instant::now(), now() + Duration::from_secs(2),
+        ).unwrap();
+        let request = enterprise_raw_request(
+            resource.as_str(), enterprise_http_request_body(json!({})), &protected,
+        );
+        assert!(protected.requires_enterprise_declaration());
+        assert!(request.headers().iter().any(|(name, value)| {
+            name == "Authorization" && value == "Bearer final-opaque-token"
+        }));
+        assert_eq!(credentials.read_count(), 0);
+    });
+}
+
+#[test]
+fn enterprise_protected_origin_rejects_replay_flow_session_and_token_substitution() {
+    use super::super::replay::{IdentityAssertionFlowEvidence, IdentityAssertionReplayError};
+
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let selected = profile(&["read"]);
+        let mappings = subject_mappings(&selected);
+        for defect in 0..3 {
+            let (mut identity, origin) =
+                protected_identity_for_exchange(&cx, &selected, mappings.snapshot()).await;
+            let original = identity.authorization_code_evidence().unwrap().flow_evidence();
+            let supplied = match defect {
+                0 => IdentityAssertionFlowEvidence::new(
+                    [0x93; 32], *original.browser_session_digest(),
+                ).unwrap(),
+                1 => IdentityAssertionFlowEvidence::new(
+                    *original.flow_id(), [0x94; 32],
+                ).unwrap(),
+                _ => {
+                    // Plant a different real signed compact token after admission.
+                    // Keeping the old facts/evidence must not authorize its bytes.
+                    identity.compact_assertion = SecretString::from_string(
+                        fixtures()["oidc"].as_str().unwrap().to_owned(),
+                    );
+                    original
+                }
+            };
+            let replay = ExchangeReplayFixture::new(&cx);
+            assert_eq!(
+                replay.reserve_with_flow(
+                    &cx, &selected, identity, supplied, now() + Duration::from_secs(1),
+                ).await.err(),
+                Some(IdentityAssertionReplayError::InvalidAssertion),
+            );
+            assert_eq!(replay.reserved_aliases(), 0, "defect {defect}");
+            assert_eq!(origin.credentials.read_count(), 1);
+            assert!(!origin.flow.store().is_quarantined());
+        }
+        let (identity, _origin) =
+            protected_identity_for_exchange(&cx, &selected, mappings.snapshot()).await;
+        let expected = identity.authorization_code_evidence().unwrap().flow_evidence();
+        let replay = ExchangeReplayFixture::new(&cx);
+        let reserved = replay.reserve_with_flow(
+            &cx, &selected, identity, expected, now() + Duration::from_secs(1),
+        ).await.unwrap();
+        assert!(reserved.authorization_code_evidence().is_some());
+        assert_eq!(replay.reserved_aliases(), 2);
+    });
+}
+
+#[test]
+fn enterprise_protected_origin_rejects_snapshot_substitution_at_both_provider_stages() {
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let selected = profile(&["read"]);
+        let mappings = subject_mappings(&selected);
+        let mut changed = subject_configuration(&selected);
+        changed.snapshot.generation += 1;
+        let changed_mappings = EnterpriseSubjectMappingTable::from_trusted_configuration(
+            &selected, changed, vec![subject_mapping()], now(),
+        ).unwrap();
+        let credentials = CredentialStoreFixture::new(&cx).await;
+        let (idp, _) = protected_exchange_provider(
+            &cx, &credentials, &selected, changed_mappings.snapshot(),
+            EnterpriseCredentialRole::Idp, "different-snapshot-idp",
+        ).await;
+        let (resource_as, _) = protected_exchange_provider(
+            &cx, &credentials, &selected, changed_mappings.snapshot(),
+            EnterpriseCredentialRole::ResourceAuthorizationServer, "different-snapshot-resource",
+        ).await;
+        let (identity, _origin) =
+            protected_identity_for_exchange(&cx, &selected, mappings.snapshot()).await;
+        let replay = ExchangeReplayFixture::new(&cx);
+        let reserved = replay.reserve(
+            &cx, &selected, identity, now() + Duration::from_secs(1),
+        ).await.unwrap();
+        let (_, jag_keys) = keys();
+        let poster = ScriptedExchangePoster::new(vec![]);
+        let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
+        assert_eq!(
+            driver.exchange_identity_for_id_jag_with_provider(
+                &cx, reserved, &idp, changed_mappings.snapshot(), &jag_keys,
+                TenantExpectation::SingleTenant, ResourceTenantExpectation::SingleTenant,
+                now() + Duration::from_secs(1),
+            ).await.err(),
+            Some(EnterpriseExchangeError::CodeFlowRejected(
+                OidcCodeFlowError::PersistentCustodyUnavailable,
+            )),
+        );
+        let (exchanged, replay, _origin) =
+            protected_exchanged_for_test(&cx, &selected, mappings.snapshot()).await;
+        assert_eq!(
+            driver.exchange_id_jag_for_access_token_with_provider(
+                &cx, exchanged, &changed_mappings, changed_mappings.snapshot(), &resource_as,
+                now() + Duration::from_secs(2),
+            ).await.err(),
+            Some(EnterpriseExchangeError::CodeFlowRejected(
+                OidcCodeFlowError::PersistentCustodyUnavailable,
+            )),
+        );
+        assert_eq!(credentials.read_count(), 0);
+        assert_eq!(replay.reserved_aliases(), 2);
+        assert!(poster.take_recorded().is_empty());
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+    });
+}
+
+#[test]
+fn enterprise_protected_origin_pins_the_idp_credential_record_and_generation() {
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let selected = profile(&["read"]);
+        let mappings = subject_mappings(&selected);
+        let (_, jag_keys) = keys();
+        for rotate in [false, true] {
+            let (identity, origin) =
+                protected_identity_for_exchange(&cx, &selected, mappings.snapshot()).await;
+            let original_revision = identity
+                .authorization_code_evidence().unwrap().idp_credential_revision();
+            let replacement = CredentialStoreFixture::new(&cx).await;
+            let (other, _) = protected_exchange_provider(
+                &cx, &replacement, &selected, mappings.snapshot(),
+                EnterpriseCredentialRole::Idp, "other-idp-secret",
+            ).await;
+            if rotate {
+                let binding = EnterpriseCredentialBinding::new(
+                    selected.clone(), mappings.snapshot().clone(), EnterpriseCredentialRole::Idp,
+                ).unwrap();
+                let record = binding.encode_record(
+                    EnterpriseClientSecret::try_new("rotated-idp-secret").unwrap(), 2,
+                ).unwrap();
+                let next = origin.credentials.store().replace(
+                    &cx, &original_revision, record,
+                    cx.now().saturating_add_nanos(5_000_000_000),
+                ).await.unwrap();
+                origin.idp.rotate(
+                    &original_revision, next, 2, Instant::now() + Duration::from_secs(60),
+                ).unwrap();
+            }
+            let replay = ExchangeReplayFixture::new(&cx);
+            let reserved = replay.reserve(
+                &cx, &selected, identity, now() + Duration::from_secs(1),
+            ).await.unwrap();
+            let poster = ScriptedExchangePoster::new(vec![]);
+            let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
+            let candidate = if rotate { &origin.idp } else { &other };
+            assert_eq!(
+                driver.exchange_identity_for_id_jag_with_provider(
+                    &cx, reserved, candidate, mappings.snapshot(), &jag_keys,
+                    TenantExpectation::SingleTenant, ResourceTenantExpectation::SingleTenant,
+                    now() + Duration::from_secs(1),
+                ).await.err(),
+                Some(EnterpriseExchangeError::CredentialRejected(
+                    EnterpriseCredentialError::BindingMismatch,
+                )),
+            );
+            assert_eq!(origin.credentials.read_count(), 1);
+            assert_eq!(replacement.read_count(), 0);
+            assert_eq!(replay.reserved_aliases(), 2);
+            assert!(poster.take_recorded().is_empty());
+            assert!(!driver.inner.busy.load(Ordering::Acquire));
+        }
+    });
+}
+
+#[test]
+fn enterprise_protected_origin_quarantine_stops_later_provider_reads() {
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let selected = profile(&["read"]);
+        let mappings = subject_mappings(&selected);
+        let (_, jag_keys) = keys();
+        let (identity, origin) =
+            protected_identity_for_exchange(&cx, &selected, mappings.snapshot()).await;
+        let replay = ExchangeReplayFixture::new(&cx);
+        let reserved = replay.reserve(
+            &cx, &selected, identity, now() + Duration::from_secs(1),
+        ).await.unwrap();
+        origin.quarantine(&cx).await;
+        let poster = ScriptedExchangePoster::new(vec![]);
+        let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
+        assert_eq!(
+            driver.exchange_identity_for_id_jag_with_provider(
+                &cx, reserved, &origin.idp, mappings.snapshot(), &jag_keys,
+                TenantExpectation::SingleTenant, ResourceTenantExpectation::SingleTenant,
+                now() + Duration::from_secs(1),
+            ).await.err(),
+            Some(EnterpriseExchangeError::ReservationRejected),
+        );
+        assert_eq!(origin.credentials.read_count(), 1);
+        assert_eq!(replay.reserved_aliases(), 2);
+        assert!(poster.take_recorded().is_empty());
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+
+        let (exchanged, replay, origin) =
+            protected_exchanged_for_test(&cx, &selected, mappings.snapshot()).await;
+        let credentials = CredentialStoreFixture::new(&cx).await;
+        let (resource_as, _) = protected_exchange_provider(
+            &cx, &credentials, &selected, mappings.snapshot(),
+            EnterpriseCredentialRole::ResourceAuthorizationServer, "unread-resource-secret",
+        ).await;
+        origin.quarantine(&cx).await;
+        assert_eq!(
+            driver.exchange_id_jag_for_access_token_with_provider(
+                &cx, exchanged, &mappings, mappings.snapshot(), &resource_as,
+                now() + Duration::from_secs(2),
+            ).await.err(),
+            Some(EnterpriseExchangeError::ReservationRejected),
+        );
+        assert_eq!(credentials.read_count(), 0);
+        assert_eq!(origin.credentials.read_count(), 2);
+        assert_eq!(replay.reserved_aliases(), 2);
+        assert!(poster.take_recorded().is_empty());
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+    });
+}
+
+#[test]
+fn enterprise_protected_origin_quarantine_during_later_posts_withholds_valid_responses() {
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let selected = profile(&["read"]);
+        let mappings = subject_mappings(&selected);
+        let (_, jag_keys) = keys();
+        let (identity, origin) =
+            protected_identity_for_exchange(&cx, &selected, mappings.snapshot()).await;
+        let origin = Arc::new(origin);
+        let replay = ExchangeReplayFixture::new(&cx);
+        let reserved = replay.reserve(
+            &cx, &selected, identity, now() + Duration::from_secs(1),
+        ).await.unwrap();
+        let fetcher = test_fetcher();
+        let mut poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+            "idp.example", fetcher.root_identity(), serde_json::to_vec(&jag_body()).unwrap(),
+        ))]);
+        Arc::get_mut(&mut poster).unwrap().origin_quarantine_before_reply = Some(Arc::clone(&origin));
+        let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
+        assert_eq!(
+            driver.exchange_identity_for_id_jag_with_provider(
+                &cx, reserved, &origin.idp, mappings.snapshot(), &jag_keys,
+                TenantExpectation::SingleTenant, ResourceTenantExpectation::SingleTenant,
+                now() + Duration::from_secs(1),
+            ).await.err(),
+            Some(EnterpriseExchangeError::ReservationRejected),
+        );
+        assert_eq!(poster.take_recorded().len(), 1);
+        assert_eq!(origin.credentials.read_count(), 2);
+        assert_eq!(replay.reserved_aliases(), 2);
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+
+        let (exchanged, replay, origin) =
+            protected_exchanged_for_test(&cx, &selected, mappings.snapshot()).await;
+        let origin = Arc::new(origin);
+        let credentials = CredentialStoreFixture::new(&cx).await;
+        let (resource_as, _) = protected_exchange_provider(
+            &cx, &credentials, &selected, mappings.snapshot(),
+            EnterpriseCredentialRole::ResourceAuthorizationServer, "resource-response-secret",
+        ).await;
+        let mut poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+            "as.example", fetcher.root_identity(), serde_json::to_vec(&access_body()).unwrap(),
+        ))]);
+        Arc::get_mut(&mut poster).unwrap().origin_quarantine_before_reply = Some(Arc::clone(&origin));
+        let (driver, _) = driver_with_poster(selected, Arc::clone(&poster));
+        assert_eq!(
+            driver.exchange_id_jag_for_access_token_with_provider(
+                &cx, exchanged, &mappings, mappings.snapshot(), &resource_as,
+                now() + Duration::from_secs(2),
+            ).await.err(),
+            Some(EnterpriseExchangeError::ReservationRejected),
+        );
+        assert_eq!(poster.take_recorded().len(), 1);
+        assert_eq!(credentials.read_count(), 1);
+        assert_eq!(replay.reserved_aliases(), 2);
+        assert!(!driver.inner.busy.load(Ordering::Acquire));
+    });
+}
+
+#[test]
+fn enterprise_protected_origin_store_fences_follow_bearer_and_policy_credential_clones() {
+    use super::super::http::EnterpriseHttpPolicy;
+    use crate::http_executor::{ModernHttpExecutor, ModernHttpExecutorError};
+
+    run_exchange_async(async {
+        let cx = Cx::current().unwrap();
+        let selected = profile(&["read"]);
+        let resource = CanonicalHttpUrl::parse("https://mcp.example/mcp").unwrap();
+        let snapshot = subject_mappings(&selected).snapshot().clone();
+        let fresh = Instant::now() + Duration::from_secs(90);
+        let owner = EnterpriseHttpPolicy::new(selected.clone(), snapshot, fresh, fresh).unwrap();
+        for policy_bound in [false, true] {
+            for credential_store in [false, true] {
+                let (token, chain) = protected_final_token_for_http_binding(&cx, &selected).await;
+                let origin_credential_revision =
+                    token.authorization_code_evidence().unwrap().idp_credential_revision();
+                let credential = if policy_bound {
+                    token.into_http_credential(
+                        &owner, Instant::now(), now() + Duration::from_secs(2),
+                    ).unwrap()
+                } else {
+                    token.into_bound_bearer_credential(
+                        Instant::now(), now() + Duration::from_secs(2),
+                    ).unwrap()
+                };
+                let sibling = credential.clone();
+                let owned = credential.for_owner(&fastmcp_core::McpRequestCancellation::new()).unwrap();
+                let request = enterprise_raw_request(
+                    resource.as_str(), enterprise_http_request_body(json!({})), &credential,
+                );
+                let request_clone = request.clone();
+                drop(credential);
+                assert!(request.headers().iter().any(|(name, value)| {
+                    name == "Authorization" && value == "Bearer final-opaque-token"
+                }));
+                assert!(!sibling.is_revoked());
+
+                let (other_token, _other_chain) =
+                    protected_final_token_for_http_binding(&cx, &selected).await;
+                let independent = other_token.into_http_credential(
+                    &owner, Instant::now(), now() + Duration::from_secs(2),
+                ).unwrap();
+                let independent_request = enterprise_raw_request(
+                    resource.as_str(), enterprise_http_request_body(json!({})), &independent,
+                );
+
+                if credential_store {
+                    chain.origin.credentials.corrupt_next_read_receipt();
+                    assert!(chain.origin.credentials.store().read(
+                        &cx, &origin_credential_revision,
+                        cx.now().saturating_add_nanos(5_000_000_000),
+                    ).await.is_err());
+                    assert!(chain.origin.credentials.store().is_quarantined());
+                    assert!(!chain.origin.flow.store().is_quarantined());
+                } else {
+                    chain.origin.quarantine(&cx).await;
+                }
+                for stale in [&sibling, &owned] {
+                    assert!(stale.is_revoked());
+                    assert!(stale.authorization_for_target(&resource).is_none());
+                    assert!(!format!("{stale:?}").contains("final-opaque-token"));
+                }
+                for stale in [&request, &request_clone] {
+                    assert!(!stale.headers().iter().any(|(name, _)| name == "Authorization"));
+                    assert!(matches!(
+                        ModernHttpExecutor::new().execute(&cx, stale).await,
+                        Err(ModernHttpExecutorError::CredentialUnavailable),
+                    ));
+                }
+                assert!(sibling.clone().is_revoked());
+                assert!(!independent.is_revoked());
+                assert!(independent_request.headers().iter().any(|(name, value)| {
+                    name == "Authorization" && value == "Bearer final-opaque-token"
+                }));
+                assert_eq!(chain.replay.reserved_aliases(), 2);
+            }
+        }
     });
 }

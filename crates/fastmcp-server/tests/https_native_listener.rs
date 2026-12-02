@@ -1,9 +1,10 @@
 //! Public native HTTPS listener exercised over real, certificate-verified TLS.
 //!
-//! No proxy, injected HTTP response, disabled verifier, environment mutation or
-//! permanent trust-store change is used. The inlined identity is TEST ONLY and
-//! survives RCH's *.pem exclusion. All application calls reach the shipped
-//! Server::bind_secured_https and the ordinary authentication/dispatch path.
+//! HTTPS cases use no proxy, injected HTTP response, disabled verifier,
+//! environment mutation or permanent trust-store change. The inlined identity
+//! is TEST ONLY and survives RCH's *.pem exclusion. HTTPS application calls
+//! reach Server::bind_secured_https. The WebSocket module uses a transparent
+//! TLS front to exercise the native Upgrade authentication and MCP dispatcher.
 
 #![forbid(unsafe_code)]
 // bd-pf5n7: applied here although this target did NOT emit in the default-feature
@@ -500,6 +501,207 @@ fn https_native_authenticated_json_and_sse_preserve_principal_progress_and_paylo
     });
 }
 
+fn subscription_request() -> HttpRequest {
+    HttpRequest::new(HttpMethod::Post, "/mcp")
+        .with_header("host", "localhost")
+        .with_header("origin", ORIGIN)
+        .with_header("authorization", format!("Bearer {TOKEN}"))
+        .with_header("content-type", "application/json")
+        .with_header("accept", "text/event-stream")
+        .with_header("mcp-protocol-version", FINAL_PROTOCOL_VERSION)
+        .with_header("mcp-method", "subscriptions/listen")
+        .with_body(serde_json::to_vec(&json!({
+            "jsonrpc":"2.0", "id":947, "method":"subscriptions/listen",
+            "params": {
+                "notifications":{"toolsListChanged":true},
+                "_meta":{
+                    "io.modelcontextprotocol/protocolVersion":FINAL_PROTOCOL_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities":{},
+                },
+            },
+        })).unwrap())
+}
+
+async fn subscription_wire_prefix<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    ending: &[u8],
+) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(ending) {
+        let mut byte = [0_u8; 1];
+        reader.read_exact(&mut byte).await.unwrap();
+        bytes.push(byte[0]);
+        assert!(bytes.len() <= 8192, "bounded subscription response head");
+    }
+    bytes
+}
+
+async fn subscription_wire_chunk<R: AsyncRead + Unpin>(cx: &Cx, reader: &mut R) -> Vec<u8> {
+    asupersync::time::timeout(cx.now(), EXCHANGE_TIMEOUT, async {
+        let size = subscription_wire_prefix(reader, b"\r\n").await;
+        let size = usize::from_str_radix(
+            std::str::from_utf8(&size[..size.len() - 2]).unwrap(), 16,
+        ).unwrap();
+        assert!(size <= 8192, "bounded subscription SSE chunk");
+        let mut bytes = vec![0_u8; size + 2];
+        reader.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes[size..], b"\r\n");
+        bytes.truncate(size);
+        bytes
+    }).await.expect("subscription chunk must meet its read deadline")
+}
+
+fn subscription_wire_notification(bytes: &[u8]) -> Value {
+    let frame = std::str::from_utf8(bytes).unwrap();
+    assert!(frame.starts_with("event: message\n"));
+    assert!(frame.ends_with("\n\n"));
+    assert!(!frame.lines().any(|line| line.starts_with("id:") || line.starts_with("retry:")));
+    let data = frame.lines().filter_map(|line| line.strip_prefix("data: ")).collect::<Vec<_>>();
+    assert_eq!(data.len(), 1);
+    serde_json::from_str(data[0]).unwrap()
+}
+
+#[test]
+fn https_native_subscription_keepalives_preserve_quiet_stream_and_graceful_terminal() {
+    run(|cx| async move {
+        for enabled in [true, false] {
+            let probe = Probe::new();
+            let server = Server::new("https-subscription-keepalive", "1")
+                .protocol_policy(ProtocolPolicy::ModernOnly).unwrap()
+                .http_config(HttpServerConfig::new().subscription_keepalive_interval(
+                    enabled.then_some(Duration::from_millis(40)),
+                ))
+                .auth_provider(probe.clone()).tool(probe.clone()).build();
+            let running = Running::configured(&cx, server, policy(), EXCHANGE_TIMEOUT).await;
+            let tcp = TcpStream::connect(running.address).await.unwrap();
+            let mut peer = connector(true, vec![b"http/1.1".to_vec()])
+                .connect("localhost", tcp).await.unwrap();
+            peer.write_all(&encode(subscription_request())).await.unwrap();
+            peer.flush().await.unwrap();
+            let head = asupersync::time::timeout(
+                cx.now(), EXCHANGE_TIMEOUT, subscription_wire_prefix(&mut peer, b"\r\n\r\n"),
+            ).await.unwrap();
+            assert!(head.starts_with(b"HTTP/1.1 200"));
+            assert!(String::from_utf8(head).unwrap().to_ascii_lowercase().contains("content-type: text/event-stream"));
+            let acknowledgement = subscription_wire_notification(&subscription_wire_chunk(&cx, &mut peer).await);
+            assert_eq!(acknowledgement["method"], "notifications/subscriptions/acknowledged");
+            assert_eq!(acknowledgement["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"], 947);
+            if enabled {
+                for _ in 0..2 {
+                    assert_eq!(subscription_wire_chunk(&cx, &mut peer).await, b": keepalive\n\n");
+                }
+            } else {
+                let mut byte = [0_u8; 1];
+                assert!(asupersync::time::timeout(
+                    cx.now(), Duration::from_millis(200), peer.read(&mut byte),
+                ).await.is_err(), "disabled keepalives must leave a quiet stream open and silent");
+            }
+            assert_eq!(OperatorSnapshot::capture(&running.operator).unwrap().connections().active, 1);
+            running.owner.cancel_with(CancelKind::User, Some("HTTPS subscription terminal"));
+            let mut terminal_seen = false;
+            let mut closed = false;
+            for _ in 0..16 {
+                let bytes = subscription_wire_chunk(&cx, &mut peer).await;
+                if bytes.is_empty() {
+                    assert!(terminal_seen);
+                    closed = true;
+                    break;
+                }
+                assert!(!terminal_seen, "neither heartbeat nor data may follow the terminal");
+                if bytes == b": keepalive\n\n" {
+                    assert!(enabled);
+                    continue;
+                }
+                let terminal = subscription_wire_notification(&bytes);
+                assert_eq!(terminal["method"], "notifications/cancelled");
+                assert_eq!(terminal["params"]["requestId"], 947);
+                assert_eq!(terminal["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"], 947);
+                assert!(terminal.get("result").is_none());
+                terminal_seen = true;
+            }
+            assert!(closed);
+            drop(peer);
+            running.stop(&cx).await;
+            assert_eq!(probe.counts(), (1, 0));
+        }
+    });
+}
+
+#[test]
+fn https_native_subscription_revocation_stops_idle_keepalives_and_releases_capacity() {
+    run(|cx| async move {
+        let probe = Probe::new();
+        let server = Server::new("https-subscription-revocation", "1")
+            .protocol_policy(ProtocolPolicy::ModernOnly).unwrap()
+            .http_config(HttpServerConfig::new().subscription_keepalive_interval(
+                Some(Duration::from_millis(40)),
+            ))
+            .auth_provider(probe.clone()).tool(probe.clone()).build();
+        let running = Running::configured(&cx, server, policy(), EXCHANGE_TIMEOUT).await;
+        let tcp = TcpStream::connect(running.address).await.unwrap();
+        let mut peer = connector(true, vec![b"http/1.1".to_vec()])
+            .connect("localhost", tcp).await.unwrap();
+        peer.write_all(&encode(subscription_request())).await.unwrap();
+        peer.flush().await.unwrap();
+        let head = asupersync::time::timeout(
+            cx.now(), EXCHANGE_TIMEOUT, subscription_wire_prefix(&mut peer, b"\r\n\r\n"),
+        ).await.unwrap();
+        assert!(head.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(
+            subscription_wire_notification(&subscription_wire_chunk(&cx, &mut peer).await)["method"],
+            "notifications/subscriptions/acknowledged",
+        );
+        assert_eq!(subscription_wire_chunk(&cx, &mut peer).await, b": keepalive\n\n");
+        assert!(probe.verifier.revoke_token(TOKEN).unwrap());
+        let buffered = asupersync::time::timeout(cx.now(), EXCHANGE_TIMEOUT, async {
+            let mut buffered = Vec::new();
+            let mut bytes = [0_u8; 1024];
+            loop {
+                match peer.read(&mut bytes).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        buffered.extend_from_slice(&bytes[..count]);
+                        assert!(buffered.len() <= 8192, "revoked stream kept producing output");
+                    }
+                }
+            }
+            buffered
+        })
+        .await
+        .expect("revoked quiet stream must close without another application event");
+        // Bytes committed before revocation can already be in the socket. A
+        // revoked partial write may also leave an incomplete last comment.
+        // The per-poll guard tests separately prove that it never resumes.
+        let comment = b"D\r\n: keepalive\n\n\r\n";
+        assert!(
+            buffered.iter().enumerate().all(|(index, byte)| *byte == comment[index % comment.len()]),
+            "revoked stream delivered something other than buffered comment bytes",
+        );
+        wait_operator(&running.operator, |snapshot| snapshot.connections().active == 0).await;
+        assert!(running.owner.checkpoint().is_ok());
+        drop(peer);
+        running.stop(&cx).await;
+        assert_eq!(probe.counts(), (1, 0));
+    });
+}
+
+#[test]
+fn native_http_and_https_reject_zero_subscription_keepalive_before_binding() {
+    run(|cx| async move {
+        let make_server = || Server::new("invalid-keepalive", "1")
+            .protocol_policy(ProtocolPolicy::ModernOnly).unwrap()
+            .http_config(HttpServerConfig::new().subscription_keepalive_interval(Some(Duration::ZERO)))
+            .build();
+        let ordinary = make_server().bind_http(&cx, "127.0.0.1:0").await;
+        let secured = Box::pin(make_server().bind_secured_http(&cx, "127.0.0.1:0", policy())).await;
+        let tls = Box::pin(make_server().bind_secured_https(&cx, "127.0.0.1:0", policy(), acceptor())).await;
+        for error in [ordinary.err().unwrap(), secured.err().unwrap(), tls.err().unwrap()] {
+            assert!(error.message.contains("keepalive interval must be nonzero"));
+        }
+        assert!(cx.checkpoint().is_ok());
+    });
+}
+
 #[test]
 fn https_native_enterprise_declaration_preserves_core_dispatch_without_rpc_descriptor() {
     const ENTERPRISE: &str = "io.modelcontextprotocol/enterprise-managed-authorization";
@@ -560,6 +762,238 @@ fn https_native_enterprise_declaration_preserves_core_dispatch_without_rpc_descr
         assert_eq!(decode_wire(&refused.unwrap()).status.0, 401);
         assert_eq!(probe.effects.load(Ordering::SeqCst), 0);
     });
+}
+
+#[cfg(feature = "enterprise-auth")]
+mod enterprise_resource {
+    use super::*;
+    use base64::{
+        Engine as _,
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    };
+    use fastmcp_core::{CanonicalHttpUrl, CanonicalResourceId, CanonicalResourceIdPolicy};
+    use fastmcp_server::auth::enterprise::{
+        ENTERPRISE_AUTHORIZATION_EXTENSION_ID, EnterpriseResourceConfiguration,
+        EnterpriseResourcePolicy,
+    };
+    use fastmcp_server::providers::jwt_resource::{AcceptedAudienceId, AcceptedAudiencePolicy};
+    use fastmcp_server::providers::{JwtResourcePolicy, JwtResourceVerifier};
+    use ring::rand::SystemRandom;
+    use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    // TEST ONLY: the same public fixture used by JwtResourceVerifier's signed
+    // known-answer tests. It is not related to the listener's TLS identity.
+    const SIGNING_KEY: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC3wxLvB3SX9fKLLBY8rXXENHK3d78DfxpG7Uq1q9RbtvOHs2m/iU4p0xqHeD35ZG4FGXdzhQWtfp4ydwdqd098z5JHMWyR5naVmF37sykkkNSyBKA6eRYfurtlep9GVlrjpTbqEvo6777nSL9Ozq6hUzU4fPdmk8U1yZ/prSbiDbUcH8HgrgoOHfBM0vg9bM8EVtpKJtwjc1sAfG96k2TEB5tRSCaolhkpMpXdHF6zCZukHvK1DrLVpUvYlgrPfIfucb/8Ws4WxNMOg7M36actazuged0lVpNpbRNHIg+Wss+wUsRKgXhDCAlmWivcyhoLM+Jj5dnWZpeqNE4J6cXBAgMBAAECgf9ofHL3lrWk8iPHHnpGZhrgRTI1P9FMm6jFS4d/ZQSKYax3LHyke94FyhL7lFMoywIDxEc3WBuyWpx49VUyJET+Ish50pB5JSGoTcqio2xxbiiCUD8LAG6j+/kx6ldGFzP23Koszj2Z5VgXCjY9CSgicr2AMQ47NSqdOtfCdsH1Jf4A2D8U6sLFR1FDKZVie5SiZC41/91897QyySDdxEO2bbxb4ZA47EBF+dfQyEXtXDJ34oBrncVepELv9B5hWu+Z4Uf5DK78Ww8NiU1U+bLVIL5yreK/UaHgVgEJQepTKAzTr4OMT0ZXTAZT5OfoMKmWbq6iQ5mukU8rLUg1xLECgYEA8g2q98V+XvyZQ5kFI/Skj6bxwbRw+mr0SbrWoCSP0VOV4gQ5ED7VnPwGFW8GPR3nqA4Rdx9qul7kttHQnEpbYgk4A2NTRzgqWeu0dfOS2+u+UB44SstamiZfxbNKzLHayJzPMZSZMq2fJhNs8FQtGa3ES3qRJavSOtB34meI4HECgYEAwlmY9AEthueuEaU4ZDHNeYaNwv+TO8QAixl6lj2vztTmVAAFOL7aXNWb+WCQ3SyyDkSty/Kk19e+e5s496keZLxUbyTsboP2LTu0H+45gIUkDAVp/ACXK5dOJT4Vj3jjPUuY9R3CxXvIUEDuzN2hmxTVOq7y53u71sYx5mRn4lECgYEAmNq8vp7/AKjveFqnfl89lGHOhY6XUew8vFq6soKkN4JbQlF8X5/ucaZNiTeFbw71fZD0wo8abPsD39d7r1bdgnlj3+/XZUA4rnREj7/zW+HxWtLapZDpdDMLg+OHNuCR0uIDjcHTRMeTmw3lW5csq+yp6yhJhMqOhgmjy1uqemECgYEAtNeWQYZPDLbL/FNW87R709bmVkpmgDhToRtmPCLOUpE8eXFDapf8rGF/rz6xzXxnemthpOL1jHqOHopDKgBN7cJodrtO3U8hZNmnNAcBrps0/ZKUGg+ams9BwdnRSh1cpY6Ql5THxeb2b+bbzfl1BM8P0nk0QT2bfbASgqVvHOECgYEA2D+89N+YGmI052k8Ow/QBjB/IBhO90syi3TvinbK4B2Y1wQDqt7f50lPvWzoUYFH0cq8RlroCou71gkiBxFnd7BFHVDFuyA24o7sPctQ322KMty/eSHXwQugJRRylNBXFvJXrIhfdiV+OvZ9NVXTESeVT0x5eGAI+1QTdjZCKiQ=";
+    const MODULUS: &str = "t8MS7wd0l_XyiywWPK11xDRyt3e_A38aRu1KtavUW7bzh7Npv4lOKdMah3g9-WRuBRl3c4UFrX6eMncHandPfM-SRzFskeZ2lZhd-7MpJJDUsgSgOnkWH7q7ZXqfRlZa46U26hL6Ou--50i_Ts6uoVM1OHz3ZpPFNcmf6a0m4g21HB_B4K4KDh3wTNL4PWzPBFbaSibcI3NbAHxvepNkxAebUUgmqJYZKTKV3RxeswmbpB7ytQ6y1aVL2JYKz3yH7nG__FrOFsTTDoOzN-mnLWs7oHndJVaTaW0TRyIPlrLPsFLESoF4QwgJZlor3MoaCzPiY-XZ1maXqjROCenFwQ";
+    const ISSUER: &str = "https://issuer.example/tenant";
+    const RESOURCE: &str = "https://localhost/mcp";
+    const AUDIENCE: &str = "urn:example:enterprise-api";
+
+    fn configuration(generation: u64) -> EnterpriseResourceConfiguration {
+        let endpoint = CanonicalHttpUrl::parse(RESOURCE).unwrap();
+        EnterpriseResourceConfiguration {
+            idp_issuer: "https://idp.example".to_owned(),
+            idp_token_endpoint: "https://idp.example/token".to_owned(),
+            resource_as_issuer: ISSUER.to_owned(),
+            resource_as_token_endpoint: "https://issuer.example/tenant/token".to_owned(),
+            resource: CanonicalResourceId::parse_for_endpoint(
+                RESOURCE,
+                &endpoint,
+                CanonicalResourceIdPolicy::default(),
+            )
+            .unwrap(),
+            policy_generation: generation,
+            idp_metadata_generation: generation,
+            resource_as_metadata_generation: generation,
+        }
+    }
+
+    fn documents() -> [Vec<u8>; 2] {
+        [
+            serde_json::to_vec(&json!({
+                "issuer":"https://idp.example", "token_endpoint":"https://idp.example/token",
+                "grant_types_supported":["urn:ietf:params:oauth:grant-type:token-exchange"],
+                "identity_chaining_requested_token_types_supported":["urn:ietf:params:oauth:token-type:id-jag"]
+            })).unwrap(),
+            serde_json::to_vec(&json!({
+                "issuer":ISSUER, "token_endpoint":"https://issuer.example/tenant/token",
+                "authorization_grant_profiles_supported":["urn:ietf:params:oauth:grant-profile:id-jag"],
+                "grant_types_supported":["urn:ietf:params:oauth:grant-type:jwt-bearer"]
+            })).unwrap(),
+        ]
+    }
+
+    fn verifier() -> JwtResourceVerifier {
+        let audiences = AcceptedAudiencePolicy::new(
+            ISSUER,
+            configuration(1).resource,
+            "enterprise-test-verifier",
+            "enterprise-test-deployment",
+            1,
+            [AcceptedAudienceId::new(AUDIENCE).unwrap()],
+        )
+        .unwrap();
+        let policy =
+            JwtResourcePolicy::new(ISSUER, RESOURCE, Duration::from_secs(3600), Duration::ZERO)
+                .unwrap()
+                .with_accepted_audiences(audiences)
+                .unwrap();
+        JwtResourceVerifier::new(
+            policy,
+            &serde_json::to_vec(&json!({"keys":[{
+                "kty":"RSA", "alg":"RS256", "use":"sig", "kid":"enterprise-access",
+                "n":MODULUS, "e":"AQAB"
+            }]}))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn signed(typ: &str, issuer: &str, audience: &str) -> String {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let key = RsaKeyPair::from_pkcs8(&STANDARD.decode(SIGNING_KEY).unwrap()).unwrap();
+        let header = json!({"alg":"RS256", "kid":"enterprise-access", "typ":typ});
+        let claims = json!({
+            "iss":issuer, "aud":audience, "sub":SUBJECT, "client_id":"enterprise-native-client",
+            "iat":now - 10, "exp":now + 300, "jti":"enterprise-native-test-token", "scope":"tools:read"
+        });
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap()),
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+        );
+        let mut signature = vec![0_u8; 256];
+        key.sign(
+            &RSA_PKCS1_SHA256,
+            &SystemRandom::new(),
+            input.as_bytes(),
+            &mut signature,
+        )
+        .unwrap();
+        format!("Bearer {input}.{}", URL_SAFE_NO_PAD.encode(signature))
+    }
+
+    fn declared(authorization: &str, settings: Option<Value>) -> HttpRequest {
+        let request = request(false).with_header("authorization", authorization);
+        let mut body: Value = serde_json::from_slice(&request.body).unwrap();
+        if let Some(settings) = settings {
+            body["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"] =
+                json!({ENTERPRISE_AUTHORIZATION_EXTENSION_ID:settings});
+        }
+        request.with_body(serde_json::to_vec(&body).unwrap())
+    }
+
+    #[test]
+    fn https_native_enterprise_resource_enforces_signed_token_overlay_and_live_revocation() {
+        run(|cx| async move {
+            let documents = documents();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let mut owner = EnterpriseResourcePolicy::new(
+                configuration(1),
+                &documents[0],
+                &documents[1],
+                deadline,
+                deadline,
+            )
+            .unwrap();
+            let provider = owner.provider(verifier()).unwrap();
+            let probe = Probe::new();
+            let server = Server::new("enterprise-resource", "1")
+                .protocol_policy(ProtocolPolicy::ModernOnly)
+                .unwrap()
+                .auth_provider(provider)
+                .tool(probe.clone())
+                .build();
+            let running = Running::configured(&cx, server, policy(), Duration::from_secs(10)).await;
+            let token = signed("at+jwt", ISSUER, AUDIENCE);
+            let accepted = exchange(&cx, running.address, declared(&token, Some(json!({}))))
+                .await
+                .unwrap();
+            success(&decode_wire(&accepted), false);
+            assert_eq!(probe.effects.load(Ordering::SeqCst), 1);
+            for rejected in [
+                declared(&token, None),
+                declared(&token, Some(Value::Null)),
+                declared(&token, Some(json!({"enabled":true}))),
+                declared(
+                    &signed("oauth-id-jag+jwt", ISSUER, AUDIENCE),
+                    Some(json!({})),
+                ),
+                declared(&signed("JWT", ISSUER, AUDIENCE), Some(json!({}))),
+                declared(
+                    &signed("at+jwt", "https://idp.example", AUDIENCE),
+                    Some(json!({})),
+                ),
+                declared(
+                    &signed("at+jwt", ISSUER, "urn:example:another-api"),
+                    Some(json!({})),
+                ),
+            ] {
+                let rejected = exchange(&cx, running.address, rejected).await.unwrap();
+                assert_eq!(decode_wire(&rejected).status.0, 401);
+                assert_eq!(probe.effects.load(Ordering::SeqCst), 1);
+            }
+            let duplicate = declared(&token, Some(json!({})));
+            let body = String::from_utf8(duplicate.body.clone()).unwrap().replace(
+                "\"extensions\":{",
+                &format!("\"extensions\":{{\"{ENTERPRISE_AUTHORIZATION_EXTENSION_ID}\":{{}},"),
+            );
+            let rejected = exchange(&cx, running.address, duplicate.with_body(body.into_bytes()))
+                .await
+                .unwrap();
+            assert_eq!(decode_wire(&rejected).status.0, 400);
+            assert_eq!(probe.effects.load(Ordering::SeqCst), 1);
+
+            // A bad administrative refresh leaves the old policy operational.
+            assert!(
+                owner
+                    .replace(
+                        configuration(1),
+                        &documents[0],
+                        &documents[1],
+                        deadline,
+                        deadline
+                    )
+                    .is_err()
+            );
+            let recovered = exchange(&cx, running.address, declared(&token, Some(json!({}))))
+                .await
+                .unwrap();
+            success(&decode_wire(&recovered), false);
+            assert_eq!(probe.effects.load(Ordering::SeqCst), 2);
+            owner.revoke();
+            let revoked = exchange(&cx, running.address, declared(&token, Some(json!({}))))
+                .await
+                .unwrap();
+            assert_eq!(decode_wire(&revoked).status.0, 401);
+            assert_eq!(probe.effects.load(Ordering::SeqCst), 2);
+            owner
+                .replace(
+                    configuration(2),
+                    &documents[0],
+                    &documents[1],
+                    deadline,
+                    deadline,
+                )
+                .unwrap();
+            let renewed = exchange(&cx, running.address, declared(&token, Some(json!({}))))
+                .await
+                .unwrap();
+            success(&decode_wire(&renewed), false);
+            assert_eq!(probe.effects.load(Ordering::SeqCst), 3);
+            drop(owner);
+            let abandoned = exchange(&cx, running.address, declared(&token, Some(json!({}))))
+                .await
+                .unwrap();
+            assert_eq!(decode_wire(&abandoned).status.0, 401);
+            assert_eq!(probe.effects.load(Ordering::SeqCst), 3);
+            running.stop(&cx).await;
+        });
+    }
 }
 
 #[test]
@@ -2140,4 +2574,617 @@ fn https_native_metrics_are_opt_in_and_route_collisions_fail_before_binding() {
         assert_eq!(probe.counts(), (0, 0));
         running.stop(&cx).await;
     });
+}
+
+#[derive(Default)]
+struct LifespanGate {
+    entered: AtomicUsize,
+    released: std::sync::atomic::AtomicBool,
+    changed: asupersync::sync::Notify,
+}
+
+impl LifespanGate {
+    async fn enter(&self) {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_waiters();
+        self.changed
+            .wait_until(|| self.released.load(Ordering::SeqCst))
+            .await;
+    }
+
+    async fn started(&self, cx: &Cx) {
+        asupersync::time::timeout(
+            cx.now(),
+            EXCHANGE_TIMEOUT,
+            self.changed
+                .wait_until(|| self.entered.load(Ordering::SeqCst) > 0),
+        )
+        .await
+        .expect("native HTTPS must drive the configured async lifecycle hook");
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+}
+
+#[test]
+fn native_https_async_lifespan_waits_for_noncooperative_handler() {
+    use std::sync::atomic::AtomicBool;
+
+    struct HeldTool {
+        probe: Probe,
+        entered: Arc<AtomicBool>,
+        released: Arc<AtomicBool>,
+        finished: Arc<AtomicBool>,
+    }
+
+    impl ToolHandler for HeldTool {
+        fn definition(&self) -> Tool {
+            self.probe.definition()
+        }
+
+        fn call(&self, cx: &McpContext, arguments: Value) -> McpResult<Vec<Content>> {
+            self.entered.store(true, Ordering::Release);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !self.released.load(Ordering::Acquire) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "test handler release timed out"
+                );
+                // Deliberately ignore cancellation; this is synchronous work
+                // retained in the caller's blocking pool, not an async spin.
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let result = self.probe.call(cx, arguments);
+            self.finished.store(true, Ordering::Release);
+            result
+        }
+    }
+
+    struct ReleaseOnDrop(Arc<AtomicBool>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    run(|cx| async move {
+        asupersync::time::timeout(cx.now(), Duration::from_secs(15), async {
+            let probe = Probe::new();
+            let entered = Arc::new(AtomicBool::new(false));
+            let released = Arc::new(AtomicBool::new(false));
+            let finished = Arc::new(AtomicBool::new(false));
+            let _release_on_failure = ReleaseOnDrop(Arc::clone(&released));
+            let cleanup_calls = Arc::new(AtomicUsize::new(0));
+            let observed_calls = Arc::clone(&cleanup_calls);
+            let observed_finish = Arc::clone(&finished);
+            let server = Server::new("native-https-retained-handler", "1")
+                .protocol_policy(ProtocolPolicy::ModernOnly)
+                .unwrap()
+                .auth_provider(probe.clone())
+                .tool(HeldTool {
+                    probe: probe.clone(),
+                    entered: Arc::clone(&entered),
+                    released: Arc::clone(&released),
+                    finished: Arc::clone(&finished),
+                })
+                .on_shutdown_async(move |_| async move {
+                    assert!(
+                        observed_finish.load(Ordering::Acquire),
+                        "application cleanup must not run over a live handler"
+                    );
+                    observed_calls.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                })
+                .build();
+            let mut running =
+                Running::configured(&cx, server, policy(), Duration::from_secs(10)).await;
+            let address = running.address;
+            let mut peer = cx
+                .spawn(move |owned| async move { exchange(&owned, address, request(false)).await })
+                .unwrap();
+            while !entered.load(Ordering::Acquire) {
+                asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+            }
+            assert_eq!(probe.counts(), (1, 0));
+            running
+                .owner
+                .cancel_with(CancelKind::User, Some("retained HTTPS handler test"));
+            let outcome = asupersync::time::timeout(
+                cx.now(),
+                Duration::from_secs(4),
+                running.task.as_mut().unwrap().join(&cx),
+            )
+            .await
+            .expect("noncooperative work must not make listener shutdown unbounded")
+            .unwrap()
+            .unwrap();
+            running.task = None;
+            let HttpServerShutdown::Nonquiescent(mut retained) = outcome else {
+                panic!("a live blocking handler must remain caller-owned shutdown debt")
+            };
+            assert_eq!(cleanup_calls.load(Ordering::Acquire), 0);
+            assert!(!finished.load(Ordering::Acquire));
+            assert!(matches!(
+                retained.settle_for(Duration::from_millis(10)).await,
+                fastmcp_server::HttpShutdownSettlement::Pending { .. }
+            ));
+            assert_eq!(cleanup_calls.load(Ordering::Acquire), 0);
+            released.store(true, Ordering::Release);
+            retained.settle(&cx).await.unwrap();
+            assert!(finished.load(Ordering::Acquire));
+            assert_eq!(cleanup_calls.load(Ordering::Acquire), 1);
+            assert_eq!(probe.counts(), (1, 1));
+            // Cancellation may close the socket without a terminal response;
+            // the peer's result cannot stand in for actual handler settlement.
+            let _peer_result = peer.join(&cx).await.unwrap();
+            assert!(cx.checkpoint().is_ok());
+        })
+        .await
+        .expect("retained HTTPS work and cleanup must settle within the test bound");
+    });
+}
+
+#[test]
+fn https_native_async_lifespan_gates_dispatch_and_retains_cleanup() {
+    run(|cx| async move {
+        let probe = Probe::new();
+        let startup = Arc::new(LifespanGate::default());
+        let shutdown = Arc::new(LifespanGate::default());
+        let start = Arc::clone(&startup);
+        let stop = Arc::clone(&shutdown);
+        let server = Server::new("native-https-lifespan", "1")
+            .protocol_policy(ProtocolPolicy::ModernOnly)
+            .unwrap()
+            .auth_provider(probe.clone())
+            .tool(probe.clone())
+            .on_startup_async(move |_| async move {
+                start.enter().await;
+                Ok(())
+            })
+            .on_shutdown_async(move |_| async move {
+                stop.enter().await;
+                Ok(())
+            })
+            .build();
+        let mut running = Running::configured(&cx, server, policy(), Duration::from_secs(10)).await;
+        startup.started(&cx).await;
+        let address = running.address;
+        let mut request_task = cx
+            .spawn(move |peer| async move { exchange(&peer, address, request(false)).await })
+            .unwrap();
+        asupersync::runtime::yield_now().await;
+        assert!(!request_task.is_finished());
+        assert_eq!(probe.counts(), (0, 0));
+        let snapshot = OperatorSnapshot::capture(&running.operator).unwrap();
+        assert_eq!(snapshot.lifecycle(), OperatorLifecycle::Starting);
+        assert_eq!(snapshot.connections().in_use(), 0);
+
+        startup.release();
+        let response = request_task.join(&cx).await.unwrap().unwrap();
+        success(&decode_wire(&response), false);
+        assert_eq!(probe.counts(), (1, 1));
+        running
+            .owner
+            .cancel_with(CancelKind::User, Some("async HTTPS lifespan test complete"));
+        shutdown.started(&cx).await;
+        let outcome = asupersync::time::timeout(
+            cx.now(),
+            EXCHANGE_TIMEOUT,
+            running.task.as_mut().unwrap().join(&cx),
+        )
+        .await
+        .expect("listener must return retained cleanup within its observation bound")
+        .unwrap()
+        .unwrap();
+        running.task = None;
+        let HttpServerShutdown::Nonquiescent(mut retained) = outcome else {
+            panic!("pending async cleanup must remain caller-owned");
+        };
+        assert_eq!(shutdown.entered.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            retained.poll_settlement(),
+            fastmcp_server::HttpShutdownSettlement::Pending { remaining: 1 }
+        ));
+        assert!(matches!(
+            retained.settle_for(Duration::from_millis(5)).await,
+            fastmcp_server::HttpShutdownSettlement::Pending { remaining: 1 }
+        ));
+        assert_eq!(shutdown.entered.load(Ordering::SeqCst), 1);
+        shutdown.release();
+        asupersync::time::timeout(cx.now(), EXCHANGE_TIMEOUT, retained.settle(&cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(startup.entered.load(Ordering::SeqCst), 1);
+        assert_eq!(shutdown.entered.load(Ordering::SeqCst), 1);
+        assert!(cx.checkpoint().is_ok());
+    });
+}
+
+#[test]
+fn https_native_failed_async_startup_cleans_up_without_opening_admission() {
+    run(|cx| async move {
+        let probe = Probe::new();
+        let cleanup = Arc::new(LifespanGate::default());
+        let stop = Arc::clone(&cleanup);
+        let server = Server::new("native-https-failed-startup", "1")
+            .protocol_policy(ProtocolPolicy::ModernOnly)
+            .unwrap()
+            .auth_provider(probe.clone())
+            .tool(probe.clone())
+            .on_startup_async(|_| async {
+                Err(fastmcp_core::McpError::internal_error(
+                    "planted HTTPS startup failure",
+                ))
+            })
+            .on_shutdown_async(move |_| async move {
+                stop.enter().await;
+                Ok(())
+            })
+            .build();
+        let mut running = Running::configured(&cx, server, policy(), Duration::from_secs(10)).await;
+        cleanup.started(&cx).await;
+        let address = running.address;
+        let mut request_task = cx
+            .spawn(move |peer| async move { exchange(&peer, address, request(false)).await })
+            .unwrap();
+        asupersync::runtime::yield_now().await;
+        assert!(!running.task.as_ref().unwrap().is_finished());
+        assert_eq!(probe.counts(), (0, 0));
+        let snapshot = OperatorSnapshot::capture(&running.operator).unwrap();
+        assert_eq!(snapshot.lifecycle(), OperatorLifecycle::Starting);
+        assert_eq!(snapshot.connections().in_use(), 0);
+
+        cleanup.release();
+        let result = asupersync::time::timeout(
+            cx.now(),
+            EXCHANGE_TIMEOUT,
+            running.task.as_mut().unwrap().join(&cx),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        running.task = None;
+        let error = result.err().expect("failed startup must fail the listener");
+        assert!(error.message.contains("planted HTTPS startup failure"));
+        assert!(request_task.join(&cx).await.unwrap().is_err());
+        assert_eq!(cleanup.entered.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.counts(), (0, 0));
+        assert!(cx.checkpoint().is_ok());
+    });
+}
+
+#[test]
+fn https_native_async_cleanup_failure_cannot_report_quiescent_success() {
+    run(|cx| async move {
+        let probe = Probe::new();
+        let cleanup_calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&cleanup_calls);
+        let server = Server::new("native-https-failed-cleanup", "1")
+            .protocol_policy(ProtocolPolicy::ModernOnly)
+            .unwrap()
+            .auth_provider(probe.clone())
+            .tool(probe.clone())
+            .on_shutdown_async(move |_| async move {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Err(fastmcp_core::McpError::internal_error(
+                    "planted HTTPS cleanup failure",
+                ))
+            })
+            .build();
+        let mut running = Running::configured(&cx, server, policy(), Duration::from_secs(10)).await;
+        let response = exchange(&cx, running.address, request(false))
+            .await
+            .unwrap();
+        success(&decode_wire(&response), false);
+        running.owner.cancel_with(
+            CancelKind::User,
+            Some("failing HTTPS cleanup test complete"),
+        );
+        let result = asupersync::time::timeout(
+            cx.now(),
+            EXCHANGE_TIMEOUT,
+            running.task.as_mut().unwrap().join(&cx),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        running.task = None;
+        let error = match result {
+            Err(error) => error,
+            Ok(HttpServerShutdown::Nonquiescent(retained)) => {
+                asupersync::time::timeout(cx.now(), EXCHANGE_TIMEOUT, retained.settle(&cx))
+                    .await
+                    .unwrap()
+                    .expect_err("retained cleanup failure must reach the caller")
+            }
+            Ok(HttpServerShutdown::Quiescent) => {
+                panic!("failed cleanup is not successful shutdown")
+            }
+        };
+        assert!(error.message.contains("planted HTTPS cleanup failure"));
+        assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.counts(), (1, 1));
+        assert!(cx.checkpoint().is_ok());
+    });
+}
+
+#[cfg(all(feature = "proxy", feature = "websocket"))]
+mod authenticated_websocket {
+    use super::*;
+    use asupersync::net::TcpListener;
+    use fastmcp_client::{ClientBuilder, ClientProtocolPlan};
+    use fastmcp_server::WebSocketServerShutdown;
+    use fastmcp_transport::websocket::{AsyncWsClientTransport, WebSocketBearerToken};
+
+    struct NativeServer {
+        address: SocketAddr,
+        owner: Cx,
+        task: Option<TaskHandle<McpResult<WebSocketServerShutdown>>>,
+    }
+
+    impl NativeServer {
+        async fn start(cx: &Cx, probe: &Probe) -> Self {
+            let listener = Server::new("authenticated-native-wss", "1")
+                .protocol_policy(ProtocolPolicy::ModernOnly)
+                .unwrap()
+                .auth_provider(probe.clone())
+                .tool(probe.clone())
+                .build()
+                .bind_websocket(cx, "127.0.0.1:0")
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (ready, mut readiness) = asupersync::channel::oneshot::channel();
+            let task = cx
+                .spawn(move |server_cx| async move {
+                    let _ = ready.send_blocking(server_cx.clone());
+                    Box::pin(listener.serve(&server_cx)).await
+                })
+                .unwrap();
+            Self {
+                address,
+                owner: readiness.recv(cx).await.unwrap(),
+                task: Some(task),
+            }
+        }
+
+        async fn stop(mut self, cx: &Cx) {
+            self.owner
+                .cancel_with(CancelKind::User, Some("native WSS test complete"));
+            asupersync::time::timeout(cx.now(), EXCHANGE_TIMEOUT, async {
+                let shutdown = self.task.as_mut().unwrap().join(cx).await.unwrap().unwrap();
+                self.task = None;
+                if let WebSocketServerShutdown::Nonquiescent(shutdown) = shutdown {
+                    shutdown.settle(cx).await.unwrap();
+                }
+            })
+            .await
+            .expect("native WebSocket children settle within the test bound");
+            assert!(cx.checkpoint().is_ok());
+        }
+    }
+
+    impl Drop for NativeServer {
+        fn drop(&mut self) {
+            self.owner
+                .cancel_with(CancelKind::User, Some("native WSS server owner dropped"));
+        }
+    }
+
+    // The shipped WebSocket listener accepts TCP. This test front only
+    // terminates verified TLS and forwards unchanged bytes to that listener;
+    // the real server owns Upgrade authentication and every MCP response.
+    struct TlsFront {
+        address: SocketAddr,
+        owner: Cx,
+        task: Option<TaskHandle<Vec<Vec<u8>>>>,
+    }
+
+    impl TlsFront {
+        async fn start(cx: &Cx, upstream: SocketAddr, connections: usize) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let identity = acceptor();
+            let (ready, mut readiness) = asupersync::channel::oneshot::channel();
+            let task = cx
+                .spawn(move |front_cx| async move {
+                    let _ = ready.send_blocking(front_cx.clone());
+                    let mut observed = Vec::with_capacity(connections);
+                    for _ in 0..connections {
+                        let head = asupersync::time::timeout(
+                            front_cx.now(),
+                            EXCHANGE_TIMEOUT,
+                            async {
+                                let (tcp, _) = listener.accept().await.unwrap();
+                                let mut tls = identity.accept(tcp).await.unwrap();
+                                assert_eq!(
+                                    tls.alpn_protocol(),
+                                    Some(b"http/1.1".as_slice()),
+                                );
+                                let head = subscription_wire_prefix(&mut tls, b"\r\n\r\n").await;
+                                let mut plain = TcpStream::connect(upstream).await.unwrap();
+                                plain.write_all(&head).await.unwrap();
+                                plain.flush().await.unwrap();
+                                // Either peer may close without a TLS close-notify
+                                // after a rejected Upgrade or WebSocket close.
+                                let _ = Box::pin(asupersync::io::copy_bidirectional(
+                                    &mut tls,
+                                    &mut plain,
+                                ))
+                                .await;
+                                head
+                            },
+                        )
+                        .await
+                        .expect("TLS Upgrade and native MCP exchange remain bounded");
+                        observed.push(head);
+                    }
+                    observed
+                })
+                .unwrap();
+            Self {
+                address,
+                owner: readiness.recv(cx).await.unwrap(),
+                task: Some(task),
+            }
+        }
+
+        async fn finish(mut self, cx: &Cx) -> Vec<Vec<u8>> {
+            let observed = asupersync::time::timeout(
+                cx.now(),
+                EXCHANGE_TIMEOUT,
+                self.task.as_mut().unwrap().join(cx),
+            )
+            .await
+            .expect("the TLS front releases every accepted connection")
+            .unwrap();
+            self.task = None;
+            assert!(cx.checkpoint().is_ok());
+            observed
+        }
+    }
+
+    impl Drop for TlsFront {
+        fn drop(&mut self) {
+            self.owner
+                .cancel_with(CancelKind::User, Some("native WSS TLS front owner dropped"));
+        }
+    }
+
+    fn authorization_values(head: &[u8]) -> Vec<&str> {
+        std::str::from_utf8(head)
+            .unwrap()
+            .split("\r\n")
+            .skip(1)
+            .filter_map(|line| {
+                line.split_once(':')
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, value)| value.trim())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn native_wss_bearer_authenticates_mcp_and_rejects_same_peer_mismatch() {
+        run(|cx| async move {
+            let probe = Probe::new();
+            let server = NativeServer::start(&cx, &probe).await;
+            let front = TlsFront::start(&cx, server.address, 3).await;
+            let url = format!("wss://{}/mcp?fixture=authenticated-wss", front.address);
+            let trust = connector(true, vec![b"http/1.1".to_vec()]);
+
+            // The same TLS endpoint refuses both absent and altered credentials
+            // before a client can negotiate MCP or invoke application work.
+            let missing = AsyncWsClientTransport::connect_wss_with_connector(
+                &cx, &url, &trust,
+            )
+            .await;
+            assert!(missing.is_err());
+            assert_eq!(probe.counts(), (0, 0));
+
+            let wrong_token = WebSocketBearerToken::new(format!("{TOKEN}-altered")).unwrap();
+            let wrong = AsyncWsClientTransport::connect_wss_with_connector_and_bearer(
+                &cx, &url, &trust, &wrong_token,
+            )
+            .await;
+            let error = match wrong {
+                Err(error) => error,
+                Ok(_) => panic!("an altered bearer must not acquire a WebSocket transport"),
+            };
+            assert!(!error.to_string().contains(TOKEN));
+            assert!(!format!("{error:?}").contains(TOKEN));
+            assert_eq!(probe.counts(), (1, 0));
+
+            let token = WebSocketBearerToken::new(TOKEN.to_owned()).unwrap();
+            assert!(!format!("{token:?}").contains(TOKEN));
+            let transport = AsyncWsClientTransport::connect_wss_with_connector_and_bearer(
+                &cx, &url, &trust, &token,
+            )
+            .await
+            .unwrap();
+            let mut client = ClientBuilder::new()
+                .client_info("authenticated-native-wss-consumer", "1")
+                .protocol_plan(ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly))
+                .connect_websocket_with_cx(&cx, transport)
+                .await
+                .unwrap();
+            let arguments = json!({"echo": "WSS: 世界 + %2F"});
+            let result = client.call_tool(&cx, TOOL, arguments.clone()).await.unwrap();
+            let result: Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
+            let payload: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(payload, json!({"subject": SUBJECT, "arguments": arguments}));
+            assert_eq!(
+                probe.counts(),
+                (2, 1),
+                "one accepted Upgrade retains its principal through MCP negotiation and dispatch",
+            );
+            client.close(&cx).await.unwrap();
+            drop(client);
+
+            let observed = front.finish(&cx).await;
+            assert_eq!(observed.len(), 3, "no refused Upgrade is retried");
+            for head in &observed {
+                assert!(head.starts_with(b"GET /mcp?fixture=authenticated-wss HTTP/1.1\r\n"));
+            }
+            assert!(authorization_values(&observed[0]).is_empty());
+            assert_eq!(
+                authorization_values(&observed[1]),
+                vec![format!("Bearer {TOKEN}-altered")],
+            );
+            assert_eq!(
+                authorization_values(&observed[2]),
+                vec![format!("Bearer {TOKEN}")],
+            );
+            server.stop(&cx).await;
+            assert!(cx.checkpoint().is_ok());
+        });
+    }
+
+    #[test]
+    fn native_wss_bearer_keeps_default_certificate_verification() {
+        run(|cx| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let identity = acceptor();
+            let mut peer = cx
+                .spawn(move |peer_cx| async move {
+                    asupersync::time::timeout(peer_cx.now(), EXCHANGE_TIMEOUT, async {
+                        let (tcp, _) = listener.accept().await.unwrap();
+                        assert!(
+                            identity.accept(tcp).await.is_err(),
+                            "the default client must reject this private test CA",
+                        );
+                    })
+                    .await
+                    .expect("the rejected TLS handshake releases its peer");
+                })
+                .unwrap();
+            let token = WebSocketBearerToken::new(TOKEN.to_owned()).unwrap();
+            let connected = asupersync::time::timeout(
+                cx.now(),
+                EXCHANGE_TIMEOUT,
+                AsyncWsClientTransport::connect_wss_with_bearer(
+                    &cx,
+                    &format!("wss://{address}/mcp"),
+                    &token,
+                ),
+            )
+            .await
+            .expect("default trust rejection settles within the caller's test bound");
+            let error = match connected {
+                Err(error) => error,
+                Ok(_) => panic!("bearer authentication cannot bypass TLS verification"),
+            };
+            assert!(!error.to_string().contains(TOKEN));
+            assert!(!format!("{error:?}").contains(TOKEN));
+            peer.join(&cx).await.unwrap();
+            assert!(cx.checkpoint().is_ok());
+        });
+    }
 }

@@ -1,7 +1,7 @@
-//! Modern, caller-driven request execution over a bounded memory connection.
+//! Modern, caller-driven request execution over owned memory or native stdio.
 //!
-//! This is in-process integration infrastructure. It owns no runtime, reader
-//! thread, background pump or network connector. Callers may start several
+//! Endpoints are supplied by the application. The client owns no runtime,
+//! reader thread, background pump or network connector. Callers may start several
 //! executions, then drive any handle; the one reader routes other owners'
 //! responses and progress without consuming their results.
 //! High-level catalog and resource reads reuse complete results under peer
@@ -16,6 +16,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use asupersync::Cx;
+use asupersync::io::{AsyncRead, AsyncWrite};
 use fastmcp_core::{McpError, McpErrorCode, McpRequestCancellation, McpResult};
 use fastmcp_protocol::extensions::{
     ClientExtensionDiscovery, ExtensionDescriptorRegistry, ExtensionSettingsCompatibilityResolver,
@@ -26,17 +27,14 @@ use fastmcp_protocol::{
     FinalRequestMeta, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, RequestId,
     ServerCapabilities, ServerDiscoverResult,
 };
-use fastmcp_transport::memory::asynchronous::MemorySendPermit;
-use fastmcp_transport::memory::{MemoryRecvHalf, MemorySendHalf, MemoryTransport};
-use fastmcp_transport::{
-    ReceivedTransportFrame, Transport, TransportError, TransportRecvHalf, TransportSendHalf,
-};
+use fastmcp_transport::memory::MemoryTransport;
+use fastmcp_transport::{ReceivedTransportFrame, Transport, TransportError};
 use serde_json::Value;
 
 use crate::cache::{FinalCachePageLookup, final_cache_hints};
 use crate::execution::{
-    CancellationRequested, FinalCacheTtlDiagnostic, RequestExecution, RequestExecutor,
-    decode_core_result_with_cache_ttl_from_source,
+    CancellationRequested, ExternalExecutionPolicy, FinalCacheTtlDiagnostic, RequestExecution,
+    RequestExecutor, decode_core_result_with_cache_ttl_from_source,
 };
 use crate::session::{ClientExtensionResultAdmission, ClientExtensionRuntime, ClientSession};
 use crate::{
@@ -48,14 +46,51 @@ use crate::{
 mod apps;
 mod catalog;
 mod interaction;
+mod io;
 mod subscriptions;
+
+use io::{ClientReceiver, ClientSendPermit, ClientSender};
 
 #[cfg(feature = "apps")]
 pub use apps::McpAppsMemoryClientWirePolicy;
 pub use subscriptions::{MemorySubscriptionEvent, MemorySubscriptionExecution};
 
+/// Caller-owned asynchronous NDJSON client, without process spawning.
+///
+/// Configure it with [`AsyncStdioClient::builder`] and connect using
+/// [`AsyncStdioClientBuilder::connect_stdio_io`]. The same modern dispatcher
+/// backs memory and native I/O, so typed core results, independent executions,
+/// catalog caches, subscriptions, MRTR, and enabled Tasks share their existing
+/// admission and resource bounds. The supplied handles must implement genuine
+/// nonblocking `asupersync` I/O. No runtime, worker, or reader task is created.
+///
+/// The transport retains incomplete incoming frames across dropped receive
+/// futures. Dropping a send before its first accepted byte preserves siblings;
+/// abandoning a partial frame closes the connection and releases all owners.
+/// Response clocks start only after the complete outgoing frame is flushed.
+pub type AsyncStdioClient = MemoryClient;
+/// Configuration shared by native stdio and bounded memory clients.
+pub type AsyncStdioClientBuilder = MemoryClientBuilder;
+/// An independently owned native stdio core execution.
+pub type AsyncStdioRequestExecution = MemoryRequestExecution;
+/// A native stdio request's admitted notification or typed result.
+pub type AsyncStdioRequestEvent = MemoryRequestEvent;
+/// An independently owned native stdio extension execution.
+pub type AsyncStdioExtensionExecution = MemoryExtensionExecution;
+/// A native stdio extension's admitted notification or exact result.
+pub type AsyncStdioExtensionEvent = MemoryExtensionEvent;
+/// An independently owned native stdio subscription.
+pub type AsyncStdioSubscriptionExecution = MemorySubscriptionExecution;
+/// An acknowledged native stdio subscription event or terminal result.
+pub type AsyncStdioSubscriptionEvent = MemorySubscriptionEvent;
+
 #[cfg(feature = "tasks")]
 mod tasks;
+#[cfg(feature = "tasks")]
+pub use tasks::{
+    FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
+    FinalTaskSubmissionState,
+};
 
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(20);
 const SEND_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -272,6 +307,43 @@ impl MemoryClientBuilder {
     ) -> McpResult<MemoryClient> {
         MemoryClient::connect_configured(cx, cancellation, transport, self).await
     }
+
+    /// Connects an exact modern peer over caller-owned asynchronous byte I/O.
+    ///
+    /// The reader and writer can be native pipes, socket halves, or other
+    /// nonblocking `asupersync` adapters. They become the client's sole owned
+    /// endpoint; no process is spawned and no runtime is selected implicitly.
+    /// Discovery failure drops both handles. Enabled extensions, MRTR handlers,
+    /// subscriptions and Tasks use the same policies configured on this builder.
+    pub async fn connect_stdio_io<R, W>(
+        self,
+        cx: &Cx,
+        reader: R,
+        writer: W,
+    ) -> McpResult<AsyncStdioClient>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        self.connect_stdio_io_with_cancellation(cx, &McpRequestCancellation::new(), reader, writer)
+            .await
+    }
+
+    /// Connects native byte I/O with explicit discovery cancellation.
+    pub async fn connect_stdio_io_with_cancellation<R, W>(
+        self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        reader: R,
+        writer: W,
+    ) -> McpResult<AsyncStdioClient>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let (receiver, sender) = io::stdio_halves(reader, writer);
+        MemoryClient::connect_halves(cx, cancellation, receiver, sender, self).await
+    }
 }
 
 /// A modern-only asynchronous client for an existing bounded memory endpoint.
@@ -290,13 +362,14 @@ impl MemoryClientBuilder {
 /// admission state without sending, receiving, or servicing queued controls.
 /// A closed client continues to report its terminal executor state.
 pub struct MemoryClient {
-    receiver: MemoryRecvHalf,
-    sender: MemorySendHalf,
+    receiver: ClientReceiver,
+    sender: ClientSender,
     executor: MemoryExecutor,
-    owner: Arc<()>,
+    pub(super) owner: Arc<()>,
     session: ClientSession,
     next_id: i64,
     timeout_policy: RequestTimeoutPolicy,
+    log_level: Option<crate::LoggingLevel>,
     reverse_request_handlers: ReverseRequestHandlers,
     subscriptions: subscriptions::MemorySubscriptionRegistry,
     cache_diagnostics: VecDeque<FinalCacheTtlDiagnostic>,
@@ -323,7 +396,21 @@ impl fastmcp_core::OperatorSnapshotSource<fastmcp_core::OperatorExecutorCapacity
 }
 
 impl MemoryClient {
-    /// Binds an explicitly evaluated outbound policy to this owned memory
+    /// Sets the default severity floor advertised on subsequent modern requests.
+    /// An explicit request-level floor takes precedence. This is local policy
+    /// and does not send a `logging/setLevel` RPC.
+    pub fn set_log_level_typed(&mut self, level: crate::LoggingLevel) -> McpResult<()> {
+        self.ensure_open()?;
+        self.log_level = Some(level);
+        Ok(())
+    }
+
+    /// Removes the default log request for future operations.
+    pub fn clear_log_level(&mut self) {
+        self.log_level = None;
+    }
+
+    /// Binds an explicitly evaluated outbound policy to this owned
     /// peer. The host supplies its local peer identity; discovery and caller
     /// metadata never grant forwarding authority. Trace-bearing responses are
     /// uncacheable, including if caching is subsequently enabled by the host.
@@ -333,7 +420,11 @@ impl MemoryClient {
     ) -> McpResult<()> {
         crate::trace::validate_destination(
             decision.as_ref(),
-            fastmcp_core::TraceTransport::Memory,
+            if self.sender.is_stdio() {
+                fastmcp_core::TraceTransport::Stdio
+            } else {
+                fastmcp_core::TraceTransport::Memory
+            },
             self.session.selected_era(),
             None,
         )?;
@@ -390,10 +481,40 @@ impl MemoryClient {
             .await
     }
 
+    /// Discovers a modern peer over caller-owned asynchronous NDJSON handles.
+    /// Use the builder form to configure handlers, extensions, or Tasks.
+    pub async fn connect_stdio_io<R, W>(
+        cx: &Cx,
+        reader: R,
+        writer: W,
+        client_info: ClientInfo,
+        capabilities: ClientCapabilities,
+    ) -> McpResult<AsyncStdioClient>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::builder(client_info)
+            .capabilities(capabilities)
+            .connect_stdio_io(cx, reader, writer)
+            .await
+    }
+
     async fn connect_configured(
         cx: &Cx,
         cancellation: &McpRequestCancellation,
         transport: MemoryTransport,
+        builder: MemoryClientBuilder,
+    ) -> McpResult<Self> {
+        let (receiver, sender) = io::memory_halves(transport);
+        Self::connect_halves(cx, cancellation, receiver, sender, builder).await
+    }
+
+    async fn connect_halves(
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        receiver: ClientReceiver,
+        sender: ClientSender,
         builder: MemoryClientBuilder,
     ) -> McpResult<Self> {
         checkpoint(cx, cancellation)?;
@@ -476,7 +597,6 @@ impl MemoryClient {
         .map_err(|_| McpError::internal_error("Modern memory protocol version is unavailable"))?
         .with_client_extension_runtime(extension_runtime.clone())
         .with_mcp_apps_settings(mcp_apps_settings.clone());
-        let (receiver, sender) = transport.into_split();
         let mut client = Self {
             receiver,
             sender,
@@ -488,6 +608,7 @@ impl MemoryClient {
             session,
             next_id: 1,
             timeout_policy,
+            log_level: None,
             reverse_request_handlers,
             subscriptions: subscriptions::MemorySubscriptionRegistry::default(),
             cache_diagnostics: VecDeque::new(),
@@ -565,8 +686,10 @@ impl MemoryClient {
     }
 
     /// Starts one ordinary typed core operation. The returned handle owns an
-    /// actual committed request; a pending/dropped send owns no request ID,
-    /// response waiter, deadline or cancellation control.
+    /// actual committed request. A native send reserves bounded correlation
+    /// before writing and arms its response clocks only after a complete flush.
+    /// Dropping an unsent send releases its reservation without cancellation;
+    /// abandoning a partial native frame terminates the connection.
     pub async fn execute_core(
         &mut self,
         cx: &Cx,
@@ -594,8 +717,10 @@ impl MemoryClient {
         parameters: Value,
         timeout_policy: RequestTimeoutPolicy,
     ) -> McpResult<MemoryRequestExecution> {
-        self.execute_core_admitted(cx, cancellation, method, parameters, timeout_policy, false)
-            .await
+        self.execute_core_admitted(
+            cx, cancellation, method, parameters, timeout_policy, false, None,
+        )
+        .await
     }
 
     async fn execute_core_admitted(
@@ -606,6 +731,7 @@ impl MemoryClient {
         parameters: Value,
         timeout_policy: RequestTimeoutPolicy,
         allow_tasks: bool,
+        publication: Option<&io::PublicationObservation>,
     ) -> McpResult<MemoryRequestExecution> {
         self.ensure_open()?;
         checkpoint(cx, cancellation)?;
@@ -651,6 +777,7 @@ impl MemoryClient {
         let deadline = Instant::now() + SEND_ADMISSION_TIMEOUT;
         loop {
             self.flush_controls(cx, cancellation, deadline).await?;
+            let deferred = self.sender.is_stdio();
             let permit = reserve_capacity(
                 &mut self.sender,
                 &mut self.receiver,
@@ -661,14 +788,37 @@ impl MemoryClient {
                 deadline,
             )
             .await?;
-            let committed = self.executor.execute_external(
-                cx,
-                cancellation,
-                wire.clone(),
-                timeout_policy,
-                |message| permit.send(message),
-            )?;
-            if let Some(inner) = committed {
+            let committed = if deferred {
+                self.executor.prepare_external(
+                    cx,
+                    cancellation,
+                    wire.clone(),
+                    ExternalExecutionPolicy::Request(timeout_policy),
+                    |message| permit.send(message),
+                )?
+            } else {
+                self.executor.execute_external(
+                    cx,
+                    cancellation,
+                    wire.clone(),
+                    timeout_policy,
+                    |message| {
+                        permit.send(message)?;
+                        if let Some(publication) = publication {
+                            publication.mark_published();
+                        }
+                        Ok(())
+                    },
+                )?
+            };
+            if let Some(mut inner) = committed {
+                self.flush_staged_checked(
+                    cx, cancellation, deadline, &mut || Ok(()), publication,
+                )
+                .await?;
+                if deferred {
+                    self.executor.confirm_external_commit(&mut inner)?;
+                }
                 self.next_id = next_id;
                 return Ok(MemoryRequestExecution {
                     owner: Arc::clone(&self.owner),
@@ -812,6 +962,7 @@ impl MemoryClient {
         let deadline = Instant::now() + SEND_ADMISSION_TIMEOUT;
         loop {
             self.flush_controls(cx, cancellation, deadline).await?;
+            let deferred = self.sender.is_stdio();
             let permit = reserve_capacity(
                 &mut self.sender,
                 &mut self.receiver,
@@ -823,14 +974,30 @@ impl MemoryClient {
             )
             .await?;
             before_send()?;
-            if let Some(inner) = self.executor.execute_external_extension(
-                cx,
-                cancellation,
-                wire.clone(),
-                timeout_policy,
-                admission.clone(),
-                |message| permit.send(message),
-            )? {
+            let committed = if deferred {
+                self.executor.prepare_external(
+                    cx,
+                    cancellation,
+                    wire.clone(),
+                    ExternalExecutionPolicy::Extension(timeout_policy, admission.clone()),
+                    |message| permit.send(message),
+                )?
+            } else {
+                self.executor.execute_external_extension(
+                    cx,
+                    cancellation,
+                    wire.clone(),
+                    timeout_policy,
+                    admission.clone(),
+                    |message| permit.send(message),
+                )?
+            };
+            if let Some(mut inner) = committed {
+                self.flush_staged_checked(cx, cancellation, deadline, &mut before_send, None)
+                    .await?;
+                if deferred {
+                    self.executor.confirm_external_commit(&mut inner)?;
+                }
                 self.next_id = next_id;
                 return Ok(MemoryExtensionExecution {
                     owner: Arc::clone(&self.owner),
@@ -889,6 +1056,7 @@ impl MemoryClient {
                 wire.clone(),
                 |message| permit.send(message),
             )? {
+                self.flush_staged(cx, cancellation, deadline).await?;
                 return Ok(());
             }
         }
@@ -1125,6 +1293,25 @@ impl MemoryClient {
         self.cached_core_request(cx, cancellation, "tools/list", parameters, true)
             .await
             .map(|(result, _)| result)
+    }
+
+    /// Completes a prompt argument or resource-template variable in MCP 2026-07-28.
+    /// The caller owns cancellation, and the result retains its original wire metadata.
+    pub async fn complete(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        params: crate::CompletionParams,
+    ) -> McpResult<CoreResult> {
+        let parameters = serde_json::to_value(params)
+            .map_err(|_| McpError::invalid_params("Invalid Memory completion parameters"))?;
+        self.request_core(
+            cx,
+            cancellation,
+            fastmcp_protocol::methods::COMPLETION_COMPLETE,
+            parameters,
+        )
+        .await
     }
 
     /// Calls a tool, following input-required results through installed handlers.
@@ -1453,25 +1640,23 @@ impl MemoryClient {
             additional_metadata: BTreeMap::new(),
         })
         .map_err(|_| McpError::invalid_params("Memory client metadata is invalid"))?;
+        let generated = metadata
+            .as_object_mut()
+            .expect("typed metadata is an object");
         if let Some(existing) = object.remove("_meta") {
             let existing = existing.as_object().ok_or_else(|| {
                 McpError::invalid_params("Memory request metadata must be an object")
             })?;
-            let generated = metadata
-                .as_object_mut()
-                .expect("typed metadata is an object");
             for (key, value) in existing {
                 generated
                     .entry(key.clone())
                     .or_insert_with(|| value.clone());
             }
         }
-        crate::trace::apply_metadata(
-            metadata
-                .as_object_mut()
-                .expect("typed metadata is an object"),
-            self.session.outbound_trace_context.as_ref(),
-        );
+        if !generated.contains_key(crate::FINAL_LOG_LEVEL_META_KEY) {
+            crate::insert_final_request_log_level(generated, self.log_level)?;
+        }
+        crate::trace::apply_metadata(generated, self.session.outbound_trace_context.as_ref());
         object.insert("_meta".to_owned(), metadata);
         Ok(parameters)
     }
@@ -1483,6 +1668,19 @@ impl MemoryClient {
         deadline: Instant,
     ) -> McpResult<()> {
         while self.executor.has_external_controls(cx)? {
+            if self.sender.is_stdio() {
+                self.sender
+                    .flush_control(
+                        &mut self.receiver,
+                        &self.executor,
+                        &mut self.subscriptions,
+                        cx,
+                        cancellation,
+                        deadline,
+                    )
+                    .await?;
+                continue;
+            }
             let permit = reserve_capacity(
                 &mut self.sender,
                 &mut self.receiver,
@@ -1507,12 +1705,61 @@ impl MemoryClient {
         Ok(())
     }
 
+    async fn flush_staged(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+    ) -> McpResult<()> {
+        self.flush_staged_checked(cx, cancellation, deadline, &mut || Ok(()), None)
+            .await
+    }
+
+    async fn flush_staged_checked<F>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        before_send: &mut F,
+        publication: Option<&io::PublicationObservation>,
+    ) -> McpResult<()>
+    where
+        F: FnMut() -> McpResult<()>,
+    {
+        self.sender
+            .flush_staged(
+                &mut self.receiver,
+                &self.executor,
+                &mut self.subscriptions,
+                cx,
+                cancellation,
+                deadline,
+                before_send,
+                publication,
+            )
+            .await
+    }
+
     async fn drive_once(
         &mut self,
         cx: &Cx,
         cancellation: &McpRequestCancellation,
     ) -> McpResult<()> {
         if self.executor.has_external_controls(cx)? {
+            if self.sender.is_stdio() {
+                return self
+                    .sender
+                    .drive_control_turn(
+                        &mut self.receiver,
+                        &self.executor,
+                        &mut self.subscriptions,
+                        cx,
+                        cancellation,
+                        Instant::now() + SEND_ADMISSION_TIMEOUT,
+                    )
+                    .await
+                    .map(|_| ());
+            }
             let mut sending = pin!(self.sender.reserve_send_async(cx));
             let mut receiving = pin!(self.receiver.recv_with_source_async(cx));
             let mut progress = pin!(poll_fn(|task| {
@@ -1633,14 +1880,14 @@ fn admit_frame(
 /// Capacity waits keep ingress live, including when both capacity-one queues
 /// are full and the peer must finish sending before it can consume our write.
 async fn reserve_capacity<'a>(
-    sender: &'a mut MemorySendHalf,
-    receiver: &mut MemoryRecvHalf,
+    sender: &'a mut ClientSender,
+    receiver: &mut ClientReceiver,
     executor: &MemoryExecutor,
     subscriptions: &mut subscriptions::MemorySubscriptionRegistry,
     cx: &'a Cx,
     cancellation: &McpRequestCancellation,
     deadline: Instant,
-) -> McpResult<MemorySendPermit<'a>> {
+) -> McpResult<ClientSendPermit<'a>> {
     let mut sending = pin!(sender.reserve_send_async(cx));
     loop {
         let maintenance = executor.poll_timeouts_at(cx, Instant::now());
@@ -1755,6 +2002,9 @@ fn response_result(response: JsonRpcResponse) -> McpResult<Value> {
 mod extension_tests;
 
 #[cfg(test)]
+mod native_stdio_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use asupersync::runtime::RuntimeBuilder;
@@ -1838,6 +2088,67 @@ mod tests {
         (client, peer)
     }
 
+    #[test]
+    fn typed_memory_completion_preserves_context_result_and_caller_cancellation() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected(&cx).await;
+            let wire = json!({
+                "ref": {"type": "ref/prompt", "name": "deploy", "title": "Deploy"},
+                "argument": {"name": "environment", "value": "sta"},
+                "context": {"arguments": {"region": "west"}}
+            });
+            let params: crate::CompletionParams = serde_json::from_value(wire.clone()).unwrap();
+            let cancelled = McpRequestCancellation::new();
+            cancelled.cancel();
+            assert_eq!(
+                client
+                    .complete(&cx, &cancelled, params.clone())
+                    .await
+                    .unwrap_err()
+                    .code,
+                McpErrorCode::RequestCancelled
+            );
+
+            let live = McpRequestCancellation::new();
+            let reply = serde_json::from_str(
+                r#"{"resultType":"complete","completion":{"values":["staging"]},"com.example/exact":7.30e-2}"#,
+            )
+            .unwrap();
+            peer.send_async(&cx, &response(2, reply)).await.unwrap();
+            let result = client.complete(&cx, &live, params.clone()).await.unwrap();
+            assert!(matches!(
+                &result,
+                CoreResult::Final(FinalCoreResult::Completion { .. })
+            ));
+            assert!(result.encode().unwrap().contains("7.30e-2"));
+            let mut sent = receive(&cx, &mut peer, "completion/complete", Some(2))
+                .await
+                .params
+                .unwrap();
+            let meta = sent.as_object_mut().unwrap().remove("_meta").unwrap();
+            assert_eq!(
+                meta[fastmcp_protocol::FINAL_PROTOCOL_VERSION_META_KEY],
+                MODERN_PROTOCOL_VERSION
+            );
+            assert_eq!(sent, wire);
+
+            peer.send_async(
+                &cx,
+                &response(
+                    3,
+                    json!({
+                        "resultType": "input_required",
+                        "inputRequests": {"roots": {"method": "roots/list"}},
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(client.complete(&cx, &live, params).await.is_err());
+            receive(&cx, &mut peer, "completion/complete", Some(3)).await;
+        });
+    }
+
     async fn result(
         cx: &Cx,
         client: &mut MemoryClient,
@@ -1854,6 +2165,44 @@ mod tests {
                 None => panic!("execution lost its result"),
             }
         }
+    }
+
+    #[test]
+    fn memory_log_floor_is_per_request_and_explicit_metadata_takes_precedence() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected(&cx).await;
+            let live = McpRequestCancellation::new();
+            for (id, parameters, expected) in [
+                (2, json!({}), None),
+                (3, json!({}), Some("warning")),
+                (
+                    4,
+                    json!({"_meta":{"io.modelcontextprotocol/logLevel":"debug"}}),
+                    Some("debug"),
+                ),
+                (5, json!({}), Some("warning")),
+                (6, json!({}), None),
+            ] {
+                if id == 3 {
+                    client.set_log_level_typed(crate::LoggingLevel::Warning).unwrap();
+                } else if id == 6 {
+                    client.clear_log_level();
+                }
+                let mut execution = client
+                    .execute_core(&cx, &live, "tools/list", parameters)
+                    .await
+                    .unwrap();
+                let wire = receive(&cx, &mut peer, "tools/list", Some(id)).await;
+                let parameters = wire.params.unwrap();
+                assert_eq!(
+                    parameters["_meta"].get(crate::FINAL_LOG_LEVEL_META_KEY),
+                    expected.map(|level| json!(level)).as_ref(),
+                );
+                peer.send_async(&cx, &response(id, tools())).await.unwrap();
+                result(&cx, &mut client, &mut execution).await;
+            }
+            client.close(&cx).unwrap();
+        });
     }
 
     #[test]

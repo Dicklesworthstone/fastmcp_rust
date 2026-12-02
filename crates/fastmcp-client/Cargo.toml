@@ -22,7 +22,7 @@ tasks = ["fastmcp-protocol/tasks"]
 builtin-auth-server = ["fastmcp-protocol/jose"]
 # Native enterprise metadata and purpose-bound assertion/response admission.
 # The feature does not activate an exchange or install deployment credentials.
-enterprise-auth = ["fastmcp-protocol/jose"]
+enterprise-auth = ["fastmcp-protocol/jose", "dep:base64"]
 apps = ["fastmcp-protocol/apps", "dep:html5ever"]
 # Use the operating system trust store for private-CA HTTPS deployments.
 # Without this option, the transport's bundled WebPKI roots remain in use.
@@ -42,6 +42,7 @@ log.workspace = true
 toml.workspace = true
 dirs.workspace = true
 html5ever = { version = "=0.40.1", optional = true }
+base64 = { workspace = true, optional = true }
 
 # The native client always compiles its externally signed private_key_jwt
 # adapter. Enable that adapter's protocol primitives on the same target
@@ -56,6 +57,8 @@ fastmcp-protocol = { workspace = true, features = ["jose"] }
 rustix = { workspace = true, features = ["std", "event", "fs", "process"] }
 
 [dev-dependencies]
+# Real browser-adapter receipt signatures use the public RFC 7515 test key.
+ring.workspace = true
 # The private runtime bridge exists only in test builds, never the product graph.
 fastmcp-core = { workspace = true, features = ["test-runtime"] }
 # Test-only context construction; production callers supply or inherit a Cx.

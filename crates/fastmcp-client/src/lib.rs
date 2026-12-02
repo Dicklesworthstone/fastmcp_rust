@@ -9,9 +9,10 @@
 //!
 //! MCP 2026-07-28 support is under implementation and remains unverified. The
 //! public stdio constructor starts with a modern `server/discover` probe and
-//! opens a fresh exact-2024 child only for a correlated `MethodNotFound`
-//! refusal or Unix-observable clean first-probe timeout; this source inventory
-//! is not aggregate conformance or release evidence.
+//! opens a fresh exact-2024 child for a correlated nonmodern discovery error
+//! or Unix-observable clean first-probe timeout. Recognized modern errors
+//! retain the modern selection; this source inventory is not aggregate
+//! conformance or release evidence.
 //!
 //! # Example
 //!
@@ -51,7 +52,10 @@
 mod builder;
 mod cache;
 mod execution;
+mod http_subscription;
 mod memory;
+#[cfg(all(test, unix))]
+mod stdio_mrtr_tests;
 #[cfg(unix)]
 mod stdio_restart;
 #[cfg(feature = "tasks")]
@@ -60,7 +64,8 @@ mod task_wait;
 pub use task_wait::FinalTaskStreamWatch;
 #[cfg(feature = "tasks")]
 pub use task_wait::{
-    FinalTaskDrivePolicy, FinalTaskDriver, FinalTaskWaitOutcome, FinalTaskWaitPolicy,
+    FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
+    FinalTaskDriver, FinalTaskWaitOutcome, FinalTaskWaitPolicy,
 };
 pub mod http_auth;
 #[cfg_attr(
@@ -135,12 +140,23 @@ pub use fastmcp_protocol::common_types::LoggingLevel;
 pub use fastmcp_protocol::extensions::McpAppsClientSettings;
 #[cfg(feature = "websocket-experimental")]
 pub use fastmcp_transport::websocket::AsyncWsClientTransport;
+pub use http_subscription::{
+    HttpSubscriptionRecoveryError, HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatch,
+    HttpSubscriptionWatchEvent,
+};
 #[cfg(feature = "apps")]
 pub use memory::McpAppsMemoryClientWirePolicy;
+#[cfg(feature = "tasks")]
 pub use memory::{
-    MemoryClient, MemoryClientBuilder, MemoryExtensionEvent, MemoryExtensionExecution,
-    MemoryRequestEvent, MemoryRequestExecution, MemorySubscriptionEvent,
-    MemorySubscriptionExecution,
+    FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
+    FinalTaskSubmissionState,
+};
+pub use memory::{
+    AsyncStdioClient, AsyncStdioClientBuilder, AsyncStdioExtensionEvent,
+    AsyncStdioExtensionExecution, AsyncStdioRequestEvent, AsyncStdioRequestExecution,
+    AsyncStdioSubscriptionEvent, AsyncStdioSubscriptionExecution, MemoryClient,
+    MemoryClientBuilder, MemoryExtensionEvent, MemoryExtensionExecution, MemoryRequestEvent,
+    MemoryRequestExecution, MemorySubscriptionEvent, MemorySubscriptionExecution,
 };
 #[cfg(unix)]
 pub use stdio_restart::{
@@ -287,10 +303,12 @@ use fastmcp_protocol::extensions::{
 #[cfg(feature = "websocket-experimental")]
 use fastmcp_protocol::methods::Final2026EnvelopeKind;
 use fastmcp_protocol::methods::{
-    Final2026Peer, NOTIFICATIONS_CANCELLED, NOTIFICATIONS_MESSAGE, NOTIFICATIONS_PROGRESS,
-    NOTIFICATIONS_PROMPTS_LIST_CHANGED, NOTIFICATIONS_RESOURCES_LIST_CHANGED,
-    NOTIFICATIONS_RESOURCES_UPDATED, NOTIFICATIONS_ROOTS_LIST_CHANGED,
-    NOTIFICATIONS_TOOLS_LIST_CHANGED, final_2026_07_28_method,
+    Final2026Peer, Legacy2024Direction, Legacy2024EnvelopeKind, NOTIFICATIONS_CANCELLED,
+    NOTIFICATIONS_MESSAGE, NOTIFICATIONS_PROGRESS, NOTIFICATIONS_PROMPTS_LIST_CHANGED,
+    NOTIFICATIONS_RESOURCES_LIST_CHANGED, NOTIFICATIONS_RESOURCES_UPDATED,
+    NOTIFICATIONS_ROOTS_LIST_CHANGED, NOTIFICATIONS_TOOLS_LIST_CHANGED,
+    final_2026_07_28_method, legacy_2024_11_05_method,
+    validate_legacy_2024_11_05_method_params,
 };
 use fastmcp_protocol::protocol_policy::MODERN_PROTOCOL_VERSION;
 #[cfg(feature = "tasks")]
@@ -849,7 +867,9 @@ pub struct CompletionParams {
 }
 
 impl CompletionParams {
-    fn into_legacy(self) -> McpResult<fastmcp_protocol::LegacyCompletionParams> {
+    /// Projects the lossless subset onto the exact MCP 2024-11-05 wire shape.
+    /// A prompt title or completion context cannot be represented in that era.
+    pub fn into_legacy(self) -> McpResult<fastmcp_protocol::LegacyCompletionParams> {
         if self.context.is_some() {
             return Err(McpError::invalid_params(
                 "MCP 2024-11-05 completion cannot represent completion context",
@@ -1072,6 +1092,83 @@ pub enum FinalToolCallOutcome {
 /// `input_required` result. Values remain JSON because the peer owns the
 /// individual embedded-request schemas.
 pub type MrtrInputResponses = BTreeMap<String, serde_json::Value>;
+
+/// A caller-owned response future for one admitted MRTR input batch.
+///
+/// The future may borrow the caller context and the exact input-required
+/// result for this round. Return one response for every requested key, or an
+/// empty map for a state-only continuation. Async MRTR entrypoints retain and
+/// poll this future under the original caller's cancellation and absolute
+/// deadline; they do not spawn a task or construct a runtime.
+///
+/// Use `Box::pin(async move { ... })` in a responder to await consent, model
+/// calls, or other asynchronous input sources without blocking the executor.
+pub type MrtrResponderFuture<'cx> = ReverseRequestFuture<'cx, MrtrInputResponses>;
+
+pub(crate) type SyncMrtrResponderFn = fn(&InputRequiredResult) -> McpResult<MrtrInputResponses>;
+pub(crate) type AsyncMrtrResponderFn =
+    for<'cx> fn(&'cx Cx, &'cx InputRequiredResult) -> MrtrResponderFuture<'cx>;
+
+/// One operation's responder selection. Generic variants preserve the
+/// caller's Send properties without erasing synchronous callbacks behind a
+/// non-Send trait object or imposing new bounds on existing APIs.
+pub(crate) enum OperationMrtrResponder<F = SyncMrtrResponderFn, A = AsyncMrtrResponderFn> {
+    Installed(ReverseRequestHandlers),
+    Caller(F),
+    Async(A),
+}
+
+impl<F, A> OperationMrtrResponder<F, A>
+where
+    F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+    A: for<'cx> FnMut(&'cx Cx, &'cx InputRequiredResult) -> MrtrResponderFuture<'cx>,
+{
+    pub(crate) fn has_handler(&self) -> bool {
+        !matches!(self, Self::Installed(handlers) if !handlers.has_modern_handlers())
+    }
+
+    /// Admits the entire batch before creating or polling application work.
+    /// The transport loop separately admits one continuation round and
+    /// validates the returned response map before publishing the next request.
+    pub(crate) async fn respond(
+        &mut self,
+        cx: &Cx,
+        cancellation: Option<&McpRequestCancellation>,
+        deadline: Instant,
+        driver: &mut MrtrDriver<'_>,
+        capabilities: &serde_json::Value,
+        input_required: &InputRequiredResult,
+    ) -> McpResult<MrtrInputResponses> {
+        check_mrtr_operation(cx, cancellation, deadline)?;
+        match self {
+            Self::Installed(_) => driver.admit_input_responses(
+                input_required
+                    .input_requests()
+                    .map_or(0, |requests| requests.members().len()),
+            )?,
+            Self::Caller(_) | Self::Async(_) => {
+                admit_complete_mrtr_input_batch(driver, capabilities, input_required)?;
+            }
+        }
+        wait_for_mrtr_operation(cx, cancellation, deadline, async {
+            match self {
+                Self::Installed(handlers) => {
+                    handlers
+                        .respond_to_input_required_async(
+                            cx,
+                            capabilities,
+                            input_required,
+                            || check_mrtr_operation(cx, cancellation, deadline),
+                        )
+                        .await
+                }
+                Self::Caller(respond) => respond(input_required),
+                Self::Async(respond) => respond(cx, input_required).await,
+            }
+        })
+        .await
+    }
+}
 
 fn final_create_message_params_from_embedded(
     params: FinalEmbeddedCreateMessageParams,
@@ -4360,6 +4457,8 @@ pub const MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS: usize = 64;
 /// produces its suppressed terminal response.
 #[cfg(feature = "websocket-experimental")]
 const MAX_QUEUED_WEBSOCKET_CANCELLED_RESPONSE_KEYS: usize = 64;
+#[cfg(feature = "websocket-experimental")]
+const MAX_WEBSOCKET_EXTENSION_NOTIFICATIONS: usize = 64;
 
 // A cancelled caller must not be held hostage by a peer that stops consuming
 // frames. This is deliberately a short, connection-owned commit boundary: the
@@ -4968,9 +5067,9 @@ fn validate_initialize_result(result: &InitializeResult) -> McpResult<()> {
 /// ingress was admitted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AutoStdioFallbackSignal {
-    /// The first, correlated discovery response was JSON-RPC MethodNotFound
+    /// The first, correlated discovery response was a non-modern JSON-RPC error
     /// (see [`authorizes_auto_legacy_fallback`]).
-    CorrelatedDiscoverMethodNotFound,
+    CorrelatedDiscoverNonModernError,
     /// The committed first discovery request reached a clean receive deadline.
     CleanFirstProbeTimeout { source: RequestTimeoutSource },
 }
@@ -4978,16 +5077,15 @@ pub(crate) enum AutoStdioFallbackSignal {
 /// Whether an error answering the first Auto `server/discover` authorizes the
 /// exact-2024 branch.
 ///
-/// LEG-NEG-01-A / CLT-02 (#80): only `-32601` Method not found authorizes the
-/// downgrade. An exact 2024-11-05 server does not know `server/discover` and
-/// answers it with MethodNotFound. Any other error means the method exists:
-/// `-32602` Invalid params, an application error, and the recognized modern
-/// errors (`-32020` header mismatch, `-32021` missing client capability,
-/// `-32022` unsupported protocol version) all prove a modern peer and keep the
-/// modern era. Downgrading on them would also let a misbehaving or hostile
-/// server force the legacy protocol.
+/// CLT-02 / canonical plan 0.3 and 5.10: an admitted, correlated first-probe
+/// error authorizes Auto's fresh legacy branch unless its code is recognized
+/// as modern. A legacy peer can reject pre-initialize discovery with Invalid
+/// params or an implementation-defined application code, not only Method not
+/// found. The recognized modern errors (`-32020`, `-32021`, `-32022`) keep the
+/// modern era. Raw JSON-RPC error codes remain unbounded integers here rather
+/// than being flattened through the narrower local error vocabulary.
 fn authorizes_auto_legacy_fallback(error: &JsonRpcError) -> bool {
-    error.code.as_i32() == Some(-32_601)
+    !error.is_recognized_modern_protocol_error()
 }
 
 /// Rechecks the caller-owned context at Auto's one allowed downgrade boundary.
@@ -5543,6 +5641,21 @@ pub struct WebSocketResponse {
     pub raw_result: Option<String>,
 }
 
+#[cfg(feature = "websocket-experimental")]
+struct WebSocketExtensionNotificationObserver<'a> {
+    admission: &'a session::ClientExtensionResultAdmission,
+    on_notification: &'a mut (dyn FnMut(JsonRpcRequest) -> McpResult<()> + Send),
+}
+
+#[cfg(feature = "websocket-experimental")]
+#[derive(Default)]
+#[allow(clippy::struct_field_names)]
+struct WebSocketRequestCallbacks<'a> {
+    on_progress: Option<&'a mut (dyn FnMut(FinalProgressNotificationParams) + Send)>,
+    on_log: Option<&'a mut (dyn FnMut(FinalLogMessageParams) + Send)>,
+    on_extension: Option<WebSocketExtensionNotificationObserver<'a>>,
+}
+
 /// The one request whose send or receive turn currently borrows the client.
 /// Its shared election outlives that borrow, so dropping a public future does
 /// not forget a committed request or silently reuse a partially written frame.
@@ -5550,6 +5663,7 @@ pub struct WebSocketResponse {
 struct WebSocketTransientRequest {
     request_id: RequestId,
     subscription: bool,
+    extension_admission: Option<session::ClientExtensionResultAdmission>,
     state: Arc<WebSocketTransientRequestState>,
 }
 
@@ -6184,6 +6298,38 @@ struct LiveWebSocketCatalogSubscription {
     terminal_response: Option<(JsonRpcResponse, Option<String>)>,
     lifetime: WebSocketSubscriptionLifetime,
     terminal_error: Option<McpError>,
+    /// An independently owned relay can abandon this exact listen without
+    /// borrowing the connection or disturbing another receive owner.
+    abandonment: Option<McpRequestCancellation>,
+}
+
+/// Owns one incrementally driven WebSocket catalog subscription.
+///
+/// Returned by [`WebSocketClient::open_owned_subscriptions_listener`]. Dropping
+/// this handle marks only its original listen for cancellation. An active
+/// receive observes that mark; otherwise the next connection operation sends
+/// the bounded cancellation before allocating another request or receiving.
+/// No background task or private runtime is created. The same connection can
+/// keep serving ordinary requests and unrelated listeners.
+#[cfg(feature = "websocket-experimental")]
+pub struct WebSocketCatalogSubscriptionOwner {
+    abandonment: McpRequestCancellation,
+}
+
+#[cfg(feature = "websocket-experimental")]
+impl std::fmt::Debug for WebSocketCatalogSubscriptionOwner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WebSocketCatalogSubscriptionOwner")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "websocket-experimental")]
+impl Drop for WebSocketCatalogSubscriptionOwner {
+    fn drop(&mut self) {
+        self.abandonment.cancel();
+    }
 }
 
 /// One incrementally driven official Tasks subscription on a WebSocket client.
@@ -6204,6 +6350,35 @@ struct LiveWebSocketTaskSubscription {
     /// A dropped high-level watch leaves this exact owner for the next
     /// connection operation to cancel before allocating or reading again.
     abandoned: bool,
+    /// A detached proxy owner can retire this exact listen without borrowing
+    /// the connection or cancelling an unrelated catalog listener.
+    abandonment: Option<McpRequestCancellation>,
+}
+
+/// Owns one incrementally driven official Tasks WebSocket subscription.
+///
+/// Dropping this handle marks only its original listen for cancellation. The
+/// active receive or next connection operation completes the native bounded
+/// cancellation write; no background task or separate receive owner is used.
+#[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+pub struct WebSocketTaskSubscriptionOwner {
+    abandonment: McpRequestCancellation,
+}
+
+#[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+impl std::fmt::Debug for WebSocketTaskSubscriptionOwner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WebSocketTaskSubscriptionOwner")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+impl Drop for WebSocketTaskSubscriptionOwner {
+    fn drop(&mut self) {
+        self.abandonment.cancel();
+    }
 }
 
 /// The committed listen request owns these clocks across every receive owner.
@@ -6273,6 +6448,7 @@ impl WebSocketSubscriptionLifetime {
 struct RetiredWebSocketRequest {
     key: CorrelationKey,
     subscription: bool,
+    extension_admission: Option<session::ClientExtensionResultAdmission>,
 }
 
 /// One caller-clock lifetime for discovery, a possible fresh legacy leg, and
@@ -6426,12 +6602,16 @@ where
     live_catalog_subscription: Option<LiveWebSocketCatalogSubscription>,
     #[cfg(feature = "tasks")]
     live_task_subscription: Option<LiveWebSocketTaskSubscription>,
+    #[cfg(feature = "tasks")]
+    task_owner: Arc<()>,
     next_id: u64,
     closed: bool,
     close_settled: bool,
     close_state: Arc<Mutex<WebSocketCloseState>>,
     /// Modern request-only `io.modelcontextprotocol/logLevel`.
     final_log_level: Option<LoggingLevel>,
+    /// Exact-2024 session floor admitted by a successful `logging/setLevel`.
+    legacy_log_level: Option<LoggingLevel>,
 }
 
 #[cfg(feature = "websocket-experimental")]
@@ -6732,11 +6912,14 @@ where
                 live_catalog_subscription: None,
                 #[cfg(feature = "tasks")]
                 live_task_subscription: None,
+                #[cfg(feature = "tasks")]
+                task_owner: Arc::new(()),
                 next_id: 2,
                 closed: false,
                 close_settled: false,
                 close_state: Arc::new(Mutex::new(WebSocketCloseState::default())),
                 final_log_level: None,
+                legacy_log_level: None,
             })
         })
         .await
@@ -6976,6 +7159,209 @@ where
         self.legacy_server_notifications.drain(..).collect()
     }
 
+    /// Receives one exact-2024 server notification without sending a request.
+    ///
+    /// Retained notifications are delivered first. Otherwise this drives the
+    /// sole native reader for at most 20 milliseconds of waiting for ingress,
+    /// returning `None` so a shared owner can release its connection lock.
+    /// Partial frames survive a turn timeout or a dropped receive future.
+    /// Caller cancellation stops the receive without ending subscriptions or
+    /// sending a synthetic cancellation request. Modern connections reject
+    /// this operation before reading or writing the transport.
+    ///
+    /// Configured exact-2024 reverse callbacks retain their connection owner.
+    /// Immediate reverse replies and already-owned cleanup finish under their
+    /// native bounds; the receive-turn limit never truncates a control write.
+    /// A stalled or interrupted reply makes the connection terminal. Reading
+    /// ingress requires the caller's own timer driver and time capability.
+    pub async fn poll_legacy_notification(
+        &mut self,
+        cx: &Cx,
+        cancellation: Option<&McpRequestCancellation>,
+    ) -> McpResult<Option<JsonRpcRequest>>
+    where
+        IO: Send + 'static,
+    {
+        if self.selected_protocol_era() != ProtocolEra::Legacy2024 {
+            return Err(McpError::invalid_params(
+                "Idle legacy notifications require MCP 2024-11-05",
+            ));
+        }
+        fastmcp_core::runtime::CallerContextFuture::new(cx, async {
+            if cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                || cx.is_cancel_requested()
+            {
+                return Err(McpError::request_cancelled());
+            }
+            Self::legacy_notification_caller()?;
+            let turn_deadline = cx
+                .now()
+                .saturating_add_nanos(WEBSOCKET_CANCELLED_RECV_POLL_NANOS);
+            if cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                || cx.checkpoint().is_err()
+                || cx.budget().deadline.is_some_and(|deadline| cx.now() >= deadline)
+            {
+                return Err(McpError::request_cancelled());
+            }
+            if self.closed {
+                return Err(McpError::internal_error("WebSocket client is closed"));
+            }
+            self.settle_abandoned_websocket_request().await?;
+            loop {
+                Self::legacy_notification_caller()?;
+                if cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                    || cx.checkpoint().is_err()
+                    || cx.budget().deadline.is_some_and(|deadline| cx.now() >= deadline)
+                {
+                    return Err(McpError::request_cancelled());
+                }
+                if let Err(error) = self.drain_completed_reverse_callbacks() {
+                    return Err(self.terminal_callback_error(cx, error).await);
+                }
+                if let Some(notification) = self.legacy_server_notifications.pop_front() {
+                    if notification.jsonrpc != JSONRPC_VERSION
+                        || !is_legacy_server_notification_method(&notification)
+                        || validate_legacy_2024_11_05_method_params(
+                            &notification.method,
+                            notification.params.as_ref(),
+                        )
+                        .is_err()
+                    {
+                        return Err(self
+                            .close_after_protocol_error(
+                                cx,
+                                "WebSocket exact-2024 server notification is not admitted",
+                            )
+                            .await);
+                    }
+                    return Ok(Some(notification));
+                }
+                if cx.now() >= turn_deadline {
+                    return Ok(None);
+                }
+                let receive_deadline = cx
+                    .budget()
+                    .deadline
+                    .map_or(turn_deadline, |deadline| deadline.min(turn_deadline));
+                let received = Self::wait_legacy_notification_turn(
+                    receive_deadline,
+                    self.recv_with_callback_terminal(cx, cancellation),
+                )
+                .await?;
+                let Some(received) = received else {
+                    continue;
+                };
+                let frame = match received {
+                    Ok(frame) => frame,
+                    Err(TransportError::Cancelled)
+                        if cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                            || cx.checkpoint().is_err() =>
+                    {
+                        return Err(McpError::request_cancelled());
+                    }
+                    Err(_) if self.reverse_callback_pool.terminal_error().is_some() => {
+                        return Err(self
+                            .terminal_callback_error(
+                                cx,
+                                self.reverse_callback_pool
+                                    .terminal_error()
+                                    .expect("terminal callback error was observed"),
+                            )
+                            .await);
+                    }
+                    Err(error) => return Err(self.terminal_transport_error(cx, error).await),
+                };
+                match frame.message() {
+                    JsonRpcMessage::Response(response) => {
+                        if !self.discard_retired_websocket_response(response) {
+                            return Err(self
+                                .close_after_protocol_error(
+                                    cx,
+                                    "WebSocket idle legacy receive has no owner for this response",
+                                )
+                                .await);
+                        }
+                    }
+                    JsonRpcMessage::Request(_) => {
+                        let received_at = cx.now();
+                        let reply_deadline = received_at
+                            .saturating_add_nanos(WEBSOCKET_CANCELLATION_CONTROL_SEND_TIMEOUT_NANOS);
+                        let reply_deadline = cx
+                            .budget()
+                            .deadline
+                            .map_or(reply_deadline, |deadline| deadline.min(reply_deadline));
+                        let handled = Self::wait_legacy_notification_turn(
+                            reply_deadline,
+                            self.handle_unsolicited_websocket_request(cx, &frame, received_at),
+                        )
+                        .await;
+                        let result = match handled {
+                            Ok(Some(result)) => result,
+                            Ok(None) if cx.budget().deadline.is_some_and(|deadline| cx.now() >= deadline) => {
+                                Err(McpError::request_cancelled())
+                            }
+                            Ok(None) => Err(McpError::internal_error(
+                                "WebSocket idle legacy reverse reply timed out",
+                            )),
+                            Err(error) => Err(error),
+                        };
+                        if let Err(error) = result {
+                            return Err(self.terminal_callback_error(cx, error).await);
+                        }
+                    }
+                }
+                // A peer can keep reverse requests or retired responses ready.
+                // Yield between frames so caller cancellation and time advance.
+                asupersync::runtime::yield_now().await;
+            }
+        })
+        .await
+    }
+
+    async fn wait_legacy_notification_turn<F>(
+        deadline: asupersync::types::Time,
+        future: F,
+    ) -> McpResult<Option<F::Output>>
+    where
+        F: Future,
+    {
+        use std::task::Poll;
+
+        let mut bounded = std::pin::pin!(asupersync::time::timeout_at(deadline, future));
+        std::future::poll_fn(|task_cx| {
+            // Check before polling the native receive's own cancellation timer:
+            // neither it nor this turn may borrow an ambient fallback clock.
+            let caller = match Self::legacy_notification_caller() {
+                Ok(caller) => caller,
+                Err(error) => return Poll::Ready(Err(error)),
+            };
+            if caller.now() >= deadline {
+                return Poll::Ready(Ok(None));
+            }
+            match bounded.as_mut().poll(task_cx) {
+                Poll::Ready(Ok(output)) => Poll::Ready(Ok(Some(output))),
+                Poll::Ready(Err(_)) => Poll::Ready(Ok(None)),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await
+    }
+
+    fn legacy_notification_caller() -> McpResult<Cx> {
+        let caller = Cx::current().expect("legacy notification caller is installed");
+        if !caller.capabilities().time {
+            return Err(McpError::internal_error(
+                "WebSocket idle legacy receive requires caller time capability",
+            ));
+        }
+        if caller.timer_driver().is_none() {
+            return Err(McpError::internal_error(
+                "WebSocket idle legacy receive requires caller timer driver",
+            ));
+        }
+        Ok(caller)
+    }
+
     /// Sends one admitted client request and retains the exact peer result source.
     ///
     /// The frozen negotiated era admits the method, direction, envelope, and
@@ -7009,14 +7395,18 @@ where
             .await
     }
 
-    /// Sends one modern request with caller cancellation and live progress.
+    /// Sends one selected-era request with caller cancellation and live progress.
     ///
     /// Application parameters and non-trace metadata retain their admitted
     /// values; trace fields follow this handle's explicit outbound policy. Only
     /// strictly increasing progress for this request's `progressToken` reaches
-    /// the callback, before waiting for the terminal result. Delivered progress
-    /// is not also retained in [`Self::take_final_progress_notifications`].
-    /// Unrelated notifications keep their existing connection ownership.
+    /// the callback, before waiting for the terminal result. Progress values
+    /// retain their exact decimal/exponent spelling. Delivered progress is not
+    /// also retained in [`Self::take_final_progress_notifications`] or
+    /// [`Self::take_legacy_notifications`]. Exact-2024 updates use the same
+    /// typed progress view as stdio, without adding modern wire fields. Valid
+    /// matching duplicate or decreasing updates are consumed without delivery
+    /// in either era. Unrelated notifications keep their connection ownership.
     ///
     /// Cancellation before sending starts writes nothing. Interruption before
     /// send commitment makes the connection terminal because the request may
@@ -7046,15 +7436,16 @@ where
         .await
     }
 
-    /// Sends one modern request with live progress and log callbacks.
+    /// Sends one request with live progress and log callbacks in either era.
     ///
     /// Progress follows [`Self::request_with_raw_result_and_progress`]. Log
     /// notifications are validated and consumed as they arrive, retaining
     /// their JSON data and open members without filling the connection queue.
-    /// The log callback runs only when this request's metadata selects a
-    /// `io.modelcontextprotocol/logLevel` and the message meets that floor.
+    /// Modern log callbacks use this request's `io.modelcontextprotocol/logLevel`
+    /// metadata. Exact-2024 callbacks use the last successfully acknowledged
+    /// `logging/setLevel` on this connection. The message must meet that floor.
     /// Valid unrequested or lower-severity logs are consumed without delivery.
-    /// Delivered logs are not repeated by [`Self::take_final_server_notifications`].
+    /// Delivered logs are not repeated by either era's notification queue.
     /// Catalog, resource, and subscription notifications retain their existing
     /// owners and are never passed to either callback.
     ///
@@ -7084,14 +7475,14 @@ where
         .await
     }
 
-    async fn request_with_raw_result_with_callbacks(
+    async fn request_with_raw_result_with_callbacks<'a>(
         &mut self,
         cx: &Cx,
         method: impl Into<String>,
         mut params: Option<serde_json::Value>,
         cancellation: &McpRequestCancellation,
-        on_progress: &mut (dyn FnMut(FinalProgressNotificationParams) + Send),
-        on_log: Option<&mut (dyn FnMut(FinalLogMessageParams) + Send)>,
+        on_progress: &'a mut (dyn FnMut(FinalProgressNotificationParams) + Send),
+        on_log: Option<&'a mut (dyn FnMut(FinalLogMessageParams) + Send)>,
     ) -> McpResult<WebSocketResponse>
     where
         IO: Send + 'static,
@@ -7102,10 +7493,22 @@ where
         if self.closed {
             return Err(McpError::internal_error("WebSocket client is closed"));
         }
-        if self.selected_protocol_era() != ProtocolEra::Modern2026 {
-            return Err(McpError::invalid_request(
-                "Live final WebSocket progress requires the modern protocol era",
-            ));
+        if self.selected_protocol_era() == ProtocolEra::Legacy2024
+            && let Some(metadata) = params.as_ref().and_then(|params| params.get("_meta"))
+        {
+            // Legacy catalog parameter types do not own metadata. Validate
+            // the live callback's correlation before allocating or sending,
+            // while retaining all other application metadata unchanged.
+            let metadata = metadata
+                .as_object()
+                .ok_or_else(|| McpError::invalid_params("Request metadata must be an object"))?;
+            if let Some(marker) = metadata.get("progressToken") {
+                let marker = serde_json::from_value::<ProgressMarker>(marker.clone())
+                    .map_err(|_| McpError::invalid_params("Invalid request progress token"))?;
+                if execution::progress_marker_key(&marker).is_none() {
+                    return Err(McpError::invalid_params("Invalid request progress token"));
+                }
+            }
         }
         if let Some(parameters) = params.as_mut() {
             trace::apply_parameters(parameters, self.session.outbound_trace_context.as_ref());
@@ -7118,8 +7521,11 @@ where
             JsonRpcRequest::new(method, params, id),
             Some(cancellation),
             None,
-            Some(on_progress),
-            on_log,
+            WebSocketRequestCallbacks {
+                on_progress: Some(on_progress),
+                on_log,
+                on_extension: None,
+            },
         )
         .await
     }
@@ -7152,8 +7558,7 @@ where
             request,
             cancellation,
             operation_deadline,
-            None,
-            None,
+            WebSocketRequestCallbacks::default(),
         )
         .await
     }
@@ -7164,8 +7569,7 @@ where
         mut request: JsonRpcRequest,
         cancellation: Option<&McpRequestCancellation>,
         operation_deadline: Option<Instant>,
-        mut on_progress: Option<&mut (dyn FnMut(FinalProgressNotificationParams) + Send)>,
-        mut on_log: Option<&mut (dyn FnMut(FinalLogMessageParams) + Send)>,
+        mut callbacks: WebSocketRequestCallbacks<'_>,
     ) -> McpResult<WebSocketResponse>
     where
         IO: Send + 'static,
@@ -7186,6 +7590,24 @@ where
         }
         let timeout_policy = self.request_timeout_policy;
         timeout_policy.validate()?;
+        let legacy_log_level_update = if self.selected_protocol_era() == ProtocolEra::Legacy2024
+            && request.method == "logging/setLevel"
+        {
+            match CoreRequest::decode(
+                ProtocolEra::Legacy2024,
+                &request.method,
+                request.params.as_ref(),
+            )
+            .map_err(|_| McpError::invalid_params("Invalid legacy logging/setLevel parameters"))?
+            {
+                CoreRequest::Legacy(LegacyCoreRequest::SetLogLevel(parameters)) => {
+                    Some(parameters.level)
+                }
+                _ => unreachable!("exact logging/setLevel selects its legacy request"),
+            }
+        } else {
+            None
+        };
         let log_rank = |level: LoggingLevel| match level {
             LoggingLevel::Debug => 1,
             LoggingLevel::Info => 2,
@@ -7196,13 +7618,19 @@ where
             LoggingLevel::Alert => 7,
             LoggingLevel::Emergency => 8,
         };
-        let minimum_log_rank = request
-            .params
-            .as_ref()
-            .and_then(|params| params.get("_meta"))
-            .and_then(|meta| meta.get(FINAL_LOG_LEVEL_META_KEY))
-            .and_then(|level| serde_json::from_value::<LoggingLevel>(level.clone()).ok())
-            .map(log_rank);
+        let minimum_log_rank = match self.selected_protocol_era() {
+            ProtocolEra::Modern2026 => request
+                .params
+                .as_ref()
+                .and_then(|params| params.get("_meta"))
+                .and_then(|meta| meta.get(FINAL_LOG_LEVEL_META_KEY))
+                .and_then(|level| serde_json::from_value::<LoggingLevel>(level.clone()).ok())
+                .map(log_rank),
+            ProtocolEra::Legacy2024 if legacy_log_level_update.is_none() => {
+                self.legacy_log_level.map(log_rank)
+            }
+            ProtocolEra::Legacy2024 => None,
+        };
         let expected_progress_key = request
             .params
             .as_ref()
@@ -7213,14 +7641,31 @@ where
         let id = request.id.clone().ok_or_else(|| {
             McpError::internal_error("WebSocket admitted request requires a JSON-RPC ID")
         })?;
+        let extension_key = callbacks
+            .on_extension
+            .as_ref()
+            .map(|_| id.correlation_key())
+            .transpose()
+            .map_err(|_| McpError::invalid_params("WebSocket extension request ID is invalid"))?;
         let owner =
             self.begin_websocket_request(id.clone(), request.method == "subscriptions/listen")?;
+        if let Some(observer) = callbacks.on_extension.as_ref() {
+            self.transient_request
+                .as_mut()
+                .expect("the admitted request owns its transient state")
+                .extension_admission = Some(observer.admission.clone());
+        }
         let mut send_deadline = WebSocketConnectDeadline::new(cx, timeout_policy)?;
         if let Some(deadline) = operation_deadline {
             send_deadline.absolute = send_deadline
                 .absolute
                 .min(cx.now() + deadline.saturating_duration_since(Instant::now()));
         }
+        // A dropped or interrupted session change has no admitted outcome.
+        // Suppress live logs until another exact acknowledgement restores an
+        // authoritative floor; a rejected RPC can retain the previous floor.
+        let previous_legacy_log_level =
+            legacy_log_level_update.and_then(|_| self.legacy_log_level.take());
         let sent = {
             let message = JsonRpcMessage::Request(request);
             let mut send = std::pin::pin!(WebSocketOwnedSend::new(
@@ -7275,7 +7720,17 @@ where
         let mut last_progress = None;
         let mut last_final_progress = None;
         let mut last_forwarded_progress = None;
+        let mut extension_notifications = 0usize;
+        let mut yield_before_receive = false;
         loop {
+            // A readable peer can otherwise keep this future in one poll by
+            // sending live logs, filtered notifications, or reverse calls.
+            // Yield between admitted frames so sibling cancellation and timer
+            // work can run. An already received terminal response still wins
+            // below without an intervening suspension or another owner poll.
+            if std::mem::take(&mut yield_before_receive) {
+                asupersync::runtime::yield_now().await;
+            }
             self.expire_live_websocket_subscriptions().await?;
             if cx.checkpoint().is_err()
                 || cx
@@ -7369,6 +7824,7 @@ where
                 }
                 Err(error) => return Err(self.terminal_transport_error(cx, error).await),
             };
+            yield_before_receive = true;
             let received_at = cx.now();
             if let JsonRpcMessage::Response(response) = frame.message()
                 && response
@@ -7382,6 +7838,34 @@ where
                 self.finish_websocket_request(&id);
                 let response = response.clone();
                 let raw_result = raw_result_from_admitted_response(&response, frame, "WebSocket")?;
+                if let Some(level) = legacy_log_level_update {
+                    if response.error.is_some() {
+                        self.legacy_log_level = previous_legacy_log_level;
+                    } else {
+                        let request = CoreRequest::Legacy(LegacyCoreRequest::SetLogLevel(
+                            SetLogLevelParams { level },
+                        ));
+                        let admitted = response.result.as_ref().is_some_and(|result| {
+                            matches!(
+                                decode_core_result_from_source(
+                                    &request,
+                                    result,
+                                    raw_result.as_deref(),
+                                ),
+                                Ok(CoreResult::Legacy(LegacyCoreResult::SetLogLevel(_)))
+                            )
+                        });
+                        if !admitted {
+                            return Err(self
+                                .close_after_protocol_error(
+                                    cx,
+                                    "WebSocket logging/setLevel acknowledgement is invalid",
+                                )
+                                .await);
+                        }
+                        self.legacy_log_level = Some(final_log_level(level));
+                    }
+                }
                 if let Err(error) = self.drain_completed_reverse_callbacks() {
                     return Err(self.terminal_callback_error(cx, error).await);
                 }
@@ -7393,22 +7877,105 @@ where
             self.expire_live_websocket_subscriptions_at(received_at)
                 .await?;
             let JsonRpcMessage::Response(response) = frame.message() else {
-                if on_log.is_some()
-                    && self.selected_protocol_era() == ProtocolEra::Modern2026
+                if let Some(observer) = callbacks.on_extension.as_mut()
+                    && let Some(key) = extension_key.as_ref()
+                    && let JsonRpcMessage::Request(notification) = frame.message()
+                    && observer
+                        .admission
+                        .matches_notification_candidate(notification, key)
+                {
+                    // The metadata scalar selects only a candidate. The same
+                    // frozen registry, raw JSON and exact-ID admission used by
+                    // multiplexed stdio must authorize it before any callback.
+                    let admitted = (|| -> McpResult<()> {
+                        let raw = raw_notification_params_from_frame(frame.source())?;
+                        observer
+                            .admission
+                            .admit_stream_notification(notification, raw.as_deref(), key)
+                            .filter(|admission| admission.correlation_key() == key)
+                            .ok_or_else(|| {
+                                McpError::invalid_request(
+                                    "WebSocket extension notification is not admitted",
+                                )
+                            })?;
+                        Ok(())
+                    })();
+                    if let Err(error) = admitted {
+                        return Err(self.terminal_callback_error(cx, error).await);
+                    }
+                    if cx.checkpoint().is_err()
+                        || cx
+                            .budget()
+                            .deadline
+                            .is_some_and(|deadline| cx.now() >= deadline)
+                        || cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                    {
+                        return Err(self
+                            .retire_committed_request_after_cancellation(id, false)
+                            .await);
+                    }
+                    let delivered =
+                        if extension_notifications == MAX_WEBSOCKET_EXTENSION_NOTIFICATIONS {
+                            Err(McpError::invalid_request(
+                                "WebSocket extension notification budget exceeded",
+                            ))
+                        } else {
+                            extension_notifications += 1;
+                            (observer.on_notification)(notification.clone())
+                        };
+                    if let Err(error) = delivered {
+                        // A downstream sink can reject an otherwise admitted
+                        // event. Settle the exact native owner before returning
+                        // its error, retaining late-frame custody for reuse.
+                        let cleanup = self
+                            .retire_committed_request_after_cancellation(id, false)
+                            .await;
+                        return Err(if cleanup.code == McpErrorCode::RequestCancelled {
+                            error
+                        } else {
+                            cleanup
+                        });
+                    }
+                    // Extension events never reset the request's idle budget.
+                    continue;
+                }
+                if callbacks.on_log.is_some()
                     && let JsonRpcMessage::Request(notification) = frame.message()
                     && notification.method == NOTIFICATIONS_MESSAGE
                 {
                     // Live logs have no retained-queue owner. Admit the same
-                    // server union first, then decode its own raw parameters
-                    // directly so a Value round trip cannot respell log data.
+                    // shared log payload after its exact era's wire checks,
+                    // then decode its own raw parameters directly so a Value
+                    // round trip cannot respell log data.
                     // No catalog or subscription notification enters this path.
                     let admitted = (|| -> McpResult<FinalLogMessageParams> {
+                        if self.selected_protocol_era() == ProtocolEra::Legacy2024 {
+                            validate_legacy_2024_11_05_method_params(
+                                NOTIFICATIONS_MESSAGE,
+                                notification.params.as_ref(),
+                            )
+                            .map_err(|_| {
+                                McpError::invalid_request(
+                                    "WebSocket legacy log parameters are invalid",
+                                )
+                            })?;
+                            if notification
+                                .params
+                                .as_ref()
+                                .and_then(|params| params.get("_meta"))
+                                .is_some_and(|metadata| !metadata.is_object())
+                            {
+                                return Err(McpError::invalid_request(
+                                    "WebSocket legacy log metadata must be an object",
+                                ));
+                            }
+                        }
                         let raw = raw_notification_params_from_frame(frame.source())?;
                         let decoded =
                             decode_final_server_notification(notification, raw.as_deref())
                                 .map_err(|error| {
                                     McpError::invalid_request(format!(
-                                        "WebSocket final server notification is invalid: {error}"
+                                        "WebSocket log notification is invalid: {error}"
                                     ))
                                 })?;
                         let ServerNotification::Message(message) = decoded else {
@@ -7417,7 +7984,7 @@ where
                         match raw {
                             Some(raw) => serde_json::from_str(&raw).map_err(|_| {
                                 McpError::invalid_request(
-                                    "WebSocket final log parameters are invalid",
+                                    "WebSocket log parameters are invalid",
                                 )
                             }),
                             None => Ok(message),
@@ -7431,10 +7998,88 @@ where
                         && !cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
                         && cx.checkpoint().is_ok()
                     {
-                        on_log
+                        callbacks
+                            .on_log
                             .as_deref_mut()
                             .expect("live log callback was selected")(
                             message
+                        );
+                    }
+                    continue;
+                }
+                let live_progress = if callbacks.on_progress.is_some()
+                    && let Some(expected_key) = expected_progress_key.as_ref()
+                    && let JsonRpcMessage::Request(notification) = frame.message()
+                    && server_notification_kind(notification)
+                        == Some(ServerNotificationKind::Progress)
+                    && let Some(params) = notification.params.as_ref()
+                    && let Some(object) = params.as_object()
+                    && (self.selected_protocol_era() == ProtocolEra::Modern2026
+                        || object.keys().all(|member| {
+                            matches!(
+                                member.as_str(),
+                                "progressToken" | "progress" | "total" | "message" | "_meta"
+                            )
+                        }))
+                    && !["total", "message", "_meta"]
+                        .iter()
+                        .any(|member| object.get(*member).is_some_and(serde_json::Value::is_null))
+                    && let Ok(Some(raw)) = raw_notification_params_from_frame(frame.source())
+                    && let Ok(ServerNotification::Progress(progress)) =
+                        decode_final_server_notification(notification, Some(&raw))
+                    && execution::progress_marker_key(&progress.progress_token).as_ref()
+                        == Some(expected_key)
+                {
+                    Some(progress)
+                } else {
+                    None
+                };
+                if let Some(progress) = live_progress {
+                    // The live owner consumes matching updates before the
+                    // bounded retained queue. Keep exact comparisons here: f64
+                    // would collapse adjacent large integers and decimals.
+                    if cx.checkpoint().is_err()
+                        || cx
+                            .budget()
+                            .deadline
+                            .is_some_and(|deadline| cx.now() >= deadline)
+                        || cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                    {
+                        return Err(self
+                            .retire_committed_request_after_cancellation(id, false)
+                            .await);
+                    }
+                    if operation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        return Err(self
+                            .retire_committed_request_after_timeout(
+                                id,
+                                RequestTimeoutSource::Absolute,
+                            )
+                            .await);
+                    }
+                    if cx.now() >= idle_deadline.min(absolute_deadline) {
+                        let source = if absolute_deadline <= idle_deadline {
+                            RequestTimeoutSource::Absolute
+                        } else {
+                            RequestTimeoutSource::Idle
+                        };
+                        return Err(self
+                            .retire_committed_request_after_timeout(id, source)
+                            .await);
+                    }
+                    if last_forwarded_progress
+                        .as_ref()
+                        .is_none_or(|last| progress.progress.cmp(last).is_gt())
+                    {
+                        last_forwarded_progress = Some(progress.progress.clone());
+                        if timeout_policy.resets_idle_on_matching_progress() {
+                            idle_deadline = received_at + timeout_policy.idle_timeout();
+                        }
+                        callbacks
+                            .on_progress
+                            .as_deref_mut()
+                            .expect("live WebSocket progress callback was selected")(
+                            progress
                         );
                     }
                     continue;
@@ -7446,7 +8091,8 @@ where
                 {
                     return Err(self.terminal_callback_error(cx, error).await);
                 }
-                if timeout_policy.resets_idle_on_matching_progress()
+                if callbacks.on_progress.is_none()
+                    && timeout_policy.resets_idle_on_matching_progress()
                     && let Some(expected_key) = expected_progress_key.as_ref()
                 {
                     let advances = if self.selected_protocol_era() == ProtocolEra::Modern2026 {
@@ -7487,28 +8133,6 @@ where
                     if advances {
                         idle_deadline = received_at + timeout_policy.idle_timeout();
                     }
-                }
-                if let Some(callback) = on_progress.as_deref_mut()
-                    && self.final_progress_notifications.len() > retained_progress
-                    && let Some(expected_key) = expected_progress_key.as_ref()
-                    && let JsonRpcMessage::Request(notification) = frame.message()
-                    && let Some(params) = notification.params.as_ref()
-                    && !["total", "message", "_meta"]
-                        .iter()
-                        .any(|member| params.get(*member).is_some_and(serde_json::Value::is_null))
-                    && let Some(progress) = self.final_progress_notifications.back()
-                    && execution::progress_marker_key(&progress.progress_token).as_ref()
-                        == Some(expected_key)
-                    && last_forwarded_progress
-                        .as_ref()
-                        .is_none_or(|last| progress.progress.cmp(last).is_gt())
-                {
-                    last_forwarded_progress = Some(progress.progress.clone());
-                    let progress = self
-                        .final_progress_notifications
-                        .pop_back()
-                        .expect("matching progress was just admitted");
-                    callback(progress);
                 }
                 continue;
             };
@@ -7628,7 +8252,11 @@ where
             .is_some_and(|subscription| {
                 subscription.terminal_response.is_none()
                     && subscription.terminal_error.is_none()
-                    && subscription.lifetime.expired().is_some()
+                    && (subscription.lifetime.expired().is_some()
+                        || subscription
+                            .abandonment
+                            .as_ref()
+                            .is_some_and(McpRequestCancellation::is_cancel_requested))
             });
         #[cfg(feature = "tasks")]
         let tasks = self
@@ -7637,7 +8265,12 @@ where
             .is_some_and(|subscription| {
                 subscription.terminal_response.is_none()
                     && subscription.terminal_error.is_none()
-                    && subscription.lifetime.expired().is_some()
+                    && (subscription.lifetime.expired().is_some()
+                        || subscription.abandoned
+                        || subscription
+                            .abandonment
+                            .as_ref()
+                            .is_some_and(McpRequestCancellation::is_cancel_requested))
             });
         #[cfg(not(feature = "tasks"))]
         let tasks = false;
@@ -7687,6 +8320,9 @@ where
     where
         IO: Send + 'static,
     {
+        self.settle_abandoned_catalog_subscription().await?;
+        #[cfg(feature = "tasks")]
+        self.settle_abandoned_task_subscription().await?;
         let mut expired = Vec::new();
         if let Some(subscription) = self.live_catalog_subscription.as_ref()
             && subscription.terminal_response.is_none()
@@ -7752,6 +8388,7 @@ where
         self.retired_requests.push_back(RetiredWebSocketRequest {
             key,
             subscription: true,
+            extension_admission: None,
         });
         self.finish_websocket_request(request_id);
         Ok(())
@@ -7790,6 +8427,36 @@ where
         };
         self.retired_requests.remove(retired_position);
         true
+    }
+
+    /// Valid late extension events keep their retired request owner until its
+    /// final response arrives. They never enter a later request's callback.
+    fn discard_retired_websocket_extension_notification(
+        &self,
+        frame: &ReceivedTransportFrame,
+    ) -> McpResult<bool> {
+        let JsonRpcMessage::Request(notification) = frame.message() else {
+            return Ok(false);
+        };
+        for retired in &self.retired_requests {
+            let Some(admission) = retired.extension_admission.as_ref() else {
+                continue;
+            };
+            if !admission.matches_notification_candidate(notification, &retired.key) {
+                continue;
+            }
+            let raw = raw_notification_params_from_frame(frame.source())?;
+            admission
+                .admit_stream_notification(notification, raw.as_deref(), &retired.key)
+                .filter(|admitted| admitted.correlation_key() == &retired.key)
+                .ok_or_else(|| {
+                    McpError::invalid_request(
+                        "WebSocket retired extension notification is not admitted",
+                    )
+                })?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Events already sent before cancellation can arrive before the peer's
@@ -8110,6 +8777,13 @@ where
             ));
         };
         if self.selected_protocol_era() == ProtocolEra::Modern2026 {
+            if self.discard_retired_websocket_extension_notification(frame)? {
+                // A peer can keep retired frames immediately ready. Yield
+                // after each admitted discard so sibling cancellation and
+                // caller-clock deadlines can advance before another frame.
+                asupersync::runtime::yield_now().await;
+                return Ok(());
+            }
             if self.discard_retired_websocket_subscription_notification(request)? {
                 return Ok(());
             }
@@ -8208,6 +8882,11 @@ where
                 || self.transient_request.as_ref().is_some_and(|owner| {
                     owner.request_id.correlates_with(&request_id) && owner.subscription
                 }),
+            extension_admission: self
+                .transient_request
+                .as_ref()
+                .filter(|owner| owner.request_id.correlates_with(&request_id))
+                .and_then(|owner| owner.extension_admission.clone()),
         });
         self.finish_websocket_request(&request_id);
         let connection_cx = self.connection_cx.clone();
@@ -8464,6 +9143,14 @@ where
     where
         IO: Send + 'static,
     {
+        if !matches!(
+            method,
+            "tools/list" | "resources/list" | "resources/templates/list" | "prompts/list"
+        ) {
+            return Err(McpError::invalid_params(
+                "WebSocket catalog pages require a catalog list method",
+            ));
+        }
         self.request_core_verb(cx, method, parameters).await
     }
 
@@ -8899,6 +9586,10 @@ where
 
     /// Sends exact-2024 `logging/setLevel` on this WebSocket session.
     ///
+    /// A valid acknowledgement activates this floor for subsequent live log
+    /// callbacks. Raw `logging/setLevel` requests update the same session state.
+    /// An interrupted change suppresses callbacks until another acknowledgement.
+    ///
     /// Modern sessions must use [`Self::set_log_level_typed`] instead.
     pub async fn set_legacy_log_level(&mut self, cx: &Cx, level: LogLevel) -> McpResult<()>
     where
@@ -9005,13 +9696,15 @@ where
                 "{method} is only for MCP 2024-11-05"
             )));
         }
-        let received = self
-            .request_with_raw_result(cx, method, Some(parameters))
-            .await?;
-        if let Some(error) = received.response.error {
-            return Err(json_rpc_error_to_mcp(error));
+        match (method, self.request_selected_core(cx, method, parameters).await?) {
+            ("resources/subscribe", CoreResult::Legacy(LegacyCoreResult::ResourcesSubscribe(_)))
+            | ("resources/unsubscribe", CoreResult::Legacy(LegacyCoreResult::ResourcesUnsubscribe(_))) => {
+                Ok(())
+            }
+            _ => Err(McpError::invalid_request(
+                "WebSocket exact-2024 subscription acknowledgement has the wrong result shape",
+            )),
         }
-        Ok(())
     }
 
     /// Lists one page of resources through the negotiated WebSocket era.
@@ -9312,6 +10005,42 @@ where
             serde_json::json!({ "name": name, "arguments": arguments }),
         )
         .await
+    }
+
+    /// Sends one typed modern core request without automatically answering peer input.
+    ///
+    /// Parameters retain explicit `inputResponses`, `requestState`, and
+    /// request-local core capability metadata. The connection supplies its
+    /// protocol and client identity; the full method contract is validated
+    /// before a request ID is allocated. A returned `input_required` result is
+    /// left for the caller to review, even when reverse handlers are installed.
+    /// Continuations bypass the result cache and are never retried or replayed.
+    ///
+    /// Keep this connection open while reviewing input and send the explicit
+    /// continuation through this same client. The native server binds retained
+    /// state to the connection and cancels it when that connection closes.
+    /// Each call uses the configured response deadline and bounded cancellation
+    /// settlement. Exact-2024 sessions reject before allocating an ID or sending.
+    pub async fn request_final_core_with_cancellation(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        method: &str,
+        parameters: serde_json::Value,
+    ) -> McpResult<FinalCoreResult>
+    where
+        IO: Send + 'static,
+    {
+        self.require_modern(method)?;
+        match self
+            .request_core_verb_with_cancellation(cx, cancellation, method, parameters)
+            .await?
+        {
+            CoreResult::Final(result) => Ok(result),
+            _ => Err(McpError::internal_error(
+                "Modern WebSocket client received a non-final core result",
+            )),
+        }
     }
 
     async fn request_core_verb_with_cancellation(
@@ -9947,6 +10676,7 @@ where
             extension_id,
             method,
             parameters,
+            None,
         )
         .await
     }
@@ -9975,6 +10705,41 @@ where
             extension_id,
             method,
             parameters,
+            None,
+        )
+        .await
+    }
+
+    /// Sends an extension request with its admitted server notifications.
+    ///
+    /// Only server notifications declared by the frozen descriptor, with
+    /// bounded raw parameters and exact request-ID correlation, reach
+    /// `on_notification` in receive order before the result. An extension may
+    /// emit no notifications. At most 64 are delivered; they do not reset
+    /// the request's idle timeout or enter a connection notification queue.
+    ///
+    /// Cancellation and callback failures settle native request retirement
+    /// before returning. Valid late events remain owned by that retired
+    /// request until its final response, and cannot reach another callback.
+    pub async fn request_final_extension_with_notifications(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        extension_id: &fastmcp_protocol::ExtensionId,
+        method: &str,
+        parameters: serde_json::Value,
+        on_notification: &mut (dyn FnMut(JsonRpcRequest) -> McpResult<()> + Send),
+    ) -> McpResult<serde_json::Value>
+    where
+        IO: Send + 'static,
+    {
+        self.request_final_extension_with_optional_cancellation(
+            cx,
+            Some(cancellation),
+            extension_id,
+            method,
+            parameters,
+            Some(on_notification),
         )
         .await
     }
@@ -9986,6 +10751,7 @@ where
         extension_id: &fastmcp_protocol::ExtensionId,
         method: &str,
         parameters: serde_json::Value,
+        on_notification: Option<&mut (dyn FnMut(JsonRpcRequest) -> McpResult<()> + Send)>,
     ) -> McpResult<serde_json::Value>
     where
         IO: Send + 'static,
@@ -10000,11 +10766,22 @@ where
         }
         let parameters = self.with_modern_request_metadata(parameters)?;
         let request_id = self.allocate_request_id().await?;
+        let callbacks = WebSocketRequestCallbacks {
+            on_extension: on_notification.map(|on_notification| {
+                WebSocketExtensionNotificationObserver {
+                    admission: &admission,
+                    on_notification,
+                }
+            }),
+            ..WebSocketRequestCallbacks::default()
+        };
         let received = self
-            .request_admitted_with_raw_result(
+            .request_admitted_with_raw_result_with_deadline_and_callbacks(
                 cx,
                 JsonRpcRequest::new(method, Some(parameters), request_id),
                 cancellation,
+                None,
+                callbacks,
             )
             .await?;
         if let Some(error) = received.response.error {
@@ -10098,176 +10875,248 @@ where
 
     /// Calls a modern tool and follows bounded input-required MRTR rounds.
     ///
-    /// The supplied deadline caps every response wait and is checked after
-    /// each synchronous responder returns. A retry cannot restart the caller's
-    /// absolute time budget. Each complete input batch must satisfy the
-    /// original request's advertised capabilities and remaining total input
-    /// budget before `respond` runs; advisory sampling context is retained
-    /// for the caller's policy.
+    /// The earlier of the supplied deadline and the configured absolute timeout
+    /// bounds the whole operation. Each complete input batch must satisfy the
+    /// original advertised capabilities and remaining response budget before
+    /// the synchronous responder runs. Its result is checked for cancellation
+    /// and expiry before any continuation is sent.
     pub async fn call_tool_with_mrtr_retry<F>(
         &mut self,
         cx: &Cx,
         deadline: Instant,
         name: &str,
         arguments: serde_json::Value,
-        mut respond: F,
+        respond: F,
     ) -> McpResult<FinalCoreResult>
     where
         F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
         IO: Send + 'static,
     {
-        self.require_modern("tools/call")?;
-        let limits =
-            MrtrDriverLimits::new(MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES)?;
-        let mut driver = MrtrDriver::new(cx, deadline, limits)?;
-        let original_parameters = serde_json::json!({
-            "name": name,
-            "arguments": arguments,
-        });
-        let original_parameters = self.with_modern_request_metadata(original_parameters)?;
-        let capabilities = original_parameters["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY].clone();
-        let mut parameters = original_parameters.clone();
+        self.follow_core_mrtr(
+            cx,
+            None,
+            deadline,
+            "tools/call",
+            serde_json::json!({"name": name, "arguments": arguments}),
+            OperationMrtrResponder::<F, AsyncMrtrResponderFn>::Caller(respond),
+        )
+        .await
+    }
 
-        loop {
-            driver.before_request()?;
-            let result = self
-                .request_core_verb_with_options(cx, None, Some(deadline), "tools/call", parameters)
-                .await?;
-            check_mrtr_operation(cx, None, deadline)?;
-            let Some(input_required) = mrtr_input_required_for_method("tools/call", &result) else {
-                let CoreResult::Final(result) = result else {
-                    return Err(McpError::invalid_request(
-                        "Modern WebSocket MRTR received an exact-legacy result",
-                    ));
-                };
-                return require_terminal_websocket_mrtr_result("tools/call", result);
-            };
-            driver.begin_continuation()?;
-            admit_complete_mrtr_input_batch(&mut driver, &capabilities, input_required)?;
-            check_mrtr_operation(cx, None, deadline)?;
-            let input_responses = respond(input_required)?;
-            check_mrtr_operation(cx, None, deadline)?;
-            parameters = mrtr_retry_parameters(
-                original_parameters.clone(),
-                input_required,
-                input_responses,
-            )?;
-        }
+    /// Calls a modern tool with a caller-owned asynchronous input responder.
+    ///
+    /// The complete input batch is admitted before the callback is constructed.
+    /// Its future may borrow the explicit context and input descriptors; every
+    /// poll retains that context's authority. Cancellation, expiry, or dropping
+    /// this operation drops the pending responder without sending a continuation.
+    /// The callback must be cancellation-correct and must not detach its work.
+    ///
+    /// All rounds share one absolute deadline, capped by the configured request
+    /// timeout, and the original arguments and capability advertisement. This
+    /// method does not negotiate Tasks or invoke installed reverse handlers.
+    pub async fn call_tool_with_async_mrtr_retry<A>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: serde_json::Value,
+        respond: A,
+    ) -> McpResult<FinalCoreResult>
+    where
+        A: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+        IO: Send + 'static,
+    {
+        self.follow_core_mrtr(
+            cx,
+            Some(cancellation),
+            deadline,
+            "tools/call",
+            serde_json::json!({"name": name, "arguments": arguments}),
+            OperationMrtrResponder::<SyncMrtrResponderFn, A>::Async(respond),
+        )
+        .await
     }
 
     /// Reads a modern resource and follows bounded input-required MRTR rounds.
     ///
-    /// The caller-owned deadline caps response waits in the initial read and
-    /// every retry. Synchronous responder results are rechecked before retrying.
+    /// The complete operation shares the earlier of the supplied deadline and
+    /// configured absolute timeout. Synchronous answers are rechecked before
+    /// retrying, and the original resource URI remains unchanged.
     pub async fn read_resource_with_mrtr_retry<F>(
         &mut self,
         cx: &Cx,
         deadline: Instant,
         uri: &str,
-        mut respond: F,
+        respond: F,
     ) -> McpResult<FinalCoreResult>
     where
         F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
         IO: Send + 'static,
     {
-        self.require_modern("resources/read")?;
-        let limits =
-            MrtrDriverLimits::new(MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES)?;
-        let mut driver = MrtrDriver::new(cx, deadline, limits)?;
-        let original_parameters = serde_json::json!({ "uri": uri });
-        let original_parameters = self.with_modern_request_metadata(original_parameters)?;
-        let capabilities = original_parameters["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY].clone();
-        let mut parameters = original_parameters.clone();
+        self.follow_core_mrtr(
+            cx,
+            None,
+            deadline,
+            "resources/read",
+            serde_json::json!({"uri": uri}),
+            OperationMrtrResponder::<F, AsyncMrtrResponderFn>::Caller(respond),
+        )
+        .await
+    }
 
-        loop {
-            driver.before_request()?;
-            let result = self
-                .request_core_verb_with_options(
-                    cx,
-                    None,
-                    Some(deadline),
-                    "resources/read",
-                    parameters,
-                )
-                .await?;
-            check_mrtr_operation(cx, None, deadline)?;
-            let Some(input_required) = mrtr_input_required_for_method("resources/read", &result)
-            else {
-                let CoreResult::Final(result) = result else {
-                    return Err(McpError::invalid_request(
-                        "Modern WebSocket MRTR received an exact-legacy result",
-                    ));
-                };
-                return require_terminal_websocket_mrtr_result("resources/read", result);
-            };
-            driver.begin_continuation()?;
-            admit_complete_mrtr_input_batch(&mut driver, &capabilities, input_required)?;
-            check_mrtr_operation(cx, None, deadline)?;
-            let input_responses = respond(input_required)?;
-            check_mrtr_operation(cx, None, deadline)?;
-            parameters = mrtr_retry_parameters(
-                original_parameters.clone(),
-                input_required,
-                input_responses,
-            )?;
-        }
+    /// Reads a resource with an asynchronous responder for this operation.
+    ///
+    /// This preserves the capability, deadline, cancellation and borrowing
+    /// contract of [`Self::call_tool_with_async_mrtr_retry`]. Each continuation
+    /// retains the original URI and receives a fresh request ID.
+    pub async fn read_resource_with_async_mrtr_retry<A>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        uri: &str,
+        respond: A,
+    ) -> McpResult<FinalCoreResult>
+    where
+        A: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+        IO: Send + 'static,
+    {
+        self.follow_core_mrtr(
+            cx,
+            Some(cancellation),
+            deadline,
+            "resources/read",
+            serde_json::json!({"uri": uri}),
+            OperationMrtrResponder::<SyncMrtrResponderFn, A>::Async(respond),
+        )
+        .await
     }
 
     /// Gets a modern prompt and follows bounded input-required MRTR rounds.
     ///
-    /// The caller-owned deadline caps response waits in the initial prompt
-    /// request and every retry. Synchronous responder results are rechecked
-    /// before retrying.
+    /// The complete operation shares the earlier of the supplied deadline and
+    /// configured absolute timeout. Synchronous answers are rechecked before
+    /// retrying, and the original prompt name and arguments remain unchanged.
     pub async fn get_prompt_with_mrtr_retry<F>(
         &mut self,
         cx: &Cx,
         deadline: Instant,
         name: &str,
         arguments: std::collections::HashMap<String, String>,
-        mut respond: F,
+        respond: F,
     ) -> McpResult<FinalCoreResult>
     where
         F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
         IO: Send + 'static,
     {
-        self.require_modern("prompts/get")?;
-        let limits =
-            MrtrDriverLimits::new(MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES)?;
-        let mut driver = MrtrDriver::new(cx, deadline, limits)?;
-        let original_parameters = serde_json::json!({
-            "name": name,
-            "arguments": arguments,
-        });
+        self.follow_core_mrtr(
+            cx,
+            None,
+            deadline,
+            "prompts/get",
+            serde_json::json!({"name": name, "arguments": arguments}),
+            OperationMrtrResponder::<F, AsyncMrtrResponderFn>::Caller(respond),
+        )
+        .await
+    }
+
+    /// Gets a prompt with an asynchronous responder for this operation.
+    ///
+    /// This preserves the capability, deadline, cancellation and borrowing
+    /// contract of [`Self::call_tool_with_async_mrtr_retry`]. Each continuation
+    /// retains the original prompt and arguments and receives a fresh request ID.
+    pub async fn get_prompt_with_async_mrtr_retry<A>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: std::collections::HashMap<String, String>,
+        respond: A,
+    ) -> McpResult<FinalCoreResult>
+    where
+        A: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+        IO: Send + 'static,
+    {
+        self.follow_core_mrtr(
+            cx,
+            Some(cancellation),
+            deadline,
+            "prompts/get",
+            serde_json::json!({"name": name, "arguments": arguments}),
+            OperationMrtrResponder::<SyncMrtrResponderFn, A>::Async(respond),
+        )
+        .await
+    }
+
+    async fn follow_core_mrtr<F, A>(
+        &mut self,
+        cx: &Cx,
+        cancellation: Option<&McpRequestCancellation>,
+        deadline: Instant,
+        method: &'static str,
+        original_parameters: serde_json::Value,
+        mut responder: OperationMrtrResponder<F, A>,
+    ) -> McpResult<FinalCoreResult>
+    where
+        F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+        A: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+        IO: Send + 'static,
+    {
+        self.require_modern(method)?;
+        let deadline = deadline.min(mrtr_operation_deadline(cx, self.request_timeout_policy)?);
+        check_mrtr_operation(cx, cancellation, deadline)?;
         let original_parameters = self.with_modern_request_metadata(original_parameters)?;
         let capabilities = original_parameters["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY].clone();
         let mut parameters = original_parameters.clone();
+        let mut driver = MrtrDriver::new(
+            cx,
+            deadline,
+            MrtrDriverLimits::new(MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES)?,
+        )?;
 
-        loop {
-            driver.before_request()?;
-            let result = self
-                .request_core_verb_with_options(cx, None, Some(deadline), "prompts/get", parameters)
-                .await?;
-            check_mrtr_operation(cx, None, deadline)?;
-            let Some(input_required) = mrtr_input_required_for_method("prompts/get", &result)
-            else {
-                let CoreResult::Final(result) = result else {
-                    return Err(McpError::invalid_request(
-                        "Modern WebSocket MRTR received an exact-legacy result",
-                    ));
+        fastmcp_core::runtime::CallerContextFuture::new(cx, async {
+            loop {
+                driver.before_request()?;
+                check_mrtr_operation(cx, cancellation, deadline)?;
+                let result = self
+                    .request_core_verb_with_options(
+                        cx,
+                        cancellation,
+                        Some(deadline),
+                        method,
+                        parameters,
+                    )
+                    .await?;
+                check_mrtr_operation(cx, cancellation, deadline)?;
+                let Some(input_required) = mrtr_input_required_for_method(method, &result) else {
+                    let CoreResult::Final(result) = result else {
+                        return Err(McpError::invalid_request(
+                            "Modern WebSocket MRTR received an exact-legacy result",
+                        ));
+                    };
+                    return require_terminal_websocket_mrtr_result(method, result);
                 };
-                return require_terminal_websocket_mrtr_result("prompts/get", result);
-            };
-            driver.begin_continuation()?;
-            admit_complete_mrtr_input_batch(&mut driver, &capabilities, input_required)?;
-            check_mrtr_operation(cx, None, deadline)?;
-            let input_responses = respond(input_required)?;
-            check_mrtr_operation(cx, None, deadline)?;
-            parameters = mrtr_retry_parameters(
-                original_parameters.clone(),
-                input_required,
-                input_responses,
-            )?;
-        }
+                driver.begin_continuation()?;
+                let input_responses = responder
+                    .respond(
+                        cx,
+                        cancellation,
+                        deadline,
+                        &mut driver,
+                        &capabilities,
+                        input_required,
+                    )
+                    .await?;
+                parameters = mrtr_retry_parameters(
+                    original_parameters.clone(),
+                    input_required,
+                    input_responses,
+                )?;
+            }
+        })
+        .await
     }
 
     /// Collects a modern subscription stream through its terminal response.
@@ -10694,7 +11543,51 @@ where
     where
         IO: Send + 'static,
     {
-        let (notifications, resource_relations) = notifications.into().into_parts()?;
+        self.open_catalog_subscriptions_listener(cx, notifications.into(), None, None)
+            .await
+    }
+
+    /// Opens a catalog or resource listener with request-scoped identity and
+    /// capabilities, returning an independent owner for its lifetime.
+    ///
+    /// The supplied metadata is validated as part of the final listen request;
+    /// it never changes the negotiated session or a sibling request. Keep the
+    /// returned handle until the listener terminates. Dropping it retires this
+    /// listen on the next native receive or connection operation, including an
+    /// ordinary request, without closing the shared connection.
+    pub async fn open_owned_subscriptions_listener(
+        &mut self,
+        cx: &Cx,
+        notifications: impl Into<SubscriptionListenRequest>,
+        metadata: FinalRequestMeta,
+    ) -> McpResult<WebSocketCatalogSubscriptionOwner>
+    where
+        IO: Send + 'static,
+    {
+        let owner = WebSocketCatalogSubscriptionOwner {
+            abandonment: McpRequestCancellation::new(),
+        };
+        self.open_catalog_subscriptions_listener(
+            cx,
+            notifications.into(),
+            Some(metadata),
+            Some(owner.abandonment.clone()),
+        )
+        .await?;
+        Ok(owner)
+    }
+
+    async fn open_catalog_subscriptions_listener(
+        &mut self,
+        cx: &Cx,
+        notifications: SubscriptionListenRequest,
+        metadata: Option<FinalRequestMeta>,
+        abandonment: Option<McpRequestCancellation>,
+    ) -> McpResult<()>
+    where
+        IO: Send + 'static,
+    {
+        let (notifications, resource_relations) = notifications.into_parts()?;
         if cx.checkpoint().is_err()
             || cx
                 .budget()
@@ -10707,6 +11600,7 @@ where
         if self.closed {
             return Err(McpError::internal_error("WebSocket client is closed"));
         }
+        self.settle_abandoned_websocket_request().await?;
         if self.live_catalog_subscription.is_some() {
             return Err(McpError::invalid_request(
                 "A final WebSocket catalog subscription is already active on this client",
@@ -10727,9 +11621,15 @@ where
                 "A live catalog subscription requires tools, resources, or prompts list_changed or resourceSubscriptions",
             ));
         }
-        let parameters = self.with_modern_request_metadata(serde_json::json!({
-            "notifications": notifications.clone(),
-        }))?;
+        let parameters = match metadata {
+            Some(metadata) => serde_json::json!({
+                "notifications": notifications.clone(),
+                "_meta": metadata,
+            }),
+            None => self.with_modern_request_metadata(serde_json::json!({
+                "notifications": notifications.clone(),
+            }))?,
+        };
         let core_request = CoreRequest::decode(
             ProtocolEra::Modern2026,
             "subscriptions/listen",
@@ -10764,6 +11664,7 @@ where
                 self.subscription_timeout_policy,
             ),
             terminal_error: None,
+            abandonment,
         });
         self.finish_websocket_request(&request_id);
         Ok(())
@@ -10791,6 +11692,45 @@ where
     where
         IO: Send + 'static,
     {
+        self.next_catalog_subscription_event(cx, cancellation, None)
+            .await?
+            .ok_or_else(|| {
+                McpError::internal_error("WebSocket catalog receive ended without an event")
+            })
+    }
+
+    /// Drives one bounded receive turn for the active catalog listener.
+    ///
+    /// Returns `None` after at most 20 milliseconds of waiting for ingress so
+    /// shared-connection drivers can release their lock for ordinary requests.
+    /// The connection retains partial frames and the listener's original idle
+    /// and absolute deadlines. Selected cancellation, timeout and transport
+    /// cleanup complete under their own native bounds before this returns;
+    /// the receive-turn limit never interrupts a control write.
+    pub async fn poll_subscription_event(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+    ) -> McpResult<Option<StdioSubscriptionEvent>>
+    where
+        IO: Send + 'static,
+    {
+        let turn_deadline = cx
+            .now()
+            .saturating_add_nanos(WEBSOCKET_CANCELLED_RECV_POLL_NANOS);
+        self.next_catalog_subscription_event(cx, cancellation, Some(turn_deadline))
+            .await
+    }
+
+    async fn next_catalog_subscription_event(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        turn_deadline: Option<asupersync::types::Time>,
+    ) -> McpResult<Option<StdioSubscriptionEvent>>
+    where
+        IO: Send + 'static,
+    {
         if self
             .live_catalog_subscription
             .as_ref()
@@ -10804,7 +11744,8 @@ where
                     McpError::internal_error(
                         "WebSocket catalog listener lost its selected terminal outcome",
                     )
-                });
+                })
+                .map(Some);
         }
         if self.closed {
             return Err(McpError::internal_error("WebSocket client is closed"));
@@ -10831,10 +11772,13 @@ where
                 return Err(McpError::request_cancelled());
             }
             if let Some(event) = self.take_ready_catalog_subscription_event()? {
-                return Ok(event);
+                return Ok(Some(event));
             }
             if let Err(error) = self.drain_completed_reverse_callbacks() {
                 return Err(self.terminal_callback_error(cx, error).await);
+            }
+            if turn_deadline.is_some_and(|deadline| cx.now() >= deadline) {
+                return Ok(None);
             }
             let owner_deadline = self
                 .live_catalog_subscription
@@ -10847,6 +11791,8 @@ where
                 .budget()
                 .deadline
                 .map_or(receive_deadline, |deadline| deadline.min(receive_deadline));
+            let receive_deadline =
+                turn_deadline.map_or(receive_deadline, |deadline| deadline.min(receive_deadline));
             let received = match asupersync::time::timeout_at(
                 receive_deadline,
                 self.recv_with_callback_terminal(cx, Some(cancellation)),
@@ -11108,6 +12054,30 @@ where
         }
     }
 
+    async fn settle_abandoned_catalog_subscription(&mut self) -> McpResult<()>
+    where
+        IO: Send + 'static,
+    {
+        let Some(subscription) = self.live_catalog_subscription.as_ref() else {
+            return Ok(());
+        };
+        if !subscription
+            .abandonment
+            .as_ref()
+            .is_some_and(McpRequestCancellation::is_cancel_requested)
+        {
+            return Ok(());
+        }
+        if subscription.terminal_response.is_some() || subscription.terminal_error.is_some() {
+            // A selected terminal already retired its wire owner. Releasing
+            // the dropped observer must not send a second cancellation or
+            // disturb a successor listener's independent ownership token.
+            self.live_catalog_subscription = None;
+            return Ok(());
+        }
+        self.cancel_live_catalog_subscription().await
+    }
+
     /// Starts a real, incrementally driven official Tasks subscription on this
     /// WebSocket connection.
     ///
@@ -11119,6 +12089,51 @@ where
         &mut self,
         cx: &Cx,
         notifications: SubscriptionFilter,
+    ) -> McpResult<()>
+    where
+        IO: Send + 'static,
+    {
+        self.open_task_subscriptions_listener(cx, notifications, None, None)
+            .await
+    }
+
+    /// Opens a Tasks listener with request-scoped identity and capabilities.
+    ///
+    /// The metadata must explicitly activate the official Tasks extension.
+    /// It changes neither the negotiated session nor sibling requests. Keep
+    /// the returned owner until completion; dropping it retires this listen
+    /// before the connection admits further work.
+    #[cfg(feature = "tasks")]
+    pub async fn open_owned_final_task_subscription_listener(
+        &mut self,
+        cx: &Cx,
+        notifications: SubscriptionFilter,
+        metadata: FinalRequestMeta,
+    ) -> McpResult<WebSocketTaskSubscriptionOwner>
+    where
+        IO: Send + 'static,
+    {
+        Self::explicit_final_task_request_meta(metadata.clone())?;
+        let owner = WebSocketTaskSubscriptionOwner {
+            abandonment: McpRequestCancellation::new(),
+        };
+        self.open_task_subscriptions_listener(
+            cx,
+            notifications,
+            Some(metadata),
+            Some(owner.abandonment.clone()),
+        )
+        .await?;
+        Ok(owner)
+    }
+
+    #[cfg(feature = "tasks")]
+    async fn open_task_subscriptions_listener(
+        &mut self,
+        cx: &Cx,
+        notifications: SubscriptionFilter,
+        metadata: Option<FinalRequestMeta>,
+        abandonment: Option<McpRequestCancellation>,
     ) -> McpResult<()>
     where
         IO: Send + 'static,
@@ -11154,9 +12169,15 @@ where
             TASK_STATUS_NOTIFICATION,
             ExtensionDirection::ServerToClient,
         )?;
-        let parameters = self.with_final_tasks_client_capability(serde_json::json!({
-            "notifications": notifications.clone(),
-        }))?;
+        let parameters = match metadata {
+            Some(metadata) => serde_json::json!({
+                "notifications": notifications.clone(),
+                "_meta": metadata,
+            }),
+            None => self.with_final_tasks_client_capability(serde_json::json!({
+                "notifications": notifications.clone(),
+            }))?,
+        };
         let core_request = CoreRequest::decode(
             ProtocolEra::Modern2026,
             "subscriptions/listen",
@@ -11191,6 +12212,7 @@ where
             ),
             terminal_error: None,
             abandoned: false,
+            abandonment,
         });
         self.finish_websocket_request(&request_id);
         Ok(())
@@ -11216,20 +12238,66 @@ where
     where
         IO: Send + 'static,
     {
+        self.next_task_subscription_event(cx, cancellation, None)
+            .await?
+            .ok_or_else(|| {
+                McpError::internal_error("WebSocket Tasks receive ended without an event")
+            })
+    }
+
+    /// Drives one bounded receive turn for the active Tasks listener.
+    ///
+    /// Returns `None` after at most 20 milliseconds of waiting, preserving
+    /// partial frames and the original listener deadlines. Selected native
+    /// cancellation or timeout cleanup finishes before returning, so sharing
+    /// a connection lock never interrupts a partially written control frame.
+    #[cfg(feature = "tasks")]
+    pub async fn poll_final_task_subscription_event(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+    ) -> McpResult<Option<StdioTaskSubscriptionEvent>>
+    where
+        IO: Send + 'static,
+    {
+        let turn_deadline = cx
+            .now()
+            .saturating_add_nanos(WEBSOCKET_CANCELLED_RECV_POLL_NANOS);
+        self.next_task_subscription_event(cx, cancellation, Some(turn_deadline))
+            .await
+    }
+
+    #[cfg(feature = "tasks")]
+    async fn next_task_subscription_event(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        turn_deadline: Option<asupersync::types::Time>,
+    ) -> McpResult<Option<StdioTaskSubscriptionEvent>>
+    where
+        IO: Send + 'static,
+    {
         if self
             .live_task_subscription
             .as_ref()
             .is_some_and(|subscription| {
                 !subscription.abandoned
+                    && !subscription
+                        .abandonment
+                        .as_ref()
+                        .is_some_and(McpRequestCancellation::is_cancel_requested)
                     && (subscription.terminal_error.is_some()
                         || subscription.terminal_response.is_some())
             })
         {
-            return self.take_ready_task_subscription_event()?.ok_or_else(|| {
-                McpError::internal_error(
-                    "WebSocket Tasks listener lost its selected terminal outcome",
-                )
-            });
+            return self
+                .take_ready_task_subscription_event()?
+                .ok_or_else(|| {
+                    McpError::internal_error(
+                        "WebSocket Tasks listener lost its selected terminal outcome",
+                    )
+                })
+                .map(Some);
         }
         if self.closed {
             return Err(McpError::internal_error("WebSocket client is closed"));
@@ -11256,10 +12324,13 @@ where
                 return Err(McpError::request_cancelled());
             }
             if let Some(event) = self.take_ready_task_subscription_event()? {
-                return Ok(event);
+                return Ok(Some(event));
             }
             if let Err(error) = self.drain_completed_reverse_callbacks() {
                 return Err(self.terminal_callback_error(cx, error).await);
+            }
+            if turn_deadline.is_some_and(|deadline| cx.now() >= deadline) {
+                return Ok(None);
             }
             let owner_deadline = self
                 .live_task_subscription
@@ -11272,6 +12343,8 @@ where
                 .budget()
                 .deadline
                 .map_or(receive_deadline, |deadline| deadline.min(receive_deadline));
+            let receive_deadline =
+                turn_deadline.map_or(receive_deadline, |deadline| deadline.min(receive_deadline));
             let received = match asupersync::time::timeout_at(
                 receive_deadline,
                 self.recv_with_callback_terminal(cx, Some(cancellation)),
@@ -11539,6 +12612,29 @@ where
         }
     }
 
+    #[cfg(feature = "tasks")]
+    async fn settle_abandoned_task_subscription(&mut self) -> McpResult<()>
+    where
+        IO: Send + 'static,
+    {
+        let Some(subscription) = self.live_task_subscription.as_ref() else {
+            return Ok(());
+        };
+        if !subscription.abandoned
+            && !subscription
+                .abandonment
+                .as_ref()
+                .is_some_and(McpRequestCancellation::is_cancel_requested)
+        {
+            return Ok(());
+        }
+        if subscription.terminal_response.is_some() || subscription.terminal_error.is_some() {
+            self.live_task_subscription = None;
+            return Ok(());
+        }
+        self.cancel_live_task_subscription().await
+    }
+
     /// Calls a Tasks-capable modern tool without projecting its result algebra.
     #[cfg(feature = "tasks")]
     pub async fn call_tool_final_outcome(
@@ -11570,6 +12666,194 @@ where
             }
             _ => Err(unexpected_convenience_result("tools/call")),
         }
+    }
+
+    /// Calls a Tasks-capable tool and answers input-required rounds with the
+    /// installed modern handlers.
+    ///
+    /// The complete operation shares one absolute timeout and caller
+    /// cancellation token. Every input batch must fit the original advertised
+    /// capabilities and bounded MRTR budget before any handler runs. With no
+    /// modern handlers installed, an input-required result is returned intact.
+    ///
+    /// An admitted Task receipt is returned immediately, including when
+    /// cancellation becomes visible in the same receive poll. The caller then
+    /// owns that task; this method does not poll it or replay its tool call.
+    #[cfg(feature = "tasks")]
+    pub async fn call_tool_final_outcome_with_handlers(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> McpResult<FinalToolCallOutcome>
+    where
+        IO: Send + 'static,
+    {
+        let deadline = mrtr_operation_deadline(cx, self.request_timeout_policy)?;
+        let responder: OperationMrtrResponder =
+            OperationMrtrResponder::Installed(self.reverse_request_handlers.clone());
+        self.follow_tasks_mrtr(cx, cancellation, deadline, name, arguments, responder)
+            .await
+    }
+
+    /// Calls a Tasks-capable tool and answers bounded input-required rounds
+    /// with an operation-local responder.
+    ///
+    /// `deadline` may tighten the configured absolute timeout; neither a
+    /// continuation nor a responder restarts it. The whole input batch is
+    /// admitted against the initial capability advertisement before `respond`
+    /// runs, and its answers must exactly match the requested keys. A
+    /// synchronous responder must return cooperatively; its result is checked
+    /// for cancellation and timeout before a continuation is sent.
+    ///
+    /// Returns the exact Complete, Task, or InputRequired result algebra.
+    /// Task receipts elected by the native receiver survive a same-poll
+    /// cancellation, leaving explicit task cancellation to the caller. No task
+    /// polling, transport replay, or detached responder is started here.
+    #[cfg(feature = "tasks")]
+    pub async fn call_tool_final_outcome_with_mrtr_retry<F>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: serde_json::Value,
+        respond: F,
+    ) -> McpResult<FinalToolCallOutcome>
+    where
+        F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+        IO: Send + 'static,
+    {
+        let deadline = deadline.min(mrtr_operation_deadline(cx, self.request_timeout_policy)?);
+        self.follow_tasks_mrtr(
+            cx,
+            cancellation,
+            deadline,
+            name,
+            arguments,
+            OperationMrtrResponder::<F, AsyncMrtrResponderFn>::Caller(respond),
+        )
+        .await
+    }
+
+    /// Calls a Tasks-capable tool with a caller-owned asynchronous responder.
+    ///
+    /// The callback may borrow the caller context and admitted input descriptors.
+    /// Its pending future is bounded by the original cancellation domain and
+    /// absolute deadline, and is dropped before any rejected continuation can
+    /// be sent. The callback must not detach work or rely on being polled after
+    /// cancellation. Installed reverse handlers are not used by this operation.
+    ///
+    /// Each request preserves the original Tasks negotiation and tool arguments.
+    /// An elected Task creation receipt wins same-poll cancellation, so accepted
+    /// server work remains addressable; this method never polls or replays it.
+    #[cfg(feature = "tasks")]
+    pub async fn call_tool_final_outcome_with_async_mrtr_retry<A>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: serde_json::Value,
+        respond: A,
+    ) -> McpResult<FinalToolCallOutcome>
+    where
+        A: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+        IO: Send + 'static,
+    {
+        let deadline = deadline.min(mrtr_operation_deadline(cx, self.request_timeout_policy)?);
+        self.follow_tasks_mrtr(
+            cx,
+            cancellation,
+            deadline,
+            name,
+            arguments,
+            OperationMrtrResponder::<SyncMrtrResponderFn, A>::Async(respond),
+        )
+        .await
+    }
+
+    #[cfg(feature = "tasks")]
+    async fn follow_tasks_mrtr<F, A>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: serde_json::Value,
+        mut responder: OperationMrtrResponder<F, A>,
+    ) -> McpResult<FinalToolCallOutcome>
+    where
+        F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+        A: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+        IO: Send + 'static,
+    {
+        self.require_final_tasks_result(OFFICIAL_TASKS_RESULT_DISCRIMINATOR)?;
+        check_mrtr_operation(cx, Some(cancellation), deadline)?;
+        let original_parameters = self.with_final_tasks_client_capability(serde_json::json!({
+            "name": name,
+            "arguments": arguments,
+        }))?;
+        let capabilities = original_parameters["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY].clone();
+        let mut parameters = original_parameters.clone();
+        let mut driver = MrtrDriver::new(
+            cx,
+            deadline,
+            MrtrDriverLimits::new(MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES)?,
+        )?;
+
+        fastmcp_core::runtime::CallerContextFuture::new(cx, async {
+            loop {
+                driver.before_request()?;
+                check_mrtr_operation(cx, Some(cancellation), deadline)?;
+                let result = self
+                    .request_final_core_prepared_with_options(
+                        cx,
+                        "tools/call",
+                        parameters,
+                        Some(cancellation),
+                        Some(deadline),
+                    )
+                    .await?;
+                // The native receive owner has already elected and retired
+                // this response. Preserve its durable task identity before a
+                // late cancellation can hide admitted server-side work.
+                if let CoreResult::Final(FinalCoreResult::ToolsCallTask { result }) = result {
+                    return Ok(FinalToolCallOutcome::Task(result));
+                }
+                check_mrtr_operation(cx, Some(cancellation), deadline)?;
+                let input_required = match result {
+                    CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) => {
+                        return Ok(FinalToolCallOutcome::Complete(result));
+                    }
+                    CoreResult::Final(FinalCoreResult::ToolsCallInputRequired {
+                        result, ..
+                    }) => result,
+                    _ => return Err(unexpected_convenience_result("tools/call")),
+                };
+                if !responder.has_handler() {
+                    return Ok(FinalToolCallOutcome::InputRequired(input_required));
+                }
+                driver.begin_continuation()?;
+                let input_responses = responder
+                    .respond(
+                        cx,
+                        Some(cancellation),
+                        deadline,
+                        &mut driver,
+                        &capabilities,
+                        &input_required,
+                    )
+                    .await?;
+                parameters = mrtr_retry_parameters(
+                    original_parameters.clone(),
+                    &input_required,
+                    input_responses,
+                )?;
+            }
+        })
+        .await
     }
 
     /// Calls a Tasks-capable modern tool while stamping the caller's progress token.
@@ -11696,6 +12980,107 @@ where
             None,
         )
         .await
+    }
+
+    /// Reads a Task with request-local identity, capabilities and cancellation.
+    /// Requested logs are delivered live without changing the shared session.
+    #[cfg(feature = "tasks")]
+    pub async fn get_task_final_with_metadata(
+        &mut self,
+        cx: &Cx,
+        task_id: FinalTaskId,
+        metadata: FinalRequestMeta,
+        cancellation: &McpRequestCancellation,
+        on_log: &mut (dyn FnMut(FinalLogMessageParams) + Send),
+    ) -> McpResult<FinalGetTaskResult>
+    where
+        IO: Send + 'static,
+    {
+        self.require_final_tasks_method(TASK_GET)?;
+        let result: FinalGetTaskResult = self.request_final_tasks_with_callbacks(
+            cx, TASK_GET,
+            FinalGetTaskParams {
+                request: Self::explicit_final_task_request_meta(metadata)?,
+                task_id: task_id.clone(),
+            }, None, Some(cancellation),
+            WebSocketRequestCallbacks { on_log: Some(on_log), ..WebSocketRequestCallbacks::default() },
+        ).await?;
+        if result.task.base().task_id != task_id {
+            return Err(self.close_after_protocol_error(cx,
+                "WebSocket tasks/get response taskId does not match its request").await);
+        }
+        Ok(result)
+    }
+
+    /// Updates an input-required Task with request-local metadata.
+    /// Phase, response kinds and retention are checked before publication and
+    /// again after abandoned connection work has finished settling.
+    #[cfg(feature = "tasks")]
+    pub async fn update_task_final_with_metadata(
+        &mut self,
+        cx: &Cx,
+        task: &FinalTask,
+        input_responses: FinalTaskInputResponses,
+        metadata: FinalRequestMeta,
+        cancellation: &McpRequestCancellation,
+        on_log: &mut (dyn FnMut(FinalLogMessageParams) + Send),
+    ) -> McpResult<FinalUpdateTaskResult>
+    where
+        IO: Send + 'static,
+    {
+        self.require_final_tasks_method(TASK_UPDATE)?;
+        task_wait::admit_task_input(task, &input_responses)?;
+        self.request_final_tasks_with_callbacks(
+            cx, TASK_UPDATE,
+            FinalUpdateTaskParams {
+                request: Self::explicit_final_task_request_meta(metadata)?,
+                task_id: task.base().task_id.clone(), input_responses,
+            }, Some(task), Some(cancellation),
+            WebSocketRequestCallbacks { on_log: Some(on_log), ..WebSocketRequestCallbacks::default() },
+        ).await
+    }
+
+    /// Cancels a Task with request-local metadata and native bounded cleanup.
+    #[cfg(feature = "tasks")]
+    pub async fn cancel_task_final_with_metadata(
+        &mut self,
+        cx: &Cx,
+        task_id: FinalTaskId,
+        metadata: FinalRequestMeta,
+        cancellation: &McpRequestCancellation,
+        on_log: &mut (dyn FnMut(FinalLogMessageParams) + Send),
+    ) -> McpResult<FinalCancelTaskResult>
+    where
+        IO: Send + 'static,
+    {
+        self.require_final_tasks_method(TASK_CANCEL)?;
+        self.request_final_tasks_with_callbacks(
+            cx, TASK_CANCEL,
+            FinalCancelTaskParams {
+                request: Self::explicit_final_task_request_meta(metadata)?, task_id,
+            }, None, Some(cancellation),
+            WebSocketRequestCallbacks { on_log: Some(on_log), ..WebSocketRequestCallbacks::default() },
+        ).await
+    }
+
+    #[cfg(feature = "tasks")]
+    fn explicit_final_task_request_meta(metadata: FinalRequestMeta) -> McpResult<TaskRequestMeta> {
+        if metadata.protocol_version != MODERN_PROTOCOL_VERSION
+            || !metadata
+                .client_capabilities
+                .extensions
+                .as_ref()
+                .and_then(|extensions| extensions.get(fastmcp_protocol::TASKS_EXTENSION))
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(serde_json::Map::is_empty)
+        {
+            return Err(McpError::invalid_params(
+                "Explicit Tasks metadata requires the final protocol and empty Tasks settings",
+            ));
+        }
+        serde_json::from_value(serde_json::to_value(metadata).map_err(McpError::from)?)
+            .map(|meta| TaskRequestMeta { meta })
+            .map_err(|_| McpError::invalid_params("Explicit Tasks metadata is invalid"))
     }
 
     fn require_modern(&self, method: &str) -> McpResult<()> {
@@ -11876,6 +13261,21 @@ where
     where
         IO: Send + 'static,
     {
+        self.request_final_core_prepared_with_options(cx, method, params, None, None)
+            .await
+    }
+
+    async fn request_final_core_prepared_with_options(
+        &mut self,
+        cx: &Cx,
+        method: &str,
+        mut params: serde_json::Value,
+        cancellation: Option<&McpRequestCancellation>,
+        deadline: Option<Instant>,
+    ) -> McpResult<CoreResult>
+    where
+        IO: Send + 'static,
+    {
         self.require_modern(method)?;
         let request =
             CoreRequest::decode(ProtocolEra::Modern2026, method, Some(&params)).map_err(|_| {
@@ -11883,8 +13283,30 @@ where
                     "Modern WebSocket request parameters do not match the method contract",
                 )
             })?;
+        if cx.checkpoint().is_err()
+            || cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+        {
+            return Err(McpError::request_cancelled());
+        }
+        if self.closed {
+            return Err(McpError::internal_error("WebSocket client is closed"));
+        }
+        if let Some(deadline) = deadline {
+            check_mrtr_operation(cx, cancellation, deadline)?;
+        }
+        trace::apply_parameters(&mut params, self.session.outbound_trace_context.as_ref());
+        self.admit_raw_client_request(method, Some(&params))?;
+        // Settling an abandoned request retains its own bounded cleanup
+        // custody. The native request owner rechecks this operation's deadline
+        // after allocation and before any new frame can be sent.
+        let request_id = self.allocate_request_id().await?;
         let received = self
-            .request_with_raw_result(cx, method, Some(params))
+            .request_admitted_with_raw_result_with_deadline(
+                cx,
+                JsonRpcRequest::new(method, Some(params), request_id),
+                cancellation,
+                deadline,
+            )
             .await?;
         if let Some(error) = received.response.error {
             return Err(json_rpc_error_to_mcp(error));
@@ -11985,25 +13407,62 @@ where
         R: serde::de::DeserializeOwned,
         IO: Send + 'static,
     {
-        if cx.checkpoint().is_err() {
-            return Err(self.terminal_cancellation(cx).await);
+        self.request_final_tasks_with_callbacks(
+            cx, method, parameters, input_task, None, WebSocketRequestCallbacks::default(),
+        ).await
+    }
+
+    #[cfg(feature = "tasks")]
+    async fn request_final_tasks_with_callbacks<P, R>(
+        &mut self,
+        cx: &Cx,
+        method: &str,
+        parameters: P,
+        input_task: Option<&FinalTask>,
+        cancellation: Option<&McpRequestCancellation>,
+        callbacks: WebSocketRequestCallbacks<'_>,
+    ) -> McpResult<R>
+    where
+        P: serde::Serialize,
+        R: serde::de::DeserializeOwned,
+        IO: Send + 'static,
+    {
+        if cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+            || cx.checkpoint().is_err()
+            || cx
+                .budget()
+                .deadline
+                .is_some_and(|deadline| cx.now() >= deadline)
+        {
+            return Err(McpError::request_cancelled());
         }
         let params = serde_json::to_value(parameters).map_err(|_| {
             McpError::invalid_params("Modern Tasks request parameters could not serialize")
         })?;
+        // A cancelled control has no connection authority before dispatch.
+        // Settle any earlier abandoned owner, then recheck this caller before
+        // allocating an ID or publishing a new request on the shared socket.
+        self.settle_abandoned_websocket_request().await?;
+        if cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+            || cx.checkpoint().is_err()
+            || cx
+                .budget()
+                .deadline
+                .is_some_and(|deadline| cx.now() >= deadline)
+        {
+            return Err(McpError::request_cancelled());
+        }
         if let Some(task) = input_task {
-            // Allocation drains abandoned operations. Complete that potentially
-            // yielding work before the final retention check, so an expired
-            // snapshot spends neither a new ID nor a new update frame.
-            self.settle_abandoned_websocket_request().await?;
             task_wait::admit_input_retention(task)?;
         }
         let request_id = self.allocate_request_id().await?;
         let received = self
-            .request_admitted_with_raw_result(
+            .request_admitted_with_raw_result_with_deadline_and_callbacks(
                 cx,
                 JsonRpcRequest::new(method, Some(params), request_id),
+                cancellation,
                 None,
+                callbacks,
             )
             .await?;
         if let Some(error) = received.response.error {
@@ -12203,6 +13662,13 @@ where
                 subscription.terminal_response.is_none() && subscription.terminal_error.is_none()
             })
             .map(|subscription| subscription.lifetime.context.clone());
+        let catalog_abandonment = self
+            .live_catalog_subscription
+            .as_ref()
+            .filter(|subscription| {
+                subscription.terminal_response.is_none() && subscription.terminal_error.is_none()
+            })
+            .and_then(|subscription| subscription.abandonment.clone());
         #[cfg(feature = "tasks")]
         let tasks_cx = self
             .live_task_subscription
@@ -12213,12 +13679,34 @@ where
             .map(|subscription| subscription.lifetime.context.clone());
         #[cfg(not(feature = "tasks"))]
         let tasks_cx: Option<Cx> = None;
+        #[cfg(feature = "tasks")]
+        let task_abandonment = self
+            .live_task_subscription
+            .as_ref()
+            .filter(|subscription| {
+                subscription.terminal_response.is_none() && subscription.terminal_error.is_none()
+            })
+            .and_then(|subscription| subscription.abandonment.clone());
+        #[cfg(not(feature = "tasks"))]
+        let task_abandonment: Option<McpRequestCancellation> = None;
         let listener_cancelled = || {
             catalog_cx.as_ref().is_some_and(Cx::is_cancel_requested)
                 || tasks_cx.as_ref().is_some_and(Cx::is_cancel_requested)
+                || catalog_abandonment
+                    .as_ref()
+                    .is_some_and(McpRequestCancellation::is_cancel_requested)
+                || task_abandonment
+                    .as_ref()
+                    .is_some_and(McpRequestCancellation::is_cancel_requested)
         };
         let receiver = self.receiver.as_mut().ok_or(TransportError::Closed)?;
         let mut cancelled = cancellation.map(|signal| Box::pin(signal.cancelled()));
+        let mut catalog_abandoned = catalog_abandonment
+            .as_ref()
+            .map(|signal| Box::pin(signal.cancelled()));
+        let mut task_abandoned = task_abandonment
+            .as_ref()
+            .map(|signal| Box::pin(signal.cancelled()));
         loop {
             if cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
                 || cx.checkpoint().is_err()
@@ -12237,6 +13725,12 @@ where
             let interruptible = std::future::poll_fn(|task_cx| {
                 if cx.checkpoint().is_err()
                     || listener_cancelled()
+                    || catalog_abandoned
+                        .as_mut()
+                        .is_some_and(|signal| signal.as_mut().poll(task_cx).is_ready())
+                    || task_abandoned
+                        .as_mut()
+                        .is_some_and(|signal| signal.as_mut().poll(task_cx).is_ready())
                     || cancelled
                         .as_mut()
                         .is_some_and(|signal| signal.as_mut().poll(task_cx).is_ready())
@@ -12300,28 +13794,27 @@ where
                     "WebSocket modern raw request method has the wrong direction or envelope",
                 ));
             }
+        } else {
+            let method_definition = legacy_2024_11_05_method(method).ok_or_else(|| {
+                McpError::invalid_params(
+                    "WebSocket raw request method is not admitted by MCP 2024-11-05",
+                )
+            })?;
+            if !matches!(
+                method_definition.direction,
+                Legacy2024Direction::ClientToServer | Legacy2024Direction::Bidirectional
+            ) || method_definition.envelope != Legacy2024EnvelopeKind::Request
+            {
+                return Err(McpError::invalid_params(
+                    "WebSocket raw request method has the wrong direction or envelope in MCP 2024-11-05",
+                ));
+            }
         }
-        #[cfg(feature = "legacy-2024-11-05")]
-        let request = CoreRequest::decode(era, method, params).map_err(|_| {
-            McpError::invalid_params(
-                "WebSocket raw request is not admitted by the negotiated protocol era",
-            )
-        })?;
-        #[cfg(not(feature = "legacy-2024-11-05"))]
         CoreRequest::decode(era, method, params).map_err(|_| {
             McpError::invalid_params(
                 "WebSocket raw request is not admitted by the negotiated protocol era",
             )
         })?;
-        #[cfg(feature = "legacy-2024-11-05")]
-        if matches!(
-            request,
-            CoreRequest::Legacy(LegacyCoreRequest::SamplingCreateMessage(_))
-        ) {
-            return Err(McpError::invalid_params(
-                "WebSocket raw request method is server-to-client in MCP 2024-11-05",
-            ));
-        }
         Ok(())
     }
 
@@ -12344,6 +13837,7 @@ where
         self.transient_request = Some(WebSocketTransientRequest {
             request_id,
             subscription,
+            extension_admission: None,
             state: Arc::clone(&state),
         });
         Ok(WebSocketRequestDropGuard { state })
@@ -12381,15 +13875,16 @@ where
         match phase {
             None => Ok(()),
             Some(WebSocketTransientRequestState::ABANDONED_RESPONSE) => {
-                let owner = self
+                // Retirement must transfer the complete frozen owner into its
+                // tombstone before releasing the transient slot. In particular,
+                // dropped extension callbacks still own late server events.
+                let (request_id, subscription) = self
                     .transient_request
-                    .take()
+                    .as_ref()
+                    .map(|owner| (owner.request_id.clone(), owner.subscription))
                     .expect("abandoned request owner");
                 let outcome = self
-                    .retire_committed_request_after_cancellation(
-                        owner.request_id,
-                        owner.subscription,
-                    )
+                    .retire_committed_request_after_cancellation(request_id, subscription)
                     .await;
                 if outcome.code == McpErrorCode::RequestCancelled && !self.closed {
                     Ok(())
@@ -12419,17 +13914,12 @@ where
                 "WebSocket client already owns an active request",
             )),
         }?;
+        self.settle_abandoned_catalog_subscription().await?;
         // A high-level Tasks watch owns no separate writer or receive task.
         // Its Drop marks the retained slot; settle any abandoned RPC first so
         // an uncertain frame can never be followed by a cancellation write.
         #[cfg(feature = "tasks")]
-        if self
-            .live_task_subscription
-            .as_ref()
-            .is_some_and(|subscription| subscription.abandoned)
-        {
-            self.cancel_live_task_subscription().await?;
-        }
+        self.settle_abandoned_task_subscription().await?;
         Ok(())
     }
 
@@ -14757,7 +16247,8 @@ pub struct HttpClient {
     client_capabilities: ClientCapabilities,
     /// Peer identity admitted at connect. `None` only on a modern connection
     /// whose discovery result supplied identity in neither position, which the
-    /// 2026-07-28 schema permits. Exact 2024-11-05 always stores `Some`.
+    /// 2026-07-28 schema permits, or while a retired legacy connection awaits a
+    /// successful reconnect. Ready exact 2024-11-05 connections store `Some`.
     server_info: Option<ServerInfo>,
     #[cfg(feature = "legacy-2024-11-05")]
     legacy_server_capabilities: Option<ServerCapabilities>,
@@ -14774,10 +16265,14 @@ pub struct HttpClient {
     /// ordinary requests can keep using this connection while events are
     /// drained one at a time.
     live_subscription: Option<ModernHttpSubscriptionListener>,
+    /// Identity binding for independent caller-owned recovering observers.
+    http_subscription_owner: Arc<()>,
     /// At most one incremental official Tasks listener. HTTP catalog listen
     /// and Tasks listen use separate SSE POSTs, so both may be live.
     #[cfg(feature = "tasks")]
     live_task_subscription: Option<ModernHttpSubscriptionListener>,
+    #[cfg(feature = "tasks")]
+    task_owner: Arc<()>,
     /// Modern request-only `io.modelcontextprotocol/logLevel`. Absent until
     /// [`Self::set_log_level_typed`] stores a severity; never sent as the
     /// removed final `logging/setLevel` RPC.
@@ -15029,17 +16524,41 @@ impl HttpSubscriptionListener<'_> {
 /// terminal outcome. Each operation receives the owning HTTP, Unix stdio or
 /// WebSocket client, so every wire request uses that client's sole monotonic
 /// JSON-RPC ID allocator.
-/// This in-process handle does not persist or resume Tasks across a restart.
+/// Handles returned by an attach operation retain that client instance. Other
+/// clients are refused before any requests or callbacks, even if both peers
+/// report the same Task identifier and creation time. To resume on a fresh
+/// connection, explicitly attach by ID and use its authoritative snapshot.
 #[cfg(feature = "tasks")]
 #[derive(Clone, Debug)]
 pub struct FinalTaskHandle {
     task: FinalTask,
+    // Clones of a creation receipt share its first client selection.
+    owner: Arc<std::sync::OnceLock<Arc<()>>>,
 }
 
 #[cfg(feature = "tasks")]
 impl FinalTaskHandle {
     fn new(task: FinalTask) -> Self {
-        Self { task }
+        Self {
+            task,
+            owner: Arc::default(),
+        }
+    }
+
+    fn attached(task: FinalTask, owner: &Arc<()>) -> Self {
+        Self {
+            task,
+            owner: Arc::new(std::sync::OnceLock::from(Arc::clone(owner))),
+        }
+    }
+
+    fn ensure_task_owner(&self, owner: &Arc<()>) -> McpResult<()> {
+        let retained = self.owner.get_or_init(|| Arc::clone(owner));
+        if Arc::ptr_eq(retained, owner) {
+            Ok(())
+        } else {
+            Err(McpError::invalid_request("Task handle belongs to a different client"))
+        }
     }
 
     /// Returns the last task snapshot admitted for this handle.
@@ -15116,6 +16635,7 @@ impl FinalTaskHandle {
         cx: &Cx,
         client: &mut HttpClient,
     ) -> Result<&FinalTask, HttpClientError> {
+        self.ensure_task_owner(&client.task_owner)?;
         if self.is_terminal() {
             return Ok(&self.task);
         }
@@ -15139,6 +16659,7 @@ impl FinalTaskHandle {
         client: &mut HttpClient,
         input_responses: FinalTaskInputResponses,
     ) -> Result<FinalUpdateTaskResult, HttpClientError> {
+        self.ensure_task_owner(&client.task_owner)?;
         client
             .submit_final_task_input(cx, &self.task, input_responses)
             .await
@@ -15154,6 +16675,7 @@ impl FinalTaskHandle {
         cx: &Cx,
         client: &mut HttpClient,
     ) -> Result<FinalCancelTaskResult, HttpClientError> {
+        self.ensure_task_owner(&client.task_owner)?;
         client.cancel_final_task(cx, self.task_id().clone()).await
     }
 
@@ -15168,16 +16690,38 @@ impl FinalTaskHandle {
     /// returns an exhausted watcher without opening a subscription. A live
     /// watcher stops after yielding its first terminal Task snapshot. An
     /// acknowledgement accepting no Task IDs is yielded once and exhausts
-    /// the watcher without changing its retained snapshot.
+    /// the watcher without changing its retained snapshot. Finite Task
+    /// retention bounds opening, ingress and reconciliation. An expired
+    /// nonterminal handle returns an exhausted watcher without allocating a
+    /// request ID. The opening caller's cancellation and deadline remain
+    /// authoritative for every later read.
     pub async fn watch<'client, 'handle>(
         &'handle mut self,
         cx: &Cx,
         client: &'client mut HttpClient,
         limits: sse::SseLimits,
     ) -> Result<FinalTaskWatch<'client, 'handle>, HttpClientError> {
+        self.ensure_task_owner(&client.task_owner)?;
         if self.is_terminal() {
             return Ok(FinalTaskWatch {
                 listener: None,
+                observation: None,
+                stop_reason: task_wait::ready_outcome(self.task()),
+                handle: self,
+                client,
+            });
+        }
+        if cx.checkpoint().is_err() {
+            return Err(HttpClientError::CoreResult(McpError::request_cancelled()));
+        }
+        let observation = task_wait::HttpTaskWatchObservation::new(cx, self.task())
+            .map_err(HttpClientError::CoreResult)?;
+        let caller = observation.caller_for(cx);
+        if let Some(reason) = observation.stop(&caller, cx) {
+            return Ok(FinalTaskWatch {
+                listener: None,
+                observation: Some(observation),
+                stop_reason: Some(reason),
                 handle: self,
                 client,
             });
@@ -15192,11 +16736,40 @@ impl FinalTaskHandle {
                 "final task handle could not compose its task subscription filter",
             ))
         })?;
-        let listener = client
-            .open_final_task_watch_listener(cx, notifications, limits)
-            .await?;
+        let mut listener = None;
+        let opened = observation
+            .guard(&caller, cx, async {
+                listener = Some(
+                    client
+                        .open_final_task_watch_listener(&caller, notifications, limits)
+                        .await?,
+                );
+                Ok::<(), HttpClientError>(())
+            })
+            .await;
+        let stop_reason = match opened {
+            Ok(result) => {
+                result?;
+                None
+            }
+            Err(reason) => {
+                if let Some(mut listener) = listener.take() {
+                    listener.cancel();
+                }
+                if matches!(
+                    reason,
+                    FinalTaskWaitOutcome::ObservationCancelled
+                        | FinalTaskWaitOutcome::DeadlineElapsed
+                ) {
+                    return Err(HttpClientError::CoreResult(McpError::request_cancelled()));
+                }
+                Some(reason)
+            }
+        };
         Ok(FinalTaskWatch {
-            listener: Some(listener),
+            listener,
+            observation: Some(observation),
+            stop_reason,
             handle: self,
             client,
         })
@@ -15256,27 +16829,52 @@ pub enum FinalTaskWatchEvent {
 #[cfg(feature = "tasks")]
 pub struct FinalTaskWatch<'client, 'handle> {
     listener: Option<ModernHttpSubscriptionListener>,
+    observation: Option<task_wait::HttpTaskWatchObservation>,
+    stop_reason: Option<FinalTaskWaitOutcome>,
     handle: &'handle mut FinalTaskHandle,
     client: &'client mut HttpClient,
 }
 
 #[cfg(feature = "tasks")]
 impl FinalTaskWatch<'_, '_> {
+    /// Returns the latest admitted Task without relinquishing the watch.
+    #[must_use]
+    pub fn task(&self) -> &FinalTask {
+        self.handle.task()
+    }
+
+    /// Returns a local observation limit or admitted terminal Task outcome.
+    ///
+    /// Stream completion, server cancellation, an empty acknowledgement and
+    /// protocol or transport errors do not imply a durable Task outcome.
+    #[must_use]
+    pub const fn stop_reason(&self) -> Option<FinalTaskWaitOutcome> {
+        self.stop_reason
+    }
+
     /// Reads one task watcher event, skipping exact repeated Task snapshots.
     ///
     /// `None` is returned after a terminal Task snapshot or subscription result
     /// was yielded, after an acknowledgement accepted no Task IDs, or
-    /// immediately when the handle was already terminal when the watcher
-    /// opened. A Task terminal or empty acknowledgement closes only this
+    /// when Task retention expires, or immediately when the handle was
+    /// already terminal or expired when the watcher opened. Inspect
+    /// [`Self::stop_reason`] to distinguish these local outcomes. A Task
+    /// terminal, expiry or empty acknowledgement closes only this
     /// response body; buffered later snapshots cannot change the handle.
     ///
     /// A changed notification with an equal or older update instant triggers
-    /// one `tasks/get` under this same caller context and the client's request
-    /// timeout policy. That read produces [`FinalTaskWatchEvent::TaskReconciled`]
+    /// one `tasks/get` under the opening caller context and the client's request
+    /// timeout policy. This read also meets Task retention and the current
+    /// waiter's cancellation and deadline without replacing the opening clock.
+    /// That read produces [`FinalTaskWatchEvent::TaskReconciled`]
     /// instead of treating the notification as authoritative. Failed or
     /// cancelled reconciliation closes this watch and preserves its previous
     /// snapshot. Dropping the reconciliation future also closes this watch;
     /// a later attempt must explicitly poll or open a new watch.
+    ///
+    /// Exact repeated snapshots yield to the caller's executor before reading
+    /// another event, so a ready stream cannot starve cancellation or sibling
+    /// work while this operation waits for a changed snapshot.
     pub async fn next_event(
         &mut self,
         cx: &Cx,
@@ -15294,13 +16892,35 @@ impl FinalTaskWatch<'_, '_> {
         &mut self,
         cx: &Cx,
     ) -> Result<Option<FinalTaskWatchEvent>, HttpClientError> {
+        if self.listener.is_none() {
+            return Ok(None);
+        }
+        let waiter = http_auth::caller::with_caller(cx, || {
+            Cx::current().expect("HTTP Task watch waiter is installed")
+        });
+        let caller = self
+            .observation
+            .as_ref()
+            .expect("a live HTTP Task watch has an observation budget")
+            .caller_for(&waiter);
         loop {
             let Some(listener) = self.listener.as_mut() else {
                 return Ok(None);
             };
-            let event = listener.next_event(cx).await.map_err(|error| {
-                HttpClientError::Connection(ClientHttpConnectionError::SubscriptionsListen(error))
-            })?;
+            let event = match self
+                .observation
+                .as_ref()
+                .expect("a live HTTP Task watch has an observation budget")
+                .guard(&caller, &waiter, listener.next_event(&caller))
+                .await
+            {
+                Ok(result) => result.map_err(|error| {
+                    HttpClientError::Connection(ClientHttpConnectionError::SubscriptionsListen(
+                        error,
+                    ))
+                })?,
+                Err(reason) => return self.stop_observing(reason, false),
+            };
             match event {
                 None => {
                     self.listener = None;
@@ -15336,37 +16956,75 @@ impl FinalTaskWatch<'_, '_> {
                         .handle
                         .snapshot_is_identical(&notification.params.task)?
                     {
+                        // One body frame may contain many identical snapshots,
+                        // and a peer can keep subsequent frames ready. Discarding
+                        // them must still return control to the caller's executor
+                        // so sibling cancellation and deadlines can run.
+                        asupersync::runtime::yield_now().await;
                         continue;
                     }
-                    if self
+                    let reconcile = self
                         .handle
-                        .notification_needs_reconciliation(&notification.params.task)?
-                    {
+                        .notification_needs_reconciliation(&notification.params.task)?;
+                    let mut retained_listener = None;
+                    let task = if reconcile {
                         // Retain ownership in this future while awaiting the
                         // read: cancellation/drop cannot forget the conflict
                         // and silently resume the old notification stream.
-                        let listener = self.listener.take();
-                        let task = self
-                            .client
-                            .get_final_task_snapshot(cx, self.handle.task_id().clone())
-                            .await?;
-                        self.handle.admit_snapshot(task)?;
-                        if !self.handle.is_terminal() {
-                            self.listener = listener;
+                        retained_listener = self.listener.take();
+                        match self
+                            .observation
+                            .as_ref()
+                            .expect("a live HTTP Task watch has an observation budget")
+                            .guard(
+                                &caller,
+                                &waiter,
+                                self.client.get_final_task_snapshot(
+                                    &caller,
+                                    self.handle.task_id().clone(),
+                                ),
+                            )
+                            .await
+                        {
+                            Ok(result) => result?,
+                            Err(reason) => return self.stop_observing(reason, true),
                         }
-                        return Ok(Some(FinalTaskWatchEvent::TaskReconciled {
+                    } else {
+                        notification.params.task.clone()
+                    };
+                    task_wait::admit_identity(self.handle.task(), &task)
+                        .map_err(HttpClientError::CoreResult)?;
+                    let observation = self
+                        .observation
+                        .as_mut()
+                        .expect("a live HTTP Task watch has an observation budget");
+                    observation
+                        .refresh_retention(&caller, &task)
+                        .map_err(HttpClientError::CoreResult)?;
+                    if let Some(reason) = observation.stop(&caller, &waiter) {
+                        return self.stop_observing(reason, reconcile);
+                    }
+                    // Identity, exact-repeat suppression and the refreshed
+                    // lifetime have already been admitted. Commit immediately
+                    // after the final fence instead of serializing the two
+                    // snapshots again while their retention clock advances.
+                    self.handle.task = task;
+                    if self.handle.is_terminal() {
+                        self.stop_reason = task_wait::ready_outcome(self.handle.task());
+                        if let Some(mut listener) = self.listener.take() {
+                            listener.cancel();
+                        }
+                    } else if reconcile {
+                        self.listener = retained_listener;
+                    }
+                    return Ok(Some(if reconcile {
+                        FinalTaskWatchEvent::TaskReconciled {
                             observed: Box::new(notification),
                             authoritative: self.handle.task().clone(),
-                        }));
-                    }
-                    self.handle
-                        .admit_snapshot(notification.params.task.clone())?;
-                    if self.handle.is_terminal()
-                        && let Some(mut listener) = self.listener.take()
-                    {
-                        listener.cancel();
-                    }
-                    return Ok(Some(FinalTaskWatchEvent::TaskUpdated(notification)));
+                        }
+                    } else {
+                        FinalTaskWatchEvent::TaskUpdated(notification)
+                    }));
                 }
                 Some(ModernHttpSubscriptionListenEvent::Terminal {
                     subscription_id,
@@ -15395,6 +17053,48 @@ impl FinalTaskWatch<'_, '_> {
                 }
             }
         }
+    }
+
+    fn stop_observing(
+        &mut self,
+        reason: FinalTaskWaitOutcome,
+        reconciling: bool,
+    ) -> Result<Option<FinalTaskWatchEvent>, HttpClientError> {
+        use http_executor::{ModernHttpExecutorError, ModernHttpSubscriptionListenError};
+
+        self.stop_reason = Some(reason);
+        let subscription_id = self
+            .listener
+            .as_ref()
+            .map(|listener| listener.request_id().clone());
+        if let Some(mut listener) = self.listener.take() {
+            listener.cancel();
+        }
+        // Preserve the native HTTP API's distinct cancellation receipts for a
+        // stream and its one authoritative read. Expiry only stops observation.
+        let error = match reason {
+            FinalTaskWaitOutcome::ObservationCancelled if !reconciling => {
+                return Err(HttpClientError::Connection(
+                    ClientHttpConnectionError::SubscriptionsListen(
+                        ModernHttpSubscriptionListenError::CallerCancelled {
+                            request_id: subscription_id.expect("a stopped stream has an owner"),
+                        },
+                    ),
+                ));
+            }
+            FinalTaskWaitOutcome::ObservationCancelled => ModernHttpExecutorError::Cancelled,
+            FinalTaskWaitOutcome::DeadlineElapsed => ModernHttpExecutorError::Transport(
+                asupersync::http::h1::ClientError::DeadlineExceeded,
+            ),
+            _ => return Ok(None),
+        };
+        Err(HttpClientError::Connection(if reconciling {
+            ClientHttpConnectionError::Modern(ModernHttpClientError::Executor(error))
+        } else {
+            ClientHttpConnectionError::SubscriptionsListen(
+                ModernHttpSubscriptionListenError::Executor(error),
+            )
+        }))
     }
 }
 
@@ -15565,42 +17265,14 @@ impl HttpClient {
                 }
                 #[cfg(feature = "legacy-2024-11-05")]
                 ProtocolEra::Legacy2024 => {
-                    let parameters = serde_json::to_value(InitializeParams {
-                        protocol_version: PROTOCOL_VERSION.to_owned(),
-                        capabilities: client_capabilities.clone(),
-                        client_info: client_info.clone(),
-                    })
-                    .map_err(|_| HttpClientError::LegacyInitializationInvalidResult)?;
-                    let response = connection
-                        .request(cx, "initialize", parameters, RequestId::Number(1))
-                        .await
-                        .map_err(HttpClientError::Connection)?;
-                    let ClientHttpResponse::Legacy(JsonRpcMessage::Response(response)) = response
-                    else {
-                        return Err(HttpClientError::LegacyInitializationInvalidResult);
-                    };
-                    if response.error.is_some() {
-                        return Err(HttpClientError::LegacyInitializationRejected);
-                    }
-                    let value = response
-                        .result
-                        .ok_or(HttpClientError::LegacyInitializationMissingResult)?;
-                    let initialization = serde_json::from_value::<InitializeResult>(value)
-                        .map_err(|_| HttpClientError::LegacyInitializationInvalidResult)?;
-                    if initialization.protocol_version != PROTOCOL_VERSION {
-                        return Err(
-                            HttpClientError::LegacyInitializationUnsupportedProtocolVersion {
-                                actual: initialization.protocol_version,
-                            },
-                        );
-                    }
-                    connection.record_legacy_negotiated_protocol_version(
-                        initialization.protocol_version.clone(),
-                    );
-                    connection
-                        .notify(cx, "notifications/initialized", None)
-                        .await
-                        .map_err(HttpClientError::Connection)?;
+                    let initialization = Self::initialize_legacy_connection(
+                        cx,
+                        &mut connection,
+                        &client_info,
+                        &client_capabilities,
+                        RequestId::Number(1),
+                    )
+                    .await?;
                     (
                         // Exact 2024-11-05 `initialize` requires `serverInfo`,
                         // so the legacy arm always yields an identity.
@@ -15639,12 +17311,143 @@ impl HttpClient {
             final_cache_ttl_diagnostics: VecDeque::new(),
             mcp_apps_settings,
             live_subscription: None,
+            http_subscription_owner: Arc::new(()),
             #[cfg(feature = "tasks")]
             live_task_subscription: None,
+            #[cfg(feature = "tasks")]
+            task_owner: Arc::new(()),
             final_log_level: None,
             final_server_notifications: VecDeque::new(),
             final_progress_notifications: VecDeque::new(),
         })
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    async fn initialize_legacy_connection(
+        cx: &Cx,
+        connection: &mut ClientHttpConnection,
+        client_info: &ClientInfo,
+        client_capabilities: &ClientCapabilities,
+        request_id: RequestId,
+    ) -> Result<InitializeResult, HttpClientError> {
+        let parameters = serde_json::to_value(InitializeParams {
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            capabilities: client_capabilities.clone(),
+            client_info: client_info.clone(),
+        })
+        .map_err(|_| HttpClientError::LegacyInitializationInvalidResult)?;
+        let response = connection
+            .request(cx, "initialize", parameters, request_id)
+            .await
+            .map_err(HttpClientError::Connection)?;
+        let ClientHttpResponse::Legacy(JsonRpcMessage::Response(response)) = response else {
+            return Err(HttpClientError::LegacyInitializationInvalidResult);
+        };
+        if response.error.is_some() {
+            return Err(HttpClientError::LegacyInitializationRejected);
+        }
+        let value = response
+            .result
+            .ok_or(HttpClientError::LegacyInitializationMissingResult)?;
+        let initialization = serde_json::from_value::<InitializeResult>(value)
+            .map_err(|_| HttpClientError::LegacyInitializationInvalidResult)?;
+        if initialization.protocol_version != PROTOCOL_VERSION {
+            return Err(
+                HttpClientError::LegacyInitializationUnsupportedProtocolVersion {
+                    actual: initialization.protocol_version,
+                },
+            );
+        }
+        connection
+            .notify(cx, "notifications/initialized", None)
+            .await
+            .map_err(HttpClientError::Connection)?;
+        connection.record_legacy_negotiated_protocol_version(
+            initialization.protocol_version.clone(),
+        );
+        Ok(initialization)
+    }
+
+    /// Reconnects an already selected exact-2024 HTTP+SSE client.
+    ///
+    /// This is an explicit new session, with a fresh SSE GET, validated message
+    /// endpoint, `initialize`, and `notifications/initialized`. The original
+    /// policy and endpoint bundle remain immutable, including an `Auto` plan;
+    /// this operation never repeats modern discovery or changes protocol era.
+    /// Client identity, callback handlers, capabilities and request limits are
+    /// retained. Server identity, capabilities and instructions are refreshed.
+    ///
+    /// An admitted attempt first retires the old receive owner, callbacks and
+    /// pending request waiters. Old requests may already have reached the peer;
+    /// none are replayed, and subscriptions and logging settings are not
+    /// silently restored. Request IDs continue increasing across generations.
+    ///
+    /// Both successful and failed admitted attempts count against the same
+    /// eight-attempt lifetime bound as the raw legacy transport. One ordinary
+    /// absolute request timeout covers retirement, GET and initialization,
+    /// with the caller's earlier deadline or cancellation taking precedence.
+    ///
+    /// Preflight refusal leaves a ready connection unchanged. After retirement,
+    /// an error, cancellation or dropped future leaves the old generation
+    /// stopped and its server metadata cleared. A later explicit attempt can
+    /// recover it while attempts remain. A new connection becomes visible only
+    /// after the entire initialization succeeds. Modern clients are refused
+    /// without network I/O or state changes.
+    #[cfg(feature = "legacy-2024-11-05")]
+    pub async fn reconnect_legacy_with_cx(&mut self, cx: &Cx) -> Result<(), HttpClientError> {
+        let deadline = cx.now().saturating_add_nanos(
+            u64::try_from(self.request_timeout_policy.absolute_timeout().as_nanos())
+                .unwrap_or(u64::MAX),
+        );
+        let (connection, initialization) = wait_for_http_operation(
+            cx,
+            None,
+            deadline,
+            "Legacy HTTP reconnect absolute timeout exceeded",
+            async {
+                // This method holds the client's exclusive borrow, so no
+                // sibling can consume its allocator between this preflight
+                // and the allocation after connection admission.
+                if self.next_id.load(Ordering::Relaxed) >= i64::MAX as u64 {
+                    return Err(HttpClientError::RequestIdExhausted);
+                }
+                self.connection
+                    .begin_legacy_reconnect(cx)
+                    .map_err(HttpClientError::Connection)?;
+                self.server_info = None;
+                self.legacy_server_capabilities = None;
+                self.instructions = None;
+                self.final_result_cache.clear();
+                self.final_cache_ttl_diagnostics.clear();
+                self.final_server_notifications.clear();
+                self.final_progress_notifications.clear();
+
+                let request_id = self.next_request_id()?;
+                let mut candidate = self
+                    .connection
+                    .open_legacy_reconnect(cx)
+                    .await
+                    .map_err(HttpClientError::Connection)?;
+                let initialization = Self::initialize_legacy_connection(
+                    cx,
+                    candidate.connection_mut(),
+                    &self.client_info,
+                    &self.client_capabilities,
+                    request_id,
+                )
+                .await?;
+                Ok((candidate, initialization))
+            },
+        )
+        .await?;
+
+        // Publish only after the operation guard has checked cancellation and
+        // its absolute deadline on the completing poll.
+        self.connection = connection.into_connection();
+        self.server_info = Some(initialization.server_info);
+        self.legacy_server_capabilities = Some(initialization.capabilities);
+        self.instructions = initialization.instructions;
+        Ok(())
     }
 
     /// Returns the negotiated protocol era.
@@ -15834,8 +17637,9 @@ impl HttpClient {
     /// Returns the server identity admitted by discovery or initialization.
     ///
     /// `None` means a modern peer supplied identity in neither the final
-    /// `_meta` position nor the pre-2026 top-level sibling. Exact 2024-11-05
-    /// `initialize` requires `serverInfo`, so a legacy connection always
+    /// `_meta` position nor the pre-2026 top-level sibling, or a retired legacy
+    /// generation has not yet reconnected successfully. Exact 2024-11-05
+    /// `initialize` requires `serverInfo`, so a ready legacy connection
     /// returns `Some`.
     #[must_use]
     pub const fn server_info(&self) -> Option<&ServerInfo> {
@@ -15910,20 +17714,34 @@ impl HttpClient {
         cache: &'a mut FinalResultCache,
         server: &'a mut VecDeque<ServerNotification>,
         progress: &'a mut VecDeque<FinalProgressNotificationParams>,
-    ) -> impl FnMut(http_executor::ModernHttpRequestScopedNotification) + Send + 'a {
+    ) -> impl FnMut(http_executor::ModernHttpRequestScopedNotification) -> McpResult<()> + Send + 'a
+    {
         move |notification| match notification {
             http_executor::ModernHttpRequestScopedNotification::Server(notification) => {
+                // An admitted invalidation must retire stale cache state even
+                // when the event queue cannot retain another item.
                 cache.invalidate_notification(&notification);
+                if server.len() >= MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS {
+                    return Err(McpError::invalid_request(
+                        FINAL_SERVER_NOTIFICATION_QUEUE_OVERFLOW_ERROR,
+                    ));
+                }
                 server.push_back(notification);
+                Ok(())
             }
             http_executor::ModernHttpRequestScopedNotification::Progress(notification) => {
+                if progress.len() >= MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS {
+                    return Err(McpError::invalid_request(
+                        FINAL_SERVER_NOTIFICATION_QUEUE_OVERFLOW_ERROR,
+                    ));
+                }
                 progress.push_back(notification);
+                Ok(())
             }
-            http_executor::ModernHttpRequestScopedNotification::Ignored => {}
         }
     }
 
-    /// Prepares an independent ordinary modern HTTP request without sending it.
+/// Prepares an independent ordinary modern HTTP request without sending it.
     ///
     /// The returned handle owns its POST, response events, and cancellation,
     /// so several handles can be driven concurrently without borrowing this
@@ -17090,12 +18908,14 @@ impl HttpClient {
     /// never sends `logging/setLevel`. An exact 2024-11-05 session must use
     /// the legacy `logging/setLevel` verb instead.
     pub fn set_log_level_typed(&mut self, level: LoggingLevel) -> Result<(), HttpClientError> {
-        match self.selected_protocol_era() {
-            ProtocolEra::Modern2026 => {
+        match &mut self.connection {
+            ClientHttpConnection::Modern(client) => {
+                client.set_log_level(level);
                 self.final_log_level = Some(level);
                 Ok(())
             }
-            ProtocolEra::Legacy2024 => Err(HttpClientError::CoreResult(McpError::invalid_params(
+            #[cfg(feature = "legacy-2024-11-05")]
+            ClientHttpConnection::LegacySse(_) => Err(HttpClientError::CoreResult(McpError::invalid_params(
                 "modern request logLevel metadata is only for MCP 2026-07-28",
             ))),
         }
@@ -17561,8 +19381,10 @@ impl HttpClient {
     /// produced. If `review` refuses a binding of the refreshed schema, no
     /// retry is sent. An `input_required` result is returned, not followed.
     /// Every refreshed catalog page comes from the peer, including when its
-    /// cursor repeats a previously cacheable page. Page/item/byte bounds apply,
-    /// and one absolute timeout covers the initial call, refresh and retry.
+    /// cursor repeats a previously cacheable page. The complete catalog must
+    /// retain one cache scope and local generation and contain unique tool
+    /// names before review runs. Page/item/byte/cursor bounds apply, and one
+    /// absolute timeout covers the initial call, refresh and retry.
     /// The explicit caller owns that timeout and must supply a timer driver
     /// and effective time capability whenever the operation waits.
     pub async fn call_tool_with_parameter_headers(
@@ -17605,7 +19427,7 @@ impl HttpClient {
                     outcome => return outcome,
                 }
                 let refreshed = self
-                    .refreshed_parameter_headers(cx, reviewed, review)
+                    .refreshed_parameter_headers(cx, None, reviewed, review)
                     .await?;
                 self.request_final_core_with_optional_cancellation(
                     cx,
@@ -17624,63 +19446,156 @@ impl HttpClient {
     async fn refreshed_parameter_headers(
         &mut self,
         cx: &Cx,
+        cancellation: Option<&McpRequestCancellation>,
         reviewed: &http_executor::parameter_headers::ReviewedToolHeaders,
         review: &dyn Fn(&fastmcp_protocol::http_headers::ParameterHeaderBinding) -> bool,
     ) -> Result<http_executor::parameter_headers::ReviewedToolHeaders, HttpClientError> {
         const MAX_REFRESH_PAGES: usize = 64;
-        self.final_result_cache
-            .invalidate_result_set(&FinalCacheResultSet::Tools);
         let mut budget = PaginationBudget::for_request(self.request_timeout_policy);
         budget.limits.pages = MAX_REFRESH_PAGES;
-        let mut cursor: Option<String> = None;
-        loop {
-            budget.begin_page()?;
-            let parameters = match cursor.take() {
-                Some(cursor) => serde_json::json!({"cursor":cursor}),
-                None => serde_json::json!({}),
-            };
-            let (result, _) = self
-                .request_final_core_with_cache_policy(
-                    cx,
-                    None,
-                    "tools/list",
-                    parameters,
-                    None,
-                    false,
-                )
-                .await?;
-            let (items, next_cursor) = catalog_page("tools/list", &result)?;
-            budget.account_core_page(&result, items)?;
-            cursor = budget.admit_next_cursor(next_cursor)?;
-            let CoreResult::Final(FinalCoreResult::ToolsList { result, .. }) = result else {
-                return Err(HttpClientError::CoreResult(McpError::invalid_request(
-                    "Parameter-header refresh requires a final tools/list result",
-                )));
-            };
-            let payload = result.payload;
-            if let Some(tool) = payload
-                .tools
-                .into_iter()
-                .find(|tool| tool.name == reviewed.tool_name())
-            {
-                return reviewed
-                    .re_review(tool.input_schema, review)
-                    .map_err(|error| {
-                        HttpClientError::Connection(ClientHttpConnectionError::Modern(
-                            ModernHttpClientError::ParameterHeaders(error),
-                        ))
-                    });
-            }
-            if cursor.is_none() {
-                break;
-            }
+        self.refreshed_parameter_headers_with_budget(cx, cancellation, reviewed, review, budget)
+            .await
+    }
+
+    /// Shares full-catalog admission between one-round and MRTR header repair.
+    async fn refreshed_parameter_headers_with_budget(
+        &mut self,
+        cx: &Cx,
+        cancellation: Option<&McpRequestCancellation>,
+        reviewed: &http_executor::parameter_headers::ReviewedToolHeaders,
+        review: &dyn Fn(&fastmcp_protocol::http_headers::ParameterHeaderBinding) -> bool,
+        mut budget: PaginationBudget,
+    ) -> Result<http_executor::parameter_headers::ReviewedToolHeaders, HttpClientError> {
+        if cx.checkpoint().is_err()
+            || cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+        {
+            return Err(McpError::request_cancelled().into());
         }
-        Err(HttpClientError::CoreResult(McpError::invalid_params(
-            format!(
-                "Tool '{}' is not listed after refreshing tools/list",
-                reviewed.tool_name()
-            ),
-        )))
+        budget.check_deadline()?;
+        let runtime_now = cx.now();
+        let wall_now = Instant::now();
+        let remaining = budget.deadline.saturating_duration_since(wall_now);
+        let remaining = cx.budget().deadline.map_or(remaining, |deadline| {
+            remaining.min(Duration::from_nanos(deadline.duration_since(runtime_now)))
+        });
+        budget.deadline = budget.deadline.min(wall_now + remaining);
+        let deadline = runtime_now
+            .saturating_add_nanos(u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX));
+        // The public call's original absolute deadline still encloses this
+        // refresh. Also bound a pending page by the traversal's own deadline.
+        wait_for_http_operation(
+            cx,
+            cancellation,
+            deadline,
+            PAGINATION_DEADLINE_ERROR,
+            async {
+                self.final_result_cache
+                    .invalidate_result_set(&FinalCacheResultSet::Tools);
+                let mut cursor: Option<String> = None;
+                let mut baseline = None;
+                let mut names = std::collections::HashSet::new();
+                let mut schema = None;
+                loop {
+                    if cx.checkpoint().is_err()
+                        || cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                    {
+                        return Err(McpError::request_cancelled().into());
+                    }
+                    budget.begin_page()?;
+                    let parameters = match cursor.take() {
+                        Some(cursor) => serde_json::json!({"cursor":cursor}),
+                        None => serde_json::json!({}),
+                    };
+                    // A repeated opaque cursor is another network request, never
+                    // permission to reuse a page from before the schema refusal.
+                    let (result, state) = self
+                        .request_final_core_with_cache_policy(
+                            cx,
+                            cancellation,
+                            "tools/list",
+                            parameters,
+                            None,
+                            false,
+                        )
+                        .await?;
+                    if cx.checkpoint().is_err()
+                        || cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                    {
+                        return Err(McpError::request_cancelled().into());
+                    }
+                    let (items, next_cursor) = catalog_page("tools/list", &result)?;
+                    budget.account_core_page(&result, items)?;
+                    cursor = budget.admit_next_cursor(next_cursor)?;
+                    let CoreResult::Final(FinalCoreResult::ToolsList { result, .. }) = result
+                    else {
+                        return Err(McpError::invalid_request(
+                            "Parameter-header refresh requires a final tools/list result",
+                        )
+                        .into());
+                    };
+                    let state = state.ok_or_else(|| {
+                        McpError::invalid_request(
+                            "Parameter-header refresh requires a final catalog cache identity",
+                        )
+                    })?;
+                    let identity = (state.generation, state.scope);
+                    if state.generation
+                        != self
+                            .final_result_cache
+                            .begin_fetch(&FinalCacheResultSet::Tools)
+                        || state.miss == Some(FinalCacheMiss::Invalidated)
+                        || baseline.is_some_and(|previous| previous != identity)
+                    {
+                        self.final_result_cache
+                            .invalidate_result_set(&FinalCacheResultSet::Tools);
+                        return Err(McpError::invalid_request(
+                            "Parameter-header refresh catalog changed during pagination",
+                        )
+                        .into());
+                    }
+                    baseline.get_or_insert(identity);
+                    for tool in result.payload.tools {
+                        let selected = tool.name == reviewed.tool_name();
+                        // Match managed catalog admission: duplicate siblings are
+                        // invalid too, even when the selected schema is identical.
+                        if !names.insert(tool.name) {
+                            return Err(McpError::invalid_request(
+                                "Parameter-header refresh catalog contains duplicate tool names",
+                            )
+                            .into());
+                        }
+                        if selected {
+                            schema = Some(tool.input_schema);
+                        }
+                    }
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                budget.check_deadline()?;
+                let schema = schema.ok_or_else(|| {
+                    McpError::invalid_params(format!(
+                        "Tool '{}' is not listed after refreshing tools/list",
+                        reviewed.tool_name()
+                    ))
+                })?;
+                // No binding is reviewed until later pages can no longer make the
+                // selected definition ambiguous or change its catalog identity.
+                let refreshed = reviewed.re_review(schema, review).map_err(|error| {
+                    HttpClientError::Connection(ClientHttpConnectionError::Modern(
+                        ModernHttpClientError::ParameterHeaders(error),
+                    ))
+                });
+                if cx.checkpoint().is_err()
+                    || cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
+                {
+                    return Err(McpError::request_cancelled().into());
+                }
+                budget.check_deadline()?;
+                refreshed
+            },
+        )
+        .await
     }
 
     /// Calls one tool under a caller-owned cancellation domain.
@@ -18350,7 +20265,7 @@ impl HttpClient {
     ) -> Result<FinalTaskHandle, HttpClientError> {
         self.get_final_task_snapshot(cx, task_id)
             .await
-            .map(FinalTaskHandle::new)
+            .map(|task| FinalTaskHandle::attached(task, &self.task_owner))
     }
 
     /// Requests cancellation for one exact final Tasks identifier.
@@ -18847,6 +20762,11 @@ impl StdioRequestExecutor {
     /// A completed handle is observed with [`Self::try_take_response`] after
     /// the owning [`Client`] drives ingress.
     ///
+    /// Exact-2024 executors validate known core request directions and envelopes,
+    /// and reject repeated initialization and modern core methods before
+    /// allocating an ID or writing a frame. Unknown private methods remain
+    /// available through this raw API.
+    ///
     /// A Modern2026 executor stamps the configured protocol version, client
     /// identity and capabilities. Caller metadata cannot replace those fields;
     /// other metadata, including progress tokens, remains request-local.
@@ -19000,6 +20920,7 @@ impl StdioRequestExecutor {
                 "Registered final extension methods require an admitted final extension API",
             ));
         }
+        self.admit_legacy_client_request(&method)?;
         let params = self.decorate_modern_request_parameters(params, metadata_policy)?;
         let id = next_stdio_request_id(&self.next_id)?;
         let id = i64::try_from(id).expect("client request ID allocator enforces the i64 bound");
@@ -19019,6 +20940,37 @@ impl StdioRequestExecutor {
             execution,
             require_result_source: false,
         })
+    }
+
+    fn admit_legacy_client_request(&self, method: &str) -> McpResult<()> {
+        if self.peer_era != ProtocolEra::Legacy2024 {
+            return Ok(());
+        }
+        let Some(definition) = legacy_2024_11_05_method(method) else {
+            if final_2026_07_28_method(method).is_some() {
+                return Err(McpError::invalid_params(
+                    "Modern core method cannot be sent over MCP 2024-11-05 stdio",
+                ));
+            }
+            // Preserve private methods on this raw API, while reserving known
+            // core names for their selected protocol era.
+            return Ok(());
+        };
+        if method == "initialize" {
+            return Err(McpError::invalid_params(
+                "Negotiated stdio requests cannot replay initialize",
+            ));
+        }
+        if !matches!(
+            definition.direction,
+            Legacy2024Direction::ClientToServer | Legacy2024Direction::Bidirectional
+        ) || definition.envelope != Legacy2024EnvelopeKind::Request
+        {
+            return Err(McpError::invalid_params(
+                "Stdio raw request method has the wrong direction or envelope in MCP 2024-11-05",
+            ));
+        }
+        Ok(())
     }
 
     /// Commits one admitted extension request without waiting for its result.
@@ -19307,11 +21259,13 @@ impl StdioRequestExecutor {
     }
 
     /// Commits a modern listener with bounded subscription-specific deadlines.
-    fn execute_subscription_with_timeout_policy(
+    fn execute_subscription_with_retained_lifetime(
         &self,
         cx: &Cx,
         parameters: serde_json::Value,
         timeout_policy: SubscriptionTimeoutPolicy,
+        cancellation: Option<&McpRequestCancellation>,
+        absolute_deadline: Option<Instant>,
     ) -> McpResult<StdioRequestExecution> {
         timeout_policy.validate()?;
         let parameters = self
@@ -19319,9 +21273,13 @@ impl StdioRequestExecutor {
         let id = next_stdio_request_id(&self.next_id)?;
         let id = i64::try_from(id).expect("client request ID allocator enforces the i64 bound");
         let request = JsonRpcRequest::new("subscriptions/listen", parameters, id);
-        let execution =
-            self.executor
-                .execute_subscription_with_timeout_policy(cx, request, timeout_policy)?;
+        let execution = self.executor.execute_subscription_with_retained_lifetime(
+            cx,
+            request,
+            timeout_policy,
+            cancellation,
+            absolute_deadline,
+        )?;
         Ok(StdioRequestExecution {
             execution,
             require_result_source: false,
@@ -19666,6 +21624,8 @@ pub struct Client {
     /// listener surface.  It is driven by this client's sole ingress method.
     #[cfg(feature = "tasks")]
     live_task_subscription: Option<LiveStdioTaskSubscription>,
+    #[cfg(all(unix, feature = "tasks"))]
+    task_owner: Arc<()>,
     /// At most one live final catalog subscription owns the incremental stdio
     /// listener surface. It is driven by this client's sole ingress method so
     /// ordinary requests can still complete while events are drained.
@@ -20045,11 +22005,11 @@ impl Client {
     /// ```
     pub fn stdio_with_cx(cx: Cx, command: &str, args: &[&str]) -> McpResult<Self> {
         // The public convenience constructor follows the same modern-first,
-        // bounded Auto selection as ClientBuilder. A correlated discovery
-        // MethodNotFound or Unix-observable clean first-probe timeout closes
-        // the disposable child before opening one fresh exact-2024 child;
-        // malformed discoveries and every other failure are never replayed as
-        // legacy traffic.
+        // bounded Auto selection as ClientBuilder. A correlated nonmodern
+        // discovery error or Unix-observable clean first-probe timeout closes
+        // the disposable child before opening one fresh exact-2024 child.
+        // Recognized modern errors, malformed replies, and transport failures
+        // never authorize legacy replay.
         Self::stdio_with_protocol_plan_with_cx(
             cx,
             command,
@@ -20064,9 +22024,9 @@ impl Client {
     /// `ModernOnly` performs a modern `server/discover` exchange, while
     /// `LegacyOnly` performs the exact 2024-11-05 initialization lifecycle.
     /// `Auto` first probes a disposable modern process and starts a fresh
-    /// exact-2024 process only for a correlated discovery refusal or an
-    /// Unix-observable clean first-probe timeout. Transport failures and
-    /// malformed modern discovery never authorize a downgrade.
+    /// exact-2024 process only for a correlated nonmodern discovery error or a
+    /// Unix-observable clean first-probe timeout. Recognized modern errors,
+    /// transport failures, and malformed discovery never authorize a downgrade.
     ///
     /// ```compile_fail
     /// use fastmcp_client::{Client, ClientProtocolPlan, ProtocolPolicy};
@@ -20176,6 +22136,8 @@ impl Client {
             multiplexed_executor: None,
             #[cfg(feature = "tasks")]
             live_task_subscription: None,
+            #[cfg(all(unix, feature = "tasks"))]
+            task_owner: Arc::new(()),
             live_catalog_subscription: None,
             cx,
             session: ClientSession::new_placeholder(
@@ -20388,6 +22350,8 @@ impl Client {
             multiplexed_executor: None,
             #[cfg(feature = "tasks")]
             live_task_subscription: None,
+            #[cfg(all(unix, feature = "tasks"))]
+            task_owner: Arc::new(()),
             live_catalog_subscription: None,
             cx,
             session,
@@ -20462,6 +22426,8 @@ impl Client {
             multiplexed_executor: None,
             #[cfg(feature = "tasks")]
             live_task_subscription: None,
+            #[cfg(all(unix, feature = "tasks"))]
+            task_owner: Arc::new(()),
             live_catalog_subscription: None,
             cx,
             session,
@@ -20780,7 +22746,7 @@ impl Client {
         if let Some(error) = response.error.take() {
             if auto_probe && authorizes_auto_legacy_fallback(&error) {
                 return Ok(std::task::Poll::Ready(Some(
-                    AutoStdioFallbackSignal::CorrelatedDiscoverMethodNotFound,
+                    AutoStdioFallbackSignal::CorrelatedDiscoverNonModernError,
                 )));
             }
             return Err(json_rpc_error_to_mcp(error));
@@ -21714,6 +23680,25 @@ impl Client {
         parameters: serde_json::Value,
         allow_tasks: bool,
     ) -> McpResult<StdioFinalMrtrExecution> {
+        self.start_yielding_final_mrtr_request_with_cancellation_until(
+            cx,
+            cancellation,
+            method,
+            parameters,
+            allow_tasks,
+            None,
+        )
+    }
+
+    fn start_yielding_final_mrtr_request_with_cancellation_until(
+        &mut self,
+        cx: &Cx,
+        cancellation: Option<&McpRequestCancellation>,
+        method: &str,
+        parameters: serde_json::Value,
+        allow_tasks: bool,
+        operation_deadline: Option<Instant>,
+    ) -> McpResult<StdioFinalMrtrExecution> {
         if cx.checkpoint().is_err()
             || cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
         {
@@ -21736,6 +23721,7 @@ impl Client {
             method,
             parameters,
             allow_tasks,
+            operation_deadline,
         )
     }
 
@@ -21760,7 +23746,7 @@ impl Client {
                 "Yielding final catalog requires a modern list method",
             ));
         }
-        self.start_prepared_yielding_final_request(cx, None, method, parameters, false)
+        self.start_prepared_yielding_final_request(cx, None, method, parameters, false, None)
     }
 
     fn start_prepared_yielding_final_request(
@@ -21770,6 +23756,7 @@ impl Client {
         method: &str,
         parameters: serde_json::Value,
         allow_tasks: bool,
+        operation_deadline: Option<Instant>,
     ) -> McpResult<StdioFinalMrtrExecution> {
         if allow_tasks && (method != "tools/call" || !cfg!(feature = "tasks")) {
             return Err(McpError::invalid_params(
@@ -21804,6 +23791,12 @@ impl Client {
         // Do not prepare the parameters again: that would re-advertise Tasks.
         // The connection owns I/O; the caller owns only this execution.
         executor.service(&self.cx)?;
+        // Servicing predecessor cleanup may consume the remaining operation
+        // budget. Recheck immediately before allocating or committing this
+        // round, as for ordinary yielding requests.
+        if let Some(deadline) = operation_deadline {
+            check_mrtr_operation(cx, cancellation, deadline)?;
+        }
         let execution = match cancellation {
             Some(cancellation) => {
                 executor.execute_prepared_with_cancellation(cx, cancellation, method, parameters)
@@ -22315,6 +24308,11 @@ impl Client {
                 "Legacy client request parameters are invalid: {error}"
             ))
         })?;
+        let empty_params = serde_json::json!({});
+        self.prepared_core_request(method, params.as_ref().unwrap_or(&empty_params))?
+            .ok_or_else(|| {
+                McpError::invalid_params("Unsupported exact-2024 client core request")
+            })?;
         let (mut response, raw_result) = self
             .request_with_cx_and_raw_result(cx, method, params)
             .await?;
@@ -22368,6 +24366,11 @@ impl Client {
                 "Legacy client request parameters are invalid: {error}"
             ))
         })?;
+        let empty_params = serde_json::json!({});
+        self.prepared_core_request(method, params.as_ref().unwrap_or(&empty_params))?
+            .ok_or_else(|| {
+                McpError::invalid_params("Unsupported exact-2024 client core request")
+            })?;
         let received = self
             .send_yielding_prepared_request(cx, cancellation, method, params)
             .await?;
@@ -22726,6 +24729,17 @@ impl Client {
             })
     }
 
+    // Legacy convenience APIs historically use Value::Null for omitted tool
+    // arguments. Keep that API convention without admitting null on the wire
+    // or changing the modern dialect's explicit-null refusal.
+    fn tool_call_arguments(&self, arguments: serde_json::Value) -> Option<serde_json::Value> {
+        if self.session.selected_era() == Some(ProtocolEra::Legacy2024) && arguments.is_null() {
+            None
+        } else {
+            Some(arguments)
+        }
+    }
+
     fn prepare_request_parameters(
         &self,
         mut params: serde_json::Value,
@@ -23042,6 +25056,30 @@ impl Client {
         let Some(era) = self.session.selected_era() else {
             return Ok(None);
         };
+        if era == ProtocolEra::Legacy2024
+            && let Some(definition) = legacy_2024_11_05_method(method)
+        {
+            if (method == "initialize" && self.is_initialized())
+                || !matches!(
+                    definition.direction,
+                    Legacy2024Direction::ClientToServer | Legacy2024Direction::Bidirectional
+                )
+                || definition.envelope != Legacy2024EnvelopeKind::Request
+            {
+                return Err(McpError::invalid_params(
+                    "Client core request has the wrong lifecycle, direction or envelope in MCP 2024-11-05",
+                ));
+            }
+            // The shared legacy request union also represents server requests,
+            // and its serde types accept null optional members and arbitrary
+            // tool arguments. Admit the original client parameters against the
+            // frozen wire contract before decoding can discard that distinction.
+            validate_legacy_2024_11_05_method_params(method, Some(params)).map_err(|_| {
+                McpError::invalid_params(
+                    "Client core request parameters do not match MCP 2024-11-05",
+                )
+            })?;
+        }
         match CoreRequest::decode(era, method, Some(params)) {
             Ok(request) => Ok(Some(request)),
             Err(CoreDispatchError::UnsupportedMethod { .. }) => Ok(None),
@@ -23585,7 +25623,7 @@ impl Client {
     /// Sends Auto's one disposable modern discovery request.
     ///
     /// Unlike the ordinary prepared-request path, this preserves two facts
-    /// until selection is complete: a correlated MethodNotFound reply and a
+    /// until selection is complete: a correlated non-modern error reply and a
     /// clean no-ingress receive deadline. Both are lost if converted eagerly
     /// into the generic request error vocabulary.
     fn send_modern_discovery_probe(
@@ -23623,7 +25661,7 @@ impl Client {
         if let Some(error) = response.error.take() {
             if authorizes_auto_legacy_fallback(&error) {
                 return Ok(Err(
-                    AutoStdioFallbackSignal::CorrelatedDiscoverMethodNotFound,
+                    AutoStdioFallbackSignal::CorrelatedDiscoverNonModernError,
                 ));
             }
             return Err(json_rpc_error_to_mcp(error));
@@ -26480,7 +28518,7 @@ impl Client {
         self.ensure_initialized()?;
         let params = CallToolParams {
             name: name.to_string(),
-            arguments: Some(arguments),
+            arguments: self.tool_call_arguments(arguments),
             meta: None,
         };
         if self.session.selected_era() == Some(ProtocolEra::Modern2026)
@@ -26519,9 +28557,13 @@ impl Client {
         name: &str,
         arguments: serde_json::Value,
     ) -> McpResult<CoreResult> {
+        if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
+            return Err(McpError::request_cancelled());
+        }
+        self.ensure_initialized()?;
         let params = CallToolParams {
             name: name.to_string(),
-            arguments: Some(arguments),
+            arguments: self.tool_call_arguments(arguments),
             meta: None,
         };
         let parameters = serde_json::to_value(params).map_err(|error| {
@@ -26752,7 +28794,7 @@ impl Client {
         self.ensure_initialized()?;
         let params = CallToolParams {
             name: name.to_string(),
-            arguments: Some(arguments),
+            arguments: self.tool_call_arguments(arguments),
             meta: Some(RequestMeta {
                 progress_marker: Some(progress_marker),
             }),
@@ -26877,19 +28919,26 @@ impl Client {
         // before registration so it remains safe when called directly.
         let timeout_policy = self.timeout_policy;
         timeout_policy.validate()?;
-        // Generate a unique request ID and reuse it as the progress token.
+        let mut params = CallToolParams {
+            name: name.to_string(),
+            arguments: self.tool_call_arguments(arguments),
+            meta: None,
+        };
+        let parameters = serde_json::to_value(&params).map_err(|_| {
+            McpError::internal_error("Client tools/call parameters could not serialize")
+        })?;
+        let parameters = self.prepare_request_parameters(parameters)?;
+        self.prepared_core_request("tools/call", &parameters)?
+            .ok_or_else(|| McpError::invalid_params("Unsupported selected-era tools/call"))?;
+        // Allocate the progress token only after parameter admission, so a
+        // rejected tool call cannot consume either a token or a request ID.
         let request_id = self.next_request_id()?;
         let progress_marker = ProgressMarker::Number(JsonInteger::from(
             i64::try_from(request_id).expect("request ID allocator enforces the i64 bound"),
         ));
-
-        let params = CallToolParams {
-            name: name.to_string(),
-            arguments: Some(arguments),
-            meta: Some(RequestMeta {
-                progress_marker: Some(progress_marker.clone()),
-            }),
-        };
+        params.meta = Some(RequestMeta {
+            progress_marker: Some(progress_marker.clone()),
+        });
 
         let result = convenience_tool_call(self.send_typed_core_request_with_progress(
             "tools/call",
@@ -28304,6 +30353,26 @@ impl Client {
         notifications: impl Into<SubscriptionListenRequest>,
         timeout_policy: SubscriptionTimeoutPolicy,
     ) -> McpResult<()> {
+        let cx = self.cx.clone();
+        self.open_subscriptions_listener_with_retained_lifetime(
+            &cx,
+            notifications,
+            timeout_policy,
+            None,
+            None,
+        )
+    }
+
+    /// Private supervisor seam: a replacement retains the first listener's
+    /// caller, cancellation token and absolute cutoff, including downtime.
+    fn open_subscriptions_listener_with_retained_lifetime(
+        &mut self,
+        cx: &Cx,
+        notifications: impl Into<SubscriptionListenRequest>,
+        timeout_policy: SubscriptionTimeoutPolicy,
+        cancellation: Option<&McpRequestCancellation>,
+        absolute_deadline: Option<Instant>,
+    ) -> McpResult<()> {
         let (notifications, resource_relations) = notifications.into().into_parts()?;
         timeout_policy.validate()?;
         self.ensure_initialized()?;
@@ -28362,11 +30431,13 @@ impl Client {
                 )
             })?;
         let executor = self.multiplexed_stdio_executor()?;
-        executor.service(&self.cx)?;
-        let execution = executor.execute_subscription_with_timeout_policy(
-            &self.cx,
+        executor.service(cx)?;
+        let execution = executor.execute_subscription_with_retained_lifetime(
+            cx,
             params_value,
             timeout_policy,
+            cancellation,
+            absolute_deadline,
         )?;
         self.live_catalog_subscription = Some(LiveStdioCatalogSubscription {
             executor,
@@ -29771,19 +31842,21 @@ impl Client {
             .await
     }
 
-    /// Sends one modern core stdio request and delivers its progress as it arrives.
+    /// Sends one core stdio request and delivers its progress as it arrives.
     ///
     /// The callback receives exact validated protocol numbers, including their
     /// original decimal/exponent spellings, without conversion to `f64`.
-    /// Delivered updates are consumed instead of being copied into
-    /// [`Self::take_final_progress_notifications`]'s bounded retention queue,
-    /// so a long-running request can report more than that queue's capacity.
+    /// Delivered updates are consumed instead of being copied into the selected
+    /// era's bounded notification retention queue, so a long-running request
+    /// can report more than that queue's capacity.
     /// Other requests keep their own progress and result ownership.
     ///
     /// This method generates a unique local progress token and refuses an
     /// explicit `_meta.progressToken`. It supports the ordinary core methods
-    /// accepted by [`Self::request_core_with_cx`] on MCP 2026-07-28 only, returns
-    /// the full typed result, and does not follow pagination or MRTR retries.
+    /// accepted by [`Self::request_core_with_cx`] in either negotiated era,
+    /// returns the full typed result, and does not follow pagination or MRTR
+    /// retries. Exact-2024 calls retain their legacy wire shape and metadata;
+    /// the shared progress value type does not add modern protocol fields.
     /// Tasks are not advertised by this request.
     ///
     /// Callbacks run synchronously on the caller's runtime and must be short
@@ -29868,11 +31941,6 @@ impl Client {
         }
         self.ensure_initialized_with_cancellation_until(cx, Some(cancellation), operation_deadline)
             .await?;
-        if on_progress.is_some() && self.session.selected_era() != Some(ProtocolEra::Modern2026) {
-            return Err(McpError::invalid_params(
-                "Exact live progress requires MCP 2026-07-28",
-            ));
-        }
         let parameters = self.prepare_request_parameters(parameters)?;
         #[cfg(feature = "tasks")]
         let parameters = {
@@ -29883,12 +31951,18 @@ impl Client {
         let mut request = self
             .prepared_core_request(method, &parameters)?
             .ok_or_else(|| McpError::invalid_params("Unsupported selected-era core request"))?;
+        let mut legacy_progress_metadata = None;
         if on_progress.is_some() {
             let mut parameters = parameters;
             let metadata = parameters
-                .get_mut("_meta")
-                .and_then(serde_json::Value::as_object_mut)
-                .ok_or_else(|| McpError::invalid_params("Modern request metadata is missing"))?;
+                .as_object_mut()
+                .ok_or_else(|| {
+                    McpError::invalid_params("Core request parameters must be an object")
+                })?
+                .entry("_meta")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .ok_or_else(|| McpError::invalid_params("Request metadata must be an object"))?;
             if metadata.contains_key("progressToken") {
                 return Err(McpError::invalid_params(
                     "Live progress owns the request progress token",
@@ -29903,14 +31977,33 @@ impl Client {
             // rejects a collision with an explicitly chosen raw-request token.
             let token = self.next_request_id()?;
             metadata.insert("progressToken".to_owned(), serde_json::json!(token));
-            trace::apply_metadata(metadata, self.session.outbound_trace_context.as_ref());
+            let trace_decision = if self.session.selected_era() == Some(ProtocolEra::Modern2026) {
+                self.session.outbound_trace_context.as_ref()
+            } else {
+                None
+            };
+            trace::apply_metadata(metadata, trace_decision);
             request = self
                 .prepared_core_request(method, &parameters)?
                 .ok_or_else(|| McpError::invalid_params("Unsupported selected-era core request"))?;
+            if self.session.selected_era() == Some(ProtocolEra::Legacy2024) {
+                legacy_progress_metadata = parameters.get("_meta").cloned();
+            }
         }
-        let parameters = request.encode_params().map_err(|error| {
+        let mut parameters = request.encode_params().map_err(|error| {
             McpError::invalid_params(format!("Invalid selected-era core parameters: {error}"))
         })?;
+        if let Some(metadata) = legacy_progress_metadata {
+            // Legacy catalog parameter types omit metadata. Retain only the
+            // admitted progress metadata while keeping typed body encoding.
+            parameters
+                .get_or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .ok_or_else(|| {
+                    McpError::invalid_params("Core request parameters must be an object")
+                })?
+                .insert("_meta".to_owned(), metadata);
+        }
         self.last_core_result_receipt = None;
         let received = self
             .send_yielding_prepared_request_until_and_progress(
@@ -30178,12 +32271,12 @@ impl Client {
     /// Calls a tool on the caller's Unix runtime, following installed modern
     /// reverse handlers when the peer requests input.
     ///
-    /// After initialization, handler waits and every continuation share one
-    /// absolute deadline. Deferred discovery retains its own deadline and
-    /// connection-ending cancellation rules. Retries retain the original
-    /// arguments and
-    /// only the latest input responses/state. Tasks are not advertised. With
-    /// no modern handlers installed, an input-required result is returned.
+    /// Deferred initialization, handler waits and every continuation share one
+    /// absolute operation deadline. Cancelling committed deferred discovery
+    /// retains its connection-ending cleanup rules. Retries retain the original
+    /// arguments and only the latest input responses/state. Tasks are not
+    /// advertised. With no modern handlers installed, an input-required result
+    /// is returned.
     /// Cancellation or dropping this future drops any pending handler and
     /// retires its request; wire cancellation is flushed on the next client
     /// drive, send, or close. Pipe writes remain bounded and synchronous.
@@ -30246,6 +32339,205 @@ impl Client {
         .await
     }
 
+    /// Calls a tool with a per-operation MRTR responder while yielding the
+    /// caller's Unix runtime between requests.
+    ///
+    /// This uses only `respond`, never the installed modern reverse handlers.
+    /// Advertise the capabilities the responder can fulfill with
+    /// [`ClientBuilder::capabilities`] before connecting; a callback cannot add
+    /// capabilities to an existing session. Every embedded descriptor and the
+    /// complete response budget are admitted before the callback runs. Return
+    /// exactly one response for each requested key, or an empty map for a
+    /// state-only continuation. Exact legacy results return without a callback.
+    ///
+    /// One deadline covers deferred initialization, all requests and callbacks,
+    /// bounded by the earlier of `deadline` and the configured absolute timeout.
+    /// Caller cancellation and deadline checks run before and after the
+    /// synchronous callback, which must return promptly: a blocking callback
+    /// cannot be preempted, but its late answer cannot authorize another RPC.
+    /// Every continuation uses a fresh ID and the original arguments and
+    /// metadata. Tasks are not advertised, failed requests are never retried,
+    /// and the final typed result retains its metadata and open fields.
+    #[cfg(unix)]
+    pub async fn call_tool_with_mrtr_retry_with_cx<F>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: serde_json::Value,
+        respond: F,
+    ) -> McpResult<CoreResult>
+    where
+        F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+    {
+        self.follow_mrtr_with_cx(
+            cx,
+            cancellation,
+            deadline,
+            "tools/call",
+            serde_json::json!({"name": name, "arguments": arguments}),
+            OperationMrtrResponder::<F>::Caller(respond),
+        )
+        .await
+    }
+
+    /// Calls a tool with a caller-owned asynchronous MRTR responder over stdio.
+    ///
+    /// This shares the capability and complete-map contract of
+    /// [`Self::call_tool_with_mrtr_retry_with_cx`]. The responder can borrow its
+    /// caller context and input result across awaits without a blocking worker
+    /// or private runtime. Deferred initialization, all rounds, and the responder
+    /// share the original cancellation domain and one absolute deadline.
+    ///
+    /// Cancelling, expiring, or dropping pending responder work publishes no
+    /// continuation. Installed handlers are not invoked, Tasks are not
+    /// advertised, and exact legacy results return without a callback.
+    #[cfg(unix)]
+    pub async fn call_tool_with_async_mrtr_retry_with_cx<F>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: serde_json::Value,
+        respond: F,
+    ) -> McpResult<CoreResult>
+    where
+        F: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+    {
+        self.follow_mrtr_with_cx(
+            cx,
+            cancellation,
+            deadline,
+            "tools/call",
+            serde_json::json!({"name": name, "arguments": arguments}),
+            OperationMrtrResponder::<SyncMrtrResponderFn, F>::Async(respond),
+        )
+        .await
+    }
+
+    /// Reads a resource with a per-operation responder on the caller's runtime.
+    ///
+    /// This shares the capability, cancellation, deadline and complete-map
+    /// contract of [`Self::call_tool_with_mrtr_retry_with_cx`]. The original URI
+    /// remains unchanged across rounds. Complete initial results honor the
+    /// connection's typed cache and pending invalidations; input-required
+    /// results and all continuations remain uncached. Installed modern reverse
+    /// handlers are not invoked.
+    #[cfg(unix)]
+    pub async fn read_resource_with_mrtr_retry_with_cx<F>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        uri: &str,
+        respond: F,
+    ) -> McpResult<CoreResult>
+    where
+        F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+    {
+        self.follow_mrtr_with_cx(
+            cx,
+            cancellation,
+            deadline,
+            "resources/read",
+            serde_json::json!({"uri": uri}),
+            OperationMrtrResponder::<F>::Caller(respond),
+        )
+        .await
+    }
+
+    /// Reads a resource with a caller-owned asynchronous MRTR responder.
+    ///
+    /// This shares [`Self::call_tool_with_async_mrtr_retry_with_cx`]'s caller,
+    /// cancellation, and deadline contract. The original URI remains unchanged;
+    /// complete initial results honor the typed cache and pending invalidations.
+    /// Input-required results and all continuation results remain uncached.
+    #[cfg(unix)]
+    pub async fn read_resource_with_async_mrtr_retry_with_cx<F>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        uri: &str,
+        respond: F,
+    ) -> McpResult<CoreResult>
+    where
+        F: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+    {
+        self.follow_mrtr_with_cx(
+            cx,
+            cancellation,
+            deadline,
+            "resources/read",
+            serde_json::json!({"uri": uri}),
+            OperationMrtrResponder::<SyncMrtrResponderFn, F>::Async(respond),
+        )
+        .await
+    }
+
+    /// Gets a prompt with a per-operation responder on the caller's runtime.
+    ///
+    /// This shares the capability, cancellation, deadline and complete-map
+    /// contract of [`Self::call_tool_with_mrtr_retry_with_cx`]. Each fresh request
+    /// retains the original name, arguments and metadata, adding only the most
+    /// recent response map and opaque request state. A rejected callback answer
+    /// sends no continuation, and installed modern reverse handlers are not used.
+    #[cfg(unix)]
+    pub async fn get_prompt_with_mrtr_retry_with_cx<F>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: std::collections::HashMap<String, String>,
+        respond: F,
+    ) -> McpResult<CoreResult>
+    where
+        F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+    {
+        self.follow_mrtr_with_cx(
+            cx,
+            cancellation,
+            deadline,
+            "prompts/get",
+            serde_json::json!({"name": name, "arguments": arguments}),
+            OperationMrtrResponder::<F>::Caller(respond),
+        )
+        .await
+    }
+
+    /// Gets a prompt with a caller-owned asynchronous MRTR responder.
+    ///
+    /// The responder may borrow its caller context and input result while
+    /// awaiting under [`Self::call_tool_with_async_mrtr_retry_with_cx`]'s bounds.
+    /// Every continuation retains the original name, arguments, and metadata,
+    /// adding only the latest admitted response map and opaque request state.
+    #[cfg(unix)]
+    pub async fn get_prompt_with_async_mrtr_retry_with_cx<F>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: std::collections::HashMap<String, String>,
+        respond: F,
+    ) -> McpResult<CoreResult>
+    where
+        F: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+    {
+        self.follow_mrtr_with_cx(
+            cx,
+            cancellation,
+            deadline,
+            "prompts/get",
+            serde_json::json!({"name": name, "arguments": arguments}),
+            OperationMrtrResponder::<SyncMrtrResponderFn, F>::Async(respond),
+        )
+        .await
+    }
+
     #[cfg(unix)]
     async fn follow_installed_mrtr_with_cx(
         &mut self,
@@ -30254,31 +32546,64 @@ impl Client {
         method: &str,
         original_parameters: serde_json::Value,
     ) -> McpResult<CoreResult> {
-        self.ensure_initialized_with_cancellation(cx, Some(cancellation))
+        let deadline = mrtr_operation_deadline(cx, self.timeout_policy)?;
+        let responder: OperationMrtrResponder =
+            OperationMrtrResponder::Installed(self.reverse_request_handlers.clone());
+        // Keep the installed responder's nested Send proof inside this crate
+        // instead of imposing its depth on downstream callers.
+        let operation: ReverseRequestFuture<'_, CoreResult> = Box::pin(self.follow_mrtr_with_cx(
+            cx,
+            cancellation,
+            deadline,
+            method,
+            original_parameters,
+            responder,
+        ));
+        operation.await
+    }
+
+    #[cfg(unix)]
+    async fn follow_mrtr_with_cx<F, A>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        method: &str,
+        original_parameters: serde_json::Value,
+        mut responder: OperationMrtrResponder<F, A>,
+    ) -> McpResult<CoreResult>
+    where
+        F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+        A: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+    {
+        let deadline = deadline.min(mrtr_operation_deadline(cx, self.timeout_policy)?);
+        check_mrtr_operation(cx, Some(cancellation), deadline)?;
+        self.ensure_initialized_with_cancellation_until(cx, Some(cancellation), Some(deadline))
             .await?;
-        let deadline = Instant::now()
-            .checked_add(self.timeout_policy.absolute_timeout())
-            .ok_or_else(|| {
-                McpError::internal_error("MRTR operation deadline exceeds the clock range")
-            })?;
         let limits =
             MrtrDriverLimits::new(MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES)?;
         let mut driver = MrtrDriver::new(cx, deadline, limits)?;
-        let handlers = self.reverse_request_handlers.clone();
-        let original_parameters = self.prepare_request_parameters(original_parameters)?;
-        let capabilities = original_parameters["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY].clone();
-        let check = || {
-            if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
-                Err(McpError::request_cancelled())
-            } else if Instant::now() >= deadline {
-                Err(McpError::internal_error(
-                    "MRTR operation absolute deadline elapsed",
-                ))
-            } else {
-                Ok(())
-            }
+        let mut original_parameters = self.prepare_request_parameters(original_parameters)?;
+        // These are the typed tool/read/prompt convenience entry points.
+        // Normalize the historical tool API only after deferred negotiation
+        // has selected its era; generic core requests retain strict admission.
+        if self.session.selected_era() == Some(ProtocolEra::Legacy2024)
+            && method == "tools/call"
+            && let Some(parameters) = original_parameters.as_object_mut()
+            && parameters
+                .get("arguments")
+                .is_some_and(serde_json::Value::is_null)
+        {
+            parameters.remove("arguments");
+        }
+        #[cfg(feature = "tasks")]
+        let original_parameters = {
+            let mut original_parameters = original_parameters;
+            remove_tasks_client_extension(&mut original_parameters);
+            original_parameters
         };
-        let mut operation = std::pin::pin!(async {
+        let capabilities = original_parameters["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY].clone();
+        let operation = fastmcp_core::runtime::CallerContextFuture::new(cx, async {
             let mut parameters = original_parameters.clone();
             let mut first_round = true;
             loop {
@@ -30302,60 +32627,38 @@ impl Client {
                     )
                     .await?
                 } else {
-                    self.request_core_with_cx(cx, cancellation, method, parameters)
-                        .await?
+                    self.request_core_with_cx_until(
+                        cx,
+                        cancellation,
+                        method,
+                        parameters,
+                        Some(deadline),
+                    )
+                    .await?
                 };
                 driver.before_request()?;
                 let Some(input_required) = mrtr_input_required_for_method(method, &result) else {
                     return Ok(result);
                 };
-                if !handlers.has_modern_handlers() {
+                if !responder.has_handler() {
                     return Ok(result);
                 }
                 driver.begin_continuation()?;
-                driver.admit_input_responses(
-                    input_required
-                        .input_requests()
-                        .map_or(0, |inputs| inputs.members().len()),
-                )?;
-                let responses = handlers
-                    .respond_to_input_required_async(cx, &capabilities, input_required, check)
+                let responses = responder
+                    .respond(
+                        cx,
+                        Some(cancellation),
+                        deadline,
+                        &mut driver,
+                        &capabilities,
+                        input_required,
+                    )
                     .await?;
                 parameters =
                     mrtr_retry_parameters(original_parameters.clone(), input_required, responses)?;
             }
         });
-        let mut cancelled = std::pin::pin!(cancellation.cancelled());
-        // A callback may park without arranging a wake for ambient Cx
-        // cancellation. This timer bounds cancellation/deadline observation
-        // without continuously waking the worker or creating another task.
-        let mut checkpoint = Box::pin(asupersync::time::sleep(
-            cx.now(),
-            REVERSE_CALLBACK_POLL_SLICE,
-        ));
-        std::future::poll_fn(|task_cx| {
-            if let Err(error) = check() {
-                return std::task::Poll::Ready(Err(error));
-            }
-            if cancelled.as_mut().poll(task_cx).is_ready() {
-                return std::task::Poll::Ready(Err(McpError::request_cancelled()));
-            }
-            let result = operation.as_mut().poll(task_cx);
-            // A handler can cancel its caller or return after its budget in
-            // the same poll. Never admit that late result as success.
-            if let Err(error) = check() {
-                return std::task::Poll::Ready(Err(error));
-            }
-            if result.is_pending() && checkpoint.as_mut().poll(task_cx).is_ready() {
-                checkpoint.set(asupersync::time::sleep(
-                    cx.now(),
-                    REVERSE_CALLBACK_POLL_SLICE,
-                ));
-                task_cx.waker().wake_by_ref();
-            }
-            result
-        })
-        .await
+        wait_for_mrtr_operation(cx, Some(cancellation), deadline, operation).await
     }
 
     /// Calls a Tasks-capable tool while yielding the caller's Unix runtime.
@@ -30383,20 +32686,53 @@ impl Client {
     ) -> McpResult<FinalToolCallOutcome> {
         self.ensure_initialized_with_cancellation(cx, Some(cancellation))
             .await?;
+        self.request_tasks_tool_outcome_with_cx_until(
+            cx,
+            cancellation,
+            serde_json::json!({"name": name, "arguments": arguments}),
+            None,
+        )
+        .await
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    async fn request_tasks_tool_outcome_with_cx_until(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        parameters: serde_json::Value,
+        operation_deadline: Option<Instant>,
+    ) -> McpResult<FinalToolCallOutcome> {
         if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
             return Err(McpError::request_cancelled());
         }
-        let mut execution = self.start_yielding_final_mrtr_request_with_cancellation(
+        if let Some(deadline) = operation_deadline {
+            check_mrtr_operation(cx, Some(cancellation), deadline)?;
+        }
+        let mut execution = self.start_yielding_final_mrtr_request_with_cancellation_until(
             cx,
             Some(cancellation),
             "tools/call",
-            serde_json::json!({"name": name, "arguments": arguments}),
+            parameters,
             true,
+            operation_deadline,
         )?;
         loop {
-            let cancelled = cancellation.is_cancel_requested() || cx.checkpoint().is_err();
-            if let Some(result) =
-                self.try_take_yielding_final_mrtr_response(&mut execution, cancelled)?
+            let stopped = if let Some(deadline) = operation_deadline {
+                check_mrtr_operation(cx, Some(cancellation), deadline).err()
+            } else {
+                (cancellation.is_cancel_requested() || cx.checkpoint().is_err())
+                    .then(McpError::request_cancelled)
+            };
+            if let Some(result) = self
+                .try_take_yielding_final_mrtr_response(&mut execution, stopped.is_some())
+                .map_err(|error| {
+                    if error.code == McpErrorCode::RequestCancelled {
+                        stopped.unwrap_or(error)
+                    } else {
+                        error
+                    }
+                })?
             {
                 return match result {
                     CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) => {
@@ -30411,9 +32747,188 @@ impl Client {
                     _ => Err(unexpected_convenience_result("tools/call")),
                 };
             }
-            self.drive_yielding_stdio_slice()?;
+            self.drive_yielding_stdio_slice_until(operation_deadline)?;
             asupersync::runtime::yield_now().await;
         }
+    }
+
+    /// Calls a Tasks-capable tool and answers input-required rounds with the
+    /// installed modern handlers while yielding the caller's Unix runtime.
+    ///
+    /// Discovery, requests, and callbacks share the original cancellation
+    /// domain and one absolute timeout. Every input batch is admitted against
+    /// the initial capability advertisement before handlers run. With no
+    /// modern handlers installed, an input-required result is returned intact.
+    ///
+    /// An already-admitted Task receipt survives same-poll cancellation or
+    /// timeout so the caller retains its durable identifier. This operation
+    /// neither polls the Task nor replays a failed tool request.
+    #[cfg(all(unix, feature = "tasks"))]
+    pub async fn call_tool_final_outcome_with_handlers_with_cx(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> McpResult<FinalToolCallOutcome> {
+        let deadline = mrtr_operation_deadline(cx, self.timeout_policy)?;
+        let responder: OperationMrtrResponder =
+            OperationMrtrResponder::Installed(self.reverse_request_handlers.clone());
+        // Keep the installed responder's nested Send proof inside this crate
+        // instead of imposing its depth on downstream callers.
+        let operation: ReverseRequestFuture<'_, FinalToolCallOutcome> = Box::pin(
+            self.follow_tasks_mrtr_with_cx(cx, cancellation, deadline, name, arguments, responder),
+        );
+        operation.await
+    }
+
+    /// Calls a Tasks-capable tool with a bounded operation-local responder.
+    ///
+    /// The deadline may tighten the configured absolute timeout. Each continuation
+    /// preserves the original tool arguments, request metadata, and Tasks
+    /// negotiation; callbacks and retries never restart the deadline. The
+    /// complete input batch must be admitted before the responder runs, and its
+    /// answers must exactly match that batch's keys.
+    ///
+    /// A synchronous responder must return cooperatively. Cancellation and
+    /// timeout are checked again before sending its answers. An already-admitted
+    /// Task receipt remains available when either stop becomes visible in the
+    /// same receive poll; remote Task cancellation remains a caller decision.
+    #[cfg(all(unix, feature = "tasks"))]
+    pub async fn call_tool_final_outcome_with_mrtr_retry_with_cx<F>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: serde_json::Value,
+        respond: F,
+    ) -> McpResult<FinalToolCallOutcome>
+    where
+        F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+    {
+        self.follow_tasks_mrtr_with_cx(
+            cx,
+            cancellation,
+            deadline,
+            name,
+            arguments,
+            OperationMrtrResponder::<F, AsyncMrtrResponderFn>::Caller(respond),
+        )
+        .await
+    }
+
+    /// Calls a Tasks-capable tool with a caller-owned asynchronous responder.
+    ///
+    /// The callback may borrow the caller context and this round's admitted
+    /// input descriptors. Its future stays inside the original cancellation
+    /// domain and absolute deadline; stopping or dropping the operation drops
+    /// the callback before any rejected continuation can be sent. No detached
+    /// responder, automatic Task polling, or transport replay is started.
+    ///
+    /// The complete, durable Task, and unhandled input-required outcomes retain
+    /// their exact result algebra. A Task receipt already elected by the native
+    /// receive owner survives a subsequently observed cancellation or timeout.
+    #[cfg(all(unix, feature = "tasks"))]
+    pub async fn call_tool_final_outcome_with_async_mrtr_retry_with_cx<A>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: serde_json::Value,
+        respond: A,
+    ) -> McpResult<FinalToolCallOutcome>
+    where
+        A: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+    {
+        self.follow_tasks_mrtr_with_cx(
+            cx,
+            cancellation,
+            deadline,
+            name,
+            arguments,
+            OperationMrtrResponder::<SyncMrtrResponderFn, A>::Async(respond),
+        )
+        .await
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    async fn follow_tasks_mrtr_with_cx<F, A>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: serde_json::Value,
+        mut responder: OperationMrtrResponder<F, A>,
+    ) -> McpResult<FinalToolCallOutcome>
+    where
+        F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+        A: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+    {
+        let deadline = deadline.min(mrtr_operation_deadline(cx, self.timeout_policy)?);
+        check_mrtr_operation(cx, Some(cancellation), deadline)?;
+        self.ensure_initialized_with_cancellation_until(cx, Some(cancellation), Some(deadline))
+            .await?;
+        let original_parameters = self.with_final_tasks_client_capability(serde_json::json!({
+            "name": name,
+            "arguments": arguments,
+        }))?;
+        let capabilities = original_parameters["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY].clone();
+        let mut parameters = original_parameters.clone();
+        let mut driver = MrtrDriver::new(
+            cx,
+            deadline,
+            MrtrDriverLimits::new(MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES)?,
+        )?;
+
+        fastmcp_core::runtime::CallerContextFuture::new(cx, async {
+            loop {
+                driver.before_request()?;
+                check_mrtr_operation(cx, Some(cancellation), deadline)?;
+                let outcome = self
+                    .request_tasks_tool_outcome_with_cx_until(
+                        cx,
+                        cancellation,
+                        parameters,
+                        Some(deadline),
+                    )
+                    .await?;
+                // The sole ingress owner already admitted and retired this
+                // durable receipt. A late stop must not hide work that the
+                // caller now needs to address by its Task ID.
+                if matches!(outcome, FinalToolCallOutcome::Task(_)) {
+                    return Ok(outcome);
+                }
+                check_mrtr_operation(cx, Some(cancellation), deadline)?;
+                let input_required = match outcome {
+                    FinalToolCallOutcome::Complete(_) => return Ok(outcome),
+                    FinalToolCallOutcome::InputRequired(input_required) => input_required,
+                    FinalToolCallOutcome::Task(_) => unreachable!("Task receipt returned above"),
+                };
+                if !responder.has_handler() {
+                    return Ok(FinalToolCallOutcome::InputRequired(input_required));
+                }
+                driver.begin_continuation()?;
+                let input_responses = responder
+                    .respond(
+                        cx,
+                        Some(cancellation),
+                        deadline,
+                        &mut driver,
+                        &capabilities,
+                        &input_required,
+                    )
+                    .await?;
+                parameters = mrtr_retry_parameters(
+                    original_parameters.clone(),
+                    &input_required,
+                    input_responses,
+                )?;
+            }
+        })
+        .await
     }
 
     /// Reads one final task while yielding the caller's Unix stdio runtime.
@@ -30529,6 +33044,8 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    mod websocket_legacy_notifications;
     #[cfg(feature = "legacy-2024-11-05")]
     use crate::http_executor::ModernHttpConnectOutcome;
     use fastmcp_core::block_on;
@@ -31098,7 +33615,10 @@ mod tests {
                 // pending poll, then deliver all remaining frames from a
                 // broader host so subsequent phases must retain that ceiling.
                 assert!(connecting.as_mut().poll(&mut task).is_pending());
-                assert_eq!(timer.pending_count(), 1);
+                // One timer from WebSocketConnectDeadline::wait and one from
+                // the underlying WebSocket heartbeat read deadline, both on
+                // the caller's timer driver.
+                assert_eq!(timer.pending_count(), 2);
                 let restriction =
                     Cx::push_restriction(CapSet::<true, true, true, false, true>::MASK);
                 assert!(connecting.as_mut().poll(&mut task).is_pending());
@@ -33813,6 +36333,7 @@ exec sleep 2
         sent_text_frames: usize,
         text_frames_before_stall: usize,
         cancel_listener_on_response_read: Option<Cx>,
+        cancel_request_on_response_read: Option<McpRequestCancellation>,
     }
 
     #[cfg(feature = "websocket-experimental")]
@@ -33828,11 +36349,15 @@ exec sleep 2
             if this.sent_text_frames >= this.text_frames_before_stall
                 && matches!(result, Poll::Ready(Ok(())))
                 && buf.filled()[before..].ends_with(b"}}")
-                && let Some(listener) = this.cancel_listener_on_response_read.take()
             {
                 // Elect listener cancellation while the ordinary response is
                 // becoming ready, before the client can start cleanup.
-                listener.set_cancel_requested(true);
+                if let Some(listener) = this.cancel_listener_on_response_read.take() {
+                    listener.set_cancel_requested(true);
+                }
+                if let Some(cancellation) = this.cancel_request_on_response_read.take() {
+                    cancellation.cancel();
+                }
             }
             result
         }
@@ -33876,6 +36401,7 @@ exec sleep 2
                 sent_text_frames: 0,
                 text_frames_before_stall: 2,
                 cancel_listener_on_response_read: None,
+                cancel_request_on_response_read: None,
             },
             peer,
         )
@@ -35185,6 +37711,1918 @@ exec sleep 2
                     client.close(&cx).await.unwrap();
                     assert_eq!(probe.accepted.lock().unwrap().len(), 8);
                 }
+            }
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_consumes_long_exact_stream_before_result() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) = websocket_catalog_test_fixture(&cx, true).await;
+                let cancellation = McpRequestCancellation::new();
+                let observed = Arc::new(Mutex::new(Vec::new()));
+                let mut on_progress = {
+                    let observed = Arc::clone(&observed);
+                    move |progress: FinalProgressNotificationParams| {
+                        observed.lock().unwrap().push(progress);
+                    }
+                };
+                let parameters = serde_json::json!({
+                    "name": "work",
+                    "arguments": {"keep": [1, true, "opaque"]},
+                    "_meta": {
+                        "progressToken": "legacy-live",
+                        "com.example/request": {"preserved": true}
+                    }
+                });
+                let mut pending = Box::pin(client.request_with_raw_result_and_progress(
+                    &cx,
+                    "tools/call",
+                    Some(parameters.clone()),
+                    &cancellation,
+                    &mut on_progress,
+                ));
+                assert!(
+                    std::future::poll_fn(|task_cx| Poll::Ready(pending.as_mut().poll(task_cx)))
+                        .await
+                        .is_pending()
+                );
+                let retained = [
+                    r#"{"progressToken":"foreign","progress":17,"message":"unrelated"}"#,
+                    r#"{"progressToken":"legacy-live","progress":null}"#,
+                    r#"{"progressToken":"legacy-live","progress":"1"}"#,
+                    r#"{"progressToken":"legacy-live","progress":1,"total":null}"#,
+                    r#"{"progressToken":"legacy-live","progress":1,"message":null}"#,
+                    r#"{"progressToken":"legacy-live","progress":1,"_meta":null}"#,
+                    r#"{"progressToken":"legacy-live","progress":1,"_meta":[]}"#,
+                    r#"{"progressToken":"legacy-live","progress":1,"unknown":true}"#,
+                    r#"{"progressToken":"legacy-live","progress":1,"total":"2"}"#,
+                    r#"{"progressToken":"legacy-live"}"#,
+                ];
+                for params in retained {
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{params}}}"#
+                        ),
+                    )
+                    .await;
+                }
+                let mut exact_values = vec![
+                    "9007199254740992".to_owned(),
+                    "9007199254740993".to_owned(),
+                    "1.2300e+400".to_owned(),
+                ];
+                exact_values.extend((2..=80).map(|step| format!("{step}e400")));
+                for (index, exact) in exact_values.iter().enumerate() {
+                    if index != 0 {
+                        for old in [exact_values[index - 1].as_str(), "0"] {
+                            write_server_text_frame(
+                                &mut peer_io,
+                                &format!(
+                                    r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"legacy-live","progress":{old},"message":"nonincreasing"}}}}"#
+                                ),
+                            )
+                            .await;
+                        }
+                    }
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"legacy-live","progress":{exact},"total":1.2300e500,"message":"step-{index}","_meta":{{"com.example/progress":{{"step":{index},"preserved":true}}}}}}}}"#
+                        ),
+                    )
+                    .await;
+                    std::future::poll_fn(|task_cx| {
+                        assert!(
+                            pending.as_mut().poll(task_cx).is_pending(),
+                            "the peer has not sent a terminal response"
+                        );
+                        let delivered = observed.lock().unwrap().len();
+                        assert!(
+                            delivered <= index + 1,
+                            "invalid or nonincreasing progress cannot reach the callback"
+                        );
+                        if delivered == index + 1 {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                }
+                assert!(exact_values.len() > MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS);
+                assert_eq!(observed.lock().unwrap().len(), exact_values.len());
+                let raw_result =
+                    r#"{"content":[{"type":"text","text":"done"}],"opaque":1.20e+4}"#;
+                write_server_text_frame(
+                    &mut peer_io,
+                    &format!(r#"{{"jsonrpc":"2.0","id":2,"result":{raw_result}}}"#),
+                )
+                .await;
+                let result = pending.await.unwrap();
+                assert_eq!(result.raw_result.as_deref(), Some(raw_result));
+                assert_eq!(result.response.result.unwrap()["content"][0]["text"], "done");
+                {
+                    let observed = observed.lock().unwrap();
+                    for (index, progress) in observed.iter().enumerate() {
+                        assert_eq!(progress.progress.as_str(), exact_values[index]);
+                        assert_eq!(progress.total.as_ref().unwrap().as_str(), "1.2300e500");
+                        let message = format!("step-{index}");
+                        assert_eq!(progress.message.as_deref(), Some(message.as_str()));
+                        assert_eq!(
+                            serde_json::to_value(progress).unwrap()["_meta"],
+                            serde_json::json!({
+                                "com.example/progress": {"step": index, "preserved": true}
+                            })
+                        );
+                    }
+                }
+                let notifications = client.take_legacy_notifications();
+                assert_eq!(notifications.len(), retained.len());
+                for (notification, source) in notifications.iter().zip(retained) {
+                    assert_eq!(notification.method, "notifications/progress");
+                    assert_eq!(
+                        notification.params.as_ref().unwrap(),
+                        &serde_json::from_str::<serde_json::Value>(source).unwrap()
+                    );
+                }
+                assert!(client.take_final_progress_notifications().is_empty());
+                assert!(client.transient_request.is_none());
+                assert!(client.retired_requests.is_empty());
+                assert!(!client.is_closed());
+                client.close(&cx).await.unwrap();
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                receive_websocket_catalog_test_handshake(&mut peer, &cx, true).await;
+                let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                    panic!("the live progress operation sends one ordinary legacy request");
+                };
+                assert_eq!(request.method, "tools/call");
+                assert_eq!(request.id, Some(RequestId::Number(2)));
+                assert_eq!(request.params, Some(parameters));
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            })
+            .await
+            .expect("legacy progress reaches its callback before the bounded peer result");
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_matches_exact_numeric_aliases_not_strings() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) = websocket_catalog_test_fixture(&cx, true).await;
+                for params in [
+                    r#"{"progressToken":"9007199254740993","progress":1,"message":"string"}"#,
+                    r#"{"progressToken":9007199254740992,"progress":1,"message":"neighbor"}"#,
+                    r#"{"progressToken":90071992547409930e-1,"progress":1.20e+4,"message":"exact"}"#,
+                ] {
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{params}}}"#
+                        ),
+                    )
+                    .await;
+                }
+                write_server_text_frame(
+                    &mut peer_io,
+                    r#"{"jsonrpc":"2.0","id":2,"result":{"content":[]}}"#,
+                )
+                .await;
+                let parameters = serde_json::from_str(
+                    r#"{"name":"work","_meta":{"progressToken":9007199254740993}}"#,
+                )
+                .unwrap();
+                let mut observed = Vec::new();
+                let mut on_progress = |progress: FinalProgressNotificationParams| {
+                    observed.push((progress.progress.as_str().to_owned(), progress.message));
+                };
+                client
+                    .request_with_raw_result_and_progress(
+                        &cx,
+                        "tools/call",
+                        Some(parameters),
+                        &McpRequestCancellation::new(),
+                        &mut on_progress,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    observed,
+                    vec![("1.20e+4".to_owned(), Some("exact".to_owned()))]
+                );
+                let retained = client.take_legacy_notifications();
+                assert_eq!(retained.len(), 2);
+                assert_eq!(
+                    retained[0].params.as_ref().unwrap()["progressToken"],
+                    "9007199254740993"
+                );
+                assert_eq!(
+                    retained[1].params.as_ref().unwrap()["progressToken"],
+                    serde_json::json!(9_007_199_254_740_992_u64)
+                );
+                assert!(client.take_final_progress_notifications().is_empty());
+                assert!(client.retired_requests.is_empty());
+                client.close(&cx).await.unwrap();
+            })
+            .await
+            .expect("exact numeric progress tokens remain distinct from strings and neighbors");
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_preserves_signed_and_over_total_values() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) = websocket_catalog_test_fixture(&cx, true).await;
+                for (progress, total) in [
+                    ("-2.5", "-3"),
+                    ("-2.50", "-3"),
+                    ("-3", "-3"),
+                    ("-2.4", "-3"),
+                    ("2", "1"),
+                ] {
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"signed","progress":{progress},"total":{total}}}}}"#
+                        ),
+                    )
+                    .await;
+                }
+                write_server_text_frame(
+                    &mut peer_io,
+                    r#"{"jsonrpc":"2.0","id":2,"result":{"content":[]}}"#,
+                )
+                .await;
+                let mut observed = Vec::new();
+                let mut on_progress = |progress: FinalProgressNotificationParams| {
+                    observed.push((
+                        progress.progress.as_str().to_owned(),
+                        progress.total.unwrap().as_str().to_owned(),
+                    ));
+                };
+                client
+                    .request_with_raw_result_and_progress(
+                        &cx,
+                        "tools/call",
+                        Some(serde_json::json!({
+                            "name": "work",
+                            "_meta": {"progressToken": "signed"}
+                        })),
+                        &McpRequestCancellation::new(),
+                        &mut on_progress,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    observed,
+                    vec![
+                        ("-2.5".to_owned(), "-3".to_owned()),
+                        ("-2.4".to_owned(), "-3".to_owned()),
+                        ("2".to_owned(), "1".to_owned()),
+                    ]
+                );
+                assert!(
+                    client.take_legacy_notifications().is_empty(),
+                    "matching duplicate and decreasing values are consumed without retention"
+                );
+                assert!(client.take_final_progress_notifications().is_empty());
+                client.close(&cx).await.unwrap();
+            })
+            .await
+            .expect("legacy progress retains the shared typed signed and unordered-total contract");
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_refuses_bad_metadata_before_contact() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) = websocket_catalog_test_fixture(&cx, true).await;
+                let next_id = client.next_id;
+                let cache_stats = client.final_result_cache_stats();
+                let cancellation = McpRequestCancellation::new();
+                let observed = Arc::new(AtomicUsize::new(0));
+                let mut on_progress = {
+                    let observed = Arc::clone(&observed);
+                    move |_: FinalProgressNotificationParams| {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                    }
+                };
+                for metadata in [
+                    serde_json::json!(null),
+                    serde_json::json!([]),
+                    serde_json::json!(false),
+                    serde_json::json!("metadata"),
+                    serde_json::json!({"progressToken": null}),
+                    serde_json::json!({"progressToken": true}),
+                    serde_json::json!({"progressToken": []}),
+                    serde_json::json!({"progressToken": {}}),
+                    serde_json::json!({"progressToken": 1.5}),
+                ] {
+                    let error = client
+                        .request_with_raw_result_and_progress(
+                            &cx,
+                            "tools/list",
+                            Some(serde_json::json!({"_meta": metadata})),
+                            &cancellation,
+                            &mut on_progress,
+                        )
+                        .await
+                        .expect_err("present malformed metadata is rejected locally");
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                    assert_eq!(client.next_id, next_id);
+                    assert_eq!(client.final_result_cache_stats(), cache_stats);
+                    assert!(client.transient_request.is_none());
+                    assert!(client.retired_requests.is_empty());
+                    assert!(client.legacy_server_notifications.is_empty());
+                    assert!(!client.is_closed());
+                }
+                let mut on_log = |_: FinalLogMessageParams| {
+                    panic!("a callback alone does not activate legacy logging");
+                };
+                assert_eq!(observed.load(Ordering::SeqCst), 0);
+                let admitted = [
+                    serde_json::json!({}),
+                    serde_json::json!({"_meta": {"com.example/request": "without-token"}}),
+                    serde_json::json!({"_meta": {"progressToken": "admitted"}}),
+                ];
+                for (index, parameters) in admitted.iter().enumerate() {
+                    let id = next_id + u64::try_from(index).unwrap();
+                    if index == 2 {
+                        write_server_text_frame(
+                            &mut peer_io,
+                            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"admitted","progress":1}}"#,
+                        )
+                        .await;
+                    }
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[]}}}}"#),
+                    )
+                    .await;
+                    let result = client
+                        .request_with_raw_result_and_progress_and_logs(
+                            &cx,
+                            "tools/list",
+                            Some(parameters.clone()),
+                            &cancellation,
+                            &mut on_progress,
+                            &mut on_log,
+                        )
+                        .await
+                        .expect("local refusals preserve the negotiated connection");
+                    assert_eq!(
+                        result.response.result.unwrap(),
+                        serde_json::json!({"tools": []})
+                    );
+                }
+                assert_eq!(observed.load(Ordering::SeqCst), 1);
+                assert_eq!(client.next_id, next_id + 3);
+                assert!(client.take_legacy_notifications().is_empty());
+                client.close(&cx).await.unwrap();
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                receive_websocket_catalog_test_handshake(&mut peer, &cx, true).await;
+                for (index, parameters) in admitted.into_iter().enumerate() {
+                    let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                        panic!("only the three admitted requests reach the peer");
+                    };
+                    assert_eq!(request.method, "tools/list");
+                    assert_eq!(
+                        request.id,
+                        Some(RequestId::Number(
+                            i64::try_from(next_id).unwrap() + i64::try_from(index).unwrap()
+                        ))
+                    );
+                    assert_eq!(request.params, Some(parameters));
+                }
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            })
+            .await
+            .expect("legacy progress rejects malformed metadata before transport contact");
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    fn websocket_legacy_live_progress_interruption_probe(stop: &'static str) {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) = websocket_catalog_test_fixture(&cx, true).await;
+                let caller = Cx::for_testing();
+                let cancellation = McpRequestCancellation::new();
+                let observed = Arc::new(AtomicUsize::new(0));
+                let mut on_progress = {
+                    let observed = Arc::clone(&observed);
+                    let cancellation = cancellation.clone();
+                    let caller = caller.clone();
+                    move |progress: FinalProgressNotificationParams| {
+                        assert_eq!(progress.progress.as_str(), "1.2300e+400");
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        match stop {
+                            "token" => {
+                                cancellation.cancel();
+                            }
+                            "context" => {
+                                caller.set_cancel_requested(true);
+                            }
+                            "panic" => panic!("legacy progress callback panic sentinel"),
+                            "drop" => {}
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+                write_server_text_frame(
+                    &mut peer_io,
+                    r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"interrupted","progress":1.2300e+400}}"#,
+                )
+                .await;
+                let late_progress = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"interrupted","progress":2e400,"message":"late"}}"#;
+                if stop != "drop" {
+                    write_server_text_frame(&mut peer_io, late_progress).await;
+                }
+                let mut pending = Box::pin(client.request_with_raw_result_and_progress(
+                    &caller,
+                    "tools/call",
+                    Some(serde_json::json!({
+                        "name": "work",
+                        "_meta": {"progressToken": "interrupted"}
+                    })),
+                    &cancellation,
+                    &mut on_progress,
+                ));
+                match stop {
+                    "token" | "context" => {
+                        let error = pending.await.unwrap_err();
+                        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                    }
+                    "drop" => {
+                        std::future::poll_fn(|task_cx| {
+                            assert!(pending.as_mut().poll(task_cx).is_pending());
+                            if observed.load(Ordering::SeqCst) == 1 {
+                                Poll::Ready(())
+                            } else {
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                        drop(pending);
+                    }
+                    "panic" => {
+                        let payload = std::future::poll_fn(|task_cx| {
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                pending.as_mut().poll(task_cx)
+                            })) {
+                                Err(payload) => Poll::Ready(payload),
+                                Ok(Poll::Pending) => Poll::Pending,
+                                Ok(Poll::Ready(outcome)) => {
+                                    panic!(
+                                        "the established callback panic must unwind: {outcome:?}"
+                                    )
+                                }
+                            }
+                        })
+                        .await;
+                        assert_eq!(
+                            payload.downcast_ref::<&str>(),
+                            Some(&"legacy progress callback panic sentinel")
+                        );
+                        drop(pending);
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(observed.load(Ordering::SeqCst), 1);
+                assert_eq!(client.next_id, 3);
+                assert!(!client.is_closed());
+                assert!(client.receiver.is_some());
+                assert!(cx.checkpoint().is_ok());
+                if stop == "drop" {
+                    write_server_text_frame(&mut peer_io, late_progress).await;
+                }
+                for source in [
+                    r#"{"jsonrpc":"2.0","id":2,"result":{"content":[],"owner":"retired"}}"#,
+                    r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"recovery","progress":1,"message":"recovered"}}"#,
+                    r#"{"jsonrpc":"2.0","id":3,"result":{"content":[],"owner":"recovered"}}"#,
+                ] {
+                    write_server_text_frame(&mut peer_io, source).await;
+                }
+                let mut recovered_progress = Vec::new();
+                let mut on_recovered = |progress: FinalProgressNotificationParams| {
+                    recovered_progress.push(progress.message.unwrap());
+                };
+                let recovered = client
+                    .request_with_raw_result_and_progress(
+                        &cx,
+                        "tools/call",
+                        Some(serde_json::json!({
+                            "name": "work",
+                            "_meta": {"progressToken": "recovery"}
+                        })),
+                        &McpRequestCancellation::new(),
+                        &mut on_recovered,
+                    )
+                    .await
+                    .expect("the late retired response cannot satisfy the next live request");
+                assert_eq!(recovered.response.result.unwrap()["owner"], "recovered");
+                assert_eq!(recovered_progress, vec!["recovered"]);
+                assert_eq!(observed.load(Ordering::SeqCst), 1);
+                assert_eq!(client.next_id, 4);
+                assert!(client.transient_request.is_none());
+                assert!(client.retired_requests.is_empty());
+                let late = client.take_legacy_notifications();
+                assert_eq!(late.len(), 1);
+                assert_eq!(
+                    late[0].params.as_ref().unwrap()["progressToken"],
+                    "interrupted"
+                );
+                assert!(!client.is_closed());
+                client.close(&cx).await.unwrap();
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                receive_websocket_catalog_test_handshake(&mut peer, &cx, true).await;
+                let JsonRpcMessage::Request(first) = peer.recv(&cx).await.unwrap() else {
+                    panic!("the first request commits before its progress callback");
+                };
+                assert_eq!(first.method, "tools/call");
+                assert_eq!(first.id, Some(RequestId::Number(2)));
+                let JsonRpcMessage::Request(control) = peer.recv(&cx).await.unwrap() else {
+                    panic!("one legacy cancellation settles the interrupted owner");
+                };
+                assert_eq!(control.method, "notifications/cancelled");
+                assert!(control.id.is_none());
+                assert_eq!(control.params.as_ref().unwrap()["requestId"], 2);
+                let JsonRpcMessage::Request(next) = peer.recv(&cx).await.unwrap() else {
+                    panic!("the same connection accepts a distinct live request");
+                };
+                assert_eq!(next.method, "tools/call");
+                assert_eq!(next.id, Some(RequestId::Number(3)));
+                assert_eq!(
+                    next.params.as_ref().unwrap()["_meta"]["progressToken"],
+                    "recovery"
+                );
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            })
+            .await
+            .expect("interrupted legacy progress settles and the native connection is reusable");
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_token_cancellation_preserves_connection() {
+        websocket_legacy_live_progress_interruption_probe("token");
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_context_cancellation_preserves_connection() {
+        websocket_legacy_live_progress_interruption_probe("context");
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_dropped_future_preserves_connection() {
+        websocket_legacy_live_progress_interruption_probe("drop");
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_callback_unwind_preserves_connection() {
+        websocket_legacy_live_progress_interruption_probe("panic");
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    async fn websocket_legacy_live_progress_timeout_probe(
+        updates: &[(bool, u64)],
+        policy: RequestTimeoutPolicy,
+        null_member: Option<&'static str>,
+        expected_timeout: Option<&'static str>,
+        expected_progress: &[u64],
+    ) {
+        let cx = Cx::current().expect("test runtime installs caller context");
+        asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+            let (mut client, peer_io) = websocket_catalog_test_fixture(&cx, true).await;
+            assert_eq!(client.selected_protocol_era(), ProtocolEra::Legacy2024);
+            let sent_updates = updates.to_vec();
+            let mut peer = cx
+                .spawn(move |peer_cx| async move {
+                    let mut server = AsyncWsServerTransport::from_upgraded(peer_io);
+                    receive_websocket_catalog_test_handshake(&mut server, &peer_cx, true).await;
+                    let JsonRpcMessage::Request(request) = server.recv(&peer_cx).await.unwrap()
+                    else {
+                        panic!("legacy progress owner must be a request");
+                    };
+                    assert_eq!(request.method, "tools/call");
+                    assert_eq!(
+                        request.params.as_ref().unwrap()["_meta"],
+                        serde_json::json!({"progressToken": "legacy-timeout"})
+                    );
+                    let request_id = request.id.expect("progress owner has an exact ID");
+                    // Three 80 ms updates and a fourth step before the result
+                    // exceed the initial 200 ms idle deadline. Only admitted
+                    // strictly increasing updates can keep this request alive.
+                    for (matching, value) in sent_updates {
+                        asupersync::time::sleep(peer_cx.now(), Duration::from_millis(80)).await;
+                        let mut params = serde_json::json!({
+                            "progressToken": if matching { "legacy-timeout" } else { "foreign" },
+                            "progress": value,
+                        });
+                        if let Some(member) = null_member {
+                            params[member] = serde_json::Value::Null;
+                        }
+                        server
+                            .send(
+                                &peer_cx,
+                                &JsonRpcMessage::Request(JsonRpcRequest::notification(
+                                    NOTIFICATIONS_PROGRESS,
+                                    Some(params),
+                                )),
+                            )
+                            .await
+                            .expect("send legacy progress on the native stream");
+                    }
+                    asupersync::time::sleep(peer_cx.now(), Duration::from_millis(80)).await;
+                    server
+                        .send(
+                            &peer_cx,
+                            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                                request_id.clone(),
+                                serde_json::json!({"content": [{"type": "text", "text": "done"}]}),
+                            )),
+                        )
+                        .await
+                        .expect("send final result, possibly after its owner timed out");
+                    if expected_timeout.is_some() {
+                        let JsonRpcMessage::Request(cancellation) =
+                            server.recv(&peer_cx).await.unwrap()
+                        else {
+                            panic!("timeout must send a legacy cancellation notification");
+                        };
+                        let CancellationWireMessage::Legacy2024 { params, .. } =
+                            CancellationWireMessage::decode(
+                                ProtocolEra::Legacy2024,
+                                CancellationSender::Client,
+                                &cancellation,
+                            )
+                            .expect("timeout uses the negotiated exact-2024 cancellation")
+                        else {
+                            panic!("legacy timeout must not send a modern cancellation");
+                        };
+                        assert!(params.request_id.correlates_with(&request_id));
+                        let JsonRpcMessage::Request(next) = server.recv(&peer_cx).await.unwrap()
+                        else {
+                            panic!("the next request must reuse the native connection");
+                        };
+                        assert_eq!(next.method, "tools/list", "no duplicate cancellation");
+                        let next_id = next.id.unwrap();
+                        assert!(!next_id.correlates_with(&request_id));
+                        server
+                            .send(
+                                &peer_cx,
+                                &JsonRpcMessage::Response(JsonRpcResponse::success(
+                                    next_id,
+                                    serde_json::json!({"tools": []}),
+                                )),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    assert!(matches!(
+                        server.recv(&peer_cx).await,
+                        Err(TransportError::Closed)
+                    ));
+                })
+                .expect("spawn the caller-owned native legacy peer");
+            client.request_timeout_policy = policy;
+            let cancellation = McpRequestCancellation::new();
+            let mut observed = Vec::new();
+            let result = client
+                .request_with_raw_result_and_progress(
+                    &cx,
+                    "tools/call",
+                    Some(serde_json::json!({
+                        "name": "work",
+                        "_meta": {"progressToken": "legacy-timeout"}
+                    })),
+                    &cancellation,
+                    &mut |progress| observed.push(progress.progress.as_str().to_owned()),
+                )
+                .await;
+            assert_eq!(
+                observed,
+                expected_progress.iter().map(u64::to_string).collect::<Vec<_>>(),
+                "only matching, typed, strictly increasing progress reaches the callback"
+            );
+            assert!(!cx.is_cancel_requested(), "timeout leaves the caller alive");
+            assert!(!cancellation.is_cancel_requested());
+            assert!(!client.closed, "timeout cleanup preserves the connection");
+            assert!(client.receiver.is_some(), "the native reader remains owned");
+            if let Some(source) = expected_timeout {
+                let error = result.expect_err("progress cannot extend this policy limit");
+                assert_eq!(error.code, McpErrorCode::InternalError);
+                assert_eq!(error.data, Some(serde_json::json!({"timeoutSource": source})));
+                assert_eq!(client.retired_requests.len(), 1);
+                client.request_timeout_policy = RequestTimeoutPolicy::default();
+                let reused = client
+                    .request_with_raw_result(&cx, "tools/list", Some(serde_json::json!({})))
+                    .await
+                    .expect("the late old response cannot satisfy the next request");
+                assert_eq!(reused.response.result, Some(serde_json::json!({"tools": []})));
+                assert!(client.retired_requests.is_empty());
+            } else {
+                let response = result.expect("matching progress advances the idle deadline");
+                assert_eq!(response.response.result.unwrap()["content"][0]["text"], "done");
+                assert!(client.retired_requests.is_empty());
+            }
+            assert!(client.take_final_progress_notifications().is_empty());
+            client.close(&cx).await.unwrap();
+            assert!(matches!(peer.join(&cx).await, Ok(())));
+        })
+        .await
+        .expect("legacy progress, timeout cleanup, and connection reuse finish before the watchdog");
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_matching_updates_extend_only_idle() {
+        run_test(|| async {
+            let policy =
+                RequestTimeoutPolicy::new(Duration::from_millis(200), Duration::from_secs(2))
+                    .unwrap();
+            for reset_idle in [true, false] {
+                websocket_legacy_live_progress_timeout_probe(
+                    &[(true, 1), (true, 2), (true, 3)],
+                    policy.reset_idle_on_matching_progress(reset_idle),
+                    None,
+                    if reset_idle { None } else { Some("idle") },
+                    if reset_idle { &[1, 2, 3] } else { &[1, 2] },
+                )
+                .await;
+            }
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_cannot_extend_absolute_deadline() {
+        run_test(|| async {
+            websocket_legacy_live_progress_timeout_probe(
+                &[(true, 1), (true, 2), (true, 3)],
+                RequestTimeoutPolicy::new(Duration::from_millis(200), Duration::from_millis(280))
+                    .unwrap(),
+                None,
+                Some("absolute"),
+                &[1, 2, 3],
+            )
+            .await;
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_progress_ineligible_updates_cannot_extend_idle() {
+        run_test(|| async {
+            let policy =
+                RequestTimeoutPolicy::new(Duration::from_millis(200), Duration::from_secs(2))
+                    .unwrap();
+            for updates in [
+                [(true, 1), (true, 1), (true, 0)],
+                [(false, 1), (false, 2), (false, 3)],
+            ] {
+                websocket_legacy_live_progress_timeout_probe(
+                    &updates,
+                    policy,
+                    None,
+                    Some("idle"),
+                    if updates[0].0 { &[1] } else { &[] },
+                )
+                .await;
+            }
+            for member in ["total", "message", "_meta"] {
+                websocket_legacy_live_progress_timeout_probe(
+                    &[(true, 1), (true, 2), (true, 3)],
+                    policy,
+                    Some(member),
+                    Some("idle"),
+                    &[],
+                )
+                .await;
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_modern_live_progress_bypasses_full_foreign_queue() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for with_logs in [false, true] {
+                asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                    let (mut client, mut peer_io) =
+                        websocket_catalog_test_fixture(&cx, false).await;
+                    for index in 0..MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS {
+                        write_server_text_frame(
+                            &mut peer_io,
+                            &format!(
+                                r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"foreign-{index}","progress":{index},"message":"retained-{index}"}}}}"#
+                            ),
+                        )
+                        .await;
+                    }
+                    write_server_text_frame(
+                        &mut peer_io,
+                        r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private"}}"#,
+                    )
+                    .await;
+                    let ordinary_parameters = client
+                        .with_modern_request_metadata(serde_json::json!({}))
+                        .unwrap();
+                    client
+                        .request_with_raw_result(
+                            &cx,
+                            "tools/list",
+                            Some(ordinary_parameters.clone()),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        client.final_progress_notifications.len(),
+                        MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS,
+                        "the foreign progress queue is full before this request starts"
+                    );
+                    let generation = client.tools_list_generation;
+                    let parameters = client
+                        .with_modern_request_metadata(serde_json::json!({
+                            "name": "work",
+                            "arguments": {"preserved": true},
+                            "_meta": {
+                                "progressToken": "modern-live",
+                                FINAL_LOG_LEVEL_META_KEY: "warning",
+                                "com.example/request": {"preserved": true}
+                            }
+                        }))
+                        .unwrap();
+                    let observed = Arc::new(Mutex::new(Vec::new()));
+                    let logs = Arc::new(Mutex::new(Vec::new()));
+                    let mut on_progress = {
+                        let observed = Arc::clone(&observed);
+                        move |progress: FinalProgressNotificationParams| {
+                            observed.lock().unwrap().push(progress);
+                        }
+                    };
+                    let mut on_log = {
+                        let logs = Arc::clone(&logs);
+                        move |message: FinalLogMessageParams| {
+                            logs.lock().unwrap().push(message);
+                        }
+                    };
+                    let cancellation = McpRequestCancellation::new();
+                    let mut pending = Box::pin(async {
+                        if with_logs {
+                            client
+                                .request_with_raw_result_and_progress_and_logs(
+                                    &cx,
+                                    "tools/call",
+                                    Some(parameters.clone()),
+                                    &cancellation,
+                                    &mut on_progress,
+                                    &mut on_log,
+                                )
+                                .await
+                        } else {
+                            client
+                                .request_with_raw_result_and_progress(
+                                    &cx,
+                                    "tools/call",
+                                    Some(parameters.clone()),
+                                    &cancellation,
+                                    &mut on_progress,
+                                )
+                                .await
+                        }
+                    });
+                    assert!(
+                        std::future::poll_fn(|task_cx| {
+                            Poll::Ready(pending.as_mut().poll(task_cx))
+                        })
+                        .await
+                        .is_pending()
+                    );
+                    for source in [
+                        r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}"#,
+                        r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","logger":"modern-peer","data":{"filtered":true}}}"#,
+                        r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"warning","logger":"modern-peer","data":{"exact":1.20e+4},"_meta":{"com.example/source":"preserved"},"com.example/open":true}}"#,
+                    ] {
+                        write_server_text_frame(&mut peer_io, source).await;
+                    }
+                    let mut exact_values = vec![
+                        "9007199254740992".to_owned(),
+                        "9007199254740993".to_owned(),
+                        "1.2300e+400".to_owned(),
+                    ];
+                    exact_values.extend((2..=80).map(|step| format!("{step}e400")));
+                    for (index, exact) in exact_values.iter().enumerate() {
+                        if index != 0 {
+                            for old in [exact_values[index - 1].as_str(), "0"] {
+                                write_server_text_frame(
+                                    &mut peer_io,
+                                    &format!(
+                                        r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"modern-live","progress":{old},"com.example/open":"nonincreasing"}}}}"#
+                                    ),
+                                )
+                                .await;
+                            }
+                        }
+                        write_server_text_frame(
+                            &mut peer_io,
+                            &format!(
+                                r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"modern-live","progress":{exact},"total":1.2300e500,"message":"step-{index}","_meta":{{"com.example/source":"preserved"}},"com.example/progress":{{"index":{index},"exact":1.2300e+5}}}}}}"#
+                            ),
+                        )
+                        .await;
+                        std::future::poll_fn(|task_cx| {
+                            assert!(
+                                pending.as_mut().poll(task_cx).is_pending(),
+                                "the peer withholds the result until callbacks have run"
+                            );
+                            let delivered = observed.lock().unwrap().len();
+                            assert!(delivered <= index + 1);
+                            if delivered == index + 1 {
+                                Poll::Ready(())
+                            } else {
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                    }
+                    assert!(exact_values.len() > MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS);
+                    assert_eq!(logs.lock().unwrap().len(), usize::from(with_logs));
+                    let raw_result = r#"{"resultType":"complete","content":[{"type":"text","text":"done"}],"opaque":1.20e+4}"#;
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(r#"{{"jsonrpc":"2.0","id":3,"result":{raw_result}}}"#),
+                    )
+                    .await;
+                    let result = pending.await.unwrap();
+                    assert_eq!(result.raw_result.as_deref(), Some(raw_result));
+                    assert_eq!(
+                        result.response.result.unwrap()["content"][0]["text"],
+                        "done"
+                    );
+                    {
+                        let observed = observed.lock().unwrap();
+                        assert_eq!(observed.len(), exact_values.len());
+                        for (index, progress) in observed.iter().enumerate() {
+                            assert_eq!(progress.progress.as_str(), exact_values[index]);
+                            assert_eq!(
+                                progress.total.as_ref().unwrap().as_str(),
+                                "1.2300e500"
+                            );
+                            let message = format!("step-{index}");
+                            assert_eq!(progress.message.as_deref(), Some(message.as_str()));
+                            let parameters = serde_json::to_value(progress).unwrap();
+                            assert_eq!(
+                                parameters["_meta"]["com.example/source"],
+                                "preserved"
+                            );
+                            assert_eq!(parameters["com.example/progress"]["index"], index);
+                            assert_eq!(
+                                parameters["com.example/progress"]["exact"],
+                                serde_json::from_str::<serde_json::Value>("1.2300e+5").unwrap()
+                            );
+                        }
+                    }
+                    if with_logs {
+                        let logs = logs.lock().unwrap();
+                        assert_eq!(logs[0].level, LoggingLevel::Warning);
+                        assert_eq!(logs[0].logger.as_deref(), Some("modern-peer"));
+                        assert_eq!(
+                            logs[0].data["exact"],
+                            serde_json::from_str::<serde_json::Value>("1.20e+4").unwrap()
+                        );
+                        let message = serde_json::to_value(&logs[0]).unwrap();
+                        assert_eq!(message["_meta"]["com.example/source"], "preserved");
+                        assert_eq!(message["com.example/open"], true);
+                    }
+                    assert_eq!(client.tools_list_generation, generation + 1);
+                    let server_notifications = client.take_final_server_notifications();
+                    assert!(matches!(
+                        server_notifications.first(),
+                        Some(ServerNotification::ToolsListChanged(_))
+                    ));
+                    assert_eq!(
+                        server_notifications
+                            .iter()
+                            .filter(|notification| {
+                                matches!(notification, ServerNotification::Message(_))
+                            })
+                            .count(),
+                        if with_logs { 0 } else { 2 },
+                        "log callbacks consume their messages while catalog ownership is unchanged"
+                    );
+                    assert_eq!(server_notifications.len(), if with_logs { 1 } else { 3 });
+                    assert_eq!(
+                        client.final_progress_notifications.len(),
+                        MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS
+                    );
+                    write_server_text_frame(
+                        &mut peer_io,
+                        r#"{"jsonrpc":"2.0","id":4,"result":{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private"}}"#,
+                    )
+                    .await;
+                    client
+                        .request_with_raw_result(
+                            &cx,
+                            "tools/list",
+                            Some(ordinary_parameters.clone()),
+                        )
+                        .await
+                        .expect("the connection is reusable while the foreign queue remains full");
+                    let retained = client.take_final_progress_notifications();
+                    assert_eq!(retained.len(), MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS);
+                    for (index, progress) in retained.iter().enumerate() {
+                        assert_eq!(progress.progress.as_str(), index.to_string());
+                        assert_eq!(
+                            serde_json::to_value(&progress.progress_token).unwrap(),
+                            serde_json::json!(format!("foreign-{index}"))
+                        );
+                        let message = format!("retained-{index}");
+                        assert_eq!(progress.message.as_deref(), Some(message.as_str()));
+                    }
+                    assert!(client.take_legacy_notifications().is_empty());
+                    assert!(client.transient_request.is_none());
+                    assert!(client.retired_requests.is_empty());
+                    assert!(!client.is_closed());
+                    client.close(&cx).await.unwrap();
+                    let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                    receive_websocket_catalog_test_handshake(&mut peer, &cx, false).await;
+                    for (method, id, expected) in [
+                        ("tools/list", 2, ordinary_parameters.clone()),
+                        ("tools/call", 3, parameters),
+                        ("tools/list", 4, ordinary_parameters),
+                    ] {
+                        let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap()
+                        else {
+                            panic!("only the three admitted requests reach the peer");
+                        };
+                        assert_eq!(request.method, method);
+                        assert_eq!(request.id, Some(RequestId::Number(id)));
+                        assert_eq!(request.params, Some(expected));
+                    }
+                    assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                })
+                .await
+                .expect("live modern progress bypasses an already-full unrelated queue");
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    async fn websocket_live_log_test_fixture(
+        cx: &Cx,
+        legacy: bool,
+    ) -> (
+        WebSocketClient<asupersync::net::tcp::VirtualTcpStream>,
+        asupersync::net::tcp::VirtualTcpStream,
+    ) {
+        if !legacy {
+            return websocket_catalog_test_fixture(cx, false).await;
+        }
+        let (client_io, mut peer_io) = async_websocket_pair();
+        write_server_text_frame(
+            &mut peer_io,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":true},"resources":{"subscribe":true},"logging":{}},"serverInfo":{"name":"log-peer","version":"1"}}}"#,
+        )
+        .await;
+        let client = ClientBuilder::new()
+            .protocol_plan(ClientProtocolPlan::websocket(ProtocolPolicy::LegacyOnly))
+            .client_info("catalog-client", "7")
+            .connect_websocket_with_cx(cx, AsyncWsClientTransport::from_upgraded(client_io))
+            .await
+            .expect("the legacy peer advertises its session logging capability");
+        (client, peer_io)
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    fn websocket_live_log_turn_probe(legacy: bool, interrupt: bool) {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for floor in [Some("warning"), Some("error"), None] {
+                asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                    let (mut client, mut peer_io) =
+                        websocket_live_log_test_fixture(&cx, legacy).await;
+                    let cancellation = McpRequestCancellation::new();
+                    let mut on_progress = |_: FinalProgressNotificationParams| {
+                        panic!("a log frame must not acquire the progress callback");
+                    };
+                    let request_id = if legacy
+                        && let Some(floor) = floor
+                    {
+                        write_server_text_frame(
+                            &mut peer_io,
+                            r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
+                        )
+                        .await;
+                        client
+                            .request_with_raw_result_and_progress(
+                                &cx,
+                                "logging/setLevel",
+                                Some(serde_json::json!({"level": floor})),
+                                &cancellation,
+                                &mut on_progress,
+                            )
+                            .await
+                            .expect("the raw setter admits the exact legacy session floor");
+                        3
+                    } else {
+                        2
+                    };
+                    let mut parameters = serde_json::json!({
+                        "name": "work",
+                        "_meta": {"progressToken": "log-turn"}
+                    });
+                    if !legacy
+                        && let Some(floor) = floor
+                    {
+                        parameters["_meta"][FINAL_LOG_LEVEL_META_KEY] =
+                            serde_json::json!(floor);
+                    }
+                    let parameters = if legacy {
+                        parameters
+                    } else {
+                        client.with_modern_request_metadata(parameters).unwrap()
+                    };
+                    let count = MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS + 32;
+                    for index in 0..count {
+                        write_server_text_frame(
+                            &mut peer_io,
+                            &format!(
+                                r#"{{"jsonrpc":"2.0","method":"notifications/message","params":{{"level":"warning","logger":"live-peer","data":{{"index":{index},"exact":1.20e+4}},"_meta":{{"com.example/source":"preserved"}},"com.example/open":true}}}}"#
+                            ),
+                        )
+                        .await;
+                    }
+                    let raw_result = if legacy {
+                        r#"{"content":[],"exact":1.2300e+40}"#
+                    } else {
+                        r#"{"resultType":"complete","content":[],"exact":1.2300e+40}"#
+                    };
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(r#"{{"jsonrpc":"2.0","id":{request_id},"result":{raw_result}}}"#),
+                    )
+                    .await;
+
+                    let delivered = Arc::new(AtomicUsize::new(0));
+                    let mut on_log = {
+                        let delivered = Arc::clone(&delivered);
+                        move |message: FinalLogMessageParams| {
+                            let index = delivered.fetch_add(1, Ordering::SeqCst);
+                            assert_eq!(message.data["index"], index);
+                            assert_eq!(message.logger.as_deref(), Some("live-peer"));
+                            assert_eq!(message.data["exact"].to_string(), "1.20e+4");
+                            let message = serde_json::to_value(message).unwrap();
+                            assert_eq!(message["_meta"]["com.example/source"], "preserved");
+                            assert_eq!(message["com.example/open"], true);
+                        }
+                    };
+                    let mut pending = Box::pin(
+                        client.request_with_raw_result_and_progress_and_logs(
+                            &cx,
+                            "tools/call",
+                            Some(parameters.clone()),
+                            &cancellation,
+                            &mut on_progress,
+                            &mut on_log,
+                        ),
+                    );
+                    let first = std::future::poll_fn(|task_cx| {
+                        Poll::Ready(pending.as_mut().poll(task_cx))
+                    })
+                    .await;
+                    assert!(
+                        first.is_pending(),
+                        "a fully buffered log burst must yield before its terminal response"
+                    );
+                    let expected_first = usize::from(floor == Some("warning"));
+                    assert_eq!(delivered.load(Ordering::SeqCst), expected_first);
+                    if interrupt {
+                        // Cancellation is requested by another owner after
+                        // the receive future yields, not by its log callback.
+                        cancellation.cancel();
+                        let error = pending.await.unwrap_err();
+                        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                        assert_eq!(delivered.load(Ordering::SeqCst), expected_first);
+                        assert_eq!(client.retired_requests.len(), 1);
+                    } else {
+                        let result = pending.await.unwrap();
+                        assert_eq!(result.raw_result.as_deref(), Some(raw_result));
+                        assert_eq!(
+                            delivered.load(Ordering::SeqCst),
+                            if floor == Some("warning") { count } else { 0 }
+                        );
+                        assert!(client.retired_requests.is_empty());
+                    }
+                    assert!(client.transient_request.is_none());
+                    assert!(client.take_final_server_notifications().is_empty());
+                    assert!(client.take_final_progress_notifications().is_empty());
+                    assert!(client.take_legacy_notifications().is_empty());
+                    assert!(!client.is_closed());
+                    client.close(&cx).await.unwrap();
+
+                    let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                    receive_websocket_catalog_test_handshake(&mut peer, &cx, legacy).await;
+                    if legacy
+                        && let Some(floor) = floor
+                    {
+                        let JsonRpcMessage::Request(set_level) = peer.recv(&cx).await.unwrap()
+                        else {
+                            panic!("the legacy log floor requires one explicit wire request");
+                        };
+                        assert_eq!(set_level.method, "logging/setLevel");
+                        assert_eq!(set_level.id, Some(RequestId::Number(2)));
+                        assert_eq!(
+                            set_level.params,
+                            Some(serde_json::json!({"level": floor}))
+                        );
+                    }
+                    let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                        panic!("the log receive owner has exactly one admitted request");
+                    };
+                    assert_eq!(request.method, "tools/call");
+                    assert_eq!(request.id, Some(RequestId::Number(request_id)));
+                    assert_eq!(request.params, Some(parameters));
+                    if interrupt {
+                        let JsonRpcMessage::Request(control) = peer.recv(&cx).await.unwrap()
+                        else {
+                            panic!("cancellation must settle the committed log owner");
+                        };
+                        assert_eq!(control.method, "notifications/cancelled");
+                        assert!(control.id.is_none());
+                        assert_eq!(control.params.as_ref().unwrap()["requestId"], request_id);
+                    }
+                    assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                })
+                .await
+                .expect("buffered log delivery and cancellation stay bounded");
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_modern_live_logs_yield_without_losing_or_retaining_messages() {
+        websocket_live_log_turn_probe(false, false);
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_modern_live_logs_yield_to_external_cancellation() {
+        websocket_live_log_turn_probe(false, true);
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_logs_yield_without_losing_or_retaining_messages() {
+        websocket_live_log_turn_probe(true, false);
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_logs_yield_to_external_cancellation() {
+        websocket_live_log_turn_probe(true, true);
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_logs_preserve_rejected_floor_and_other_notification_owners() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) = websocket_live_log_test_fixture(&cx, true).await;
+                write_server_text_frame(
+                    &mut peer_io,
+                    r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
+                )
+                .await;
+                client
+                    .set_legacy_log_level(&cx, LogLevel::Warning)
+                    .await
+                    .unwrap();
+                // Session logs can precede the policy-change ACK. They must
+                // neither fill the retained queue nor borrow the old floor
+                // to invoke this pending change's callback.
+                for _ in 0..MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS + 32 {
+                    write_server_text_frame(
+                        &mut peer_io,
+                        r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"warning","data":"before-ack"}}"#,
+                    )
+                    .await;
+                }
+                write_server_text_frame(
+                    &mut peer_io,
+                    r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"level refused"}}"#,
+                )
+                .await;
+                let rejected = client
+                    .request_with_raw_result_and_progress_and_logs(
+                        &cx,
+                        "logging/setLevel",
+                        Some(serde_json::json!({"level": "debug"})),
+                        &McpRequestCancellation::new(),
+                        &mut |_| panic!("a policy change has no progress owner"),
+                        &mut |_| panic!("a pending policy change cannot deliver session logs"),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(rejected.response.error.unwrap().code.as_i32(), Some(-32602));
+                assert!(client.take_legacy_notifications().is_empty());
+                for source in [
+                    r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"filtered"}}"#,
+                    r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}"#,
+                    r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"warning","data":"delivered"}}"#,
+                    r#"{"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"resource://retained"}}"#,
+                    r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"foreign","progress":1}}"#,
+                    r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"live-policy","progress":1}}"#,
+                    r#"{"jsonrpc":"2.0","id":4,"result":{"content":[]}}"#,
+                ] {
+                    write_server_text_frame(&mut peer_io, source).await;
+                }
+                let mut logs = Vec::new();
+                let mut progress = Vec::new();
+                let mut on_log = |message: FinalLogMessageParams| logs.push(message);
+                let mut on_progress = |message: FinalProgressNotificationParams| {
+                    progress.push(message);
+                };
+                client
+                    .request_with_raw_result_and_progress_and_logs(
+                        &cx,
+                        "tools/call",
+                        Some(serde_json::json!({
+                            "name": "work",
+                            "_meta": {"progressToken": "live-policy"}
+                        })),
+                        &McpRequestCancellation::new(),
+                        &mut on_progress,
+                        &mut on_log,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(logs.len(), 1);
+                assert_eq!(logs[0].level, LoggingLevel::Warning);
+                assert_eq!(logs[0].data, "delivered");
+                assert_eq!(progress.len(), 1);
+                let retained = client.take_legacy_notifications();
+                assert_eq!(
+                    retained
+                        .iter()
+                        .map(|notification| notification.method.as_str())
+                        .collect::<Vec<_>>(),
+                    vec![
+                        NOTIFICATIONS_TOOLS_LIST_CHANGED,
+                        NOTIFICATIONS_RESOURCES_UPDATED,
+                        NOTIFICATIONS_PROGRESS,
+                    ],
+                );
+                assert!(client.take_final_server_notifications().is_empty());
+                assert!(client.take_final_progress_notifications().is_empty());
+                assert!(!client.is_closed());
+                client.close(&cx).await.unwrap();
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                receive_websocket_catalog_test_handshake(&mut peer, &cx, true).await;
+                for (id, method) in [
+                    (2, "logging/setLevel"),
+                    (3, "logging/setLevel"),
+                    (4, "tools/call"),
+                ] {
+                    let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                        panic!("the exact legacy request reaches the peer");
+                    };
+                    assert_eq!(request.method, method);
+                    assert_eq!(request.id, Some(RequestId::Number(id)));
+                }
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            })
+            .await
+            .expect("rejected level changes preserve the previously acknowledged log floor");
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_logs_reject_malformed_wire_even_without_a_floor() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for enabled in [false, true] {
+                for malformed in [
+                    r#"{"level":"verbose","data":null}"#,
+                    r#"{"level":"warning"}"#,
+                    r#"{"level":"warning","logger":null,"data":null}"#,
+                    r#"{"level":"warning","data":null,"_meta":[]}"#,
+                    r#"{"level":"warning","data":null,"_meta":null}"#,
+                    r#"{"level":"warning","data":null,"_meta":{"io.modelcontextprotocol/logLevel":"warning"}}"#,
+                ] {
+                    asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                        let (mut client, mut peer_io) =
+                            websocket_live_log_test_fixture(&cx, true).await;
+                        if enabled {
+                            write_server_text_frame(
+                                &mut peer_io,
+                                r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
+                            )
+                            .await;
+                            client
+                                .set_legacy_log_level(&cx, LogLevel::Warning)
+                                .await
+                                .unwrap();
+                        }
+                        write_server_text_frame(
+                            &mut peer_io,
+                            &format!(r#"{{"jsonrpc":"2.0","method":"notifications/message","params":{malformed}}}"#),
+                        )
+                        .await;
+                        let mut on_log = |_: FinalLogMessageParams| {
+                            panic!("invalid legacy log data cannot reach the callback");
+                        };
+                        let mut on_progress = |_: FinalProgressNotificationParams| {
+                            panic!("invalid log data cannot acquire progress ownership");
+                        };
+                        let error = client
+                            .request_with_raw_result_and_progress_and_logs(
+                                &cx,
+                                "tools/call",
+                                Some(serde_json::json!({"name": "work"})),
+                                &McpRequestCancellation::new(),
+                                &mut on_progress,
+                                &mut on_log,
+                            )
+                            .await
+                            .unwrap_err();
+                        assert_eq!(error.code, McpErrorCode::InvalidRequest, "{malformed}");
+                        assert!(client.is_closed());
+                        assert!(client.take_legacy_notifications().is_empty());
+                        assert!(client.take_final_server_notifications().is_empty());
+                    })
+                    .await
+                    .expect("malformed live logs settle their connection owner");
+                }
+            }
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_logs_require_an_exact_set_level_acknowledgement() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for malformed in [
+                "[]",
+                "null",
+                r#"{"resultType":"complete"}"#,
+                r#"{"level":"warning"}"#,
+            ] {
+                asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                    let (mut client, mut peer_io) = websocket_live_log_test_fixture(&cx, true).await;
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(r#"{{"jsonrpc":"2.0","id":2,"result":{malformed}}}"#),
+                    )
+                    .await;
+                    let error = client
+                        .set_legacy_log_level(&cx, LogLevel::Warning)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InvalidRequest, "{malformed}");
+                    assert!(client.is_closed());
+                    assert!(client.legacy_log_level.is_none());
+                    assert!(client.transient_request.is_none());
+                })
+                .await
+                .expect("only an exact legacy EmptyResult can activate session logging");
+            }
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_live_logs_ignore_late_set_level_acknowledgements_after_drop() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) = websocket_live_log_test_fixture(&cx, true).await;
+                write_server_text_frame(
+                    &mut peer_io,
+                    r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
+                )
+                .await;
+                client
+                    .set_legacy_log_level(&cx, LogLevel::Warning)
+                    .await
+                    .unwrap();
+                let mut pending = Box::pin(client.set_legacy_log_level(&cx, LogLevel::Debug));
+                assert!(
+                    std::future::poll_fn(|task_cx| {
+                        Poll::Ready(pending.as_mut().poll(task_cx))
+                    })
+                    .await
+                    .is_pending()
+                );
+                drop(pending);
+                assert!(client.legacy_log_level.is_none());
+                for source in [
+                    r#"{"jsonrpc":"2.0","id":3,"result":{}}"#,
+                    r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"warning","data":"late"}}"#,
+                    r#"{"jsonrpc":"2.0","id":4,"result":{"content":[]}}"#,
+                ] {
+                    write_server_text_frame(&mut peer_io, source).await;
+                }
+                let mut logs = Vec::new();
+                let mut on_progress = |_: FinalProgressNotificationParams| {
+                    panic!("the peer sends no progress");
+                };
+                let cancellation = McpRequestCancellation::new();
+                client
+                    .request_with_raw_result_and_progress_and_logs(
+                        &cx,
+                        "tools/call",
+                        Some(serde_json::json!({"name": "work"})),
+                        &cancellation,
+                        &mut on_progress,
+                        &mut |message| logs.push(message),
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    logs.is_empty(),
+                    "an abandoned setter cannot acquire a later request's log callback"
+                );
+                assert!(client.retired_requests.is_empty());
+                assert!(client.legacy_log_level.is_none());
+                write_server_text_frame(
+                    &mut peer_io,
+                    r#"{"jsonrpc":"2.0","id":5,"result":{}}"#,
+                )
+                .await;
+                client
+                    .set_legacy_log_level(&cx, LogLevel::Debug)
+                    .await
+                    .unwrap();
+                for source in [
+                    r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"warning","data":"restored"}}"#,
+                    r#"{"jsonrpc":"2.0","id":6,"result":{"content":[]}}"#,
+                ] {
+                    write_server_text_frame(&mut peer_io, source).await;
+                }
+                client
+                    .request_with_raw_result_and_progress_and_logs(
+                        &cx,
+                        "tools/call",
+                        Some(serde_json::json!({"name": "work"})),
+                        &cancellation,
+                        &mut on_progress,
+                        &mut |message| logs.push(message),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(logs.len(), 1);
+                assert_eq!(logs[0].data, "restored");
+                assert!(client.take_legacy_notifications().is_empty());
+                assert!(client.transient_request.is_none());
+                assert!(!client.is_closed());
+                client.close(&cx).await.unwrap();
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                receive_websocket_catalog_test_handshake(&mut peer, &cx, true).await;
+                for (id, method) in [
+                    (Some(2), "logging/setLevel"),
+                    (Some(3), "logging/setLevel"),
+                    (None, "notifications/cancelled"),
+                    (Some(4), "tools/call"),
+                    (Some(5), "logging/setLevel"),
+                    (Some(6), "tools/call"),
+                ] {
+                    let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                        panic!("every log session change retains its exact wire owner");
+                    };
+                    assert_eq!(request.method, method);
+                    assert_eq!(request.id, id.map(RequestId::Number));
+                    if id.is_none() {
+                        assert_eq!(request.params.as_ref().unwrap()["requestId"], 3);
+                    }
+                }
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            })
+            .await
+            .expect("a fresh acknowledgement alone restores an interrupted logging policy");
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_ready_terminal_response_does_not_yield_to_unrelated_work() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            let (mut client, mut peer_io) =
+                websocket_catalog_test_fixture(&cx, false).await;
+            let raw_result = r#"{"resultType":"complete","content":[],"exact":1.2300e+40}"#;
+            write_server_text_frame(
+                &mut peer_io,
+                &format!(r#"{{"jsonrpc":"2.0","id":2,"result":{raw_result}}}"#),
+            )
+            .await;
+            let parameters = client
+                .with_modern_request_metadata(serde_json::json!({"name": "work"}))
+                .unwrap();
+            let cancellation = McpRequestCancellation::new();
+            let mut on_progress = |_: FinalProgressNotificationParams| {
+                panic!("no progress precedes this terminal response");
+            };
+            let mut on_log = |_: FinalLogMessageParams| {
+                panic!("no log precedes this terminal response");
+            };
+            let mut pending = Box::pin(
+                client.request_with_raw_result_and_progress_and_logs(
+                    &cx,
+                    "tools/call",
+                    Some(parameters),
+                    &cancellation,
+                    &mut on_progress,
+                    &mut on_log,
+                ),
+            );
+            let first = std::future::poll_fn(|task_cx| {
+                Poll::Ready(pending.as_mut().poll(task_cx))
+            })
+            .await;
+            let Poll::Ready(result) = first else {
+                panic!("an already owned terminal response must not be delayed");
+            };
+            assert_eq!(result.unwrap().raw_result.as_deref(), Some(raw_result));
+            drop(pending);
+            assert!(client.transient_request.is_none());
+            assert!(client.retired_requests.is_empty());
+            client.close(&cx).await.unwrap();
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_modern_live_progress_malformed_matching_frames_remain_terminal() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for malformed in [
+                r#"{"progressToken":"modern-live","progress":"1"}"#,
+                r#"{"progressToken":"modern-live","total":10}"#,
+                r#"{"progressToken":"modern-live","progress":1,"total":[]}"#,
+                r#"{"progressToken":"modern-live","progress":1,"message":false}"#,
+                r#"{"progressToken":"modern-live","progress":1,"_meta":[]}"#,
+            ] {
+                asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                    let (mut client, mut peer_io) =
+                        websocket_catalog_test_fixture(&cx, false).await;
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{malformed}}}"#
+                        ),
+                    )
+                    .await;
+                    let parameters = client
+                        .with_modern_request_metadata(serde_json::json!({
+                            "name": "work",
+                            "_meta": {"progressToken": "modern-live"}
+                        }))
+                        .unwrap();
+                    let mut on_progress = |_: FinalProgressNotificationParams| {
+                        panic!("a malformed modern update never reaches the live callback");
+                    };
+                    let error = client
+                        .request_with_raw_result_and_progress(
+                            &cx,
+                            "tools/call",
+                            Some(parameters),
+                            &McpRequestCancellation::new(),
+                            &mut on_progress,
+                        )
+                        .await
+                        .expect_err("the ordinary modern notification decoder still rejects this");
+                    assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                    assert!(
+                        error
+                            .message
+                            .contains("WebSocket final server notification is invalid")
+                    );
+                    assert!(client.is_closed());
+                    assert!(client.close_settled);
+                    assert!(client.receiver.is_none());
+                    assert!(client.sender.try_lock().unwrap().is_none());
+                    assert!(client.transient_request.is_none());
+                    assert!(client.take_final_progress_notifications().is_empty());
+                    let next_id = client.next_id;
+                    assert!(
+                        client
+                            .request_with_raw_result(&cx, "tools/list", None)
+                            .await
+                            .is_err()
+                    );
+                    assert_eq!(client.next_id, next_id);
+                    let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                    receive_websocket_catalog_test_handshake(&mut peer, &cx, false).await;
+                    let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                        panic!("the owner request commits before invalid peer ingress");
+                    };
+                    assert_eq!(request.method, "tools/call");
+                    assert_eq!(request.id, Some(RequestId::Number(2)));
+                    assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                })
+                .await
+                .expect("invalid modern progress closes its native connection promptly");
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_modern_live_progress_null_members_retain_without_extending_idle() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for null_member in ["total", "message", "_meta"] {
+                asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                    let (mut client, peer_io) =
+                        websocket_catalog_test_fixture(&cx, false).await;
+                    let mut peer = cx
+                        .spawn(move |peer_cx| async move {
+                            let mut server = AsyncWsServerTransport::from_upgraded(peer_io);
+                            receive_websocket_catalog_test_handshake(
+                                &mut server,
+                                &peer_cx,
+                                false,
+                            )
+                            .await;
+                            let JsonRpcMessage::Request(request) =
+                                server.recv(&peer_cx).await.unwrap()
+                            else {
+                                panic!("the modern live progress owner must be a request");
+                            };
+                            assert_eq!(request.method, "tools/call");
+                            let id = request.id.unwrap();
+                            for value in 1..=3 {
+                                asupersync::time::sleep(
+                                    peer_cx.now(),
+                                    Duration::from_millis(100),
+                                )
+                                .await;
+                                let mut parameters = serde_json::json!({
+                                    "progressToken": "modern-live",
+                                    "progress": value,
+                                    "com.example/open": true
+                                });
+                                if value != 1 {
+                                    parameters[null_member] = serde_json::Value::Null;
+                                }
+                                server
+                                    .send(
+                                        &peer_cx,
+                                        &JsonRpcMessage::Request(JsonRpcRequest::notification(
+                                            NOTIFICATIONS_PROGRESS,
+                                            Some(parameters),
+                                        )),
+                                    )
+                                    .await
+                                    .unwrap();
+                            }
+                            asupersync::time::sleep(
+                                peer_cx.now(),
+                                Duration::from_millis(200),
+                            )
+                            .await;
+                            server
+                                .send(
+                                    &peer_cx,
+                                    &JsonRpcMessage::Response(JsonRpcResponse::success(
+                                        id.clone(),
+                                        serde_json::json!({
+                                            "resultType": "complete",
+                                            "content": []
+                                        }),
+                                    )),
+                                )
+                                .await
+                                .unwrap();
+                            let JsonRpcMessage::Request(cancellation) =
+                                server.recv(&peer_cx).await.unwrap()
+                            else {
+                                panic!("null-valued updates cannot prevent idle cancellation");
+                            };
+                            let CancellationWireMessage::Modern2026 { params, .. } =
+                                CancellationWireMessage::decode(
+                                    ProtocolEra::Modern2026,
+                                    CancellationSender::Client,
+                                    &cancellation,
+                                )
+                                .unwrap()
+                            else {
+                                panic!("the cancellation must retain the modern wire shape");
+                            };
+                            assert!(params.request_id.correlates_with(&id));
+                            let JsonRpcMessage::Request(next) =
+                                server.recv(&peer_cx).await.unwrap()
+                            else {
+                                panic!("timeout cleanup preserves the native connection");
+                            };
+                            assert_eq!(next.method, "tools/list");
+                            assert!(!next.id.as_ref().unwrap().correlates_with(&id));
+                            server
+                                .send(
+                                    &peer_cx,
+                                    &JsonRpcMessage::Response(JsonRpcResponse::success(
+                                        next.id.unwrap(),
+                                        async_modern_tools_list_result(),
+                                    )),
+                                )
+                                .await
+                                .unwrap();
+                            assert!(matches!(
+                                server.recv(&peer_cx).await,
+                                Err(TransportError::Closed)
+                            ));
+                        })
+                        .unwrap();
+                    client.request_timeout_policy = RequestTimeoutPolicy::new(
+                        Duration::from_millis(250),
+                        Duration::from_secs(2),
+                    )
+                    .unwrap();
+                    let parameters = client
+                        .with_modern_request_metadata(serde_json::json!({
+                            "name": "work",
+                            "_meta": {"progressToken": "modern-live"}
+                        }))
+                        .unwrap();
+                    let mut observed = Vec::new();
+                    let error = client
+                        .request_with_raw_result_and_progress(
+                            &cx,
+                            "tools/call",
+                            Some(parameters),
+                            &McpRequestCancellation::new(),
+                            &mut |progress| {
+                                observed.push(progress.progress.as_str().to_owned());
+                            },
+                        )
+                        .await
+                        .expect_err("only the first valid update may reset the idle deadline");
+                    assert_eq!(error.code, McpErrorCode::InternalError);
+                    assert_eq!(
+                        error.data,
+                        Some(serde_json::json!({"timeoutSource": "idle"}))
+                    );
+                    assert_eq!(observed, vec!["1"]);
+                    assert!(!client.is_closed());
+                    assert!(client.receiver.is_some());
+                    assert_eq!(client.retired_requests.len(), 1);
+                    client.request_timeout_policy = RequestTimeoutPolicy::default();
+                    let parameters = client
+                        .with_modern_request_metadata(serde_json::json!({}))
+                        .unwrap();
+                    let recovered = client
+                        .request_with_raw_result(&cx, "tools/list", Some(parameters))
+                        .await
+                        .expect("the late timed-out response cannot satisfy a new request");
+                    assert_eq!(
+                        recovered.response.result,
+                        Some(async_modern_tools_list_result())
+                    );
+                    let retained = client.take_final_progress_notifications();
+                    assert_eq!(retained.len(), 2);
+                    for (progress, expected) in retained.iter().zip(["2", "3"]) {
+                        assert_eq!(progress.progress.as_str(), expected);
+                        assert_eq!(
+                            serde_json::to_value(&progress.progress_token).unwrap(),
+                            serde_json::json!("modern-live")
+                        );
+                        assert_eq!(
+                            serde_json::to_value(progress).unwrap()["com.example/open"],
+                            true
+                        );
+                    }
+                    assert!(client.retired_requests.is_empty());
+                    assert!(client.transient_request.is_none());
+                    assert!(!cx.is_cancel_requested());
+                    client.close(&cx).await.unwrap();
+                    assert!(matches!(peer.join(&cx).await, Ok(())));
+                })
+                .await
+                .expect("null modern progress retains its bounded notification ownership");
             }
         });
     }
@@ -36929,11 +41367,16 @@ exec sleep 2
             let cx = Cx::current().unwrap();
             let (mut client, mut peer_io) = websocket_catalog_test_fixture(&cx, false).await;
             for (id, uri) in [(2, "file:///a"), (3, "file:///b")] {
+                // Reading B returns its own contents plus an embedded copy of A.
+                let mut contents = vec![serde_json::json!({"uri":uri,"text":"original"})];
+                if uri == "file:///b" {
+                    contents.push(serde_json::json!({"uri":"file:///a","blob":"YQ=="}));
+                }
                 write_server_text_frame(
                     &mut peer_io,
                     &serde_json::json!({
                         "jsonrpc":"2.0", "id":id, "result":{
-                            "resultType":"complete", "contents":[{"uri":uri,"text":"original"}],
+                            "resultType":"complete", "contents":contents,
                             "ttlMs":60000, "cacheScope":"private"
                         }
                     })
@@ -36966,7 +41409,7 @@ exec sleep 2
             }
             assert_eq!(
                 client.next_id, 5,
-                "the resource generation conservatively invalidates both reads"
+                "updating embedded A must invalidate the aggregate read of B"
             );
             write_server_text_frame(&mut peer_io,
                 r#"{"jsonrpc":"2.0","id":5,"result":{"resultType":"complete","contents":[{"uri":"file:///a","text":"updated"}],"ttlMs":60000,"cacheScope":"private"}}"#,
@@ -37561,6 +42004,278 @@ exec sleep 2
     #[test]
     fn clt_01_websocket_all_catalogs_preserve_exact_legacy_pages_and_request_shapes() {
         websocket_catalogs_preserve_pages_probe(true);
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    fn websocket_catalog_page_method_admission_probe(legacy: bool) {
+        run_test(|| async {
+            let cx = Cx::current().expect("test runtime installs caller context");
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) =
+                    websocket_catalog_test_fixture(&cx, legacy).await;
+                let parameters = serde_json::json!({
+                    "cursor": " opaque cursor ",
+                    "includeTags": ["visible"],
+                    "excludeTags": ["hidden"]
+                });
+                let methods = [
+                    "tools/list",
+                    "resources/list",
+                    "resources/templates/list",
+                    "prompts/list",
+                ];
+                for (index, method) in methods.into_iter().enumerate() {
+                    let result = websocket_catalog_test_result(
+                        method,
+                        Some("admitted-entry"),
+                        None,
+                        "private",
+                        legacy,
+                    );
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!(
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{result}}}",
+                            index + 2
+                        ),
+                    )
+                    .await;
+                    let page = client
+                        .list_catalog_page(&cx, method, parameters.clone())
+                        .await
+                        .expect("each catalog method remains available");
+                    assert_eq!(catalog_page(method, &page).unwrap().0, 1);
+                    assert_eq!(
+                        page.era(),
+                        if legacy {
+                            ProtocolEra::Legacy2024
+                        } else {
+                            ProtocolEra::Modern2026
+                        }
+                    );
+                }
+                let next_id = client.next_id;
+                let cache_stats = client.final_result_cache_stats();
+                let last_page = client
+                    .last_final_cache_page
+                    .map(|page| (page.generation, page.scope, page.miss));
+                let sampling = serde_json::json!({"messages": [], "maxTokens": 8});
+                let initialize = serde_json::json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "catalog-client", "version": "7"}
+                });
+                if legacy {
+                    for (method, params) in [
+                        ("initialize", &initialize),
+                        ("sampling/createMessage", &sampling),
+                    ] {
+                        assert!(
+                            CoreRequest::decode(ProtocolEra::Legacy2024, method, Some(params))
+                                .is_ok(),
+                            "{method} must differ from an admitted request by its role, not its shape"
+                        );
+                    }
+                }
+                for (method, params) in [
+                    ("initialize", initialize),
+                    ("sampling/createMessage", sampling),
+                    ("roots/list", serde_json::json!({})),
+                    ("server/discover", serde_json::json!({})),
+                    ("ping", serde_json::json!({})),
+                    (
+                        "tools/call",
+                        serde_json::json!({"name": "not-a-catalog", "arguments": {}}),
+                    ),
+                    (
+                        "resources/read",
+                        serde_json::json!({"uri": "file:///not-a-catalog"}),
+                    ),
+                    ("prompts/get", serde_json::json!({"name": "not-a-catalog"})),
+                    ("notifications/initialized", serde_json::json!({})),
+                    ("example/private", serde_json::json!({})),
+                ] {
+                    let error = client
+                        .list_catalog_page(&cx, method, params)
+                        .await
+                        .expect_err("catalog pages cannot send non-catalog methods");
+                    assert_eq!(error.code, McpErrorCode::InvalidParams, "{method}");
+                    assert_eq!(client.next_id, next_id, "{method} allocated no ID");
+                    assert_eq!(client.final_result_cache_stats(), cache_stats, "{method}");
+                    assert_eq!(
+                        client
+                            .last_final_cache_page
+                            .map(|page| (page.generation, page.scope, page.miss)),
+                        last_page,
+                        "{method} left the last admitted page unchanged"
+                    );
+                    assert!(client.transient_request.is_none(), "{method}");
+                    assert!(client.retired_requests.is_empty(), "{method}");
+                    assert!(!client.closed, "{method}");
+                }
+                for method in methods {
+                    let error = client
+                        .list_catalog_page(&cx, method, serde_json::json!({"cursor": 7}))
+                        .await
+                        .expect_err("an allowed method still validates its parameters");
+                    assert_eq!(error.code, McpErrorCode::InvalidParams, "{method}");
+                    assert_eq!(client.next_id, next_id, "{method}");
+                    assert_eq!(client.final_result_cache_stats(), cache_stats, "{method}");
+                    assert!(client.transient_request.is_none(), "{method}");
+                    assert!(client.retired_requests.is_empty(), "{method}");
+                    assert!(!client.closed, "{method}");
+                }
+                let result = websocket_catalog_test_result(
+                    "tools/list",
+                    Some("after-rejection"),
+                    None,
+                    "private",
+                    legacy,
+                );
+                write_server_text_frame(
+                    &mut peer_io,
+                    &format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{next_id},\"result\":{result}}}"
+                    ),
+                )
+                .await;
+                assert!(
+                    client
+                        .list_catalog_page(&cx, "tools/list", parameters)
+                        .await
+                        .expect("the same connection is reusable after every rejection")
+                        .encode()
+                        .unwrap()
+                        .contains("after-rejection")
+                );
+                assert_eq!(client.next_id, next_id + 1);
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                receive_websocket_catalog_test_handshake(&mut peer, &cx, legacy).await;
+                for (index, method) in methods.into_iter().chain(["tools/list"]).enumerate() {
+                    assert_websocket_catalog_test_request(
+                        &mut peer,
+                        &cx,
+                        method,
+                        index as i64 + 2,
+                        Some(" opaque cursor "),
+                        legacy,
+                    )
+                    .await;
+                }
+                client.close(&cx).await.expect("close the reusable client");
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            })
+            .await
+            .expect("catalog admission and reuse finish before the watchdog");
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_modern_catalog_page_rejects_non_catalog_methods_before_contact() {
+        websocket_catalog_page_method_admission_probe(false);
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_catalog_page_rejects_non_catalog_methods_before_contact() {
+        websocket_catalog_page_method_admission_probe(true);
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_legacy_raw_request_admission_preserves_connection_and_request_ids() {
+        run_test(|| async {
+            let cx = Cx::current().expect("test runtime installs caller context");
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (mut client, mut peer_io) = websocket_catalog_test_fixture(&cx, true).await;
+                let next_id = client.next_id;
+                let cache_stats = client.final_result_cache_stats();
+                for (method, params) in [
+                    (
+                        "initialize",
+                        serde_json::json!({
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "clientInfo": {"name": "catalog-client", "version": "7"}
+                        }),
+                    ),
+                    (
+                        "sampling/createMessage",
+                        serde_json::json!({"messages": [], "maxTokens": 8}),
+                    ),
+                    ("roots/list", serde_json::json!({})),
+                    ("notifications/initialized", serde_json::json!({})),
+                    (
+                        "notifications/cancelled",
+                        serde_json::json!({"requestId": 1, "reason": "not a request"}),
+                    ),
+                    (
+                        "notifications/progress",
+                        serde_json::json!({"progressToken": 1, "progress": 1}),
+                    ),
+                    ("notifications/roots/list_changed", serde_json::json!({})),
+                    ("server/discover", serde_json::json!({})),
+                    ("subscriptions/listen", serde_json::json!({})),
+                    (
+                        "elicitation/create",
+                        serde_json::json!({
+                            "message": "not a legacy method",
+                            "requestedSchema": {"type": "object", "properties": {}}
+                        }),
+                    ),
+                ] {
+                    let error = client
+                        .request_with_raw_result(&cx, method, Some(params))
+                        .await
+                        .expect_err("the negotiated client role rejects this core method");
+                    assert_eq!(error.code, McpErrorCode::InvalidParams, "{method}");
+                    assert_eq!(client.next_id, next_id, "{method} allocated no ID");
+                    assert_eq!(client.final_result_cache_stats(), cache_stats, "{method}");
+                    assert!(client.transient_request.is_none(), "{method}");
+                    assert!(client.retired_requests.is_empty(), "{method}");
+                    assert!(client.legacy_server_notifications.is_empty(), "{method}");
+                    assert!(!client.closed, "{method}");
+                }
+                for (index, (method, result)) in [
+                    ("ping", serde_json::json!({})),
+                    ("tools/list", serde_json::json!({"tools": []})),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let id = next_id + index as u64;
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}"),
+                    )
+                    .await;
+                    let received = client
+                        .request_with_raw_result(&cx, method, Some(serde_json::json!({})))
+                        .await
+                        .expect("admitted exact-2024 requests remain usable");
+                    assert!(received.response.error.is_none());
+                    assert_eq!(received.response.result, Some(result));
+                }
+                assert_eq!(client.next_id, next_id + 2);
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                receive_websocket_catalog_test_handshake(&mut peer, &cx, true).await;
+                for (index, method) in ["ping", "tools/list"].into_iter().enumerate() {
+                    let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                        panic!("only the two admitted requests reach the peer");
+                    };
+                    assert_eq!(request.method, method);
+                    assert!(request.id.unwrap().correlates_with(&RequestId::Number(
+                        (next_id + index as u64) as i64
+                    )));
+                    assert_eq!(request.params, Some(serde_json::json!({})));
+                }
+                client.close(&cx).await.expect("close the reusable legacy client");
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            })
+            .await
+            .expect("legacy raw admission and reuse finish before the watchdog");
+        });
     }
 
     #[cfg(feature = "websocket-experimental")]
@@ -38311,6 +43026,202 @@ exec sleep 2
 
     #[cfg(feature = "websocket-experimental")]
     #[test]
+    fn websocket_manual_core_preserves_input_and_resumes_on_the_same_connection() {
+        run_test(|| async {
+            let cx = Cx::current().expect("test runtime installs caller context");
+            for (method, parameters) in [
+                (
+                    "tools/call",
+                    serde_json::json!({"name": "review", "arguments": {"text": "résumé 東京"}}),
+                ),
+                (
+                    "resources/read",
+                    serde_json::json!({"uri": "config://review"}),
+                ),
+                (
+                    "prompts/get",
+                    serde_json::json!({"name": "review", "arguments": {"text": "résumé 東京"}}),
+                ),
+            ] {
+                let (client_io, mut peer_io) = async_websocket_pair();
+                write_server_text_frame(&mut peer_io, &raw_modern_discovery_source("1")).await;
+                let callbacks = Arc::new(AtomicUsize::new(0));
+                let mut client = ClientBuilder::new()
+                    .protocol_plan(ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly))
+                    .reverse_request_handlers(installed_mrtr_counting_roots_handler(&callbacks))
+                    .request_timeout_policy(
+                        RequestTimeoutPolicy::from_application_timeout_ms(1_000).unwrap(),
+                    )
+                    .connect_websocket_with_cx(
+                        &cx,
+                        AsyncWsClientTransport::from_upgraded(client_io),
+                    )
+                    .await
+                    .unwrap();
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                let JsonRpcMessage::Request(discovery) = peer.recv(&cx).await.unwrap() else {
+                    panic!("expected discovery before manual input");
+                };
+                assert_eq!(discovery.method, "server/discover");
+                peer.send(
+                    &cx,
+                    &JsonRpcMessage::Response(JsonRpcResponse::success(
+                        RequestId::Number(2),
+                        installed_mrtr_roots_result(1, "review-state"),
+                    )),
+                )
+                .await
+                .unwrap();
+                let cancellation = McpRequestCancellation::new();
+                let result = client
+                    .request_final_core_with_cancellation(
+                        &cx,
+                        &cancellation,
+                        method,
+                        parameters.clone(),
+                    )
+                    .await
+                    .expect("manual input must return without invoking the installed handler");
+                let input = match result {
+                    FinalCoreResult::ToolsCallInputRequired { result, .. }
+                    | FinalCoreResult::ResourcesReadInputRequired { result, .. }
+                    | FinalCoreResult::PromptsGetInputRequired { result, .. } => result,
+                    other => panic!("expected typed input_required, got {other:?}"),
+                };
+                assert_eq!(input.request_state(), Some("review-state"));
+                assert_eq!(input.input_requests().unwrap().members()[0].name, "root-0");
+                assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+                assert_eq!(client.next_id, 3, "no automatic continuation was allocated");
+                let JsonRpcMessage::Request(first) = peer.recv(&cx).await.unwrap() else {
+                    panic!("expected the original request");
+                };
+                assert_eq!(first.method, method);
+                assert_eq!(first.id, Some(RequestId::Number(2)));
+                let first_params = first.params.unwrap();
+                assert!(first_params.get("requestState").is_none());
+                assert!(first_params.get("inputResponses").is_none());
+                assert_eq!(
+                    first_params["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["roots"],
+                    serde_json::json!({}),
+                );
+
+                let responses = serde_json::json!({
+                    "root-0": {"roots": [{"uri": "file:///reviewed"}]},
+                });
+                let mut continuation = parameters.clone();
+                continuation["requestState"] = input.request_state().unwrap().into();
+                continuation["inputResponses"] = responses.clone();
+
+                // One malformed metadata member cannot spend the reviewed
+                // continuation or allocate an ID. A cancelled caller has the
+                // same no-contact boundary, and neither poisons this socket.
+                let mut malformed = continuation.clone();
+                malformed["_meta"] = serde_json::Value::Null;
+                let error = client
+                    .request_final_core_with_cancellation(&cx, &cancellation, method, malformed)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                let cancelled = McpRequestCancellation::new();
+                cancelled.cancel();
+                let error = client
+                    .request_final_core_with_cancellation(
+                        &cx,
+                        &cancelled,
+                        method,
+                        continuation.clone(),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                assert_eq!(client.next_id, 3);
+                assert!(client.transient_request.is_none());
+                assert!(client.retired_requests.is_empty());
+                assert!(!client.closed);
+
+                peer.send(
+                    &cx,
+                    &JsonRpcMessage::Response(JsonRpcResponse::success(
+                        RequestId::Number(3),
+                        mrtr_budget_terminal_result(method),
+                    )),
+                )
+                .await
+                .unwrap();
+                let complete = client
+                    .request_final_core_with_cancellation(&cx, &cancellation, method, continuation)
+                    .await
+                    .expect("the caller's reviewed answer resumes on this same socket");
+                assert!(matches!(
+                    (method, complete),
+                    ("tools/call", FinalCoreResult::ToolsCall { .. })
+                        | ("resources/read", FinalCoreResult::ResourcesRead { .. })
+                        | ("prompts/get", FinalCoreResult::PromptsGet { .. })
+                ));
+                let JsonRpcMessage::Request(resumed) = peer.recv(&cx).await.unwrap() else {
+                    panic!("expected exactly one caller-authorized continuation");
+                };
+                assert_eq!(resumed.method, method);
+                assert_eq!(resumed.id, Some(RequestId::Number(3)));
+                let resumed_params = resumed.params.unwrap();
+                assert_eq!(resumed_params["requestState"], "review-state");
+                assert_eq!(resumed_params["inputResponses"], responses);
+                for field in ["name", "uri", "arguments", "_meta"] {
+                    assert_eq!(resumed_params.get(field), first_params.get(field));
+                }
+                assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+                assert_eq!(client.next_id, 4);
+                assert!(!cx.is_cancel_requested());
+                client.close(&cx).await.unwrap();
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            }
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "legacy-2024-11-05"))]
+    #[test]
+    fn websocket_manual_core_rejects_legacy_before_allocating_or_sending() {
+        run_test(|| async {
+            let cx = Cx::current().expect("test runtime installs caller context");
+            let (client_io, mut peer_io) = async_websocket_pair();
+            write_server_text_frame(
+                &mut peer_io,
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"manual-legacy","version":"1"}}}"#,
+            )
+            .await;
+            let mut client = ClientBuilder::new()
+                .protocol_plan(ClientProtocolPlan::websocket(ProtocolPolicy::LegacyOnly))
+                .connect_websocket_with_cx(&cx, AsyncWsClientTransport::from_upgraded(client_io))
+                .await
+                .unwrap();
+            let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+            for method in ["initialize", "notifications/initialized"] {
+                let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                    panic!("expected exact-2024 initialization");
+                };
+                assert_eq!(request.method, method);
+            }
+            let next_id = client.next_id;
+            let error = client
+                .request_final_core_with_cancellation(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    "tools/list",
+                    serde_json::json!({}),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidParams);
+            assert_eq!(client.next_id, next_id);
+            assert!(client.transient_request.is_none());
+            assert!(!client.closed);
+            client.close(&cx).await.unwrap();
+            assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
     fn websocket_async_public_mrtr_retries_through_real_split_transport() {
         run_test(|| async {
             let cx = Cx::current().expect("test runtime installs caller context");
@@ -38352,6 +43263,1465 @@ exec sleep 2
                 .expect("MRTR retry consumes the peer input request and final result");
             assert!(matches!(result, FinalCoreResult::ToolsCall { .. }));
             client.close(&cx).await.expect("close MRTR client");
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    async fn websocket_async_responder_fixture(
+        cx: &Cx,
+    ) -> (
+        WebSocketClient<asupersync::net::tcp::VirtualTcpStream>,
+        AsyncWsServerTransport<asupersync::net::tcp::VirtualTcpStream>,
+    ) {
+        let (client_io, mut peer_io) = async_websocket_pair();
+        write_server_text_frame(&mut peer_io, &raw_modern_discovery_source("1")).await;
+        let client = WebSocketClient::connect_with_cx(
+            cx,
+            ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly),
+            async_websocket_client_info(),
+            serde_json::from_value(serde_json::json!({"roots": {}})).unwrap(),
+            AsyncWsClientTransport::from_upgraded(client_io),
+        )
+        .await
+        .unwrap();
+        let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+        let JsonRpcMessage::Request(discovery) = peer.recv(cx).await.unwrap() else {
+            panic!("expected discovery request");
+        };
+        assert_eq!(discovery.method, "server/discover");
+        assert_eq!(discovery.id, Some(RequestId::Number(1)));
+        (client, peer)
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    async fn invoke_websocket_async_responder<A>(
+        client: &mut WebSocketClient<asupersync::net::tcp::VirtualTcpStream>,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        method: &str,
+        respond: A,
+    ) -> McpResult<FinalCoreResult>
+    where
+        A: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a>,
+    {
+        match method {
+            "tools/call" => {
+                client
+                    .call_tool_with_async_mrtr_retry(
+                        cx,
+                        cancellation,
+                        deadline,
+                        "interactive",
+                        serde_json::json!({"text": "résumé 東京"}),
+                        respond,
+                    )
+                    .await
+            }
+            "resources/read" => {
+                client
+                    .read_resource_with_async_mrtr_retry(
+                        cx,
+                        cancellation,
+                        deadline,
+                        "config://interactive",
+                        respond,
+                    )
+                    .await
+            }
+            "prompts/get" => {
+                client
+                    .get_prompt_with_async_mrtr_retry(
+                        cx,
+                        cancellation,
+                        deadline,
+                        "interactive",
+                        HashMap::from([("text".to_owned(), "résumé 東京".to_owned())]),
+                        respond,
+                    )
+                    .await
+            }
+            _ => panic!("unexpected test method"),
+        }
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    async fn drive_websocket_async_responder_request<F>(
+        cx: &Cx,
+        mut operation: Pin<&mut F>,
+        peer: &mut AsyncWsServerTransport<asupersync::net::tcp::VirtualTcpStream>,
+    ) -> JsonRpcRequest
+    where
+        F: Future + ?Sized,
+        F::Output: std::fmt::Debug,
+    {
+        let mut incoming = Box::pin(peer.recv(cx));
+        asupersync::time::timeout(
+            cx.now(),
+            Duration::from_secs(3),
+            std::future::poll_fn(|task| {
+                if let Poll::Ready(result) = operation.as_mut().poll(task) {
+                    panic!("operation ended before the expected request: {result:?}");
+                }
+                match incoming.as_mut().poll(task) {
+                    Poll::Ready(Ok(JsonRpcMessage::Request(request))) => Poll::Ready(request),
+                    Poll::Ready(other) => panic!("expected a request frame, got {other:?}"),
+                    Poll::Pending => Poll::Pending,
+                }
+            }),
+        )
+        .await
+        .expect("the operation must send its expected request within the test bound")
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    async fn drive_websocket_async_responder_until_entered<F>(
+        cx: &Cx,
+        mut operation: Pin<&mut F>,
+        entered: &AtomicBool,
+    )
+    where
+        F: Future + ?Sized,
+        F::Output: std::fmt::Debug,
+    {
+        asupersync::time::timeout(
+            cx.now(),
+            Duration::from_secs(3),
+            std::future::poll_fn(|task| {
+                if entered.load(Ordering::SeqCst) {
+                    return Poll::Ready(());
+                }
+                if let Poll::Ready(result) = operation.as_mut().poll(task) {
+                    panic!("operation ended before its responder entered: {result:?}");
+                }
+                if entered.load(Ordering::SeqCst) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .expect("the responder must enter within the test bound");
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_async_responder_all_verbs_suspend_and_preserve_request_authority() {
+        use asupersync::cx::cap::{CapSet, CapSetRuntimeMask};
+
+        fn respond<'a>(
+            caller: &'a Cx,
+            input: &'a InputRequiredResult,
+            entered: Arc<AtomicBool>,
+            mut release: oneshot::Receiver<()>,
+        ) -> MrtrResponderFuture<'a> {
+            assert!(!caller.capabilities().spawn);
+            assert!(!Cx::current().unwrap().capabilities().spawn);
+            Box::pin(async move {
+                entered.store(true, Ordering::SeqCst);
+                release
+                    .recv(caller)
+                    .await
+                    .map_err(|_| McpError::request_cancelled())?;
+                assert!(!caller.capabilities().spawn);
+                assert!(!Cx::current().unwrap().capabilities().spawn);
+                let requests = input.input_requests().unwrap();
+                assert_eq!(requests.members().len(), 1);
+                assert_eq!(requests.members()[0].name, "roots");
+                Ok(BTreeMap::from([(
+                    "roots".to_owned(),
+                    serde_json::json!({"roots": []}),
+                )]))
+            })
+        }
+
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for method in ["tools/call", "resources/read", "prompts/get"] {
+                let (mut client, mut peer) = websocket_async_responder_fixture(&cx).await;
+                peer.send(
+                    &cx,
+                    &JsonRpcMessage::Response(JsonRpcResponse::success(
+                        RequestId::Number(2),
+                        serde_json::json!({
+                            "resultType": "input_required",
+                            "inputRequests": {"roots": {"method": "roots/list"}},
+                            "requestState": "retained-state",
+                        }),
+                    )),
+                )
+                .await
+                .unwrap();
+                let caller = {
+                    let _restriction =
+                        Cx::push_restriction(CapSet::<false, true, true, true, true>::MASK);
+                    Cx::current().unwrap()
+                };
+                let cancellation = McpRequestCancellation::new();
+                let entered = Arc::new(AtomicBool::new(false));
+                let observed = Arc::clone(&entered);
+                let (release, receive) = oneshot::channel();
+                let mut receive = Some(receive);
+                let mut operation = Box::pin(invoke_websocket_async_responder(
+                    &mut client,
+                    &caller,
+                    &cancellation,
+                    Instant::now() + Duration::from_secs(3),
+                    method,
+                    move |caller, input| {
+                        respond(
+                            caller,
+                            input,
+                            Arc::clone(&observed),
+                            receive.take().expect("one admitted input round"),
+                        )
+                    },
+                ));
+                let initial =
+                    drive_websocket_async_responder_request(&cx, operation.as_mut(), &mut peer)
+                        .await;
+                drive_websocket_async_responder_until_entered(
+                    &cx,
+                    operation.as_mut(),
+                    &entered,
+                )
+                .await;
+                assert_eq!(initial.method, method);
+                assert_eq!(initial.id, Some(RequestId::Number(2)));
+                let original = initial.params.unwrap();
+                assert!(original["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["roots"].is_object());
+
+                release.send(&cx, ()).expect("release the pending responder");
+                let retry =
+                    drive_websocket_async_responder_request(&cx, operation.as_mut(), &mut peer)
+                        .await;
+                assert_eq!(retry.method, method);
+                assert_eq!(retry.id, Some(RequestId::Number(3)));
+                let mut parameters = retry.params.unwrap();
+                assert_eq!(
+                    parameters.as_object_mut().unwrap().remove("requestState"),
+                    Some(serde_json::json!("retained-state")),
+                );
+                assert_eq!(
+                    parameters.as_object_mut().unwrap().remove("inputResponses"),
+                    Some(serde_json::json!({"roots": {"roots": []}})),
+                );
+                assert_eq!(parameters, original);
+
+                let terminal = match method {
+                    "tools/call" => serde_json::json!({
+                        "resultType": "complete", "content": [], "isError": false,
+                    }),
+                    "resources/read" => serde_json::json!({
+                        "resultType": "complete",
+                        "contents": [{"uri": "config://interactive", "text": "completed"}],
+                        "ttlMs": 0, "cacheScope": "private",
+                    }),
+                    "prompts/get" => serde_json::json!({
+                        "resultType": "complete", "messages": [],
+                    }),
+                    _ => unreachable!(),
+                };
+                peer.send(
+                    &cx,
+                    &JsonRpcMessage::Response(JsonRpcResponse::success(
+                        RequestId::Number(3),
+                        terminal,
+                    )),
+                )
+                .await
+                .unwrap();
+                let result = operation.await.unwrap();
+                assert!(matches!(
+                    (method, result),
+                    ("tools/call", FinalCoreResult::ToolsCall { .. })
+                        | ("resources/read", FinalCoreResult::ResourcesRead { .. })
+                        | ("prompts/get", FinalCoreResult::PromptsGet { .. })
+                ));
+                assert_eq!(client.next_id, 4);
+                assert!(client.retired_requests.is_empty());
+                assert!(client.transient_request.is_none());
+                client.close(&cx).await.unwrap();
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                assert!(!cx.is_cancel_requested());
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_async_responder_cancellation_deadline_and_drop_preserve_connection() {
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn respond<'a>(
+            caller: &'a Cx,
+            input: &'a InputRequiredResult,
+            entered: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        ) -> MrtrResponderFuture<'a> {
+            Box::pin(async move {
+                let _dropped = Dropped(dropped);
+                assert!(caller.checkpoint().is_ok());
+                assert_eq!(input.input_requests().unwrap().members()[0].name, "roots");
+                entered.store(true, Ordering::SeqCst);
+                std::future::pending::<McpResult<MrtrInputResponses>>().await
+            })
+        }
+
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for method in ["tools/call", "resources/read", "prompts/get"] {
+                for stop in ["cancellation", "deadline", "drop"] {
+                    let (mut client, mut peer) = websocket_async_responder_fixture(&cx).await;
+                    client.request_timeout_policy = RequestTimeoutPolicy::new(
+                        Duration::from_secs(1),
+                        if stop == "deadline" {
+                            Duration::from_millis(200)
+                        } else {
+                            Duration::from_secs(2)
+                        },
+                    )
+                    .unwrap();
+                    peer.send(
+                        &cx,
+                        &JsonRpcMessage::Response(JsonRpcResponse::success(
+                            RequestId::Number(2),
+                            serde_json::json!({
+                                "resultType": "input_required",
+                                "inputRequests": {"roots": {"method": "roots/list"}},
+                            }),
+                        )),
+                    )
+                    .await
+                    .unwrap();
+                    let entered = Arc::new(AtomicBool::new(false));
+                    let dropped = Arc::new(AtomicBool::new(false));
+                    let observed = Arc::clone(&entered);
+                    let abandoned = Arc::clone(&dropped);
+                    let cancellation = McpRequestCancellation::new();
+                    let mut operation = Box::pin(invoke_websocket_async_responder(
+                        &mut client,
+                        &cx,
+                        &cancellation,
+                        Instant::now() + Duration::from_secs(5),
+                        method,
+                        move |caller, input| {
+                            respond(
+                                caller,
+                                input,
+                                Arc::clone(&observed),
+                                Arc::clone(&abandoned),
+                            )
+                        },
+                    ));
+                    let initial =
+                        drive_websocket_async_responder_request(&cx, operation.as_mut(), &mut peer)
+                            .await;
+                    assert_eq!(initial.method, method);
+                    assert_eq!(initial.id, Some(RequestId::Number(2)));
+                    drive_websocket_async_responder_until_entered(
+                        &cx,
+                        operation.as_mut(),
+                        &entered,
+                    )
+                    .await;
+                    assert!(!dropped.load(Ordering::SeqCst));
+                    if stop == "drop" {
+                        drop(operation);
+                    } else {
+                        if stop == "cancellation" {
+                            cancellation.cancel();
+                        }
+                        let error = asupersync::time::timeout(
+                            cx.now(),
+                            Duration::from_secs(3),
+                            operation,
+                        )
+                        .await
+                        .expect("a stopped caller wakes a responder that never wakes itself")
+                        .unwrap_err();
+                        if stop == "cancellation" {
+                            assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                        } else {
+                            assert_eq!(error.data.as_ref().unwrap()["timeoutSource"], "absolute");
+                        }
+                    }
+                    assert!(dropped.load(Ordering::SeqCst));
+                    assert_eq!(client.next_id, 3, "no continuation ID was allocated");
+                    assert!(client.transient_request.is_none());
+                    assert!(client.retired_requests.is_empty());
+                    assert!(!client.closed);
+                    peer.send(
+                        &cx,
+                        &JsonRpcMessage::Response(JsonRpcResponse::success(
+                            RequestId::Number(3),
+                            async_modern_tools_list_result(),
+                        )),
+                    )
+                    .await
+                    .unwrap();
+                    client.list_tools(&cx, None).await.unwrap();
+                    let JsonRpcMessage::Request(sibling) = peer.recv(&cx).await.unwrap() else {
+                        panic!("expected the unaffected next request");
+                    };
+                    assert_eq!(sibling.method, "tools/list");
+                    assert_eq!(sibling.id, Some(RequestId::Number(3)));
+                    client.close(&cx).await.unwrap();
+                    assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                    assert!(!cx.is_cancel_requested());
+                }
+            }
+        });
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    async fn websocket_tasks_mrtr_fixture(
+        cx: &Cx,
+        tasks: bool,
+        handlers: ReverseRequestHandlers,
+    ) -> (
+        WebSocketClient<asupersync::net::tcp::VirtualTcpStream>,
+        AsyncWsServerTransport<asupersync::net::tcp::VirtualTcpStream>,
+    ) {
+        let (client_io, mut peer_io) = async_websocket_pair();
+        let mut discovery = async_modern_discovery_result();
+        if tasks {
+            discovery["capabilities"]["extensions"] =
+                serde_json::json!({"io.modelcontextprotocol/tasks": {}});
+        }
+        write_server_text_frame(
+            &mut peer_io,
+            &serde_json::json!({"jsonrpc":"2.0", "id":1, "result":discovery}).to_string(),
+        )
+        .await;
+        let client = WebSocketClient::connect_with_reverse_request_handlers_with_cx(
+            cx,
+            ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly),
+            async_websocket_client_info(),
+            serde_json::from_value(serde_json::json!({"roots": {}})).unwrap(),
+            handlers,
+            AsyncWsClientTransport::from_upgraded(client_io),
+        )
+        .await
+        .unwrap();
+        let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+        let JsonRpcMessage::Request(discovery) = peer.recv(cx).await.unwrap() else {
+            panic!("modern connection starts with discovery");
+        };
+        assert_eq!(discovery.method, "server/discover");
+        assert_eq!(discovery.id, Some(RequestId::Number(1)));
+        (client, peer)
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    async fn websocket_tasks_mrtr_request(
+        cx: &Cx,
+        peer: &mut AsyncWsServerTransport<asupersync::net::tcp::VirtualTcpStream>,
+        method: &str,
+        id: i64,
+    ) -> JsonRpcRequest {
+        let JsonRpcMessage::Request(request) = peer.recv(cx).await.unwrap() else {
+            panic!("the next frame must be the expected request");
+        };
+        assert_eq!(request.method, method);
+        assert_eq!(request.id, Some(RequestId::Number(id)));
+        request
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    async fn websocket_tasks_mrtr_reply(
+        cx: &Cx,
+        peer: &mut AsyncWsServerTransport<asupersync::net::tcp::VirtualTcpStream>,
+        id: i64,
+        result: serde_json::Value,
+    ) {
+        peer.send(
+            cx,
+            &JsonRpcMessage::Response(JsonRpcResponse::success(RequestId::Number(id), result)),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    fn websocket_tasks_mrtr_answers(input: &InputRequiredResult) -> MrtrInputResponses {
+        input
+            .input_requests()
+            .into_iter()
+            .flat_map(|requests| requests.members())
+            .map(|member| (member.name.clone(), serde_json::json!({"roots": []})))
+            .collect()
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    fn websocket_tasks_mrtr_terminal(task: bool) -> serde_json::Value {
+        let mut result = if task {
+            let mut result = websocket_handle_task("working");
+            result["resultType"] = serde_json::json!("task");
+            result
+        } else {
+            serde_json::json!({"resultType":"complete", "content":[], "isError":false})
+        };
+        result["_meta"] = serde_json::json!({"com.example/receipt":"résumé 東京"});
+        result["com.example/exact"] = serde_json::Value::Number(
+            serde_json::Number::from_string_unchecked("1.20e+4".to_owned()),
+        );
+        result
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    #[test]
+    fn websocket_tasks_mrtr_pending_rounds_preserve_authority_and_exact_outcomes() {
+        use asupersync::cx::cap::{CapSet, CapSetRuntimeMask};
+
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for installed in [false, true] {
+                for create_task in [false, true] {
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let observed = Arc::clone(&calls);
+                    let handlers = ReverseRequestHandlers::new().with_modern_roots_list(
+                        move |caller, _, _| {
+                            assert!(!caller.capabilities().spawn);
+                            assert!(!Cx::current().unwrap().capabilities().spawn);
+                            observed.fetch_add(1, Ordering::SeqCst);
+                            Box::pin(async {
+                                assert!(!Cx::current().unwrap().capabilities().spawn);
+                                Ok(FinalEmbeddedRootsListResult { roots: Vec::new() })
+                            })
+                        },
+                    );
+                    let (mut client, mut peer) =
+                        websocket_tasks_mrtr_fixture(&cx, true, handlers).await;
+                    let caller = {
+                        let _restricted =
+                            Cx::push_restriction(CapSet::<false, true, true, true, true>::MASK);
+                        Cx::current().unwrap()
+                    };
+                    let cancellation = McpRequestCancellation::new();
+                    let mut responder_calls = 0;
+                    let mut operation: Pin<
+                        Box<dyn Future<Output = McpResult<FinalToolCallOutcome>> + '_>,
+                    > = if installed {
+                        Box::pin(client.call_tool_final_outcome_with_handlers(
+                            &caller,
+                            &cancellation,
+                            "interactive",
+                            serde_json::json!({"text":"résumé 東京"}),
+                        ))
+                    } else {
+                        Box::pin(client.call_tool_final_outcome_with_mrtr_retry(
+                            &caller,
+                            &cancellation,
+                            Instant::now() + Duration::from_secs(3),
+                            "interactive",
+                            serde_json::json!({"text":"résumé 東京"}),
+                            |input| {
+                                assert!(!Cx::current().unwrap().capabilities().spawn);
+                                responder_calls += 1;
+                                Ok(websocket_tasks_mrtr_answers(input))
+                            },
+                        ))
+                    };
+                    assert!(
+                        std::future::poll_fn(|task| { Poll::Ready(operation.as_mut().poll(task)) })
+                            .await
+                            .is_pending()
+                    );
+                    let original = websocket_tasks_mrtr_request(&cx, &mut peer, "tools/call", 2)
+                        .await
+                        .params
+                        .unwrap();
+                    assert_eq!(original["name"], "interactive");
+                    assert_eq!(
+                        original["arguments"],
+                        serde_json::json!({"text":"résumé 東京"})
+                    );
+                    assert_eq!(
+                        original["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"]["io.modelcontextprotocol/tasks"],
+                        serde_json::json!({})
+                    );
+                    assert!(
+                        original["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["roots"].is_object()
+                    );
+                    for (id, challenge) in [
+                        (
+                            2,
+                            serde_json::json!({"resultType":"input_required", "requestState":"first-state",
+                            "inputRequests":{"roots":{"method":"roots/list"}}}),
+                        ),
+                        (
+                            3,
+                            serde_json::json!({"resultType":"input_required", "requestState":"second-state"}),
+                        ),
+                    ] {
+                        websocket_tasks_mrtr_reply(&cx, &mut peer, id, challenge.clone()).await;
+                        assert!(
+                            std::future::poll_fn(|task| {
+                                Poll::Ready(operation.as_mut().poll(task))
+                            })
+                            .await
+                            .is_pending()
+                        );
+                        let mut retry =
+                            websocket_tasks_mrtr_request(&cx, &mut peer, "tools/call", id + 1)
+                                .await
+                                .params
+                                .unwrap();
+                        assert_eq!(retry["requestState"], challenge["requestState"]);
+                        let responses = retry.as_object_mut().unwrap().remove("inputResponses");
+                        assert_eq!(
+                            responses,
+                            if id == 2 {
+                                Some(serde_json::json!({"roots":{"roots":[]}}))
+                            } else {
+                                None
+                            }
+                        );
+                        retry.as_object_mut().unwrap().remove("requestState");
+                        assert_eq!(
+                            retry, original,
+                            "each round retains the original authority and arguments"
+                        );
+                    }
+                    websocket_tasks_mrtr_reply(
+                        &cx,
+                        &mut peer,
+                        4,
+                        websocket_tasks_mrtr_terminal(create_task),
+                    )
+                    .await;
+                    let source = match operation.await.unwrap() {
+                        FinalToolCallOutcome::Task(result) if create_task => {
+                            assert_eq!(result.task.base().task_id.as_str(), "handle-task");
+                            serde_json::to_string(&result).unwrap()
+                        }
+                        FinalToolCallOutcome::Complete(result) if !create_task => {
+                            fastmcp_protocol::encode_complete_result(
+                                &result.meta,
+                                Vec::new(),
+                                &[],
+                                &result.extras,
+                            )
+                            .unwrap()
+                        }
+                        result => panic!("unexpected final outcome: {result:?}"),
+                    };
+                    assert!(
+                        source.contains("1.20e+4"),
+                        "result number spelling remains exact"
+                    );
+                    assert!(source.contains("résumé 東京"));
+                    assert_eq!(calls.load(Ordering::SeqCst), usize::from(installed));
+                    assert_eq!(responder_calls, if installed { 0 } else { 2 });
+                    assert_eq!(client.next_id, 5, "no implicit task polling or replay");
+                    assert!(client.retired_requests.is_empty());
+                    client.close(&cx).await.unwrap();
+                    assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                    assert!(!cx.is_cancel_requested());
+                }
+            }
+        });
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    #[test]
+    fn websocket_tasks_mrtr_requires_negotiation_and_live_caller_before_contact() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for installed in [false, true] {
+                for tasks in [false, true] {
+                    let (mut client, mut peer) =
+                        websocket_tasks_mrtr_fixture(&cx, tasks, ReverseRequestHandlers::new())
+                            .await;
+                    let cancellation = McpRequestCancellation::new();
+                    if tasks {
+                        cancellation.cancel();
+                    }
+                    let result = if installed {
+                        client
+                            .call_tool_final_outcome_with_handlers(
+                                &cx,
+                                &cancellation,
+                                "unreachable",
+                                serde_json::json!({}),
+                            )
+                            .await
+                    } else {
+                        client
+                            .call_tool_final_outcome_with_mrtr_retry(
+                                &cx,
+                                &cancellation,
+                                Instant::now() + Duration::from_secs(1),
+                                "unreachable",
+                                serde_json::json!({}),
+                                |_| panic!("rejected operation cannot invoke the responder"),
+                            )
+                            .await
+                    };
+                    let error = result.unwrap_err();
+                    if tasks {
+                        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                    }
+                    assert_eq!(
+                        client.next_id, 2,
+                        "rejected operation allocates no request ID"
+                    );
+                    assert!(!client.closed);
+                    client.close(&cx).await.unwrap();
+                    assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                    assert!(!cx.is_cancel_requested());
+                }
+            }
+        });
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    #[test]
+    fn websocket_tasks_mrtr_without_handlers_preserves_input_required() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            let (mut client, mut peer) =
+                websocket_tasks_mrtr_fixture(&cx, true, ReverseRequestHandlers::new()).await;
+            let challenge = serde_json::json!({"resultType":"input_required", "requestState":"opaque-state",
+                "inputRequests":{"roots":{"method":"roots/list"}}, "com.example/hint":"résumé 東京"});
+            websocket_tasks_mrtr_reply(&cx, &mut peer, 2, challenge.clone()).await;
+            let outcome = client
+                .call_tool_final_outcome_with_handlers(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    "manual-input",
+                    serde_json::json!({}),
+                )
+                .await
+                .unwrap();
+            let FinalToolCallOutcome::InputRequired(input) = outcome else {
+                panic!("an unhandled input-required result belongs to the caller");
+            };
+            assert_eq!(input.request_state(), Some("opaque-state"));
+            let requests = input.input_requests().unwrap().members();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].name, "roots");
+            assert_eq!(
+                exact_json_to_serde(&requests[0].value).unwrap(),
+                challenge["inputRequests"]["roots"]
+            );
+            let hint = input
+                .extras
+                .members()
+                .iter()
+                .find(|member| member.name == "com.example/hint")
+                .unwrap();
+            assert_eq!(
+                exact_json_to_serde(&hint.value).unwrap(),
+                challenge["com.example/hint"]
+            );
+            assert_eq!(client.next_id, 3);
+            websocket_tasks_mrtr_request(&cx, &mut peer, "tools/call", 2).await;
+            client.close(&cx).await.unwrap();
+            assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+        });
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    #[test]
+    fn websocket_tasks_mrtr_rejects_entire_unadvertised_batch_before_effects() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for installed in [false, true] {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let observed = Arc::clone(&calls);
+                let handlers =
+                    ReverseRequestHandlers::new().with_modern_roots_list(move |_, _, _| {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        Box::pin(async { Ok(FinalEmbeddedRootsListResult { roots: Vec::new() }) })
+                    });
+                let (mut client, mut peer) =
+                    websocket_tasks_mrtr_fixture(&cx, true, handlers).await;
+                websocket_tasks_mrtr_reply(
+                    &cx,
+                    &mut peer,
+                    2,
+                    serde_json::json!({"resultType":"input_required", "requestState":"denied",
+                        "inputRequests":{
+                            "a-roots":{"method":"roots/list"},
+                            "z-sampling":{"method":"sampling/createMessage", "params":{"messages":[], "maxTokens":1}}
+                        }}),
+                )
+                .await;
+                let cancellation = McpRequestCancellation::new();
+                let result = if installed {
+                    client
+                        .call_tool_final_outcome_with_handlers(
+                            &cx,
+                            &cancellation,
+                            "denied",
+                            serde_json::json!({}),
+                        )
+                        .await
+                } else {
+                    client
+                        .call_tool_final_outcome_with_mrtr_retry(
+                            &cx,
+                            &cancellation,
+                            Instant::now() + Duration::from_secs(1),
+                            "denied",
+                            serde_json::json!({}),
+                            |input| {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                Ok(websocket_tasks_mrtr_answers(input))
+                            },
+                        )
+                        .await
+                };
+                assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidRequest);
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    0,
+                    "no member may run before batch admission"
+                );
+                assert_eq!(
+                    client.next_id, 3,
+                    "denied batch cannot allocate a continuation"
+                );
+                websocket_tasks_mrtr_request(&cx, &mut peer, "tools/call", 2).await;
+                websocket_tasks_mrtr_reply(&cx, &mut peer, 3, async_modern_tools_list_result())
+                    .await;
+                client.list_tools(&cx, None).await.unwrap();
+                websocket_tasks_mrtr_request(&cx, &mut peer, "tools/list", 3).await;
+                assert!(!client.closed);
+                client.close(&cx).await.unwrap();
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            }
+        });
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    #[test]
+    fn websocket_tasks_mrtr_invalid_or_cancelled_answers_never_send_a_continuation() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for cancel in [false, true] {
+                let (mut client, mut peer) =
+                    websocket_tasks_mrtr_fixture(&cx, true, ReverseRequestHandlers::new()).await;
+                websocket_tasks_mrtr_reply(
+                    &cx,
+                    &mut peer,
+                    2,
+                    serde_json::json!({"resultType":"input_required", "requestState":"first",
+                        "inputRequests":{"roots":{"method":"roots/list"}}}),
+                )
+                .await;
+                let cancellation = McpRequestCancellation::new();
+                let error = client
+                    .call_tool_final_outcome_with_mrtr_retry(
+                        &cx,
+                        &cancellation,
+                        Instant::now() + Duration::from_secs(1),
+                        "interactive",
+                        serde_json::json!({}),
+                        |input| {
+                            if cancel {
+                                cancellation.cancel();
+                                Ok(websocket_tasks_mrtr_answers(input))
+                            } else {
+                                Ok(BTreeMap::from([(
+                                    "wrong-key".to_owned(),
+                                    serde_json::json!({"roots":[]}),
+                                )]))
+                            }
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    error.code,
+                    if cancel {
+                        McpErrorCode::RequestCancelled
+                    } else {
+                        McpErrorCode::InvalidParams
+                    }
+                );
+                assert_eq!(client.next_id, 3);
+                assert!(
+                    client.retired_requests.is_empty(),
+                    "completed input rounds need no cancellation control"
+                );
+                websocket_tasks_mrtr_request(&cx, &mut peer, "tools/call", 2).await;
+                websocket_tasks_mrtr_reply(&cx, &mut peer, 3, async_modern_tools_list_result())
+                    .await;
+                client.list_tools(&cx, None).await.unwrap();
+                websocket_tasks_mrtr_request(&cx, &mut peer, "tools/list", 3).await;
+                client.close(&cx).await.unwrap();
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                assert!(!cx.is_cancel_requested());
+            }
+        });
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    #[test]
+    fn websocket_tasks_mrtr_admitted_task_wins_same_receive_poll_cancellation() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for installed in [false, true] {
+                for create_task in [false, true] {
+                    let cancellation = McpRequestCancellation::new();
+                    let (mut client_io, mut peer_io) = stalled_cancellation_async_websocket_pair();
+                    client_io.text_frames_before_stall = 3;
+                    client_io.cancel_request_on_response_read = Some(cancellation.clone());
+                    let mut discovery = async_modern_discovery_result();
+                    discovery["capabilities"]["extensions"] =
+                        serde_json::json!({"io.modelcontextprotocol/tasks":{}});
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &serde_json::json!({"jsonrpc":"2.0", "id":1, "result":discovery})
+                            .to_string(),
+                    )
+                    .await;
+                    let handlers =
+                        ReverseRequestHandlers::new().with_modern_roots_list(|_, _, _| {
+                            Box::pin(async {
+                                Ok(FinalEmbeddedRootsListResult { roots: Vec::new() })
+                            })
+                        });
+                    let mut client =
+                        WebSocketClient::connect_with_reverse_request_handlers_with_cx(
+                            &cx,
+                            ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly),
+                            async_websocket_client_info(),
+                            serde_json::from_value(serde_json::json!({"roots":{}})).unwrap(),
+                            handlers,
+                            AsyncWsClientTransport::from_upgraded(client_io),
+                        )
+                        .await
+                        .unwrap();
+                    write_server_text_frame(
+                        &mut peer_io,
+                        r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"input_required","inputRequests":{"roots":{"method":"roots/list"}},"requestState":"before-task"}}"#,
+                    )
+                    .await;
+                    let mut operation: Pin<
+                        Box<dyn Future<Output = McpResult<FinalToolCallOutcome>> + '_>,
+                    > = if installed {
+                        Box::pin(client.call_tool_final_outcome_with_handlers(
+                            &cx,
+                            &cancellation,
+                            "interactive",
+                            serde_json::json!({}),
+                        ))
+                    } else {
+                        Box::pin(client.call_tool_final_outcome_with_mrtr_retry(
+                            &cx,
+                            &cancellation,
+                            Instant::now() + Duration::from_secs(2),
+                            "interactive",
+                            serde_json::json!({}),
+                            |input| Ok(websocket_tasks_mrtr_answers(input)),
+                        ))
+                    };
+                    assert!(
+                        std::future::poll_fn(|task| Poll::Ready(operation.as_mut().poll(task)))
+                            .await
+                            .is_pending()
+                    );
+                    assert!(!cancellation.is_cancel_requested());
+                    write_server_text_frame(
+                        &mut peer_io,
+                        &serde_json::json!({"jsonrpc":"2.0", "id":3,
+                            "result":websocket_tasks_mrtr_terminal(create_task)})
+                        .to_string(),
+                    )
+                    .await;
+                    let result = operation.await;
+                    assert!(
+                        cancellation.is_cancel_requested(),
+                        "cancellation is injected inside the result read"
+                    );
+                    if create_task {
+                        let FinalToolCallOutcome::Task(receipt) = result.unwrap() else {
+                            panic!("admitted task work must remain addressable by the caller");
+                        };
+                        assert_eq!(receipt.task.base().task_id.as_str(), "handle-task");
+                        assert!(serde_json::to_string(&receipt).unwrap().contains("1.20e+4"));
+                    } else {
+                        assert_eq!(result.unwrap_err().code, McpErrorCode::RequestCancelled);
+                    }
+                    assert!(client.transient_request.is_none());
+                    assert!(
+                        client.retired_requests.is_empty(),
+                        "the elected response needs no cancellation control"
+                    );
+                    assert_eq!(client.next_id, 4);
+                    assert!(
+                        !client.closed,
+                        "the driver cannot attempt a stalled fourth text frame"
+                    );
+                    client.close(&cx).await.unwrap();
+                    websocket_handle_trace(
+                        &cx,
+                        peer_io,
+                        &[
+                            ("server/discover", Some(1)),
+                            ("tools/call", Some(2)),
+                            ("tools/call", Some(3)),
+                        ],
+                    )
+                    .await;
+                    assert!(!cx.is_cancel_requested());
+                }
+            }
+        });
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    #[test]
+    fn websocket_tasks_async_responder_preserves_same_poll_creation_receipt() {
+        fn respond<'a>(
+            caller: &'a Cx,
+            input: &'a InputRequiredResult,
+            entered: Arc<AtomicBool>,
+            mut release: oneshot::Receiver<()>,
+        ) -> MrtrResponderFuture<'a> {
+            Box::pin(async move {
+                caller.checkpoint().map_err(|_| McpError::request_cancelled())?;
+                entered.store(true, Ordering::SeqCst);
+                release
+                    .recv(caller)
+                    .await
+                    .map_err(|_| McpError::request_cancelled())?;
+                Ok(websocket_tasks_mrtr_answers(input))
+            })
+        }
+
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for create_task in [false, true] {
+                let cancellation = McpRequestCancellation::new();
+                let (mut client_io, mut peer_io) = stalled_cancellation_async_websocket_pair();
+                client_io.text_frames_before_stall = 3;
+                client_io.cancel_request_on_response_read = Some(cancellation.clone());
+                let mut discovery = async_modern_discovery_result();
+                discovery["capabilities"]["extensions"] =
+                    serde_json::json!({"io.modelcontextprotocol/tasks": {}});
+                write_server_text_frame(
+                    &mut peer_io,
+                    &serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": discovery})
+                        .to_string(),
+                )
+                .await;
+                let mut client = WebSocketClient::connect_with_cx(
+                    &cx,
+                    ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly),
+                    async_websocket_client_info(),
+                    serde_json::from_value(serde_json::json!({"roots": {}})).unwrap(),
+                    AsyncWsClientTransport::from_upgraded(client_io),
+                )
+                .await
+                .unwrap();
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                websocket_tasks_mrtr_request(&cx, &mut peer, "server/discover", 1).await;
+                websocket_tasks_mrtr_reply(
+                    &cx,
+                    &mut peer,
+                    2,
+                    serde_json::json!({
+                        "resultType": "input_required",
+                        "inputRequests": {"roots": {"method": "roots/list"}},
+                        "requestState": "before-task",
+                    }),
+                )
+                .await;
+                let entered = Arc::new(AtomicBool::new(false));
+                let observed = Arc::clone(&entered);
+                let (release, receive) = oneshot::channel();
+                let mut receive = Some(receive);
+                let mut operation =
+                    Box::pin(client.call_tool_final_outcome_with_async_mrtr_retry(
+                        &cx,
+                        &cancellation,
+                        Instant::now() + Duration::from_secs(2),
+                        "interactive",
+                        serde_json::json!({}),
+                        move |caller, input| {
+                            respond(
+                                caller,
+                                input,
+                                Arc::clone(&observed),
+                                receive.take().expect("one admitted input round"),
+                            )
+                        },
+                    ));
+                let initial =
+                    drive_websocket_async_responder_request(&cx, operation.as_mut(), &mut peer)
+                        .await;
+                assert_eq!(initial.method, "tools/call");
+                assert_eq!(initial.id, Some(RequestId::Number(2)));
+                let original = initial.params.unwrap();
+                assert_eq!(
+                    original["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"]["io.modelcontextprotocol/tasks"],
+                    serde_json::json!({}),
+                );
+                drive_websocket_async_responder_until_entered(
+                    &cx,
+                    operation.as_mut(),
+                    &entered,
+                )
+                .await;
+                assert!(!cancellation.is_cancel_requested());
+                release.send(&cx, ()).expect("release the pending responder");
+                let retry =
+                    drive_websocket_async_responder_request(&cx, operation.as_mut(), &mut peer)
+                        .await;
+                assert_eq!(retry.method, "tools/call");
+                assert_eq!(retry.id, Some(RequestId::Number(3)));
+                let mut parameters = retry.params.unwrap();
+                assert_eq!(
+                    parameters.as_object_mut().unwrap().remove("requestState"),
+                    Some(serde_json::json!("before-task")),
+                );
+                assert_eq!(
+                    parameters.as_object_mut().unwrap().remove("inputResponses"),
+                    Some(serde_json::json!({"roots": {"roots": []}})),
+                );
+                assert_eq!(parameters, original);
+                assert!(!cancellation.is_cancel_requested());
+                websocket_tasks_mrtr_reply(
+                    &cx,
+                    &mut peer,
+                    3,
+                    websocket_tasks_mrtr_terminal(create_task),
+                )
+                .await;
+                let result =
+                    asupersync::time::timeout(cx.now(), Duration::from_secs(3), operation)
+                        .await
+                        .expect("the elected response cannot attempt a stalled fourth text frame");
+                assert!(cancellation.is_cancel_requested());
+                if create_task {
+                    let FinalToolCallOutcome::Task(receipt) = result.unwrap() else {
+                        panic!("accepted server work must remain addressable");
+                    };
+                    assert_eq!(receipt.task.base().task_id.as_str(), "handle-task");
+                    assert!(serde_json::to_string(&receipt).unwrap().contains("1.20e+4"));
+                } else {
+                    assert_eq!(result.unwrap_err().code, McpErrorCode::RequestCancelled);
+                }
+                assert!(client.transient_request.is_none());
+                assert!(client.retired_requests.is_empty());
+                assert_eq!(client.next_id, 4, "the receipt is never polled or replayed");
+                assert!(!client.closed, "no fourth control frame may be sent");
+                client.close(&cx).await.unwrap();
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                assert!(!cx.is_cancel_requested());
+            }
+        });
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    #[test]
+    fn websocket_tasks_mrtr_pending_handler_observes_cancellation_and_absolute_timeout() {
+        struct Dropped(Arc<AtomicBool>, ReverseRequestCancellation);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                assert!(
+                    self.1.is_cancel_requested(),
+                    "an abandoned host callback is cancelled before drop"
+                );
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for cancel in [false, true] {
+                let entered = Arc::new(AtomicBool::new(false));
+                let dropped = Arc::new(AtomicBool::new(false));
+                let observed = Arc::clone(&entered);
+                let abandoned = Arc::clone(&dropped);
+                let handlers =
+                    ReverseRequestHandlers::new().with_modern_roots_list(move |_, token, _| {
+                        let observed = Arc::clone(&observed);
+                        let abandoned = Arc::clone(&abandoned);
+                        Box::pin(async move {
+                            let _dropped = Dropped(abandoned, token);
+                            observed.store(true, Ordering::SeqCst);
+                            std::future::pending::<McpResult<FinalEmbeddedRootsListResult>>().await
+                        })
+                    });
+                let (mut client, mut peer) =
+                    websocket_tasks_mrtr_fixture(&cx, true, handlers).await;
+                client.request_timeout_policy =
+                    RequestTimeoutPolicy::new(Duration::from_secs(1), Duration::from_millis(200))
+                        .unwrap();
+                websocket_tasks_mrtr_reply(
+                    &cx,
+                    &mut peer,
+                    2,
+                    serde_json::json!({"resultType":"input_required", "inputRequests":{"roots":{"method":"roots/list"}}}),
+                )
+                .await;
+                let cancellation = McpRequestCancellation::new();
+                let mut operation = Box::pin(client.call_tool_final_outcome_with_handlers(
+                    &cx,
+                    &cancellation,
+                    "pending-handler",
+                    serde_json::json!({}),
+                ));
+                assert!(
+                    std::future::poll_fn(|task| Poll::Ready(operation.as_mut().poll(task)))
+                        .await
+                        .is_pending()
+                );
+                assert!(entered.load(Ordering::SeqCst));
+                assert!(!dropped.load(Ordering::SeqCst));
+                if cancel {
+                    cancellation.cancel();
+                }
+                let error = asupersync::time::timeout(cx.now(), Duration::from_secs(2), operation)
+                    .await
+                    .expect(
+                        "caller cancellation or its timer wakes a handler that never wakes itself",
+                    )
+                    .unwrap_err();
+                if cancel {
+                    assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                } else {
+                    assert_eq!(error.data.as_ref().unwrap()["timeoutSource"], "absolute");
+                }
+                assert!(dropped.load(Ordering::SeqCst));
+                assert_eq!(
+                    client.next_id, 3,
+                    "an interrupted callback publishes no continuation"
+                );
+                assert!(client.retired_requests.is_empty());
+                websocket_tasks_mrtr_request(&cx, &mut peer, "tools/call", 2).await;
+                websocket_tasks_mrtr_reply(&cx, &mut peer, 3, async_modern_tools_list_result())
+                    .await;
+                client.list_tools(&cx, None).await.unwrap();
+                websocket_tasks_mrtr_request(&cx, &mut peer, "tools/list", 3).await;
+                client.close(&cx).await.unwrap();
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                assert!(!cx.is_cancel_requested());
+            }
+        });
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    #[test]
+    fn websocket_tasks_mrtr_pending_continuation_retires_once_and_preserves_connection() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for installed in [false, true] {
+                for cancel in [false, true] {
+                    let handlers =
+                        ReverseRequestHandlers::new().with_modern_roots_list(|_, _, _| {
+                            Box::pin(async {
+                                Ok(FinalEmbeddedRootsListResult { roots: Vec::new() })
+                            })
+                        });
+                    let (mut client, mut peer) =
+                        websocket_tasks_mrtr_fixture(&cx, true, handlers).await;
+                    client.request_timeout_policy = RequestTimeoutPolicy::new(
+                        Duration::from_secs(1),
+                        Duration::from_millis(200),
+                    )
+                    .unwrap();
+                    let cancellation = McpRequestCancellation::new();
+                    let mut operation: Pin<
+                        Box<dyn Future<Output = McpResult<FinalToolCallOutcome>> + '_>,
+                    > = if installed {
+                        Box::pin(client.call_tool_final_outcome_with_handlers(
+                            &cx,
+                            &cancellation,
+                            "interactive",
+                            serde_json::json!({}),
+                        ))
+                    } else {
+                        Box::pin(client.call_tool_final_outcome_with_mrtr_retry(
+                            &cx,
+                            &cancellation,
+                            Instant::now() + Duration::from_secs(2),
+                            "interactive",
+                            serde_json::json!({}),
+                            |input| Ok(websocket_tasks_mrtr_answers(input)),
+                        ))
+                    };
+                    assert!(
+                        std::future::poll_fn(|task| Poll::Ready(operation.as_mut().poll(task)))
+                            .await
+                            .is_pending()
+                    );
+                    websocket_tasks_mrtr_request(&cx, &mut peer, "tools/call", 2).await;
+                    websocket_tasks_mrtr_reply(
+                        &cx,
+                        &mut peer,
+                        2,
+                        serde_json::json!({"resultType":"input_required", "requestState":"first",
+                            "inputRequests":{"roots":{"method":"roots/list"}}}),
+                    )
+                    .await;
+                    assert!(
+                        std::future::poll_fn(|task| Poll::Ready(operation.as_mut().poll(task)))
+                            .await
+                            .is_pending()
+                    );
+                    websocket_tasks_mrtr_request(&cx, &mut peer, "tools/call", 3).await;
+                    if cancel {
+                        cancellation.cancel();
+                    }
+                    let error = asupersync::time::timeout(
+                        cx.now(),
+                        Duration::from_secs(2),
+                        operation,
+                    )
+                    .await
+                    .expect("pending transport work observes the shared original deadline or token")
+                    .unwrap_err();
+                    if cancel {
+                        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                    } else {
+                        assert_eq!(error.data.as_ref().unwrap()["timeoutSource"], "absolute");
+                    }
+                    let JsonRpcMessage::Request(control) = peer.recv(&cx).await.unwrap() else {
+                        panic!("only the committed pending continuation is cancelled");
+                    };
+                    assert_eq!(control.method, "notifications/cancelled");
+                    assert!(control.id.is_none());
+                    assert_eq!(control.params.unwrap()["requestId"], 3);
+                    assert_eq!(client.retired_requests.len(), 1);
+                    assert_eq!(client.next_id, 4);
+                    assert!(!client.closed);
+                    websocket_tasks_mrtr_reply(
+                        &cx,
+                        &mut peer,
+                        3,
+                        websocket_tasks_mrtr_terminal(false),
+                    )
+                    .await;
+                    websocket_tasks_mrtr_reply(&cx, &mut peer, 4, async_modern_tools_list_result())
+                        .await;
+                    client.list_tools(&cx, None).await.unwrap();
+                    websocket_tasks_mrtr_request(&cx, &mut peer, "tools/list", 4).await;
+                    assert!(
+                        client.retired_requests.is_empty(),
+                        "late response cannot satisfy the reused request"
+                    );
+                    client.close(&cx).await.unwrap();
+                    assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                    assert!(!cx.is_cancel_requested());
+                }
+            }
+        });
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    #[test]
+    fn websocket_tasks_mrtr_bounds_rounds_and_total_inputs_before_effects() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for installed in [false, true] {
+                for total_inputs in [false, true] {
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let observed = Arc::clone(&calls);
+                    let handlers =
+                        ReverseRequestHandlers::new().with_modern_roots_list(move |_, _, _| {
+                            observed.fetch_add(1, Ordering::SeqCst);
+                            Box::pin(async {
+                                Ok(FinalEmbeddedRootsListResult { roots: Vec::new() })
+                            })
+                        });
+                    let (mut client, mut peer) =
+                        websocket_tasks_mrtr_fixture(&cx, true, handlers).await;
+                    let rounds = if total_inputs {
+                        2
+                    } else {
+                        MAX_MRTR_CONTINUATION_ROUNDS + 1
+                    };
+                    for round in 0..rounds {
+                        let count = if total_inputs && round == 0 {
+                            MAX_MRTR_TOTAL_INPUT_RESPONSES
+                        } else {
+                            1
+                        };
+                        let inputs: serde_json::Map<String, serde_json::Value> = (0..count)
+                            .map(|index| {
+                                (
+                                    format!("roots-{index}"),
+                                    serde_json::json!({"method":"roots/list"}),
+                                )
+                            })
+                            .collect();
+                        websocket_tasks_mrtr_reply(
+                            &cx,
+                            &mut peer,
+                            i64::try_from(round).unwrap() + 2,
+                            serde_json::json!({"resultType":"input_required", "inputRequests":inputs}),
+                        )
+                        .await;
+                    }
+                    let cancellation = McpRequestCancellation::new();
+                    let mut responder_calls = 0;
+                    let result = if installed {
+                        client
+                            .call_tool_final_outcome_with_handlers(
+                                &cx,
+                                &cancellation,
+                                "bounded",
+                                serde_json::json!({}),
+                            )
+                            .await
+                    } else {
+                        client
+                            .call_tool_final_outcome_with_mrtr_retry(
+                                &cx,
+                                &cancellation,
+                                Instant::now() + Duration::from_secs(3),
+                                "bounded",
+                                serde_json::json!({}),
+                                |input| {
+                                    responder_calls += 1;
+                                    Ok(websocket_tasks_mrtr_answers(input))
+                                },
+                            )
+                            .await
+                    };
+                    assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidParams);
+                    assert_eq!(
+                        calls.load(Ordering::SeqCst),
+                        if installed {
+                            if total_inputs {
+                                MAX_MRTR_TOTAL_INPUT_RESPONSES
+                            } else {
+                                MAX_MRTR_CONTINUATION_ROUNDS
+                            }
+                        } else {
+                            0
+                        }
+                    );
+                    assert_eq!(responder_calls, if installed { 0 } else { rounds - 1 });
+                    assert_eq!(client.next_id, u64::try_from(rounds).unwrap() + 2);
+                    for round in 0..rounds {
+                        websocket_tasks_mrtr_request(
+                            &cx,
+                            &mut peer,
+                            "tools/call",
+                            i64::try_from(round).unwrap() + 2,
+                        )
+                        .await;
+                    }
+                    assert!(!client.closed);
+                    assert!(client.retired_requests.is_empty());
+                    client.close(&cx).await.unwrap();
+                    assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                }
+            }
         });
     }
 
@@ -39212,6 +45582,7 @@ exec sleep 2
                                 .correlation_key()
                                 .unwrap(),
                             subscription: false,
+                            extension_admission: None,
                         });
                     }
                 }
@@ -40189,6 +46560,378 @@ exec sleep 2
         });
     }
 
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_async_owned_catalog_receive_turn_preserves_framing_and_retires_on_drop() {
+        run_test(|| async {
+            let cx = Cx::current().expect("test runtime installs caller context");
+            let acknowledgement = br#"{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2},"notifications":{"toolsListChanged":true}}}"#;
+            let mut frame = vec![0x81, 126];
+            frame.extend_from_slice(&u16::try_from(acknowledgement.len()).unwrap().to_be_bytes());
+            frame.extend_from_slice(acknowledgement);
+            for split in [1, 3, 17, frame.len() - 1] {
+                let (client_io, mut peer_io) = async_websocket_pair();
+                write_server_text_frame(&mut peer_io, &raw_modern_discovery_source("1")).await;
+                let mut client = WebSocketClient::connect_with_cx(
+                    &cx,
+                    ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly),
+                    async_websocket_client_info(),
+                    ClientCapabilities::default(),
+                    AsyncWsClientTransport::from_upgraded(client_io),
+                )
+                .await
+                .unwrap();
+                let mut metadata = FinalRequestMeta::new(ClientCapabilities::default());
+                metadata
+                    .additional_metadata
+                    .insert("example/owner".to_owned(), serde_json::json!("catalog"));
+                let owner = client
+                    .open_owned_subscriptions_listener(
+                        &cx,
+                        SubscriptionFilter {
+                            tools_list_changed: Some(true),
+                            ..SubscriptionFilter::default()
+                        },
+                        metadata,
+                    )
+                    .await
+                    .unwrap();
+                let lifetime = &client.live_catalog_subscription.as_ref().unwrap().lifetime;
+                let clocks = (lifetime.idle, lifetime.absolute);
+                peer_io.write_all(&frame[..split]).await.unwrap();
+                let cancellation = McpRequestCancellation::new();
+                assert!(
+                    client
+                        .poll_subscription_event(&cx, &cancellation)
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "a partial frame yields the bounded receive turn at byte {split}"
+                );
+                let lifetime = &client.live_catalog_subscription.as_ref().unwrap().lifetime;
+                assert_eq!((lifetime.idle, lifetime.absolute), clocks);
+                assert!(client.receiver.is_some());
+                peer_io.write_all(&frame[split..]).await.unwrap();
+                assert!(matches!(
+                    client.next_subscription_event(&cx, &cancellation).await,
+                    Ok(StdioSubscriptionEvent::Acknowledged(_))
+                ));
+                drop(owner);
+                write_server_text_frame(
+                    &mut peer_io,
+                    r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","_meta":{"io.modelcontextprotocol/subscriptionId":2}}}"#,
+                )
+                .await;
+                write_server_text_frame(
+                    &mut peer_io,
+                    r#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private"}}"#,
+                )
+                .await;
+                client.list_tools(&cx, None).await.unwrap();
+                assert!(client.live_catalog_subscription.is_none());
+                assert!(!client.is_closed());
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                for method in [
+                    SERVER_DISCOVER_METHOD,
+                    "subscriptions/listen",
+                    "notifications/cancelled",
+                    "tools/list",
+                ] {
+                    let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                        panic!("expected client request");
+                    };
+                    assert_eq!(request.method, method);
+                    let parameters = request.params.unwrap();
+                    if method == "subscriptions/listen" {
+                        assert_eq!(parameters["_meta"]["example/owner"], "catalog");
+                    } else {
+                        assert!(parameters["_meta"].get("example/owner").is_none());
+                    }
+                    if method == "notifications/cancelled" {
+                        assert_eq!(parameters["requestId"], serde_json::json!(2));
+                    }
+                }
+                client.close(&cx).await.unwrap();
+            }
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+    #[test]
+    fn websocket_task_controls_preflight_keeps_the_shared_connection_usable() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let healthy = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            let (mut client, mut peer_io) = websocket_subscription_test_client(
+                &healthy,
+                SubscriptionTimeoutPolicy::default(),
+                true,
+                false,
+            )
+            .await;
+            let task: FinalTask = serde_json::from_value(serde_json::json!({
+                "taskId": "shared-task", "status": "input_required",
+                "createdAt": "2026-07-28T00:00:00Z", "lastUpdatedAt": "2026-07-28T00:00:00Z",
+                "ttlMs": null, "inputRequests": {"roots": {"method": "roots/list"}},
+            }))
+            .unwrap();
+            for interruption in ["context", "token", "deadline"] {
+                for method in [TASK_GET, TASK_UPDATE, TASK_CANCEL] {
+                    let caller = runtime.request_cx_with_budget(if interruption == "deadline" {
+                        asupersync::Budget::INFINITE.with_deadline(healthy.now())
+                    } else {
+                        asupersync::Budget::INFINITE
+                    });
+                    let cancellation = McpRequestCancellation::new();
+                    if interruption == "context" {
+                        caller.set_cancel_requested(true);
+                    }
+                    if interruption == "token" {
+                        cancellation.cancel();
+                    }
+                    let metadata = websocket_explicit_tasks_test_metadata();
+                    let result = match method {
+                        TASK_GET => client
+                            .get_task_final_with_metadata(
+                                &caller,
+                                task.base().task_id.clone(),
+                                metadata,
+                                &cancellation,
+                                &mut |_| {},
+                            )
+                            .await
+                            .map(|_| ()),
+                        TASK_UPDATE => client
+                            .update_task_final_with_metadata(
+                                &caller,
+                                &task,
+                                serde_json::from_value(serde_json::json!({"roots": {"roots": []}}))
+                                    .unwrap(),
+                                metadata,
+                                &cancellation,
+                                &mut |_| {},
+                            )
+                            .await
+                            .map(|_| ()),
+                        TASK_CANCEL => client
+                            .cancel_task_final_with_metadata(
+                                &caller,
+                                task.base().task_id.clone(),
+                                metadata,
+                                &cancellation,
+                                &mut |_| {},
+                            )
+                            .await
+                            .map(|_| ()),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(
+                        result.unwrap_err().code,
+                        McpErrorCode::RequestCancelled,
+                        "{method}: {interruption}"
+                    );
+                    assert!(!client.is_closed(), "{method}: {interruption}");
+                    assert_eq!(client.next_id, 2);
+                    assert!(client.transient_request.is_none());
+                    assert!(client.retired_requests.is_empty());
+                    assert!(healthy.checkpoint().is_ok());
+                }
+            }
+            let mut result = serde_json::to_value(&task).unwrap();
+            result["resultType"] = serde_json::json!("complete");
+            write_server_text_frame(
+                &mut peer_io,
+                &serde_json::to_string(&JsonRpcResponse::success(RequestId::Number(2), result))
+                    .unwrap(),
+            )
+            .await;
+            let fetched = client
+                .get_task_final(&healthy, task.base().task_id.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&fetched.task).unwrap(),
+                serde_json::to_value(&task).unwrap(),
+            );
+            let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+            for (id, method) in [(1, SERVER_DISCOVER_METHOD), (2, TASK_GET)] {
+                let JsonRpcMessage::Request(request) = peer.recv(&healthy).await.unwrap() else {
+                    panic!("expected native request");
+                };
+                assert_eq!(request.id, Some(RequestId::Number(id)));
+                assert_eq!(request.method, method);
+            }
+            client.close(&healthy).await.unwrap();
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+    fn websocket_explicit_tasks_test_metadata() -> FinalRequestMeta {
+        FinalRequestMeta::new(ClientCapabilities {
+            roots: Some(Default::default()),
+            extensions: Some(std::collections::BTreeMap::from([(
+                fastmcp_protocol::TASKS_EXTENSION.to_owned(),
+                serde_json::json!({}),
+            )])),
+            ..ClientCapabilities::default()
+        })
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+    #[test]
+    fn websocket_task_metadata_rejects_invalid_declarations_before_transport_effects() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            let (mut client, mut peer_io) = websocket_subscription_test_client(
+                &cx,
+                SubscriptionTimeoutPolicy::default(),
+                true,
+                false,
+            )
+            .await;
+            let task: FinalTask = serde_json::from_value(serde_json::json!({
+                "taskId": "declared-task", "status": "input_required",
+                "createdAt": "2026-07-28T00:00:00Z", "lastUpdatedAt": "2026-07-28T00:00:00Z",
+                "ttlMs": null, "inputRequests": {"roots": {"method": "roots/list"}},
+            }))
+            .unwrap();
+            let filter: SubscriptionFilter = serde_json::from_value(serde_json::json!({
+                "taskIds": ["declared-task"],
+            }))
+            .unwrap();
+            for defect in ["version", "missing", "settings", "null", "boolean", "array"] {
+                let mut metadata = websocket_explicit_tasks_test_metadata();
+                match defect {
+                    "version" => metadata.protocol_version = "2024-11-05".to_owned(),
+                    "missing" => metadata.client_capabilities.extensions = None,
+                    _ => {
+                        metadata
+                            .client_capabilities
+                            .extensions
+                            .as_mut()
+                            .unwrap()
+                            .insert(
+                                fastmcp_protocol::TASKS_EXTENSION.to_owned(),
+                                match defect {
+                                    "settings" => serde_json::json!({"unsupported": true}),
+                                    "null" => serde_json::Value::Null,
+                                    "boolean" => serde_json::json!(true),
+                                    _ => serde_json::json!([]),
+                                },
+                            );
+                    }
+                }
+                let cancellation = McpRequestCancellation::new();
+                assert_eq!(
+                    client
+                        .get_task_final_with_metadata(
+                            &cx,
+                            task.base().task_id.clone(),
+                            metadata.clone(),
+                            &cancellation,
+                            &mut |_| {},
+                        )
+                        .await
+                        .unwrap_err()
+                        .code,
+                    McpErrorCode::InvalidParams,
+                    "{defect}"
+                );
+                assert_eq!(
+                    client
+                        .update_task_final_with_metadata(
+                            &cx,
+                            &task,
+                            serde_json::from_value(serde_json::json!({"roots": {"roots": []}}))
+                                .unwrap(),
+                            metadata.clone(),
+                            &cancellation,
+                            &mut |_| {},
+                        )
+                        .await
+                        .unwrap_err()
+                        .code,
+                    McpErrorCode::InvalidParams,
+                    "{defect}"
+                );
+                assert_eq!(
+                    client
+                        .cancel_task_final_with_metadata(
+                            &cx,
+                            task.base().task_id.clone(),
+                            metadata.clone(),
+                            &cancellation,
+                            &mut |_| {},
+                        )
+                        .await
+                        .unwrap_err()
+                        .code,
+                    McpErrorCode::InvalidParams,
+                    "{defect}"
+                );
+                assert_eq!(
+                    client
+                        .open_owned_final_task_subscription_listener(&cx, filter.clone(), metadata,)
+                        .await
+                        .unwrap_err()
+                        .code,
+                    McpErrorCode::InvalidParams,
+                    "{defect}"
+                );
+                assert_eq!(client.next_id, 2, "{defect}");
+                assert!(client.live_task_subscription.is_none());
+                assert!(client.transient_request.is_none());
+                assert!(client.retired_requests.is_empty());
+                assert!(!client.is_closed());
+            }
+            let mut result = serde_json::to_value(&task).unwrap();
+            result["resultType"] = serde_json::json!("complete");
+            write_server_text_frame(
+                &mut peer_io,
+                &serde_json::to_string(&JsonRpcResponse::success(RequestId::Number(2), result))
+                    .unwrap(),
+            )
+            .await;
+            let mut metadata = websocket_explicit_tasks_test_metadata();
+            metadata.client_info = Some(
+                fastmcp_protocol::common_types::Implementation::try_new("task-caller", "1")
+                    .unwrap(),
+            );
+            metadata
+                .additional_metadata
+                .insert("example/request".to_owned(), serde_json::json!("local"));
+            client
+                .get_task_final_with_metadata(
+                    &cx,
+                    task.base().task_id.clone(),
+                    metadata,
+                    &McpRequestCancellation::new(),
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+            let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+            peer.recv(&cx).await.unwrap();
+            let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                panic!("expected tasks/get after the rejected declarations");
+            };
+            assert_eq!(request.id, Some(RequestId::Number(2)));
+            let parameters = request.params.unwrap();
+            assert_eq!(
+                parameters["_meta"][FINAL_CLIENT_INFO_META_KEY]["name"],
+                "task-caller"
+            );
+            assert_eq!(parameters["_meta"]["example/request"], "local");
+            assert_ne!(
+                client.session.modern_client_implementation().name,
+                "task-caller"
+            );
+            client.close(&cx).await.unwrap();
+        });
+    }
+
     #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
     #[test]
     fn websocket_async_task_listener_dropped_receive_resumes_partial_frame() {
@@ -40286,7 +47029,9 @@ exec sleep 2
                 .unwrap();
             let cancellation = McpRequestCancellation::new();
             {
-                let mut waiting = Box::pin(client.next_subscription_event(&cx, &cancellation));
+                // The 20ms receive-turn limit must not drop the longer native
+                // cancellation write when that control cannot commit.
+                let mut waiting = Box::pin(client.poll_subscription_event(&cx, &cancellation));
                 assert!(
                     std::future::poll_fn(|task_cx| Poll::Ready(waiting.as_mut().poll(task_cx)))
                         .await
@@ -43656,6 +50401,725 @@ exec sleep 2
     }
 
     #[cfg(all(feature = "websocket-experimental", unix))]
+    fn websocket_extension_notification_builder() -> (fastmcp_protocol::ExtensionId, ClientBuilder)
+    {
+        use fastmcp_protocol::extensions::{
+            ExtensionDescriptorRegistry, ExtensionFallbackPolicy, ExtensionNotificationDescriptor,
+            StdioCorrelationCodec, StdioCorrelationDescriptor,
+        };
+
+        let (id, original, discovery) = raw_extension_configuration(
+            ExtensionDirection::ClientToServer,
+            ExtensionFallbackPolicy::RejectOneSided,
+        );
+        let mut descriptor = original.descriptor(&id).unwrap().clone();
+        descriptor.notification = Some(ExtensionNotificationDescriptor {
+            name: "example/events".to_owned(),
+            direction: ExtensionDirection::ServerToClient,
+            activation_proof: None,
+        });
+        descriptor.stdio_correlation = Some(StdioCorrelationDescriptor {
+            metadata_key: "com.example/request".to_owned(),
+            methods: vec!["example/events".to_owned()],
+            direction: ExtensionDirection::ServerToClient,
+            codec: StdioCorrelationCodec::RequestId,
+        });
+        let mut registry = ExtensionDescriptorRegistry::new();
+        registry.register(descriptor).unwrap();
+        let builder = ClientBuilder::new()
+            .protocol_plan(ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly))
+            .extension_registry(registry, discovery, || accept_raw_extension_settings)
+            .unwrap();
+        (id, builder)
+    }
+
+    #[cfg(all(feature = "websocket-experimental", unix))]
+    async fn websocket_extension_notification_discovery(
+        cx: &Cx,
+        server: &mut AsyncWsServerTransport<asupersync::net::tcp::VirtualTcpStream>,
+    ) {
+        let JsonRpcMessage::Request(discovery) = server.recv(cx).await.unwrap() else {
+            panic!("extension discovery request expected");
+        };
+        assert_eq!(discovery.method, SERVER_DISCOVER_METHOD);
+        assert_eq!(discovery.id, Some(RequestId::Number(1)));
+        let source = modern_raw_extension_discovery_response(
+            "extension-notification-websocket-peer",
+            Some(serde_json::json!({"mode": "raw"})),
+        );
+        let result: serde_json::Value = serde_json::from_str(&source).unwrap();
+        server
+            .send(
+                cx,
+                &JsonRpcMessage::Response(JsonRpcResponse::success(
+                    discovery.id.unwrap(),
+                    result["result"].clone(),
+                )),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[cfg(all(feature = "websocket-experimental", unix))]
+    fn websocket_extension_event(owner: serde_json::Value, value: &str) -> JsonRpcMessage {
+        JsonRpcMessage::Request(JsonRpcRequest::notification(
+            "example/events",
+            Some(serde_json::json!({
+                "value": value,
+                "_meta": {"com.example/request": owner},
+            })),
+        ))
+    }
+
+    #[cfg(all(feature = "websocket-experimental", unix))]
+    #[test]
+    fn clt_ext_websocket_request_notifications_are_correlated_and_delivered_before_result() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (client_io, server_io) = async_websocket_pair();
+                let mut peer = cx
+                    .spawn(move |peer_cx| async move {
+                        let mut server = AsyncWsServerTransport::from_upgraded(server_io);
+                        websocket_extension_notification_discovery(&peer_cx, &mut server).await;
+                        let JsonRpcMessage::Request(request) = server.recv(&peer_cx).await.unwrap()
+                        else {
+                            panic!("extension request expected");
+                        };
+                        assert_eq!(request.id, Some(RequestId::Number(2)));
+                        assert_eq!(request.method, "example/echo");
+                        for (owner, value) in [
+                            (serde_json::json!(2), "first"),
+                            (serde_json::from_str("2e0").unwrap(), "second"),
+                        ] {
+                            server
+                                .send(&peer_cx, &websocket_extension_event(owner, value))
+                                .await
+                                .unwrap();
+                        }
+                        server
+                            .send(
+                                &peer_cx,
+                                &JsonRpcMessage::Response(JsonRpcResponse::success(
+                                    request.id.unwrap(),
+                                    serde_json::json!({"echoed": "complete"}),
+                                )),
+                            )
+                            .await
+                            .unwrap();
+                        assert!(matches!(
+                            server.recv(&peer_cx).await,
+                            Err(TransportError::Closed)
+                        ));
+                    })
+                    .unwrap();
+                let (id, builder) = websocket_extension_notification_builder();
+                let mut client = builder
+                    .connect_websocket_with_cx(
+                        &cx,
+                        AsyncWsClientTransport::from_upgraded(client_io),
+                    )
+                    .await
+                    .unwrap();
+                let cancellation = McpRequestCancellation::new();
+                let mut observed = Vec::new();
+                let result = client
+                    .request_final_extension_with_notifications(
+                        &cx,
+                        &cancellation,
+                        &id,
+                        "example/echo",
+                        serde_json::json!({"input": "ok"}),
+                        &mut |notification| {
+                            assert_eq!(notification.id, None);
+                            assert_eq!(notification.method, "example/events");
+                            observed.push(notification.params.unwrap()["value"].clone());
+                            Ok(())
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    observed,
+                    [serde_json::json!("first"), serde_json::json!("second")]
+                );
+                assert_eq!(result["echoed"], "complete");
+                assert!(!cancellation.is_cancel_requested());
+                assert!(client.final_server_notifications.is_empty());
+                assert!(client.final_progress_notifications.is_empty());
+                assert!(client.transient_request.is_none());
+                assert!(client.retired_requests.is_empty());
+                client.close(&cx).await.unwrap();
+                peer.join(&cx).await.unwrap();
+            })
+            .await
+            .expect("owned extension notifications precede a bounded final response");
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", unix))]
+    #[test]
+    fn clt_ext_websocket_request_notifications_reject_wrong_owner_without_callback() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                for (owner, method) in [
+                    (serde_json::json!("2"), "example/events"),
+                    (serde_json::json!(3), "example/events"),
+                    (serde_json::json!(2), "example/other_events"),
+                ] {
+                    let (client_io, server_io) = async_websocket_pair();
+                    let mut peer = cx
+                        .spawn(move |peer_cx| async move {
+                            let mut server = AsyncWsServerTransport::from_upgraded(server_io);
+                            websocket_extension_notification_discovery(&peer_cx, &mut server).await;
+                            let JsonRpcMessage::Request(request) =
+                                server.recv(&peer_cx).await.unwrap()
+                            else {
+                                panic!("extension request expected");
+                            };
+                            assert_eq!(request.id, Some(RequestId::Number(2)));
+                            let JsonRpcMessage::Request(mut event) =
+                                websocket_extension_event(owner, "must-not-publish")
+                            else {
+                                unreachable!();
+                            };
+                            event.method = method.to_owned();
+                            server
+                                .send(&peer_cx, &JsonRpcMessage::Request(event))
+                                .await
+                                .unwrap();
+                            assert!(matches!(
+                                server.recv(&peer_cx).await,
+                                Err(TransportError::Closed)
+                            ));
+                        })
+                        .unwrap();
+                    let (id, builder) = websocket_extension_notification_builder();
+                    let mut client = builder
+                        .connect_websocket_with_cx(
+                            &cx,
+                            AsyncWsClientTransport::from_upgraded(client_io),
+                        )
+                        .await
+                        .unwrap();
+                    let cancellation = McpRequestCancellation::new();
+                    let mut callbacks = 0;
+                    let error = client
+                        .request_final_extension_with_notifications(
+                            &cx,
+                            &cancellation,
+                            &id,
+                            "example/echo",
+                            serde_json::json!({"input": "ok"}),
+                            &mut |_| {
+                                callbacks += 1;
+                                Ok(())
+                            },
+                        )
+                        .await
+                        .unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                    assert_eq!(callbacks, 0);
+                    assert!(client.closed);
+                    assert!(client.close_settled);
+                    assert!(client.transient_request.is_none());
+                    assert!(!cancellation.is_cancel_requested());
+                    assert!(cx.checkpoint().is_ok());
+                    peer.join(&cx).await.unwrap();
+                }
+            })
+            .await
+            .expect("wrong-owner extension notifications close without publishing");
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", unix))]
+    #[derive(Clone, Copy)]
+    enum WebSocketExtensionNotificationInterruption {
+        Cancellation,
+        CallbackError,
+        DroppedFuture,
+    }
+
+    #[cfg(all(feature = "websocket-experimental", unix))]
+    async fn exercise_websocket_extension_notification_retirement(
+        interruption: WebSocketExtensionNotificationInterruption,
+    ) {
+        let callback_error = matches!(
+            interruption,
+            WebSocketExtensionNotificationInterruption::CallbackError
+        );
+        let dropped = matches!(
+            interruption,
+            WebSocketExtensionNotificationInterruption::DroppedFuture
+        );
+        let cx = Cx::current().unwrap();
+        asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+            let (client_io, server_io) = async_websocket_pair();
+            let mut peer = cx
+                .spawn(move |peer_cx| async move {
+                    let mut server = AsyncWsServerTransport::from_upgraded(server_io);
+                    websocket_extension_notification_discovery(&peer_cx, &mut server).await;
+                    let JsonRpcMessage::Request(request) = server.recv(&peer_cx).await.unwrap()
+                    else {
+                        panic!("extension request expected");
+                    };
+                    assert_eq!(request.id, Some(RequestId::Number(2)));
+                    server
+                        .send(
+                            &peer_cx,
+                            &websocket_extension_event(serde_json::json!(2), "first"),
+                        )
+                        .await
+                        .unwrap();
+                    let JsonRpcMessage::Request(cancelled) = server.recv(&peer_cx).await.unwrap()
+                    else {
+                        panic!("native cancellation expected before reuse");
+                    };
+                    assert_eq!(cancelled.id, None);
+                    assert_eq!(cancelled.method, "notifications/cancelled");
+                    assert_eq!(cancelled.params.unwrap()["requestId"], 2);
+                    server
+                        .send(
+                            &peer_cx,
+                            &websocket_extension_event(serde_json::json!(2), "late"),
+                        )
+                        .await
+                        .unwrap();
+                    server
+                        .send(
+                            &peer_cx,
+                            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                                RequestId::Number(2),
+                                serde_json::json!({"echoed": "late"}),
+                            )),
+                        )
+                        .await
+                        .unwrap();
+                    let JsonRpcMessage::Request(reused) = server.recv(&peer_cx).await.unwrap()
+                    else {
+                        panic!("independent extension request expected");
+                    };
+                    assert_eq!(reused.id, Some(RequestId::Number(3)));
+                    assert_eq!(reused.method, "example/echo");
+                    server
+                        .send(
+                            &peer_cx,
+                            &websocket_extension_event(serde_json::json!(3), "fresh"),
+                        )
+                        .await
+                        .unwrap();
+                    server
+                        .send(
+                            &peer_cx,
+                            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                                reused.id.unwrap(),
+                                serde_json::json!({"echoed": "live"}),
+                            )),
+                        )
+                        .await
+                        .unwrap();
+                    assert!(matches!(
+                        server.recv(&peer_cx).await,
+                        Err(TransportError::Closed)
+                    ));
+                })
+                .unwrap();
+            let (id, builder) = websocket_extension_notification_builder();
+            let mut client = builder
+                .connect_websocket_with_cx(&cx, AsyncWsClientTransport::from_upgraded(client_io))
+                .await
+                .unwrap();
+            let pre_cancelled = McpRequestCancellation::new();
+            pre_cancelled.cancel();
+            let mut observed = Vec::new();
+            let error = client
+                .request_final_extension_with_notifications(
+                    &cx,
+                    &pre_cancelled,
+                    &id,
+                    "example/echo",
+                    serde_json::json!({"input": "never-published"}),
+                    &mut |notification| {
+                        observed.push(notification.params.unwrap()["value"].clone());
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::RequestCancelled);
+            assert_eq!(client.next_id, 2);
+            assert!(observed.is_empty());
+            let cancellation = McpRequestCancellation::new();
+            let received_event = Arc::new(AtomicBool::new(false));
+            let error = {
+                let mut observe = |notification: JsonRpcRequest| {
+                    observed.push(notification.params.unwrap()["value"].clone());
+                    received_event.store(true, Ordering::Release);
+                    match interruption {
+                        WebSocketExtensionNotificationInterruption::Cancellation => {
+                            cancellation.cancel();
+                            Ok(())
+                        }
+                        WebSocketExtensionNotificationInterruption::CallbackError => {
+                            Err(McpError::invalid_params("observer rejected its event"))
+                        }
+                        WebSocketExtensionNotificationInterruption::DroppedFuture => Ok(()),
+                    }
+                };
+                let mut request = Box::pin(client.request_final_extension_with_notifications(
+                    &cx,
+                    &cancellation,
+                    &id,
+                    "example/echo",
+                    serde_json::json!({"input": "retire-after-event"}),
+                    &mut observe,
+                ));
+                if dropped {
+                    std::future::poll_fn(|task| {
+                        assert!(request.as_mut().poll(task).is_pending());
+                        if received_event.load(Ordering::Acquire) {
+                            std::task::Poll::Ready(())
+                        } else {
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                    drop(request);
+                    None
+                } else {
+                    Some(request.await.unwrap_err())
+                }
+            };
+            if let Some(error) = error {
+                if callback_error {
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                    assert_eq!(error.message, "observer rejected its event");
+                } else {
+                    assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                }
+            }
+            assert_eq!(
+                cancellation.is_cancel_requested(),
+                !callback_error && !dropped
+            );
+            assert_eq!(observed, [serde_json::json!("first")]);
+            if dropped {
+                let owner = client.transient_request.as_ref().unwrap();
+                assert_eq!(
+                    owner.state.phase.load(Ordering::Acquire),
+                    WebSocketTransientRequestState::ABANDONED_RESPONSE
+                );
+                assert!(owner.extension_admission.is_some());
+                assert!(client.retired_requests.is_empty());
+            } else {
+                assert!(client.transient_request.is_none());
+                assert_eq!(client.retired_requests.len(), 1);
+            }
+            assert!(cx.checkpoint().is_ok());
+            let live = McpRequestCancellation::new();
+            let result = client
+                .request_final_extension_with_notifications(
+                    &cx,
+                    &live,
+                    &id,
+                    "example/echo",
+                    serde_json::json!({"input": "live"}),
+                    &mut |notification| {
+                        observed.push(notification.params.unwrap()["value"].clone());
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                observed,
+                [serde_json::json!("first"), serde_json::json!("fresh")]
+            );
+            assert_eq!(result["echoed"], "live");
+            assert!(client.retired_requests.is_empty());
+            assert!(client.transient_request.is_none());
+            assert!(!live.is_cancel_requested());
+            assert!(cx.checkpoint().is_ok());
+            client.close(&cx).await.unwrap();
+            peer.join(&cx).await.unwrap();
+        })
+        .await
+        .expect("native cancellation settles before bounded same-connection reuse");
+    }
+
+    #[cfg(all(feature = "websocket-experimental", unix))]
+    #[test]
+    fn clt_ext_websocket_request_notification_cancellation_discards_late_owned_frames() {
+        run_test(|| {
+            exercise_websocket_extension_notification_retirement(
+                WebSocketExtensionNotificationInterruption::Cancellation,
+            )
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", unix))]
+    #[test]
+    fn clt_ext_websocket_request_notification_callback_error_retires_before_reuse() {
+        run_test(|| {
+            exercise_websocket_extension_notification_retirement(
+                WebSocketExtensionNotificationInterruption::CallbackError,
+            )
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", unix))]
+    #[test]
+    fn clt_ext_websocket_request_notification_drop_preserves_late_owned_frames() {
+        run_test(|| {
+            exercise_websocket_extension_notification_retirement(
+                WebSocketExtensionNotificationInterruption::DroppedFuture,
+            )
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", unix))]
+    #[test]
+    fn clt_ext_websocket_request_notification_budget_retires_before_the_65th_callback() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                for count in [64, 65] {
+                    let (client_io, server_io) = async_websocket_pair();
+                    let mut peer = cx
+                        .spawn(move |peer_cx| async move {
+                            let mut server = AsyncWsServerTransport::from_upgraded(server_io);
+                            websocket_extension_notification_discovery(&peer_cx, &mut server).await;
+                            let JsonRpcMessage::Request(request) =
+                                server.recv(&peer_cx).await.unwrap()
+                            else {
+                                panic!("extension request expected");
+                            };
+                            assert_eq!(request.id, Some(RequestId::Number(2)));
+                            for ordinal in 0..count {
+                                server
+                                    .send(
+                                        &peer_cx,
+                                        &websocket_extension_event(
+                                            serde_json::json!(2),
+                                            &ordinal.to_string(),
+                                        ),
+                                    )
+                                    .await
+                                    .unwrap();
+                            }
+                            if count == 65 {
+                                let JsonRpcMessage::Request(cancelled) =
+                                    server.recv(&peer_cx).await.unwrap()
+                                else {
+                                    panic!("budget exhaustion must retire the native owner");
+                                };
+                                assert_eq!(cancelled.id, None);
+                                assert_eq!(cancelled.method, "notifications/cancelled");
+                                assert_eq!(cancelled.params.unwrap()["requestId"], 2);
+                                server
+                                    .send(
+                                        &peer_cx,
+                                        &websocket_extension_event(serde_json::json!(2), "late"),
+                                    )
+                                    .await
+                                    .unwrap();
+                            }
+                            server
+                                .send(
+                                    &peer_cx,
+                                    &JsonRpcMessage::Response(JsonRpcResponse::success(
+                                        RequestId::Number(2),
+                                        serde_json::json!({"echoed": "complete"}),
+                                    )),
+                                )
+                                .await
+                                .unwrap();
+                            let JsonRpcMessage::Request(reused) =
+                                server.recv(&peer_cx).await.unwrap()
+                            else {
+                                panic!("independent request expected after event budget");
+                            };
+                            assert_eq!(reused.id, Some(RequestId::Number(3)));
+                            assert_eq!(reused.method, "example/echo");
+                            server
+                                .send(
+                                    &peer_cx,
+                                    &JsonRpcMessage::Response(JsonRpcResponse::success(
+                                        reused.id.unwrap(),
+                                        serde_json::json!({"echoed": "live"}),
+                                    )),
+                                )
+                                .await
+                                .unwrap();
+                            assert!(matches!(
+                                server.recv(&peer_cx).await,
+                                Err(TransportError::Closed)
+                            ));
+                        })
+                        .unwrap();
+                    let (id, builder) = websocket_extension_notification_builder();
+                    let mut client = builder
+                        .connect_websocket_with_cx(
+                            &cx,
+                            AsyncWsClientTransport::from_upgraded(client_io),
+                        )
+                        .await
+                        .unwrap();
+                    let cancellation = McpRequestCancellation::new();
+                    let mut callbacks = 0usize;
+                    let result = client
+                        .request_final_extension_with_notifications(
+                            &cx,
+                            &cancellation,
+                            &id,
+                            "example/echo",
+                            serde_json::json!({"input": "bounded-events"}),
+                            &mut |notification| {
+                                assert_eq!(
+                                    notification.params.unwrap()["value"],
+                                    callbacks.to_string()
+                                );
+                                callbacks += 1;
+                                Ok(())
+                            },
+                        )
+                        .await;
+                    assert_eq!(callbacks, 64);
+                    if count == 65 {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                        assert_eq!(
+                            error.message,
+                            "WebSocket extension notification budget exceeded"
+                        );
+                        assert_eq!(client.retired_requests.len(), 1);
+                    } else {
+                        assert_eq!(result.unwrap()["echoed"], "complete");
+                        assert!(client.retired_requests.is_empty());
+                    }
+                    assert!(client.transient_request.is_none());
+                    assert!(!cancellation.is_cancel_requested());
+                    let reused = client
+                        .request_final_extension(
+                            &cx,
+                            &id,
+                            "example/echo",
+                            serde_json::json!({"input": "live"}),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(reused["echoed"], "live");
+                    assert!(client.retired_requests.is_empty());
+                    assert_eq!(callbacks, 64);
+                    assert!(cx.checkpoint().is_ok());
+                    client.close(&cx).await.unwrap();
+                    peer.join(&cx).await.unwrap();
+                }
+            })
+            .await
+            .expect("64 accepted events and the rejected 65th retain bounded native ownership");
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", unix))]
+    #[test]
+    fn clt_ext_websocket_request_notification_retirement_yields_one_receive_turn() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (client_io, server_io) = async_websocket_pair();
+                let mut peer = cx
+                    .spawn(move |peer_cx| async move {
+                        let mut server = AsyncWsServerTransport::from_upgraded(server_io);
+                        websocket_extension_notification_discovery(&peer_cx, &mut server).await;
+                        assert!(matches!(
+                            server.recv(&peer_cx).await,
+                            Err(TransportError::Closed)
+                        ));
+                    })
+                    .unwrap();
+                let (id, builder) = websocket_extension_notification_builder();
+                let mut client = builder
+                    .connect_websocket_with_cx(
+                        &cx,
+                        AsyncWsClientTransport::from_upgraded(client_io),
+                    )
+                    .await
+                    .unwrap();
+                // Isolate the ready-frame dispatch boundary using the actual
+                // bilateral frozen admission retained by native retirement.
+                let admission = client
+                    .session
+                    .admit_final_extension_method(&id, "example/echo")
+                    .unwrap();
+                client.retired_requests.push_back(RetiredWebSocketRequest {
+                    key: RequestId::Number(2).correlation_key().unwrap(),
+                    subscription: false,
+                    extension_admission: Some(admission),
+                });
+                let frame = ReceivedTransportFrame::admit(
+                    serde_json::to_vec(&websocket_extension_event(serde_json::json!(2), "late"))
+                        .unwrap(),
+                )
+                .unwrap();
+                {
+                    let mut dispatch = Box::pin(client.handle_unsolicited_websocket_request(
+                        &cx,
+                        &frame,
+                        cx.now(),
+                    ));
+                    let first_poll = std::future::poll_fn(|task| {
+                        std::task::Poll::Ready(dispatch.as_mut().poll(task))
+                    })
+                    .await;
+                    assert!(
+                        first_poll.is_pending(),
+                        "one ready retired event must release the caller's receive turn"
+                    );
+                    dispatch.await.unwrap();
+                }
+                assert_eq!(client.retired_requests.len(), 1);
+                assert!(client.final_server_notifications.is_empty());
+                assert!(client.final_progress_notifications.is_empty());
+
+                // A near-identical frame with another exact owner acquires
+                // neither discard authority nor a cooperative-drain loop.
+                let foreign = ReceivedTransportFrame::admit(
+                    serde_json::to_vec(&websocket_extension_event(serde_json::json!(3), "unowned"))
+                        .unwrap(),
+                )
+                .unwrap();
+                {
+                    let mut dispatch = Box::pin(client.handle_unsolicited_websocket_request(
+                        &cx,
+                        &foreign,
+                        cx.now(),
+                    ));
+                    let first_poll = std::future::poll_fn(|task| {
+                        std::task::Poll::Ready(dispatch.as_mut().poll(task))
+                    })
+                    .await;
+                    assert!(matches!(
+                        first_poll,
+                        std::task::Poll::Ready(Err(McpError {
+                            code: McpErrorCode::InvalidRequest,
+                            ..
+                        }))
+                    ));
+                }
+                assert_eq!(client.retired_requests.len(), 1);
+                assert!(cx.checkpoint().is_ok());
+                client.close(&cx).await.unwrap();
+                peer.join(&cx).await.unwrap();
+            })
+            .await
+            .expect("retired-frame fairness does not depend on a peer or timer wake");
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", unix))]
     #[test]
     fn clt_ext_websocket_request_cancellation_retires_only_its_own_id() {
         run_test(|| async {
@@ -45651,21 +53115,32 @@ exec sleep 2
     use asupersync::runtime::RuntimeBuilder;
 
     #[test]
-    fn auto_legacy_fallback_is_authorized_only_by_method_not_found() {
-        let refusal = |code: i32| JsonRpcError {
-            code: code.into(),
-            message: "discovery refusal".to_owned(),
-            data: None,
-        };
-        // An exact 2024-11-05 server does not know `server/discover`.
-        assert!(authorizes_auto_legacy_fallback(&refusal(-32_601)));
-        // Every other answer proves the method exists: keep the modern era.
-        for code in [
-            -32_602, -32_600, -32_603, -32_000, -32_020, -32_021, -32_022, 1,
+    fn auto_legacy_fallback_accepts_only_non_modern_discovery_errors() {
+        for (code, eligible) in [
+            ("-32601", true),
+            ("-32602", true),
+            ("-32600", true),
+            ("-32603", true),
+            ("-32000", true),
+            ("1", true),
+            ("2147483648", true),
+            ("-9223372036854775809", true),
+            ("-32020", false),
+            ("-32021", false),
+            ("-32022", false),
+            ("-32020.0", false),
+            ("-3.2021e4", false),
+            ("-320220e-1", false),
         ] {
-            assert!(
-                !authorizes_auto_legacy_fallback(&refusal(code)),
-                "{code} must never authorize a legacy downgrade"
+            let refusal = JsonRpcError {
+                code: code.parse().expect("the fixture is a JSON integer"),
+                message: "discovery refusal".to_owned(),
+                data: None,
+            };
+            assert_eq!(
+                authorizes_auto_legacy_fallback(&refusal),
+                eligible,
+                "first-probe error {code} follows the frozen stdio policy"
             );
         }
     }
@@ -45673,8 +53148,8 @@ exec sleep 2
     #[test]
     fn auto_stdio_fallback_signals_are_explicit_and_bounded() {
         assert_eq!(
-            AutoStdioFallbackSignal::CorrelatedDiscoverMethodNotFound,
-            AutoStdioFallbackSignal::CorrelatedDiscoverMethodNotFound
+            AutoStdioFallbackSignal::CorrelatedDiscoverNonModernError,
+            AutoStdioFallbackSignal::CorrelatedDiscoverNonModernError
         );
         assert_eq!(
             AutoStdioFallbackSignal::CleanFirstProbeTimeout {
@@ -46353,9 +53828,10 @@ exec sleep 2
     /// Reads the peer side of an exchange the client abandoned and requires
     /// that no further request byte arrives. Before response headers the client
     /// resets the socket, because a clean FIN would read as a legal request
-    /// write-half close and leave the handler running (6ecb1d6d). After them it
-    /// may close cleanly, or the kernel may reset a socket closed with unread
-    /// response bytes.
+    /// write-half close and leave the handler running (6ecb1d6d). Incomplete
+    /// SSE responses also reset until their protocol terminal is admitted.
+    /// Other responses may close cleanly, or the kernel may reset a socket
+    /// closed with unread response bytes.
     #[cfg(unix)]
     fn assert_abandoned_http_exchange_closed(
         stream: &mut TcpStream,
@@ -46443,6 +53919,419 @@ exec sleep 2
             .set_nonblocking(true)
             .expect("observe unexpected contact");
         (client, listener)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_notification_retention_is_bounded_across_requests_and_recovers_after_drain() {
+        for retain_progress in [true, false] {
+            let (mut client, listener) = http_owned_execution_fixture();
+            client.set_log_level_typed(LoggingLevel::Warning).unwrap();
+            let count = MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS;
+            let peer = http_catalog_test_server(listener, count + 2, move |index, request| {
+                assert_eq!(request["method"], "tools/call");
+                let notification = if retain_progress {
+                    assert_eq!(request["params"]["_meta"]["progressToken"], "retained");
+                    serde_json::json!({
+                        "jsonrpc":"2.0", "method":"notifications/progress",
+                        "params":{"progressToken":"retained", "progress":index + 1}
+                    })
+                } else {
+                    assert_eq!(
+                        request["params"]["_meta"][FINAL_LOG_LEVEL_META_KEY],
+                        "warning"
+                    );
+                    serde_json::json!({
+                        "jsonrpc":"2.0", "method":"notifications/message",
+                        "params":{"level":"warning", "data":index + 1}
+                    })
+                };
+                let terminal = serde_json::json!({
+                    "jsonrpc":"2.0", "id":request["id"],
+                    "result":{"resultType":"complete", "content":[]}
+                });
+                (
+                    "text/event-stream",
+                    format!("data: {notification}\n\ndata: {terminal}\n\n"),
+                )
+            });
+            let cx = Cx::for_request();
+            let parameters = serde_json::json!({
+                "name":"notify", "arguments":{}, "_meta":{"progressToken":"retained"}
+            });
+            http_test_runtime_block_on(async {
+                for _ in 0..count {
+                    client
+                        .request_final_core(&cx, "tools/call", parameters.clone())
+                        .await
+                        .expect("the exact retained-notification limit is usable across POSTs");
+                }
+                let error = client
+                    .request_final_core(&cx, "tools/call", parameters.clone())
+                    .await
+                    .expect_err("one more response cannot grow a full retained queue");
+                assert!(matches!(
+                    error,
+                    HttpClientError::Connection(
+                        ClientHttpConnectionError::ModernNotificationRetention(ref cause)
+                    ) if cause.message == FINAL_SERVER_NOTIFICATION_QUEUE_OVERFLOW_ERROR
+                ));
+                if retain_progress {
+                    let retained = client.take_final_progress_notifications();
+                    assert_eq!(retained.len(), count);
+                    for (index, notification) in retained.iter().enumerate() {
+                        assert_eq!(notification.progress.as_str(), (index + 1).to_string());
+                    }
+                    assert!(client.take_final_server_notifications().is_empty());
+                } else {
+                    let retained = client.take_final_server_notifications();
+                    assert_eq!(retained.len(), count);
+                    for (index, notification) in retained.iter().enumerate() {
+                        let ServerNotification::Message(message) = notification else {
+                            panic!("only admitted log messages belong to this queue");
+                        };
+                        assert_eq!(message.data, index + 1);
+                    }
+                    assert!(client.take_final_progress_notifications().is_empty());
+                }
+                client
+                    .request_final_core(&cx, "tools/call", parameters)
+                    .await
+                    .expect("draining recovers capacity without reconnecting or replaying");
+            });
+            assert_eq!(
+                client.take_final_progress_notifications().len(),
+                usize::from(retain_progress)
+            );
+            assert_eq!(
+                client.take_final_server_notifications().len(),
+                usize::from(!retain_progress)
+            );
+            let requests = peer.join().unwrap();
+            assert_eq!(requests.len(), count + 2);
+            for (index, request) in requests.iter().enumerate() {
+                assert_eq!(
+                    request["id"],
+                    index + 2,
+                    "overflow must never replay a POST"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_notification_progress_is_correlated_and_monotonic_before_retention() {
+        for (has_marker, second_marker, second_progress, accepted) in [
+            (true, "owned", "7.31e-2", true),
+            (true, "foreign", "7.31e-2", false),
+            (true, "owned", "0.073", false),
+            (true, "owned", "7.29e-2", false),
+            (false, "owned", "7.31e-2", false),
+        ] {
+            let (mut client, listener) = http_owned_execution_fixture();
+            let peer = http_catalog_test_server(listener, 2, move |index, request| {
+                let terminal = serde_json::json!({
+                    "jsonrpc":"2.0", "id":request["id"],
+                    "result":{"resultType":"complete", "content":[]}
+                });
+                if index == 1 {
+                    return ("application/json", terminal.to_string());
+                }
+                assert_eq!(
+                    request["params"]["_meta"].get("progressToken").is_some(),
+                    has_marker
+                );
+                let first = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"owned","progress":7.30e-2}}"#;
+                let second = format!(
+                    r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"{second_marker}","progress":{second_progress}}}}}"#
+                );
+                (
+                    "text/event-stream",
+                    format!("data: {first}\n\ndata: {second}\n\ndata: {terminal}\n\n"),
+                )
+            });
+            let cx = Cx::for_request();
+            let mut parameters = serde_json::json!({"name":"notify", "arguments":{}});
+            if has_marker {
+                parameters["_meta"] = serde_json::json!({"progressToken":"owned"});
+            }
+            http_test_runtime_block_on(async {
+                let result = client
+                    .request_final_core(&cx, "tools/call", parameters)
+                    .await;
+                if accepted {
+                    result.expect("matching, strictly increasing exact progress is admitted");
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(HttpClientError::Connection(ClientHttpConnectionError::FinalCoreListen(
+                            http_executor::ModernHttpFinalCoreListenError::NotificationAdmission(_)
+                        )))
+                    ));
+                }
+                let retained = client.take_final_progress_notifications();
+                assert_eq!(
+                    retained.len(),
+                    if accepted { 2 } else { usize::from(has_marker) }
+                );
+                if has_marker {
+                    assert_eq!(retained[0].progress.as_str(), "7.30e-2");
+                }
+                if accepted {
+                    assert_eq!(retained[1].progress.as_str(), "7.31e-2");
+                }
+                assert!(client.take_final_server_notifications().is_empty());
+                client
+                    .call_tool(&cx, "next", serde_json::json!({}))
+                    .await
+                    .expect("a peer violation closes only its own response");
+            });
+            assert!(client.take_final_progress_notifications().is_empty());
+            assert_eq!(peer.join().unwrap().len(), 2);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_notification_logs_require_the_current_request_opt_in_and_threshold() {
+        for (minimum, request_level, emitted, accepted) in [
+            (None, None, "warning", false),
+            (Some(LoggingLevel::Warning), None, "warning", true),
+            (Some(LoggingLevel::Warning), None, "error", true),
+            (Some(LoggingLevel::Warning), None, "info", false),
+            (Some(LoggingLevel::Debug), None, "debug", true),
+            (Some(LoggingLevel::Emergency), None, "emergency", true),
+            (None, Some(LoggingLevel::Notice), "error", true),
+            (
+                Some(LoggingLevel::Warning),
+                Some(LoggingLevel::Debug),
+                "info",
+                true,
+            ),
+            (
+                Some(LoggingLevel::Warning),
+                Some(LoggingLevel::Error),
+                "warning",
+                false,
+            ),
+        ] {
+            let (mut client, listener) = http_owned_execution_fixture();
+            if let Some(minimum) = minimum {
+                client.set_log_level_typed(minimum).unwrap();
+            }
+            let peer = http_catalog_test_server(listener, 2, move |index, request| {
+                let expected_level = if index == 0 {
+                    request_level.or(minimum)
+                } else {
+                    minimum
+                };
+                assert_eq!(
+                    request["params"]["_meta"].get(FINAL_LOG_LEVEL_META_KEY),
+                    expected_level
+                        .map(|level| serde_json::to_value(level).unwrap())
+                        .as_ref()
+                );
+                let terminal = serde_json::json!({
+                    "jsonrpc":"2.0", "id":request["id"],
+                    "result":{"resultType":"complete", "content":[]}
+                });
+                if index == 1 {
+                    return ("application/json", terminal.to_string());
+                }
+                let notification = serde_json::json!({
+                    "jsonrpc":"2.0", "method":"notifications/message",
+                    "params":{"level":emitted, "data":"untrusted-log-canary"}
+                });
+                (
+                    "text/event-stream",
+                    format!("data: {notification}\n\ndata: {terminal}\n\n"),
+                )
+            });
+            let cx = Cx::for_request();
+            let mut parameters = serde_json::json!({"name":"notify", "arguments":{}});
+            if let Some(request_level) = request_level {
+                parameters["_meta"] = serde_json::json!({FINAL_LOG_LEVEL_META_KEY: request_level});
+            }
+            http_test_runtime_block_on(async {
+                let result = client
+                    .request_final_core(&cx, "tools/call", parameters)
+                    .await;
+                if accepted {
+                    result.expect("an opted-in log at or above the floor is admitted");
+                } else {
+                    let error = result.expect_err("unrequested or below-floor logs are refused");
+                    assert!(!error.to_string().contains("untrusted-log-canary"));
+                    assert!(matches!(
+                        error,
+                        HttpClientError::Connection(ClientHttpConnectionError::FinalCoreListen(
+                            http_executor::ModernHttpFinalCoreListenError::NotificationAdmission(_)
+                        ))
+                    ));
+                }
+                assert_eq!(
+                    client.take_final_server_notifications().len(),
+                    usize::from(accepted)
+                );
+                assert!(client.take_final_progress_notifications().is_empty());
+                client
+                    .call_tool(&cx, "next", serde_json::json!({}))
+                    .await
+                    .expect("log admission failure does not poison the next POST");
+            });
+            assert_eq!(peer.join().unwrap().len(), 2);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_notification_foreign_subscription_cannot_invalidate_cached_catalog() {
+        let (mut client, listener) = http_owned_execution_fixture();
+        let peer = http_catalog_test_server(listener, 3, |index, request| {
+            if index == 0 {
+                assert_eq!(request["method"], "tools/list");
+                return (
+                    "application/json",
+                    serde_json::json!({
+                        "jsonrpc":"2.0", "id":request["id"],
+                        "result":{"resultType":"complete", "tools":[], "ttlMs":60_000, "cacheScope":"private"}
+                    }).to_string(),
+                );
+            }
+            assert_eq!(
+                request["method"], "tools/call",
+                "the unrelated catalog remains cached"
+            );
+            let terminal = serde_json::json!({
+                "jsonrpc":"2.0", "id":request["id"],
+                "result":{"resultType":"complete", "content":[]}
+            });
+            if index == 2 {
+                return ("application/json", terminal.to_string());
+            }
+            let notification = serde_json::json!({
+                "jsonrpc":"2.0", "method":"notifications/tools/list_changed",
+                "params":{"_meta":{"io.modelcontextprotocol/subscriptionId":99}}
+            });
+            (
+                "text/event-stream",
+                format!("data: {notification}\n\ndata: {terminal}\n\n"),
+            )
+        });
+        let cx = Cx::for_request();
+        http_test_runtime_block_on(async {
+            client.list_tools(&cx, None).await.unwrap();
+            let generation = client
+                .final_result_cache
+                .begin_fetch(&FinalCacheResultSet::Tools);
+            let error = client
+                .call_tool(&cx, "notify", serde_json::json!({}))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                HttpClientError::Connection(ClientHttpConnectionError::FinalCoreListen(
+                    http_executor::ModernHttpFinalCoreListenError::NotificationAdmission(_)
+                ))
+            ));
+            assert_eq!(
+                client
+                    .final_result_cache
+                    .begin_fetch(&FinalCacheResultSet::Tools),
+                generation
+            );
+            assert!(client.take_final_server_notifications().is_empty());
+            client
+                .list_tools(&cx, None)
+                .await
+                .expect("rejected ownership cannot evict a cached page");
+            client
+                .call_tool(&cx, "next", serde_json::json!({}))
+                .await
+                .unwrap();
+        });
+        assert_eq!(peer.join().unwrap().len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_notification_overflow_still_retires_admitted_stale_catalog() {
+        let (mut client, listener) = http_owned_execution_fixture();
+        client.set_log_level_typed(LoggingLevel::Warning).unwrap();
+        let count = MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS;
+        let peer = http_catalog_test_server(listener, count + 3, move |index, request| {
+            if index == 0 || index == count + 2 {
+                assert_eq!(request["method"], "tools/list");
+                return (
+                    "application/json",
+                    serde_json::json!({
+                        "jsonrpc":"2.0", "id":request["id"],
+                        "result":{"resultType":"complete", "tools":[], "ttlMs":60_000, "cacheScope":"private"}
+                    }).to_string(),
+                );
+            }
+            assert_eq!(request["method"], "tools/call");
+            let notification = if index == count + 1 {
+                serde_json::json!({
+                    "jsonrpc":"2.0", "method":"notifications/tools/list_changed"
+                })
+            } else {
+                serde_json::json!({
+                    "jsonrpc":"2.0", "method":"notifications/message",
+                    "params":{"level":"warning", "data":index}
+                })
+            };
+            let terminal = serde_json::json!({
+                "jsonrpc":"2.0", "id":request["id"],
+                "result":{"resultType":"complete", "content":[]}
+            });
+            (
+                "text/event-stream",
+                format!("data: {notification}\n\ndata: {terminal}\n\n"),
+            )
+        });
+        let cx = Cx::for_request();
+        http_test_runtime_block_on(async {
+            client.list_tools(&cx, None).await.unwrap();
+            let generation = client
+                .final_result_cache
+                .begin_fetch(&FinalCacheResultSet::Tools);
+            for _ in 0..count {
+                client
+                    .call_tool(&cx, "notify", serde_json::json!({}))
+                    .await
+                    .unwrap();
+            }
+            let error = client
+                .call_tool(&cx, "invalidate", serde_json::json!({}))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                HttpClientError::Connection(
+                    ClientHttpConnectionError::ModernNotificationRetention(ref cause)
+                ) if cause.message == FINAL_SERVER_NOTIFICATION_QUEUE_OVERFLOW_ERROR
+            ));
+            assert_ne!(
+                client
+                    .final_result_cache
+                    .begin_fetch(&FinalCacheResultSet::Tools),
+                generation
+            );
+            let retained = client.take_final_server_notifications();
+            assert_eq!(retained.len(), count);
+            assert!(
+                retained
+                    .iter()
+                    .all(|event| matches!(event, ServerNotification::Message(_)))
+            );
+            assert!(client.take_final_progress_notifications().is_empty());
+            client
+                .list_tools(&cx, None)
+                .await
+                .expect("accepted invalidation forces a refetch despite event retention overflow");
+        });
+        assert_eq!(peer.join().unwrap().len(), count + 3);
     }
 
     #[cfg(unix)]
@@ -47712,8 +55601,11 @@ exec sleep 2
             let request = read_http_cache_test_request(&mut sibling);
             assert_eq!(request["id"], 3);
             write_http_cache_test_response(&mut sibling, "application/json", br#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"com.example/raw-result","value":33}}"#);
-            let mut byte = [0_u8; 1];
-            assert!(matches!(pending.read(&mut byte), Ok(0)));
+            assert_abandoned_http_exchange_closed(
+                &mut pending,
+                true,
+                "cancellation must close its owned response body",
+            );
             assert!(
                 matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
                 "resuming a dropped event wait must not send another POST"
@@ -47852,10 +55744,10 @@ exec sleep 2
             assert_eq!(request["id"], 2);
             pending.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
             pending.flush().unwrap();
-            let mut byte = [0_u8; 1];
-            assert!(
-                matches!(pending.read(&mut byte), Ok(0)),
-                "timeout must release its owned response body"
+            assert_abandoned_http_exchange_closed(
+                &mut pending,
+                true,
+                "timeout must release its owned response body",
             );
             let mut sibling = accept_owned_extension_peer(&listener);
             let request = read_http_cache_test_request(&mut sibling);
@@ -61260,6 +69152,81 @@ IFS= read -r second || exit 91
     #[cfg(unix)]
     #[cfg(feature = "legacy-2024-11-05")]
     #[test]
+    fn negotiated_legacy_stdio_requests_reject_invalid_core_envelopes_before_contact() {
+        let script = r#"
+            id=2
+            while IFS= read -r request; do
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"observed":%s}}\n' "$id" "$request"
+                id=$((id + 1))
+            done
+        "#;
+        let mut client = make_shell_scripted_initialized_client(script, Duration::from_secs(1));
+        let cx = Cx::for_request();
+        let executor = client.multiplexed_stdio_executor().unwrap();
+        let cloned_executor = executor.clone();
+        assert!(client.is_initialized());
+        assert_eq!(client.peek_next_request_id(), 2);
+
+        for method in [
+            "initialize",
+            "sampling/createMessage",
+            "roots/list",
+            "notifications/initialized",
+            "notifications/roots/list_changed",
+            "notifications/progress",
+            "notifications/cancelled",
+            "notifications/resources/updated",
+            "server/discover",
+            "subscriptions/listen",
+        ] {
+            for through_client in [false, true] {
+                let result = if through_client {
+                    client.start_multiplexed_request(&cx, method, Some(serde_json::json!({})))
+                } else {
+                    cloned_executor.execute(&cx, method, Some(serde_json::json!({})))
+                };
+                let error = result.expect_err("invalid core request must fail before commitment");
+                assert_eq!(
+                    error.code,
+                    McpErrorCode::InvalidParams,
+                    "{method}, through_client={through_client}"
+                );
+                assert_eq!(client.peek_next_request_id(), 2);
+                assert!(executor.executor.pending_records().is_empty());
+                assert!(executor.executor.terminal_error().is_none());
+                assert!(client.is_initialized());
+                assert!(!client.transport_is_closed());
+            }
+        }
+
+        let mut ping = client
+            .start_multiplexed_request(&cx, "ping", Some(serde_json::json!({})))
+            .expect("local rejections leave valid legacy requests usable");
+        assert_eq!(ping.request_id(), &RequestId::Number(2));
+        let response = client.wait_multiplexed_request(&cx, &mut ping).unwrap();
+        let result = response.result.expect("the peer echoes its first wire frame");
+        assert_eq!(result["observed"]["method"], "ping");
+        assert_eq!(result["observed"]["id"], 2);
+
+        let parameters = serde_json::json!({"payload": "private"});
+        let mut private = cloned_executor
+            .execute(&cx, "com.example/private", Some(parameters.clone()))
+            .expect("the raw API retains unknown private methods");
+        assert_eq!(private.request_id(), &RequestId::Number(3));
+        let response = client.wait_multiplexed_request(&cx, &mut private).unwrap();
+        let result = response.result.expect("the peer echoes its second wire frame");
+        assert_eq!(result["observed"]["method"], "com.example/private");
+        assert_eq!(result["observed"]["id"], 3);
+        assert_eq!(result["observed"]["params"], parameters);
+        assert_eq!(client.peek_next_request_id(), 4);
+        assert!(executor.executor.pending_records().is_empty());
+        assert!(client.is_initialized());
+        client.close().expect("legacy admission probe cleanup");
+    }
+
+    #[cfg(unix)]
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
     fn negotiated_stdio_executor_clones_route_reordered_exact_result_sources() {
         let second_raw_result = r#"{"owner":"second","exact":1.20e+4}"#;
         let first_raw_result = r#"{"owner":"first","exact":7.30e-2}"#;
@@ -62520,24 +70487,30 @@ IFS= read -r second || exit 91
     #[cfg(feature = "legacy-2024-11-05")]
     #[test]
     fn clt_02_public_stdio_auto_reopens_one_fresh_exact_legacy_child() {
-        // Only MethodNotFound to the first discovery is the legacy branch: an
-        // exact 2024 server does not know `server/discover` (#80).
-        let script = auto_discovery_refusal_client_script(-32_601);
-        let mut client = Client::stdio_with_cx(Cx::for_testing(), "sh", &["-c", script.as_str()])
-            .expect("only a discovery MethodNotFound authorizes the fresh legacy child");
+        // A correlated nonmodern error to the isolated first discovery permits
+        // one fresh exact-2024 child, including InvalidParams and application
+        // errors (comprehensive plan 0.3 / 5.10).
+        for refusal in [-32_601, -32_602, -32_000] {
+            let script = auto_discovery_refusal_client_script(refusal);
+            let mut client =
+                Client::stdio_with_cx(Cx::for_testing(), "sh", &["-c", script.as_str()])
+                    .unwrap_or_else(|error| {
+                        panic!("{refusal} must authorize a fresh legacy child: {error}")
+                    });
 
-        assert_eq!(client.protocol_policy(), ProtocolPolicy::Auto);
-        assert_eq!(
-            client.selected_protocol_era(),
-            Some(ProtocolEra::Legacy2024)
-        );
-        assert!(client.server_discovery().is_none());
-        client
-            .ping()
-            .expect("the fresh exact legacy child receives the historical request shape");
-        client
-            .close()
-            .expect("public legacy fallback client cleanup");
+            assert_eq!(client.protocol_policy(), ProtocolPolicy::Auto);
+            assert_eq!(
+                client.selected_protocol_era(),
+                Some(ProtocolEra::Legacy2024)
+            );
+            assert!(client.server_discovery().is_none());
+            client
+                .ping()
+                .expect("the fresh exact legacy child receives the historical request shape");
+            client
+                .close()
+                .expect("public legacy fallback client cleanup");
+        }
     }
 
     #[cfg(unix)]
@@ -62545,24 +70518,22 @@ IFS= read -r second || exit 91
     #[test]
     fn clt_02_public_stdio_auto_keeps_the_modern_era_on_a_recognized_modern_refusal() {
         // Only the discovery refusal code differs from the paired fallback
-        // positive: any error other than MethodNotFound means the peer knows
-        // `server/discover`, so no second process may be used as a legacy
-        // replay path (#80). This covers InvalidParams, an application error
-        // and the recognized modern errors.
-        for refusal in [-32_602, -32_000, -32_020, -32_021, -32_022] {
+        // positive: these three reserved errors fix the modern era, so a
+        // second process cannot be used as a legacy replay path.
+        for refusal in [-32_020, -32_021, -32_022] {
             let script = auto_discovery_refusal_client_script(refusal);
             let error =
                 match Client::stdio_with_cx(Cx::for_testing(), "sh", &["-c", script.as_str()]) {
-                    Ok(_) => panic!("a recognized modern {refusal} refusal cannot fall back"),
+                    Ok(mut client) => {
+                        client.close().expect("unexpected fallback cleanup");
+                        panic!("a recognized modern {refusal} refusal cannot fall back");
+                    }
                     Err(error) => error,
                 };
             assert!(
                 error.message.contains("discovery refusal"),
                 "{refusal}: {error}"
             );
-            if refusal == -32_602 {
-                assert_eq!(error.code, McpErrorCode::InvalidParams, "{error}");
-            }
         }
     }
 
@@ -67525,44 +75496,432 @@ while IFS= read -r unexpected; do exit 20; done
     }
 
     #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    fn legacy_async_progress_handshake_script() -> &'static str {
+        r#"
+IFS= read -r initialize || exit 10
+case "$initialize" in *'"method":"initialize"'*'"protocolVersion":"2024-11-05"'*) ;; *) exit 11 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"legacy-progress-peer","version":"1"}}}'
+IFS= read -r initialized || exit 12
+case "$initialized" in *'"method":"notifications/initialized"'*) ;; *) exit 13 ;; esac
+"#
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
     #[test]
-    fn clt_01_async_progress_refuses_legacy_without_sending() {
+    fn clt_01_async_legacy_progress_streams_all_core_methods_and_preserves_siblings() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .blocking_threads(0, 0)
             .build()
             .unwrap();
         let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
         runtime.block_on(async {
-            let script = r#"
-IFS= read -r initialize || exit 10
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"legacy-progress-peer","version":"1"}}}'
-IFS= read -r initialized || exit 11
-case "$initialized" in *'"method":"notifications/initialized"'*) ;; *) exit 12 ;; esac
-IFS= read -r recovery || exit 13
-case "$recovery" in *'"method":"tools/list"'*'"id":2'*) ;; *) exit 14 ;; esac
-printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'
-while IFS= read -r unexpected; do exit 15; done
-"#;
+            let cases = [
+                ("tools/list", serde_json::json!({}), r#"{"tools":[]}"#),
+                (
+                    "tools/call",
+                    serde_json::json!({"name": "work", "arguments": {}}),
+                    r#"{"content":[{"type":"text","text":"done"}],"isError":false}"#,
+                ),
+                ("resources/list", serde_json::json!({}), r#"{"resources":[]}"#),
+                (
+                    "resources/templates/list",
+                    serde_json::json!({}),
+                    r#"{"resourceTemplates":[]}"#,
+                ),
+                (
+                    "resources/read",
+                    serde_json::json!({"uri": "file:///progress"}),
+                    r#"{"contents":[{"uri":"file:///progress","text":"done"}]}"#,
+                ),
+                ("prompts/list", serde_json::json!({}), r#"{"prompts":[]}"#),
+                (
+                    "prompts/get",
+                    serde_json::json!({"name": "work", "arguments": {}}),
+                    r#"{"messages":[{"role":"user","content":{"type":"text","text":"done"}}]}"#,
+                ),
+                (
+                    "completion/complete",
+                    serde_json::json!({
+                        "ref": {"type": "ref/prompt", "name": "work"},
+                        "argument": {"name": "value", "value": "a"},
+                    }),
+                    r#"{"completion":{"values":["answer"],"total":1,"hasMore":false}}"#,
+                ),
+            ];
+            let mut script = legacy_async_progress_handshake_script().to_owned();
+            script.push_str(
+                r#"
+IFS= read -r sibling || exit 14
+case "$sibling" in *'"method":"tools/list"'*'"id":2'*) ;; *) exit 15 ;; esac
+"#,
+            );
+            for (index, (method, _, result)) in cases.iter().enumerate() {
+                let token = 3 + index * 3;
+                let request_id = token + 1;
+                let probe_id = token + 2;
+                let updates = if *method == "tools/call" { 80 } else { 1 };
+                script.push_str(&format!(
+                    r#"
+IFS= read -r pending || exit 20
+case "$pending" in *'"method":"{method}"'*'"id":{request_id}'*) ;; *) exit 21 ;; esac
+case "$pending" in *'"progressToken":{token}'*) ;; *) exit 22 ;; esac
+case "$pending" in *io.modelcontextprotocol/*|*traceparent*|*tracestate*|*baggage*) exit 23 ;; esac
+"#
+                ));
+                if *method != "tools/call" {
+                    script.push_str(&format!(
+                        r#"case "$pending" in *'"com.example/retained":"{method}"'*) ;; *) exit 24 ;; esac
+"#
+                    ));
+                }
+                if index == 0 {
+                    script.push_str(
+                        r#"printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"sibling","progress":7,"message":"sibling"}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":999,"progress":1,"message":"foreign"}}'
+"#,
+                    );
+                }
+                script.push_str(&format!(
+                    r#"printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{token},"progress":1.2500e0,"total":1.2300e5,"message":"step-1"}}}}'
+IFS= read -r probe || exit 25
+case "$probe" in *'"method":"ping"'*'"id":{probe_id}'*) ;; *) exit 26 ;; esac
+printf '%s\n' '{{"jsonrpc":"2.0","id":{probe_id},"result":{{"owner":"callback"}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{token},"progress":1.2500e0,"total":1.2300e5,"message":"duplicate"}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{token},"progress":0.5,"total":1.2300e5,"message":"regression"}}}}'
+step=2
+while [ "$step" -le {updates} ]; do
+    printf '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{token},"progress":%s,"total":1.2300e5,"message":"step-%s"}}}}\n' "$step" "$step"
+    step=$((step + 1))
+done
+"#
+                ));
+                if index == 0 {
+                    script.push_str(
+                        r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[],"owner":"sibling"}}'
+"#,
+                    );
+                }
+                script.push_str(&format!(
+                    "printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":{request_id},\"result\":{result}}}'\n"
+                ));
+            }
+            script.push_str("while IFS= read -r unexpected; do exit 27; done\n");
             let mut client = ClientBuilder::new()
                 .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::LegacyOnly))
                 .request_timeout_policy(
-                    RequestTimeoutPolicy::new(Duration::from_secs(2), Duration::from_secs(2))
+                    RequestTimeoutPolicy::new(Duration::from_secs(10), Duration::from_secs(10))
                         .unwrap(),
                 )
-                .connect_stdio_with_cx(&cx, "sh", &["-c", script])
+                .connect_stdio_with_cx(&cx, "sh", &["-c", script.as_str()])
                 .await
                 .unwrap();
+            let executor = client.multiplexed_stdio_executor().unwrap();
+            let mut sibling = executor
+                .execute(
+                    &cx,
+                    "tools/list",
+                    Some(serde_json::json!({"_meta": {"progressToken": "sibling"}})),
+                )
+                .unwrap();
+            for (index, (method, mut parameters, _)) in cases.into_iter().enumerate() {
+                let token = 3 + index * 3;
+                let updates = if method == "tools/call" { 80 } else { 1 };
+                if method != "tools/call" {
+                    parameters.as_object_mut().unwrap().insert(
+                        "_meta".to_owned(),
+                        serde_json::json!({
+                            "com.example/retained": method,
+                            "traceparent": "caller-trace-must-not-escape",
+                            "tracestate": "caller=untrusted",
+                            "baggage": "private=must-not-escape",
+                        }),
+                    );
+                }
+                let mut observed = Vec::new();
+                let mut probe = None;
+                let result = client
+                    .request_core_with_progress_with_cx(
+                        &cx,
+                        &McpRequestCancellation::new(),
+                        method,
+                        parameters,
+                        |progress| {
+                            assert_eq!(
+                                serde_json::to_value(&progress.progress_token).unwrap(),
+                                serde_json::json!(token)
+                            );
+                            observed.push((
+                                progress.progress.as_str().to_owned(),
+                                progress.total.as_ref().unwrap().as_str().to_owned(),
+                                progress.message.clone().unwrap(),
+                            ));
+                            if observed.len() == 1 {
+                                // The peer withholds the result until it sees
+                                // this request from the live progress callback.
+                                probe = Some(
+                                    executor
+                                        .execute(&cx, "ping", Some(serde_json::json!({})))
+                                        .unwrap(),
+                                );
+                            }
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(result, CoreResult::Legacy(_)));
+                if let CoreResult::Legacy(LegacyCoreResult::ToolsCall(result)) = result {
+                    assert_eq!(
+                        serde_json::to_value(result).unwrap()["content"][0]["text"],
+                        "done"
+                    );
+                    assert!(observed.len() > MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS);
+                }
+                assert_eq!(observed.len(), updates);
+                for (step, (progress, total, message)) in observed.iter().enumerate() {
+                    assert_eq!(
+                        progress,
+                        &if step == 0 {
+                            "1.2500e0".to_owned()
+                        } else {
+                            (step + 1).to_string()
+                        }
+                    );
+                    assert_eq!(total, "1.2300e5");
+                    assert_eq!(message, &format!("step-{}", step + 1));
+                }
+                assert_eq!(
+                    executor
+                        .try_take_response(probe.as_mut().unwrap())
+                        .unwrap()
+                        .unwrap()
+                        .result
+                        .unwrap()["owner"],
+                    "callback"
+                );
+            }
+            let retained = client.take_legacy_notifications();
+            assert_eq!(retained.len(), 1, "delivered updates must not be retained");
+            assert_eq!(retained[0].params.as_ref().unwrap()["message"], "foreign");
+            assert!(client.take_final_progress_notifications().is_empty());
+            let sibling_progress = sibling.take_stream_notifications().unwrap();
+            assert_eq!(sibling_progress.len(), 1);
+            assert_eq!(
+                sibling_progress[0].params.as_ref().unwrap()["progressToken"],
+                "sibling"
+            );
+            assert_eq!(
+                executor
+                    .try_take_response(&mut sibling)
+                    .unwrap()
+                    .unwrap()
+                    .result
+                    .unwrap()["owner"],
+                "sibling"
+            );
+            assert_eq!(client.peek_next_request_id(), 27);
+            assert!(executor.executor.pending_records().is_empty());
+            assert!(executor.executor.terminal_error().is_none());
+            client.close_with_cx(&cx).await.unwrap();
+        });
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn clt_01_async_legacy_progress_stops_locally_and_preserves_siblings() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            for stop in ["token", "panic", "drop"] {
+                let mut script = legacy_async_progress_handshake_script().to_owned();
+                script.push_str(
+                    r#"
+IFS= read -r sibling || exit 14
+case "$sibling" in *'"method":"tools/list"'*'"id":2'*) ;; *) exit 15 ;; esac
+IFS= read -r pending || exit 16
+case "$pending" in *'"method":"tools/call"'*'"id":4'*) ;; *) exit 17 ;; esac
+case "$pending" in *'"progressToken":3'*) ;; *) exit 18 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"sibling","progress":7}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":999,"progress":1}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":3,"progress":1.2500e0}}'
+IFS= read -r cancellation || exit 19
+case "$cancellation" in *'"method":"notifications/cancelled"'*'"requestId":4'*) ;; *) exit 20 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":3,"progress":2}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"content":[]}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[],"owner":"sibling"}}'
+IFS= read -r recovery || exit 21
+case "$recovery" in *'"method":"tools/list"'*'"id":5'*) ;; *) exit 22 ;; esac
+printf '{"jsonrpc":"2.0","id":5,"result":{"tools":[],"control":%s}}\n' "$cancellation"
+while IFS= read -r unexpected; do exit 23; done
+"#,
+                );
+                let mut client = ClientBuilder::new()
+                    .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::LegacyOnly))
+                    .request_timeout_policy(
+                        RequestTimeoutPolicy::new(Duration::from_secs(10), Duration::from_secs(10))
+                            .unwrap(),
+                    )
+                    .connect_stdio_with_cx(&cx, "sh", &["-c", script.as_str()])
+                    .await
+                    .unwrap();
+                let executor = client.multiplexed_stdio_executor().unwrap();
+                let mut sibling = executor
+                    .execute(
+                        &cx,
+                        "tools/list",
+                        Some(serde_json::json!({"_meta": {"progressToken": "sibling"}})),
+                    )
+                    .unwrap();
+                let cancellation = McpRequestCancellation::new();
+                let observed = Arc::new(AtomicUsize::new(0));
+                let mut request = Box::pin(client.request_core_with_progress_with_cx(
+                    &cx,
+                    &cancellation,
+                    "tools/call",
+                    serde_json::json!({"name": "work"}),
+                    {
+                        let observed = Arc::clone(&observed);
+                        let cancellation = cancellation.clone();
+                        move |progress| {
+                            assert_eq!(progress.progress.as_str(), "1.2500e0");
+                            observed.fetch_add(1, Ordering::SeqCst);
+                            if stop == "panic" {
+                                panic!("private legacy observer panic payload");
+                            }
+                            if stop == "token" {
+                                cancellation.cancel();
+                            }
+                        }
+                    },
+                ));
+                if stop == "drop" {
+                    std::future::poll_fn(|task_cx| {
+                        assert!(request.as_mut().poll(task_cx).is_pending());
+                        if observed.load(Ordering::SeqCst) == 1 {
+                            std::task::Poll::Ready(())
+                        } else {
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                    drop(request);
+                } else {
+                    let error = request.await.unwrap_err();
+                    if stop == "panic" {
+                        assert_eq!(error.code, McpErrorCode::InternalError);
+                        assert_eq!(error.message, PROGRESS_CALLBACK_PANIC_ERROR);
+                        assert!(!error.message.contains("private legacy observer"));
+                    } else {
+                        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                    }
+                }
+                assert_eq!(observed.load(Ordering::SeqCst), 1);
+                let recovered = client
+                    .request_with_cx(&cx, "tools/list", Some(serde_json::json!({})))
+                    .await
+                    .unwrap()
+                    .result
+                    .unwrap();
+                assert_eq!(recovered["control"]["params"]["requestId"], 4);
+                assert!(recovered["control"].get("id").is_none());
+                assert_eq!(sibling.take_stream_notifications().unwrap().len(), 1);
+                assert_eq!(
+                    executor
+                        .try_take_response(&mut sibling)
+                        .unwrap()
+                        .unwrap()
+                        .result
+                        .unwrap()["owner"],
+                    "sibling"
+                );
+                assert_eq!(observed.load(Ordering::SeqCst), 1);
+                assert_eq!(client.peek_next_request_id(), 6);
+                assert!(cx.checkpoint().is_ok());
+                assert!(client.is_initialized());
+                assert!(executor.executor.pending_records().is_empty());
+                assert!(executor.executor.terminal_error().is_none());
+                client.close_with_cx(&cx).await.unwrap();
+            }
+        });
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn clt_01_async_legacy_progress_refuses_invalid_inputs_before_contact() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            let mut script = legacy_async_progress_handshake_script().to_owned();
+            script.push_str(
+                r#"
+IFS= read -r recovery || exit 14
+case "$recovery" in *'"method":"tools/list"'*'"id":2'*) ;; *) exit 15 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'
+while IFS= read -r unexpected; do exit 16; done
+"#,
+            );
+            let mut client = ClientBuilder::new()
+                .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::LegacyOnly))
+                .request_timeout_policy(
+                    RequestTimeoutPolicy::new(Duration::from_secs(10), Duration::from_secs(10))
+                        .unwrap(),
+                )
+                .connect_stdio_with_cx(&cx, "sh", &["-c", script.as_str()])
+                .await
+                .unwrap();
+            let executor = client.multiplexed_stdio_executor().unwrap();
+            for (method, parameters) in [
+                (
+                    "tools/call",
+                    serde_json::json!({"name": "work", "_meta": {"progressToken": "caller"}}),
+                ),
+                (
+                    "tools/list",
+                    serde_json::json!({"_meta": {"progressToken": 17}}),
+                ),
+                (
+                    "tools/list",
+                    serde_json::json!({"_meta": {"progressToken": null}}),
+                ),
+                ("tools/list", serde_json::json!({"_meta": null})),
+                ("tools/list", serde_json::json!({"_meta": []})),
+                ("tools/call", serde_json::json!({"name": 17})),
+                ("sampling/createMessage", serde_json::json!({})),
+                ("subscriptions/listen", serde_json::json!({})),
+            ] {
+                let error = client
+                    .request_core_with_progress_with_cx(
+                        &cx,
+                        &McpRequestCancellation::new(),
+                        method,
+                        parameters,
+                        |_| panic!("an uncommitted request cannot deliver progress"),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert_eq!(client.peek_next_request_id(), 2);
+                assert!(executor.executor.pending_records().is_empty());
+                assert!(client.is_initialized());
+            }
+            let cancelled = McpRequestCancellation::new();
+            cancelled.cancel();
             let error = client
                 .request_core_with_progress_with_cx(
                     &cx,
-                    &McpRequestCancellation::new(),
+                    &cancelled,
                     "tools/call",
                     serde_json::json!({"name": "work"}),
-                    |_| panic!("the modern observer cannot receive legacy progress"),
+                    |_| panic!("pre-send cancellation cannot deliver progress"),
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(error.code, McpErrorCode::InvalidParams);
+            assert_eq!(error.code, McpErrorCode::RequestCancelled);
             assert_eq!(client.peek_next_request_id(), 2);
             let recovered = client
                 .request_with_cx(&cx, "tools/list", Some(serde_json::json!({})))
@@ -75464,6 +83823,358 @@ while IFS= read -r unexpected; do exit 37; done
         assert_eq!(error.code, McpErrorCode::InvalidParams);
         assert_eq!(client.next_id.load(Ordering::SeqCst), next_id_before);
         client.close().expect("legacy Tasks client cleanup");
+    }
+
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    fn core_admission_peer_script(
+        replies: &[(&str, serde_json::Value)],
+        bootstrap: bool,
+    ) -> String {
+        let mut script = String::new();
+        if bootstrap {
+            script.push_str(
+                r#"IFS= read -r opening || exit 10
+case "$opening" in
+*'"method":"server/discover"'*)
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}'
+    exec sleep 2 ;;
+*'"method":"initialize"'*'"protocolVersion":"2024-11-05"'*)
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"admission-peer","version":"1"}}}' ;;
+*) exit 11 ;;
+esac
+IFS= read -r initialized || exit 12
+case "$initialized" in *'"method":"notifications/initialized"'*) ;; *) exit 13 ;; esac
+"#,
+            );
+        }
+        for (index, (method, result)) in replies.iter().enumerate() {
+            let id = index + 2;
+            script.push_str(&format!(
+                "IFS= read -r request || exit 20\n\
+                 case \"$request\" in *'\"method\":\"{method}\"'*) ;; *) exit 21 ;; esac\n\
+                 case \"$request\" in *'\"id\":{id}'*) ;; *) exit 22 ;; esac\n\
+                 case \"$request\" in *'\"arguments\":null'*) exit 23 ;; *) ;; esac\n"
+            ));
+            if *method == "tools/call" {
+                let mut result = result.to_string();
+                assert_eq!(result.pop(), Some('}'));
+                result.push_str(",\"observedRequest\":%s}");
+                let response = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}");
+                script.push_str(&format!(
+                    "printf '{}\\n' \"$request\"\n",
+                    response.replace('\'', "'\\''")
+                ));
+            } else {
+                let response = serde_json::json!({
+                    "jsonrpc":"2.0", "id":id, "result":result,
+                });
+                script.push_str(&format!(
+                    "printf '%s\\n' '{}'\n",
+                    response.to_string().replace('\'', "'\\''")
+                ));
+            }
+        }
+        script.push_str("while IFS= read -r unexpected; do exit 24; done\n");
+        script
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn legacy_core_request_admission_preserves_bootstrap_and_ordinary_methods() {
+        let operations = [
+            ("tools/list", serde_json::json!({}), serde_json::json!({"tools":[]})),
+            ("tools/call", serde_json::json!({"name":"echo","arguments":{}}), serde_json::json!({"content":[]})),
+            ("resources/list", serde_json::json!({}), serde_json::json!({"resources":[]})),
+            ("resources/templates/list", serde_json::json!({}), serde_json::json!({"resourceTemplates":[]})),
+            ("resources/read", serde_json::json!({"uri":"resource://one"}), serde_json::json!({"contents":[]})),
+            ("resources/subscribe", serde_json::json!({"uri":"resource://one"}), serde_json::json!({})),
+            ("resources/unsubscribe", serde_json::json!({"uri":"resource://one"}), serde_json::json!({})),
+            ("prompts/list", serde_json::json!({}), serde_json::json!({"prompts":[]})),
+            ("prompts/get", serde_json::json!({"name":"greeting","arguments":{"name":"Ada"}}), serde_json::json!({"messages":[]})),
+            ("completion/complete", serde_json::json!({"ref":{"type":"ref/prompt","name":"greeting"},"argument":{"name":"name","value":"A"}}), serde_json::json!({"completion":{"values":[]}})),
+            ("logging/setLevel", serde_json::json!({"level":"info"}), serde_json::json!({})),
+        ];
+        let mut replies: Vec<_> = operations
+            .iter()
+            .map(|(method, _, result)| (*method, result.clone()))
+            .collect();
+        replies.push(("ping", serde_json::json!({})));
+        let script = core_admission_peer_script(&replies, true);
+        for policy in [ProtocolPolicy::LegacyOnly, ProtocolPolicy::Auto] {
+            let cx = Cx::for_request();
+            let mut client = Client::stdio_with_protocol_plan_with_cx(
+                cx.clone(),
+                "sh",
+                &["-c", script.as_str()],
+                ClientProtocolPlan::stdio(policy),
+            )
+            .expect("the actual exact-2024 bootstrap remains available");
+            assert_eq!(client.selected_protocol_era(), Some(ProtocolEra::Legacy2024));
+            assert_eq!(client.peek_next_request_id(), 2);
+            let cancellation = McpRequestCancellation::new();
+            for (method, parameters, _) in &operations {
+                let result = client
+                    .request_core_with_cancellation(
+                        &cx,
+                        &cancellation,
+                        method,
+                        parameters.clone(),
+                        |_| {},
+                    )
+                    .unwrap_or_else(|error| panic!("{method} remains admitted: {error}"));
+                assert!(matches!(result, CoreResult::Legacy(_)));
+                assert_eq!(result.method(), *method);
+                if *method == "tools/call" {
+                    let encoded: serde_json::Value =
+                        serde_json::from_str(&result.encode().unwrap()).unwrap();
+                    assert_eq!(encoded["observedRequest"]["params"], *parameters);
+                }
+            }
+            client.ping().expect("the bidirectional legacy liveness request remains available");
+            assert_eq!(client.peek_next_request_id(), 14);
+            assert_eq!(client.responses.pending_len(), 0);
+            client.close().expect("ordinary legacy client cleanup");
+        }
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn legacy_core_request_admission_refuses_roles_and_shapes_without_contact_or_ids() {
+        let script = core_admission_peer_script(
+            &[("tools/list", serde_json::json!({"tools":[]}))],
+            true,
+        );
+        for policy in [ProtocolPolicy::LegacyOnly, ProtocolPolicy::Auto] {
+            let cx = Cx::for_request();
+            let mut client = Client::stdio_with_protocol_plan_with_cx(
+                cx.clone(),
+                "sh",
+                &["-c", script.as_str()],
+                ClientProtocolPlan::stdio(policy),
+            )
+            .unwrap();
+            let cancellation = McpRequestCancellation::new();
+            let committed = Cell::new(false);
+            for (method, parameters) in [
+                ("initialize", serde_json::json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"replay","version":"1"}})),
+                ("sampling/createMessage", serde_json::json!({"messages":[],"maxTokens":1})),
+                ("roots/list", serde_json::json!({})),
+                ("notifications/initialized", serde_json::json!({})),
+                ("notifications/cancelled", serde_json::json!({"requestId":2})),
+                ("notifications/progress", serde_json::json!({"progressToken":2,"progress":1})),
+                ("notifications/resources/updated", serde_json::json!({"uri":"resource://one"})),
+                ("notifications/roots/list_changed", serde_json::json!({})),
+                ("server/discover", serde_json::json!({})),
+                ("tools/list", serde_json::json!({"cursor":null})),
+                ("resources/list", serde_json::json!({"cursor":false})),
+                ("resources/templates/list", serde_json::json!({"cursor":[]})),
+                ("prompts/list", serde_json::json!({"cursor":{}})),
+                ("tools/call", serde_json::json!({"name":"echo","arguments":null})),
+                ("tools/call", serde_json::json!({"name":"echo","arguments":[]})),
+                ("tools/call", serde_json::json!({"name":"echo","arguments":7})),
+                ("tools/call", serde_json::json!({"name":"echo","arguments":true})),
+                ("tools/call", serde_json::json!({"name":"echo","arguments":"scalar"})),
+                ("tools/call", serde_json::json!({"name":null,"arguments":{}})),
+                ("resources/read", serde_json::json!({"uri":null})),
+                ("prompts/get", serde_json::json!({"name":"greeting","arguments":null})),
+                ("prompts/get", serde_json::json!({"name":"greeting","arguments":{"name":1}})),
+                ("logging/setLevel", serde_json::json!({"level":"verbose"})),
+            ] {
+                let error = client
+                    .request_core_with_cancellation(
+                        &cx,
+                        &cancellation,
+                        method,
+                        parameters,
+                        |_| committed.set(true),
+                    )
+                    .expect_err("invalid client core requests must fail before publication");
+                assert_eq!(error.code, McpErrorCode::InvalidParams, "{method}: {error}");
+                assert!(!committed.get(), "{method} must not publish a commit callback");
+                assert_eq!(client.peek_next_request_id(), 2, "{method} must not spend an ID");
+                assert_eq!(client.responses.pending_len(), 0);
+                assert_eq!(client.responses.tombstone_len(), 0);
+                assert_eq!(client.responses.cancellation_control_len(), 0);
+                assert!(client.responses.terminal_error().is_none());
+                assert!(client.is_initialized());
+            }
+            assert!(matches!(
+                client.list_tools_typed(None).unwrap(),
+                CoreResult::Legacy(LegacyCoreResult::ToolsList(_))
+            ));
+            assert_eq!(client.peek_next_request_id(), 3);
+            client.close().expect("locally refused requests keep the connection reusable");
+        }
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn typed_tool_arguments_preserve_legacy_omission_and_modern_null_refusal() {
+        for legacy in [true, false] {
+            let result = if legacy {
+                serde_json::json!({"content":[]})
+            } else {
+                serde_json::json!({"resultType":"complete","content":[]})
+            };
+            let replies = vec![("tools/call", result); if legacy { 5 } else { 1 }];
+            let script = core_admission_peer_script(&replies, false);
+            let version = if legacy { PROTOCOL_VERSION } else { MODERN_PROTOCOL_VERSION };
+            let mut client = make_shell_scripted_initialized_client_for_version(
+                &script,
+                Duration::from_secs(3),
+                version,
+            );
+            let cx = Cx::for_request();
+            let cancellation = McpRequestCancellation::new();
+            let mut invalid = vec![
+                serde_json::json!([]),
+                serde_json::json!("scalar"),
+                serde_json::json!(false),
+                serde_json::json!(7),
+            ];
+            if !legacy {
+                invalid.push(serde_json::Value::Null);
+            }
+            for arguments in invalid {
+                for api in 0..4 {
+                    let error = match api {
+                        0 => client.call_tool_typed("echo", arguments.clone())
+                            .expect_err("typed arguments must be an object"),
+                        1 => client.call_tool_with_cancellation(
+                            &cx, &cancellation, "echo", arguments.clone(),
+                        ).expect_err("cancellable arguments must be an object"),
+                        2 => client.call_tool_with_progress_marker(
+                            "echo", arguments.clone(), ProgressMarker::String("caller-marker".to_owned()),
+                        ).expect_err("marked arguments must be an object"),
+                        3 => client.call_tool_with_progress(
+                            "echo", arguments.clone(),
+                            &mut |_, _, _| panic!("a refused request cannot deliver progress"),
+                        ).expect_err("progress arguments must fail before token allocation"),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                    assert_eq!(client.peek_next_request_id(), 2);
+                    assert_eq!(client.responses.pending_len(), 0);
+                    assert_eq!(client.responses.tombstone_len(), 0);
+                    assert!(client.responses.terminal_error().is_none());
+                }
+            }
+            let valid = client.call_tool_typed("echo", serde_json::json!({})).unwrap();
+            let encoded: serde_json::Value = serde_json::from_str(&valid.encode().unwrap()).unwrap();
+            assert_eq!(encoded["observedRequest"]["params"]["arguments"], serde_json::json!({}));
+            if legacy {
+                let omitted = [
+                    client.call_tool_typed("echo", serde_json::Value::Null).unwrap(),
+                    client.call_tool_with_cancellation(
+                        &cx, &cancellation, "echo", serde_json::Value::Null,
+                    ).unwrap(),
+                    client.call_tool_with_progress_marker(
+                        "echo", serde_json::Value::Null, ProgressMarker::String("caller-marker".to_owned()),
+                    ).unwrap(),
+                ];
+                for result in omitted {
+                    let encoded: serde_json::Value =
+                        serde_json::from_str(&result.encode().unwrap()).unwrap();
+                    assert!(encoded["observedRequest"]["params"].get("arguments").is_none());
+                }
+                assert!(client.call_tool_with_progress(
+                    "echo", serde_json::Value::Null,
+                    &mut |_, _, _| panic!("this peer emits no progress"),
+                ).unwrap().is_empty());
+                assert_eq!(client.peek_next_request_id(), 7);
+            } else {
+                assert_eq!(client.peek_next_request_id(), 3);
+            }
+            client.close().expect("typed argument refusal leaves the selected era reusable");
+        }
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn async_legacy_tool_admission_preserves_omission_after_negotiation() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            let script = core_admission_peer_script(
+                &[
+                    ("tools/call", serde_json::json!({"content":[]})),
+                    ("tools/call", serde_json::json!({"content":[]})),
+                    ("tools/call", serde_json::json!({"content":[]})),
+                    ("ping", serde_json::json!({})),
+                ],
+                true,
+            );
+            let mut client = ClientBuilder::new()
+                .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::LegacyOnly))
+                .max_retries(0)
+                .connect_stdio_with_cx(&cx, "sh", &["-c", script.as_str()])
+                .await
+                .unwrap();
+            let cancellation = McpRequestCancellation::new();
+            for arguments in [serde_json::json!([]), serde_json::json!(false)] {
+                let error = client.call_tool_with_cx(
+                    &cx, &cancellation, "echo", arguments.clone(),
+                ).await.expect_err("async legacy tool arguments must be an object");
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert_eq!(client.peek_next_request_id(), 2);
+                let request = LegacyCoreRequest::ToolsCall(CallToolParams {
+                    name: "echo".to_owned(),
+                    arguments: Some(arguments),
+                    meta: None,
+                });
+                for error in [
+                    client.request_legacy_core_with_cx(&cx, request.clone())
+                        .await.expect_err("typed legacy requests retain frozen parameter admission"),
+                    client.request_legacy_core_with_cx_and_cancellation(
+                        &cx, &cancellation, request,
+                    ).await.expect_err("cancellable typed legacy requests retain parameter admission"),
+                ] {
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                    assert_eq!(client.peek_next_request_id(), 2);
+                }
+                assert_eq!(client.responses.pending_len(), 0);
+                assert_eq!(client.responses.tombstone_len(), 0);
+                assert_eq!(client.responses.cancellation_control_len(), 0);
+                assert!(client.responses.terminal_error().is_none());
+            }
+            let error = client.request_core_with_cx(
+                &cx, &cancellation, "tools/call",
+                serde_json::json!({"name":"echo","arguments":null}),
+            ).await.expect_err("the generic core path does not normalize malformed wire parameters");
+            assert_eq!(error.code, McpErrorCode::InvalidParams);
+            assert_eq!(client.peek_next_request_id(), 2);
+            let result = client.call_tool_with_cx(
+                &cx, &cancellation, "echo", serde_json::Value::Null,
+            ).await.unwrap();
+            let encoded: serde_json::Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
+            assert!(encoded["observedRequest"]["params"].get("arguments").is_none());
+            let result = client.call_tool_with_mrtr_retry_with_cx(
+                &cx, &cancellation, Instant::now() + Duration::from_secs(3),
+                "echo", serde_json::Value::Null,
+                |_| panic!("an exact-2024 result cannot request modern input"),
+            ).await.unwrap();
+            let encoded: serde_json::Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
+            assert!(encoded["observedRequest"]["params"].get("arguments").is_none());
+            let result = client.request_legacy_core_with_cx(
+                &cx,
+                LegacyCoreRequest::ToolsCall(CallToolParams {
+                    name: "echo".to_owned(),
+                    arguments: None,
+                    meta: None,
+                }),
+            ).await.unwrap();
+            assert!(matches!(result, LegacyCoreResult::ToolsCall(_)));
+            let result = client.request_legacy_core_with_cx_and_cancellation(
+                &cx, &cancellation, LegacyCoreRequest::Ping,
+            ).await.unwrap();
+            assert!(matches!(result, LegacyCoreResult::Ping(_)));
+            assert_eq!(client.peek_next_request_id(), 6);
+            client.close_with_cx(&cx).await.unwrap();
+        });
     }
 
     #[cfg(unix)]

@@ -1,0 +1,453 @@
+//! Same-connection human-input continuations through the actual CLI binary.
+//! Python supplies an independent peer and a real controlling pseudo-terminal;
+//! no SDK test responder can bypass the CLI's review and admission path.
+
+#![cfg(unix)]
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
+const HARNESS: &str = r#"
+import errno
+import fcntl
+import http.server
+import json
+import os
+import pathlib
+import pty
+import select
+import signal
+import subprocess
+import sys
+import termios
+import threading
+import time
+
+STATE = "opaque-state-canary-\\-snowman-\u2603"
+PROMPT = b"inputResponses> "
+
+def answer(action="accept"):
+    form = {"action": action}
+    if action == "accept":
+        form["content"] = {"label": "reviewed"}
+    return {"form": form, "roots": {"roots": []},
+            "sample": {"role": "assistant", "model": "operator-supplied",
+                       "content": {"type": "text", "text": "reviewed sample"}}}
+
+class Peer:
+    def __init__(self, mode, method, log):
+        self.mode, self.method, self.log = mode, method, pathlib.Path(log)
+        self.calls = []
+        self.semantic = None
+        self.capabilities = None
+
+    def respond(self, request):
+        try:
+            return self.checked_response(request)
+        except BaseException as error:
+            with self.log.with_suffix(".errors").open("a", encoding="utf-8") as errors:
+                errors.write(type(error).__name__ + ": " + str(error)[:1000] + "\n")
+            raise
+
+    def checked_response(self, request):
+        with self.log.open("a", encoding="utf-8") as log:
+            log.write(json.dumps({"pid": os.getpid(), "pgid": os.getpgrp(), "request": request}) + "\n")
+        if "id" not in request:
+            return None
+        if request["method"] == "server/discover":
+            return {"resultType": "complete", "supportedVersions": ["2026-07-28"],
+                    "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+                    "ttlMs": 0, "cacheScope": "private",
+                    "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "terminal-review-peer", "version": "1"}}}
+        assert request["method"] == self.method, request
+        params = request["params"]
+        semantic = {key: value for key, value in params.items()
+                    if key not in ("_meta", "inputResponses", "requestState")}
+        capabilities = params["_meta"]["io.modelcontextprotocol/clientCapabilities"]
+        assert "sampling" in capabilities and "roots" in capabilities
+        assert "form" in capabilities["elicitation"] and "url" not in capabilities["elicitation"]
+        assert params["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+        assert all(previous["id"] != request["id"] for previous in self.calls)
+        if self.semantic is None:
+            self.semantic, self.capabilities = semantic, capabilities
+            assert "inputResponses" not in params and "requestState" not in params
+        else:
+            assert semantic == self.semantic, (semantic, self.semantic)
+            assert capabilities == self.capabilities
+            assert params["requestState"] == STATE + str(len(self.calls))
+            if self.mode == "state_only" and len(self.calls) == 1:
+                assert "inputResponses" not in params
+            else:
+                expected = answer("decline" if self.mode == "decline" else "accept")
+                assert params["inputResponses"] == expected, params
+        self.calls.append(request)
+        rounds = 2 if self.mode in ("queued", "deadline", "state_only") else 1
+        if len(self.calls) <= rounds:
+            result = {"resultType": "input_required", "requestState": STATE + str(len(self.calls)),
+                      "ttlMs": -1, "cacheScope": "private"}
+            if self.mode == "state_only" and len(self.calls) == 1:
+                return result
+            message = "Review this label; inert URL https://untrusted.example/ and bidi \u202e."
+            if self.mode == "oversized":
+                message = "x" * (70 * 1024)
+            schema = {"type": "object", "properties": {"label": {"type": "string", "minLength": 2}},
+                      "required": ["label"]}
+            if self.mode == "secret_form":
+                schema["description"] = "Enter your private key"
+            result["inputRequests"] = {
+                "form": {"method": "elicitation/create", "params": {"message": message, "requestedSchema": schema}},
+                "roots": {"method": "roots/list"},
+                "sample": {"method": "sampling/createMessage", "params": {
+                    "messages": [{"role": "user", "content": {"type": "text", "text": "Supply a reviewed reply"}}],
+                    "maxTokens": 16}}}
+            return result
+        result = {"resultType": "complete", "ttlMs": 0, "cacheScope": "private"}
+        if self.method == "tools/call":
+            result.update(content=[{"type": "text", "text": "review completed"}], isError=False)
+        elif self.method == "resources/read":
+            result["contents"] = [{"uri": "test://review", "mimeType": "text/plain", "text": "review completed"}]
+        else:
+            result["messages"] = [{"role": "assistant", "content": {"type": "text", "text": "review completed"}}]
+        return result
+
+def envelope(request, result):
+    return {"jsonrpc": "2.0", "id": request["id"], "result": result}
+
+def requests(log, method):
+    if not pathlib.Path(log).exists():
+        return []
+    return [json.loads(line) for line in pathlib.Path(log).read_text().splitlines()
+            if json.loads(line)["request"]["method"] == method]
+
+def no_live_child(pid):
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        stat = pathlib.Path("/proc") / str(pid) / "stat"
+        if stat.exists() and stat.read_text(errors="replace").rsplit(")", 1)[1].split()[0] == "Z":
+            return
+        time.sleep(0.01)
+    raise AssertionError("owned stdio peer still alive after CLI cleanup: " + str(pid))
+
+def no_live_group(pgid):
+    assert pgid > 1 and pgid != os.getpgrp(), "fixture group is not owned by the CLI"
+    for _ in range(100):
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        if pathlib.Path("/proc").is_dir():
+            live = False
+            for entry in pathlib.Path("/proc").iterdir():
+                if not entry.name.isdecimal():
+                    continue
+                try:
+                    fields = (entry / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()
+                    live |= int(fields[2]) == pgid and fields[0] != "Z"
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    pass
+            if not live:
+                return
+        time.sleep(0.01)
+    raise AssertionError("owned stdio process group still alive after CLI cleanup: " + str(pgid))
+
+def run(binary, directory, transport, method, mode):
+    directory = pathlib.Path(directory)
+    log = directory / "peer.jsonl"
+    peer = Peer(mode, method, log)
+    httpd = None
+    if transport == "http":
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                result = peer.respond(request)
+                body = b"" if result is None else json.dumps(envelope(request, result)).encode()
+                self.send_response(202 if result is None else 200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                self.close_connection = True
+            def log_message(self, *args):
+                pass
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        endpoint = ["--http-url", "http://127.0.0.1:" + str(httpd.server_port) + "/mcp"]
+    else:
+        endpoint = ["--server", sys.executable]
+        for argument in [str(pathlib.Path(__file__).resolve()), "peer", mode, method, str(log)]:
+            endpoint += ["--server-arg=" + argument]
+    command = {"tools/call": ["call", "review", "--arguments", '{"message":"unchanged"}'],
+               "resources/read": ["read", "test://review"],
+               "prompts/get": ["prompt", "review", "--arguments", '{"name":"Ada"}']}[method]
+    command = [binary] + command + endpoint + ["--protocol-policy", "modern-only", "--interactive-input",
+        "--input-capability", "roots", "--input-capability", "elicitation-form", "--input-capability", "sampling",
+        "--timeout", "2" if mode in ("timeout", "deadline") else "8", "--json"]
+    if mode == "url_capability":
+        command += ["--input-capability", "elicitation-url"]
+    child = None
+    master = slave = None
+    started = time.monotonic()
+    terminal = bytearray()
+    prompts = 0
+    try:
+        if mode in ("no_terminal", "url_capability"):
+            completed = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, start_new_session=True, timeout=6)
+            assert completed.returncode != 0
+            assert not log.exists() or not log.read_text(), "admission refusal contacted the peer"
+            output = json.loads(completed.stdout)
+            assert output["success"] is False
+            expected = "transaction URL policy" if mode == "url_capability" else "controlling terminal"
+            assert expected in output["error"]["message"], output
+            return
+        master, slave = pty.openpty()
+        settings = termios.tcgetattr(slave)
+        settings[3] |= termios.ICANON | termios.ECHO | termios.ISIG
+        termios.tcsetattr(slave, termios.TCSANOW, settings)
+        launcher = "background" if mode == "background" else "terminal"
+        command = [sys.executable, str(pathlib.Path(__file__).resolve()), launcher] + command
+        child = subprocess.Popen(command, stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 start_new_session=True, close_fds=True)
+        os.close(slave)
+        slave = None
+        os.set_blocking(master, False)
+        deadline = time.monotonic() + 12
+        while child.poll() is None:
+            assert time.monotonic() < deadline, "CLI exceeded harness deadline"
+            readable, _, _ = select.select([master], [], [], 0.05)
+            if readable:
+                try:
+                    chunk = os.read(master, 8192)
+                except OSError as error:
+                    if error.errno == errno.EIO:
+                        chunk = b""
+                    else:
+                        raise
+                terminal.extend(chunk)
+                assert len(terminal) <= 512 * 1024
+            while terminal.count(PROMPT) > prompts:
+                prompts += 1
+                if mode == "cancel":
+                    os.write(master, b"/cancel\n")
+                elif mode == "signal":
+                    child.send_signal(signal.SIGINT)
+                elif mode == "timeout":
+                    pass
+                elif mode == "deadline":
+                    if prompts == 1:
+                        time.sleep(1.2)
+                        os.write(master, json.dumps(answer()).encode() + b"\n")
+                    elif prompts == 2:
+                        # This answer is after the original 2s deadline but
+                        # before a wrongly renewed 2s continuation budget.
+                        time.sleep(0.9)
+                        if child.poll() is None:
+                            try:
+                                os.write(master, json.dumps(answer()).encode() + b"\n")
+                            except OSError as error:
+                                if error.errno != errno.EIO:
+                                    raise
+                elif mode == "queued":
+                    if prompts == 1:
+                        # Queue a whole answer for the next reused-key batch,
+                        # without a newline: nonblocking reads cannot drain it.
+                        draft = json.dumps(answer()).encode()
+                        os.write(master, draft + b"\n" + draft)
+                    elif prompts == 2:
+                        assert len(requests(log, method)) == 2
+                        os.write(master, b"\n")
+                    else:
+                        assert len(requests(log, method)) == 2, "unreviewed partial line became a continuation"
+                        os.write(master, b"/cancel\n")
+                elif mode == "correct" and prompts <= 4:
+                    assert len(requests(log, method)) == 1, "invalid draft was submitted"
+                    if prompts == 1:
+                        draft = b'{"roots":{"roots":[]}}'
+                    elif prompts == 2:
+                        draft = b'{"roots":{"roots":[]},"roots":{"roots":[]}}'
+                    else:
+                        invalid = answer()
+                        invalid["form"]["content"] = {"label": "x"} if prompts == 3 else {"label": "ok", "extra": "private"}
+                        draft = json.dumps(invalid).encode()
+                    os.write(master, draft + b"\n")
+                else:
+                    os.write(master, json.dumps(answer("decline" if mode == "decline" else "accept")).encode() + b"\n")
+        stdout, stderr = child.communicate(timeout=2)
+        elapsed = time.monotonic() - started
+        (directory / "terminal.txt").write_bytes(terminal)
+        (directory / "stdout.txt").write_bytes(stdout)
+        (directory / "stderr.txt").write_bytes(stderr)
+        errors = log.with_suffix(".errors")
+        if errors.exists():
+            raise AssertionError("independent peer rejected wire/state: " + errors.read_text())
+        assert STATE.encode() not in terminal + stdout + stderr
+        assert b"opaque-state-canary" not in terminal + stdout + stderr
+        assert b"requestState" not in terminal + stdout + stderr
+        assert b"\xe2\x80\xae" not in terminal, "peer bidi control reached terminal"
+        assert b"https://untrusted.example/" not in terminal, "peer URL was linkified"
+        if mode == "background":
+            assert child.returncode != 0
+            assert not log.exists() or not log.read_text(), "background admission contacted the peer"
+            output = json.loads(stdout)
+            assert "foreground terminal process group" in output["error"]["message"], output
+            return
+        observed = requests(log, method)
+        assert observed, "the selected operation never reached its peer"
+        if mode in ("happy", "correct", "decline", "state_only"):
+            assert child.returncode == 0, (stdout, stderr, terminal)
+            assert len(observed) == (3 if mode == "state_only" else 2)
+            assert json.loads(stdout)["resultType"] == "complete"
+            assert prompts == (5 if mode == "correct" else 1)
+        else:
+            assert child.returncode != 0, (stdout, stderr)
+            assert len(observed) == (2 if mode in ("queued", "deadline") else 1)
+            output = json.loads(stdout)
+            assert output["success"] is False
+            if mode in ("cancel", "signal", "queued"):
+                assert output["error"]["code"] == -32004, output
+            if mode in ("timeout", "deadline"):
+                assert elapsed < 4, "interactive continuation reset the original deadline"
+            if mode in ("oversized", "secret_form"):
+                assert prompts == 0, "unreviewable input was offered for approval"
+            if mode == "queued":
+                assert prompts == 3, "partial stale input was not rejected after flush"
+        if transport == "stdio":
+            for pid in {entry["pid"] for entry in observed}:
+                no_live_child(pid)
+            for pgid in {entry["pgid"] for entry in observed}:
+                no_live_group(pgid)
+    finally:
+        if child is not None and child.poll() is None:
+            child.kill()
+            child.communicate(timeout=2)
+        if transport == "stdio":
+            for pgid in {entry["pgid"] for entry in requests(log, method)}:
+                if pgid > 1 and pgid != os.getpgrp():
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        for descriptor in (master, slave):
+            if descriptor is not None:
+                os.close(descriptor)
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+
+if sys.argv[1] == "terminal":
+    # Claim the controlling terminal after exec, avoiding Python preexec_fn
+    # in the multithreaded parent that runs the independent HTTP peer.
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    os.execv(sys.argv[2], sys.argv[2:])
+elif sys.argv[1] == "background":
+    # This launcher owns the terminal foreground group. The actual CLI is a
+    # distinct background group and must refuse before spawning/contacting.
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    completed = subprocess.run(sys.argv[2:], process_group=0, timeout=4)
+    sys.exit(completed.returncode if completed.returncode >= 0 else 1)
+elif sys.argv[1] == "peer":
+    mode, method, log = sys.argv[2:]
+    peer = Peer(mode, method, log)
+    for line in sys.stdin:
+        request = json.loads(line)
+        result = peer.respond(request)
+        if result is not None:
+            print(json.dumps(envelope(request, result)), flush=True)
+else:
+    run(*sys.argv[2:])
+"#;
+
+fn directory() -> PathBuf {
+    let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after Unix epoch")
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "fastmcp-interactive-input-{}-{timestamp}-{sequence}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&path).expect("create isolated terminal test directory");
+    path
+}
+
+fn run(transport: &str, method: &str, mode: &str) {
+    let directory = directory();
+    let script = directory.join("interactive_peer.py");
+    std::fs::write(&script, HARNESS).expect("write independent terminal and wire peer");
+    let output = Command::new("python3")
+        .arg(&script)
+        .arg("run")
+        .arg(env!("CARGO_BIN_EXE_fastmcp"))
+        .arg(&directory)
+        .args([transport, method, mode])
+        .output()
+        .expect("run independent PTY harness");
+    assert!(
+        output.status.success(),
+        "{transport} {method} {mode}; retained fixtures: {}\nstdout: {}\nstderr: {}",
+        directory.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn interactive_cli_completes_tools_resources_and_prompts_on_the_original_connection() {
+    for transport in ["stdio", "http"] {
+        for method in ["tools/call", "resources/read", "prompts/get"] {
+            run(transport, method, "happy");
+        }
+    }
+}
+
+#[test]
+fn interactive_cli_corrections_declines_and_state_only_rounds_preserve_the_exchange() {
+    for transport in ["stdio", "http"] {
+        for mode in ["correct", "decline", "state_only"] {
+            run(transport, "tools/call", mode);
+        }
+    }
+}
+
+#[test]
+fn interactive_cli_cancellation_and_deadlines_never_submit_unapproved_continuations() {
+    for transport in ["stdio", "http"] {
+        for mode in ["cancel", "signal", "timeout", "deadline"] {
+            run(transport, "tools/call", mode);
+        }
+    }
+}
+
+#[test]
+fn interactive_cli_flushes_partial_canonical_input_before_a_reused_key_round() {
+    for transport in ["stdio", "http"] {
+        run(transport, "tools/call", "queued");
+    }
+}
+
+#[test]
+fn interactive_cli_refuses_headless_and_url_capability_before_contact() {
+    for transport in ["stdio", "http"] {
+        for mode in ["no_terminal", "background", "url_capability"] {
+            run(transport, "tools/call", mode);
+        }
+    }
+}
+
+#[test]
+fn interactive_cli_never_offers_secret_or_truncated_forms_for_approval() {
+    for transport in ["stdio", "http"] {
+        for mode in ["secret_form", "oversized"] {
+            run(transport, "tools/call", mode);
+        }
+    }
+}

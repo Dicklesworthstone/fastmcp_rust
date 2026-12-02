@@ -7,6 +7,11 @@
 #![cfg(all(feature = "proxy", feature = "native-tls-roots"))]
 #![recursion_limit = "256"]
 
+#[path = "http_continuation_recovery/machine_provider.rs"]
+mod machine_provider;
+#[cfg(feature = "extension-authoring")]
+#[path = "http_continuation_recovery/managed_extensions.rs"]
+mod managed_extensions;
 #[path = "http_continuation_recovery/managed_provider.rs"]
 mod managed_provider;
 #[path = "http_continuation_recovery/provider_headers.rs"]
@@ -246,6 +251,14 @@ enum Delivery {
 }
 impl Peer {
     async fn new(cx: &Cx, journal_enabled: bool) -> Self {
+        Self::new_with_builder(cx, journal_enabled, |builder| builder).await
+    }
+
+    async fn new_with_builder(
+        cx: &Cx,
+        journal_enabled: bool,
+        configure: impl FnOnce(fastmcp_server::ServerBuilder) -> fastmcp_server::ServerBuilder,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("https://{}", listener.local_addr().unwrap());
         let resource = format!("{origin}/mcp");
@@ -271,11 +284,11 @@ impl Peer {
             )
             .unwrap(),
         );
-        let mut builder = Server::new("native-recovery", "1")
+        let mut builder = configure(Server::new("native-recovery", "1")
             .protocol_policy(ProtocolPolicy::ModernOnly)
             .unwrap()
             .auth_provider(provider)
-            .tool(probe.clone());
+            .tool(probe.clone()));
         if journal_enabled {
             builder = builder.middleware(journal.clone());
         }
@@ -368,7 +381,14 @@ impl Peer {
             );
         }
         assert!(!headers.contains_key("transfer-encoding"));
-        let size: usize = headers["content-length"].parse().unwrap();
+        let size: usize = match headers.get("content-length") {
+            Some(length) => length.parse().unwrap(),
+            None if start.starts_with("GET ") => 0,
+            None => panic!("fixture POST requires explicit content length"),
+        };
+        if start.starts_with("GET ") {
+            assert_eq!(size, 0, "metadata GET must not carry a body");
+        }
         assert!(end + size <= 65536);
         while bytes.len() < end + size {
             let count = socket.read(&mut chunk).await.unwrap();
@@ -618,6 +638,9 @@ enum Case {
     Abandon,
     Endpoint,
     Provider(managed_provider::Case),
+    MachineProvider(machine_provider::Case),
+    #[cfg(feature = "extension-authoring")]
+    ManagedExtensions(managed_extensions::Case),
     ProviderUpdates(provider_updates::Case),
     SchemaBound(schema_bound::Case),
     SchemaDriver(schema_driver::Case),
@@ -698,6 +721,15 @@ fn run(case: Case) {
         });
 }
 async fn scenario(cx: Cx, case: Case) {
+    #[cfg(feature = "extension-authoring")]
+    if let Case::ManagedExtensions(selected) = case {
+        Box::pin(managed_extensions::scenario(cx, selected)).await;
+        return;
+    }
+    if let Case::MachineProvider(selected) = case {
+        Box::pin(machine_provider::scenario(cx, selected)).await;
+        return;
+    }
     if let Case::ProviderUpdates(selected) = case {
         Box::pin(provider_updates::scenario(cx, selected)).await;
         return;
