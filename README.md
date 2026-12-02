@@ -1347,6 +1347,33 @@ preserves the original downstream context's deadline, cancellation, and token.
 An already-owned terminal response survives cancellation raised by its final
 progress callback.
 
+With `proxy` enabled, an already discovered native Memory client can become
+an in-process proxy upstream on the caller's runtime:
+
+```rust
+use fastmcp_rust::{Cx, McpResult, MemoryClient, ProxyClient, modern};
+
+async fn memory_gateway(cx: &Cx, upstream: MemoryClient) -> McpResult<modern::Server> {
+    let proxy = ProxyClient::from_memory(upstream, 1)?;
+    let catalog = proxy.catalog_typed_with_cx(cx).await?;
+    Ok(modern::server_builder("gateway", "1.0")
+        .as_proxy_typed("local", proxy, catalog)?
+        .build())
+}
+```
+
+`ProxyClient::from_async_stdio` accepts the native asynchronous stdio client
+through the same adapter. Keep its peer driven by the caller's runtime and use
+the asynchronous proxy APIs. These constructors retain the admitted modern
+discovery and reject closed clients or clients with outstanding requests,
+subscriptions, retained execution handles, or cancellation cleanup. The route
+forwards tools, resources, resource templates, prompts, and completion,
+including exact results, `input_required` continuations, progress, and requested
+logs. Requests share one cancellation-aware receive owner; cancellation flushes
+the request's control within a bounded cleanup interval, and abandoning an
+active proxy future retires the connection. This adapter currently provides
+the modern core; Tasks, extension methods, and subscriptions are not relayed.
+
 With `proxy` and `websocket-experimental` enabled, an idle modern WebSocket
 client can also become a proxy upstream:
 

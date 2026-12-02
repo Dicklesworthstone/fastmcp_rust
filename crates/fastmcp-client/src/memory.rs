@@ -685,6 +685,90 @@ impl MemoryClient {
             .expect("public memory clients completed discovery")
     }
 
+    /// The immutable client identity and capabilities selected at discovery.
+    #[must_use]
+    pub const fn session(&self) -> &ClientSession {
+        &self.session
+    }
+
+    /// Whether this owner has closed or its executor has failed terminally.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed || self.executor.terminal_error().is_some()
+    }
+
+    /// Whether a request, subscription, or deferred control still owns this
+    /// connection. Finish and release those handles before transferring sole
+    /// driving ownership to another host. A busy snapshot is conservatively
+    /// treated as occupied.
+    #[must_use]
+    pub fn has_pending_protocol_work(&self) -> bool {
+        if Arc::strong_count(&self.owner) != 1 {
+            return true;
+        }
+        fastmcp_core::OperatorSnapshot::capture(&self.executor).map_or(true, |snapshot| {
+            snapshot.requests().in_use() != 0 || snapshot.correlations().retained_terminals != 0
+        })
+    }
+
+    /// Whether this endpoint uses caller-supplied native asynchronous stdio.
+    #[must_use]
+    pub fn is_native_stdio(&self) -> bool {
+        self.sender.is_stdio()
+    }
+
+    /// Executes a core gateway request with an admitted downstream identity.
+    ///
+    /// Only the supplied sampling, elicitation and roots declarations replace
+    /// the configured capabilities. All extension advertisements are removed:
+    /// this core-only operation cannot activate Tasks or another extension.
+    /// Protocol metadata and the configured outbound trace policy remain local;
+    /// the connection's identity and capability configuration never changes.
+    ///
+    /// The host must obtain the identity and reverse declarations from its
+    /// admitted request context. They are protocol metadata, not upstream
+    /// authentication or permission to use locally configured reverse handlers.
+    pub async fn execute_core_for_proxy(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        method: &str,
+        parameters: Value,
+        implementation: &fastmcp_protocol::common_types::Implementation,
+        capabilities: &ClientCapabilities,
+    ) -> McpResult<MemoryRequestExecution> {
+        self.ensure_open()?;
+        checkpoint(cx, cancellation)?;
+        let mut parameters = self.parameters_with_tasks(parameters, false)?;
+        let mut forwarded = self.session.client_capabilities().clone();
+        forwarded.sampling = capabilities.sampling.clone();
+        forwarded.elicitation = capabilities.elicitation.clone();
+        forwarded.roots = capabilities.roots.clone();
+        forwarded.extensions = None;
+        let metadata = parameters
+            .get_mut("_meta")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| McpError::invalid_params("Memory proxy metadata must be an object"))?;
+        metadata.insert(
+            fastmcp_protocol::FINAL_CLIENT_INFO_META_KEY.to_owned(),
+            serde_json::to_value(implementation).map_err(McpError::from)?,
+        );
+        metadata.insert(
+            fastmcp_protocol::FINAL_CLIENT_CAPABILITIES_META_KEY.to_owned(),
+            serde_json::to_value(forwarded).map_err(McpError::from)?,
+        );
+        self.execute_prepared_core(
+            cx,
+            cancellation,
+            method,
+            parameters,
+            self.timeout_policy,
+            false,
+            None,
+        )
+        .await
+    }
+
     /// Starts one ordinary typed core operation. The returned handle owns an
     /// actual committed request. A native send reserves bounded correlation
     /// before writing and arms its response clocks only after a complete flush.
@@ -762,6 +846,35 @@ impl MemoryClient {
             }
         };
         let parameters = self.parameters_with_tasks(parameters, allow_tasks || discovery_tasks)?;
+        self.execute_prepared_core(
+            cx,
+            cancellation,
+            method,
+            parameters,
+            timeout_policy,
+            allow_tasks,
+            publication,
+        )
+        .await
+    }
+
+    async fn execute_prepared_core(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        method: &str,
+        parameters: Value,
+        timeout_policy: RequestTimeoutPolicy,
+        allow_tasks: bool,
+        publication: Option<&io::PublicationObservation>,
+    ) -> McpResult<MemoryRequestExecution> {
+        self.ensure_open()?;
+        checkpoint(cx, cancellation)?;
+        if method == "subscriptions/listen" {
+            return Err(McpError::invalid_params(
+                "Ordinary memory execution cannot open a subscription",
+            ));
+        }
         let request = CoreRequest::decode(ProtocolEra::Modern2026, method, Some(&parameters))
             .map_err(|_| McpError::invalid_params("Invalid modern memory core request"))?;
         let next_id = self
@@ -1073,6 +1186,36 @@ impl MemoryClient {
         cancellation: &McpRequestCancellation,
         execution: &mut MemoryRequestExecution,
     ) -> McpResult<Option<MemoryRequestEvent>> {
+        self.next_event_observed(cx, cancellation, execution, None)
+            .await
+    }
+
+    /// Drives one execution while observing admitted connection notifications.
+    ///
+    /// The observer consumes identifier-free logs and unmatched notifications
+    /// that otherwise remain in [`Self::take_server_notifications`]. These do
+    /// not acquire a request owner or extend response deadlines. Hosts must
+    /// establish exclusive connection custody before associating logs with a
+    /// request; concurrent executions should use [`Self::next_event`] instead.
+    /// Matching progress still arrives as [`MemoryRequestEvent::Notification`].
+    pub async fn next_event_with_server_notifications(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        execution: &mut MemoryRequestExecution,
+        on_notification: &mut (dyn FnMut(JsonRpcRequest) + Send),
+    ) -> McpResult<Option<MemoryRequestEvent>> {
+        self.next_event_observed(cx, cancellation, execution, Some(on_notification))
+            .await
+    }
+
+    async fn next_event_observed(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        execution: &mut MemoryRequestExecution,
+        mut on_notification: Option<&mut (dyn FnMut(JsonRpcRequest) + Send)>,
+    ) -> McpResult<Option<MemoryRequestEvent>> {
         self.ensure_owner(execution)?;
         if execution.finished {
             return Ok(None);
@@ -1094,6 +1237,11 @@ impl MemoryClient {
                 // Consume the selected terminal receipt exactly once.
                 let _ = self.executor.try_take_response(&mut execution.inner);
                 return Err(error);
+            }
+            if let Some(observer) = on_notification.as_mut() {
+                for notification in self.take_server_notifications() {
+                    observer(notification);
+                }
             }
             if let Some(notification) = execution.notifications.pop_front() {
                 return Ok(Some(MemoryRequestEvent::Notification(notification)));
@@ -1363,6 +1511,31 @@ impl MemoryClient {
     /// another request's callback or extend any response deadline.
     pub fn take_server_notifications(&mut self) -> Vec<JsonRpcRequest> {
         self.executor.take_notifications()
+    }
+
+    /// Flushes deferred cancellation controls on the caller's runtime.
+    ///
+    /// Use this after retiring an execution when cancellation must reach the
+    /// peer before another operation starts. Cleanup has a 250ms ceiling and
+    /// retains the supplied context's cancellation and deadline authority. If
+    /// delivery fails, both transport halves close so an ambiguous connection
+    /// cannot be reused. No background cleanup or replacement context is made.
+    pub async fn flush_deferred_controls(&mut self, cx: &Cx) -> McpResult<()> {
+        if let Err(error) = self.ensure_open() {
+            let _ = self.close(cx);
+            return Err(error);
+        }
+        let result = self
+            .flush_controls(
+                cx,
+                &McpRequestCancellation::new(),
+                Instant::now() + Duration::from_millis(250),
+            )
+            .await;
+        if result.is_err() {
+            let _ = self.close(cx);
+        }
+        result
     }
 
     /// Takes bounded local cancellation indications; these are not wire logs.

@@ -3,6 +3,10 @@
 //! This module provides lightweight proxy handlers that forward tool/resource/prompt
 //! calls to another MCP server via a backend client.
 
+mod memory;
+use memory::PreparedProxyMemoryRequest;
+pub use memory::ProxyMemoryClient;
+
 #[cfg(feature = "websocket")]
 mod websocket;
 #[cfg(feature = "websocket")]
@@ -1549,6 +1553,14 @@ pub trait ProxyBackend: Send {
     /// methods remain usable independently; async client entry points never
     /// invoke them as a fallback.
     fn prepare_async_request(&mut self) -> McpResult<Option<Box<dyn ProxyAsyncRequest>>> {
+        Ok(None)
+    }
+
+    /// Reserves a native memory/async-stdio request whose cancellation cleanup
+    /// retains the sole receive owner. Only the native backend can construct
+    /// this sealed request owner.
+    #[doc(hidden)]
+    fn prepare_native_memory_request(&mut self) -> McpResult<Option<PreparedProxyMemoryRequest>> {
         Ok(None)
     }
 
@@ -5067,7 +5079,10 @@ impl ProxyCatalogRoute {
             ProxyUpstreamAdapter::ModernWebSocket => true,
             #[cfg(feature = "websocket")]
             ProxyUpstreamAdapter::LegacyWebSocket => false,
-            ProxyUpstreamAdapter::LegacyStdio | ProxyUpstreamAdapter::LegacyHttpSse => false,
+            ProxyUpstreamAdapter::LegacyStdio
+            | ProxyUpstreamAdapter::LegacyHttpSse
+            | ProxyUpstreamAdapter::ModernMemory
+            | ProxyUpstreamAdapter::ModernAsyncStdio => false,
         };
         if self.client.upstream_binding() == Some(self.binding)
             && self.binding.era() == ProtocolEra::Modern2026
@@ -8324,9 +8339,12 @@ fn relayed_task_filter(
 
 /// Immutable adapter selected for one independently configured upstream leg.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProxyUpstreamAdapter {
-    /// MCP 2026-07-28 over the upstream stdio adapter.
+pub enum ProxyUpstreamAdapter {    /// MCP 2026-07-28 over the upstream stdio adapter.
     ModernStdio,
+    /// MCP 2026-07-28 over an owned asynchronous memory endpoint.
+    ModernMemory,
+    /// MCP 2026-07-28 over caller-supplied native asynchronous stdio handles.
+    ModernAsyncStdio,
     /// Exact MCP 2024-11-05 over the upstream stdio adapter.
     LegacyStdio,
     /// MCP 2026-07-28 Streamable HTTP request/response transport.
@@ -8349,7 +8367,10 @@ fn proxy_adapter_supports_final_tasks(adapter: ProxyUpstreamAdapter) -> bool {
         ProxyUpstreamAdapter::ModernWebSocket => true,
         #[cfg(feature = "websocket")]
         ProxyUpstreamAdapter::LegacyWebSocket => false,
-        ProxyUpstreamAdapter::LegacyStdio | ProxyUpstreamAdapter::LegacyHttpSse => false,
+        ProxyUpstreamAdapter::LegacyStdio
+        | ProxyUpstreamAdapter::LegacyHttpSse
+        | ProxyUpstreamAdapter::ModernMemory
+        | ProxyUpstreamAdapter::ModernAsyncStdio => false,
     }
 }
 
@@ -12221,6 +12242,52 @@ impl ProxyClient {
         Self::from_backend_with_upstream_binding(client, binding, &upstream_protocol_version)
     }
 
+    /// Uses an already discovered, idle native memory client as an upstream.
+    ///
+    /// Catalogs, tool calls, resource reads, prompts and completion run on the
+    /// supplied request context through the asynchronous proxy APIs. Final
+    /// results, MRTR continuations, progress and requested logs retain their
+    /// typed protocol representation. Clones serialize access to the same
+    /// connection; no worker, reader task or runtime is created.
+    ///
+    /// This adapter is core-only: it does not relay Tasks, extensions or
+    /// subscriptions. Closed clients and clients with an outstanding request,
+    /// subscription, retained handle or cancellation cleanup are rejected.
+    /// The immutable binding records the actual native transport, including
+    /// an [`fastmcp_client::AsyncStdioClient`] supplied through its type alias.
+    pub fn from_memory(
+        client: fastmcp_client::MemoryClient,
+        configuration_generation: u64,
+    ) -> McpResult<Self> {
+        let binding = ProxyUpstreamBinding {
+            era: ProtocolEra::Modern2026,
+            adapter: if client.is_native_stdio() {
+                ProxyUpstreamAdapter::ModernAsyncStdio
+            } else {
+                ProxyUpstreamAdapter::ModernMemory
+            },
+            policy: ProtocolPolicy::ModernOnly,
+            configuration_generation,
+        };
+        Self::from_backend_with_upstream_binding(
+            ProxyMemoryClient::new(client)?,
+            binding,
+            ProtocolEra::Modern2026.version().as_str(),
+        )
+    }
+
+    /// Uses caller-owned asynchronous stdio handles after modern discovery.
+    ///
+    /// This is the native-I/O spelling of [`Self::from_memory`]. The client
+    /// supplies its actual transport identity; this function never spawns a
+    /// process, performs discovery again, or adapts blocking I/O.
+    pub fn from_async_stdio(
+        client: fastmcp_client::AsyncStdioClient,
+        configuration_generation: u64,
+    ) -> McpResult<Self> {
+        Self::from_memory(client, configuration_generation)
+    }
+
     /// Uses an already-negotiated WebSocket as one independent upstream.
     ///
     /// The selected era and policy come from the actual client handshake. This
@@ -14734,6 +14801,9 @@ impl ProxyClient {
                     "Proxy async backend era contradicts the selected route",
                 ));
             }
+            if let Some(request) = backend.prepare_native_memory_request()? {
+                return Ok(Some((era, request.into_execution(), true)));
+            }
             #[cfg(feature = "websocket")]
             if let Some(request) = backend.prepare_native_websocket_request()? {
                 return Ok(Some((era, request.into_execution(), true)));
@@ -14826,7 +14896,7 @@ impl ProxyClient {
             })
             .await
         };
-        // A native WebSocket owns the committed request ID and must finish its
+        // A native connection owns the committed request ID and must finish its
         // bounded cancellation control before releasing the sole reader. The
         // sealed preparation hook cannot be supplied by arbitrary backends.
         // Custom executors retain cancellation-first polling at this boundary.
