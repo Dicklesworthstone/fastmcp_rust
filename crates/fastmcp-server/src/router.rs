@@ -6965,6 +6965,8 @@ pub struct MountResult {
     pub resource_templates: usize,
     /// Number of prompts mounted.
     pub prompts: usize,
+    /// Number of completion providers mounted, including fallback providers.
+    pub completions: usize,
     /// Any warnings generated during mounting (e.g., name conflicts).
     pub warnings: Vec<String>,
     /// Errors that caused the mount operation to be rejected.
@@ -6977,7 +6979,11 @@ impl MountResult {
     /// Returns true if any components were mounted.
     #[must_use]
     pub fn has_components(&self) -> bool {
-        self.tools > 0 || self.resources > 0 || self.resource_templates > 0 || self.prompts > 0
+        self.tools > 0
+            || self.resources > 0
+            || self.resource_templates > 0
+            || self.prompts > 0
+            || self.completions > 0
     }
 
     /// Returns true if mounting was not rejected.
@@ -6991,6 +6997,7 @@ impl MountResult {
         self.resources += other.resources;
         self.resource_templates += other.resource_templates;
         self.prompts += other.prompts;
+        self.completions += other.completions;
         self.warnings.extend(other.warnings);
         self.errors.extend(other.errors);
     }
@@ -7445,8 +7452,9 @@ impl Router {
         preexisting_prompts: &HashSet<String>,
         preexisting_templates: &HashSet<String>,
         behavior: crate::DuplicateBehavior,
-    ) {
+    ) -> usize {
         let replace = behavior == crate::DuplicateBehavior::Replace;
+        let mut mounted_count = 0;
         for (name, handler) in legacy_prompt_completion_handlers {
             let mounted = Self::apply_prefix(&name, prompt_prefix);
             if !self.prompts.contains_key(&mounted) {
@@ -7459,6 +7467,7 @@ impl Router {
                 mounted.clone(),
                 Self::remap_mounted_completion_handler(handler, name, mounted, true),
             );
+            mounted_count += 1;
         }
         for (name, handler) in final_prompt_completion_handlers {
             let mounted = Self::apply_prefix(&name, prompt_prefix);
@@ -7472,6 +7481,7 @@ impl Router {
                 mounted.clone(),
                 Self::remap_mounted_completion_handler(handler, name, mounted, true),
             );
+            mounted_count += 1;
         }
         for (uri, handler) in legacy_resource_template_completion_handlers {
             let mounted = Self::apply_prefix(&uri, template_prefix);
@@ -7485,6 +7495,7 @@ impl Router {
                 mounted.clone(),
                 Self::remap_mounted_completion_handler(handler, uri, mounted, false),
             );
+            mounted_count += 1;
         }
         for (uri, handler) in final_resource_template_completion_handlers {
             let mounted = Self::apply_prefix(&uri, template_prefix);
@@ -7498,6 +7509,7 @@ impl Router {
                 mounted.clone(),
                 Self::remap_mounted_completion_handler(handler, uri, mounted, false),
             );
+            mounted_count += 1;
         }
         if let Some(handler) = completion_handler {
             if self.completion_handler.is_none() || replace {
@@ -7507,10 +7519,12 @@ impl Router {
                     template_prefix,
                 ));
                 self.default_final_completion_enabled = default_final_completion_enabled;
+                mounted_count += 1;
             }
         } else if self.completion_handler.is_none() {
             self.default_final_completion_enabled |= default_final_completion_enabled;
         }
+        mounted_count
     }
 
     /// Mounts all handlers from another router with an optional prefix.
@@ -7615,7 +7629,7 @@ impl Router {
             prefix,
             behavior,
         ));
-        self.mount_completion_providers_from(
+        result.completions += self.mount_completion_providers_from(
             prefix,
             prefix,
             legacy_prompt_completion_handlers,
@@ -7721,7 +7735,7 @@ impl Router {
             prefix,
             behavior,
         ));
-        self.mount_completion_providers_from(
+        result.completions += self.mount_completion_providers_from(
             prefix,
             None,
             legacy_prompt_completion_handlers,
@@ -7904,7 +7918,7 @@ impl Router {
             behavior,
         );
         result.merge(template_result);
-        self.mount_completion_providers_from(
+        result.completions += self.mount_completion_providers_from(
             None,
             prefix,
             HashMap::new(),
@@ -8336,7 +8350,7 @@ impl Router {
             prefix,
             behavior,
         ));
-        self.mount_completion_providers_from(
+        result.completions += self.mount_completion_providers_from(
             prefix,
             None,
             legacy_prompt_completion_handlers,
@@ -29635,6 +29649,7 @@ mod router_tests {
             resources: 0,
             resource_templates: 0,
             prompts: 0,
+            completions: 0,
             warnings: vec!["something".to_string()],
             errors: vec![],
         };

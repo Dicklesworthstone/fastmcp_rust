@@ -97,6 +97,56 @@ fn assert_discovery(message: JsonRpcMessage) {
 }
 
 #[test]
+fn mounted_sync_startup_refusal_rolls_back_once_and_contains_cleanup_panics() {
+    for startup_panics in [false, true] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let stage = |name: &'static str, failing: bool| {
+            let start = Arc::clone(&events);
+            let stop = Arc::clone(&events);
+            LifespanHooks {
+                on_startup: Some(Box::new(move || {
+                    start.lock().unwrap().push(format!("start:{name}"));
+                    if failing {
+                        assert!(!startup_panics, "planted mounted startup panic");
+                        return Err(Box::new(std::io::Error::other("planted startup failure"))
+                            as Box<dyn std::error::Error + Send + Sync>);
+                    }
+                    Ok(())
+                })),
+                on_shutdown: Some(Box::new(move || {
+                    stop.lock().unwrap().push(format!("stop:{name}"));
+                    assert!(!failing, "planted mounted cleanup panic");
+                })),
+                ..LifespanHooks::default()
+            }
+        };
+        let mut hooks = compose_mounted_lifespans(
+            stage("parent", false),
+            vec![
+                stage("first", false),
+                stage("failing", true),
+                stage("untouched", false),
+            ],
+        );
+        assert!(hooks.on_startup_async.is_none());
+        assert!(hooks.on_shutdown_async.is_none());
+        assert!(hooks.on_startup.take().unwrap()().is_err());
+        let expected = [
+            "start:parent",
+            "start:first",
+            "start:failing",
+            "stop:failing",
+            "stop:first",
+            "stop:parent",
+        ];
+        assert_eq!(*events.lock().unwrap(), expected);
+        // Native entry points also attempt shutdown after synchronous refusal.
+        hooks.on_shutdown.take().unwrap()();
+        assert_eq!(*events.lock().unwrap(), expected);
+    }
+}
+
+#[test]
 fn async_lifespan_custodian_retirement_wakes_parked_startup() {
     use std::task::{Context, Wake, Waker};
 

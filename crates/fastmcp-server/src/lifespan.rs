@@ -20,7 +20,9 @@ use asupersync::{CancelReason, Cx};
 use fastmcp_core::runtime::{CallerContextFuture, with_caller_context};
 use fastmcp_core::{McpError, McpResult};
 
-use crate::{Server, catch_extension_unwind, extension_panic_error};
+use crate::{
+    LifespanHooks, Server, ShutdownHook, StartupHook, catch_extension_unwind, extension_panic_error,
+};
 
 /// An application lifecycle future, owned by the server's caller runtime.
 pub type AsyncLifespanFuture = Pin<Box<dyn Future<Output = McpResult<()>> + Send>>;
@@ -32,6 +34,165 @@ const WAITING: u8 = 0;
 const SHUTDOWN: u8 = 1;
 const ABANDONED: u8 = 2;
 const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct MountedShutdown {
+    synchronous: Option<ShutdownHook>,
+    asynchronous: Option<AsyncLifespanHook>,
+}
+
+type MountedShutdowns = Arc<Mutex<Vec<MountedShutdown>>>;
+
+fn has_hooks(hooks: &LifespanHooks) -> bool {
+    hooks.on_startup.is_some()
+        || hooks.on_shutdown.is_some()
+        || hooks.on_startup_async.is_some()
+        || hooks.on_shutdown_async.is_some()
+}
+
+fn retain_mounted_shutdown(shutdowns: &MountedShutdowns, hooks: &mut LifespanHooks) {
+    shutdowns
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(MountedShutdown {
+            synchronous: hooks.on_shutdown.take(),
+            asynchronous: hooks.on_shutdown_async.take(),
+        });
+}
+
+fn take_mounted_shutdowns(shutdowns: &MountedShutdowns) -> Vec<MountedShutdown> {
+    std::mem::take(
+        &mut *shutdowns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+fn mounted_sync_startup(hook: Option<StartupHook>) -> McpResult<()> {
+    let Some(hook) = hook else {
+        return Ok(());
+    };
+    match catch_extension_unwind(hook) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(lifecycle_error("mounted startup hook failed")),
+        Err(_) => Err(extension_panic_error("mounted_startup_hook")),
+    }
+}
+
+fn mounted_sync_shutdown(hook: Option<ShutdownHook>) -> McpResult<()> {
+    match hook {
+        Some(hook) => {
+            catch_extension_unwind(hook).map_err(|_| extension_panic_error("mounted_shutdown_hook"))
+        }
+        None => Ok(()),
+    }
+}
+
+fn rollback_sync_mounts(shutdowns: &MountedShutdowns) {
+    for hooks in take_mounted_shutdowns(shutdowns).into_iter().rev() {
+        // The synchronous composition never admits asynchronous callbacks.
+        // Continue retiring earlier units if one application's cleanup panics.
+        let _ = mounted_sync_shutdown(hooks.synchronous);
+    }
+}
+
+async fn mounted_async_hook(cx: &Cx, hook: Option<AsyncLifespanHook>) -> McpResult<()> {
+    let Some(hook) = hook else {
+        return Ok(());
+    };
+    let future = catch_extension_unwind(|| with_caller_context(cx, || hook(cx.clone())))
+        .map_err(|_| extension_panic_error("mounted_lifespan_factory"))?;
+    let mut future = Box::pin(CallerContextFuture::new(cx, future));
+    poll_fn(|task| {
+        catch_extension_unwind(|| future.as_mut().poll(task))
+            .unwrap_or_else(|_| Poll::Ready(Err(extension_panic_error("mounted_lifespan_poll"))))
+    })
+    .await
+}
+
+/// Joins only committed mounts after the parent finishes configuring its own
+/// hooks. Each nested child already owns its internal ordering. One shared
+/// ledger records entry before initialization, so partial failure, cancellation
+/// or a panic still leaves cleanup authority for exactly the entered units.
+pub(crate) fn compose_mounted_lifespans(
+    parent: LifespanHooks,
+    mut mounted: Vec<LifespanHooks>,
+) -> LifespanHooks {
+    mounted.retain(has_hooks);
+    if mounted.is_empty() {
+        return parent;
+    }
+    let mut stages = Vec::with_capacity(mounted.len() + 1);
+    if has_hooks(&parent) {
+        stages.push(parent);
+    }
+    stages.extend(mounted);
+    let asynchronous = stages
+        .iter()
+        .any(|hooks| hooks.on_startup_async.is_some() || hooks.on_shutdown_async.is_some());
+    let shutdowns = Arc::new(Mutex::new(Vec::new()));
+    let entered = Arc::clone(&shutdowns);
+    if asynchronous {
+        LifespanHooks {
+            on_startup_async: Some(Box::new(move |cx| {
+                Box::pin(async move {
+                    for mut hooks in stages {
+                        cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
+                        retain_mounted_shutdown(&entered, &mut hooks);
+                        mounted_async_hook(&cx, hooks.on_startup_async.take()).await?;
+                        cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
+                        mounted_sync_startup(hooks.on_startup.take())?;
+                        // Return to the custodian between units so its original
+                        // fixed deadline and cancellation cannot be reset by a
+                        // sequence of immediately ready application futures.
+                        asupersync::runtime::yield_now().await;
+                    }
+                    Ok(())
+                })
+            })),
+            on_shutdown_async: Some(Box::new(move |cx| {
+                Box::pin(async move {
+                    let mut first_error = None;
+                    for hooks in take_mounted_shutdowns(&shutdowns).into_iter().rev() {
+                        if let Err(error) = mounted_async_hook(&cx, hooks.asynchronous).await {
+                            first_error.get_or_insert(error);
+                        }
+                        if let Err(error) = mounted_sync_shutdown(hooks.synchronous) {
+                            first_error.get_or_insert(error);
+                        }
+                        asupersync::runtime::yield_now().await;
+                    }
+                    first_error.map_or(Ok(()), Err)
+                })
+            })),
+            ..LifespanHooks::default()
+        }
+    } else {
+        LifespanHooks {
+            on_startup: Some(Box::new(move || {
+                let outcome: McpResult<()> = (|| {
+                    for mut hooks in stages {
+                        if let Some(cx) = Cx::current() {
+                            cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
+                        }
+                        retain_mounted_shutdown(&entered, &mut hooks);
+                        mounted_sync_startup(hooks.on_startup.take())?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = outcome {
+                    // Blocking serve paths return immediately after startup
+                    // refusal. Roll back here; a native owner's later cleanup
+                    // observes the emptied ledger and cannot run hooks twice.
+                    rollback_sync_mounts(&entered);
+                    return Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                Ok(())
+            })),
+            on_shutdown: Some(Box::new(move || rollback_sync_mounts(&shutdowns))),
+            ..LifespanHooks::default()
+        }
+    }
+}
 
 #[derive(Default)]
 struct LifespanSignal {
@@ -331,6 +492,18 @@ fn lifecycle_error(detail: &'static str) -> McpError {
 }
 
 impl Server {
+    /// Consumes a fresh mounted server without discarding its lifecycle hooks.
+    /// Router admission still decides whether this bundle is retained.
+    pub(crate) fn into_mount_parts(self) -> (crate::Router, Option<LifespanHooks>) {
+        let hooks = self
+            .lifespan
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let router = Arc::into_inner(self.router)
+            .expect("the server is the sole strong owner of its router outside dispatch");
+        (router, hooks)
+    }
+
     /// Admits native lifecycle ownership before any application startup.
     pub(crate) async fn start_native_lifespan(
         &self,

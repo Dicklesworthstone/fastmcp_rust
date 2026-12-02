@@ -263,6 +263,8 @@ pub struct ServerBuilder {
     console_config: ConsoleConfig,
     /// Lifecycle hooks for startup/shutdown.
     lifespan: LifespanHooks,
+    /// Hooks owned by children whose components passed mount admission.
+    mounted_lifespans: Vec<LifespanHooks>,
     /// Optional authentication provider.
     auth_provider: Option<Arc<dyn AuthProvider>>,
     /// Registered middleware.
@@ -429,6 +431,7 @@ impl ServerBuilder {
             #[cfg(feature = "console")]
             console_config,
             lifespan: LifespanHooks::default(),
+            mounted_lifespans: Vec::new(),
             auth_provider: None,
             middleware: Vec::new(),
             #[cfg(all(test, feature = "tasks"))]
@@ -1264,6 +1267,15 @@ impl ServerBuilder {
             name: prefix.unwrap_or_default().to_owned(),
             reason,
         });
+    }
+
+    fn retain_mounted_lifespan(&mut self, hooks: Option<LifespanHooks>, result: &crate::MountResult) {
+        if result.is_success()
+            && result.has_components()
+            && let Some(hooks) = hooks
+        {
+            self.mounted_lifespans.push(hooks);
+        }
     }
 
     /// Registers an intentionally exact MCP 2024-11-05-only tool handler.
@@ -2637,6 +2649,15 @@ impl ServerBuilder {
     /// Duplicate handling follows [`on_duplicate`](Self::on_duplicate). With
     /// [`DuplicateBehavior::Error`], any conflict rejects the complete mount.
     /// A rejected mount is recorded and fails [`try_build`](Self::try_build).
+    ///
+    /// A child with admitted components retains its startup and shutdown hooks.
+    /// The parent starts first, then children in mount order; shutdown reverses
+    /// that order. Failed initialization cleans up only units already entered,
+    /// including the failing child. Nested mounts retain this ordering. A mount
+    /// that imports no components or completion providers does not activate the
+    /// child's hooks. Async hooks require a native serving entry point, as on an
+    /// unmounted server. The mounted graph shares the parent's bounded startup
+    /// and shutdown budgets; each child does not reset those deadlines.
     #[must_use]
     pub fn mount(mut self, server: crate::Server, prefix: Option<&str>) -> Self {
         #[cfg(feature = "apps")]
@@ -2651,10 +2672,11 @@ impl ServerBuilder {
 
         #[cfg(feature = "proxy")]
         let catalog_relay = server.catalog_relay.clone();
-        let source_router = server.into_router();
+        let (source_router, lifespan) = server.into_mount_parts();
         let result = self
             .router
             .mount_with_behavior(source_router, prefix, self.on_duplicate);
+        self.retain_mounted_lifespan(lifespan, &result);
 
         #[cfg(feature = "proxy")]
         self.install_mounted_catalog_relay(catalog_relay, &result, prefix, prefix);
@@ -2689,6 +2711,7 @@ impl ServerBuilder {
     ///
     /// Use this when the destination must remain a modern catalog: a nonempty
     /// `{prefix}/{uri}` key is not an absolute final URI.
+    /// Child lifecycle hooks follow the same ordering and rollback as [`Self::mount`].
     #[must_use]
     pub fn mount_preserving_resource_uris(
         mut self,
@@ -2707,10 +2730,11 @@ impl ServerBuilder {
 
         #[cfg(feature = "proxy")]
         let catalog_relay = server.catalog_relay.clone();
-        let source_router = server.into_router();
+        let (source_router, lifespan) = server.into_mount_parts();
         let result =
             self.router
                 .mount_namespaced_with_behavior(source_router, prefix, self.on_duplicate);
+        self.retain_mounted_lifespan(lifespan, &result);
 
         #[cfg(feature = "proxy")]
         self.install_mounted_catalog_relay(catalog_relay, &result, None, prefix);
@@ -2768,10 +2792,11 @@ impl ServerBuilder {
 
         #[cfg(feature = "proxy")]
         let catalog_relay = server.catalog_relay.clone();
-        let source_router = server.into_router();
+        let (source_router, lifespan) = server.into_mount_parts();
         let result =
             self.router
                 .mount_tools_with_behavior(source_router, prefix, self.on_duplicate);
+        self.retain_mounted_lifespan(lifespan, &result);
 
         #[cfg(feature = "proxy")]
         self.install_mounted_catalog_relay(catalog_relay, &result, None, prefix);
@@ -2823,10 +2848,11 @@ impl ServerBuilder {
 
         #[cfg(feature = "proxy")]
         let catalog_relay = server.catalog_relay.clone();
-        let source_router = server.into_router();
+        let (source_router, lifespan) = server.into_mount_parts();
         let result =
             self.router
                 .mount_resources_with_behavior(source_router, prefix, self.on_duplicate);
+        self.retain_mounted_lifespan(lifespan, &result);
 
         #[cfg(feature = "proxy")]
         self.install_mounted_catalog_relay(catalog_relay, &result, prefix, prefix);
@@ -2874,10 +2900,11 @@ impl ServerBuilder {
     pub fn mount_prompts(mut self, server: crate::Server, prefix: Option<&str>) -> Self {
         #[cfg(feature = "proxy")]
         let catalog_relay = server.catalog_relay.clone();
-        let source_router = server.into_router();
+        let (source_router, lifespan) = server.into_mount_parts();
         let result =
             self.router
                 .mount_prompts_with_behavior(source_router, prefix, self.on_duplicate);
+        self.retain_mounted_lifespan(lifespan, &result);
 
         #[cfg(feature = "proxy")]
         self.install_mounted_catalog_relay(catalog_relay, &result, None, prefix);
@@ -3514,7 +3541,10 @@ impl ServerBuilder {
             console_config: self.console_config,
             #[cfg(feature = "console")]
             console,
-            lifespan: Mutex::new(Some(self.lifespan)),
+            lifespan: Mutex::new(Some(crate::lifespan::compose_mounted_lifespans(
+                self.lifespan,
+                self.mounted_lifespans,
+            ))),
             async_lifespan_claimed: std::sync::atomic::AtomicBool::new(false),
             auth_provider: self.auth_provider,
             middleware,
@@ -6187,6 +6217,169 @@ mod tests {
             .build();
 
         assert!(main.has_tools());
+    }
+
+    #[test]
+    fn builder_mount_completion_only_child_initializes_its_admitted_provider() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct CompletionTarget;
+
+        impl crate::PromptHandler for CompletionTarget {
+            fn definition(&self) -> Prompt {
+                let mut prompt = TestPrompt.definition();
+                prompt.arguments.push(fastmcp_protocol::PromptArgument {
+                    name: "item".to_owned(),
+                    description: None,
+                    required: false,
+                });
+                prompt
+            }
+
+            fn get(
+                &self,
+                ctx: &McpContext,
+                args: HashMap<String, String>,
+            ) -> McpResult<Vec<fastmcp_protocol::PromptMessage>> {
+                TestPrompt.get(ctx, args)
+            }
+        }
+
+        struct InitializedCompletion(Arc<AtomicBool>);
+
+        impl CompletionHandler for InitializedCompletion {
+            fn complete_legacy(
+                &self,
+                ctx: &McpContext,
+                params: fastmcp_protocol::LegacyCompletionParams,
+            ) -> McpResult<fastmcp_protocol::CompletionValues> {
+                TestCompletion.complete_legacy(ctx, params)
+            }
+
+            fn complete_final(
+                &self,
+                ctx: &McpContext,
+                params: fastmcp_protocol::FinalCompletionParams,
+            ) -> McpResult<fastmcp_protocol::FinalCompletionValues> {
+                if !self.0.load(Ordering::Acquire) {
+                    return Err(McpError::internal_error(
+                        "completion service is not initialized",
+                    ));
+                }
+                TestCompletion.complete_final(ctx, params)
+            }
+        }
+
+        for variant in ["all", "namespaced", "prompts", "resources"] {
+            let ready = Arc::new(AtomicBool::new(false));
+            let start = Arc::clone(&ready);
+            let stop = Arc::clone(&ready);
+            let provider = InitializedCompletion(Arc::clone(&ready));
+            let child = ServerBuilder::new("completion-child", "1")
+                .on_startup(move || {
+                    start.store(true, Ordering::Release);
+                    Ok::<(), McpError>(())
+                })
+                .on_shutdown(move || stop.store(false, Ordering::Release));
+            let child = match variant {
+                "prompts" => child.prompt_completion_handler("test_prompt", provider),
+                "resources" => child.resource_template_completion_handler(
+                    "mcp://duplicate-item/{item}",
+                    provider,
+                ),
+                _ => child.completion_handler(provider),
+            }
+            .build();
+            assert!(!child.has_tools() && !child.has_resources() && !child.has_prompts());
+            let parent = ServerBuilder::new("completion-parent", "1")
+                .on_duplicate(DuplicateBehavior::Replace)
+                .prompt(CompletionTarget)
+                .resource_template(marked_resource_template("completion target"));
+            let server = match variant {
+                "all" => parent.mount(child, None),
+                "namespaced" => parent.mount_preserving_resource_uris(child, None),
+                "prompts" => parent.mount_prompts(child, None),
+                "resources" => parent.mount_resources(child, None),
+                _ => unreachable!(),
+            }
+            .build();
+            assert!(!server.has_async_lifespan());
+            assert!(server.admit_blocking_lifespan().is_ok());
+            assert!(!ready.load(Ordering::Acquire));
+            assert!(server.run_startup_hook());
+            let reference = if variant == "resources" {
+                serde_json::json!({"type": "ref/resource", "uri": "mcp://duplicate-item/{item}"})
+            } else {
+                serde_json::json!({"type": "ref/prompt", "name": "test_prompt"})
+            };
+            let request = fastmcp_protocol::JsonRpcRequest::new(
+                "completion/complete",
+                Some(serde_json::json!({
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                    },
+                    "ref": reference,
+                    "argument": {"name": "item", "value": "sta"},
+                })),
+                914_i64,
+            );
+            let inbound = crate::InboundRequestContext::new(
+                asupersync::Cx::for_testing(),
+                914,
+                crate::InboundRequestTransport::Memory,
+            );
+            let response = fastmcp_core::block_on(server.dispatch_stateless(&inbound, &request))
+                .expect("the admitted completion reaches its initialized child");
+            assert!(response.error.is_none(), "{variant}: {response:?}");
+            assert_eq!(
+                response.result.unwrap()["completion"]["values"],
+                serde_json::json!(["staging"])
+            );
+            assert!(ready.load(Ordering::Acquire));
+            server.run_shutdown_hook();
+            assert!(!ready.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn builder_mount_ignored_completion_providers_do_not_activate_child_lifespan() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for variant in ["all", "namespaced", "tools", "prompts", "resources"] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let start = Arc::clone(&calls);
+            let stop = Arc::clone(&calls);
+            let child = ServerBuilder::new("ignored-completion", "1")
+                .completion_handler(TestCompletion)
+                .prompt_completion_handler("test_prompt", TestCompletion)
+                .resource_template_completion_handler("mcp://duplicate-item/{item}", TestCompletion)
+                .on_startup(move || {
+                    start.fetch_add(1, Ordering::AcqRel);
+                    Ok::<(), McpError>(())
+                })
+                .on_shutdown(move || {
+                    stop.fetch_add(1, Ordering::AcqRel);
+                })
+                .build();
+            let parent = ServerBuilder::new("existing-completion", "1")
+                .on_duplicate(DuplicateBehavior::Ignore)
+                .completion_handler(TestCompletion)
+                .prompt(TestPrompt)
+                .resource_template(marked_resource_template("existing target"));
+            let server = match variant {
+                "all" => parent.mount(child, None),
+                "namespaced" => parent.mount_preserving_resource_uris(child, None),
+                "tools" => parent.mount_tools(child, None),
+                "prompts" => parent.mount_prompts(child, None),
+                "resources" => parent.mount_resources(child, None),
+                _ => unreachable!(),
+            }
+            .build();
+            assert!(server.run_startup_hook());
+            server.run_shutdown_hook();
+            assert_eq!(calls.load(Ordering::Acquire), 0, "{variant}");
+        }
     }
 
     #[cfg(feature = "apps")]
