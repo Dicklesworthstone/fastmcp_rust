@@ -136,6 +136,7 @@ pub struct FinalTaskDrivePolicy {
     maximum_payload_bytes: usize,
     maximum_notifications: usize,
     poll_on_http_watch_interruption: bool,
+    maximum_http_poll_retries: u8,
 }
 
 impl Default for FinalTaskDrivePolicy {
@@ -148,6 +149,7 @@ impl Default for FinalTaskDrivePolicy {
             maximum_payload_bytes: 8 * 1024 * 1024,
             maximum_notifications: 4096,
             poll_on_http_watch_interruption: false,
+            maximum_http_poll_retries: 0,
         }
     }
 }
@@ -178,6 +180,7 @@ impl FinalTaskDrivePolicy {
             maximum_payload_bytes,
             maximum_notifications: 4096,
             poll_on_http_watch_interruption: false,
+            maximum_http_poll_retries: 0,
         })
     }
 
@@ -209,6 +212,26 @@ impl FinalTaskDrivePolicy {
     #[must_use]
     pub const fn with_http_poll_fallback(mut self) -> Self {
         self.poll_on_http_watch_interruption = true;
+        self
+    }
+
+    /// Retries read-only native HTTP `tasks/get` calls after transient transport
+    /// failures, including reads after a watch falls back to polling.
+    ///
+    /// The default is zero. The allowance covers the whole drive invocation,
+    /// and every failed attempt still consumes its original poll budget. Each
+    /// retry uses a fresh request ID and a 100 ms exponential backoff capped at
+    /// five seconds, never shortening the latest server polling minimum. The
+    /// original deadline, retention and cancellation continue to apply.
+    ///
+    /// HTTP status, TLS, authentication and protocol errors are not retried.
+    /// Opening or reopening a subscription, invoking a Host callback, submitting
+    /// input and requesting cancellation are never replayed. After a read
+    /// failure, another authoritative read must succeed before new callbacks
+    /// can run. Other transports retain their existing failure semantics.
+    #[must_use]
+    pub const fn with_http_poll_recovery(mut self, maximum_retries: u8) -> Self {
+        self.maximum_http_poll_retries = maximum_retries;
         self
     }
 
@@ -308,6 +331,8 @@ impl FinalTaskDriver {
     /// while preserving this owner's input ledger and interruption latch.
     /// Update/key/byte exhaustion and changed descriptors return sanitized
     /// request errors; local wait bounds return [`FinalTaskWaitOutcome`].
+    /// Transient read failures can be recovered explicitly through
+    /// [`FinalTaskDrivePolicy::with_http_poll_recovery`].
     pub async fn drive(
         &mut self,
         cx: &Cx,
@@ -364,7 +389,8 @@ impl FinalTaskDriver {
     /// polling after an acknowledged HTTP body is interrupted, select
     /// [`FinalTaskDrivePolicy::with_http_poll_fallback`]. By default, interrupted
     /// streams return their transport error. Invalid MCP records are errors in
-    /// both modes.
+    /// both modes. [`FinalTaskDrivePolicy::with_http_poll_recovery`] separately
+    /// allows bounded retries of authoritative reads under this same budget.
     pub async fn drive_watching(
         &mut self,
         cx: &Cx,
@@ -2668,11 +2694,16 @@ struct TaskPollSchedule {
 }
 
 impl TaskPollSchedule {
-    fn new(cx: &Cx, task: &FinalTask, policy: FinalTaskWaitPolicy) -> McpResult<Self> {
+    fn new(
+        cx: &Cx,
+        task: &FinalTask,
+        policy: FinalTaskWaitPolicy,
+        backoff: Duration,
+    ) -> McpResult<Self> {
         Ok(Self {
             wall_started: Instant::now(),
             runtime_started: cx.now(),
-            delay: next_delay(task, policy)?,
+            delay: next_delay(task, policy)?.max(backoff),
         })
     }
 
@@ -2681,6 +2712,32 @@ impl TaskPollSchedule {
             cx.now().duration_since(self.runtime_started),
         ));
         self.delay.saturating_sub(elapsed)
+    }
+}
+
+/// Read recovery has one allowance across a complete drive, including a watch
+/// and its polling fallback. Successful reads reset pacing, not the allowance.
+struct TaskPollRecovery {
+    remaining_retries: u8,
+    backoff: Duration,
+}
+
+impl TaskPollRecovery {
+    fn new(policy: FinalTaskDrivePolicy) -> Self {
+        Self {
+            remaining_retries: policy.maximum_http_poll_retries,
+            backoff: Duration::ZERO,
+        }
+    }
+
+    fn retry<T: TaskInputTransport>(&mut self, error: &T::Error) -> bool {
+        if self.remaining_retries == 0 || !T::retryable_read_error(error) {
+            return false;
+        }
+        self.remaining_retries -= 1;
+        self.backoff = (self.backoff * 2)
+            .clamp(Duration::from_millis(100), Duration::from_secs(5));
+        true
     }
 }
 
@@ -2735,7 +2792,8 @@ async fn drive_task_watching_inner<T: TaskDriveWatchTransport>(
         return Ok(FinalTaskWaitOutcome::TimerUnavailable);
     }
 
-    let mut schedule = TaskPollSchedule::new(cx, driver.task(), policy.wait)?;
+    let mut recovery = TaskPollRecovery::new(policy);
+    let mut schedule = TaskPollSchedule::new(cx, driver.task(), policy.wait, recovery.backoff)?;
     let mut filter = SubscriptionFilter::default();
     fastmcp_protocol::set_task_subscription_ids(&mut filter, vec![driver.task_id().clone()])
         .map_err(|_| McpError::internal_error("Final Task watch filter could not be composed"))?;
@@ -2786,7 +2844,7 @@ async fn drive_task_watching_inner<T: TaskDriveWatchTransport>(
             return Ok(outcome);
         }
         if updates != previous_updates {
-            schedule = TaskPollSchedule::new(cx, driver.task(), policy.wait)?;
+            schedule = TaskPollSchedule::new(cx, driver.task(), policy.wait, recovery.backoff)?;
         }
         let event = match budget
             .guard(
@@ -2814,6 +2872,7 @@ async fn drive_task_watching_inner<T: TaskDriveWatchTransport>(
                 if polls >= policy.wait.maximum_polls {
                     return Ok(FinalTaskWaitOutcome::PollLimitReached);
                 }
+                polls += 1;
                 let task = match budget
                     .guard(
                         cx,
@@ -2824,10 +2883,23 @@ async fn drive_task_watching_inner<T: TaskDriveWatchTransport>(
                     )
                     .await
                 {
-                    Ok(result) => result?,
+                    Ok(Ok(task)) => task,
+                    Ok(Err(error))
+                        if polls < policy.wait.maximum_polls && recovery.retry::<T>(&error) =>
+                    {
+                        driver.reconcile_before_input = true;
+                        schedule = TaskPollSchedule::new(
+                            cx,
+                            driver.task(),
+                            policy.wait,
+                            recovery.backoff,
+                        )?;
+                        continue;
+                    }
+                    Ok(Err(error)) => return Err(error),
                     Err(outcome) => return Ok(outcome),
                 };
-                polls += 1;
+                recovery.backoff = Duration::ZERO;
                 admit_identity(driver.task(), &task)?;
                 budget.refresh_retention(cx, &task)?;
                 if let Some(outcome) = budget.stop(cx, cancellation) {
@@ -2835,7 +2907,7 @@ async fn drive_task_watching_inner<T: TaskDriveWatchTransport>(
                 }
                 driver.handle.task = task;
                 driver.reconcile_before_input = false;
-                schedule = TaskPollSchedule::new(cx, driver.task(), policy.wait)?;
+                schedule = TaskPollSchedule::new(cx, driver.task(), policy.wait, recovery.backoff)?;
             }
             Some(StdioTaskSubscriptionEvent::Acknowledged(accepted_filter)) => {
                 let accepted = task_subscription_ids(&accepted_filter)
@@ -2887,7 +2959,7 @@ async fn drive_task_watching_inner<T: TaskDriveWatchTransport>(
                     return Ok(outcome);
                 }
                 driver.handle.task = task;
-                schedule = TaskPollSchedule::new(cx, driver.task(), policy.wait)?;
+                schedule = TaskPollSchedule::new(cx, driver.task(), policy.wait, recovery.backoff)?;
             }
             Some(StdioTaskSubscriptionEvent::Terminal) => {
                 // Ending a subscription says nothing about the remote Task.
@@ -2928,6 +3000,7 @@ async fn drive_task_inner<T: TaskInputTransport>(
 
     let mut polls = 0;
     let mut updates = 0;
+    let mut recovery = TaskPollRecovery::new(policy);
     loop {
         if let Some(outcome) = budget.stop(cx, cancellation) {
             return Ok(outcome);
@@ -2942,7 +3015,7 @@ async fn drive_task_inner<T: TaskInputTransport>(
         }
         // Includes stale, already-acknowledged input snapshots: no busy loop,
         // duplicate callbacks, effectless updates, or shortened peer minimum.
-        let delay = next_delay(driver.task(), policy.wait)?;
+        let delay = next_delay(driver.task(), policy.wait)?.max(recovery.backoff);
         if delay >= budget.remaining(cx) {
             return match budget
                 .guard(cx, cancellation, std::future::pending::<()>())
@@ -2958,6 +3031,7 @@ async fn drive_task_inner<T: TaskInputTransport>(
         {
             return Ok(outcome);
         }
+        polls += 1;
         let task = match budget
             .guard(
                 cx,
@@ -2966,10 +3040,17 @@ async fn drive_task_inner<T: TaskInputTransport>(
             )
             .await
         {
-            Ok(result) => result?,
+            Ok(Ok(task)) => task,
+            Ok(Err(error))
+                if polls < policy.wait.maximum_polls && recovery.retry::<T>(&error) =>
+            {
+                driver.reconcile_before_input = true;
+                continue;
+            }
+            Ok(Err(error)) => return Err(error),
             Err(outcome) => return Ok(outcome),
         };
-        polls += 1;
+        recovery.backoff = Duration::ZERO;
         admit_identity(driver.task(), &task)?;
         if let Some(outcome) = budget.stop(cx, cancellation) {
             return Ok(outcome);
@@ -2993,7 +3074,7 @@ async fn wait_for_task<T: TaskWaitTransport>(
     wait_for_task_with_retries(handle, cx, client, cancellation, policy, 0, |_| false).await
 }
 
-fn transient_http_poll_error(error: &HttpClientError) -> bool {
+pub(crate) fn transient_http_poll_error(error: &HttpClientError) -> bool {
     use crate::http_executor::{
         ClientHttpConnectionError, ModernHttpClientError, ModernHttpExecutorError,
     };

@@ -330,6 +330,12 @@ async fn resolve_batch(
 pub(crate) trait TaskInputTransport {
     type Error: From<McpError>;
 
+    /// Only a transport that can repeat an independent, read-only request may
+    /// opt in. This never authorizes another callback, update or cancellation.
+    fn retryable_read_error(_error: &Self::Error) -> bool {
+        false
+    }
+
     async fn read(
         &mut self,
         cx: &Cx,
@@ -371,6 +377,10 @@ impl<'client> HttpTaskInputTransport<'client> {
 
 impl TaskInputTransport for HttpTaskInputTransport<'_> {
     type Error = HttpClientError;
+
+    fn retryable_read_error(error: &Self::Error) -> bool {
+        crate::task_wait::transient_http_poll_error(error)
+    }
 
     async fn read(
         &mut self,

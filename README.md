@@ -2131,14 +2131,26 @@ input. The original deadline, retention bound, and answered-input ledger
 remain in force. An invalid MCP record, a partial SSE event at clean EOF,
 a chunk framing error, or a failed input update still returns an error.
 
+Use `FinalTaskDrivePolicy::with_http_poll_recovery(maximum_retries)` to allow
+bounded retries of read-only native HTTP `tasks/get` calls, including after
+that watch-to-poll fallback. This is opt-in and uses a fresh request ID for
+each attempt. Failed attempts consume the original poll limit; retries keep
+the original deadline and retention limit, respect the latest server polling
+minimum, and back off from 100 ms to at most five seconds. A successful read
+resets the backoff but does not replenish the invocation's retry allowance.
+The driver must reconcile with a successful read before answering new input.
+HTTP status, TLS, authentication, and protocol errors remain terminal errors;
+callbacks, input updates, and remote cancellation are never retried.
+
 Keep the same driver when continuing a Task. Its lifetime input ledger prevents
 an already answered input key from invoking a callback again, including after
 a partial update or a switch between watching and polling. Dropping or
 cancelling input resolution preserves an interruption latch and requires
 explicit reconciliation before further automatic callbacks. An empty accepted
 filter or a normal subscription terminal falls back to bounded polling once;
-an interrupted or malformed stream returns its error. The driver never
-reconnects, replays an uncertain update, or cancels the remote Task merely
+an interrupted or malformed stream returns its error unless the explicit
+HTTP fallback applies. The driver never reopens a failed listener, replays an
+uncertain update, or cancels the remote Task merely
 because local observation ends.
 
 Stdio and WebSocket share each connection's existing reader between Task
