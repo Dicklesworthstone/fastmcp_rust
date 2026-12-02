@@ -6,10 +6,6 @@
 //! request-local [`McpContext`]; credentials and identity are never persisted
 //! in session state.
 
-/// Request-local enterprise authorization over a verified resource access token.
-#[cfg(feature = "enterprise-auth")]
-pub mod enterprise;
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::Write as _;
@@ -760,9 +756,12 @@ impl TokenAuthProvider {
         access: &AccessToken,
         auth: AuthContext,
     ) -> McpResult<AuthContext> {
-        if !auth.verification_is_current() {
+        if auth
+            .verification_valid_until()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
             return Err(auth_error(
-                "Token verifier returned unavailable authentication facts",
+                "Token verifier returned expired authentication facts",
             ));
         }
         if principal_fingerprint(Some(&auth)).is_err() {

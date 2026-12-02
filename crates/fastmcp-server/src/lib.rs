@@ -24933,7 +24933,7 @@ impl Server {
             }
             return Some(McpError::request_cancelled());
         }
-        Self::enforce_authentication_freshness(ctx.auth().as_ref()).err()
+        None
     }
 
     fn enforce_request_context(ctx: &McpContext) -> McpResult<()> {
@@ -26101,7 +26101,10 @@ impl Server {
     }
 
     fn enforce_authentication_freshness(auth: Option<&AuthContext>) -> McpResult<()> {
-        if auth.is_some_and(|facts| !facts.verification_is_current()) {
+        if auth
+            .and_then(AuthContext::verification_valid_until)
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
             return Err(McpError::new(
                 McpErrorCode::ResourceForbidden,
                 "Authentication failed",
