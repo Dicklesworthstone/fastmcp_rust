@@ -614,8 +614,8 @@ impl FileFinalTaskStore {
         };
 
         let mut raw = Vec::new();
-        let read_limit = u64::try_from(self.max_state_file_bytes.saturating_add(1))
-            .unwrap_or(u64::MAX);
+        let read_limit =
+            u64::try_from(self.max_state_file_bytes.saturating_add(1)).unwrap_or(u64::MAX);
         std::io::Read::by_ref(&mut file)
             .take(read_limit)
             .read_to_end(&mut raw)
@@ -638,22 +638,21 @@ impl FileFinalTaskStore {
         let expected_digest = decode_hex_sha256(&envelope.payload_sha256_hex).ok_or_else(|| {
             McpError::invalid_request("Durable task store envelope checksum is malformed")
         })?;
-        let actual_digest =
-            sha256_bounded(envelope.payload_json.as_bytes(), self.max_state_file_bytes).map_err(
-                |_| {
-                    McpError::invalid_request(
-                        "Durable task store payload exceeds bounded checksum limit",
-                    )
-                },
-            )?;
+        let actual_digest = sha256_bounded(
+            envelope.payload_json.as_bytes(),
+            self.max_state_file_bytes,
+        )
+        .map_err(|_| {
+            McpError::invalid_request("Durable task store payload exceeds bounded checksum limit")
+        })?;
         if !constant_time_eq_32(expected_digest.as_bytes(), actual_digest.as_bytes()) {
             return Err(McpError::invalid_request(
                 "Durable task store SHA-256 integrity check failed",
             ));
         }
 
-        let persisted: DurableStoreStateV1 = serde_json::from_str(&envelope.payload_json)
-            .map_err(|_| {
+        let persisted: DurableStoreStateV1 =
+            serde_json::from_str(&envelope.payload_json).map_err(|_| {
                 McpError::invalid_request("Durable task store payload failed typed decoding")
             })?;
 
@@ -879,10 +878,10 @@ impl FileFinalTaskStore {
                     let total_deadline = now
                         .checked_add(StdDuration::from_millis(left_total_ms))
                         .ok_or_else(|| {
-                            McpError::invalid_request(
-                                "Durable task execution deadline is not representable",
-                            )
-                        })?;
+                        McpError::invalid_request(
+                            "Durable task execution deadline is not representable",
+                        )
+                    })?;
                     let budget = FinalTaskExecutionBudget::new(
                         total_deadline,
                         None,
@@ -966,7 +965,10 @@ impl FileFinalTaskStore {
                         "Durable retention audit journal contains duplicate sequence",
                     ));
                 }
-                state.retention_journal.by_target.insert(key, entry.sequence);
+                state
+                    .retention_journal
+                    .by_target
+                    .insert(key, entry.sequence);
                 state.retention_journal.retained_bytes = next_retained;
             }
 
@@ -1084,7 +1086,12 @@ impl FinalTaskStore for FileFinalTaskStore {
         principal: Sha256Digest,
     ) -> McpResult<FinalTaskSnapshot> {
         self.run_durable_mutation(|inner| {
-            inner.create_task_with_authenticated_work(task, notification, work_descriptor, principal)
+            inner.create_task_with_authenticated_work(
+                task,
+                notification,
+                work_descriptor,
+                principal,
+            )
         })
     }
 
@@ -1147,7 +1154,9 @@ impl FinalTaskStore for FileFinalTaskStore {
         task: FinalTask,
         notification: FinalTaskStatusNotification,
     ) -> McpResult<bool> {
-        self.run_durable_mutation(|inner| inner.replace_task_if_current(expected, task, notification))
+        self.run_durable_mutation(|inner| {
+            inner.replace_task_if_current(expected, task, notification)
+        })
     }
 
     fn replace_task_and_append_input_if_current(
@@ -1509,9 +1518,10 @@ fn encode_durable_state(
             .unwrap_or_default();
         let cancellation_requested = state.cancellation_requests.contains(task_id);
         let had_active_lease = state.handoff_leases.contains_key(task_id);
-        let remaining_retention_ms = state.expires_at.get(task_id).map(|deadline| {
-            duration_to_ms_u64(deadline.saturating_duration_since(now))
-        });
+        let remaining_retention_ms = state
+            .expires_at
+            .get(task_id)
+            .map(|deadline| duration_to_ms_u64(deadline.saturating_duration_since(now)));
 
         let (
             execution_remaining_total_ms,
@@ -1633,9 +1643,9 @@ fn acquire_exclusive_lock(dir: &Dir) -> McpResult<StdFile> {
         use cap_std::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    let cap_file = dir.open_with(LOCK_FILE_NAME, &opts).map_err(|_| {
-        McpError::invalid_request("Could not open durable task store lock file")
-    })?;
+    let cap_file = dir
+        .open_with(LOCK_FILE_NAME, &opts)
+        .map_err(|_| McpError::invalid_request("Could not open durable task store lock file"))?;
     let std_file = cap_file.into_std();
     match std_file.try_lock() {
         Ok(()) => Ok(std_file),
@@ -1720,15 +1730,16 @@ fn constant_time_eq_32(left: &[u8; 32], right: &[u8; 32]) -> bool {
 mod tests {
     use std::sync::atomic::AtomicU64;
 
-    use fastmcp_protocol::{
-        TaskBase as FinalTaskBase, TaskDuration as FinalTaskDuration,
-    };
+    use fastmcp_protocol::{TaskBase as FinalTaskBase, TaskDuration as FinalTaskDuration};
     use serde_json::json;
 
     use super::*;
     use crate::tasks::{FinalTaskRuntime, FinalTaskRuntimeConfig};
 
-    fn make_working_task(id: &str, ttl_ms: Option<u64>) -> (FinalTask, FinalTaskStatusNotification) {
+    fn make_working_task(
+        id: &str,
+        ttl_ms: Option<u64>,
+    ) -> (FinalTask, FinalTaskStatusNotification) {
         let ts = FinalTaskTimestamp::parse("2090-07-28T12:00:00.000Z").unwrap();
         let base = FinalTaskBase {
             task_id: FinalTaskId::parse(id).unwrap(),
@@ -1777,7 +1788,9 @@ mod tests {
             assert_eq!(store.task_count(), 1);
             assert_eq!(
                 store
-                    .persisted_original_operation_tool_name(&FinalTaskId::parse("durable-1").unwrap())
+                    .persisted_original_operation_tool_name(
+                        &FinalTaskId::parse("durable-1").unwrap()
+                    )
                     .unwrap()
                     .as_deref(),
                 Some("long_report")
@@ -1911,7 +1924,10 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap();
-            assert!(matches!(waiting_snap.task(), FinalTask::InputRequired { .. }));
+            assert!(matches!(
+                waiting_snap.task(),
+                FinalTask::InputRequired { .. }
+            ));
 
             // Client submits accepted input before a second restart.
             let mut resumed_base = waiting_snap.task().base().clone();
@@ -1976,7 +1992,11 @@ mod tests {
             let store = FileFinalTaskStore::open(&dir).unwrap();
             let done = store.get_task(&id).unwrap().unwrap();
             assert!(matches!(done, FinalTask::Completed { .. }));
-            assert!(serde_json::to_string(&done).unwrap().contains("durable result"));
+            assert!(
+                serde_json::to_string(&done)
+                    .unwrap()
+                    .contains("durable result")
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1991,7 +2011,9 @@ mod tests {
 
         {
             let store = FileFinalTaskStore::open(&dir).unwrap();
-            let snap = store.create_task_with_work(task, notif, descriptor).unwrap();
+            let snap = store
+                .create_task_with_work(task, notif, descriptor)
+                .unwrap();
             let _claim = store
                 .take_initial_work_handoff_for_owner_if_current(&snap, "worker-1")
                 .unwrap()

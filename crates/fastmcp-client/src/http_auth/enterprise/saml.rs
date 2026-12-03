@@ -45,8 +45,8 @@ pub use fastmcp_protocol::jose::saml::{
     MAX_SAML_SUBJECT_BYTES, NS_EXC_C14N, NS_SAML2_ASSERTION, NS_SAML2_METADATA, NS_SAML2_PROTOCOL,
     NS_XMLDSIG, SAML2_CM_BEARER, SAML2_STATUS_SUCCESS, SamlAssertionExpectations, SamlRsaKeySpec,
     SamlSubjectId, SamlTenantId, SamlVerificationError, SamlVerificationKeys,
-    VerifiedSamlAssertion, admit_saml_idp_metadata, validate_saml_entity_id,
-    verify_saml_assertion, verify_standalone_saml_assertion,
+    VerifiedSamlAssertion, admit_saml_idp_metadata, validate_saml_entity_id, verify_saml_assertion,
+    verify_standalone_saml_assertion,
 };
 use fastmcp_transport::GuardedHttpRequest;
 
@@ -113,9 +113,8 @@ impl fmt::Display for SamlExchangeError {
             Self::ReplayCapacityExhausted => {
                 formatter.write_str("SAML assertion replay guard capacity exhausted")
             }
-            Self::ProfileMismatch => {
-                formatter.write_str("SAML policy or grant does not match the selected enterprise profile")
-            }
+            Self::ProfileMismatch => formatter
+                .write_str("SAML policy or grant does not match the selected enterprise profile"),
             Self::AssertionExpired => {
                 formatter.write_str("SAML assertion expired before RFC 8693 token exchange")
             }
@@ -463,7 +462,10 @@ impl SamlIdentityProviderPolicy {
         self.config.time_policy
     }
 
-    fn expectations<'a>(&'a self, in_response_to: Option<&'a str>) -> SamlAssertionExpectations<'a> {
+    fn expectations<'a>(
+        &'a self,
+        in_response_to: Option<&'a str>,
+    ) -> SamlAssertionExpectations<'a> {
         SamlAssertionExpectations {
             audience: &self.config.expected_audience,
             recipient: &self.config.expected_acs_recipient,
@@ -504,9 +506,13 @@ impl SamlIdentityProviderPolicy {
             return Err(SamlExchangeError::ProfileMismatch);
         }
         let exp = self.expectations(in_response_to);
-        let assertion =
-            verify_standalone_saml_assertion(assertion_xml, &self.config.verification_keys, &exp, now)
-                .map_err(SamlExchangeError::Verification)?;
+        let assertion = verify_standalone_saml_assertion(
+            assertion_xml,
+            &self.config.verification_keys,
+            &exp,
+            now,
+        )
+        .map_err(SamlExchangeError::Verification)?;
 
         let retain_until = assertion
             .not_on_or_after()
@@ -1012,7 +1018,11 @@ mod tests {
         out.into_bytes()
     }
 
-    fn sign_rs256_jwt(pkcs8_b64: &str, header: &serde_json::Value, claims: &serde_json::Value) -> String {
+    fn sign_rs256_jwt(
+        pkcs8_b64: &str,
+        header: &serde_json::Value,
+        claims: &serde_json::Value,
+    ) -> String {
         let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(header).unwrap());
         let c = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
         let signing_input = format!("{h}.{c}");
@@ -1052,7 +1062,9 @@ mod tests {
         let mut drifted = md.clone();
         drifted.push(b' ');
         assert_eq!(
-            policy.verify_metadata_unchanged(&drifted, now()).unwrap_err(),
+            policy
+                .verify_metadata_unchanged(&drifted, now())
+                .unwrap_err(),
             SamlExchangeError::MetadataDrift
         );
 
@@ -1161,9 +1173,18 @@ mod tests {
                 .expect("RFC 8693 SAML exchange request");
 
         let body_str = std::str::from_utf8(request.body()).unwrap();
-        assert!(body_str.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange"));
-        assert!(body_str.contains("requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aid-jag"));
-        assert!(body_str.contains("subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Asaml2"));
+        assert!(
+            body_str
+                .contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange")
+        );
+        assert!(
+            body_str
+                .contains("requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aid-jag")
+        );
+        assert!(
+            body_str
+                .contains("subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Asaml2")
+        );
         assert!(body_str.contains("audience=https%3A%2F%2Fas.example"));
         assert!(body_str.contains("resource=https%3A%2F%2Fmcp.example%2Fmcp"));
         assert!(body_str.contains("scope=read"));
@@ -1218,10 +1239,16 @@ mod tests {
             )
             .expect("ID-JAG admission after SAML exchange");
 
-        let EnterpriseResponseOutcome::Success { value: exchanged, .. } = outcome else {
+        let EnterpriseResponseOutcome::Success {
+            value: exchanged, ..
+        } = outcome
+        else {
             panic!("expected verified SamlExchangedIdJag outcome");
         };
-        assert_eq!(exchanged.saml_identity().branch(), EnterpriseAuthBranch::Saml);
+        assert_eq!(
+            exchanged.saml_identity().branch(),
+            EnterpriseAuthBranch::Saml
+        );
         assert_eq!(exchanged.saml_identity().subject(), "alice-corp");
         assert_eq!(exchanged.id_jag().assertion().jti(), "id-jag-from-saml-1");
         assert_eq!(exchanged.id_jag().granted_scopes(), &["read".to_owned()]);

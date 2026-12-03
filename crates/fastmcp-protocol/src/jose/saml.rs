@@ -143,7 +143,9 @@ impl fmt::Display for SamlVerificationError {
             Self::InvalidDigest => "SAML XML-DSig reference digest mismatch",
             Self::InvalidSignature => "SAML XML-DSig RSA-SHA256 signature verification failed",
             Self::KeyMismatch => "SAML signing key or certificate pin is not trusted",
-            Self::BindingMismatch => "SAML assertion does not match expected issuer/audience/recipient",
+            Self::BindingMismatch => {
+                "SAML assertion does not match expected issuer/audience/recipient"
+            }
             Self::InvalidClaims => "SAML assertion or metadata claims are missing or invalid",
             Self::InvalidTime => "SAML timestamp or validity window is invalid",
             Self::Expired => "SAML assertion or metadata has expired",
@@ -212,8 +214,8 @@ impl SamlVerificationKeys {
         }
         let admitted =
             AdmittedRsaJwks::from_json(jwks).map_err(|_| SamlVerificationError::InvalidKeys)?;
-        let document_digest = sha256_bounded(jwks, MAX_JWKS_BYTES)
-            .map_err(|_| SamlVerificationError::InvalidKeys)?;
+        let document_digest =
+            sha256_bounded(jwks, MAX_JWKS_BYTES).map_err(|_| SamlVerificationError::InvalidKeys)?;
         let mut keys = BTreeMap::new();
         for (kid, jwk) in admitted.keys {
             keys.insert(
@@ -365,7 +367,9 @@ impl SamlSubjectId {
 
 impl fmt::Debug for SamlSubjectId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("SamlSubjectId").finish_non_exhaustive()
+        formatter
+            .debug_struct("SamlSubjectId")
+            .finish_non_exhaustive()
     }
 }
 
@@ -382,7 +386,9 @@ impl SamlTenantId {
 
 impl fmt::Debug for SamlTenantId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("SamlTenantId").finish_non_exhaustive()
+        formatter
+            .debug_struct("SamlTenantId")
+            .finish_non_exhaustive()
     }
 }
 
@@ -1134,11 +1140,8 @@ fn validate_subject_confirmation(
         if confirmation.attr(None, "Method") != Some(SAML2_CM_BEARER) {
             continue;
         }
-        let data = single_child_element(
-            confirmation,
-            NS_SAML2_ASSERTION,
-            "SubjectConfirmationData",
-        )?;
+        let data =
+            single_child_element(confirmation, NS_SAML2_ASSERTION, "SubjectConfirmationData")?;
         let recipient = data
             .attr(None, "Recipient")
             .ok_or(SamlVerificationError::BindingMismatch)?;
@@ -1150,7 +1153,11 @@ fn validate_subject_confirmation(
                 .ok_or(SamlVerificationError::InvalidTime)?,
         )?;
         check_not_expired(not_on_or_after, expectations.time.clock_skew(), now)?;
-        check_lifetime(issue_instant, not_on_or_after, expectations.time.max_lifetime())?;
+        check_lifetime(
+            issue_instant,
+            not_on_or_after,
+            expectations.time.max_lifetime(),
+        )?;
         if let Some(not_before) = data.attr(None, "NotBefore") {
             let nb = parse_rfc3339_utc(not_before)?;
             check_not_future(nb, expectations.time.clock_skew(), now)?;
@@ -1186,11 +1193,14 @@ fn validate_conditions(
     check_not_future(issue_instant, expectations.time.clock_skew(), now)?;
     check_not_future(not_before, expectations.time.clock_skew(), now)?;
     check_not_expired(not_on_or_after, expectations.time.clock_skew(), now)?;
-    check_lifetime(not_before, not_on_or_after, expectations.time.max_lifetime())?;
+    check_lifetime(
+        not_before,
+        not_on_or_after,
+        expectations.time.max_lifetime(),
+    )?;
 
     let mut saw_restriction = false;
-    for restriction in
-        conditions_el.child_elements_named(NS_SAML2_ASSERTION, "AudienceRestriction")
+    for restriction in conditions_el.child_elements_named(NS_SAML2_ASSERTION, "AudienceRestriction")
     {
         saw_restriction = true;
         let mut matched = false;
@@ -1360,8 +1370,8 @@ fn validate_https_endpoint(value: &str) -> Result<(), SamlVerificationError> {
     {
         return Err(SamlVerificationError::InvalidConfiguration);
     }
-    let url = CanonicalHttpUrl::parse(value)
-        .map_err(|_| SamlVerificationError::InvalidConfiguration)?;
+    let url =
+        CanonicalHttpUrl::parse(value).map_err(|_| SamlVerificationError::InvalidConfiguration)?;
     if !url.as_str().starts_with("https://")
         || url.has_syntax_violation()
         || url.has_userinfo()
@@ -1419,7 +1429,12 @@ pub(crate) fn parse_rfc3339_utc(input: &str) -> Result<SystemTime, SamlVerificat
     if bytes.len() < 20 || bytes.len() > 35 || bytes[bytes.len() - 1] != b'Z' {
         return Err(SamlVerificationError::InvalidTime);
     }
-    if bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' || bytes[13] != b':' || bytes[16] != b':' {
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
         return Err(SamlVerificationError::InvalidTime);
     }
     let year = parse_digits(&input[0..4])? as i64;
@@ -1429,7 +1444,12 @@ pub(crate) fn parse_rfc3339_utc(input: &str) -> Result<SystemTime, SamlVerificat
     let minute = parse_digits(&input[14..16])?;
     let second = parse_digits(&input[17..19])?;
 
-    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
         return Err(SamlVerificationError::InvalidTime);
     }
     let max_day = days_in_month(year, month);
@@ -2009,7 +2029,9 @@ impl<'a> XmlParser<'a> {
     }
 
     fn parse_quoted_literal(&mut self) -> Result<&'a str, SamlVerificationError> {
-        let quote = self.peek_byte().ok_or(SamlVerificationError::MalformedXml)?;
+        let quote = self
+            .peek_byte()
+            .ok_or(SamlVerificationError::MalformedXml)?;
         if quote != b'"' && quote != b'\'' {
             return Err(SamlVerificationError::MalformedXml);
         }
@@ -2023,7 +2045,9 @@ impl<'a> XmlParser<'a> {
     }
 
     fn parse_attr_value(&mut self) -> Result<String, SamlVerificationError> {
-        let quote = self.peek_byte().ok_or(SamlVerificationError::MalformedXml)?;
+        let quote = self
+            .peek_byte()
+            .ok_or(SamlVerificationError::MalformedXml)?;
         if quote != b'"' && quote != b'\'' {
             return Err(SamlVerificationError::MalformedXml);
         }
@@ -2046,7 +2070,11 @@ impl<'a> XmlParser<'a> {
                 out.push(' ');
                 self.pos += 1;
             } else {
-                let ch = self.rest().chars().next().ok_or(SamlVerificationError::MalformedXml)?;
+                let ch = self
+                    .rest()
+                    .chars()
+                    .next()
+                    .ok_or(SamlVerificationError::MalformedXml)?;
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }
@@ -2072,7 +2100,11 @@ impl<'a> XmlParser<'a> {
                 if b == b']' && self.starts_with("]]>") {
                     return Err(SamlVerificationError::MalformedXml);
                 }
-                let ch = self.rest().chars().next().ok_or(SamlVerificationError::MalformedXml)?;
+                let ch = self
+                    .rest()
+                    .chars()
+                    .next()
+                    .ok_or(SamlVerificationError::MalformedXml)?;
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }
@@ -2426,7 +2458,8 @@ pub(crate) mod test_support {
             tenant_block = tenant_block,
         );
 
-        let parsed = parse_xml_strict(unsigned_assertion.as_bytes(), MAX_SAML_ASSERTION_BYTES).unwrap();
+        let parsed =
+            parse_xml_strict(unsigned_assertion.as_bytes(), MAX_SAML_ASSERTION_BYTES).unwrap();
         let c14n_assertion = canonicalize_exc_c14n(&parsed, &BTreeSet::new(), None).unwrap();
         let digest = sha256_bounded(&c14n_assertion, MAX_C14N_OUTPUT_BYTES).unwrap();
         let digest_b64 = BASE64_STANDARD.encode(digest.as_bytes());
@@ -2451,7 +2484,8 @@ pub(crate) mod test_support {
             digest_alg = digest_alg,
             digest_b64 = digest_b64,
         );
-        let parsed_si = parse_xml_strict(signed_info_xml.as_bytes(), MAX_SAML_ASSERTION_BYTES).unwrap();
+        let parsed_si =
+            parse_xml_strict(signed_info_xml.as_bytes(), MAX_SAML_ASSERTION_BYTES).unwrap();
         let c14n_si = canonicalize_exc_c14n(&parsed_si, &BTreeSet::new(), None).unwrap();
 
         let pkcs8_b64 = if use_other_key {
@@ -2459,8 +2493,7 @@ pub(crate) mod test_support {
         } else {
             TEST_PRIVATE_KEY_PKCS8
         };
-        let key_pair =
-            RsaKeyPair::from_pkcs8(&BASE64_STANDARD.decode(pkcs8_b64).unwrap()).unwrap();
+        let key_pair = RsaKeyPair::from_pkcs8(&BASE64_STANDARD.decode(pkcs8_b64).unwrap()).unwrap();
         let mut sig = vec![0u8; key_pair.public().modulus_len()];
         key_pair
             .sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), &c14n_si, &mut sig)
@@ -2501,7 +2534,8 @@ pub(crate) mod test_support {
             .find("</saml:Issuer>")
             .expect("issuer closing tag")
             + "</saml:Issuer>".len();
-        let mut signed_assertion = String::with_capacity(unsigned_assertion.len() + signature_block.len());
+        let mut signed_assertion =
+            String::with_capacity(unsigned_assertion.len() + signature_block.len());
         signed_assertion.push_str(&unsigned_assertion[..insert_at]);
         signed_assertion.push_str(&signature_block);
         signed_assertion.push_str(&unsigned_assertion[insert_at..]);
@@ -2599,9 +2633,13 @@ mod tests {
             issuer = ISSUER,
             assertion = xml,
         );
-        let wrapped =
-            verify_saml_assertion(response_xml.as_bytes(), &keys(), &base_expectations(), now())
-                .expect("valid wrapped SAML Response must verify");
+        let wrapped = verify_saml_assertion(
+            response_xml.as_bytes(),
+            &keys(),
+            &base_expectations(),
+            now(),
+        )
+        .expect("valid wrapped SAML Response must verify");
         assert_eq!(wrapped.assertion_digest(), verified.assertion_digest());
         assert_eq!(wrapped.subject().as_str(), "alice-saml-sub");
     }
@@ -2680,9 +2718,7 @@ mod tests {
         let valid = valid_signed_assertion();
 
         // Planted negative: DOCTYPE / external ENTITY (XXE)
-        let xxe = format!(
-            r#"<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>{valid}"#
-        );
+        let xxe = format!(r#"<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>{valid}"#);
         assert_eq!(
             verify_saml_assertion(xxe.as_bytes(), &keys(), &base_expectations(), now())
                 .unwrap_err(),
