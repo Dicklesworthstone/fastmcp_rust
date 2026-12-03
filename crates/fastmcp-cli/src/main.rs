@@ -7,7 +7,7 @@
 //! - `install` - Install server config for Claude Desktop etc.
 //! - `test` - Exercise a local server with per-request idle/absolute timeouts
 //! - `tasks` - Get/watch/update/cancel official tasks (requires `tasks` feature)
-//! - `watch` - Observe modern catalog and resource changes on a bounded subscription
+//! - `watch` - Observe negotiated catalog and resource changes with bounded lifetime
 //!
 //! MCP 2026-07-28 support is under implementation and remains unverified. The
 //! CLI builds with default features include the exact `2024-11-05` adapter;
@@ -1193,7 +1193,7 @@ struct WatchArguments {
     /// Read a bearer token from a regular file (at most 16 KiB); HTTPS or WSS only.
     #[arg(long, value_name = "PATH")]
     bearer_token_file: Option<PathBuf>,
-    /// HTTP and stdio require modern-only. WebSocket also supports Auto and legacy-only.
+    /// HTTP requires modern-only. Stdio and WebSocket also support Auto and legacy-only.
     #[arg(long, value_enum, default_value_t = CliProtocolPolicy::ModernOnly)]
     protocol_policy: CliProtocolPolicy,
     /// Watch changes to the tool catalog.
@@ -1240,11 +1240,13 @@ struct WatchArguments {
 
 impl WatchArguments {
     fn filter(&self) -> McpResult<fastmcp_protocol::SubscriptionFilter> {
+        validate_cli_protocol_policy(self.protocol_policy)?;
         if self.protocol_policy != CliProtocolPolicy::ModernOnly
+            && self.server.is_none()
             && self.websocket_url.is_none()
         {
             return Err(fastmcp_core::McpError::invalid_params(
-                "Auto and legacy-only watch require an explicit --websocket-url",
+                "Auto and legacy-only watch require an explicit --server or --websocket-url",
             ));
         }
         if usize::from(self.server.is_some())
@@ -1269,6 +1271,11 @@ impl WatchArguments {
         if self.restart_attempts > 8 || (self.restart_attempts > 0 && self.server.is_none()) {
             return Err(fastmcp_core::McpError::invalid_params(
                 "--restart-attempts requires --server and a value between 0 and 8",
+            ));
+        }
+        if self.restart_attempts > 0 && self.protocol_policy != CliProtocolPolicy::ModernOnly {
+            return Err(fastmcp_core::McpError::invalid_params(
+                "--restart-attempts requires modern-only; legacy watch owns one initialized connection",
             ));
         }
         if !(1..=10_000).contains(&self.max_events) || !(1..=900).contains(&self.timeout) {
@@ -8282,6 +8289,61 @@ fn watch_remaining(cx: &Cx, budget: OperationBudget) -> McpResult<std::time::Dur
     })
 }
 
+#[cfg(any(
+    all(unix, feature = "legacy-2024-11-05"),
+    feature = "websocket-experimental"
+))]
+fn validate_legacy_watch_capabilities(
+    capabilities: &fastmcp_protocol::ServerCapabilities,
+    filter: &fastmcp_protocol::SubscriptionFilter,
+) -> McpResult<()> {
+    let tools = filter.tools_list_changed != Some(true)
+        || capabilities.tools.as_ref().is_some_and(|value| value.list_changed);
+    let resources = filter.resources_list_changed != Some(true)
+        || capabilities.resources.as_ref().is_some_and(|value| value.list_changed);
+    let prompts = filter.prompts_list_changed != Some(true)
+        || capabilities.prompts.as_ref().is_some_and(|value| value.list_changed);
+    let updates = filter.resource_subscriptions.as_ref().is_none_or(Vec::is_empty)
+        || capabilities.resources.as_ref().is_some_and(|value| value.subscribe);
+    if !tools || !resources || !prompts || !updates {
+        return Err(fastmcp_core::McpError::invalid_params(
+            "legacy peer does not advertise every requested watch capability",
+        ));
+    }
+    filter.validate_resource_subscriptions().map_err(|_| {
+        fastmcp_core::McpError::invalid_params(
+            "legacy watch resource filters must be bounded absolute URIs",
+        )
+    })?;
+    Ok(())
+}
+
+#[cfg(any(
+    all(unix, feature = "legacy-2024-11-05"),
+    feature = "websocket-experimental"
+))]
+fn selected_legacy_watch_notification(
+    filter: &fastmcp_protocol::SubscriptionFilter,
+    notification: &fastmcp_protocol::JsonRpcRequest,
+) -> bool {
+    match notification.method.as_str() {
+        "notifications/tools/list_changed" => filter.tools_list_changed == Some(true),
+        "notifications/resources/list_changed" => filter.resources_list_changed == Some(true),
+        "notifications/prompts/list_changed" => filter.prompts_list_changed == Some(true),
+        "notifications/resources/updated" => notification
+            .params
+            .as_ref()
+            .and_then(|params| params.get("uri"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|uri| {
+                filter.resource_subscriptions.as_ref().is_some_and(|resources| {
+                    resources.iter().any(|requested| requested == uri)
+                })
+            }),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum WatchEnd {
     EventLimit,
@@ -8385,7 +8447,10 @@ impl WatchOutput {
 
     /// Legacy catalog notifications are connection-scoped; this record describes
     /// local readiness after capability checks and resource-control responses.
-    #[cfg(feature = "websocket-experimental")]
+    #[cfg(any(
+        all(unix, feature = "legacy-2024-11-05"),
+        feature = "websocket-experimental"
+    ))]
     fn legacy_ready(
         &mut self,
         cx: &Cx,
@@ -8409,7 +8474,10 @@ impl WatchOutput {
         Ok(())
     }
 
-    #[cfg(feature = "websocket-experimental")]
+    #[cfg(any(
+        all(unix, feature = "legacy-2024-11-05"),
+        feature = "websocket-experimental"
+    ))]
     fn observe_legacy(
         &mut self,
         cx: &Cx,
@@ -8696,7 +8764,7 @@ async fn stdio_watch(
     output: &mut WatchOutput,
 ) -> McpResult<WatchEnd> {
     let remaining = watch_remaining(cx, control.budget)?;
-    let builder = client_builder_for_protocol_policy(CliProtocolPolicy::ModernOnly)?
+    let builder = client_builder_for_protocol_policy(watch.protocol_policy)?
         .owned_process_group(true)
         .auto_initialize(true)
         .connection_retry_policy(
@@ -8718,6 +8786,14 @@ async fn stdio_watch(
         .await?;
     let cancellation = fastmcp_core::McpRequestCancellation::new();
     let acquisition = async {
+        if client.selected_protocol_era() == Some(ProtocolEra::Legacy2024) {
+            #[cfg(feature = "legacy-2024-11-05")]
+            return legacy_stdio_watch(cx, &mut client, &filter, control, output).await;
+            #[cfg(not(feature = "legacy-2024-11-05"))]
+            return Err(fastmcp_core::McpError::invalid_request(
+                "legacy watch requires the exact MCP 2024-11-05 adapter",
+            ));
+        }
         control
             .wait(cx, async {
                 client.open_subscriptions_listener_with_cx(cx, &cancellation, filter)
@@ -8745,13 +8821,90 @@ async fn stdio_watch(
         // Attempt cancellation, then always close/reap the owned child even
         // when committing that control fails. Closing has its own bounded
         // settlement and does not start a fresh watch.
-        let cancelled = client.cancel_live_catalog_subscription(cx)
-            .map_err(|error| operation_failure(error, "watch cancellation could not be committed"));
+        let cancelled = if client.selected_protocol_era() == Some(ProtocolEra::Modern2026) {
+            client.cancel_live_catalog_subscription(cx).map_err(|error| {
+                operation_failure(error, "watch cancellation could not be committed")
+            })
+        } else {
+            // Exact-2024 subscriptions belong to this connection. Closing it
+            // retires every subscription without issuing a modern control.
+            Ok(())
+        };
         let closed = client.close_with_cx(cx).await
             .map_err(|error| operation_failure(error, "watch subprocess cleanup failed"));
         cancelled.and(closed)
     })
     .await
+}
+
+#[cfg(all(unix, feature = "legacy-2024-11-05"))]
+async fn legacy_stdio_watch(
+    cx: &Cx,
+    client: &mut Client,
+    filter: &fastmcp_protocol::SubscriptionFilter,
+    control: &mut WatchControl,
+    output: &mut WatchOutput,
+) -> McpResult<WatchEnd> {
+    use fastmcp_protocol::{LegacyCoreRequest, SubscribeResourceParams};
+
+    // Admit the entire selection before the first subscription. Catalog
+    // changes are connection-scoped in exact 2024; only resource updates
+    // require an explicit control request. Never fetch the watched URI.
+    validate_legacy_watch_capabilities(client.server_capabilities(), filter)?;
+    for uri in filter.resource_subscriptions.iter().flatten() {
+        control
+            .wait(cx, async {
+                client
+                    .request_legacy_core_with_cx(
+                        cx,
+                        LegacyCoreRequest::ResourcesSubscribe(SubscribeResourceParams {
+                            uri: uri.clone(),
+                        }),
+                    )
+                    .await
+                    .map_err(|error| {
+                        operation_failure(
+                            error,
+                            "legacy watch resource subscription was not admitted",
+                        )
+                    })?;
+                Ok(())
+            })
+            .await?;
+    }
+    // Notifications received while subscription responses were pending stay
+    // queued until all controls have succeeded and local readiness is visible.
+    output.legacy_ready(cx, control.budget, filter)?;
+    loop {
+        let notification = control
+            .wait(cx, async {
+                if let Some(notification) = client.take_legacy_notification() {
+                    return Ok(Some(notification));
+                }
+                // Reuse the sole negotiated reader: it preserves partial
+                // frames, correlates sibling responses, and services reverse
+                // requests. No keepalive or synthetic request is necessary.
+                client.drive_yielding_stdio_slice().map_err(|error| {
+                    operation_failure(
+                        error,
+                        "legacy stdio watch ended before its event limit; observation is incomplete",
+                    )
+                })?;
+                asupersync::runtime::yield_now().await;
+                Ok(client.take_legacy_notification())
+            })
+            .await?;
+        if let Some(notification) = notification
+            && selected_legacy_watch_notification(filter, &notification)
+            && let Some(end) = output.observe_legacy(cx, control.budget, &notification)?
+        {
+            return Ok(end);
+        }
+        // Valid unselected categories and URIs spend the original deadline,
+        // never the event allowance. Yield even when a notification was queued.
+        watch_remaining(cx, control.budget)?;
+        asupersync::runtime::yield_now().await;
+    }
 }
 
 #[cfg(unix)]

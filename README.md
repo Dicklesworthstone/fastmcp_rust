@@ -1689,9 +1689,10 @@ locally; peer-supplied error metadata cannot impersonate local diagnostics.
 `fastmcp watch` streams tool, resource, and prompt catalog changes, plus
 updates for exact resource URIs. Select a stdio server with `--server`, an HTTP
 endpoint with `--http-url`, or an experimental WebSocket endpoint with
-`--websocket-url`. The default policy is `modern-only`; stdio and HTTP require
-that policy. Each admitted acknowledgement and selected notification is emitted
-immediately.
+`--websocket-url`. The default policy is `modern-only`; HTTP requires that
+policy. Stdio and WebSocket also accept `auto` and `legacy-only` when the
+exact-2024 adapter is enabled. Each admitted acknowledgement or local readiness
+record and selected notification is emitted immediately.
 
 ```bash
 cargo run -p fastmcp-cli -- watch \
@@ -1730,8 +1731,9 @@ cargo run -p fastmcp-cli -- watch \
   --restart-attempts 3 --timeout 120 --max-events 100 --json
 ```
 
-This option requires `--server`. After an acknowledged listener loses its
-process, locally observed natural exit evidence can authorize a replacement.
+This option requires `--server` and `--protocol-policy modern-only`. After an
+acknowledged listener loses its process, locally observed natural exit evidence
+can authorize a replacement.
 The supervisor preserves the original executable, environment, working
 directory, and filters, performs fresh discovery, and requires a fresh
 subscription acknowledgement. Stdio `observation-gap` and `recovered` records
@@ -1765,8 +1767,28 @@ constructing a new one is an explicit new observation decision.
 The sealed `modern::HttpClient` facade exposes the same constructor. Drive its
 watch with `client.next_recovering_subscription_event(cx, &mut watch).await`.
 
-With `websocket-experimental` and `legacy-2024-11-05`, WebSocket watch also
-accepts `--protocol-policy legacy-only` or `auto`:
+With the default `legacy-2024-11-05` feature, stdio watch can observe exact-2024
+servers directly or use the client's existing Auto negotiation:
+
+```bash
+cargo run -p fastmcp-cli -- watch \
+  --server /path/to/mcp-server --protocol-policy auto \
+  --tools --resources --resource 'file:///workspace/notes.md' \
+  --timeout 120 --max-events 100 --json
+```
+
+`legacy-only` starts with exact-2024 initialization. `auto` first probes modern
+support; only the client's admitted fallback can start a fresh legacy process.
+The selected connection keeps that era for the entire watch. Legacy stdio
+observation drives the existing bounded receive pump without keepalive
+requests or a second reader. It preserves partial frames between receive turns
+and closes the owned process group on event-limit completion, failure, timeout,
+or a termination signal. Legacy watches do not restart after observation
+begins; `--restart-attempts` with `auto` or `legacy-only` is rejected before
+launching a process.
+
+With `websocket-experimental` and `legacy-2024-11-05`, WebSocket watch accepts
+the same policies:
 
 ```bash
 cargo run -p fastmcp-cli --features websocket-experimental,legacy-2024-11-05 -- watch \
