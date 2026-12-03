@@ -457,6 +457,23 @@ fn run_handler_invocation_benchmarks(
         .expect("connect modern MemoryClient");
         let cancellation = McpRequestCancellation::new();
 
+        if live_iterations >= 20 {
+            for _ in 0..10 {
+                let CoreResult::Final(FinalCoreResult::ToolsCall { .. }) = client
+                    .call_tool(
+                        &cx,
+                        &cancellation,
+                        "bench_echo",
+                        serde_json::json!({"message": "warmup"}),
+                    )
+                    .await
+                    .expect("warmup tools/call bench_echo")
+                else {
+                    panic!("expected FinalCoreResult::ToolsCall during warmup");
+                };
+            }
+        }
+
         let mut sample_nanos = Vec::with_capacity(live_iterations as usize);
         let start = Instant::now();
         for _ in 0..live_iterations {
