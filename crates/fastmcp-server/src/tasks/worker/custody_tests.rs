@@ -1090,7 +1090,7 @@ fn async_worker_real_service_keeps_committed_receipt_without_late_application_po
             let effects_in_lab = Arc::clone(&effects);
             let service_context = Arc::new(Mutex::new(None));
             let captured_service = Arc::clone(&service_context);
-            asupersync::lab::run_async_under_lab(0xA51C_2026, move |cx| async move {
+            let ((), report) = asupersync::lab::run_async_under_lab(0xA51C_2026, move |cx| async move {
                 let mut running = cx
                     .spawn(move |service_cx| async move {
                         *captured_service.lock().unwrap() = Some(service_cx.clone());
@@ -1153,6 +1153,10 @@ fn async_worker_real_service_keeps_committed_receipt_without_late_application_po
                     "settlement cannot resume expired/cancelled/revoked application code: {interruption:?}"
                 );
             });
+            assert!(
+                report.lab_test_passed(),
+                "custody receipt lab run ({interruption:?}) must satisfy runtime oracles: {report:?}"
+            );
             assert!(
                 matches!(fixture.snapshot().task(), FinalTask::Completed { .. }),
                 "committed result survives {interruption:?}"

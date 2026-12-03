@@ -1106,7 +1106,7 @@ impl RecoveryVirtualHost {
     fn advance(&self, nanos: u64) {
         self.runtime.block_on(async {
             self.clock.advance(nanos);
-            self.timer.process_timers();
+            let _ = self.timer.process_timers();
         });
     }
 

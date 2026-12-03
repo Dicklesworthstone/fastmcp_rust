@@ -14250,7 +14250,9 @@ mod tests {
         }
 
         fn run_case(case: Case) {
-            asupersync::lab::run_async_under_lab(0x715C_2026 + case as u64, move |cx| async move {
+            let ((), report) = asupersync::lab::run_async_under_lab(
+                0x715C_2026 + case as u64,
+                move |cx| async move {
                 let (inner, clock) = in_memory_store_with_test_clock(2);
                 let polls = Arc::new(AtomicUsize::new(0));
                 let gate = Arc::new(ProofGate::default());
@@ -14391,6 +14393,10 @@ mod tests {
                 assert!(inner.execution_admission.state.lock().unwrap().reservations.is_empty());
                 assert_final_task_payload_accounting(&inner);
             });
+            assert!(
+                report.lab_test_passed(),
+                "async supervisor lab run ({case:?}) must satisfy runtime oracles: {report:?}"
+            );
         }
 
         #[test]
