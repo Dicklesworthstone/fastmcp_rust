@@ -6929,6 +6929,22 @@ def discovery(request):
         '_meta': {'io.modelcontextprotocol/serverInfo': {
             'name': 'watch-peer', 'version': '1'}}}}
 
+def legacy_initialize(request):
+    return {'jsonrpc': '2.0', 'id': request['id'], 'result': {
+        'protocolVersion': '2024-11-05',
+        'capabilities': {
+            'tools': {'listChanged': mode != 'legacy_missing_tools'},
+            'resources': {'listChanged': True,
+                          'subscribe': mode != 'legacy_missing_subscribe'},
+            'prompts': {'listChanged': True}},
+        'serverInfo': {'name': 'legacy-watch-peer', 'version': '1'}}}
+
+def legacy_event(method, uri=None):
+    params = {'_meta': {'watchCanary': canary}}
+    if uri is not None:
+        params['uri'] = uri
+    return {'jsonrpc': '2.0', 'method': method, 'params': params}
+
 def exit_after_committed_frames():
     parent = os.getpid()
     if os.fork() == 0:
@@ -7002,11 +7018,52 @@ def stream(request, attempt=1):
     return frames
 
 if transport == 'stdio':
+    initialized = False
     for line in sys.stdin:
         request = json.loads(line)
         log({'kind': 'request', 'request': request, 'generation': generation})
         if request['method'] == 'server/discover':
-            print(json.dumps(discovery(request)), flush=True)
+            if mode.startswith('legacy_'):
+                # Auto must retire this probe child and initialize a fresh
+                # process; a discovery error never selects this connection.
+                print(json.dumps({'jsonrpc': '2.0', 'id': request['id'],
+                    'error': {'code': -32601, 'message': 'Method not found'}}),
+                    flush=True)
+            else:
+                print(json.dumps(discovery(request)), flush=True)
+        elif request['method'] == 'initialize' and mode.startswith('legacy_'):
+            assert request['params']['protocolVersion'] == '2024-11-05'
+            print(json.dumps(legacy_initialize(request)), flush=True)
+        elif request['method'] == 'notifications/initialized' and mode.startswith('legacy_'):
+            initialized = True
+        elif request['method'] == 'resources/subscribe' and mode.startswith('legacy_'):
+            assert initialized
+            assert request['params']['uri'] == resource_uri
+            if mode == 'legacy_success':
+                # This valid notification precedes the subscription response.
+                # The CLI must retain it, then report local readiness first.
+                print(json.dumps(legacy_event('notifications/tools/list_changed')), flush=True)
+            print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': {}}), flush=True)
+            if mode in ['legacy_fragmented', 'legacy_partial']:
+                frame = json.dumps(legacy_event('notifications/resources/updated', resource_uri)) + '\n'
+                middle = len(frame) // 2
+                sys.stdout.write(frame[:middle])
+                sys.stdout.flush()
+                log({'kind': 'partial', 'generation': generation})
+                if mode == 'legacy_fragmented':
+                    # More than one native receive slice, without a frame
+                    # deadline or a second reader discarding the prefix.
+                    time.sleep(0.075)
+                    sys.stdout.write(frame[middle:])
+                    sys.stdout.flush()
+            elif mode == 'legacy_success':
+                for frame in [
+                    legacy_event('notifications/prompts/list_changed'),
+                    legacy_event('notifications/resources/list_changed'),
+                    legacy_event('notifications/resources/updated', resource_uri + '-foreign'),
+                    legacy_event('notifications/resources/updated', resource_uri),
+                ]:
+                    print(json.dumps(frame), flush=True)
         elif request['method'] == 'subscriptions/listen':
             for frame in stream(request, generation):
                 print(json.dumps(frame), flush=True)
@@ -7182,6 +7239,41 @@ else:
             command
         }
 
+        fn legacy_command(
+            &self,
+            policy: &str,
+            max_events: u64,
+            timeout: u64,
+            json: bool,
+        ) -> Command {
+            assert!(self.endpoint.is_none());
+            let mut command = Command::new(get_binary_path());
+            command
+                .args(["watch", "--tools", "--resource"])
+                .arg(&self.uri)
+                .args(["--protocol-policy", policy, "--server", "python3"])
+                .arg("--max-events")
+                .arg(max_events.to_string())
+                .arg("--timeout")
+                .arg(timeout.to_string())
+                .env("FASTMCP_CHECK_FOR_UPDATES", "0");
+            if json {
+                command.arg("--json");
+            }
+            for argument in [
+                "-u",
+                self.script.to_str().unwrap(),
+                self.mode,
+                self.log.to_str().unwrap(),
+                "stdio",
+                "unused",
+                &self.uri,
+            ] {
+                command.arg("--server-arg").arg(argument);
+            }
+            command
+        }
+
         fn records(&self) -> Vec<Value> {
             std::fs::read_to_string(&self.log)
                 .unwrap_or_default()
@@ -7347,6 +7439,249 @@ else:
         String::from_utf8(output.stdout.clone()).unwrap().lines()
             .map(|line| serde_json::from_str(line).expect("one complete JSON value per output line"))
             .collect()
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    fn assert_legacy_stdio_lifecycle(peer: &Peer, policy: &str, subscribed: bool) {
+        let requests = peer.requests();
+        let mut expected = Vec::new();
+        if policy == "auto" {
+            expected.push("server/discover");
+        }
+        expected.extend(["initialize", "notifications/initialized"]);
+        if subscribed {
+            expected.push("resources/subscribe");
+        }
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request["method"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected,
+            "legacy observation must not invent a modern listen, ping, retry or cancellation",
+        );
+        let initialization = requests
+            .iter()
+            .find(|request| request["method"] == "initialize")
+            .unwrap();
+        assert_eq!(initialization["params"]["protocolVersion"], "2024-11-05");
+        if subscribed {
+            let subscription = requests.last().unwrap();
+            assert_eq!(subscription["params"]["uri"], peer.uri);
+            assert!(
+                subscription["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"]
+                    .is_null(),
+                "exact-2024 resource control must not carry modern protocol metadata",
+            );
+        }
+        let records = peer.records();
+        let processes = records
+            .iter()
+            .filter(|record| record["kind"] == "started")
+            .collect::<Vec<_>>();
+        let generations = if policy == "auto" { 2 } else { 1 };
+        assert_eq!(processes.len(), generations);
+        if policy == "auto" {
+            assert_ne!(processes[0]["pid"], processes[1]["pid"]);
+            assert_ne!(processes[0]["pgid"], processes[1]["pgid"]);
+            let first_methods = records
+                .iter()
+                .filter(|record| record["kind"] == "request" && record["generation"] == 1)
+                .map(|record| record["request"]["method"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(first_methods, ["server/discover"]);
+            assert_eq!(
+                records
+                    .iter()
+                    .find(|record| record["kind"] == "request" && record["generation"] == 2)
+                    .unwrap()["request"]["method"],
+                "initialize",
+                "Auto fallback must initialize a fresh child, not reuse the failed probe",
+            );
+        }
+        peer.assert_stdio_generations_closed(generations);
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn cli_core_watch_legacy_stdio_filters_notifications_after_local_readiness() {
+        for policy in ["legacy-only", "auto"] {
+            let peer = Peer::start("legacy_success", false);
+            let output = run_with_deadline(
+                peer.legacy_command(policy, 2, 5, true),
+                Duration::from_secs(12),
+            )
+            .expect("legacy observation and owned subprocess cleanup stay bounded");
+            assert!(output.status.success(), "{}", stderr_str(&output));
+            let records = records(&output);
+            assert_eq!(
+                records
+                    .iter()
+                    .map(|record| record["event"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["ready", "notification", "notification", "ended"],
+            );
+            for record in &records {
+                assert_eq!(record["schema"], "fastmcp.cli.watch/v1");
+                assert_eq!(record["protocolVersion"], "2024-11-05");
+            }
+            assert_eq!(
+                records[0]["data"],
+                json!({
+                    "source": "local",
+                    "notifications": {
+                        "toolsListChanged": true,
+                        "resourceSubscriptions": [peer.uri],
+                    },
+                }),
+            );
+            assert_eq!(
+                records[1]["data"]["method"],
+                "notifications/tools/list_changed",
+                "a notification queued before the subscribe reply must survive readiness",
+            );
+            assert_eq!(records[2]["data"]["method"], "notifications/resources/updated");
+            assert_eq!(records[2]["data"]["params"]["uri"], peer.uri);
+            assert_eq!(
+                records[2]["data"]["params"]["_meta"]["watchCanary"],
+                "watch-peer-secret-\u{1b}[31m\nnext-line",
+            );
+            assert_eq!(records[3]["data"], json!({"reason": "max_events", "events": 2}));
+            assert_legacy_stdio_lifecycle(&peer, policy, true);
+        }
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn cli_core_watch_legacy_stdio_missing_capability_refuses_before_subscribe() {
+        for mode in ["legacy_missing_tools", "legacy_missing_subscribe"] {
+            let peer = Peer::start(mode, false);
+            let output = run_with_deadline(
+                peer.legacy_command("legacy-only", 2, 5, true),
+                Duration::from_secs(12),
+            )
+            .expect("capability refusal must still settle its owned child");
+            assert!(!output.status.success(), "{mode} must refuse the complete selection");
+            assert!(output.stdout.is_empty(), "no local readiness before capability admission");
+            assert!(stderr_str(&output).contains("capabilit"), "{}", stderr_str(&output));
+            assert!(!stderr_str(&output).contains("watch-peer-secret"));
+            assert_legacy_stdio_lifecycle(&peer, "legacy-only", false);
+        }
+    }
+
+    #[test]
+    fn cli_core_watch_modern_only_does_not_downgrade_to_legacy_stdio() {
+        let peer = Peer::start("legacy_success", false);
+        let output = run_with_deadline(
+            peer.legacy_command("modern-only", 2, 5, true),
+            Duration::from_secs(12),
+        )
+        .expect("a rejected modern probe must still settle its owned child");
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            peer.requests()
+                .iter()
+                .map(|request| request["method"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["server/discover"],
+        );
+        peer.assert_stdio_generations_closed(1);
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn cli_core_watch_legacy_stdio_preserves_partial_frames_and_bounds_truncation() {
+        for mode in ["legacy_fragmented", "legacy_partial"] {
+            let peer = Peer::start(mode, false);
+            let fragmented = mode == "legacy_fragmented";
+            let started = Instant::now();
+            let output = run_with_deadline(
+                peer.legacy_command("legacy-only", 1, if fragmented { 5 } else { 1 }, true),
+                Duration::from_secs(12),
+            )
+            .expect("partial ingress must not strand the owned child");
+            assert_eq!(output.status.success(), fragmented, "{}", stderr_str(&output));
+            let records = records(&output);
+            assert_eq!(records[0]["event"], "ready");
+            if fragmented {
+                assert_eq!(records.len(), 3);
+                assert_eq!(records[1]["event"], "notification");
+                assert_eq!(records[1]["data"]["method"], "notifications/resources/updated");
+                assert_eq!(records[1]["data"]["params"]["uri"], peer.uri);
+                assert_eq!(records[2]["data"], json!({"reason": "max_events", "events": 1}));
+            } else {
+                assert_eq!(records.len(), 1, "an unfinished frame is never an event or completion");
+                assert!(stderr_str(&output).contains("--timeout"), "{}", stderr_str(&output));
+                assert!(!stdout_str(&output).contains("watch-peer-secret"));
+                assert!(started.elapsed() < Duration::from_secs(8));
+            }
+            assert!(peer.records().iter().any(|record| record["kind"] == "partial"));
+            assert_legacy_stdio_lifecycle(&peer, "legacy-only", true);
+        }
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn cli_core_watch_legacy_stdio_sigterm_settles_partial_ingress_and_owned_child() {
+        let peer = Peer::start("legacy_partial", false);
+        let stdout = peer.root.join("legacy-watch.stdout");
+        let stderr = peer.root.join("legacy-watch.stderr");
+        let mut command = peer.legacy_command("legacy-only", 2, 15, true);
+        command
+            .stdout(std::fs::File::create(&stdout).unwrap())
+            .stderr(std::fs::File::create(&stderr).unwrap());
+        let mut process = ProcessGroupGuard::spawn(&mut command);
+        let started = Instant::now();
+        loop {
+            let ready = std::fs::read_to_string(&stdout)
+                .unwrap_or_default()
+                .contains("\"event\":\"ready\"");
+            let partial = std::fs::read_to_string(&peer.log)
+                .unwrap_or_default()
+                .contains("\"kind\":\"partial\"");
+            if ready && partial {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "legacy watch never became ready");
+            std::thread::sleep(PROCESS_POLL_INTERVAL);
+        }
+        let pid = process.child_mut().id().to_string();
+        assert!(
+            Command::new("/bin/kill")
+                .args(["-TERM", "--", &pid])
+                .status()
+                .unwrap()
+                .success(),
+        );
+        let status = process
+            .wait_until(Duration::from_secs(8))
+            .expect("legacy signal cleanup must stay bounded despite an incomplete frame");
+        assert!(!status.success());
+        let stdout = std::fs::read_to_string(stdout).unwrap();
+        assert_eq!(stdout.lines().count(), 1);
+        assert!(stdout.contains("\"event\":\"ready\""));
+        assert!(!stdout.contains("\"event\":\"ended\""));
+        assert!(!std::fs::read_to_string(stderr).unwrap().contains("watch-peer-secret"));
+        assert_legacy_stdio_lifecycle(&peer, "legacy-only", true);
+    }
+
+    #[cfg(not(feature = "legacy-2024-11-05"))]
+    #[test]
+    fn cli_core_watch_legacy_stdio_without_feature_refuses_before_spawn() {
+        for policy in ["auto", "legacy-only"] {
+            let peer = Peer::start("legacy_success", false);
+            let output = run_with_deadline(
+                peer.legacy_command(policy, 2, 2, true),
+                Duration::from_secs(5),
+            )
+            .expect("unavailable policy must fail before a child exists");
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(stderr_str(&output).contains("FeatureUnavailable"), "{}", stderr_str(&output));
+            assert!(stderr_str(&output).contains("legacy-2024-11-05"));
+            assert!(!peer.log.exists(), "feature-disabled legacy watch spawned a child");
+        }
     }
 
     #[test]
@@ -7706,8 +8041,8 @@ else:
         let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
         for arguments in [
             vec![],
-            vec!["--tools", "--protocol-policy", "auto"],
-            vec!["--tools", "--protocol-policy", "legacy-only"],
+            vec!["--tools", "--protocol-policy", "auto", "--restart-attempts", "1"],
+            vec!["--tools", "--protocol-policy", "legacy-only", "--restart-attempts", "1"],
             vec!["--resource", "relative/path"],
             vec!["--tools", "--max-events", "0"],
             vec!["--tools", "--timeout", "0"],
@@ -7730,6 +8065,25 @@ else:
             let output = run_with_deadline(command, Duration::from_secs(5)).unwrap();
             assert!(!output.status.success());
             assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+
+        // HTTP still has only the modern subscription path. Stdio now admits
+        // both eras, but legacy/Auto restart remains an explicit unsupported
+        // combination tested above before process creation.
+        for policy in ["auto", "legacy-only"] {
+            let mut command = Command::new(get_binary_path());
+            command
+                .arg("watch")
+                .arg("--http-url")
+                .arg(&endpoint)
+                .args(["--tools", "--protocol-policy", policy]);
+            let output = run_with_deadline(command, Duration::from_secs(5)).unwrap();
+            assert!(!output.status.success());
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "unsupported HTTP watch policy must refuse before contact",
+            );
         }
 
         let mut command = Command::new(get_binary_path());

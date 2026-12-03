@@ -10,7 +10,7 @@ use asupersync::net::TcpStream;
 use asupersync::tls::TlsStream;
 use fastmcp_client::WebSocketClient;
 use fastmcp_core::{McpError, McpRequestCancellation};
-use fastmcp_protocol::CoreResult;
+use fastmcp_protocol::{ClientCapabilities, CoreResult};
 use fastmcp_transport::websocket::{AsyncWsClientTransport, WebSocketBearerToken};
 
 use super::*;
@@ -28,6 +28,7 @@ impl Connection {
         url: &str,
         bearer: Option<&WebSocketBearerToken>,
         protocol_policy: CliProtocolPolicy,
+        capabilities: ClientCapabilities,
         budget: OperationBudget,
     ) -> McpResult<Self> {
         let remaining = budget.remaining(cx)?;
@@ -35,7 +36,14 @@ impl Connection {
         asupersync::time::timeout(
             cx.now(),
             remaining,
-            Box::pin(Self::connect_with_policy(cx, url, bearer, protocol_policy, policy)),
+            Box::pin(Self::connect_with_policy(
+                cx,
+                url,
+                bearer,
+                protocol_policy,
+                capabilities,
+                policy,
+            )),
         )
         .await
         .map_err(|_| OperationBudget::timeout_error())?
@@ -48,6 +56,7 @@ impl Connection {
         url: &str,
         bearer: Option<&WebSocketBearerToken>,
         protocol_policy: CliProtocolPolicy,
+        capabilities: ClientCapabilities,
         policy: fastmcp_client::RequestTimeoutPolicy,
     ) -> McpResult<Self> {
         validate_websocket_cli_policy(protocol_policy)?;
@@ -71,7 +80,7 @@ impl Connection {
         }
         if endpoint.tls {
             Ok(Self::Tls(Box::new(
-                connect_client(cx, protocol_policy, policy, |factory_cx| {
+                connect_client(cx, protocol_policy, capabilities, policy, |factory_cx| {
                     let factory_cx = factory_cx.clone();
                     async move {
                         let transport = match bearer {
@@ -91,7 +100,7 @@ impl Connection {
             )))
         } else {
             Ok(Self::Plain(Box::new(
-                connect_client(cx, protocol_policy, policy, |factory_cx| {
+                connect_client(cx, protocol_policy, capabilities, policy, |factory_cx| {
                     let factory_cx = factory_cx.clone();
                     async move {
                         AsyncWsClientTransport::connect(&factory_cx, url)
@@ -146,6 +155,7 @@ impl Connection {
 async fn connect_client<IO, F, Fut>(
     cx: &Cx,
     protocol_policy: CliProtocolPolicy,
+    capabilities: ClientCapabilities,
     policy: fastmcp_client::RequestTimeoutPolicy,
     mut fresh_transport: F,
 ) -> McpResult<WebSocketClient<IO>>
@@ -158,6 +168,7 @@ where
         .protocol_plan(ClientProtocolPlan::websocket(
             protocol_policy.protocol_policy(),
         ))
+        .capabilities(capabilities)
         .request_timeout_policy(policy);
     // The native Auto driver owns fallback eligibility, first-connection
     // cleanup and the shared deadline. Every factory invocation receives its
@@ -248,6 +259,7 @@ pub(super) async fn watch(
                 url,
                 bearer.as_ref(),
                 options.protocol_policy,
+                ClientCapabilities::default(),
                 budget,
             ),
         )
@@ -312,22 +324,74 @@ pub(super) async fn operation(
     budget: OperationBudget,
     mode: CallTaskMode,
 ) -> McpResult<Option<CoreResult>> {
+    #[cfg(unix)]
+    let mut interaction = connection
+        .interactive_input
+        .then(|| {
+            interactive_input::Session::open(cx, connection, operation.method(), &parameters, budget)
+        })
+        .transpose()?;
+    #[cfg(unix)]
+    let cancellation = McpRequestCancellation::new();
     let bearer = read_websocket_bearer_token(url, connection.bearer_token_file.as_deref())?;
-    let mut client = Connection::connect(cx, url, bearer.as_ref(), connection.protocol_policy, budget).await?;
-    let acquisition = match &mut client {
-        Connection::Plain(client) => {
-            Box::pin(execute(
-                cx, client, connection, operation, parameters, budget, mode,
-            ))
-            .await
-        }
-        Connection::Tls(client) => {
-            Box::pin(execute(
-                cx, client, connection, operation, parameters, budget, mode,
-            ))
-            .await
-        }
+    let connect = Connection::connect(
+        cx,
+        url,
+        bearer.as_ref(),
+        connection.protocol_policy,
+        operation_input_capabilities(&connection.input_capability),
+        budget,
+    );
+    #[cfg(unix)]
+    let mut client = match interaction.as_mut() {
+        Some(interaction) => interaction.wait(cx, &cancellation, connect).await?,
+        None => connect.await?,
     };
+    #[cfg(not(unix))]
+    let mut client = connect.await?;
+    let acquisition = async {
+        #[cfg(unix)]
+        if let Some(interaction) = interaction.as_mut() {
+            let result = match &mut client {
+                Connection::Plain(client) => {
+                    Box::pin(interaction.websocket_operation(
+                        cx,
+                        client,
+                        &cancellation,
+                        operation.method(),
+                        parameters,
+                    ))
+                    .await
+                }
+                Connection::Tls(client) => {
+                    Box::pin(interaction.websocket_operation(
+                        cx,
+                        client,
+                        &cancellation,
+                        operation.method(),
+                        parameters,
+                    ))
+                    .await
+                }
+            };
+            return result.map(Some);
+        }
+        match &mut client {
+            Connection::Plain(client) => {
+                Box::pin(execute(
+                    cx, client, connection, operation, parameters, budget, mode,
+                ))
+                .await
+            }
+            Connection::Tls(client) => {
+                Box::pin(execute(
+                    cx, client, connection, operation, parameters, budget, mode,
+                ))
+                .await
+            }
+        }
+    }
+    .await;
     finish_inspect_acquisition_async(acquisition, client.close(cx)).await
 }
 
@@ -484,7 +548,15 @@ pub(super) async fn inspect(
 ) -> McpResult<()> {
     let budget = OperationBudget::new(timeout)?;
     let bearer = read_websocket_bearer_token(url, bearer_token_file)?;
-    let mut client = Connection::connect(cx, url, bearer.as_ref(), protocol_policy, budget).await?;
+    let mut client = Connection::connect(
+        cx,
+        url,
+        bearer.as_ref(),
+        protocol_policy,
+        ClientCapabilities::default(),
+        budget,
+    )
+    .await?;
     let acquisition = async {
         let session = client.session();
         let info =
@@ -556,7 +628,14 @@ pub(super) async fn test(
     let connection = bounded_websocket_test(
         cx,
         budget.remaining(cx)?,
-        Connection::connect_with_policy(cx, url, bearer.as_ref(), protocol_policy, policy),
+        Connection::connect_with_policy(
+            cx,
+            url,
+            bearer.as_ref(),
+            protocol_policy,
+            ClientCapabilities::default(),
+            policy,
+        ),
     )
     .await;
     let mut client = match connection {
@@ -729,8 +808,15 @@ pub(super) async fn tasks(
         deadline: budget.deadline,
     };
     let bearer = read_websocket_bearer_token(url, bearer_token_file)?;
-    let mut client =
-        Connection::connect(cx, url, bearer.as_ref(), CliProtocolPolicy::ModernOnly, operation_budget).await?;
+    let mut client = Connection::connect(
+        cx,
+        url,
+        bearer.as_ref(),
+        CliProtocolPolicy::ModernOnly,
+        ClientCapabilities::default(),
+        operation_budget,
+    )
+    .await?;
     // Keep the connection outside the timeout future so cleanup still runs
     // when an in-flight RPC, output or subscription wait is abandoned.
     let acquisition = async {
@@ -1013,7 +1099,12 @@ mod bearer_tests {
                 std::time::Duration::from_secs(2),
             ).unwrap();
             let result = Connection::connect_with_policy(
-                &cx, &endpoint, Some(&token), CliProtocolPolicy::ModernOnly, policy,
+                &cx,
+                &endpoint,
+                Some(&token),
+                CliProtocolPolicy::ModernOnly,
+                ClientCapabilities::default(),
+                policy,
             ).await;
             let Err(error) = result else { panic!("plaintext bearer connection was admitted"); };
             assert!(error.message.contains("wss://"));

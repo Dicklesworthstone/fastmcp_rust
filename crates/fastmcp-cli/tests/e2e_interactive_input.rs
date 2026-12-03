@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 const HARNESS: &str = r#"
+import base64
 import errno
 import fcntl
+import hashlib
 import http.server
 import json
 import os
@@ -20,6 +22,8 @@ import pathlib
 import pty
 import select
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import termios
@@ -116,6 +120,130 @@ class Peer:
 def envelope(request, result):
     return {"jsonrpc": "2.0", "id": request["id"], "result": result}
 
+class WebSocketPeer:
+    def __init__(self, peer):
+        self.peer = peer
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(4)
+        self.listener.settimeout(0.05)
+        self.endpoint = "ws://127.0.0.1:" + str(self.listener.getsockname()[1]) + "/mcp"
+        self.connections = 0
+        self.closes = 0
+        self.errors = []
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    @staticmethod
+    def read_exact(stream, count):
+        result = bytearray()
+        while len(result) < count:
+            chunk = stream.recv(count - len(result))
+            if not chunk:
+                raise EOFError("WebSocket peer closed without its close frame")
+            result.extend(chunk)
+        return bytes(result)
+
+    @staticmethod
+    def send(stream, opcode, payload):
+        assert len(payload) <= 1024 * 1024
+        header = bytes([0x80 | opcode])
+        if len(payload) < 126:
+            header += bytes([len(payload)])
+        elif len(payload) <= 65535:
+            header += b"\x7e" + struct.pack("!H", len(payload))
+        else:
+            header += b"\x7f" + struct.pack("!Q", len(payload))
+        stream.sendall(header + payload)
+
+    def connection(self, stream):
+        stream.settimeout(12)
+        upgrade = bytearray()
+        while not upgrade.endswith(b"\r\n\r\n"):
+            upgrade.extend(self.read_exact(stream, 1))
+            assert len(upgrade) <= 16384, "unbounded WebSocket upgrade"
+        lines = upgrade.decode("ascii").split("\r\n")
+        assert lines[0] == "GET /mcp HTTP/1.1", lines[0]
+        headers = {key.lower(): value.strip()
+                   for key, value in (line.split(":", 1) for line in lines[1:] if line)}
+        assert headers["upgrade"].lower() == "websocket"
+        assert "upgrade" in headers["connection"].lower()
+        assert headers["sec-websocket-version"] == "13"
+        assert len(base64.b64decode(headers["sec-websocket-key"], validate=True)) == 16
+        accept = base64.b64encode(hashlib.sha1(
+            (headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()
+        ).digest())
+        stream.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                       b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        while True:
+            first, second = self.read_exact(stream, 2)
+            assert first & 0xF0 == 0x80, "expected one complete uncompressed frame"
+            assert second & 0x80, "client frame was not masked"
+            opcode = first & 0x0F
+            size = second & 0x7F
+            if size == 126:
+                size = struct.unpack("!H", self.read_exact(stream, 2))[0]
+            elif size == 127:
+                size = struct.unpack("!Q", self.read_exact(stream, 8))[0]
+            assert size <= 1024 * 1024, "unbounded WebSocket frame"
+            mask = self.read_exact(stream, 4)
+            payload = self.read_exact(stream, size)
+            payload = bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
+            if opcode == 8:
+                assert size <= 125
+                self.closes += 1
+                try:
+                    self.send(stream, 8, payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    # Native bounded cleanup may release both I/O halves as
+                    # soon as its complete Close has been written.
+                    pass
+                return
+            if opcode == 9:
+                assert size <= 125
+                self.send(stream, 10, payload)
+                continue
+            if opcode == 10:
+                continue
+            assert opcode == 1, "MCP must use JSON text frames"
+            request = json.loads(payload)
+            result = self.peer.respond(request)
+            if result is not None:
+                self.send(stream, 1, json.dumps(envelope(request, result)).encode())
+
+    def serve(self):
+        try:
+            while not self.stopping.is_set():
+                try:
+                    stream, _ = self.listener.accept()
+                except socket.timeout:
+                    continue
+                self.connections += 1
+                with stream:
+                    self.connection(stream)
+        except BaseException as error:
+            self.errors.append(type(error).__name__ + ": " + str(error))
+
+    def finish(self, expected_connections):
+        self.stopping.set()
+        self.thread.join(timeout=2)
+        assert not self.thread.is_alive(), "WebSocket connection was not closed by the CLI"
+        # Count any unexpected reconnect still queued when the command exited.
+        self.listener.setblocking(False)
+        try:
+            while True:
+                stream, _ = self.listener.accept()
+                self.connections += 1
+                stream.close()
+        except BlockingIOError:
+            pass
+        finally:
+            self.listener.close()
+        assert not self.errors, self.errors
+        assert self.connections == expected_connections, self.connections
+        assert self.closes == expected_connections, self.closes
+
 def requests(log, method):
     if not pathlib.Path(log).exists():
         return []
@@ -161,6 +289,7 @@ def run(binary, directory, transport, method, mode):
     log = directory / "peer.jsonl"
     peer = Peer(mode, method, log)
     httpd = None
+    websocket = None
     if transport == "http":
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -180,6 +309,12 @@ def run(binary, directory, transport, method, mode):
         httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         endpoint = ["--http-url", "http://127.0.0.1:" + str(httpd.server_port) + "/mcp"]
+    elif transport == "websocket":
+        websocket = WebSocketPeer(peer)
+        endpoint = ["--websocket-url", websocket.endpoint]
+        if mode == "no_terminal_bearer":
+            endpoint = ["--websocket-url", websocket.endpoint.replace("ws://", "wss://", 1),
+                        "--bearer-token-file", str(directory / "unopened-private-credential")]
     else:
         endpoint = ["--server", sys.executable]
         for argument in [str(pathlib.Path(__file__).resolve()), "peer", mode, method, str(log)]:
@@ -198,7 +333,7 @@ def run(binary, directory, transport, method, mode):
     terminal = bytearray()
     prompts = 0
     try:
-        if mode in ("no_terminal", "url_capability"):
+        if mode in ("no_terminal", "no_terminal_bearer", "url_capability"):
             completed = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, start_new_session=True, timeout=6)
             assert completed.returncode != 0
@@ -299,6 +434,9 @@ def run(binary, directory, transport, method, mode):
             output = json.loads(stdout)
             assert "foreground terminal process group" in output["error"]["message"], output
             return
+        if websocket is not None and prompts:
+            assert b'"transport": "websocket"' in terminal
+            assert json.dumps(websocket.endpoint).encode().replace(b"/", b"\\/") in terminal
         observed = requests(log, method)
         assert observed, "the selected operation never reached its peer"
         if mode in ("happy", "correct", "decline", "state_only"):
@@ -341,6 +479,10 @@ def run(binary, directory, transport, method, mode):
         if httpd is not None:
             httpd.shutdown()
             httpd.server_close()
+        if websocket is not None:
+            websocket.finish(0 if mode in (
+                "no_terminal", "no_terminal_bearer", "background", "url_capability"
+            ) else 1)
 
 if sys.argv[1] == "terminal":
     # Claim the controlling terminal after exec, avoiding Python preexec_fn
@@ -449,5 +591,44 @@ fn interactive_cli_never_offers_secret_or_truncated_forms_for_approval() {
         for mode in ["secret_form", "oversized"] {
             run(transport, "tools/call", mode);
         }
+    }
+}
+
+#[cfg(feature = "websocket-experimental")]
+#[test]
+fn interactive_websocket_cli_completes_tools_resources_and_prompts_on_one_connection() {
+    for method in ["tools/call", "resources/read", "prompts/get"] {
+        run("websocket", method, "happy");
+    }
+}
+
+#[cfg(feature = "websocket-experimental")]
+#[test]
+fn interactive_websocket_cli_preserves_review_edits_declines_and_state_only_rounds() {
+    for mode in ["correct", "decline", "state_only"] {
+        run("websocket", "tools/call", mode);
+    }
+}
+
+#[cfg(feature = "websocket-experimental")]
+#[test]
+fn interactive_websocket_cli_cancellation_and_deadlines_never_submit_unapproved_continuations() {
+    for mode in ["cancel", "signal", "timeout", "deadline", "queued"] {
+        run("websocket", "tools/call", mode);
+    }
+}
+
+#[cfg(feature = "websocket-experimental")]
+#[test]
+fn interactive_websocket_cli_refuses_unapproved_and_unreviewable_input() {
+    for mode in [
+        "no_terminal",
+        "no_terminal_bearer",
+        "background",
+        "url_capability",
+        "secret_form",
+        "oversized",
+    ] {
+        run("websocket", "tools/call", mode);
     }
 }
