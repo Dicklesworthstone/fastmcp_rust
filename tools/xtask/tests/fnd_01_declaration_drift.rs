@@ -54,14 +54,16 @@ fn parse(path: &str) -> toml::Value {
 
 const POLICY: &str = "evidence/fnd-01/dependency-verification.toml";
 
-/// The ten drifts measured on 2026-09-19 (recorded on bd-dmnn6) plus the two
+/// The ten drifts measured on 2026-09-19 (recorded on bd-dmnn6), plus the two
 /// dependency-pin drifts baselined on 2026-11-20 under `bd-oi73c` (documented
 /// in `UPGRADE_LOG.md`: `serde_json =1.0.154` required by `bd-5kreb`'s `-0`
-/// preservation in `common_types.rs`, and `zeroize =1.9.1`), against these
-/// exact inputs:
+/// preservation in `common_types.rs`, and `zeroize =1.9.1`), plus
+/// `dependency.url` (`=2.5.9`, intentionally bumped in `1fd4b6c4` on
+/// 2026-11-23 and documented in `UPGRADE_LOG.md`) baselined on 2026-12-02,
+/// against these exact inputs:
 ///
-///     Cargo.toml           blob a4e631904721ba69c1b5c073f7db83a127635ebf
-///     rust-toolchain.toml  blob e36bd453a98fc579be6afd951f5ef5b7cc170469
+///     Cargo.toml           blob c76878562ec3540cfe77e71fcab7aa5d32b18146
+///     rust-toolchain.toml  blob b3534cdf9afa71f52a52df6b879dce35fc432367
 ///
 /// (Original 2026-09-19 `Cargo.toml` blob was `2cf86cc1e4178ad09c9bd8159942da97cd9e65a0`.)
 ///
@@ -72,7 +74,7 @@ const POLICY: &str = "evidence/fnd-01/dependency-verification.toml";
 /// outlive a rebase names the content. The shas above are a convenience for a
 /// reader who wants context, not the anchor.
 ///
-/// Twelve drifts render as twelve keys: the license VALUE drift ("MIT" -> gone)
+/// Thirteen drifts render as thirteen keys: the license VALUE drift ("MIT" -> gone)
 /// and the license KEY drift (`license.workspace` -> `license-file.workspace`)
 /// are one observation here, reported as `policy="MIT" tree="(key absent)"`.
 ///
@@ -92,6 +94,7 @@ const KNOWN_DRIFTS: &[&str] = &[
     "dependency.hmac",
     "dependency.serde_json",
     "dependency.sha2",
+    "dependency.url",
     "dependency.zeroize",
     "workspace.package.ids",
 ];

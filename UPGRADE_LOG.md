@@ -26,6 +26,8 @@ unrolling). Default features stay off. `trybuild` 1.0.126 (2026-11-30, MSRV
 replaces `=1.0.125`. Its optional `diff` feature stays off. The trybuild UI
 suite was not executed in this pass.
 
+`url` is pinned at `=2.5.9` since `1fd4b6c4` (2026-11-23, "fix(deps): use the patched URL parser on the 0.12 runtime"; default features off, `std` explicit). That intentional patch bump over the frozen FND-01 `=2.5.8` declaration is baselined as `dependency.url` in `tools/xtask/tests/fnd_01_declaration_drift.rs` without altering frozen FND-01 evidence or weakening any planted negative arm (`RH-1`).
+
 `notify` is already `=9.0.0` from `ef5de31d`. Its lock edge has no `tokio`
 dependency; the optional tokio feature is not enabled. The CLI watcher passes
 `Config` by value into `RecommendedWatcher::new` and uses `Watcher::watch`.

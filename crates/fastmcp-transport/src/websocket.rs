@@ -34,27 +34,27 @@
 //!
 //! Originally measured against `asupersync =0.5.0` (historical `Cargo.lock`
 //! checksum `f34b1a19ffd6b74570339a156912436335bb09c594c675c62ea164b19a1f2511`);
-//! the workspace now pins `asupersync =0.6.2` (`Cargo.lock` checksum
-//! `e5b2e20bf4312b9fedbc06d6c7244e994119b987946f44f82a447e3bc3c9bb03`). Upstream
+//! the workspace now pins `asupersync =0.7.0` (`Cargo.lock` checksum
+//! `dd9be531765145b804069bc42322f736ef5b03e73717f0ff139110126eca7bf2`). Upstream
 //! paths below are relative to the asupersync crate's `src/`.
 //!
 //! - **Mask direction** (client MUST mask, server MUST NOT): asupersync, in
-//!   `net/websocket/frame.rs:602-606`, keyed on the codec's `Role`. Both
+//!   `net/websocket/frame.rs:660-661`, keyed on the codec's `Role`. Both
 //!   production paths reach it with the correct role: the server transport
 //!   below builds `FrameCodec::server()` for each direction, and the client
 //!   path delegates to `WebSocket`, which builds `FrameCodec::client()` in
-//!   `net/websocket/client.rs:444`.
-//! - **126/127 extended payload length**: asupersync, `frame.rs:652` and
-//!   `:663`. Stricter than the RFC minimum -- a non-minimal length encoding and
+//!   `net/websocket/client.rs:526`.
+//! - **126/127 extended payload length**: asupersync, `frame.rs:709` and
+//!   `:720`. Stricter than the RFC minimum -- a non-minimal length encoding and
 //!   a set most-significant bit on the 64-bit form are both refused
-//!   (`:697`, `:711`, `:718`).
+//!   (`:752`, `:766`, `:773`).
 //! - **Control frame must not be fragmented and must be at most 125 bytes**:
-//!   asupersync, `frame.rs:609-613` on decode. The encode side asserts instead
-//!   (`frame.rs:247`), so an oversized control payload is a panic there rather
+//!   asupersync, `frame.rs:666` on decode. The encode side asserts instead
+//!   (`frame.rs:250`), so an oversized control payload is a panic there rather
 //!   than a typed refusal.
 //! - **Close-code validity**: asupersync owns which codes are legal, through
-//!   `CloseReason::parse` (`net/websocket/close.rs:109`) and `wire_code`
-//!   (`:238`). This module never echoes a raw peer code: a peer may send a code
+//!   `CloseReason::parse` (`net/websocket/close.rs:117`) and `wire_code`.
+//!   This module never echoes a raw peer code: a peer may send a code
 //!   that is valid to receive but not to send, so the server reply is rebuilt
 //!   through `CloseReason`.
 //! - **Interleaved data frame during fragmentation**: **this module**, not

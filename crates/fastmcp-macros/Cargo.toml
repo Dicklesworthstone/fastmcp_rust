@@ -6,7 +6,6 @@ license-file.workspace = true
 rust-version.workspace = true
 description = "Procedural macros for FastMCP (#[tool], #[resource], #[prompt])"
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 documentation = "https://docs.rs/fastmcp-derive"
 keywords = ["mcp", "proc-macro", "macros", "json-schema", "handlers"]

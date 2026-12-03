@@ -6,7 +6,6 @@ description = "Rich console output for FastMCP servers"
 license-file.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme = "README.md"
 documentation = "https://docs.rs/fastmcp-console"
 keywords = ["mcp", "console", "logging", "stderr", "rich"]
