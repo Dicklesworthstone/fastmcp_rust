@@ -1576,11 +1576,11 @@ impl XmlElement {
         })
     }
 
-    fn child_elements_named<'a>(
+    fn child_elements_named<'a, 'b>(
         &'a self,
-        ns: &'a str,
-        local: &'a str,
-    ) -> impl Iterator<Item = &'a XmlElement> {
+        ns: &'b str,
+        local: &'b str,
+    ) -> impl Iterator<Item = &'a XmlElement> + use<'a, 'b> {
         self.child_elements()
             .filter(move |el| el.is_element(ns, local))
     }
@@ -2414,7 +2414,7 @@ pub(crate) mod test_support {
                 r#"<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">"#,
                 r#"<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>"#,
                 r#"<ds:SignatureMethod Algorithm="{sig_alg}"/>"#,
-                r#"<ds:Reference URI="#{id}">"#,
+                r##"<ds:Reference URI="#{id}">"##,
                 r#"<ds:Transforms>"#,
                 r#"<ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>"#,
                 r#"<ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>"#,
