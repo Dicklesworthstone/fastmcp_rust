@@ -742,10 +742,10 @@ fn verify_saml_assertion_inner(
     }
 
     // Extract the unique Assertion and validate any enclosing <samlp:Response>.
-    let assertion = if root.is_element(NS_SAML2_ASSERTION, "Assertion") {
-        &root
+    let (assertion, outer_in_response_to) = if root.is_element(NS_SAML2_ASSERTION, "Assertion") {
+        (&root, None)
     } else if allow_response_envelope && root.is_element(NS_SAML2_PROTOCOL, "Response") {
-        validate_outer_response(&root, keys, expectations, now)?;
+        let outer_irt = validate_outer_response(&root, keys, expectations, now)?;
         let mut direct_assertions = root.child_elements_named(NS_SAML2_ASSERTION, "Assertion");
         let Some(assertion) = direct_assertions.next() else {
             return Err(SamlVerificationError::InvalidStructure);
@@ -753,7 +753,7 @@ fn verify_saml_assertion_inner(
         if direct_assertions.next().is_some() {
             return Err(SamlVerificationError::InvalidStructure);
         }
-        assertion
+        (assertion, outer_irt)
     } else {
         return Err(SamlVerificationError::InvalidStructure);
     };
@@ -819,14 +819,19 @@ fn verify_saml_assertion_inner(
 
     let (confirmation_not_before, confirmation_not_on_or_after, in_response_to) =
         validate_subject_confirmation(subject_el, expectations, issue_instant, now)?;
+    if let (Some(outer), Some(inner)) = (outer_in_response_to, in_response_to.as_deref()) {
+        if outer != inner {
+            return Err(SamlVerificationError::BindingMismatch);
+        }
+    }
 
     // Verify <saml:Conditions> -> NotBefore, NotOnOrAfter, AudienceRestriction.
     let conditions_el = single_child_element(assertion, NS_SAML2_ASSERTION, "Conditions")?;
     let (conditions_not_before, conditions_not_on_or_after) =
         validate_conditions(conditions_el, expectations, issue_instant, now)?;
 
-    let not_before = confirmation_not_before
-        .map_or(conditions_not_before, |cnb| conditions_not_before.max(cnb));
+    let not_before =
+        confirmation_not_before.map_or(conditions_not_before, |cnb| conditions_not_before.max(cnb));
     let effective_not_on_or_after = conditions_not_on_or_after.min(confirmation_not_on_or_after);
     if effective_not_on_or_after <= not_before {
         return Err(SamlVerificationError::InvalidTime);
@@ -861,12 +866,12 @@ fn verify_saml_assertion_inner(
     })
 }
 
-fn validate_outer_response(
-    response: &XmlElement,
+fn validate_outer_response<'a>(
+    response: &'a XmlElement,
     keys: &SamlVerificationKeys,
     expectations: &SamlAssertionExpectations<'_>,
     now: SystemTime,
-) -> Result<(), SamlVerificationError> {
+) -> Result<Option<&'a str>, SamlVerificationError> {
     if response.attr(None, "Version") != Some("2.0") {
         return Err(SamlVerificationError::InvalidClaims);
     }
@@ -888,8 +893,18 @@ fn validate_outer_response(
             return Err(SamlVerificationError::BindingMismatch);
         }
     }
+    let response_irt = response.attr(None, "InResponseTo");
+    if let Some(irt) = response_irt {
+        if irt.is_empty()
+            || irt.len() > MAX_SAML_ASSERTION_ID_BYTES
+            || irt.trim() != irt
+            || irt.chars().any(char::is_control)
+        {
+            return Err(SamlVerificationError::InvalidClaims);
+        }
+    }
     if let Some(expected_irt) = expectations.in_response_to {
-        if response.attr(None, "InResponseTo") != Some(expected_irt) {
+        if response_irt != Some(expected_irt) {
             return Err(SamlVerificationError::BindingMismatch);
         }
     }
@@ -907,7 +922,7 @@ fn validate_outer_response(
     if status_code.attr(None, "Value") != Some(SAML2_STATUS_SUCCESS) {
         return Err(SamlVerificationError::InvalidClaims);
     }
-    Ok(())
+    Ok(response_irt)
 }
 
 fn verify_enveloped_xml_signature(
@@ -1201,6 +1216,15 @@ fn validate_subject_confirmation(
             None
         };
         let irt = data.attr(None, "InResponseTo").map(str::to_owned);
+        if let Some(ref value) = irt {
+            if value.is_empty()
+                || value.len() > MAX_SAML_ASSERTION_ID_BYTES
+                || value.trim() != value
+                || value.chars().any(char::is_control)
+            {
+                return Err(SamlVerificationError::InvalidClaims);
+            }
+        }
         if let Some(expected_irt) = expectations.in_response_to {
             if irt.as_deref() != Some(expected_irt) {
                 return Err(SamlVerificationError::BindingMismatch);
@@ -1299,7 +1323,11 @@ fn validate_authn_statement(
         });
     }
     let authn_instant = earliest_authn_instant.ok_or(SamlVerificationError::InvalidClaims)?;
-    Ok((authn_instant, first_session_index, first_authn_context_class))
+    Ok((
+        authn_instant,
+        first_session_index,
+        first_authn_context_class,
+    ))
 }
 
 fn validate_tenant_attribute(
@@ -2332,8 +2360,7 @@ fn write_exc_c14n_element(
         }
     }
     for inc in inclusive_prefixes {
-        if element.in_scope_ns.contains_key(inc)
-            || (inc.is_empty() && rendered_ns.contains_key(""))
+        if element.in_scope_ns.contains_key(inc) || (inc.is_empty() && rendered_ns.contains_key(""))
         {
             utilized.insert(inc.clone());
         }
@@ -3165,8 +3192,11 @@ mod tests {
         );
 
         // 6. Inherited ancestor xmlns:saml inside <samlp:Response> must still canonicalize & verify!
-        let inner_without_xmlns = valid
-            .replacen(r#" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion""#, "", 1);
+        let inner_without_xmlns = valid.replacen(
+            r#" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion""#,
+            "",
+            1,
+        );
         assert_ne!(inner_without_xmlns, valid);
         let response_with_inherited_ns = format!(
             concat!(
@@ -3214,7 +3244,11 @@ mod tests {
             aud = AUDIENCE,
             authn = AUTHN,
         );
-        let parsed = parse_xml_strict(unsigned_with_two_authns.as_bytes(), MAX_SAML_ASSERTION_BYTES).unwrap();
+        let parsed = parse_xml_strict(
+            unsigned_with_two_authns.as_bytes(),
+            MAX_SAML_ASSERTION_BYTES,
+        )
+        .unwrap();
         let c14n = canonicalize_exc_c14n(&parsed, &BTreeSet::new(), None).unwrap();
         let digest = sha256_bounded(&c14n, MAX_C14N_OUTPUT_BYTES).unwrap();
         let digest_b64 = BASE64_STANDARD.encode(digest.as_bytes());
@@ -3244,7 +3278,13 @@ mod tests {
         .unwrap();
         let rng = ring::rand::SystemRandom::new();
         let mut sig_out = vec![0u8; kp.public().modulus_len()];
-        kp.sign(&ring::signature::RSA_PKCS1_SHA256, &rng, &si_c14n, &mut sig_out).unwrap();
+        kp.sign(
+            &ring::signature::RSA_PKCS1_SHA256,
+            &rng,
+            &si_c14n,
+            &mut sig_out,
+        )
+        .unwrap();
         let sig_b64 = BASE64_STANDARD.encode(&sig_out);
         let sig_block = format!(
             r#"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">{signed_info}<ds:SignatureValue>{sig_b64}</ds:SignatureValue><ds:KeyInfo><ds:KeyName>saml-idp-key-1</ds:KeyName></ds:KeyInfo></ds:Signature>"#

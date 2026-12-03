@@ -568,6 +568,7 @@ impl SamlIdentityProviderPolicy {
             profile: profile.clone(),
             response_policy: self.config.response_policy,
             policy_generation: self.config.policy_generation,
+            metadata_valid_until: self.metadata.valid_until(),
         })
     }
 }
@@ -677,6 +678,7 @@ pub struct VerifiedSamlAssertionGrant {
     profile: EnterpriseProfile,
     response_policy: EnterpriseResponsePolicy,
     policy_generation: u64,
+    metadata_valid_until: Option<SystemTime>,
 }
 
 impl VerifiedSamlAssertionGrant {
@@ -701,6 +703,10 @@ impl VerifiedSamlAssertionGrant {
 
     pub(super) const fn response_policy(&self) -> EnterpriseResponsePolicy {
         self.response_policy
+    }
+
+    pub(super) const fn metadata_valid_until(&self) -> Option<SystemTime> {
+        self.metadata_valid_until
     }
 }
 
@@ -868,6 +874,11 @@ pub(super) fn build_saml_to_id_jag_exchange_request_with_secret(
 ) -> Result<(GuardedHttpRequest, PendingSamlIdJagExchange), SamlExchangeError> {
     if grant.profile != *profile {
         return Err(SamlExchangeError::ProfileMismatch);
+    }
+    if grant.metadata_valid_until.is_some_and(|exp| now >= exp) {
+        return Err(SamlExchangeError::Verification(
+            SamlVerificationError::Expired,
+        ));
     }
     if now >= grant.assertion.not_on_or_after() {
         return Err(SamlExchangeError::AssertionExpired);
@@ -1511,7 +1522,8 @@ mod tests {
                 now(),
             )
             .unwrap();
-        let empty_scopes = RequestedEnterpriseScopeSet::from_literals(Vec::<String>::new()).unwrap();
+        let empty_scopes =
+            RequestedEnterpriseScopeSet::from_literals(Vec::<String>::new()).unwrap();
         assert!(matches!(
             build_saml_to_id_jag_exchange_request(
                 grant_empty_scope,
@@ -1533,14 +1545,9 @@ mod tests {
                 now(),
             )
             .unwrap();
-        let (_, pending) = build_saml_to_id_jag_exchange_request(
-            grant_tenant_check,
-            &prof,
-            &secret,
-            None,
-            now(),
-        )
-        .unwrap();
+        let (_, pending) =
+            build_saml_to_id_jag_exchange_request(grant_tenant_check, &prof, &secret, None, now())
+                .unwrap();
         let id_jag_keys = id_jag_keys_for_profile(&prof);
         assert!(matches!(
             pending.admit_id_jag_response(
@@ -1618,11 +1625,8 @@ mod tests {
         let sig_block = format!(
             r#"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">{signed_info}<ds:SignatureValue>{sig_b64}</ds:SignatureValue><ds:KeyInfo><ds:KeyName>saml-key-1</ds:KeyName><ds:X509Data><ds:X509Certificate>{cert_b64}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>"#
         );
-        let large_xml = large_unsigned.replacen(
-            "</saml:Issuer>",
-            &format!("</saml:Issuer>{sig_block}"),
-            1,
-        );
+        let large_xml =
+            large_unsigned.replacen("</saml:Issuer>", &format!("</saml:Issuer>{sig_block}"), 1);
         assert!(large_xml.len() > 28 * 1024);
         let large_grant = policy
             .admit_assertion_grant(
@@ -1633,14 +1637,9 @@ mod tests {
                 now(),
             )
             .expect("large SAML assertion must admit");
-        let (large_req, _) = build_saml_to_id_jag_exchange_request(
-            large_grant,
-            &prof,
-            &secret,
-            None,
-            now(),
-        )
-        .expect("large SAML assertion must encode within MAX_SAML_EXCHANGE_FORM_BYTES");
+        let (large_req, _) =
+            build_saml_to_id_jag_exchange_request(large_grant, &prof, &secret, None, now())
+                .expect("large SAML assertion must encode within MAX_SAML_EXCHANGE_FORM_BYTES");
         assert!(large_req.body().len() > 36 * 1024);
     }
 
@@ -1727,7 +1726,11 @@ mod tests {
             assert_eq!(recorded.len(), 1);
             assert_eq!(recorded[0].host, "idp.example");
             assert!(recorded[0].has_authorization);
-            assert!(recorded[0].body.contains("subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Asaml2"));
+            assert!(
+                recorded[0].body.contains(
+                    "subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Asaml2"
+                )
+            );
 
             // 2. Planted negative: tenant mismatch fails closed BEFORE any network dispatch.
             let empty_poster = ScriptedExchangePoster::new(vec![]);
@@ -1763,7 +1766,8 @@ mod tests {
             );
 
             // 3. Planted negative: HTTP redirect from IdP fails RedirectRefused.
-            let mut redir_resp = ok_exchange_response("idp.example", "test-root-rev-1", ok_body.clone());
+            let mut redir_resp =
+                ok_exchange_response("idp.example", "test-root-rev-1", ok_body.clone());
             redir_resp.status = 302;
             redir_resp.redirect = Some(fastmcp_transport::GuardedHttpRedirect {
                 status: 302,

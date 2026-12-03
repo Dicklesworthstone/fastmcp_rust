@@ -1956,7 +1956,10 @@ impl EnterpriseExchangeDriver {
                 return Err(EnterpriseExchangeError::InvalidPolicy);
             }
         }
-        let input_deadline = clock.deadline(grant.assertion().not_on_or_after())?;
+        let mut input_deadline = clock.deadline(grant.assertion().not_on_or_after())?;
+        if let Some(metadata_valid_until) = grant.metadata_valid_until() {
+            input_deadline = input_deadline.min(clock.deadline(metadata_valid_until)?);
+        }
         let deadline = ExchangeDeadline::new(
             &admitted,
             &clock,
