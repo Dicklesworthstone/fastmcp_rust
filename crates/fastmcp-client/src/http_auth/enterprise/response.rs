@@ -1956,9 +1956,10 @@ impl EnterpriseExchangeDriver {
                 return Err(EnterpriseExchangeError::InvalidPolicy);
             }
         }
+        let metadata_valid_until = grant.metadata_valid_until();
         let mut input_deadline = clock.deadline(grant.assertion().not_on_or_after())?;
-        if let Some(metadata_valid_until) = grant.metadata_valid_until() {
-            input_deadline = input_deadline.min(clock.deadline(metadata_valid_until)?);
+        if let Some(md_exp) = metadata_valid_until {
+            input_deadline = input_deadline.min(clock.deadline(md_exp)?);
         }
         let deadline = ExchangeDeadline::new(
             &admitted,
@@ -1985,7 +1986,10 @@ impl EnterpriseExchangeDriver {
             clock.wall_now()?,
         )
         .map_err(|err| match err {
-            super::saml::SamlExchangeError::AssertionExpired => EnterpriseExchangeError::TimedOut,
+            super::saml::SamlExchangeError::AssertionExpired
+            | super::saml::SamlExchangeError::Verification(
+                super::saml::SamlVerificationError::Expired,
+            ) => EnterpriseExchangeError::TimedOut,
             super::saml::SamlExchangeError::ScopeExpansion => {
                 EnterpriseExchangeError::InvalidPolicy
             }
@@ -2048,6 +2052,9 @@ impl EnterpriseExchangeDriver {
                 })
         })?;
         credential.check()?;
+        if metadata_valid_until.is_some_and(|exp| clock.wall_now().is_ok_and(|now| now >= exp)) {
+            return Err(EnterpriseExchangeError::TimedOut);
+        }
         if let EnterpriseResponseOutcome::Success { value, .. } = &outcome {
             let expires_at_monotonic = clock.deadline(value.id_jag().effective_expires_at)?;
             if Instant::now() >= expires_at_monotonic {
