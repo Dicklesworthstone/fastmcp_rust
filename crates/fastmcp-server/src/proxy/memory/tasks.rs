@@ -364,12 +364,18 @@ impl ProxyFinalTaskListener for MemoryTaskListener {
                                     .expect("live listener retains its owner"),
                             )
                             .await;
+                        // A sibling can retire during this receive turn. Settle
+                        // its queued control before returning a Task event and
+                        // releasing the driver, without replacing an event error.
+                        let cleanup = client.flush_deferred_controls(cx).await;
                         // Connection logs and unrelated progress have no place in
                         // a Task status stream. The native executor never treats
                         // either as this subscription's activity or deadline refresh.
                         let _ = client.take_server_notifications();
                         drop(client);
-                        match event? {
+                        let event = event?;
+                        cleanup?;
+                        match event {
                             Some(MemorySubscriptionEvent::Acknowledged { accepted, .. }) => {
                                 return Ok(ProxyFinalTaskListenerEvent::Acknowledged(accepted));
                             }

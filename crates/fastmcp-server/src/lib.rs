@@ -20723,172 +20723,188 @@ impl Server {
         // when a later leg fails admission before the downstream lease exists.
         #[cfg(all(feature = "proxy", feature = "tasks"))]
         let mut relay_listener: Option<Box<dyn ProxyFinalTaskListener>> = None;
-        #[cfg(all(feature = "proxy", feature = "tasks"))]
-        if tasks_requested && let Some(relay) = self.final_task_relay.as_ref() {
-            let mut task_filter = SubscriptionFilter::default();
-            set_task_subscription_ids(
-                &mut task_filter,
-                task_subscription_ids(&params.notifications)
-                    .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?
-                    .unwrap_or_default(),
-            )
-            .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?;
-            let mut listener = relay
-                .open_listener_async(request_ctx, task_filter.clone())
-                .await?;
-            let admitted = match listener
-                .next_async(request_ctx.cx(), &request_cancellation)
-                .await?
-            {
-                ProxyFinalTaskListenerEvent::Acknowledged(accepted) => {
-                    admitted_task_subscription_ids(&task_filter, &accepted)?
-                }
-                ProxyFinalTaskListenerEvent::Notification(_)
-                | ProxyFinalTaskListenerEvent::Terminal => {
-                    return Err(McpError::invalid_request(
-                        "Proxy upstream Tasks listener did not acknowledge before events",
-                    ));
-                }
-            };
-            let has_task_events = !admitted.is_empty();
-            params
-                .notifications
-                .additional
-                .remove(fastmcp_protocol::TASK_SUBSCRIPTION_IDS_KEY);
-            set_task_subscription_ids(&mut params.notifications, admitted)
-                .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?;
-            if has_task_events
-                || !catalog_filter_requests_events(&core_accepted_subscription_filter(
-                    &params.notifications,
-                ))
-            {
-                relay_listener = Some(listener);
-            }
-            // Keep independent core subscriptions active after an empty Task
-            // acknowledgement without retaining an unselected upstream leg.
-        }
-
         #[cfg(feature = "proxy")]
         let mut catalog_relay_listener: Option<Box<dyn ProxyCatalogListener>> = None;
-        #[cfg(feature = "proxy")]
-        let catalog_filter = core_accepted_subscription_filter(&params.notifications);
-        #[cfg(feature = "proxy")]
-        if catalog_filter_requests_events(&catalog_filter)
-            && let Some(relay) = self.catalog_relay.as_ref()
-            && let Some(mut listener) = relay
-                .open_listener_async(request_ctx, catalog_filter.clone(), &self.router)
-                .await?
-        {
-            match listener
-                .next_async(request_ctx.cx(), &request_cancellation)
-                .await?
+        #[cfg(all(feature = "proxy", feature = "tasks"))]
+        let mut mixed_relay_listener: Option<proxy::ProxyMixedSubscriptionListener> = None;
+        // Keep an admitted registry lease alive through the cleanup epilogue,
+        // including when the streaming operation exits with an error.
+        let mut admitted_lease = None;
+
+        // Admission itself can suspend after acquiring a native owner. Route
+        // every subsequent error through the same cleanup as active listens.
+        let outcome = async {
+            #[cfg(all(feature = "proxy", feature = "tasks"))]
+            if tasks_requested && let Some(relay) = self.final_task_relay.as_ref() {
+                let mut task_filter = SubscriptionFilter::default();
+                set_task_subscription_ids(
+                    &mut task_filter,
+                    task_subscription_ids(&params.notifications)
+                        .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?
+                        .unwrap_or_default(),
+                )
+                .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?;
+                relay_listener = Some(
+                    relay
+                        .open_listener_async(request_ctx, task_filter.clone())
+                        .await?,
+                );
+                let listener = relay_listener.as_mut().expect("retained the Tasks listener");
+                if let Some(delivery) = terminal_delivery.as_ref()
+                    && listener.native_cleanup().is_some()
+                {
+                    delivery.native_proxy_cleanup.store(true, Ordering::Release);
+                }
+                let admitted = match listener
+                    .next_async(request_ctx.cx(), &request_cancellation)
+                    .await?
+                {
+                    ProxyFinalTaskListenerEvent::Acknowledged(accepted) => {
+                        admitted_task_subscription_ids(&task_filter, &accepted)?
+                    }
+                    ProxyFinalTaskListenerEvent::Notification(_)
+                    | ProxyFinalTaskListenerEvent::Terminal => {
+                        return Err(McpError::invalid_request(
+                            "Proxy upstream Tasks listener did not acknowledge before events",
+                        ));
+                    }
+                };
+                let has_task_events = !admitted.is_empty();
+                params
+                    .notifications
+                    .additional
+                    .remove(fastmcp_protocol::TASK_SUBSCRIPTION_IDS_KEY);
+                set_task_subscription_ids(&mut params.notifications, admitted)
+                    .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?;
+                if !has_task_events
+                    && catalog_filter_requests_events(&core_accepted_subscription_filter(
+                        &params.notifications,
+                    ))
+                    && let Some(mut listener) = relay_listener.take()
+                {
+                    // Keep independent core subscriptions active after an empty
+                    // Task acknowledgement, settling its unselected native leg.
+                    proxy::finish_proxy_task_listener(listener.as_mut()).await;
+                }
+            }
+
+            #[cfg(feature = "proxy")]
+            let catalog_filter = core_accepted_subscription_filter(&params.notifications);
+            #[cfg(feature = "proxy")]
+            if catalog_filter_requests_events(&catalog_filter)
+                && let Some(relay) = self.catalog_relay.as_ref()
+                && let Some(listener) = relay
+                    .open_listener_async(request_ctx, catalog_filter.clone(), &self.router)
+                    .await?
             {
-                ProxyCatalogListenerEvent::Acknowledged(accepted) => {
-                    if !subscription_filter_admission_matches(&catalog_filter, &accepted)? {
-                        return Err(McpError::invalid_params(
-                            "Proxy upstream narrowed the catalog subscription filter",
+                catalog_relay_listener = Some(listener);
+                let listener = catalog_relay_listener
+                    .as_mut()
+                    .expect("retained the catalog listener");
+                if let Some(delivery) = terminal_delivery.as_ref()
+                    && listener.native_cleanup().is_some()
+                {
+                    // Only a sealed native owner authorizes bounded polling
+                    // after cancellation, including while awaiting its ack.
+                    delivery.native_proxy_cleanup.store(true, Ordering::Release);
+                }
+                match listener
+                    .next_async(request_ctx.cx(), &request_cancellation)
+                    .await?
+                {
+                    ProxyCatalogListenerEvent::Acknowledged(accepted) => {
+                        if !subscription_filter_admission_matches(&catalog_filter, &accepted)? {
+                            return Err(McpError::invalid_params(
+                                "Proxy upstream narrowed the catalog subscription filter",
+                            ));
+                        }
+                    }
+                    ProxyCatalogListenerEvent::Notification(_)
+                    | ProxyCatalogListenerEvent::Terminal => {
+                        return Err(McpError::invalid_request(
+                            "Proxy upstream catalog listener did not acknowledge before events",
                         ));
                     }
                 }
-                ProxyCatalogListenerEvent::Notification(_)
-                | ProxyCatalogListenerEvent::Terminal => {
-                    return Err(McpError::invalid_request(
-                        "Proxy upstream catalog listener did not acknowledge before events",
-                    ));
-                }
             }
-            catalog_relay_listener = Some(listener);
-        }
 
-        #[cfg(all(feature = "proxy", feature = "websocket"))]
-        if let Some(delivery) = terminal_delivery.as_ref()
-            && catalog_relay_listener
-                .as_ref()
-                .is_some_and(|listener| listener.native_cleanup().is_some())
-        {
-            // The receipt is constructed only by the native adapter and
-            // propagated by its retaining wrappers. An arbitrary backend
-            // cannot turn cancellation into permission for extra polling.
-            delivery.native_proxy_cleanup.store(true, Ordering::Release);
-        }
-
-        #[cfg(all(feature = "proxy", feature = "tasks"))]
-        let mut mixed_relay_listener = match (catalog_relay_listener.take(), relay_listener.take())
-        {
-            (Some(catalog), Some(tasks)) => {
-                Some(proxy::ProxyMixedSubscriptionListener::new(catalog, tasks))
+            #[cfg(all(feature = "proxy", feature = "tasks"))]
+            {
+                mixed_relay_listener =
+                    match (catalog_relay_listener.take(), relay_listener.take()) {
+                        (Some(catalog), Some(tasks)) => {
+                            Some(proxy::ProxyMixedSubscriptionListener::new(catalog, tasks))
+                        }
+                        (catalog, tasks) => {
+                            catalog_relay_listener = catalog;
+                            relay_listener = tasks;
+                            None
+                        }
+                    };
             }
-            (catalog, tasks) => {
-                catalog_relay_listener = catalog;
-                relay_listener = tasks;
+
+            #[cfg(feature = "tasks")]
+            let task_principal = if tasks_requested && self.final_task_runtime.is_some() {
+                request_ctx
+                    .auth()
+                    .as_ref()
+                    .map(|auth| auth::principal_fingerprint(Some(auth)))
+                    .transpose()?
+            } else {
                 None
+            };
+            #[cfg(not(feature = "tasks"))]
+            let task_principal = None;
+            // Upstream admission can suspend and resume under a narrower host
+            // scope. Recheck before registering or acknowledging this listener.
+            if request_cancellation.is_cancel_requested() || request_ctx.ensure_live().is_err() {
+                return Err(McpError::request_cancelled());
             }
-        };
-
-        #[cfg(feature = "tasks")]
-        let task_principal = if tasks_requested && self.final_task_runtime.is_some() {
-            request_ctx
-                .auth()
-                .as_ref()
-                .map(|auth| auth::principal_fingerprint(Some(auth)))
-                .transpose()?
-        } else {
-            None
-        };
-        #[cfg(not(feature = "tasks"))]
-        let task_principal = None;
-        // Upstream admission can suspend and resume under a narrower host
-        // scope. Recheck before registering or acknowledging this listener.
-        if request_cancellation.is_cancel_requested() || request_ctx.ensure_live().is_err() {
-            return Err(McpError::request_cancelled());
-        }
-        if !request_ctx.cx().capabilities().time
-            || Cx::current().is_some_and(|host| !host.capabilities().time)
-        {
-            return Err(McpError::internal_error(
-                "Subscriptions require caller time capability",
-            ));
-        }
-        #[cfg(feature = "tasks")]
-        if let Some((runtime, admitted)) = task_access_revalidation.as_ref() {
-            if request_ctx.cx().timer_driver().is_none() {
+            if !request_ctx.cx().capabilities().time
+                || Cx::current().is_some_and(|host| !host.capabilities().time)
+            {
                 return Err(McpError::internal_error(
-                    "Task subscriptions require the caller's timer driver",
+                    "Subscriptions require caller time capability",
                 ));
             }
-            for metadata in admitted.values() {
-                if !runtime.task_access_is_current_async(request_ctx, metadata).await {
-                    return Err(McpError::invalid_params("Task not found"));
+            #[cfg(feature = "tasks")]
+            if let Some((runtime, admitted)) = task_access_revalidation.as_ref() {
+                if request_ctx.cx().timer_driver().is_none() {
+                    return Err(McpError::internal_error(
+                        "Task subscriptions require the caller's timer driver",
+                    ));
+                }
+                for metadata in admitted.values() {
+                    if !runtime.task_access_is_current_async(request_ctx, metadata).await {
+                        return Err(McpError::invalid_params("Task not found"));
+                    }
                 }
             }
-        }
-        let lease = self.final_subscriptions.open_with_resource_bindings(
-            subscription_id.clone(),
-            params.notifications,
-            tasks_requested,
-            modern_http_owner,
-            request_cancellation.clone(),
-            terminal_delivery.clone(),
-            notification_sender,
-            task_principal,
-            Some(FinalSubscriptionResourceAdmission {
-                context: request_ctx.clone(),
-                bindings: resource_bindings,
-                #[cfg(feature = "tasks")]
-                task_access: task_access_revalidation.as_ref().map(|(runtime, tasks)| {
-                    FinalSubscriptionTaskAdmission {
-                        runtime: runtime.clone(),
-                        tasks: Arc::clone(tasks),
-                    }
+            admitted_lease = Some(self.final_subscriptions.open_with_resource_bindings(
+                subscription_id.clone(),
+                params.notifications,
+                tasks_requested,
+                modern_http_owner,
+                request_cancellation.clone(),
+                terminal_delivery.clone(),
+                notification_sender,
+                task_principal,
+                Some(FinalSubscriptionResourceAdmission {
+                    context: request_ctx.clone(),
+                    bindings: resource_bindings,
+                    #[cfg(feature = "tasks")]
+                    task_access: task_access_revalidation.as_ref().map(|(runtime, tasks)| {
+                        FinalSubscriptionTaskAdmission {
+                            runtime: runtime.clone(),
+                            tasks: Arc::clone(tasks),
+                        }
+                    }),
                 }),
-            }),
-        )?;
+            )?);
+            let lease = admitted_lease
+                .as_ref()
+                .expect("opened subscription retains its registry lease");
 
-        // Every routine exit must release native proxy I/O only after its
-        // already selected, bounded control write finishes. A multiplexed
-        // listener can retain that write while a sibling event is published,
-        // so cleanup cannot live solely inside its next-event wait.
-        let outcome = async {
             #[cfg(feature = "tasks")]
             let mut task_access_check_at = request_ctx.cx().now();
 
@@ -21192,6 +21208,8 @@ impl Server {
         }
         .await;
 
+        // Every admission and streaming exit settles selected native control
+        // writes before releasing its registry lease or returning the error.
         #[cfg(feature = "proxy")]
         if let Some(listener) = catalog_relay_listener.as_mut() {
             proxy::finish_proxy_catalog_listener(listener.as_mut()).await;
@@ -21204,6 +21222,7 @@ impl Server {
         if let Some(listener) = mixed_relay_listener.as_mut() {
             listener.finish_native_cleanup().await;
         }
+        drop(admitted_lease);
         outcome
     }
 

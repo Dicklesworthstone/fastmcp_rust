@@ -646,6 +646,528 @@ mod subscriptions {
         });
         assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
     }
+
+    #[cfg(feature = "proxy")]
+    struct SubscriptionIds(Arc<std::sync::Mutex<Vec<RequestId>>>);
+
+    #[cfg(feature = "proxy")]
+    impl fastmcp_rust::Middleware for SubscriptionIds {
+        fn on_request(
+            &self,
+            _ctx: &McpContext,
+            request: &JsonRpcRequest,
+        ) -> McpResult<fastmcp_rust::MiddlewareDecision> {
+            if request.method == "subscriptions/listen" {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(request.id.clone().expect("listen is a request"));
+            }
+            Ok(fastmcp_rust::MiddlewareDecision::Continue)
+        }
+    }
+
+    #[cfg(feature = "proxy")]
+    #[derive(Clone, Copy)]
+    enum ProxyTransport {
+        Memory,
+        #[cfg(unix)]
+        NativeStdio,
+    }
+
+    #[cfg(feature = "proxy")]
+    async fn proxy_emit(cx: &Cx, client: &mut modern::MemoryClient, category: &str) -> String {
+        let result = client
+            .call_tool(
+                cx,
+                &McpRequestCancellation::new(),
+                "upstream/memory_emit",
+                json!({"category": category}),
+            )
+            .await
+            .unwrap();
+        let CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) = result else {
+            panic!("the proxied call must retain its own terminal result");
+        };
+        assert!(!result.payload.is_error);
+        serde_json::to_value(result.payload).unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[cfg(feature = "proxy")]
+    fn run_proxy_subscriptions(transport: ProxyTransport) {
+        let builder = RuntimeBuilder::current_thread().blocking_threads(0, 0);
+        #[cfg(unix)]
+        let builder = match transport {
+            ProxyTransport::Memory => builder,
+            ProxyTransport::NativeStdio => builder
+                .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap()),
+        };
+        let runtime = builder.build().unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            assert!(cx.blocking_pool_handle().is_none());
+            asupersync::time::timeout(cx.now(), Duration::from_secs(12), async {
+                let upstream_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let upstream = modern::ServerBuilder::new("native-proxy-upstream", "1")
+                    .tool(MemoryEcho)
+                    .tool(MemoryEmit)
+                    .resource(MemoryObservedResource)
+                    .middleware(SubscriptionIds(Arc::clone(&upstream_ids)))
+                    .build();
+                let upstream_builder = modern::MemoryClient::builder(ClientInfo {
+                    name: "native-proxy-connection".to_owned(),
+                    version: "1".to_owned(),
+                });
+                let (upstream_client, mut upstream_serving) = match transport {
+                    ProxyTransport::Memory => {
+                        let (client, server) = create_memory_transport_pair_with_capacity(1);
+                        let serving = cx
+                            .spawn(move |server_cx| async move {
+                                upstream.serve_memory(&server_cx, server).await
+                            })
+                            .unwrap();
+                        (upstream_builder.connect(&cx, client).await.unwrap(), serving)
+                    }
+                    #[cfg(unix)]
+                    ProxyTransport::NativeStdio => {
+                        let (server_input, client_output) =
+                            fastmcp_rust::create_native_pipe(&cx).unwrap();
+                        let (client_input, server_output) =
+                            fastmcp_rust::create_native_pipe(&cx).unwrap();
+                        let serving = cx
+                            .spawn(move |server_cx| async move {
+                                upstream
+                                    .serve_stdio_io(&server_cx, server_input, server_output)
+                                    .await
+                            })
+                            .unwrap();
+                        (
+                            upstream_builder
+                                .connect_stdio_io(&cx, client_input, client_output)
+                                .await
+                                .unwrap(),
+                            serving,
+                        )
+                    }
+                };
+                let proxy = match transport {
+                    ProxyTransport::Memory => {
+                        fastmcp_rust::ProxyClient::from_memory(upstream_client, 7)
+                    }
+                    #[cfg(unix)]
+                    ProxyTransport::NativeStdio => {
+                        fastmcp_rust::ProxyClient::from_async_stdio(upstream_client, 7)
+                    }
+                }
+                .unwrap();
+                let catalog = proxy.catalog_typed_with_cx(&cx).await.unwrap();
+                let gateway = modern::ServerBuilder::new("native-proxy-gateway", "1")
+                    .as_proxy_typed("upstream", proxy, catalog)
+                    .unwrap()
+                    .build();
+                let (client, server) = create_memory_transport_pair_with_capacity(1);
+                let mut gateway_serving = cx
+                    .spawn(move |server_cx| async move {
+                        gateway.serve_memory(&server_cx, server).await
+                    })
+                    .unwrap();
+                let mut client = modern::MemoryClient::builder(ClientInfo {
+                    name: "native-proxy-subscriber".to_owned(),
+                    version: "1".to_owned(),
+                })
+                .connect(&cx, client)
+                .await
+                .unwrap();
+                let live = McpRequestCancellation::new();
+
+                // The same producer reports no delivery before an admitted
+                // listen; merely installing the proxy must not subscribe.
+                assert_eq!(proxy_emit(&cx, &mut client, "resource").await, "false");
+                assert!(upstream_ids.lock().unwrap().is_empty());
+                assert!(
+                    client
+                        .call_tool(&cx, &live, "memory_emit", json!({"category": "resource"}))
+                        .await
+                        .is_err(),
+                    "the upstream's unprefixed tool is not a gateway route",
+                );
+
+                let mut catalog = client
+                    .subscribe(&cx, &live, SubscriptionFilter {
+                        tools_list_changed: Some(true),
+                        ..SubscriptionFilter::default()
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    client.next_subscription_event(&cx, &live, &mut catalog).await.unwrap(),
+                    Some(MemorySubscriptionEvent::Acknowledged { accepted, .. })
+                        if accepted.tools_list_changed == Some(true)
+                            && accepted.resource_subscriptions.is_none()
+                ));
+                let mut resource = client
+                    .subscribe(&cx, &live, SubscriptionFilter {
+                        resource_subscriptions: Some(vec![RESOURCE.to_owned()]),
+                        ..SubscriptionFilter::default()
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    client.next_subscription_event(&cx, &live, &mut resource).await.unwrap(),
+                    Some(MemorySubscriptionEvent::Acknowledged { accepted, .. })
+                        if accepted.resource_subscriptions == Some(vec![RESOURCE.to_owned()])
+                            && accepted.tools_list_changed.is_none()
+                ));
+                let observed_ids = upstream_ids.lock().unwrap().clone();
+                assert_eq!(observed_ids.len(), 2, "each listen must reach the real upstream");
+                assert_ne!(&observed_ids[0], catalog.request_id());
+                assert_ne!(&observed_ids[1], resource.request_id());
+
+                assert_eq!(proxy_emit(&cx, &mut client, "resource").await, "true");
+                assert_eq!(proxy_emit(&cx, &mut client, "tools").await, "true");
+                let Some(MemorySubscriptionEvent::Notification(notification)) = client
+                    .next_subscription_event(&cx, &live, &mut catalog)
+                    .await
+                    .unwrap()
+                else {
+                    panic!("the native catalog listener must retain its tools event");
+                };
+                assert!(matches!(*notification, ServerNotification::ToolsListChanged(_)));
+                assert_eq!(
+                    notification.encode().unwrap().params.unwrap()["_meta"]
+                        ["io.modelcontextprotocol/subscriptionId"],
+                    serde_json::to_value(catalog.request_id()).unwrap(),
+                );
+                let Some(MemorySubscriptionEvent::Notification(notification)) = client
+                    .next_subscription_event(&cx, &live, &mut resource)
+                    .await
+                    .unwrap()
+                else {
+                    panic!("the native resource listener must retain its independent event");
+                };
+                assert!(matches!(*notification, ServerNotification::ResourceUpdated(_)));
+                let params = notification.encode().unwrap().params.unwrap();
+                // Modern proxy resources keep their absolute URI even when
+                // tools and prompts are installed under a gateway prefix.
+                assert_eq!(params["uri"], RESOURCE);
+                assert_eq!(
+                    params["_meta"]["io.modelcontextprotocol/subscriptionId"],
+                    serde_json::to_value(resource.request_id()).unwrap(),
+                );
+                assert!(client.take_server_notifications().is_empty());
+
+                client.cancel_subscription(&cx, &mut catalog).unwrap();
+                assert_eq!(
+                    client.next_subscription_event(&cx, &live, &mut catalog)
+                        .await.unwrap_err().code,
+                    McpErrorCode::RequestCancelled,
+                );
+                assert!(catalog.terminal_result().is_none());
+                assert_eq!(proxy_emit(&cx, &mut client, "resource").await, "true");
+                assert!(matches!(
+                    client.next_subscription_event(&cx, &live, &mut resource).await.unwrap(),
+                    Some(MemorySubscriptionEvent::Notification(notification))
+                        if matches!(*notification, ServerNotification::ResourceUpdated(_))
+                ));
+                assert!(client.next_subscription_event(&cx, &live, &mut catalog).await.unwrap().is_none());
+
+                drop(resource);
+                assert_eq!(proxy_emit(&cx, &mut client, "restore").await, "true");
+                let result = client
+                    .call_tool(&cx, &live, "upstream/memory_echo", json!({"value": "after cleanup"}))
+                    .await
+                    .unwrap();
+                assert!(result.encode().unwrap().contains("after cleanup"));
+                client.close(&cx).unwrap();
+                gateway_serving.join(&cx).await.unwrap().unwrap();
+                upstream_serving.join(&cx).await.unwrap().unwrap();
+                assert!(cx.checkpoint().is_ok());
+            })
+            .await
+            .expect("native proxy subscriptions must make progress and settle on the caller runtime");
+        });
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+    }
+
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn memory_proxy_relays_live_catalog_subscriptions_with_independent_owners() {
+        run_proxy_subscriptions(ProxyTransport::Memory);
+    }
+
+    #[cfg(all(feature = "proxy", unix))]
+    #[test]
+    fn native_stdio_proxy_relays_live_catalog_subscriptions_with_independent_owners() {
+        run_proxy_subscriptions(ProxyTransport::NativeStdio);
+    }
+
+    #[cfg(feature = "proxy")]
+    async fn serve_catalog_cleanup_peer(
+        cx: Cx,
+        mut peer: MemoryTransport,
+        narrow_acknowledgement: bool,
+    ) {
+        async fn receive(cx: &Cx, peer: &mut MemoryTransport, method: &str) -> JsonRpcRequest {
+            let JsonRpcMessage::Request(request) = peer.recv_async(cx).await.unwrap() else {
+                panic!("the native upstream must receive a request or notification");
+            };
+            assert_eq!(request.method, method);
+            request
+        }
+
+        let discover = receive(&cx, &mut peer, "server/discover").await;
+        peer.send_async(
+            &cx,
+            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                discover.id.unwrap(),
+                json!({
+                    "resultType": "complete", "supportedVersions": ["2026-07-28"],
+                    "capabilities": {"tools": {}}, "ttlMs": 0, "cacheScope": "private",
+                }),
+            )),
+        )
+        .await
+        .unwrap();
+        let catalog = receive(&cx, &mut peer, "tools/list").await;
+        peer.send_async(
+            &cx,
+            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                catalog.id.unwrap(),
+                json!({
+                    "resultType": "complete", "ttlMs": 0, "cacheScope": "private",
+                    "tools": [{"name": "observed", "inputSchema": {"type": "object"}}],
+                }),
+            )),
+        )
+        .await
+        .unwrap();
+
+        let listen = receive(&cx, &mut peer, "subscriptions/listen").await;
+        assert_eq!(
+            listen.params.as_ref().unwrap()["notifications"],
+            json!({"toolsListChanged": true}),
+        );
+        let listen_id = listen.id.unwrap();
+        // An empty accepted subset is a valid native acknowledgement, but
+        // the gateway cannot promise its full catalog filter after one
+        // of the constituent upstreams silently narrows that filter.
+        let notifications = if narrow_acknowledgement {
+            json!({})
+        } else {
+            json!({"toolsListChanged": true})
+        };
+        peer.send_async(
+            &cx,
+            &JsonRpcMessage::Request(JsonRpcRequest::notification(
+                "notifications/subscriptions/acknowledged",
+                Some(json!({
+                    "notifications": notifications,
+                    "_meta": {"io.modelcontextprotocol/subscriptionId": listen_id},
+                })),
+            )),
+        )
+        .await
+        .unwrap();
+
+        // No subsequent proxy request or connection close may be needed
+        // to flush cancellation for this acquired native owner.
+        let cancelled = receive(&cx, &mut peer, "notifications/cancelled").await;
+        assert!(cancelled.id.is_none());
+        assert_eq!(cancelled.params.unwrap(), json!({"requestId": listen_id}));
+    }
+
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn memory_proxy_failed_catalog_open_cleans_every_acquired_upstream() {
+        let runtime = RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let mut peers = Vec::new();
+                let mut gateway = modern::ServerBuilder::new("failed-catalog-gateway", "1")
+                    .tool(MemoryEcho);
+                for (prefix, narrow_acknowledgement) in [("first", false), ("second", true)] {
+                    let (client, peer) = create_memory_transport_pair_with_capacity(1);
+                    peers.push(
+                        cx.spawn(move |peer_cx| {
+                            serve_catalog_cleanup_peer(peer_cx, peer, narrow_acknowledgement)
+                        })
+                        .unwrap(),
+                    );
+                    let upstream = modern::MemoryClient::builder(ClientInfo {
+                        name: format!("{prefix}-catalog-connection"),
+                        version: "1".to_owned(),
+                    })
+                    .connect(&cx, client)
+                    .await
+                    .unwrap();
+                    let proxy = fastmcp_rust::ProxyClient::from_memory(upstream, 1).unwrap();
+                    let catalog = proxy.catalog_typed_with_cx(&cx).await.unwrap();
+                    gateway = gateway.as_proxy_typed(prefix, proxy, catalog).unwrap();
+                }
+                let gateway = gateway.build();
+                let (client, server) = create_memory_transport_pair_with_capacity(1);
+                let mut serving = cx
+                    .spawn(move |server_cx| async move {
+                        gateway.serve_memory(&server_cx, server).await
+                    })
+                    .unwrap();
+                let mut client = modern::MemoryClient::builder(ClientInfo {
+                    name: "failed-catalog-subscriber".to_owned(),
+                    version: "1".to_owned(),
+                })
+                .connect(&cx, client)
+                .await
+                .unwrap();
+                let live = McpRequestCancellation::new();
+                let mut subscription = client
+                    .subscribe(
+                        &cx,
+                        &live,
+                        SubscriptionFilter {
+                            tools_list_changed: Some(true),
+                            ..SubscriptionFilter::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let error = client
+                    .next_subscription_event(&cx, &live, &mut subscription)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert!(subscription.terminal_result().is_none());
+
+                // Await these before any other downstream operation: they
+                // prove failure cleanup owns the upstream cancellation work.
+                for mut peer in peers {
+                    peer.join(&cx).await.unwrap();
+                }
+                assert!(cx.checkpoint().is_ok());
+                assert!(!live.is_cancel_requested());
+                let result = client
+                    .call_tool(&cx, &live, "memory_echo", json!({"value": "still live"}))
+                    .await
+                    .unwrap();
+                assert!(result.encode().unwrap().contains("still live"));
+                client.close(&cx).unwrap();
+                serving.join(&cx).await.unwrap().unwrap();
+            })
+            .await
+            .expect("failed proxy opening must settle every acquired native listener");
+        });
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+    }
+
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn memory_proxy_catalog_capacity_refusal_cleans_upstream_without_cancelling_sibling() {
+        let runtime = RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let (upstream, peer) = create_memory_transport_pair_with_capacity(1);
+                let mut peer = cx
+                    .spawn(move |peer_cx| serve_catalog_cleanup_peer(peer_cx, peer, false))
+                    .unwrap();
+                let upstream = modern::MemoryClient::builder(ClientInfo {
+                    name: "capacity-catalog-connection".to_owned(),
+                    version: "1".to_owned(),
+                })
+                .connect(&cx, upstream)
+                .await
+                .unwrap();
+                let proxy = fastmcp_rust::ProxyClient::from_memory(upstream, 1).unwrap();
+                let catalog = proxy.catalog_typed_with_cx(&cx).await.unwrap();
+                let gateway = modern::ServerBuilder::new("capacity-catalog-gateway", "1")
+                    .tool(MemoryEcho)
+                    .subscription_capacity(1, 1)
+                    .unwrap()
+                    .as_proxy_typed("upstream", proxy, catalog)
+                    .unwrap()
+                    .build();
+                let (client, server) = create_memory_transport_pair_with_capacity(1);
+                let mut serving = cx
+                    .spawn(move |server_cx| async move {
+                        gateway.serve_memory(&server_cx, server).await
+                    })
+                    .unwrap();
+                let mut client = modern::MemoryClient::builder(ClientInfo {
+                    name: "capacity-catalog-subscriber".to_owned(),
+                    version: "1".to_owned(),
+                })
+                .connect(&cx, client)
+                .await
+                .unwrap();
+                let live = McpRequestCancellation::new();
+                // An empty local listen consumes downstream admission capacity
+                // without opening an upstream catalog subscription.
+                let mut sibling = client
+                    .subscribe(&cx, &live, SubscriptionFilter::default())
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    client.next_subscription_event(&cx, &live, &mut sibling).await.unwrap(),
+                    Some(MemorySubscriptionEvent::Acknowledged { .. })
+                ));
+                let mut rejected = client
+                    .subscribe(
+                        &cx,
+                        &live,
+                        SubscriptionFilter {
+                            tools_list_changed: Some(true),
+                            ..SubscriptionFilter::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let error = client
+                    .next_subscription_event(&cx, &live, &mut rejected)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::Custom(-32006));
+                assert!(rejected.terminal_result().is_none());
+
+                // Registry refusal occurs after upstream acknowledgement. Its
+                // cancellation must settle before any later downstream work.
+                peer.join(&cx).await.unwrap();
+                assert!(!live.is_cancel_requested());
+                {
+                    let mut next = pin!(client.next_subscription_event(&cx, &live, &mut sibling));
+                    poll_fn(|task_cx| {
+                        assert!(next.as_mut().poll(task_cx).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                }
+                client.cancel_subscription(&cx, &mut sibling).unwrap();
+                assert_eq!(
+                    client.next_subscription_event(&cx, &live, &mut sibling)
+                        .await.unwrap_err().code,
+                    McpErrorCode::RequestCancelled,
+                );
+                let result = client
+                    .call_tool(&cx, &live, "memory_echo", json!({"value": "capacity isolated"}))
+                    .await
+                    .unwrap();
+                assert!(result.encode().unwrap().contains("capacity isolated"));
+                client.close(&cx).unwrap();
+                serving.join(&cx).await.unwrap().unwrap();
+            })
+            .await
+            .expect("local subscription refusal must settle only its upstream catalog owner");
+        });
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+    }
 }
 
 mod interactions {

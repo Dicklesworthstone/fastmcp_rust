@@ -1383,7 +1383,13 @@ silent subscription cannot prevent a sibling update or cancellation. Dropping a
 listener queues only its own cancellation for the next receive turn; the
 gateway's async epilogue flushes it while preserving sibling listeners. Native
 cancellation cleanup also works with the `proxy-tasks` feature alone.
-Other extension methods and catalog subscriptions are not relayed.
+Core catalog subscriptions use the same bounded receive turns, independently
+of the Tasks feature. Gateways relay tool, resource and prompt list changes,
+plus updates for their admitted resource URIs. Each downstream listener gets
+its own upstream request and cancellation owner; events keep the gateway's
+filter and route checks and receive the downstream subscription ID. Progress
+and request logs do not enter catalog streams. Other extension methods are
+not relayed by this adapter.
 
 With `proxy` and `websocket-experimental` enabled, an idle modern WebSocket
 client can also become a proxy upstream:

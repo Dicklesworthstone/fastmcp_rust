@@ -4,7 +4,7 @@
 //! calls to another MCP server via a backend client.
 
 mod memory;
-use memory::PreparedProxyMemoryRequest;
+use memory::{PreparedProxyMemoryCatalogListener, PreparedProxyMemoryRequest};
 pub use memory::ProxyMemoryClient;
 #[cfg(feature = "tasks")]
 use memory::{PreparedProxyMemoryTaskListener, PreparedProxyMemoryTaskRequest};
@@ -876,8 +876,9 @@ pub(crate) async fn finish_proxy_task_listener(listener: &mut dyn ProxyFinalTask
 
 /// One live upstream catalog `subscriptions/listen` owned by a downstream
 /// request. HTTP uses an independent SSE POST so the route mutex stays free;
-/// stdio drives the incremental listener under a brief lock, and WebSocket
-/// releases its asynchronous connection lock between bounded receive turns.
+/// stdio drives the incremental listener under a brief lock. Native memory,
+/// asynchronous stdio and WebSocket release their asynchronous connection lock
+/// between bounded receive turns.
 pub trait ProxyCatalogListener: Send {
     /// Awaits the next upstream catalog listener event on the caller's `Cx`.
     fn next_async<'a>(
@@ -890,7 +891,6 @@ pub trait ProxyCatalogListener: Send {
     /// ordinary cancellation releases their transport owner. The receipt can
     /// only be constructed by the native adapter, never by a custom backend.
     #[doc(hidden)]
-    #[cfg(feature = "websocket")]
     fn native_cleanup(&self) -> Option<ProxyNativeCatalogCleanup> {
         None
     }
@@ -898,7 +898,6 @@ pub trait ProxyCatalogListener: Send {
     /// Finishes native work retained between event deliveries. Callers must
     /// first obtain this listener's sealed native cleanup receipt.
     #[doc(hidden)]
-    #[cfg(feature = "websocket")]
     fn finish_native_cleanup(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
     }
@@ -909,34 +908,22 @@ pub trait ProxyCatalogListener: Send {
 /// This is deliberately unavailable to arbitrary backend futures. Wrappers
 /// may only propagate a receipt belonging to an actual native listener.
 #[doc(hidden)]
-#[cfg(any(feature = "websocket", feature = "tasks"))]
 #[derive(Clone, Copy)]
 pub struct ProxyNativeCatalogCleanup {
     _private: (),
 }
 
 fn catalog_listener_has_native_cleanup(listener: &dyn ProxyCatalogListener) -> bool {
-    #[cfg(feature = "websocket")]
-    {
-        listener.native_cleanup().is_some()
-    }
-    #[cfg(not(feature = "websocket"))]
-    {
-        let _ = listener;
-        false
-    }
+    listener.native_cleanup().is_some()
 }
 
 /// Completes selected native cleanup before a normal server stream exit.
 /// Dropping an arbitrary backend remains immediate; only a sealed adapter or
 /// its retaining wrappers can opt into this bounded completion path.
 pub(crate) async fn finish_proxy_catalog_listener(listener: &mut dyn ProxyCatalogListener) {
-    #[cfg(feature = "websocket")]
     if listener.native_cleanup().is_some() {
         listener.finish_native_cleanup().await;
     }
-    #[cfg(not(feature = "websocket"))]
-    let _ = listener;
 }
 
 /// One event emitted by a [`ProxyCatalogListener`].
@@ -2226,6 +2213,17 @@ pub trait ProxyBackend: Send {
         &mut self,
         _notifications: SubscriptionFilter,
     ) -> McpResult<Option<ProxyCatalogListenerRequest>> {
+        Ok(None)
+    }
+
+    /// Prepares a request-owned native memory or asynchronous stdio catalog
+    /// listener without starting I/O or retaining the route mutex. The sealed
+    /// opening retains the native connection's sole receive owner.
+    #[doc(hidden)]
+    fn prepare_native_memory_catalog_listener(
+        &mut self,
+        _notifications: SubscriptionFilter,
+    ) -> McpResult<Option<PreparedProxyMemoryCatalogListener>> {
         Ok(None)
     }
 
@@ -5079,15 +5077,15 @@ impl ProxyCatalogRoute {
 
     fn ensure_binding(&self) -> McpResult<()> {
         let supported_adapter = match self.binding.adapter() {
-            ProxyUpstreamAdapter::ModernHttp | ProxyUpstreamAdapter::ModernStdio => true,
+            ProxyUpstreamAdapter::ModernHttp
+            | ProxyUpstreamAdapter::ModernStdio
+            | ProxyUpstreamAdapter::ModernMemory
+            | ProxyUpstreamAdapter::ModernAsyncStdio => true,
             #[cfg(feature = "websocket")]
             ProxyUpstreamAdapter::ModernWebSocket => true,
             #[cfg(feature = "websocket")]
             ProxyUpstreamAdapter::LegacyWebSocket => false,
-            ProxyUpstreamAdapter::LegacyStdio
-            | ProxyUpstreamAdapter::LegacyHttpSse
-            | ProxyUpstreamAdapter::ModernMemory
-            | ProxyUpstreamAdapter::ModernAsyncStdio => false,
+            ProxyUpstreamAdapter::LegacyStdio | ProxyUpstreamAdapter::LegacyHttpSse => false,
         };
         if self.client.upstream_binding() == Some(self.binding)
             && self.binding.era() == ProtocolEra::Modern2026
@@ -5222,27 +5220,49 @@ impl ProxyCatalogRelay {
         if prepared.is_empty() {
             return Ok(None);
         }
-        let mut listeners: Vec<Box<dyn ProxyCatalogListener>> = Vec::with_capacity(prepared.len());
-        for (route, filter, rewrites) in prepared {
-            ctx.ensure_live()?;
-            let mut inner = route
-                .client
-                .open_catalog_listener_async(ctx, filter.clone())
-                .await?;
-            let cancellation = ctx.request_cancellation();
-            admit_proxy_catalog_acknowledgement(
-                &filter,
-                inner.next_async(ctx.cx(), &cancellation).await?,
-            )?;
-            ctx.ensure_live()?;
-            listeners.push(Box::new(AdmittedProxyCatalogListener {
-                inner,
-                route,
-                filter,
-                rewrites,
-                context: ctx.clone(),
-            }));
+        let mut listeners = Vec::with_capacity(prepared.len());
+        let opening: McpResult<()> = async {
+            for (route, filter, rewrites) in prepared {
+                ctx.ensure_live()?;
+                let inner = route
+                    .client
+                    .open_catalog_listener_async(ctx, filter.clone())
+                    .await?;
+                // Retain each acquired owner before awaiting its acknowledgement.
+                // A later route, invalid acknowledgement or caller cancellation
+                // must settle every native listener opened by this attempt.
+                listeners.push(AdmittedProxyCatalogListener {
+                    inner,
+                    route,
+                    filter,
+                    rewrites,
+                    context: ctx.clone(),
+                });
+                let listener = listeners.last_mut().expect("just retained the listener");
+                let cancellation = ctx.request_cancellation();
+                admit_proxy_catalog_acknowledgement(
+                    &listener.filter,
+                    listener.inner.next_async(ctx.cx(), &cancellation).await?,
+                )?;
+                ctx.ensure_live()?;
+            }
+            Ok(())
         }
+        .await;
+        if let Err(error) = opening {
+            let mut owners = listeners
+                .into_iter()
+                .map(|listener| Some(ProxyCatalogListenerOwner::new(Box::new(listener))))
+                .collect();
+            let mut cleanup = ProxyCatalogCleanup::default();
+            cleanup.begin(&mut Vec::new(), &mut owners);
+            cleanup.finish().await;
+            return Err(error);
+        }
+        let listeners = listeners
+            .into_iter()
+            .map(|listener| Box::new(listener) as Box<dyn ProxyCatalogListener>)
+            .collect();
         Ok(Some(Box::new(MultiplexedProxyCatalogListener::new(
             listeners,
             downstream_filter,
@@ -5259,12 +5279,10 @@ struct AdmittedProxyCatalogListener {
 }
 
 impl ProxyCatalogListener for AdmittedProxyCatalogListener {
-    #[cfg(feature = "websocket")]
     fn native_cleanup(&self) -> Option<ProxyNativeCatalogCleanup> {
         self.inner.native_cleanup()
     }
 
-    #[cfg(feature = "websocket")]
     fn finish_native_cleanup(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(finish_proxy_catalog_listener(self.inner.as_mut()))
     }
@@ -5352,7 +5370,6 @@ type ProxyCatalogListenFuture = Pin<
 struct ProxyCatalogListenTurn {
     future: ProxyCatalogListenFuture,
     cancellation: fastmcp_core::McpRequestCancellation,
-    #[cfg(feature = "websocket")]
     native_cleanup: Option<ProxyNativeCatalogCleanup>,
 }
 
@@ -5361,7 +5378,6 @@ impl ProxyCatalogListenTurn {
         let cancellation = owner.cancellation.clone();
         let owned_cancellation = cancellation.clone();
         let owned_cx = cx.clone();
-        #[cfg(feature = "websocket")]
         let native_cleanup = owner.listener.native_cleanup();
         Self {
             future: Box::pin(async move {
@@ -5372,20 +5388,12 @@ impl ProxyCatalogListenTurn {
                 (owner, event)
             }),
             cancellation,
-            #[cfg(feature = "websocket")]
             native_cleanup,
         }
     }
 
     fn has_native_cleanup(&self) -> bool {
-        #[cfg(feature = "websocket")]
-        {
-            self.native_cleanup.is_some()
-        }
-        #[cfg(not(feature = "websocket"))]
-        {
-            false
-        }
+        self.native_cleanup.is_some()
     }
 
     fn poll(
@@ -5407,7 +5415,6 @@ type ProxyCatalogCleanupFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 #[derive(Default)]
 struct ProxyCatalogCleanup {
     futures: Vec<Option<ProxyCatalogCleanupFuture>>,
-    #[cfg(any(feature = "websocket", feature = "tasks"))]
     native_cleanup: Option<ProxyNativeCatalogCleanup>,
 }
 
@@ -5422,10 +5429,7 @@ impl ProxyCatalogCleanup {
         for turn in std::mem::take(turns).into_iter().flatten() {
             turn.cancellation.cancel();
             if turn.has_native_cleanup() {
-                #[cfg(feature = "websocket")]
-                {
-                    self.native_cleanup = self.native_cleanup.or(turn.native_cleanup);
-                }
+                self.native_cleanup = self.native_cleanup.or(turn.native_cleanup);
                 self.futures.push(Some(Box::pin(async move {
                     let (mut owner, _) = turn.future.await;
                     // A nested multiplexer may have returned one event while
@@ -5437,10 +5441,7 @@ impl ProxyCatalogCleanup {
         for mut owner in std::mem::take(listeners).into_iter().flatten() {
             owner.cancellation.cancel();
             if catalog_listener_has_native_cleanup(owner.listener.as_ref()) {
-                #[cfg(feature = "websocket")]
-                {
-                    self.native_cleanup = self.native_cleanup.or(owner.listener.native_cleanup());
-                }
+                self.native_cleanup = self.native_cleanup.or(owner.listener.native_cleanup());
                 self.futures.push(Some(Box::pin(async move {
                     finish_proxy_catalog_listener(owner.listener.as_mut()).await;
                 })));
@@ -5470,10 +5471,7 @@ impl ProxyCatalogCleanup {
         })
         .await;
         self.futures.clear();
-        #[cfg(any(feature = "websocket", feature = "tasks"))]
-        {
-            self.native_cleanup = None;
-        }
+        self.native_cleanup = None;
     }
 }
 
@@ -5578,7 +5576,6 @@ impl MultiplexedProxyCatalogListener {
 }
 
 impl ProxyCatalogListener for MultiplexedProxyCatalogListener {
-    #[cfg(feature = "websocket")]
     fn native_cleanup(&self) -> Option<ProxyNativeCatalogCleanup> {
         self.cleanup
             .native_cleanup
@@ -5596,7 +5593,6 @@ impl ProxyCatalogListener for MultiplexedProxyCatalogListener {
             })
     }
 
-    #[cfg(feature = "websocket")]
     fn finish_native_cleanup(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(self.terminate())
     }
@@ -12256,8 +12252,8 @@ impl ProxyClient {
     ///
     /// Tasks relay additionally requires the native client's explicit Tasks
     /// opt-in, complete upstream discovery and a positive gateway retention
-    /// ceiling. Task subscriptions share bounded receive turns with calls.
-    /// Other extension methods and catalog subscriptions are not relayed.
+    /// ceiling. Task and catalog subscriptions share bounded receive turns
+    /// with calls. Other extension methods are not relayed.
     /// Closed clients and clients with an outstanding request,
     /// subscription, retained handle or cancellation cleanup are rejected.
     /// The immutable binding records the actual native transport, including
@@ -12522,7 +12518,10 @@ impl ProxyClient {
             return Ok(None);
         };
         let native_catalog_adapter = match binding.adapter() {
-            ProxyUpstreamAdapter::ModernHttp | ProxyUpstreamAdapter::ModernStdio => true,
+            ProxyUpstreamAdapter::ModernHttp
+            | ProxyUpstreamAdapter::ModernStdio
+            | ProxyUpstreamAdapter::ModernMemory
+            | ProxyUpstreamAdapter::ModernAsyncStdio => true,
             #[cfg(feature = "websocket")]
             ProxyUpstreamAdapter::ModernWebSocket => true,
             _ => false,
@@ -14246,6 +14245,11 @@ impl ProxyClient {
         if let Some(request) = self
             .with_backend(|backend| backend.start_catalog_listener_request(notifications.clone()))?
         {
+            return request.open(ctx).await;
+        }
+        if let Some(request) = self.with_backend(|backend| {
+            backend.prepare_native_memory_catalog_listener(notifications.clone())
+        })? {
             return request.open(ctx).await;
         }
         #[cfg(feature = "websocket")]
