@@ -10866,7 +10866,7 @@ impl PublicHttpAsyncMrtrVerb {
         }
     }
 
-    fn answer(self) -> fastmcp_rust::MrtrInputResponses {
+    fn answer(self) -> BTreeMap<String, serde_json::Value> {
         let answer = match self {
             Self::Tool => json!({"action": "accept"}),
             Self::Resource | Self::Prompt => {
@@ -11003,7 +11003,7 @@ where
 fn public_http_async_mrtr_answer<'a>(
     cx: &'a Cx,
     input: &'a fastmcp_rust::InputRequiredResult,
-    answer: fastmcp_rust::MrtrInputResponses,
+    answer: BTreeMap<String, serde_json::Value>,
 ) -> fastmcp_rust::MrtrResponderFuture<'a> {
     Box::pin(async move {
         asupersync::runtime::yield_now().await;
@@ -11039,7 +11039,7 @@ fn public_http_async_mrtr_pending<'a>(
         assert_live_input_required(input, "approval", "pending facade responder");
         let _drop = PublicHttpAsyncMrtrResponderDrop(dropped);
         entered.fetch_add(1, Ordering::SeqCst);
-        std::future::pending::<McpResult<fastmcp_rust::MrtrInputResponses>>().await
+        std::future::pending::<McpResult<BTreeMap<String, serde_json::Value>>>().await
     })
 }
 
@@ -16657,7 +16657,9 @@ fn spawn_modern_http_identity_proxy_gateway_configured_with_auth(
                 .await
                 .map_err(|error| {
                     format!("live HTTP identity proxy upstream connect failed: {error}")
-                })?;
+                })?
+                .with_task_retention_policy(proxy_task_fixture_retention())
+                .map_err(|error| format!("HTTP identity proxy retention policy failed: {error}"))?;
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await

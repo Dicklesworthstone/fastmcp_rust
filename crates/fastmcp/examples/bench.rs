@@ -457,8 +457,10 @@ fn run_handler_invocation_benchmarks(
         .expect("connect modern MemoryClient");
         let cancellation = McpRequestCancellation::new();
 
+        let mut sample_nanos = Vec::with_capacity(live_iterations as usize);
         let start = Instant::now();
         for _ in 0..live_iterations {
+            let call_start = Instant::now();
             let CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) = client
                 .call_tool(
                     &cx,
@@ -471,6 +473,7 @@ fn run_handler_invocation_benchmarks(
             else {
                 panic!("expected FinalCoreResult::ToolsCall");
             };
+            sample_nanos.push(call_start.elapsed().as_nanos());
             assert_eq!(
                 serde_json::to_value(result.payload).expect("serialize tool result")["content"][0]
                     ["text"],
@@ -486,6 +489,22 @@ fn run_handler_invocation_benchmarks(
             tool_ns,
             1_000_000_000.0 / tool_ns.max(1.0)
         );
+        if !sample_nanos.is_empty() {
+            sample_nanos.sort_unstable();
+            let pct = |p: usize| -> f64 {
+                let idx = (sample_nanos.len().saturating_mul(p).div_ceil(100)).saturating_sub(1);
+                sample_nanos[idx.min(sample_nanos.len() - 1)] as f64 / 1_000.0
+            };
+            let max_us = *sample_nanos.last().unwrap_or(&0) as f64 / 1_000.0;
+            println!(
+                "  latency percentiles (n={}): p50={:.2} µs  p95={:.2} µs  p99={:.2} µs  max={:.2} µs",
+                sample_nanos.len(),
+                pct(50),
+                pct(95),
+                pct(99),
+                max_us
+            );
+        }
 
         let CoreResult::Final(FinalCoreResult::ResourcesRead { result, .. }) = client
             .read_resource(&cx, &cancellation, "bench://data")
