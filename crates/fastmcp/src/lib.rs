@@ -15097,7 +15097,8 @@ pub mod prelude {
     #[cfg(feature = "tasks")]
     pub use crate::{
         ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
-        FinalTask, FinalTaskAcceptedInput, FinalTaskAccessMetadata,
+        FileFinalTaskStore, FileFinalTaskStoreConfig, FinalTask, FinalTaskAcceptedInput,
+        FinalTaskAccessMetadata,
         FinalTaskApplicationControlAdmission, FinalTaskCallToolResult, FinalTaskCreationAdmission,
         FinalTaskExecutionBudget, FinalTaskExecutionLimits, FinalTaskHandle, FinalTaskId,
         FinalTaskInitialWork, FinalTaskInputResponses, FinalTaskNotificationEmitter,

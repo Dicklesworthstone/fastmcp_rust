@@ -252,11 +252,30 @@ struct DurableMutationFingerprint {
     accepted_inputs_count: usize,
     cancellation_count: usize,
     lease_count: usize,
+    elected_lease_count: usize,
+    total_execution_attempts: u64,
+    total_payload_bytes: usize,
+    input_key_history_total: usize,
     retention_entry_count: usize,
 }
 
 impl DurableMutationFingerprint {
     fn capture(state: &InMemoryFinalTaskState) -> Self {
+        let elected_lease_count = state
+            .handoff_leases
+            .values()
+            .filter(|lease| lease.dispatch_elected)
+            .count();
+        let total_execution_attempts = state
+            .execution_budgets
+            .values()
+            .map(|budget| u64::from(budget.attempts()))
+            .sum();
+        let input_key_history_total = state
+            .input_key_history
+            .values()
+            .map(|history| history.keys.len())
+            .sum();
         Self {
             next_generation: state.next_generation,
             next_dispatch_fence: state.next_dispatch_fence,
@@ -266,6 +285,10 @@ impl DurableMutationFingerprint {
             accepted_inputs_count: state.accepted_inputs.len(),
             cancellation_count: state.cancellation_requests.len(),
             lease_count: state.handoff_leases.len(),
+            elected_lease_count,
+            total_execution_attempts,
+            total_payload_bytes: state.payload_accounting.total,
+            input_key_history_total,
             retention_entry_count: state.retention_journal.entries.len(),
         }
     }
@@ -736,6 +759,14 @@ impl FileFinalTaskStore {
                 ));
             }
         };
+        let state_meta = file.metadata().map_err(|_| {
+            McpError::internal_error("Could not inspect durable task store state file")
+        })?;
+        if !state_meta.is_file() {
+            return Err(McpError::invalid_request(
+                "Durable task store state path must be a regular file",
+            ));
+        }
 
         let mut raw = Vec::new();
         let read_limit =
@@ -899,6 +930,19 @@ impl FileFinalTaskStore {
                 let mut generation = record.generation;
                 let mut cancellation_requested = record.cancellation_requested;
 
+                if matches!(
+                    task,
+                    FinalTask::Completed { .. } | FinalTask::Failed { .. } | FinalTask::Cancelled(_)
+                ) && (record.had_active_lease
+                    || cancellation_requested
+                    || initial_work.is_some()
+                    || accepted_inputs.is_some())
+                {
+                    return Err(McpError::invalid_request(
+                        "Durable task store contains active work or lease state on a terminal task",
+                    ));
+                }
+
                 // Crash recovery for live worker leases:
                 // 1. If a working task had pending cancellation intent, retire it
                 //    atomically to Cancelled (never leave working + cancel intent
@@ -1019,20 +1063,35 @@ impl FileFinalTaskStore {
 
             // Rehydrate retention audit / idempotency journal entries.
             let policy = state.retention_journal.policy;
+            let policy_lifetime_ms = duration_to_ms_u64(policy.lifetime);
             for entry in persisted.retention_entries {
-                let left_ms = entry.remaining_lifetime_ms.saturating_sub(elapsed_ms);
+                let mut left_ms = entry.remaining_lifetime_ms.saturating_sub(elapsed_ms);
                 if left_ms == 0 {
                     needs_rewrite = true;
                     continue;
+                }
+                if left_ms > policy_lifetime_ms {
+                    left_ms = policy_lifetime_ms;
+                    needs_rewrite = true;
                 }
                 if entry.sequence == 0 || entry.sequence > state.retention_journal.next_sequence {
                     return Err(McpError::invalid_request(
                         "Durable retention audit journal has invalid sequence ordering",
                     ));
                 }
+                if entry.generation == 0 || entry.generation > state.next_generation {
+                    return Err(McpError::invalid_request(
+                        "Durable retention audit journal has invalid task generation",
+                    ));
+                }
                 let task_id = FinalTaskId::parse(entry.task_id).map_err(|_| {
                     McpError::invalid_request("Durable retention audit entry has invalid task ID")
                 })?;
+                if state.generations.get(&task_id) == Some(&entry.generation) {
+                    return Err(McpError::invalid_request(
+                        "Durable retention audit entry collides with a live retained task",
+                    ));
+                }
                 let receipt = TaskRetentionReceipt::new(
                     entry.sequence,
                     &task_id,
@@ -1071,6 +1130,11 @@ impl FileFinalTaskStore {
                         )
                     })?;
                 let key = (task_id.clone(), entry.generation);
+                if state.retention_journal.by_target.contains_key(&key) {
+                    return Err(McpError::invalid_request(
+                        "Durable retention audit journal contains duplicate task target",
+                    ));
+                }
                 if state
                     .retention_journal
                     .entries
@@ -1741,7 +1805,14 @@ fn ensure_non_symlink_directory(path: &Path) -> McpResult<()> {
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(path).map_err(|_| {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder.create(path).map_err(|_| {
                 McpError::invalid_request("Could not create durable task store directory")
             })?;
             let meta = std::fs::symlink_metadata(path).map_err(|_| {
@@ -1772,6 +1843,14 @@ fn acquire_exclusive_lock(dir: &Dir) -> McpResult<StdFile> {
         .open_with(LOCK_FILE_NAME, &opts)
         .map_err(|_| McpError::invalid_request("Could not open durable task store lock file"))?;
     let std_file = cap_file.into_std();
+    let lock_meta = std_file.metadata().map_err(|_| {
+        McpError::internal_error("Could not inspect durable task store lock file")
+    })?;
+    if !lock_meta.is_file() {
+        return Err(McpError::invalid_request(
+            "Durable task store lock path must be a regular file",
+        ));
+    }
     match std_file.try_lock() {
         Ok(()) => Ok(std_file),
         Err(std::fs::TryLockError::WouldBlock) => Err(McpError::invalid_request(
@@ -2528,7 +2607,7 @@ mod tests {
         // 6. Regular file path (not a directory) MUST fail closed!
         assert!(FileFinalTaskStore::open(&state_path).is_err());
 
-        // 7. Restore original bytes, verify tighter max_tasks quota fails closed!
+        // 7. Restore original bytes, verify FinalTaskRuntime integration works on the reopened store.
         std::fs::write(&state_path, &original_bytes).unwrap();
         let runtime_store = Arc::new(FileFinalTaskStore::open(&dir).unwrap());
         let runtime = FinalTaskRuntime::new(
@@ -2539,5 +2618,74 @@ mod tests {
         assert!(runtime.get_task(&id1).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn planted_negatives_tighter_quota_symlink_root_and_impossible_terminal_lease() {
+        let dir = temp_store_dir("quota-symlink-terminal");
+
+        {
+            let store = FileFinalTaskStore::open(&dir).unwrap();
+            let (t1, n1) = make_working_task("quota-task-1", Some(60_000));
+            let (t2, n2) = make_working_task("quota-task-2", Some(60_000));
+            store.create_task(t1, n1).unwrap();
+            store.create_task(t2, n2).unwrap();
+        }
+
+        // Tighter max_tasks quota than persisted task count MUST fail closed.
+        let tight = FileFinalTaskStoreConfig {
+            max_tasks: 1,
+            ..FileFinalTaskStoreConfig::default()
+        };
+        assert!(
+            FileFinalTaskStore::open_with_config(&dir, tight).is_err(),
+            "reopening with max_tasks smaller than retained tasks must fail closed"
+        );
+
+        // Symlink store root MUST fail closed on Unix.
+        #[cfg(unix)]
+        {
+            let symlink_path = dir.with_file_name(format!(
+                "{}-symlink",
+                dir.file_name().unwrap().to_string_lossy()
+            ));
+            std::os::unix::fs::symlink(&dir, &symlink_path).unwrap();
+            assert!(
+                FileFinalTaskStore::open(&symlink_path).is_err(),
+                "symbolic-link store directory root must fail closed"
+            );
+            let _ = std::fs::remove_file(&symlink_path);
+        }
+
+        // Terminal task with active lease/work state in a validly-hashed snapshot MUST fail closed.
+        let terminal_dir = temp_store_dir("terminal-impossible-state");
+        {
+            let store = FileFinalTaskStore::open(&terminal_dir).unwrap();
+            let (base_task, _) = make_working_task("term-task", None);
+            let mut base = base_task.base().clone();
+            base.status = FinalTaskStatus::Cancelled;
+            let terminal = FinalTask::Cancelled(base);
+            store
+                .create_task(terminal.clone(), final_task_notification(&terminal))
+                .unwrap();
+        }
+        let state_path = terminal_dir.join(STATE_FILE_NAME);
+        let mut envelope: DurableStoreEnvelopeV1 =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        let mut persisted: DurableStoreStateV1 =
+            serde_json::from_str(&envelope.payload_json).unwrap();
+        persisted.tasks[0].had_active_lease = true;
+        let payload_json = serde_json::to_string(&persisted).unwrap();
+        let digest = sha256_bounded(payload_json.as_bytes(), HARD_MAX_STATE_FILE_BYTES).unwrap();
+        envelope.payload_sha256_hex = encode_hex_lower(digest.as_bytes());
+        envelope.payload_json = payload_json;
+        std::fs::write(&state_path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        assert!(
+            FileFinalTaskStore::open(&terminal_dir).is_err(),
+            "terminal task with had_active_lease must fail closed even with a valid checksum"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&terminal_dir);
     }
 }
