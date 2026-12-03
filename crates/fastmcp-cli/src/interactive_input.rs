@@ -55,16 +55,21 @@ impl Session {
         use rustix::fs::{Mode, OFlags};
 
         let caller = admit_terminal_effects(cx, budget)?;
-        let endpoint = match (&connection.server, &connection.http_url) {
-            (Some(server), None) => json!({
+        let endpoint = match (
+            &connection.server,
+            &connection.http_url,
+            &connection.websocket_url,
+        ) {
+            (Some(server), None, None) => json!({
                 "transport": "stdio",
                 "executable": server,
                 "arguments": connection.server_arg,
             }),
-            (None, Some(url)) => json!({"transport": "http", "url": url}),
+            (None, Some(url), None) => json!({"transport": "http", "url": url}),
+            (None, None, Some(url)) => json!({"transport": "websocket", "url": url}),
             _ => {
                 return Err(McpError::invalid_params(
-                    "interactive input requires one modern stdio or HTTP endpoint",
+                    "interactive input requires one modern stdio, HTTP or WebSocket endpoint",
                 ));
             }
         };
@@ -222,6 +227,69 @@ impl Session {
             };
             result.map_err(|error| {
                 super::operation_failure(error, "interactive MCP stdio operation failed")
+            })
+        };
+        self.wait(cx, cancellation, operation).await
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    pub(super) async fn websocket_operation<IO>(
+        &mut self,
+        cx: &Cx,
+        client: &mut fastmcp_client::WebSocketClient<IO>,
+        cancellation: &McpRequestCancellation,
+        method: &'static str,
+        parameters: Value,
+    ) -> McpResult<CoreResult>
+    where
+        IO: asupersync::io::AsyncRead + asupersync::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let respond = self.responder();
+        let deadline = self.reviewer.budget.deadline;
+        let operation = async {
+            let result = match method {
+                "tools/call" => {
+                    client
+                        .call_tool_with_async_mrtr_retry(
+                            cx,
+                            cancellation,
+                            deadline,
+                            target(&parameters, "name")?,
+                            parameters
+                                .get("arguments")
+                                .cloned()
+                                .unwrap_or_else(|| json!({})),
+                            respond,
+                        )
+                        .await
+                }
+                "resources/read" => {
+                    client
+                        .read_resource_with_async_mrtr_retry(
+                            cx,
+                            cancellation,
+                            deadline,
+                            target(&parameters, "uri")?,
+                            respond,
+                        )
+                        .await
+                }
+                "prompts/get" => {
+                    client
+                        .get_prompt_with_async_mrtr_retry(
+                            cx,
+                            cancellation,
+                            deadline,
+                            target(&parameters, "name")?,
+                            prompt_arguments(&parameters)?,
+                            respond,
+                        )
+                        .await
+                }
+                _ => return Err(invalid_operation()),
+            };
+            result.map(CoreResult::Final).map_err(|error| {
+                super::operation_failure(error, "interactive MCP WebSocket operation failed")
             })
         };
         self.wait(cx, cancellation, operation).await

@@ -1142,11 +1142,22 @@ restriction. Timeouts and peer errors exit nonzero without replaying the action.
 ### Interactive CLI input on the same connection (current source tree, Unix)
 
 Add `--interactive-input` to `call`, `read`, or `prompt` to review and answer
-modern input requests while retaining the same stdio child or HTTP client:
+modern input requests while retaining the same stdio child, HTTP client, or
+WebSocket connection:
 
 ```bash
 fastmcp call publish-report \
   --server ./my-mcp-server --protocol-policy modern-only \
+  --input-capability elicitation-form --interactive-input \
+  --arguments-file arguments.json --timeout 120 --json
+```
+
+With the CLI's `websocket-experimental` feature enabled, use an explicit
+modern WebSocket endpoint:
+
+```bash
+fastmcp call publish-report \
+  --websocket-url ws://127.0.0.1:8080/mcp --protocol-policy modern-only \
   --input-capability elicitation-form --interactive-input \
   --arguments-file arguments.json --timeout 120 --json
 ```
@@ -1179,9 +1190,13 @@ The SDK retains opaque continuation state, preserves the original operation
 and deadline, assigns fresh request IDs, and enforces cumulative round and
 byte limits. Time spent reviewing input consumes the original `--timeout`.
 Cancellation and signals close the retained operation and its owned process.
+WebSocket input capabilities are installed before discovery; every continuation
+uses the original connection. Terminal admission also precedes reading a
+WebSocket bearer-token file, and the retained connection receives bounded
+close handling after success, refusal, cancellation, or timeout.
 Interactive mode requires `modern-only` and an attached Unix controlling
 terminal; it cannot be combined with saved resume files, Tasks, completion,
-WebSocket, or legacy negotiation. If no suitable controlling terminal is
+or legacy negotiation. If no suitable controlling terminal is
 available, this mode fails before spawning a server or opening a connection.
 
 ### Client request deadlines (current source tree)

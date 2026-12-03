@@ -1073,14 +1073,14 @@ struct OperationConnection {
     #[arg(long, value_enum, default_value_t = CliProtocolPolicy::default())]
     protocol_policy: CliProtocolPolicy,
     /// Embedded input capability (repeatable). Requires modern-only HTTP,
-    /// or same-process stdio with --interactive-input.
+    /// or same-connection stdio/WebSocket with --interactive-input.
     #[arg(long, value_enum)]
     input_capability: Vec<OperationInputCapability>,
     /// Review live input requests on the Unix controlling terminal and submit
     /// typed JSON answers with Enter. Requires modern-only, explicit input
-    /// capabilities, and stdio or HTTP. /cancel stops the operation.
+    /// capabilities, and stdio, HTTP or WebSocket. /cancel stops the operation.
     #[arg(long, requires = "input_capability", conflicts_with_all = [
-        "resume_result_file", "input_responses_file", "websocket_url",
+        "resume_result_file", "input_responses_file",
         "legacy_sse_url", "legacy_message_url",
     ])]
     interactive_input: bool,
@@ -7091,9 +7091,9 @@ fn read_operation_arguments(
     }
 }
 
-/// Manual embedded-input handling belongs to the modern HTTP request model.
-/// A fresh stdio process cannot own another process's continuation state, and
-/// an Auto connection must never carry that state into a different wire era.
+/// Saved embedded-input continuations belong to the modern HTTP request model.
+/// Live terminal review can retain the original stdio or WebSocket connection;
+/// a new connection cannot own its state, and Auto must never change its era.
 fn validate_operation_input_policy(connection: &OperationConnection) -> McpResult<()> {
     if connection.interactive_input {
         if connection
@@ -7108,15 +7108,17 @@ fn validate_operation_input_policy(connection: &OperationConnection) -> McpResul
         if !cfg!(unix)
             || connection.protocol_policy != CliProtocolPolicy::ModernOnly
             || connection.input_capability.is_empty()
-            || (connection.server.is_some() == connection.http_url.is_some())
-            || connection.websocket_url.is_some()
+            || usize::from(connection.server.is_some())
+                + usize::from(connection.http_url.is_some())
+                + usize::from(connection.websocket_url.is_some())
+                != 1
             || connection.legacy_sse_url.is_some()
             || connection.legacy_message_url.is_some()
             || connection.resume_result_file.is_some()
             || connection.input_responses_file.is_some()
         {
             return Err(fastmcp_core::McpError::invalid_params(
-                "--interactive-input requires Unix, --protocol-policy modern-only, explicit --input-capability selections, and exactly one --server or --http-url, without saved resume files",
+                "--interactive-input requires Unix, --protocol-policy modern-only, explicit --input-capability selections, and exactly one --server, --http-url or --websocket-url, without saved resume files",
             ));
         }
         return Ok(());
@@ -7128,6 +7130,7 @@ fn validate_operation_input_policy(connection: &OperationConnection) -> McpResul
         && (connection.protocol_policy != CliProtocolPolicy::ModernOnly
             || connection.http_url.is_none()
             || connection.server.is_some()
+            || connection.websocket_url.is_some()
             || connection.legacy_sse_url.is_some()
             || connection.legacy_message_url.is_some())
     {
@@ -17673,6 +17676,68 @@ mod tests {
         assert!(
             !invoked,
             "reject oversized receipt before attempting output"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_websocket_policy_requires_modern_live_terminal_input() {
+        for (policy, interactive, accepted) in [
+            ("modern-only", true, true),
+            ("modern-only", false, false),
+            ("auto", true, false),
+            ("legacy-only", true, false),
+        ] {
+            let mut arguments = vec![
+                "fastmcp",
+                "call",
+                "review",
+                "--websocket-url",
+                "ws://127.0.0.1:1/mcp",
+                "--protocol-policy",
+                policy,
+                "--input-capability",
+                "roots",
+            ];
+            if interactive {
+                arguments.push("--interactive-input");
+            }
+            let cli = Cli::try_parse_from(arguments).unwrap();
+            let Commands::Call { connection, .. } = cli.command else {
+                panic!("parsed call command");
+            };
+            assert_eq!(
+                validate_operation_input_policy(&connection).is_ok(),
+                accepted,
+                "{policy}, interactive={interactive}",
+            );
+        }
+        let arguments = [
+            "fastmcp",
+            "call",
+            "review",
+            "--websocket-url",
+            "ws://127.0.0.1:1/mcp",
+            "--protocol-policy",
+            "modern-only",
+            "--input-capability",
+            "roots",
+            "--resume-result-file",
+            "/missing-private-state.json",
+            "--input-responses-file",
+            "/missing-private-answers.json",
+        ];
+        let cli = Cli::try_parse_from(arguments).unwrap();
+        let Commands::Call { connection, .. } = cli.command else {
+            panic!("parsed call command");
+        };
+        assert!(validate_operation_input_policy(&connection).is_err());
+        assert!(
+            Cli::try_parse_from(arguments.into_iter().chain(["--interactive-input"])).is_err()
+        );
+        assert_eq!(
+            validate_websocket_cli_policy(CliProtocolPolicy::ModernOnly).is_ok(),
+            cfg!(feature = "websocket-experimental"),
         );
     }
 
