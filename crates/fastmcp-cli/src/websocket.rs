@@ -845,6 +845,58 @@ pub(super) async fn tasks(
     finish_inspect_acquisition_async(acquisition, client.close(cx)).await
 }
 
+/// Keep the selected socket alive through terminal review and its one update.
+#[cfg(all(unix, feature = "tasks"))]
+pub(super) async fn interactive_task_update(
+    cx: &Cx,
+    url: &str,
+    bearer_token_file: Option<&Path>,
+    output: &TaskOutput,
+    budget: TaskCommandBudget,
+    task_id: fastmcp_protocol::FinalTaskId,
+    interaction: &mut interactive_input::Session,
+    cancellation: &McpRequestCancellation,
+) -> McpResult<()> {
+    let operation_budget = OperationBudget {
+        deadline: budget.deadline,
+    };
+    let bearer = read_websocket_bearer_token(url, bearer_token_file)?;
+    let connect = Connection::connect(
+        cx,
+        url,
+        bearer.as_ref(),
+        CliProtocolPolicy::ModernOnly,
+        ClientCapabilities::default(),
+        operation_budget,
+    );
+    let mut client = interaction.wait(cx, cancellation, connect).await?;
+    let acquisition = match &mut client {
+        Connection::Plain(client) => {
+            Box::pin(interaction.task_update_with_websocket(
+                cx,
+                client,
+                cancellation,
+                output,
+                budget,
+                task_id,
+            ))
+            .await
+        }
+        Connection::Tls(client) => {
+            Box::pin(interaction.task_update_with_websocket(
+                cx,
+                client,
+                cancellation,
+                output,
+                budget,
+                task_id,
+            ))
+            .await
+        }
+    };
+    finish_inspect_acquisition_async(acquisition, client.close(cx)).await
+}
+
 #[cfg(feature = "tasks")]
 async fn execute_task<IO>(
     cx: &Cx,

@@ -2044,6 +2044,27 @@ and its method is `roots/list`. Files are limited to 1 MiB. Updates use the
 current task's input request types. Update and cancellation success mean
 acknowledgement; use `get` or `watch` to observe subsequent task state.
 
+On Unix, `tasks update --interactive` (alias `--interactive-input`) reviews
+and answers the current `input_required` snapshot in a foreground controlling
+terminal. It is mutually exclusive with `--input-file` and works over HTTP,
+stdio, or WebSocket when that transport is enabled. Terminal admission happens
+before reading credentials, connecting, or starting a server process.
+
+```bash
+cargo run -p fastmcp-cli --features tasks -- tasks update TASK_ID --http-url http://127.0.0.1:8000/mcp --interactive --timeout 60 --json
+```
+
+The review identifies the endpoint and exact task ID, displays the whole input
+batch, and validates a complete answer map before submitting one `tasks/update`
+on the original connection. The original command timeout and finite Task
+retention bound both review and submission. Invalid drafts can be corrected
+locally; `/cancel` or an interrupt during review exits without submitting an
+update. The command does not start a task, poll, reconnect, or replay an
+uncertain update. Success emits
+`update-acknowledged`, which acknowledges the submission without establishing
+task completion; use `get` or `watch` to observe later state. Submitted answers
+are not included in the JSON acknowledgement.
+
 Watch emits an initial snapshot and exits successfully if the task is already
 completed, failed, or cancelled. Otherwise it subscribes to live updates and
 reads the task again after subscription acknowledgement, so a terminal change
