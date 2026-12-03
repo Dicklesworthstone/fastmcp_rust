@@ -662,7 +662,8 @@ impl FileFinalTaskStore {
         if fault == Some(SnapshotCommitFault::BeforeStage) {
             return Err(McpError::internal_error(
                 "Injected durable task store persistence failure",
-            ).into());
+            )
+            .into());
         }
 
         let payload_json = serde_json::to_string(state).map_err(|_| {
@@ -684,7 +685,8 @@ impl FileFinalTaskStore {
         if envelope_bytes.len() > self.max_state_file_bytes {
             return Err(McpError::invalid_params(
                 "Durable task store snapshot exceeds maximum on-disk file bound",
-            ).into());
+            )
+            .into());
         }
 
         let seq = self.write_seq.fetch_add(1, AtomicOrdering::Relaxed);
@@ -714,7 +716,8 @@ impl FileFinalTaskStore {
             let _ = self.dir.remove_file(&tmp_name);
             return Err(McpError::internal_error(
                 "Failed writing and syncing durable task store snapshot",
-            ).into());
+            )
+            .into());
         }
 
         #[cfg(test)]
@@ -734,7 +737,9 @@ impl FileFinalTaskStore {
             let _ = self.dir.remove_file(&tmp_name);
             // A failed replacement syscall can have an uncertain outcome.
             // The staging-file cleanup does not establish that no rename occurred.
-            return Err(SnapshotCommitFailure::Indeterminate(quarantined_store_error()));
+            return Err(SnapshotCommitFailure::Indeterminate(
+                quarantined_store_error(),
+            ));
         }
 
         #[cfg(test)]
@@ -846,7 +851,7 @@ impl FileFinalTaskStore {
                 }
                 if record.creation_generation == 0
                     || record.generation < record.creation_generation
-                    || record.generation > state.next_generation
+                    || record.generation > persisted.next_generation
                 {
                     return Err(McpError::invalid_request(
                         "Durable task store contains invalid generation ordering",
@@ -900,6 +905,11 @@ impl FileFinalTaskStore {
 
                 let mut key_history = InMemoryFinalTaskInputKeyHistory::default();
                 for key in record.input_key_history {
+                    if key_history.keys.contains(&key) {
+                        return Err(McpError::invalid_request(
+                            "Durable task input key history contains duplicate key",
+                        ));
+                    }
                     if key_history.keys.len() >= MAX_IN_MEMORY_FINAL_TASK_INPUT_KEYS {
                         return Err(McpError::invalid_request(
                             "Durable task input key history count exceeds bound",
@@ -914,9 +924,8 @@ impl FileFinalTaskStore {
                                 "Durable task input key history bytes exceed bound",
                             )
                         })?;
-                    if key_history.keys.insert(key) {
-                        key_history.key_bytes = next_bytes;
-                    }
+                    key_history.keys.insert(key);
+                    key_history.key_bytes = next_bytes;
                 }
 
                 let limits = FinalTaskExecutionLimits::new(
@@ -929,14 +938,18 @@ impl FileFinalTaskStore {
                 let mut notification = record.latest_notification;
                 let mut generation = record.generation;
                 let mut cancellation_requested = record.cancellation_requested;
+                let mut execution_remaining_total_ms = record.execution_remaining_total_ms;
 
                 if matches!(
                     task,
-                    FinalTask::Completed { .. } | FinalTask::Failed { .. } | FinalTask::Cancelled(_)
+                    FinalTask::Completed { .. }
+                        | FinalTask::Failed { .. }
+                        | FinalTask::Cancelled(_)
                 ) && (record.had_active_lease
                     || cancellation_requested
                     || initial_work.is_some()
-                    || accepted_inputs.is_some())
+                    || accepted_inputs.is_some()
+                    || execution_remaining_total_ms.is_some())
                 {
                     return Err(McpError::invalid_request(
                         "Durable task store contains active work or lease state on a terminal task",
@@ -962,6 +975,7 @@ impl FileFinalTaskStore {
                     initial_work = None;
                     accepted_inputs = None;
                     cancellation_requested = false;
+                    execution_remaining_total_ms = None;
                     needs_rewrite = true;
                 } else if record.had_active_lease {
                     generation = next_in_memory_final_task_generation(&mut state)?;
@@ -1041,7 +1055,7 @@ impl FileFinalTaskStore {
                     state.set_retention_deadline(task_id.clone(), expires_at);
                 }
 
-                if let Some(rem_total_ms) = record.execution_remaining_total_ms {
+                if let Some(rem_total_ms) = execution_remaining_total_ms {
                     let left_total_ms = rem_total_ms.saturating_sub(elapsed_ms);
                     let total_deadline = now
                         .checked_add(StdDuration::from_millis(left_total_ms))
@@ -1079,7 +1093,7 @@ impl FileFinalTaskStore {
                         "Durable retention audit journal has invalid sequence ordering",
                     ));
                 }
-                if entry.generation == 0 || entry.generation > state.next_generation {
+                if entry.generation == 0 || entry.generation > persisted.next_generation {
                     return Err(McpError::invalid_request(
                         "Durable retention audit journal has invalid task generation",
                     ));
@@ -1188,7 +1202,8 @@ impl FileFinalTaskStore {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 encode_durable_state(&state, &tool_names, now, saved_at_unix_ms)?
             };
-            self.write_snapshot_atomically(&snapshot).map_err(SnapshotCommitFailure::into_error)?;
+            self.write_snapshot_atomically(&snapshot)
+                .map_err(SnapshotCommitFailure::into_error)?;
         }
 
         Ok(())
@@ -1843,9 +1858,9 @@ fn acquire_exclusive_lock(dir: &Dir) -> McpResult<StdFile> {
         .open_with(LOCK_FILE_NAME, &opts)
         .map_err(|_| McpError::invalid_request("Could not open durable task store lock file"))?;
     let std_file = cap_file.into_std();
-    let lock_meta = std_file.metadata().map_err(|_| {
-        McpError::internal_error("Could not inspect durable task store lock file")
-    })?;
+    let lock_meta = std_file
+        .metadata()
+        .map_err(|_| McpError::internal_error("Could not inspect durable task store lock file"))?;
     if !lock_meta.is_file() {
         return Err(McpError::invalid_request(
             "Durable task store lock path must be a regular file",
@@ -2458,7 +2473,11 @@ mod tests {
         macro_rules! refuses_quarantine {
             ($operation:expr) => {
                 assert!(
-                    $operation.err().expect("quarantined operation must fail").message.contains("uncertain"),
+                    $operation
+                        .err()
+                        .expect("quarantined operation must fail")
+                        .message
+                        .contains("uncertain"),
                     "Task authority escaped quarantine",
                 )
             };
