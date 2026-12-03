@@ -3332,6 +3332,29 @@ concurrent notification POSTs across its clones; completion, cancellation, or
 Drop releases the permit. Notifications allocate no request ID or response
 waiter and are never retried automatically.
 
+### Observing stdio extension notifications (Unix)
+
+`Client::request_final_extension_with_notifications` and the matching
+`modern::Client` method deliver request-owned server events while an admitted
+extension request runs on the caller's runtime. Pass the caller's `Cx`, its
+`McpRequestCancellation`, the configured extension ID and method, JSON
+parameters, and a `FnMut(JsonRpcRequest) -> McpResult<()>` observer.
+
+The frozen extension descriptor and negotiated settings must admit each
+notification method and its exact request-ID correlation. Events arrive in
+receive order before the result; they do not enter a connection-wide queue or
+extend the request's idle timeout. The operation consumes at most 64 extension
+events. The existing result-only asynchronous extension method consumes the
+same admitted events without invoking an observer. Core progress retains its
+separate bounded queue.
+
+An observer error, panic, or request cancellation retires only the unfinished
+request and flushes its cancellation before returning. A panic yields a fixed
+error without exposing the panic payload. Valid late events remain bound to
+the retired request, while sibling requests and later calls keep their own
+notification and result ownership. These methods use the existing stdio reader
+and never replay an interrupted action.
+
 ### Typed extension gateways to stdio subprocesses (Unix)
 
 With `extension-authoring` and `proxy` enabled, the same typed extension

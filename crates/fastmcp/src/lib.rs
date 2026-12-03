@@ -6000,6 +6000,32 @@ pub mod modern {
                 .await
         }
 
+        /// Calls a configured extension and observes its request-owned events.
+        /// Only descriptor-admitted, exactly correlated notifications reach
+        /// the observer. Delivery is bounded to 64 events and does not extend
+        /// the request deadline. Observer failure retires this request alone.
+        #[cfg(unix)]
+        pub async fn request_final_extension_with_notifications(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            extension_id: &fastmcp_protocol::ExtensionId,
+            method: &str,
+            parameters: JsonValue,
+            on_notification: &mut (dyn FnMut(fastmcp_protocol::JsonRpcRequest) -> McpResult<()> + Send),
+        ) -> McpResult<JsonValue> {
+            self.inner
+                .request_final_extension_with_notifications(
+                    cx,
+                    cancellation,
+                    extension_id,
+                    method,
+                    parameters,
+                    on_notification,
+                )
+                .await
+        }
+
         /// Attaches one Task through a caller-owned modern stdio request.
         /// The retained handle is volatile and does not claim crash recovery.
         #[cfg(all(feature = "tasks", unix))]

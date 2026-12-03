@@ -351,6 +351,19 @@ pub type ProgressCallback<'a> = &'a mut dyn FnMut(f64, Option<f64>, Option<&str>
 #[cfg(unix)]
 type ExactProgressCallback<'a> = &'a mut (dyn FnMut(&FinalProgressNotificationParams) + Send);
 
+#[cfg(unix)]
+struct StdioExtensionNotifications<'a> {
+    admission: session::ClientExtensionResultAdmission,
+    on_notification: Option<&'a mut (dyn FnMut(JsonRpcRequest) -> McpResult<()> + Send)>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct StdioRequestCallbacks<'a> {
+    on_progress: Option<ExactProgressCallback<'a>>,
+    extension: Option<StdioExtensionNotifications<'a>>,
+}
+
 /// Erased, cancellation-aware result future returned by a reverse handler.
 pub type ReverseRequestFuture<'cx, T> = Pin<Box<dyn Future<Output = McpResult<T>> + Send + 'cx>>;
 
@@ -4459,6 +4472,8 @@ pub const MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS: usize = 64;
 const MAX_QUEUED_WEBSOCKET_CANCELLED_RESPONSE_KEYS: usize = 64;
 #[cfg(feature = "websocket-experimental")]
 const MAX_WEBSOCKET_EXTENSION_NOTIFICATIONS: usize = 64;
+#[cfg(unix)]
+const MAX_STDIO_EXTENSION_NOTIFICATIONS: usize = 64;
 
 // A cancelled caller must not be held hostage by a peer that stops consuming
 // frames. This is deliberately a short, connection-owned commit boundary: the
@@ -14888,6 +14903,9 @@ const PAGINATION_MEASUREMENT_ERROR: &str =
     "Automatic pagination response could not be measured safely";
 const LIST_PAGE_BYTE_LIMIT_ERROR: &str = "List page serialized-byte limit must be at least 2 bytes";
 const PROGRESS_CALLBACK_PANIC_ERROR: &str = "Client progress callback failed";
+#[cfg(unix)]
+const EXTENSION_NOTIFICATION_CALLBACK_PANIC_ERROR: &str =
+    "Client extension notification callback failed";
 const CONTROL_FRAME_CAPACITY_ERROR: &str = "MCP stdio control frame exceeds atomic capacity";
 const INVALID_RESPONSE_ENVELOPE_ERROR: &str = "Invalid JSON-RPC response";
 const INVALID_RESPONSE_PAYLOAD_ERROR: &str = "Invalid MCP response payload";
@@ -24900,6 +24918,9 @@ impl Client {
     /// execution; the next drive, send, or close flushes the queued control.
     /// A result belonging to another extension fails only this request. A
     /// framing failure or lost original result source fails the connection.
+    /// Admitted request-owned extension notifications are consumed without
+    /// retention; use [`Self::request_final_extension_with_notifications`] to
+    /// observe them. Progress keeps its existing bounded diagnostic queue.
     /// Pipe publication remains bounded synchronous I/O; no private runtime,
     /// second reader, replay, or automatic retry is introduced.
     #[cfg(unix)]
@@ -24911,8 +24932,67 @@ impl Client {
         method: &str,
         parameters: serde_json::Value,
     ) -> McpResult<serde_json::Value> {
+        self.request_final_extension_with_optional_notifications(
+            cx,
+            cancellation,
+            extension_id,
+            method,
+            parameters,
+            None,
+        )
+        .await
+    }
+
+    /// Calls one extension while observing its admitted server notifications.
+    ///
+    /// The frozen descriptor, negotiated settings and exact request ID select
+    /// each event. The shared stdio executor admits its original raw parameters
+    /// before delivery, in receive order and before the terminal result. At most
+    /// 64 extension events are consumed; they do not reset the idle timeout or
+    /// enter a connection notification queue. Progress retains its separate
+    /// bounded diagnostic path.
+    ///
+    /// An observer error or panic retires only this unfinished request and
+    /// flushes its cancellation before returning. Panics produce a fixed error
+    /// without exposing their payload. Late events retain the retired request's
+    /// ownership and cannot reach a later observer. No private runtime or reader
+    /// is created, and no action is retried.
+    #[cfg(unix)]
+    pub async fn request_final_extension_with_notifications(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        extension_id: &fastmcp_protocol::ExtensionId,
+        method: &str,
+        parameters: serde_json::Value,
+        on_notification: &mut (dyn FnMut(JsonRpcRequest) -> McpResult<()> + Send),
+    ) -> McpResult<serde_json::Value> {
+        self.request_final_extension_with_optional_notifications(
+            cx,
+            cancellation,
+            extension_id,
+            method,
+            parameters,
+            Some(on_notification),
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn request_final_extension_with_optional_notifications(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        extension_id: &fastmcp_protocol::ExtensionId,
+        method: &str,
+        parameters: serde_json::Value,
+        on_notification: Option<&mut (dyn FnMut(JsonRpcRequest) -> McpResult<()> + Send)>,
+    ) -> McpResult<serde_json::Value> {
         self.ensure_initialized_with_cancellation(cx, Some(cancellation))
             .await?;
+        let admission = self
+            .session
+            .admit_final_extension_method(extension_id, method)?;
         let executor = self.multiplexed_stdio_executor()?;
         let execution = match executor.execute_final_extension_with_cancellation(
             cx,
@@ -24932,7 +25012,13 @@ impl Client {
             executor,
             execution,
             None,
-            None,
+            StdioRequestCallbacks {
+                on_progress: None,
+                extension: Some(StdioExtensionNotifications {
+                    admission,
+                    on_notification,
+                }),
+            },
         )
         .await
         .map(|received| received.result)
@@ -32117,7 +32203,10 @@ impl Client {
             executor,
             execution,
             operation_deadline,
-            on_progress,
+            StdioRequestCallbacks {
+                on_progress,
+                extension: None,
+            },
         )
         .await
     }
@@ -32130,9 +32219,16 @@ impl Client {
         executor: StdioRequestExecutor,
         mut execution: StdioRequestExecution,
         operation_deadline: Option<Instant>,
-        mut on_progress: Option<ExactProgressCallback<'_>>,
+        mut callbacks: StdioRequestCallbacks<'_>,
     ) -> McpResult<ReceivedPreparedResult> {
         let connection_cx = self.cx.clone();
+        let extension_key = callbacks
+            .extension
+            .as_ref()
+            .map(|_| execution.request_id().correlation_key())
+            .transpose()
+            .map_err(|_| McpError::internal_error("Stdio extension request ID is invalid"))?;
+        let mut extension_notifications = 0;
         loop {
             let stopped = if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
                 Some(McpError::request_cancelled())
@@ -32175,7 +32271,7 @@ impl Client {
                 None => execution.take_stream_notifications()?,
             };
             for notification in notifications {
-                if let Some(callback) = on_progress.as_deref_mut() {
+                if callbacks.on_progress.is_some() || callbacks.extension.is_some() {
                     let stopped = if cancellation.is_cancel_requested() || cx.checkpoint().is_err()
                     {
                         Some(McpError::request_cancelled())
@@ -32205,6 +32301,49 @@ impl Client {
                             return Err(error);
                         }
                     }
+                }
+                if let Some(extension) = callbacks.extension.as_mut()
+                    && let Some(key) = extension_key.as_ref()
+                    && extension
+                        .admission
+                        .matches_notification_candidate(&notification, key)
+                {
+                    // The executor already admitted the original raw frame
+                    // against this frozen owner. This second discriminator
+                    // only selects its observer; it never creates authority
+                    // from an arbitrary method or metadata value.
+                    let delivered =
+                        if extension_notifications == MAX_STDIO_EXTENSION_NOTIFICATIONS {
+                            Err(McpError::invalid_request(
+                                "Stdio extension notification budget exceeded",
+                            ))
+                        } else {
+                            extension_notifications += 1;
+                            match extension.on_notification.as_deref_mut() {
+                                Some(callback) => {
+                                    catch_client_callback_unwind(|| callback(notification))
+                                        .unwrap_or_else(|_| {
+                                            Err(McpError::internal_error(
+                                                EXTENSION_NOTIFICATION_CALLBACK_PANIC_ERROR,
+                                            ))
+                                        })
+                                }
+                                None => Ok(()),
+                            }
+                        };
+                    if let Err(error) = delivered {
+                        if terminal.is_none() {
+                            self.cancel_multiplexed_request_with_connection_cx(
+                                &connection_cx,
+                                &executor,
+                                &mut execution,
+                            )?;
+                        }
+                        return Err(error);
+                    }
+                    continue;
+                }
+                if let Some(callback) = callbacks.on_progress.as_deref_mut() {
                     let decoded =
                         decode_final_server_notification(&notification, None).map_err(|error| {
                             self.terminate_connection(McpError::invalid_request(format!(
@@ -32231,7 +32370,7 @@ impl Client {
                 self.retain_stream_notification(&notification)
                     .map_err(|error| self.terminate_connection(error))?;
             }
-            if on_progress.is_some()
+            if (callbacks.on_progress.is_some() || callbacks.extension.is_some())
                 && (cancellation.is_cancel_requested() || cx.checkpoint().is_err())
             {
                 // The observer may cancel its own operation. Observe that
@@ -72684,6 +72823,396 @@ while IFS= read -r unexpected; do exit 31; done
             extensions: BTreeMap::from([(extension_id.clone(), settings)]),
         };
         (extension_id, registry, discovery)
+    }
+
+    #[cfg(unix)]
+    fn stdio_extension_notification_client()
+    -> (fastmcp_protocol::ExtensionId, ClientBuilder, String) {
+        use fastmcp_protocol::extensions::{
+            ExtensionDescriptorRegistry, ExtensionFallbackPolicy, ExtensionNotificationDescriptor,
+            StdioCorrelationCodec, StdioCorrelationDescriptor,
+        };
+
+        let (id, original, local) = raw_extension_configuration(
+            ExtensionDirection::ClientToServer,
+            ExtensionFallbackPolicy::RejectOneSided,
+        );
+        let mut descriptor = original.descriptor(&id).unwrap().clone();
+        descriptor.notification = Some(ExtensionNotificationDescriptor {
+            name: "example/events".to_owned(),
+            direction: ExtensionDirection::ServerToClient,
+            activation_proof: None,
+        });
+        descriptor.stdio_correlation = Some(StdioCorrelationDescriptor {
+            metadata_key: "com.example/request".to_owned(),
+            methods: vec!["example/events".to_owned()],
+            direction: ExtensionDirection::ServerToClient,
+            codec: StdioCorrelationCodec::RequestId,
+        });
+        let mut registry = ExtensionDescriptorRegistry::new();
+        registry.register(descriptor).unwrap();
+        let discovery = modern_raw_extension_discovery_response(
+            "stdio-extension-observer-peer",
+            Some(serde_json::json!({"mode": "raw"})),
+        );
+        let builder = ClientBuilder::new()
+            .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly))
+            .request_timeout_policy(
+                RequestTimeoutPolicy::new(Duration::from_secs(3), Duration::from_secs(5)).unwrap(),
+            )
+            .extension_registry(registry, local, || accept_raw_extension_settings)
+            .unwrap();
+        (id, builder, discovery)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clt_ext_stdio_async_notifications_preserve_order_progress_and_optional_observation() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            for observe in [false, true] {
+                let (id, builder, discovery) = stdio_extension_notification_client();
+                let script = r#"
+IFS= read -r discover || exit 10
+printf '%s\n' "$1"
+IFS= read -r first || exit 11
+case "$first" in *'"method":"example/echo"'*'"id":2'*) ;; *) exit 12 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","method":"example/events","params":{"value":"wrong-key","_meta":{"com.example/Request":2}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"example/other_events","params":{"value":"wrong-method","_meta":{"com.example/request":2}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"example/events","params":{"value":"string-id","_meta":{"com.example/request":"2"}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"example/events","params":{"value":"first","_meta":{"com.example/request":2}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"example/events","params":{"value":"second","_meta":{"com.example/request":2}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"extension-progress","progress":1}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","owner":"first"}}'
+IFS= read -r next || exit 13
+case "$next" in *'"method":"example/echo"'*'"id":3'*) ;; *) exit 14 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","method":"example/events","params":{"value":"fresh","_meta":{"com.example/request":3}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","owner":"fresh"}}'
+while IFS= read -r unexpected; do exit 15; done
+"#;
+                let mut client = builder
+                    .connect_stdio_with_cx(&cx, "sh", &["-c", script, "observer-peer", &discovery])
+                    .await
+                    .unwrap();
+                let executor = client.multiplexed_stdio_executor().unwrap();
+                let cancellation = McpRequestCancellation::new();
+                let parameters = serde_json::json!({
+                    "_meta": {"progressToken": "extension-progress"},
+                });
+                let mut observed = Vec::new();
+                let mut unchanged_deadlines = None;
+                let first = if observe {
+                    client
+                        .request_final_extension_with_notifications(
+                            &cx,
+                            &cancellation,
+                            &id,
+                            "example/echo",
+                            parameters,
+                            &mut |notification| {
+                                assert_eq!(notification.method, "example/events");
+                                let records = executor.executor.pending_records();
+                                assert_eq!(records.len(), 1);
+                                if let Some(before) = &unchanged_deadlines {
+                                    assert_eq!(
+                                        &records, before,
+                                        "extension events cannot extend idle or absolute deadlines",
+                                    );
+                                } else {
+                                    unchanged_deadlines = Some(records);
+                                }
+                                observed.push(notification.params.unwrap()["value"].clone());
+                                Ok(())
+                            },
+                        )
+                        .await
+                } else {
+                    client
+                        .request_final_extension_with_cx(
+                            &cx,
+                            &cancellation,
+                            &id,
+                            "example/echo",
+                            parameters,
+                        )
+                        .await
+                }
+                .unwrap();
+                assert_eq!(first["owner"], "first");
+                assert_eq!(
+                    observed,
+                    if observe {
+                        vec![serde_json::json!("first"), serde_json::json!("second")]
+                    } else {
+                        Vec::new()
+                    },
+                );
+                assert_eq!(client.take_final_progress_notifications().len(), 1);
+                assert!(client.take_final_server_notifications().is_empty());
+                let mut fresh = Vec::new();
+                let second = client
+                    .request_final_extension_with_notifications(
+                        &cx,
+                        &cancellation,
+                        &id,
+                        "example/echo",
+                        serde_json::json!({}),
+                        &mut |notification| {
+                            fresh.push(notification.params.unwrap()["value"].clone());
+                            Ok(())
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(second["owner"], "fresh");
+                assert_eq!(fresh, [serde_json::json!("fresh")]);
+                assert!(executor.executor.pending_records().is_empty());
+                assert!(executor.executor.terminal_error().is_none());
+                assert!(!cancellation.is_cancel_requested());
+                client.close_with_cx(&cx).await.unwrap();
+                assert!(client.child_cleanup_complete());
+            }
+        });
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clt_ext_stdio_async_notification_observer_failure_isolates_retired_owner_and_sibling() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            for stop in ["error", "panic", "cancel"] {
+                let (id, builder, discovery) = stdio_extension_notification_client();
+                let script = r#"
+IFS= read -r discover || exit 10
+printf '%s\n' "$1"
+IFS= read -r sibling || exit 11
+case "$sibling" in *'"method":"example/echo"'*'"id":2'*) ;; *) exit 12 ;; esac
+IFS= read -r observed || exit 13
+case "$observed" in *'"method":"example/echo"'*'"id":3'*) ;; *) exit 14 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","method":"example/events","params":{"value":"sibling","_meta":{"com.example/request":2}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"example/events","params":{"value":"stop","_meta":{"com.example/request":3}}}'
+IFS= read -r cancellation || exit 15
+case "$cancellation" in *'"method":"notifications/cancelled"'*'"requestId":3'*) ;; *) exit 16 ;; esac
+IFS= read -r next || exit 17
+case "$next" in *'"method":"example/echo"'*'"id":4'*) ;; *) exit 18 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","method":"example/events","params":{"value":"late","_meta":{"com.example/request":3}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"example/events","params":{"value":"sibling-again","_meta":{"com.example/request":2}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"example/events","params":{"value":"fresh","_meta":{"com.example/request":4}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"resultType":"com.example/foreign","owner":"late"}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","owner":"sibling"}}'
+printf '{"jsonrpc":"2.0","id":4,"result":{"resultType":"complete","owner":"fresh","control":%s}}\n' "$cancellation"
+while IFS= read -r unexpected; do exit 19; done
+"#;
+                let mut client = builder
+                    .connect_stdio_with_cx(&cx, "sh", &["-c", script, "observer-peer", &discovery])
+                    .await
+                    .unwrap();
+                let executor = client.multiplexed_stdio_executor().unwrap();
+                let mut sibling = executor
+                    .execute_final_extension(&cx, &id, "example/echo", serde_json::json!({}))
+                    .unwrap();
+                let cancellation = McpRequestCancellation::new();
+                let mut observations = 0;
+                let error = client
+                    .request_final_extension_with_notifications(
+                        &cx,
+                        &cancellation,
+                        &id,
+                        "example/echo",
+                        serde_json::json!({}),
+                        &mut |notification| {
+                            observations += 1;
+                            assert_eq!(notification.params.unwrap()["value"], "stop");
+                            match stop {
+                                "error" => Err(McpError::invalid_params("observer rejected event")),
+                                "panic" => panic!("private observer panic payload"),
+                                "cancel" => {
+                                    cancellation.cancel();
+                                    Ok(())
+                                }
+                                _ => unreachable!(),
+                            }
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(observations, 1);
+                match stop {
+                    "error" => {
+                        assert_eq!(error.code, McpErrorCode::InvalidParams);
+                        assert_eq!(error.message, "observer rejected event");
+                    }
+                    "panic" => {
+                        assert_eq!(error.code, McpErrorCode::InternalError);
+                        assert_eq!(error.message, EXTENSION_NOTIFICATION_CALLBACK_PANIC_ERROR);
+                    }
+                    "cancel" => assert_eq!(error.code, McpErrorCode::RequestCancelled),
+                    _ => unreachable!(),
+                }
+                assert!(executor.executor.terminal_error().is_none());
+                let mut fresh = Vec::new();
+                let recovered = client
+                    .request_final_extension_with_notifications(
+                        &cx,
+                        &McpRequestCancellation::new(),
+                        &id,
+                        "example/echo",
+                        serde_json::json!({}),
+                        &mut |notification| {
+                            fresh.push(notification.params.unwrap()["value"].clone());
+                            Ok(())
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(fresh, [serde_json::json!("fresh")]);
+                assert_eq!(recovered["owner"], "fresh");
+                assert_eq!(
+                    recovered["control"]["params"],
+                    serde_json::json!({"requestId": 3}),
+                );
+                assert!(recovered["control"].get("id").is_none());
+                let sibling_events = sibling.take_stream_notifications().unwrap();
+                assert_eq!(sibling_events.len(), 2);
+                assert_eq!(sibling_events[0].params.as_ref().unwrap()["value"], "sibling");
+                assert_eq!(
+                    sibling_events[1].params.as_ref().unwrap()["value"],
+                    "sibling-again",
+                );
+                assert_eq!(
+                    executor
+                        .try_take_response(&mut sibling)
+                        .unwrap()
+                        .unwrap()
+                        .result
+                        .unwrap()["owner"],
+                    "sibling",
+                );
+                assert_eq!(executor.executor.take_cancellation_events().len(), 1);
+                assert!(executor.executor.pending_records().is_empty());
+                assert!(executor.executor.terminal_error().is_none());
+                assert!(cx.checkpoint().is_ok());
+                client.close_with_cx(&cx).await.unwrap();
+                assert!(client.child_cleanup_complete());
+            }
+        });
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clt_ext_stdio_async_notification_budget_counts_observed_and_discarded_events() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            for (count, observe) in [(64, false), (65, false), (64, true), (65, true)] {
+                let (id, builder, discovery) = stdio_extension_notification_client();
+                let script = r#"
+IFS= read -r discover || exit 10
+printf '%s\n' "$1"
+IFS= read -r observed || exit 11
+case "$observed" in *'"method":"example/echo"'*'"id":2'*) ;; *) exit 12 ;; esac
+i=0
+while [ "$i" -lt "$2" ]; do
+    printf '{"jsonrpc":"2.0","method":"example/events","params":{"value":%s,"_meta":{"com.example/request":2}}}\n' "$i"
+    i=$((i + 1))
+done
+if [ "$2" -gt 64 ]; then
+    IFS= read -r cancellation || exit 13
+    case "$cancellation" in *'"method":"notifications/cancelled"'*'"requestId":2'*) ;; *) exit 14 ;; esac
+else
+    printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","owner":"bounded"}}'
+fi
+IFS= read -r next || exit 15
+case "$next" in *'"method":"example/echo"'*'"id":3'*) ;; *) exit 16 ;; esac
+if [ "$2" -gt 64 ]; then
+    printf '%s\n' '{"jsonrpc":"2.0","method":"example/events","params":{"value":"late","_meta":{"com.example/request":2}}}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","owner":"late"}}'
+fi
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","owner":"reused"}}'
+while IFS= read -r unexpected; do exit 17; done
+"#;
+                let count_argument = count.to_string();
+                let mut client = builder
+                    .connect_stdio_with_cx(
+                        &cx,
+                        "sh",
+                        &["-c", script, "observer-peer", &discovery, &count_argument],
+                    )
+                    .await
+                    .unwrap();
+                let executor = client.multiplexed_stdio_executor().unwrap();
+                let cancellation = McpRequestCancellation::new();
+                let mut observed = 0;
+                let result = if observe {
+                    client
+                        .request_final_extension_with_notifications(
+                            &cx,
+                            &cancellation,
+                            &id,
+                            "example/echo",
+                            serde_json::json!({}),
+                            &mut |notification| {
+                                assert_eq!(notification.params.unwrap()["value"], observed);
+                                observed += 1;
+                                Ok(())
+                            },
+                        )
+                        .await
+                } else {
+                    client
+                        .request_final_extension_with_cx(
+                            &cx,
+                            &cancellation,
+                            &id,
+                            "example/echo",
+                            serde_json::json!({}),
+                        )
+                        .await
+                };
+                if count == 64 {
+                    assert_eq!(result.unwrap()["owner"], "bounded");
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                    assert_eq!(error.message, "Stdio extension notification budget exceeded");
+                }
+                assert_eq!(observed, if observe { 64 } else { 0 });
+                assert!(!cancellation.is_cancel_requested());
+                let recovered = client
+                    .request_final_extension_with_cx(
+                        &cx,
+                        &cancellation,
+                        &id,
+                        "example/echo",
+                        serde_json::json!({}),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(recovered["owner"], "reused");
+                assert_eq!(
+                    executor.executor.take_cancellation_events().len(),
+                    usize::from(count == 65),
+                );
+                assert!(executor.executor.pending_records().is_empty());
+                assert!(executor.executor.terminal_error().is_none());
+                client.close_with_cx(&cx).await.unwrap();
+                assert!(client.child_cleanup_complete());
+            }
+        });
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
     }
 
     #[cfg(unix)]
