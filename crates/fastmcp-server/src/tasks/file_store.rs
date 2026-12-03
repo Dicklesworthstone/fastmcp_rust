@@ -938,7 +938,6 @@ impl FileFinalTaskStore {
                 let mut notification = record.latest_notification;
                 let mut generation = record.generation;
                 let mut cancellation_requested = record.cancellation_requested;
-                let mut execution_remaining_total_ms = record.execution_remaining_total_ms;
 
                 if matches!(
                     task,
@@ -948,8 +947,7 @@ impl FileFinalTaskStore {
                 ) && (record.had_active_lease
                     || cancellation_requested
                     || initial_work.is_some()
-                    || accepted_inputs.is_some()
-                    || execution_remaining_total_ms.is_some())
+                    || accepted_inputs.is_some())
                 {
                     return Err(McpError::invalid_request(
                         "Durable task store contains active work or lease state on a terminal task",
@@ -975,7 +973,6 @@ impl FileFinalTaskStore {
                     initial_work = None;
                     accepted_inputs = None;
                     cancellation_requested = false;
-                    execution_remaining_total_ms = None;
                     needs_rewrite = true;
                 } else if record.had_active_lease {
                     generation = next_in_memory_final_task_generation(&mut state)?;
@@ -1055,7 +1052,7 @@ impl FileFinalTaskStore {
                     state.set_retention_deadline(task_id.clone(), expires_at);
                 }
 
-                if let Some(rem_total_ms) = execution_remaining_total_ms {
+                if let Some(rem_total_ms) = record.execution_remaining_total_ms {
                     let left_total_ms = rem_total_ms.saturating_sub(elapsed_ms);
                     let total_deadline = now
                         .checked_add(StdDuration::from_millis(left_total_ms))
