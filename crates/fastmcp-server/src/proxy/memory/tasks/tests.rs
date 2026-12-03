@@ -902,3 +902,132 @@ fn native_async_stdio_task_read_withholds_same_turn_cancelled_result_and_reuses_
         assert_eq!(requests[2].id, Some(RequestId::Number(3)));
     });
 }
+
+#[test]
+fn native_memory_tasks_broker_open_failure_flushes_all_acquired_native_owners() {
+    run(|cx| async move {
+        for cancel_before_ack in [false, true] {
+            let (client, mut first_peer) = connect(&cx, true, true).await;
+            let (first_proxy, first_backend) = retained_proxy(client);
+            let first = relay(&first_proxy);
+            let (client, mut second_peer) = connect(&cx, true, true).await;
+            let (second_proxy, second_backend) = retained_proxy(client);
+            let second = relay(&second_proxy);
+            let ctx = context(&cx, "owner");
+            let snapshot = task(&timestamp(), "working");
+            wire(&cx, &mut first_peer, &task_response(2, "task", &snapshot)).await;
+            let first_handle =
+                create_handle(&handler(&first_proxy, &first), &first, &ctx).await;
+            receive(&cx, &mut first_peer, "tools/call", Some(2)).await;
+            wire(&cx, &mut second_peer, &task_response(2, "task", &snapshot)).await;
+            let second_handle =
+                create_handle(&handler(&second_proxy, &second), &second, &ctx).await;
+            receive(&cx, &mut second_peer, "tools/call", Some(2)).await;
+            first.attach_route(second).unwrap();
+            let mut requested = SubscriptionFilter::default();
+            set_task_subscription_ids(&mut requested, vec![first_handle, second_handle]).unwrap();
+            let delivery = crate::FinalSubscriptionTerminalDelivery::default();
+            let mut opening = Box::pin(first.open_listener_with_native_cleanup_async(
+                &ctx,
+                requested,
+                Some(&delivery),
+            ));
+            pending(opening.as_mut()).await;
+            receive(&cx, &mut first_peer, "subscriptions/listen", Some(3)).await;
+            assert!(
+                delivery.has_native_proxy_cleanup(),
+                "the acquired native receipt must be visible before any acknowledgement"
+            );
+            let accepted = filter(FinalTaskId::parse("upstream-only").unwrap());
+            wire(&cx, &mut first_peer, &acknowledgement(3, &accepted)).await;
+            pending(opening.as_mut()).await;
+            receive(&cx, &mut second_peer, "subscriptions/listen", Some(3)).await;
+            if cancel_before_ack {
+                assert!(ctx.request_cancellation().cancel());
+            } else {
+                let widened = filter(FinalTaskId::parse("unrequested-task").unwrap());
+                wire(&cx, &mut second_peer, &acknowledgement(3, &widened)).await;
+            }
+            let error = match opening.await {
+                Ok(_) => panic!("the opening must fail before aggregate acknowledgement"),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.code,
+                if cancel_before_ack {
+                    McpErrorCode::RequestCancelled
+                } else {
+                    McpErrorCode::InvalidRequest
+                }
+            );
+            // No subsequent request, listener poll or close may be needed to
+            // retire either the previously admitted or currently failed owner.
+            for peer in [&mut first_peer, &mut second_peer] {
+                let cancelled = receive(&cx, peer, "notifications/cancelled", None).await;
+                assert_eq!(cancelled.params.unwrap(), json!({"requestId":3}));
+            }
+            for backend in [&first_backend, &second_backend] {
+                assert!(
+                    !OwnedMutexGuard::lock(backend.client.clone(), &cx)
+                        .await
+                        .unwrap()
+                        .is_closed(),
+                    "a failed listener must not close a healthy physical connection"
+                );
+                backend.close(&cx).await.unwrap();
+            }
+            assert!(cx.checkpoint().is_ok());
+        }
+    });
+}
+
+#[test]
+fn native_memory_tasks_single_route_publishes_cleanup_before_acknowledgement() {
+    run(|cx| async move {
+        for accept_task in [true, false] {
+            let (client, mut peer) = connect(&cx, true, true).await;
+            let (proxy, backend) = retained_proxy(client);
+            let relay = relay(&proxy);
+            let ctx = context(&cx, "owner");
+            let snapshot = task(&timestamp(), "working");
+            wire(&cx, &mut peer, &task_response(2, "task", &snapshot)).await;
+            let handle = create_handle(&handler(&proxy, &relay), &relay, &ctx).await;
+            receive(&cx, &mut peer, "tools/call", Some(2)).await;
+            let delivery = crate::FinalSubscriptionTerminalDelivery::default();
+            // A single native memory route returns its retained owner without
+            // waiting for upstream acknowledgement, as before receipt wiring.
+            let mut listener = relay
+                .open_listener_with_native_cleanup_async(
+                    &ctx,
+                    filter(handle.clone()),
+                    Some(&delivery),
+                )
+                .await
+                .unwrap();
+            receive(&cx, &mut peer, "subscriptions/listen", Some(3)).await;
+            assert!(delivery.has_native_proxy_cleanup());
+            let accepted = if accept_task {
+                filter(FinalTaskId::parse("upstream-only").unwrap())
+            } else {
+                SubscriptionFilter::default()
+            };
+            wire(&cx, &mut peer, &acknowledgement(3, &accepted)).await;
+            let cancellation = McpRequestCancellation::new();
+            let ProxyFinalTaskListenerEvent::Acknowledged(accepted) =
+                listener.next_async(&cx, &cancellation).await.unwrap()
+            else {
+                panic!("single-route acknowledgement remains observable by its caller");
+            };
+            assert_eq!(
+                task_subscription_ids(&accepted).unwrap().unwrap(),
+                if accept_task { vec![handle] } else { Vec::new() }
+            );
+            finish_proxy_task_listener(listener.as_mut()).await;
+            let cancelled = receive(&cx, &mut peer, "notifications/cancelled", None).await;
+            assert_eq!(cancelled.params.unwrap(), json!({"requestId":3}));
+            assert!(!cancellation.is_cancel_requested());
+            assert!(ctx.ensure_live().is_ok());
+            backend.close(&cx).await.unwrap();
+        }
+    });
+}

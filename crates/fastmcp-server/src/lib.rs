@@ -20746,7 +20746,11 @@ impl Server {
                 .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?;
                 relay_listener = Some(
                     relay
-                        .open_listener_async(request_ctx, task_filter.clone())
+                        .open_listener_with_native_cleanup_async(
+                            request_ctx,
+                            task_filter.clone(),
+                            terminal_delivery.as_deref(),
+                        )
                         .await?,
                 );
                 let listener = relay_listener.as_mut().expect("retained the Tasks listener");
@@ -20794,7 +20798,12 @@ impl Server {
             if catalog_filter_requests_events(&catalog_filter)
                 && let Some(relay) = self.catalog_relay.as_ref()
                 && let Some(listener) = relay
-                    .open_listener_async(request_ctx, catalog_filter.clone(), &self.router)
+                    .open_listener_async(
+                        request_ctx,
+                        catalog_filter.clone(),
+                        &self.router,
+                        terminal_delivery.as_deref(),
+                    )
                     .await?
             {
                 catalog_relay_listener = Some(listener);

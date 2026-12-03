@@ -5163,6 +5163,7 @@ impl ProxyCatalogRelay {
         ctx: &McpContext,
         requested: SubscriptionFilter,
         router: &crate::Router,
+        terminal_delivery: Option<&crate::FinalSubscriptionTerminalDelivery>,
     ) -> McpResult<Option<Box<dyn ProxyCatalogListener>>> {
         ctx.ensure_live()?;
         // Admit all route/filter receipts and the fan-out bound before any
@@ -5239,6 +5240,16 @@ impl ProxyCatalogRelay {
                     context: ctx.clone(),
                 });
                 let listener = listeners.last_mut().expect("just retained the listener");
+                if let Some(delivery) = terminal_delivery
+                    && listener.inner.native_cleanup().is_some()
+                {
+                    // The transport may elect cancellation while this route
+                    // still awaits acknowledgement. Retain the dispatch until
+                    // its acquired native owners finish bounded cleanup.
+                    delivery
+                        .native_proxy_cleanup
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
                 let cancellation = ctx.request_cancellation();
                 admit_proxy_catalog_acknowledgement(
                     &listener.filter,
@@ -8049,10 +8060,21 @@ impl ProxyFinalTaskRelay {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn open_listener_async(
         self: &Arc<Self>,
         ctx: &McpContext,
         notifications: SubscriptionFilter,
+    ) -> McpResult<Box<dyn ProxyFinalTaskListener>> {
+        self.open_listener_with_native_cleanup_async(ctx, notifications, None)
+            .await
+    }
+
+    pub(crate) async fn open_listener_with_native_cleanup_async(
+        self: &Arc<Self>,
+        ctx: &McpContext,
+        notifications: SubscriptionFilter,
+        terminal_delivery: Option<&crate::FinalSubscriptionTerminalDelivery>,
     ) -> McpResult<Box<dyn ProxyFinalTaskListener>> {
         self.ensure_modern_route()?;
         ctx.ensure_live()?;
@@ -8147,52 +8169,92 @@ impl ProxyFinalTaskRelay {
         let retain_single_route = false;
         if groups.len() == 1 && !retain_single_route {
             let (route, _) = groups.pop().expect("one admitted route");
-            return route.open_route_listener_async(ctx, notifications).await;
+            let listener = route.open_route_listener_async(ctx, notifications).await?;
+            if task_listener_has_native_cleanup(listener.as_ref())
+                && let Some(delivery) = terminal_delivery
+            {
+                delivery
+                    .native_proxy_cleanup
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(listener);
         }
         let cancellation = ctx.request_cancellation();
-        let mut listeners = Vec::with_capacity(groups.len());
+        let mut listeners: Vec<Box<dyn ProxyFinalTaskListener>> =
+            Vec::with_capacity(groups.len());
         let mut selections = Vec::with_capacity(groups.len());
         let mut admitted_handles = BTreeSet::new();
-        for (route, handles) in groups {
-            let filter = relayed_task_filter(notifications.clone(), handles)?;
-            let mut listener = route.open_route_listener_async(ctx, filter.clone()).await?;
-            let acknowledgement = if task_listener_has_native_cleanup(listener.as_ref()) {
-                listener.next_async(ctx.cx(), &cancellation).await?
-            } else {
-                await_proxy_operation_or_cancellation(
-                    ctx.cx(),
-                    &cancellation,
-                    listener.next_async(ctx.cx(), &cancellation),
-                )
-                .await?
-            };
-            ctx.ensure_live()?;
-            match acknowledgement {
-                ProxyFinalTaskListenerEvent::Acknowledged(accepted) => {
-                    let admitted = crate::admitted_task_subscription_ids(&filter, &accepted)?;
-                    if !admitted.is_empty() {
-                        admitted_handles.extend(admitted.iter().cloned());
-                        selections.push((route, admitted));
-                        listeners.push(listener);
-                    }
-                    // An empty route cannot produce Task events. Retire it now
-                    // so its completion cannot terminate other admitted routes.
+        let opening: McpResult<SubscriptionFilter> = async {
+            for (route, handles) in groups {
+                let filter = relayed_task_filter(notifications.clone(), handles)?;
+                let listener = route.open_route_listener_async(ctx, filter.clone()).await?;
+                // Retain the current owner before awaiting its acknowledgement.
+                // A failure on any later route must also settle earlier owners.
+                listeners.push(listener);
+                let listener = listeners.last_mut().expect("just retained the listener");
+                let native_cleanup = task_listener_has_native_cleanup(listener.as_ref());
+                if native_cleanup && let Some(delivery) = terminal_delivery {
+                    // Only this acquired listener's sealed receipt permits the
+                    // server to finish bounded cleanup after caller cancellation.
+                    delivery
+                        .native_proxy_cleanup
+                        .store(true, std::sync::atomic::Ordering::Release);
                 }
-                _ => {
-                    return Err(McpError::invalid_request(
-                        "Proxy upstream Tasks listener did not acknowledge before events",
-                    ));
+                let acknowledgement = if native_cleanup {
+                    listener.next_async(ctx.cx(), &cancellation).await?
+                } else {
+                    await_proxy_operation_or_cancellation(
+                        ctx.cx(),
+                        &cancellation,
+                        listener.next_async(ctx.cx(), &cancellation),
+                    )
+                    .await?
+                };
+                ctx.ensure_live()?;
+                let admitted = match acknowledgement {
+                    ProxyFinalTaskListenerEvent::Acknowledged(accepted) => {
+                        crate::admitted_task_subscription_ids(&filter, &accepted)?
+                    }
+                    _ => {
+                        return Err(McpError::invalid_request(
+                            "Proxy upstream Tasks listener did not acknowledge before events",
+                        ));
+                    }
+                };
+                if admitted.is_empty() {
+                    // An empty route cannot produce Task events. Complete its
+                    // native retirement before admitting another route; its
+                    // terminal outcome cannot end the remaining selection.
+                    let mut listener = listeners.pop().expect("retained the empty route");
+                    finish_proxy_task_listener(listener.as_mut()).await;
+                } else {
+                    admitted_handles.extend(admitted.iter().cloned());
+                    selections.push((route, admitted));
                 }
             }
+            ctx.ensure_live()?;
+            let admitted = task_subscription_ids(&notifications)
+                .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|handle| admitted_handles.remove(handle))
+                .collect();
+            relayed_task_filter(notifications, admitted)
         }
-        ctx.ensure_live()?;
-        let admitted = task_subscription_ids(&notifications)
-            .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|handle| admitted_handles.remove(handle))
-            .collect();
-        let acknowledged = relayed_task_filter(notifications, admitted)?;
+        .await;
+        let acknowledged = match opening {
+            Ok(acknowledged) => acknowledged,
+            Err(error) => {
+                let mut owners = listeners
+                    .into_iter()
+                    .map(|listener| Some(ProxyFinalTaskListenerOwner::new(listener)))
+                    .collect();
+                let mut cleanup = ProxyCatalogCleanup::default();
+                cleanup.begin_tasks(&mut Vec::new(), &mut owners);
+                cleanup.finish().await;
+                return Err(error);
+            }
+        };
         Ok(Box::new(MultiplexedProxyFinalTaskListener::new(
             listeners,
             acknowledged,
@@ -27818,7 +27880,7 @@ IFS= read -r end
                     .catalog_relay
                     .as_ref()
                     .unwrap()
-                    .open_listener_async(&owner, catalog_filter.clone(), &server.router)
+                    .open_listener_async(&owner, catalog_filter.clone(), &server.router, None)
                     .await
                     .unwrap()
                     .unwrap();

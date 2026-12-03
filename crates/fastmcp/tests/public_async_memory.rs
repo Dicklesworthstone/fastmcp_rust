@@ -1168,6 +1168,144 @@ mod subscriptions {
         });
         assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
     }
+
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn memory_proxy_cancelling_unacknowledged_catalog_open_retires_native_owner() {
+        async fn receive(cx: &Cx, peer: &mut MemoryTransport, method: &str) -> JsonRpcRequest {
+            let JsonRpcMessage::Request(request) = peer.recv_async(cx).await.unwrap() else {
+                panic!("the native upstream must receive a request or notification");
+            };
+            assert_eq!(request.method, method);
+            request
+        }
+
+        let runtime = RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+                let opened = Arc::new(AtomicBool::new(false));
+                let peer_opened = Arc::clone(&opened);
+                let (upstream, mut peer) = create_memory_transport_pair_with_capacity(1);
+                let mut upstream_peer = cx
+                    .spawn(move |peer_cx| async move {
+                        let discover = receive(&peer_cx, &mut peer, "server/discover").await;
+                        peer.send_async(
+                            &peer_cx,
+                            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                                discover.id.unwrap(),
+                                json!({
+                                    "resultType": "complete", "supportedVersions": ["2026-07-28"],
+                                    "capabilities": {"tools": {}}, "ttlMs": 0, "cacheScope": "private",
+                                }),
+                            )),
+                        )
+                        .await
+                        .unwrap();
+                        let catalog = receive(&peer_cx, &mut peer, "tools/list").await;
+                        peer.send_async(
+                            &peer_cx,
+                            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                                catalog.id.unwrap(),
+                                json!({
+                                    "resultType": "complete", "ttlMs": 0, "cacheScope": "private",
+                                    "tools": [{"name": "observed", "inputSchema": {"type": "object"}}],
+                                }),
+                            )),
+                        )
+                        .await
+                        .unwrap();
+                        let listen = receive(&peer_cx, &mut peer, "subscriptions/listen").await;
+                        assert_eq!(
+                            listen.params.as_ref().unwrap()["notifications"],
+                            json!({"toolsListChanged": true}),
+                        );
+                        let listen_id = listen.id.unwrap();
+                        // Keep the wire request live without acknowledging it.
+                        // The gateway must already retain native cleanup custody.
+                        peer_opened.store(true, Ordering::Release);
+                        let cancelled = receive(&peer_cx, &mut peer, "notifications/cancelled").await;
+                        assert!(cancelled.id.is_none());
+                        assert_eq!(cancelled.params.unwrap(), json!({"requestId": listen_id}));
+                    })
+                    .unwrap();
+                let upstream = modern::MemoryClient::builder(ClientInfo {
+                    name: "opening-catalog-connection".to_owned(),
+                    version: "1".to_owned(),
+                })
+                .connect(&cx, upstream)
+                .await
+                .unwrap();
+                let proxy = fastmcp_rust::ProxyClient::from_memory(upstream, 1).unwrap();
+                let catalog = proxy.catalog_typed_with_cx(&cx).await.unwrap();
+                let gateway = modern::ServerBuilder::new("opening-catalog-gateway", "1")
+                    .tool(MemoryEcho)
+                    .as_proxy_typed("upstream", proxy, catalog)
+                    .unwrap()
+                    .build();
+                let (mut downstream, server) = create_memory_transport_pair_with_capacity(1);
+                let mut serving = cx
+                    .spawn(move |server_cx| async move {
+                        gateway.serve_memory(&server_cx, server).await
+                    })
+                    .unwrap();
+                PeerEra::Modern.open(&cx, &mut downstream).await;
+                downstream
+                    .send_async(
+                        &cx,
+                        &PeerEra::Modern.request(
+                            2,
+                            "subscriptions/listen",
+                            json!({"notifications": {"toolsListChanged": true}}),
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                while !opened.load(Ordering::Acquire) {
+                    asupersync::runtime::yield_now().await;
+                }
+                downstream
+                    .send_async(
+                        &cx,
+                        &JsonRpcMessage::Request(JsonRpcRequest::notification(
+                            "notifications/cancelled",
+                            Some(json!({"requestId": 2})),
+                        )),
+                    )
+                    .await
+                    .unwrap();
+                // Observe the actual upstream cancellation before any later
+                // proxy work or disconnect can drive deferred controls.
+                upstream_peer.join(&cx).await.unwrap();
+                downstream
+                    .send_async(
+                        &cx,
+                        &PeerEra::Modern.request(
+                            3,
+                            "tools/call",
+                            json!({"name": "memory_echo", "arguments": {"value": "opening cancelled"}}),
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                PeerEra::Modern.assert_echo(
+                    response(&cx, &mut downstream, 3).await,
+                    "opening cancelled",
+                );
+                let (mut input, output) = downstream.into_split();
+                drop(output);
+                assert!(matches!(input.recv_async(&cx).await, Err(TransportError::Closed)));
+                serving.join(&cx).await.unwrap().unwrap();
+                assert!(cx.checkpoint().is_ok());
+            })
+            .await
+            .expect("cancellation before upstream acknowledgement must retain native cleanup");
+        });
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+    }
 }
 
 mod interactions {
