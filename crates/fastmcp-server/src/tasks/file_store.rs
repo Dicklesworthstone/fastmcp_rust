@@ -20,10 +20,16 @@
 //!   writes a sibling temp file (`state.v1.tmp.<pid>.<seq>`, mode `0o600` on
 //!   Unix, `create_new(true)`), calls `sync_all()`, atomically renames it onto
 //!   `state.v1.json`, and syncs the parent directory.
-//! - **Transactional rollback on I/O failure:** if persisting the snapshot
-//!   fails, the prior in-memory state (including generations, quotas, leases,
-//!   and execution permits) is restored intact before returning the error so
-//!   live memory and durable storage never silently diverge.
+//! - **Commit uncertainty:** a failure before attempting the rename restores the
+//!   prior in-memory state and permits another operation. Once replacement is
+//!   attempted, a rename or directory-sync failure may conceal a committed
+//!   snapshot. The store retains that attempted state and quarantines all Task
+//!   reads, controls and recovery until it is dropped and reopened. An error at
+//!   this boundary never proves that the Task transition did not happen.
+//! - **Serialized admission:** authoritative reads share the transaction lock
+//!   with writes, so they cannot observe a staged transition before its commit
+//!   outcome. Aggregate operator gauges remain last-known process observations,
+//!   including during quarantine; they prove neither availability nor durability.
 //! - **Fail-closed recovery:** reopening validates magic, format version,
 //!   bounded size, SHA-256 digest, task shapes, matching notifications,
 //!   execution budgets, and quota limits. Tasks whose TTL elapsed while offline
@@ -46,7 +52,7 @@ use std::fs::File as StdFile;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH};
 
 use asupersync::Cx;
@@ -81,6 +87,41 @@ const ENVELOPE_FORMAT_VERSION: u32 = 1;
 // Upper bound on the encoded on-disk snapshot file (2x hard payload limit + envelope headroom).
 const HARD_MAX_STATE_FILE_BYTES: usize = 256 * 1024 * 1024;
 const STATE_FILE_OVERHEAD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Only failures before replacement is attempted prove the old file is intact.
+#[derive(Debug)]
+enum SnapshotCommitFailure {
+    Uncommitted(McpError),
+    Indeterminate(McpError),
+}
+
+impl SnapshotCommitFailure {
+    fn into_error(self) -> McpError {
+        match self {
+            Self::Uncommitted(error) | Self::Indeterminate(error) => error,
+        }
+    }
+}
+
+impl From<McpError> for SnapshotCommitFailure {
+    fn from(error: McpError) -> Self {
+        Self::Uncommitted(error)
+    }
+}
+
+fn quarantined_store_error() -> McpError {
+    McpError::internal_error(
+        "Durable task store commit is uncertain; drop and reopen the store before using Tasks",
+    )
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SnapshotCommitFault {
+    BeforeStage,
+    BeforeRename,
+    AfterRename,
+}
 
 /// Configuration for opening a durable [`FileFinalTaskStore`].
 #[derive(Clone, Debug)]
@@ -240,8 +281,9 @@ pub struct FileFinalTaskStore {
     dir: Dir,
     // Held open for the lifetime of the store to retain the exclusive advisory lock.
     _lock_file: StdFile,
-    // Serializes mutation + durable commit transactions; always locked BEFORE `inner.state`.
-    tx_lock: Mutex<()>,
+    // Serializes authoritative reads and commits; always locked BEFORE inner.state.
+    // Once true, no Task authority may escape until this store is dropped.
+    tx_lock: Mutex<bool>,
     // Retains persisted original tool names across restarts for audit/inspection
     // (since live `FinalTaskOperation` holds a process-local `Weak<()>`).
     persisted_tool_names: Mutex<BTreeMap<FinalTaskId, String>>,
@@ -249,7 +291,7 @@ pub struct FileFinalTaskStore {
     max_state_file_bytes: usize,
     write_seq: AtomicU64,
     #[cfg(test)]
-    fail_next_persist: std::sync::atomic::AtomicBool,
+    persist_fault: Mutex<Option<SnapshotCommitFault>>,
 }
 
 impl FileFinalTaskStore {
@@ -332,23 +374,35 @@ impl FileFinalTaskStore {
             inner,
             dir,
             _lock_file: lock_file,
-            tx_lock: Mutex::new(()),
+            tx_lock: Mutex::new(false),
             persisted_tool_names: Mutex::new(BTreeMap::new()),
             unix_ms_clock,
             max_state_file_bytes,
             write_seq: AtomicU64::new(0),
             #[cfg(test)]
-            fail_next_persist: std::sync::atomic::AtomicBool::new(false),
+            persist_fault: Mutex::new(None),
         };
 
         store.recover_from_disk()?;
         Ok(store)
     }
 
-    /// Returns the number of currently retained tasks (reclaiming expired entries).
+    /// Returns the last-known retained task count without performing maintenance.
+    /// This aggregate remains available during quarantine and is not evidence
+    /// that a Task is readable or that its last transition is durable.
     #[must_use]
     pub fn task_count(&self) -> usize {
-        self.inner.task_count()
+        self.inner.process.assert_current();
+        let _transaction = self
+            .tx_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tasks
+            .len()
     }
 
     /// Returns the configured maximum retained task count.
@@ -363,10 +417,21 @@ impl FileFinalTaskStore {
         self.inner.max_payload_bytes()
     }
 
-    /// Returns retained compact-JSON payload bytes after expiry reclamation.
+    /// Returns last-known retained compact-JSON payload bytes without maintenance.
+    /// Like the operator gauges, this remains an observation during quarantine.
     #[must_use]
     pub fn retained_payload_bytes(&self) -> usize {
-        self.inner.retained_payload_bytes()
+        self.inner.process.assert_current();
+        let _transaction = self
+            .tx_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .payload_accounting
+            .total
     }
 
     /// Returns the latest durably recorded notification for one retained task.
@@ -375,6 +440,7 @@ impl FileFinalTaskStore {
         &self,
         task_id: &FinalTaskId,
     ) -> Option<FinalTaskStatusNotification> {
+        let _transaction = self.healthy_transaction().ok()?;
         self.inner.latest_notification(task_id)
     }
 
@@ -385,7 +451,7 @@ impl FileFinalTaskStore {
         &self,
         task_id: &FinalTaskId,
     ) -> McpResult<Option<String>> {
-        self.inner.process.verify()?;
+        let _transaction = self.healthy_transaction()?;
         let state = self
             .inner
             .state
@@ -406,7 +472,9 @@ impl FileFinalTaskStore {
             .cloned())
     }
 
-    /// Returns an operator observation handle for this store.
+    /// Returns an aggregate operator observation handle for this store.
+    /// A captured handle reports last-known process gauges even during quarantine;
+    /// it cannot authorize Task access or prove a snapshot was durably committed.
     #[must_use]
     pub fn operator_handle(&self) -> TaskOperatorHandle {
         self.inner.operator_handle()
@@ -414,21 +482,48 @@ impl FileFinalTaskStore {
 
     #[cfg(test)]
     pub(crate) fn set_fail_next_persist(&self, fail: bool) {
-        self.fail_next_persist.store(fail, AtomicOrdering::SeqCst);
+        *self.persist_fault.lock().unwrap() = fail.then_some(SnapshotCommitFault::BeforeStage);
     }
 
-    /// Executes a mutating store operation and atomically commits any resulting
-    /// state change to disk, rolling back live memory completely if persistence
-    /// fails.
+    /// The guard stays held until the caller finishes using the inner store.
+    /// A waiter must check quarantine after acquiring the lock, not just before.
+    fn healthy_transaction(&self) -> McpResult<MutexGuard<'_, bool>> {
+        self.inner.process.verify()?;
+        let transaction = self.tx_lock.lock().map_err(|_| quarantined_store_error())?;
+        if *transaction {
+            return Err(quarantined_store_error());
+        }
+        Ok(transaction)
+    }
+
+    fn read_healthy<T>(
+        &self,
+        read: impl FnOnce(&InMemoryFinalTaskStore) -> McpResult<T>,
+    ) -> McpResult<T> {
+        let _transaction = self.healthy_transaction()?;
+        read(&self.inner)
+    }
+
+    fn restore_uncommitted_state(&self, backup: InMemoryFinalTaskState) {
+        let failed_state = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *state, backup)
+        };
+        // Permit drops must not run under the state lock.
+        drop(failed_state);
+    }
+
+    /// Commits a mutation, rolling back only when replacement was never attempted.
+    /// An uncertain replacement quarantines every authoritative store operation.
     fn run_durable_mutation<T>(
         &self,
         op: impl FnOnce(&InMemoryFinalTaskStore) -> McpResult<T>,
     ) -> McpResult<T> {
-        self.inner.process.verify()?;
-        let _tx = self
-            .tx_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut transaction = self.healthy_transaction()?;
 
         let (backup_state, before_fp) = {
             let state = self
@@ -443,20 +538,19 @@ impl FileFinalTaskStore {
         let outcome = match result {
             Ok(value) => value,
             Err(error) => {
-                // Drop backup outside `inner.state` lock.
-                drop(backup_state);
+                self.restore_uncommitted_state(backup_state);
                 return Err(error);
             }
         };
 
-        let maybe_snapshot = {
+        let prepared = (|| -> McpResult<Option<DurableStoreStateV1>> {
             let state = self
                 .inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let after_fp = DurableMutationFingerprint::capture(&state);
-            if after_fp == before_fp {
+            Ok(if after_fp == before_fp {
                 None
             } else {
                 let now = self.inner.sample_clock()?;
@@ -471,23 +565,31 @@ impl FileFinalTaskStore {
                     now,
                     saved_at_unix_ms,
                 )?)
+            })
+        })();
+        let maybe_snapshot = match prepared {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.restore_uncommitted_state(backup_state);
+                return Err(error);
             }
         };
 
         if let Some(snapshot) = maybe_snapshot {
             if let Err(persist_error) = self.write_snapshot_atomically(&snapshot) {
-                // Roll back live state completely before dropping the failed state
-                // outside the lock (preserving permit lock-ordering invariants).
-                let failed_state = {
-                    let mut state = self
-                        .inner
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    std::mem::replace(&mut *state, backup_state)
+                return match persist_error {
+                    SnapshotCommitFailure::Uncommitted(error) => {
+                        self.restore_uncommitted_state(backup_state);
+                        Err(error)
+                    }
+                    SnapshotCommitFailure::Indeterminate(error) => {
+                        // The replacement may be durable. Never expose an older
+                        // generation or let a later write overwrite it as absent.
+                        *transaction = true;
+                        drop(backup_state);
+                        Err(error)
+                    }
                 };
-                drop(failed_state);
-                return Err(persist_error);
             }
             // Keep persisted tool names in sync with surviving tasks.
             let live_tool_names: BTreeMap<FinalTaskId, String> = {
@@ -527,12 +629,17 @@ impl FileFinalTaskStore {
         Ok(outcome)
     }
 
-    fn write_snapshot_atomically(&self, state: &DurableStoreStateV1) -> McpResult<()> {
+    fn write_snapshot_atomically(
+        &self,
+        state: &DurableStoreStateV1,
+    ) -> Result<(), SnapshotCommitFailure> {
         #[cfg(test)]
-        if self.fail_next_persist.swap(false, AtomicOrdering::SeqCst) {
+        let fault = self.persist_fault.lock().unwrap().take();
+        #[cfg(test)]
+        if fault == Some(SnapshotCommitFault::BeforeStage) {
             return Err(McpError::internal_error(
                 "Injected durable task store persistence failure",
-            ));
+            ).into());
         }
 
         let payload_json = serde_json::to_string(state).map_err(|_| {
@@ -554,7 +661,7 @@ impl FileFinalTaskStore {
         if envelope_bytes.len() > self.max_state_file_bytes {
             return Err(McpError::invalid_params(
                 "Durable task store snapshot exceeds maximum on-disk file bound",
-            ));
+            ).into());
         }
 
         let seq = self.write_seq.fetch_add(1, AtomicOrdering::Relaxed);
@@ -584,7 +691,16 @@ impl FileFinalTaskStore {
             let _ = self.dir.remove_file(&tmp_name);
             return Err(McpError::internal_error(
                 "Failed writing and syncing durable task store snapshot",
-            ));
+            ).into());
+        }
+
+        #[cfg(test)]
+        if fault == Some(SnapshotCommitFault::BeforeRename) {
+            let _ = self.dir.remove_file(&tmp_name);
+            return Err(McpError::internal_error(
+                "Injected failure before durable task snapshot replacement",
+            )
+            .into());
         }
 
         if self
@@ -593,16 +709,24 @@ impl FileFinalTaskStore {
             .is_err()
         {
             let _ = self.dir.remove_file(&tmp_name);
-            return Err(McpError::internal_error(
-                "Failed atomically replacing durable task store snapshot",
-            ));
+            // A failed replacement syscall can have an uncertain outcome.
+            // The staging-file cleanup does not establish that no rename occurred.
+            return Err(SnapshotCommitFailure::Indeterminate(quarantined_store_error()));
         }
 
-        sync_directory(&self.dir)?;
+        #[cfg(test)]
+        if fault == Some(SnapshotCommitFault::AfterRename) {
+            return Err(SnapshotCommitFailure::Indeterminate(
+                quarantined_store_error(),
+            ));
+        }
+        sync_directory(&self.dir)
+            .map_err(|_| SnapshotCommitFailure::Indeterminate(quarantined_store_error()))?;
         Ok(())
     }
 
     fn recover_from_disk(&self) -> McpResult<()> {
+        let _transaction = self.healthy_transaction()?;
         let mut file = match self.dir.open(STATE_FILE_NAME) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -998,7 +1122,7 @@ impl FileFinalTaskStore {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 encode_durable_state(&state, &tool_names, now, saved_at_unix_ms)?
             };
-            self.write_snapshot_atomically(&snapshot)?;
+            self.write_snapshot_atomically(&snapshot).map_err(SnapshotCommitFailure::into_error)?;
         }
 
         Ok(())
@@ -1011,7 +1135,7 @@ impl FinalTaskStore for FileFinalTaskStore {
     }
 
     fn retention_administration_policy(&self) -> McpResult<TaskRetentionPolicy> {
-        self.inner.retention_administration_policy()
+        self.read_healthy(InMemoryFinalTaskStore::retention_administration_policy)
     }
 
     fn reclaim_terminal_task_if_current(
@@ -1032,18 +1156,18 @@ impl FinalTaskStore for FileFinalTaskStore {
         after: Option<u64>,
         limit: usize,
     ) -> McpResult<TaskRetentionAuditPage> {
-        self.inner.task_retention_audit(cx, after, limit)
+        self.read_healthy(|inner| inner.task_retention_audit(cx, after, limit))
     }
 
     fn execution_limits(&self) -> McpResult<FinalTaskExecutionLimits> {
-        self.inner.execution_limits()
+        self.read_healthy(InMemoryFinalTaskStore::execution_limits)
     }
 
     fn task_execution_budget_if_current(
         &self,
         expected: &FinalTaskSnapshot,
     ) -> McpResult<Option<FinalTaskExecutionBudget>> {
-        self.inner.task_execution_budget_if_current(expected)
+        self.read_healthy(|inner| inner.task_execution_budget_if_current(expected))
     }
 
     fn expire_task_execution_if_current(
@@ -1054,7 +1178,7 @@ impl FinalTaskStore for FileFinalTaskStore {
     }
 
     fn next_expired_execution_snapshot(&self) -> McpResult<Option<FinalTaskSnapshot>> {
-        self.inner.next_expired_execution_snapshot()
+        self.read_healthy(InMemoryFinalTaskStore::next_expired_execution_snapshot)
     }
 
     fn create_task(
@@ -1111,7 +1235,7 @@ impl FinalTaskStore for FileFinalTaskStore {
         &self,
         task_id: &FinalTaskId,
     ) -> McpResult<Option<FinalTaskAccessMetadata>> {
-        self.inner.get_task_access_metadata(task_id)
+        self.read_healthy(|inner| inner.get_task_access_metadata(task_id))
     }
 
     fn get_handoff_access_metadata(
@@ -1121,16 +1245,17 @@ impl FinalTaskStore for FileFinalTaskStore {
         owner_id: &str,
         dispatch_fence: u64,
     ) -> McpResult<Option<FinalTaskAccessMetadata>> {
-        self.inner
-            .get_handoff_access_metadata(task_id, claim_generation, owner_id, dispatch_fence)
+        self.read_healthy(|inner| {
+            inner.get_handoff_access_metadata(task_id, claim_generation, owner_id, dispatch_fence)
+        })
     }
 
     fn get_task(&self, task_id: &FinalTaskId) -> McpResult<Option<FinalTask>> {
-        self.inner.get_task(task_id)
+        self.read_healthy(|inner| inner.get_task(task_id))
     }
 
     fn get_task_snapshot(&self, task_id: &FinalTaskId) -> McpResult<Option<FinalTaskSnapshot>> {
-        self.inner.get_task_snapshot(task_id)
+        self.read_healthy(|inner| inner.get_task_snapshot(task_id))
     }
 
     fn replace_task(
@@ -1247,18 +1372,18 @@ impl FinalTaskStore for FileFinalTaskStore {
         &self,
         expected: &FinalTaskSnapshot,
     ) -> McpResult<Option<FinalTaskWorkDescriptor>> {
-        self.inner.work_descriptor_if_current(expected)
+        self.read_healthy(|inner| inner.work_descriptor_if_current(expected))
     }
 
     fn next_initial_work_snapshot_after(
         &self,
         after_task_id: Option<&FinalTaskId>,
     ) -> McpResult<Option<FinalTaskSnapshot>> {
-        self.inner.next_initial_work_snapshot_after(after_task_id)
+        self.read_healthy(|inner| inner.next_initial_work_snapshot_after(after_task_id))
     }
 
     fn next_initial_work_snapshot(&self) -> McpResult<Option<FinalTaskSnapshot>> {
-        self.inner.next_initial_work_snapshot()
+        self.read_healthy(InMemoryFinalTaskStore::next_initial_work_snapshot)
     }
 
     fn take_initial_work_if_current(
@@ -1322,11 +1447,11 @@ impl FinalTaskStore for FileFinalTaskStore {
         &self,
         after_task_id: Option<&FinalTaskId>,
     ) -> McpResult<Option<FinalTaskSnapshot>> {
-        self.inner.next_accepted_input_snapshot_after(after_task_id)
+        self.read_healthy(|inner| inner.next_accepted_input_snapshot_after(after_task_id))
     }
 
     fn next_accepted_input_snapshot(&self) -> McpResult<Option<FinalTaskSnapshot>> {
-        self.inner.next_accepted_input_snapshot()
+        self.read_healthy(InMemoryFinalTaskStore::next_accepted_input_snapshot)
     }
 
     fn restore_input_if_current(
@@ -1387,12 +1512,13 @@ impl FinalTaskStore for FileFinalTaskStore {
         owner_id: &str,
         dispatch_fence: u64,
     ) -> McpResult<bool> {
-        self.inner
-            .renew_handoff_dispatch_if_current(task_id, generation, owner_id, dispatch_fence)
+        self.read_healthy(|inner| {
+            inner.renew_handoff_dispatch_if_current(task_id, generation, owner_id, dispatch_fence)
+        })
     }
 
     fn handoff_dispatch_lease_heartbeat_interval(&self) -> McpResult<StdDuration> {
-        self.inner.handoff_dispatch_lease_heartbeat_interval()
+        self.read_healthy(InMemoryFinalTaskStore::handoff_dispatch_lease_heartbeat_interval)
     }
 
     fn finish_handoff_dispatch_if_current(
@@ -1446,7 +1572,7 @@ impl FinalTaskStore for FileFinalTaskStore {
     }
 
     fn is_cancellation_requested(&self, task_id: &FinalTaskId) -> McpResult<bool> {
-        self.inner.is_cancellation_requested(task_id)
+        self.read_healthy(|inner| inner.is_cancellation_requested(task_id))
     }
 
     fn retention_clock_now(&self) -> Instant {
@@ -1458,8 +1584,7 @@ impl FinalTaskStore for FileFinalTaskStore {
         task_id: &FinalTaskId,
         generation: u64,
     ) -> McpResult<Option<FinalTaskRetentionDeadline>> {
-        self.inner
-            .task_retention_deadline_if_current(task_id, generation)
+        self.read_healthy(|inner| inner.task_retention_deadline_if_current(task_id, generation))
     }
 }
 
@@ -2112,6 +2237,205 @@ mod tests {
         let audit = reopened.task_retention_audit(&cx, None, 10).unwrap();
         assert_eq!(audit.records().len(), 1);
         assert_eq!(audit.records()[0].sequence(), reclaimed_receipt.sequence());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failure_before_rename_preserves_disk_and_allows_retry() {
+        let dir = temp_store_dir("before-rename");
+        let store = FileFinalTaskStore::open(&dir).unwrap();
+        let (original, notification) = make_working_task("already-durable", Some(60_000));
+        let original_id = original.base().task_id.clone();
+        store.create_task(original, notification).unwrap();
+        let before = store.get_task_snapshot(&original_id).unwrap().unwrap();
+        let before_bytes = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        let (next, notification) = make_working_task("retryable-create", Some(60_000));
+        let next_id = next.base().task_id.clone();
+
+        // The complete staging file has been synced, but no rename was attempted.
+        *store.persist_fault.lock().unwrap() = Some(SnapshotCommitFault::BeforeRename);
+        assert!(
+            store
+                .create_task(next.clone(), notification.clone())
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(),
+            before_bytes
+        );
+        assert!(store.get_task(&next_id).unwrap().is_none());
+        assert_eq!(
+            store
+                .get_task_snapshot(&original_id)
+                .unwrap()
+                .unwrap()
+                .generation(),
+            before.generation()
+        );
+        assert!(!*store.tx_lock.lock().unwrap());
+
+        store.create_task(next, notification).unwrap();
+        assert!(store.get_task(&next_id).unwrap().is_some());
+        drop(store);
+        let reopened = FileFinalTaskStore::open(&dir).unwrap();
+        assert!(reopened.get_task(&original_id).unwrap().is_some());
+        assert!(reopened.get_task(&next_id).unwrap().is_some());
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_preparation_failure_rolls_back_before_any_file_write() {
+        let dir = temp_store_dir("snapshot-preparation");
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let clock_failure = Arc::clone(&fail);
+        let store = FileFinalTaskStore::open_with_clocks(
+            &dir,
+            FileFinalTaskStoreConfig::default(),
+            Arc::new(Instant::now),
+            Arc::new(final_task_timestamp),
+            Arc::new(move || {
+                if clock_failure.swap(false, AtomicOrdering::SeqCst) {
+                    Err(McpError::internal_error("Injected snapshot clock failure"))
+                } else {
+                    system_unix_ms()
+                }
+            }),
+        )
+        .unwrap();
+        let (task, notification) = make_working_task("original-record", Some(60_000));
+        store.create_task(task, notification).unwrap();
+        let before = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        let (task, notification) = make_working_task("prepared-only", Some(60_000));
+        let task_id = task.base().task_id.clone();
+        fail.store(true, AtomicOrdering::SeqCst);
+        assert!(
+            store
+                .create_task(task.clone(), notification.clone())
+                .is_err()
+        );
+        assert!(store.get_task(&task_id).unwrap().is_none());
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), before);
+        store.create_task(task, notification).unwrap();
+        drop(store);
+        let reopened = FileFinalTaskStore::open(&dir).unwrap();
+        assert!(reopened.get_task(&task_id).unwrap().is_some());
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_sync_failure_quarantines_task_authority_until_reopen() {
+        use std::task::{Context, Poll, Waker};
+
+        let dir = temp_store_dir("after-rename");
+        let store = FileFinalTaskStore::open(&dir).unwrap();
+        let (task, notification) = make_working_task("uncertain-transition", Some(60_000));
+        let task_id = task.base().task_id.clone();
+        let work = FinalTaskWorkDescriptor::new(json!({"job": "must-survive"})).unwrap();
+        let before = store
+            .create_task_with_work(task, notification, work)
+            .unwrap();
+        let before_bytes = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        let mut changed = before.task().clone();
+        let FinalTask::Working(base) = &mut changed else {
+            panic!("working Task expected")
+        };
+        base.status_message = Some("replacement reached disk".to_owned());
+        let notification = final_task_notification(&changed);
+        *store.persist_fault.lock().unwrap() = Some(SnapshotCommitFault::AfterRename);
+        let error = store
+            .replace_task_if_current(&before, changed, notification)
+            .unwrap_err();
+        assert!(error.message.contains("uncertain"));
+        let after_bytes = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        assert_ne!(
+            after_bytes, before_bytes,
+            "fault must occur after the actual replacement"
+        );
+
+        macro_rules! refuses_quarantine {
+            ($operation:expr) => {
+                assert!(
+                    $operation.err().expect("quarantined operation must fail").message.contains("uncertain"),
+                    "Task authority escaped quarantine",
+                )
+            };
+        }
+        // Metadata, payloads, worker authority and recovery all share the guard.
+        refuses_quarantine!(store.get_task_access_metadata(&task_id));
+        refuses_quarantine!(store.get_task(&task_id));
+        refuses_quarantine!(store.get_task_snapshot(&task_id));
+        refuses_quarantine!(store.work_descriptor_if_current(&before));
+        refuses_quarantine!(store.task_execution_budget_if_current(&before));
+        refuses_quarantine!(
+            store.task_retention_deadline_if_current(&task_id, before.generation())
+        );
+        refuses_quarantine!(store.is_cancellation_requested(&task_id));
+        refuses_quarantine!(store.next_initial_work_snapshot());
+        refuses_quarantine!(store.next_initial_work_snapshot_after(None));
+        refuses_quarantine!(store.next_accepted_input_snapshot());
+        refuses_quarantine!(store.next_accepted_input_snapshot_after(None));
+        refuses_quarantine!(store.next_expired_execution_snapshot());
+        refuses_quarantine!(
+            store.take_initial_work_handoff_for_owner_if_current(&before, "runner")
+        );
+        refuses_quarantine!(store.take_input_handoff_for_owner_if_current(&before, "runner"));
+        refuses_quarantine!(store.renew_handoff_dispatch_if_current(
+            &task_id,
+            before.generation(),
+            "runner",
+            1
+        ));
+        refuses_quarantine!(store.request_cancellation(&task_id));
+        refuses_quarantine!(store.persisted_original_operation_tool_name(&task_id));
+        refuses_quarantine!(store.recover_from_disk());
+        assert!(store.latest_notification(&task_id).is_none());
+
+        let caller = fastmcp_core::McpContext::new(Cx::for_testing(), 1);
+        let mut read = store.get_task_snapshot_with_context(&caller, &task_id);
+        match std::future::Future::poll(read.as_mut(), &mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => refuses_quarantine!(result),
+            Poll::Pending => panic!("quarantined asynchronous read must not wait"),
+        }
+        drop(read);
+        let (other, other_notification) = make_working_task("must-not-overwrite", Some(60_000));
+        refuses_quarantine!(store.create_task(other, other_notification));
+        assert_eq!(
+            std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(),
+            after_bytes
+        );
+        assert!(
+            FileFinalTaskStore::open(&dir).is_err(),
+            "quarantine retains the exclusive store lock"
+        );
+
+        // Informational aggregate getters do not perform recovery or clear quarantine.
+        assert_eq!(store.task_count(), 1);
+        assert!(store.retained_payload_bytes() > 0);
+        refuses_quarantine!(store.get_task(&task_id));
+        drop(store);
+
+        let reopened = FileFinalTaskStore::open(&dir).unwrap();
+        let current = reopened.get_task_snapshot(&task_id).unwrap().unwrap();
+        assert_eq!(
+            current.task().base().status_message.as_deref(),
+            Some("replacement reached disk")
+        );
+        assert!(current.generation() > before.generation());
+        assert_eq!(current.creation_generation(), before.creation_generation());
+        assert!(reopened.next_initial_work_snapshot().unwrap().is_some());
+        assert!(
+            !reopened
+                .replace_task_if_current(
+                    &before,
+                    before.task().clone(),
+                    final_task_notification(before.task()),
+                )
+                .unwrap(),
+            "an obsolete pre-failure generation must remain fenced out"
+        );
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
