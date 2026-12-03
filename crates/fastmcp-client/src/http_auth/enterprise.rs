@@ -31,6 +31,8 @@ pub mod oidc;
 pub mod policy;
 pub mod replay;
 pub mod response;
+/// SAML 2.0 assertion admission, metadata pinning, replay guard, and RFC 8693 exchange.
+pub mod saml;
 
 /// Purpose-separated RS256 verification shared with other protocol roles.
 pub use fastmcp_protocol::jose::enterprise as verification;

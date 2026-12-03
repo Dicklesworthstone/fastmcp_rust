@@ -655,7 +655,7 @@ fn oidc_browser_valid_signature_for_another_flow_does_not_admit_a_callback() {
         let other = prepared(&store, &cx).await;
         let other_revision = other.revision();
         assert!(other.launch(&cx, &replay, now(), Time::MAX).await.is_err());
-        assert_eq!(replay.calls.load(Ordering::AcqRel), 1);
+        assert_eq!(replay.calls.load(Ordering::Acquire), 1);
         let terminal = fixture.current_revision(other_revision.record_id());
         assert!(store.resume(&cx, terminal, now(), Time::MAX).await.is_err());
         assert!(store.resume_code(&cx, terminal, now(), Time::MAX).await.is_err());

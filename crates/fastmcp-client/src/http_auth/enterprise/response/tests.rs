@@ -1273,7 +1273,7 @@ fn enterprise_http_authorization_rejects_policy_drift_before_effects() {
             assert_eq!(fixture.idp_store.read_count(), 0);
             assert_eq!(fixture.resource_store.read_count(), 0);
             assert_eq!(fixture.replay.reserved_aliases(), 0);
-            assert_eq!(fixture.flow_store.current_revision(original.record_id()), original);
+            assert!(fixture.flow_store.current_revision(original.record_id()) == original);
             assert!(!driver.inner.busy.load(Ordering::Acquire));
         });
     }
@@ -1325,7 +1325,7 @@ fn enterprise_http_authorization_ready_provider_cannot_outlive_authority() {
             assert_eq!(fixture.resource_store.read_count(), 0);
             assert!(poster.take_recorded().is_empty());
             assert_eq!(fixture.replay.reserved_aliases(), 0);
-            assert_eq!(fixture.flow_store.current_revision(original.record_id()), original);
+            assert!(fixture.flow_store.current_revision(original.record_id()) == original);
             assert!(!driver.inner.busy.load(Ordering::Acquire));
         });
     }

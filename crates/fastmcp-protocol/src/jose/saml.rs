@@ -683,6 +683,18 @@ pub fn admit_saml_idp_metadata(
     })
 }
 
+/// Cryptographically and semantically verifies a standalone `<saml:Assertion>`
+/// XML document (refusing enclosing `<samlp:Response>` envelopes), suitable for
+/// RFC 7522 / RFC 8693 `subject_token_type=urn:ietf:params:oauth:token-type:saml2`.
+pub fn verify_standalone_saml_assertion(
+    xml: &[u8],
+    keys: &SamlVerificationKeys,
+    expectations: &SamlAssertionExpectations<'_>,
+    now: SystemTime,
+) -> Result<VerifiedSamlAssertion, SamlVerificationError> {
+    verify_saml_assertion_inner(xml, keys, expectations, now, false)
+}
+
 /// Cryptographically and semantically verifies a signed SAML 2.0 assertion
 /// (`<saml:Assertion>` or a `<samlp:Response>` containing exactly one directly
 /// signed `<saml:Assertion>`).
@@ -691,6 +703,16 @@ pub fn verify_saml_assertion(
     keys: &SamlVerificationKeys,
     expectations: &SamlAssertionExpectations<'_>,
     now: SystemTime,
+) -> Result<VerifiedSamlAssertion, SamlVerificationError> {
+    verify_saml_assertion_inner(xml, keys, expectations, now, true)
+}
+
+fn verify_saml_assertion_inner(
+    xml: &[u8],
+    keys: &SamlVerificationKeys,
+    expectations: &SamlAssertionExpectations<'_>,
+    now: SystemTime,
+    allow_response_envelope: bool,
 ) -> Result<VerifiedSamlAssertion, SamlVerificationError> {
     validate_expectations(expectations)?;
     if xml.is_empty() || xml.len() > MAX_SAML_ASSERTION_BYTES {
@@ -715,7 +737,7 @@ pub fn verify_saml_assertion(
     // Extract the unique Assertion and validate any enclosing <samlp:Response>.
     let assertion = if root.is_element(NS_SAML2_ASSERTION, "Assertion") {
         &root
-    } else if root.is_element(NS_SAML2_PROTOCOL, "Response") {
+    } else if allow_response_envelope && root.is_element(NS_SAML2_PROTOCOL, "Response") {
         validate_outer_response(&root, keys, expectations, now)?;
         let mut direct_assertions = root.child_elements_named(NS_SAML2_ASSERTION, "Assertion");
         let Some(assertion) = direct_assertions.next() else {
@@ -1407,7 +1429,7 @@ pub(crate) fn parse_rfc3339_utc(input: &str) -> Result<SystemTime, SamlVerificat
     let minute = parse_digits(&input[14..16])?;
     let second = parse_digits(&input[17..19])?;
 
-    if year < 1970 || year > 9999 || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
         return Err(SamlVerificationError::InvalidTime);
     }
     let max_day = days_in_month(year, month);
