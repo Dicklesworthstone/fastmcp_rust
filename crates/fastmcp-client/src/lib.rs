@@ -6311,11 +6311,21 @@ struct LiveWebSocketCatalogSubscription {
     acknowledgement_delivered: bool,
     pending_notifications: VecDeque<ServerNotification>,
     terminal_response: Option<(JsonRpcResponse, Option<String>)>,
+    /// Peer teardown ends the stream after its already admitted events. Local
+    /// cancellation and failures instead discard events through terminal_error.
+    peer_teardown: bool,
     lifetime: WebSocketSubscriptionLifetime,
     terminal_error: Option<McpError>,
     /// An independently owned relay can abandon this exact listen without
     /// borrowing the connection or disturbing another receive owner.
     abandonment: Option<McpRequestCancellation>,
+}
+
+#[cfg(feature = "websocket-experimental")]
+impl LiveWebSocketCatalogSubscription {
+    fn is_terminal(&self) -> bool {
+        self.terminal_response.is_some() || self.terminal_error.is_some() || self.peer_teardown
+    }
 }
 
 /// Owns one incrementally driven WebSocket catalog subscription.
@@ -6360,6 +6370,8 @@ struct LiveWebSocketTaskSubscription {
     acknowledgement_delivered: bool,
     pending_notifications: VecDeque<FinalTaskStatusNotification>,
     terminal_response: Option<(JsonRpcResponse, Option<String>)>,
+    /// Preserve status updates admitted before the peer ended this stream.
+    peer_teardown: bool,
     lifetime: WebSocketSubscriptionLifetime,
     terminal_error: Option<McpError>,
     /// A dropped high-level watch leaves this exact owner for the next
@@ -6368,6 +6380,13 @@ struct LiveWebSocketTaskSubscription {
     /// A detached proxy owner can retire this exact listen without borrowing
     /// the connection or cancelling an unrelated catalog listener.
     abandonment: Option<McpRequestCancellation>,
+}
+
+#[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+impl LiveWebSocketTaskSubscription {
+    fn is_terminal(&self) -> bool {
+        self.terminal_response.is_some() || self.terminal_error.is_some() || self.peer_teardown
+    }
 }
 
 /// Owns one incrementally driven official Tasks WebSocket subscription.
@@ -8168,7 +8187,7 @@ where
                 let Some(subscription) = self.live_catalog_subscription.as_mut() else {
                     continue;
                 };
-                if subscription.terminal_error.is_some() {
+                if subscription.terminal_error.is_some() || subscription.peer_teardown {
                     continue;
                 }
                 if subscription.terminal_response.is_some() {
@@ -8197,7 +8216,7 @@ where
                 let Some(subscription) = self.live_task_subscription.as_mut() else {
                     continue;
                 };
-                if subscription.terminal_error.is_some() {
+                if subscription.terminal_error.is_some() || subscription.peer_teardown {
                     continue;
                 }
                 if subscription.terminal_response.is_some() {
@@ -8245,15 +8264,13 @@ where
         mut deadline: asupersync::types::Time,
     ) -> asupersync::types::Time {
         if let Some(subscription) = self.live_catalog_subscription.as_ref()
-            && subscription.terminal_response.is_none()
-            && subscription.terminal_error.is_none()
+            && !subscription.is_terminal()
         {
             deadline = deadline.min(subscription.lifetime.deadline());
         }
         #[cfg(feature = "tasks")]
         if let Some(subscription) = self.live_task_subscription.as_ref()
-            && subscription.terminal_response.is_none()
-            && subscription.terminal_error.is_none()
+            && !subscription.is_terminal()
         {
             deadline = deadline.min(subscription.lifetime.deadline());
         }
@@ -8265,8 +8282,7 @@ where
             .live_catalog_subscription
             .as_ref()
             .is_some_and(|subscription| {
-                subscription.terminal_response.is_none()
-                    && subscription.terminal_error.is_none()
+                !subscription.is_terminal()
                     && (subscription.lifetime.expired().is_some()
                         || subscription
                             .abandonment
@@ -8278,8 +8294,7 @@ where
             .live_task_subscription
             .as_ref()
             .is_some_and(|subscription| {
-                subscription.terminal_response.is_none()
-                    && subscription.terminal_error.is_none()
+                !subscription.is_terminal()
                     && (subscription.lifetime.expired().is_some()
                         || subscription.abandoned
                         || subscription
@@ -8300,8 +8315,7 @@ where
         let mut selected = false;
         if let Some(subscription) = self.live_catalog_subscription.as_mut()
             && subscription.request_id.correlates_with(request_id)
-            && subscription.terminal_response.is_none()
-            && subscription.terminal_error.is_none()
+            && !subscription.is_terminal()
         {
             subscription.terminal_error = Some(error.clone());
             subscription.pending_notifications.clear();
@@ -8310,14 +8324,48 @@ where
         #[cfg(feature = "tasks")]
         if let Some(subscription) = self.live_task_subscription.as_mut()
             && subscription.request_id.correlates_with(request_id)
-            && subscription.terminal_response.is_none()
-            && subscription.terminal_error.is_none()
+            && !subscription.is_terminal()
         {
             subscription.terminal_error = Some(error);
             subscription.pending_notifications.clear();
             selected = true;
         }
         selected
+    }
+
+    fn select_websocket_subscription_peer_teardown(
+        &mut self,
+        request_id: &RequestId,
+    ) -> McpResult<()> {
+        let catalog = self
+            .live_catalog_subscription
+            .as_ref()
+            .is_some_and(|subscription| {
+                subscription.request_id.correlates_with(request_id) && !subscription.is_terminal()
+            });
+        #[cfg(feature = "tasks")]
+        let tasks = self
+            .live_task_subscription
+            .as_ref()
+            .is_some_and(|subscription| {
+                subscription.request_id.correlates_with(request_id) && !subscription.is_terminal()
+            });
+        #[cfg(not(feature = "tasks"))]
+        let tasks = false;
+        if !catalog && !tasks {
+            return Ok(());
+        }
+        // Install exact-ID custody before exposing a normal terminal. Capacity
+        // failure is still a connection error, and peer teardown is never echoed.
+        self.retire_websocket_subscription_without_control(request_id)?;
+        if catalog && let Some(subscription) = self.live_catalog_subscription.as_mut() {
+            subscription.peer_teardown = true;
+        }
+        #[cfg(feature = "tasks")]
+        if tasks && let Some(subscription) = self.live_task_subscription.as_mut() {
+            subscription.peer_teardown = true;
+        }
+        Ok(())
     }
 
     async fn expire_live_websocket_subscriptions(&mut self) -> McpResult<()>
@@ -8340,16 +8388,14 @@ where
         self.settle_abandoned_task_subscription().await?;
         let mut expired = Vec::new();
         if let Some(subscription) = self.live_catalog_subscription.as_ref()
-            && subscription.terminal_response.is_none()
-            && subscription.terminal_error.is_none()
+            && !subscription.is_terminal()
             && let Some(error) = subscription.lifetime.expired_at(observed_at)
         {
             expired.push((subscription.request_id.clone(), error));
         }
         #[cfg(feature = "tasks")]
         if let Some(subscription) = self.live_task_subscription.as_ref()
-            && subscription.terminal_response.is_none()
-            && subscription.terminal_error.is_none()
+            && !subscription.is_terminal()
             && let Some(error) = subscription.lifetime.expired_at(observed_at)
         {
             expired.push((subscription.request_id.clone(), error));
@@ -8607,7 +8653,7 @@ where
                 &subscription.request_id,
             )
         {
-            if subscription.terminal_response.is_some() || subscription.terminal_error.is_some() {
+            if subscription.is_terminal() {
                 self.final_result_cache
                     .invalidate_notification(notification);
                 return Ok(true);
@@ -8678,7 +8724,7 @@ where
             )
             && let ServerNotification::SubscriptionsAcknowledged(acknowledgement) = notification
         {
-            if subscription.terminal_response.is_some() || subscription.terminal_error.is_some() {
+            if subscription.is_terminal() {
                 return Ok(true);
             }
             if subscription.accepted_filter.is_some() {
@@ -8719,14 +8765,7 @@ where
             let CancellationWireMessage::Modern2026 { params, .. } = cancellation else {
                 unreachable!("the selected cancellation codec is modern");
             };
-            if self.select_websocket_subscription_error(
-                &params.request_id,
-                McpError::request_cancelled(),
-            ) {
-                // A server teardown is already terminal; do not echo it.
-                // Keep exact-ID custody if the server also sends a late final.
-                self.retire_websocket_subscription_without_control(&params.request_id)?;
-            }
+            self.select_websocket_subscription_peer_teardown(&params.request_id)?;
             return Ok(true);
         }
         let raw_params = raw_notification_params_from_frame(frame.source())?;
@@ -11674,6 +11713,7 @@ where
             acknowledgement_delivered: false,
             pending_notifications: VecDeque::new(),
             terminal_response: None,
+            peer_teardown: false,
             lifetime: WebSocketSubscriptionLifetime::committed(
                 cx,
                 self.subscription_timeout_policy,
@@ -11749,9 +11789,7 @@ where
         if self
             .live_catalog_subscription
             .as_ref()
-            .is_some_and(|subscription| {
-                subscription.terminal_error.is_some() || subscription.terminal_response.is_some()
-            })
+            .is_some_and(LiveWebSocketCatalogSubscription::is_terminal)
         {
             return self
                 .take_ready_catalog_subscription_event()?
@@ -11771,10 +11809,7 @@ where
             let terminal_selected =
                 self.live_catalog_subscription
                     .as_ref()
-                    .is_some_and(|subscription| {
-                        subscription.terminal_response.is_some()
-                            || subscription.terminal_error.is_some()
-                    });
+                    .is_some_and(LiveWebSocketCatalogSubscription::is_terminal);
             if !terminal_selected
                 && (cancellation.is_cancel_requested()
                     || cx.checkpoint().is_err()
@@ -11896,7 +11931,7 @@ where
             let subscription = self.live_catalog_subscription.as_mut().ok_or_else(|| {
                 McpError::invalid_request("No live final catalog WebSocket subscription is active")
             })?;
-            if subscription.terminal_error.is_some() {
+            if subscription.terminal_error.is_some() || subscription.peer_teardown {
                 return Ok(true);
             }
             if subscription.terminal_response.is_some() {
@@ -11920,7 +11955,7 @@ where
             let subscription = self.live_task_subscription.as_mut().ok_or_else(|| {
                 McpError::invalid_request("No live final Tasks WebSocket subscription is active")
             })?;
-            if subscription.terminal_error.is_some() {
+            if subscription.terminal_error.is_some() || subscription.peer_teardown {
                 return Ok(true);
             }
             if subscription.terminal_response.is_some() {
@@ -11950,6 +11985,9 @@ where
         #[allow(clippy::large_enum_variant)]
         enum ReadyCatalog {
             Event(StdioSubscriptionEvent),
+            PeerTeardown {
+                acknowledged: bool,
+            },
             Terminal {
                 response: JsonRpcResponse,
                 raw_result: Option<String>,
@@ -11971,6 +12009,10 @@ where
                 ReadyCatalog::Event(StdioSubscriptionEvent::Acknowledged(acknowledged))
             } else if let Some(notification) = subscription.pending_notifications.pop_front() {
                 ReadyCatalog::Event(StdioSubscriptionEvent::Notification(notification))
+            } else if subscription.peer_teardown {
+                ReadyCatalog::PeerTeardown {
+                    acknowledged: subscription.accepted_filter.is_some(),
+                }
             } else if let Some((response, raw_result)) = subscription.terminal_response.take() {
                 ReadyCatalog::Terminal {
                     response,
@@ -11986,6 +12028,14 @@ where
         match ready {
             ReadyCatalog::Event(event) => Ok(Some(event)),
             ReadyCatalog::Waiting => Ok(None),
+            ReadyCatalog::PeerTeardown { acknowledged } => {
+                self.live_catalog_subscription = None;
+                if acknowledged {
+                    Ok(Some(StdioSubscriptionEvent::Terminal))
+                } else {
+                    Err(McpError::request_cancelled())
+                }
+            }
             ReadyCatalog::Terminal {
                 response,
                 raw_result,
@@ -12083,7 +12133,7 @@ where
         {
             return Ok(());
         }
-        if subscription.terminal_response.is_some() || subscription.terminal_error.is_some() {
+        if subscription.is_terminal() {
             // A selected terminal already retired its wire owner. Releasing
             // the dropped observer must not send a second cancellation or
             // disturb a successor listener's independent ownership token.
@@ -12221,6 +12271,7 @@ where
             acknowledgement_delivered: false,
             pending_notifications: VecDeque::new(),
             terminal_response: None,
+            peer_teardown: false,
             lifetime: WebSocketSubscriptionLifetime::committed(
                 cx,
                 self.subscription_timeout_policy,
@@ -12301,8 +12352,7 @@ where
                         .abandonment
                         .as_ref()
                         .is_some_and(McpRequestCancellation::is_cancel_requested)
-                    && (subscription.terminal_error.is_some()
-                        || subscription.terminal_response.is_some())
+                    && subscription.is_terminal()
             })
         {
             return self
@@ -12323,10 +12373,7 @@ where
             let terminal_selected =
                 self.live_task_subscription
                     .as_ref()
-                    .is_some_and(|subscription| {
-                        subscription.terminal_response.is_some()
-                            || subscription.terminal_error.is_some()
-                    });
+                    .is_some_and(LiveWebSocketTaskSubscription::is_terminal);
             if !terminal_selected
                 && (cancellation.is_cancel_requested()
                     || cx.checkpoint().is_err()
@@ -12465,7 +12512,7 @@ where
                 "WebSocket Tasks event subscription ID does not match the listener",
             ));
         }
-        if subscription.terminal_response.is_some() || subscription.terminal_error.is_some() {
+        if subscription.is_terminal() {
             return Ok(true);
         }
         let accepted = subscription.accepted_filter.as_ref().ok_or_else(|| {
@@ -12510,6 +12557,9 @@ where
         }
         enum ReadyTask {
             Event(StdioTaskSubscriptionEvent),
+            PeerTeardown {
+                acknowledged: bool,
+            },
             Terminal {
                 response: JsonRpcResponse,
                 raw_result: Option<String>,
@@ -12531,6 +12581,10 @@ where
                 ReadyTask::Event(StdioTaskSubscriptionEvent::Acknowledged(acknowledged))
             } else if let Some(notification) = subscription.pending_notifications.pop_front() {
                 ReadyTask::Event(StdioTaskSubscriptionEvent::Notification(notification))
+            } else if subscription.peer_teardown {
+                ReadyTask::PeerTeardown {
+                    acknowledged: subscription.accepted_filter.is_some(),
+                }
             } else if let Some((response, raw_result)) = subscription.terminal_response.take() {
                 ReadyTask::Terminal {
                     response,
@@ -12546,6 +12600,14 @@ where
         match ready {
             ReadyTask::Event(event) => Ok(Some(event)),
             ReadyTask::Waiting => Ok(None),
+            ReadyTask::PeerTeardown { acknowledged } => {
+                self.live_task_subscription = None;
+                if acknowledged {
+                    Ok(Some(StdioTaskSubscriptionEvent::Terminal))
+                } else {
+                    Err(McpError::request_cancelled())
+                }
+            }
             ReadyTask::Terminal {
                 response,
                 raw_result,
@@ -12643,7 +12705,7 @@ where
         {
             return Ok(());
         }
-        if subscription.terminal_response.is_some() || subscription.terminal_error.is_some() {
+        if subscription.is_terminal() {
             self.live_task_subscription = None;
             return Ok(());
         }
@@ -13673,24 +13735,18 @@ where
         let catalog_cx = self
             .live_catalog_subscription
             .as_ref()
-            .filter(|subscription| {
-                subscription.terminal_response.is_none() && subscription.terminal_error.is_none()
-            })
+            .filter(|subscription| !subscription.is_terminal())
             .map(|subscription| subscription.lifetime.context.clone());
         let catalog_abandonment = self
             .live_catalog_subscription
             .as_ref()
-            .filter(|subscription| {
-                subscription.terminal_response.is_none() && subscription.terminal_error.is_none()
-            })
+            .filter(|subscription| !subscription.is_terminal())
             .and_then(|subscription| subscription.abandonment.clone());
         #[cfg(feature = "tasks")]
         let tasks_cx = self
             .live_task_subscription
             .as_ref()
-            .filter(|subscription| {
-                subscription.terminal_response.is_none() && subscription.terminal_error.is_none()
-            })
+            .filter(|subscription| !subscription.is_terminal())
             .map(|subscription| subscription.lifetime.context.clone());
         #[cfg(not(feature = "tasks"))]
         let tasks_cx: Option<Cx> = None;
@@ -13698,9 +13754,7 @@ where
         let task_abandonment = self
             .live_task_subscription
             .as_ref()
-            .filter(|subscription| {
-                subscription.terminal_response.is_none() && subscription.terminal_error.is_none()
-            })
+            .filter(|subscription| !subscription.is_terminal())
             .and_then(|subscription| subscription.abandonment.clone());
         #[cfg(not(feature = "tasks"))]
         let task_abandonment: Option<McpRequestCancellation> = None;
@@ -20701,7 +20755,8 @@ pub enum StdioSubscriptionEvent {
     Acknowledged(SubscriptionFilter),
     /// One typed catalog or resource-update event, in upstream arrival order.
     Notification(ServerNotification),
-    /// The correlated listener reached its validated final completion result.
+    /// The correlated listener completed, or an acknowledged WebSocket stream
+    /// was ended by the peer after all earlier admitted events were delivered.
     Terminal,
 }
 
@@ -20717,7 +20772,8 @@ pub enum StdioTaskSubscriptionEvent {
     Acknowledged(SubscriptionFilter),
     /// One typed status update, in upstream arrival order.
     Notification(FinalTaskStatusNotification),
-    /// The correlated listener reached its validated final completion result.
+    /// The correlated listener completed, or an acknowledged WebSocket stream
+    /// was ended by the peer after all earlier admitted events were delivered.
     Terminal,
 }
 
@@ -45378,10 +45434,11 @@ exec sleep 2
 
     #[cfg(feature = "websocket-experimental")]
     #[test]
-    fn websocket_subscription_peer_teardown_and_completed_response_keep_first_terminal() {
+    fn websocket_subscription_peer_teardown_drains_admitted_events_and_keeps_first_terminal() {
         run_test(|| async {
             let cx = Cx::current().unwrap();
-            for complete_first in [false, true] {
+            for first_terminal in ["peer", "complete", "error"] {
+                let complete_first = first_terminal != "peer";
                 let policy = SubscriptionTimeoutPolicy::new(
                     Duration::from_millis(100),
                     Duration::from_secs(1),
@@ -45401,7 +45458,10 @@ exec sleep 2
                     ),
                 )
                 .await;
-                if complete_first {
+                write_server_text_frame(&mut peer_io, r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2}}}"#).await;
+                if first_terminal == "error" {
+                    write_server_text_frame(&mut peer_io, r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"listener stopped"}}"#).await;
+                } else if complete_first {
                     write_server_text_frame(&mut peer_io, &websocket_subscription_test_terminal(2))
                         .await;
                 }
@@ -45416,34 +45476,37 @@ exec sleep 2
                 write_server_text_frame(&mut peer_io, r#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private"}}"#).await;
                 client.list_tools(&cx, None).await.unwrap();
                 assert_eq!(
-                    client.tools_list_generation, 0,
+                    client.tools_list_generation, 1,
                     "post-terminal data has no event or invalidation authority"
                 );
                 asupersync::time::sleep(cx.now(), Duration::from_millis(120)).await;
                 let cancelled_waiter = McpRequestCancellation::new();
                 cancelled_waiter.cancel();
-                if complete_first {
-                    assert!(matches!(
-                        client
-                            .next_subscription_event(&cx, &cancelled_waiter)
-                            .await
-                            .unwrap(),
-                        StdioSubscriptionEvent::Acknowledged(_)
-                    ));
-                    assert!(matches!(
-                        client
-                            .next_subscription_event(&cx, &cancelled_waiter)
-                            .await
-                            .unwrap(),
-                        StdioSubscriptionEvent::Terminal
-                    ));
-                } else {
-                    let error = client
+                assert!(matches!(
+                    client
                         .next_subscription_event(&cx, &cancelled_waiter)
                         .await
-                        .unwrap_err();
-                    assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                        .unwrap(),
+                    StdioSubscriptionEvent::Acknowledged(_)
+                ));
+                assert!(matches!(
+                    client
+                        .next_subscription_event(&cx, &cancelled_waiter)
+                        .await
+                        .unwrap(),
+                    StdioSubscriptionEvent::Notification(ServerNotification::ToolsListChanged(_))
+                ));
+                let terminal = client
+                    .next_subscription_event(&cx, &cancelled_waiter)
+                    .await;
+                if first_terminal == "error" {
+                    let error = terminal.unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                    assert_eq!(error.message, "listener stopped");
+                } else {
+                    assert!(matches!(terminal.unwrap(), StdioSubscriptionEvent::Terminal));
                 }
+                assert!(client.live_catalog_subscription.is_none());
                 assert!(!client.closed);
                 client
                     .open_subscriptions_listener(&cx, websocket_catalog_test_filter())
@@ -45508,6 +45571,262 @@ exec sleep 2
     #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
     fn websocket_subscription_test_task_event() -> &'static str {
         r#"{"jsonrpc":"2.0","method":"notifications/tasks","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":3},"taskId":"job-a","status":"working","createdAt":"2026-07-28T12:00:00.000Z","lastUpdatedAt":"2026-07-28T12:00:00.000Z","ttlMs":null}}"#
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+    #[test]
+    fn websocket_task_peer_teardown_drains_ordered_events_and_preserves_sibling_listener() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for complete_first in [false, true] {
+                let (mut client, mut peer_io) = websocket_subscription_test_client(
+                    &cx,
+                    SubscriptionTimeoutPolicy::default(),
+                    true,
+                    false,
+                )
+                .await;
+                client
+                    .open_subscriptions_listener(&cx, websocket_catalog_test_filter())
+                    .await
+                    .unwrap();
+                client
+                    .open_final_task_subscription_listener(
+                        &cx,
+                        serde_json::from_value(serde_json::json!({"taskIds": ["job-a"]})).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                write_server_text_frame(
+                    &mut peer_io,
+                    &websocket_subscription_test_ack(
+                        2,
+                        serde_json::json!({"toolsListChanged": true}),
+                    ),
+                )
+                .await;
+                write_server_text_frame(
+                    &mut peer_io,
+                    &websocket_subscription_test_ack(3, serde_json::json!({"taskIds": ["job-a"]})),
+                )
+                .await;
+                write_server_text_frame(&mut peer_io, websocket_subscription_test_task_event())
+                    .await;
+                let mut later_event: serde_json::Value =
+                    serde_json::from_str(websocket_subscription_test_task_event()).unwrap();
+                later_event["params"]["lastUpdatedAt"] =
+                    serde_json::json!("2026-07-28T12:00:01.000Z");
+                write_server_text_frame(&mut peer_io, &later_event.to_string()).await;
+                if complete_first {
+                    write_server_text_frame(&mut peer_io, &websocket_subscription_test_terminal(3))
+                        .await;
+                }
+                write_server_text_frame(&mut peer_io, r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}"#).await;
+                // This post-terminal event must not acquire queue or filter authority.
+                later_event["params"]["taskId"] = serde_json::json!("outside-filter");
+                write_server_text_frame(&mut peer_io, &later_event.to_string()).await;
+                if !complete_first {
+                    write_server_text_frame(&mut peer_io, &websocket_subscription_test_terminal(3))
+                        .await;
+                }
+                write_server_text_frame(&mut peer_io, r#"{"jsonrpc":"2.0","id":4,"result":{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private"}}"#).await;
+                client.list_tools(&cx, None).await.unwrap();
+
+                let cancelled_waiter = McpRequestCancellation::new();
+                cancelled_waiter.cancel();
+                assert!(matches!(
+                    client
+                        .next_final_task_subscription_event(&cx, &cancelled_waiter)
+                        .await
+                        .unwrap(),
+                    StdioTaskSubscriptionEvent::Acknowledged(_)
+                ));
+                for timestamp in ["2026-07-28T12:00:00.000Z", "2026-07-28T12:00:01.000Z"] {
+                    let StdioTaskSubscriptionEvent::Notification(notification) = client
+                        .next_final_task_subscription_event(&cx, &cancelled_waiter)
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("the peer teardown must preserve each earlier Tasks event");
+                    };
+                    assert_eq!(notification.params.task.base().task_id.as_str(), "job-a");
+                    assert_eq!(
+                        notification.params.task.base().last_updated_at.as_str(),
+                        timestamp
+                    );
+                }
+                assert!(matches!(
+                    client
+                        .next_final_task_subscription_event(&cx, &cancelled_waiter)
+                        .await
+                        .unwrap(),
+                    StdioTaskSubscriptionEvent::Terminal
+                ));
+                assert!(client.live_task_subscription.is_none());
+                assert!(!client.closed);
+
+                write_server_text_frame(&mut peer_io, r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2}}}"#).await;
+                write_server_text_frame(&mut peer_io, &websocket_subscription_test_terminal(2))
+                    .await;
+                let observer = McpRequestCancellation::new();
+                assert!(matches!(
+                    client.next_subscription_event(&cx, &observer).await.unwrap(),
+                    StdioSubscriptionEvent::Acknowledged(_)
+                ));
+                assert!(matches!(
+                    client.next_subscription_event(&cx, &observer).await.unwrap(),
+                    StdioSubscriptionEvent::Notification(ServerNotification::ToolsListChanged(_))
+                ));
+                assert!(matches!(
+                    client.next_subscription_event(&cx, &observer).await.unwrap(),
+                    StdioSubscriptionEvent::Terminal
+                ));
+
+                client
+                    .open_final_task_subscription_listener(
+                        &cx,
+                        serde_json::from_value(serde_json::json!({"taskIds": ["job-a"]})).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                write_server_text_frame(
+                    &mut peer_io,
+                    &websocket_subscription_test_ack(5, serde_json::json!({"taskIds": ["job-a"]})),
+                )
+                .await;
+                write_server_text_frame(&mut peer_io, &websocket_subscription_test_terminal(5))
+                    .await;
+                assert!(matches!(
+                    client
+                        .next_final_task_subscription_event(&cx, &observer)
+                        .await
+                        .unwrap(),
+                    StdioTaskSubscriptionEvent::Acknowledged(_)
+                ));
+                assert!(matches!(
+                    client
+                        .next_final_task_subscription_event(&cx, &observer)
+                        .await
+                        .unwrap(),
+                    StdioTaskSubscriptionEvent::Terminal
+                ));
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                for method in [
+                    SERVER_DISCOVER_METHOD,
+                    "subscriptions/listen",
+                    "subscriptions/listen",
+                    "tools/list",
+                    "subscriptions/listen",
+                ] {
+                    let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                        panic!("expected one client request");
+                    };
+                    assert_eq!(request.method, method, "peer teardown must not be echoed");
+                }
+                client.close(&cx).await.unwrap();
+                assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+            }
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+    #[test]
+    fn websocket_subscription_local_cancel_and_protocol_failure_do_not_drain_queued_events() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for tasks in [false, true] {
+                for protocol_failure in [false, true] {
+                    let (mut client, mut peer_io) = websocket_subscription_test_client(
+                        &cx,
+                        SubscriptionTimeoutPolicy::default(),
+                        tasks,
+                        false,
+                    )
+                    .await;
+                    let filter = if tasks {
+                        serde_json::json!({"taskIds": ["job-a"]})
+                    } else {
+                        serde_json::json!({"toolsListChanged": true})
+                    };
+                    if tasks {
+                        client
+                            .open_final_task_subscription_listener(
+                                &cx,
+                                serde_json::from_value(filter.clone()).unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                    } else {
+                        client
+                            .open_subscriptions_listener(&cx, websocket_catalog_test_filter())
+                            .await
+                            .unwrap();
+                    }
+                    let ack = websocket_subscription_test_ack(2, filter);
+                    write_server_text_frame(&mut peer_io, &ack).await;
+                    if tasks {
+                        let mut event: serde_json::Value =
+                            serde_json::from_str(websocket_subscription_test_task_event()).unwrap();
+                        event["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] =
+                            serde_json::json!(2);
+                        write_server_text_frame(&mut peer_io, &event.to_string()).await;
+                    } else {
+                        write_server_text_frame(&mut peer_io, r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2}}}"#).await;
+                    }
+                    if protocol_failure {
+                        // A duplicate acknowledgement invalidates the live stream,
+                        // even with valid queued data and a later peer teardown.
+                        write_server_text_frame(&mut peer_io, &ack).await;
+                        write_server_text_frame(&mut peer_io, r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#).await;
+                    }
+                    write_server_text_frame(&mut peer_io, r#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private"}}"#).await;
+                    let rpc = client.list_tools(&cx, None).await;
+                    let observer = McpRequestCancellation::new();
+                    if protocol_failure {
+                        assert_eq!(rpc.unwrap_err().code, McpErrorCode::InvalidRequest);
+                        assert!(client.closed);
+                    } else {
+                        rpc.unwrap();
+                        observer.cancel();
+                    }
+                    let next = if tasks {
+                        client
+                            .next_final_task_subscription_event(&cx, &observer)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        client
+                            .next_subscription_event(&cx, &observer)
+                            .await
+                            .map(|_| ())
+                    };
+                    let error = next.expect_err("failed or locally cancelled listeners expose no queued events");
+                    if !protocol_failure {
+                        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                        assert!(!client.closed);
+                        assert!(client.live_catalog_subscription.is_none());
+                        assert!(client.live_task_subscription.is_none());
+                    }
+
+                    let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                    for method in [SERVER_DISCOVER_METHOD, "subscriptions/listen", "tools/list"] {
+                        let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                            panic!("expected client request");
+                        };
+                        assert_eq!(request.method, method);
+                    }
+                    if !protocol_failure {
+                        let JsonRpcMessage::Request(cancel) = peer.recv(&cx).await.unwrap() else {
+                            panic!("expected one local cancellation");
+                        };
+                        assert_eq!(cancel.method, "notifications/cancelled");
+                        assert_eq!(cancel.params.unwrap()["requestId"], serde_json::json!(2));
+                    }
+                    client.close(&cx).await.unwrap();
+                    assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                }
+            }
+        });
     }
 
     #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]

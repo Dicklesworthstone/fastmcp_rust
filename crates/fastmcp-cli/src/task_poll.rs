@@ -36,7 +36,7 @@ pub(super) struct WatchClock {
 }
 
 impl WatchClock {
-    fn new(command: TaskCommandBudget) -> Self {
+    pub(super) fn new(command: TaskCommandBudget) -> Self {
         Self {
             command,
             last_tick: Instant::now(),

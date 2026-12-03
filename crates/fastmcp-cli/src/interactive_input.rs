@@ -1,4 +1,4 @@
-//! Caller-owned terminal review for one modern core operation.
+//! Caller-owned terminal review for modern operations and explicit Task updates.
 //!
 //! The SDK owns the continuation ledger, opaque request state, fresh request
 //! identifiers and cumulative limits. This module only displays an admitted
@@ -52,9 +52,6 @@ impl Session {
         parameters: &Value,
         budget: OperationBudget,
     ) -> McpResult<Self> {
-        use rustix::fs::{Mode, OFlags};
-
-        let caller = admit_terminal_effects(cx, budget)?;
         let endpoint = match (
             &connection.server,
             &connection.http_url,
@@ -78,6 +75,13 @@ impl Session {
             "method": method,
             "target": parameters.get("name").or_else(|| parameters.get("uri")),
         });
+        Self::open_for_identity(cx, identity, budget)
+    }
+
+    fn open_for_identity(cx: &Cx, identity: Value, budget: OperationBudget) -> McpResult<Self> {
+        use rustix::fs::{Mode, OFlags};
+
+        let caller = admit_terminal_effects(cx, budget)?;
         // A truncated identity cannot authorize a submission to an ambiguous
         // recipient. Check its complete escaped representation before contact.
         review_json(&identity)?;
@@ -377,6 +381,275 @@ impl Session {
     }
 }
 
+/// Review and submit one current Task input batch on its original connection.
+/// Terminal admission precedes credentials, subprocess creation and sockets.
+#[cfg(feature = "tasks")]
+pub(super) async fn task_update(
+    cx: &Cx,
+    connection: &super::TaskConnection,
+    task_id: fastmcp_protocol::FinalTaskId,
+    budget: super::TaskCommandBudget,
+) -> McpResult<()> {
+    let endpoint = match (
+        &connection.server,
+        &connection.http_url,
+        &connection.websocket_url,
+    ) {
+        (Some(server), None, None) => json!({
+            "transport": "stdio",
+            "executable": server,
+            "arguments": connection.server_arg,
+        }),
+        (None, Some(url), None) => json!({"transport": "http", "url": url}),
+        (None, None, Some(url)) => json!({"transport": "websocket", "url": url}),
+        _ => {
+            return Err(McpError::invalid_params(
+                "interactive Task update requires one endpoint",
+            ));
+        }
+    };
+    let operation_budget = OperationBudget {
+        deadline: budget.deadline,
+    };
+    let identity = json!({
+        "configuredServer": endpoint,
+        "method": "tasks/update",
+        "taskId": task_id.as_str(),
+    });
+    let mut interaction = Session::open_for_identity(cx, identity, operation_budget)?;
+    let output = super::TaskOutput::new(connection, budget);
+    let cancellation = McpRequestCancellation::new();
+    if let Some(url) = connection.websocket_url.as_deref() {
+        #[cfg(feature = "websocket-experimental")]
+        return super::websocket::interactive_task_update(
+            cx,
+            url,
+            connection.bearer_token_file.as_deref(),
+            &output,
+            budget,
+            task_id,
+            &mut interaction,
+            &cancellation,
+        )
+        .await;
+        #[cfg(not(feature = "websocket-experimental"))]
+        {
+            let _ = url;
+            return Err(McpError::invalid_params(
+                "interactive WebSocket Task updates require websocket-experimental",
+            ));
+        }
+    }
+    if let Some(server) = connection.server.as_deref() {
+        if connection.bearer_token_file.is_some() {
+            return Err(McpError::invalid_params(
+                "--bearer-token-file requires HTTPS or WSS",
+            ));
+        }
+        let remaining = operation_budget.remaining(cx)?;
+        let args = connection
+            .server_arg
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let builder =
+            super::client_builder_for_protocol_policy(super::CliProtocolPolicy::ModernOnly)?
+                .owned_process_group(true)
+                .auto_initialize(true)
+                .connection_retry_policy(
+                    1,
+                    Duration::ZERO,
+                    remaining.min(Duration::from_secs(120)),
+                )?
+                .request_timeout_policy(OperationBudget::request_policy(remaining)?);
+        let connect = async {
+            builder
+                .connect_stdio_with_cx(cx, server, &args)
+                .await
+                .map_err(|error| {
+                    super::operation_failure(
+                        error,
+                        "could not establish the interactive Task connection",
+                    )
+                })
+        };
+        let mut client = interaction.wait(cx, &cancellation, connect).await?;
+        let outcome = interaction
+            .task_update_with_stdio(cx, &mut client, &cancellation, &output, budget, task_id)
+            .await;
+        return super::finish_inspect_acquisition_async(outcome, client.close_with_cx(cx)).await;
+    }
+    let plan = super::http_inspect_protocol_plan(
+        connection.http_url.as_deref(),
+        None,
+        None,
+        super::CliProtocolPolicy::ModernOnly,
+    )?;
+    let builder = super::http_client_builder(plan, connection.bearer_token_file.as_deref())?
+        .request_timeout_policy(OperationBudget::request_policy(
+            operation_budget.remaining(cx)?,
+        )?);
+    let connect = async {
+        builder
+            .connect_http_client_with_cx(cx)
+            .await
+            .map_err(task_http_failure)
+    };
+    let mut client = interaction.wait(cx, &cancellation, connect).await?;
+    interaction
+        .task_update_with_http(cx, &mut client, &cancellation, &output, budget, task_id)
+        .await
+}
+
+#[cfg(feature = "tasks")]
+impl Session {
+    async fn task_update_with_stdio(
+        &mut self,
+        cx: &Cx,
+        client: &mut Client,
+        cancellation: &McpRequestCancellation,
+        output: &super::TaskOutput,
+        budget: super::TaskCommandBudget,
+        task_id: fastmcp_protocol::FinalTaskId,
+    ) -> McpResult<()> {
+        let reviewer = Arc::clone(&self.reviewer);
+        let operation = async {
+            client.set_request_timeout_policy(OperationBudget::request_policy(
+                reviewer.budget.remaining(cx)?,
+            )?)?;
+            let task = client
+                .get_task_final_with_cx(cx, cancellation, task_id.clone())
+                .await
+                .map_err(|error| super::operation_failure(error, "interactive Task read failed"))?
+                .task;
+            let mut clock = super::task_poll::WatchClock::new(budget);
+            let inputs = clock
+                .until(cx, &task, reviewer.respond_task(cx, &task_id, &task))
+                .await??;
+            let remaining = clock.remaining(cx, &task)?;
+            client.set_request_timeout_policy(OperationBudget::request_policy(remaining)?)?;
+            let result = asupersync::time::timeout(
+                cx.now(),
+                remaining,
+                client.update_task_final_with_cx(cx, cancellation, &task, inputs),
+            )
+            .await
+            .map_err(|_| task_update_timeout())?
+            .map_err(|error| {
+                super::operation_failure(
+                    error,
+                    "interactive Task update failed; no update was retried",
+                )
+            })?;
+            output.write_event(cx, "update-acknowledged", &result)
+        };
+        self.wait(cx, cancellation, operation).await
+    }
+
+    async fn task_update_with_http(
+        &mut self,
+        cx: &Cx,
+        client: &mut HttpClient,
+        cancellation: &McpRequestCancellation,
+        output: &super::TaskOutput,
+        budget: super::TaskCommandBudget,
+        task_id: fastmcp_protocol::FinalTaskId,
+    ) -> McpResult<()> {
+        let reviewer = Arc::clone(&self.reviewer);
+        let operation = async {
+            let mut handle = client
+                .attach_final_task(cx, task_id.clone())
+                .await
+                .map_err(task_http_failure)?;
+            let mut clock = super::task_poll::WatchClock::new(budget);
+            let inputs = clock
+                .until(
+                    cx,
+                    handle.task(),
+                    reviewer.respond_task(cx, &task_id, handle.task()),
+                )
+                .await??;
+            let remaining = clock.remaining(cx, handle.task())?;
+            let result = asupersync::time::timeout(
+                cx.now(),
+                remaining,
+                handle.resume_input(cx, client, inputs),
+            )
+            .await
+            .map_err(|_| task_update_timeout())?
+            .map_err(task_http_failure)?;
+            output.write_event(cx, "update-acknowledged", &result)
+        };
+        self.wait(cx, cancellation, operation).await
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    pub(super) async fn task_update_with_websocket<IO>(
+        &mut self,
+        cx: &Cx,
+        client: &mut fastmcp_client::WebSocketClient<IO>,
+        cancellation: &McpRequestCancellation,
+        output: &super::TaskOutput,
+        budget: super::TaskCommandBudget,
+        task_id: fastmcp_protocol::FinalTaskId,
+    ) -> McpResult<()>
+    where
+        IO: asupersync::io::AsyncRead + asupersync::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let reviewer = Arc::clone(&self.reviewer);
+        let operation = async {
+            let mut handle = client
+                .attach_final_task(cx, cancellation, task_id.clone())
+                .await
+                .map_err(|error| super::operation_failure(error, "interactive Task read failed"))?;
+            let mut clock = super::task_poll::WatchClock::new(budget);
+            let inputs = clock
+                .until(
+                    cx,
+                    handle.task(),
+                    reviewer.respond_task(cx, &task_id, handle.task()),
+                )
+                .await??;
+            let remaining = clock.remaining(cx, handle.task())?;
+            let result = asupersync::time::timeout(
+                cx.now(),
+                remaining,
+                handle.resume_input_with_websocket(cx, client, cancellation, inputs),
+            )
+            .await
+            .map_err(|_| task_update_timeout())?
+            .map_err(|error| {
+                super::operation_failure(
+                    error,
+                    "interactive Task update failed; no update was retried",
+                )
+            })?;
+            output.write_event(cx, "update-acknowledged", &result)
+        };
+        self.wait(cx, cancellation, operation).await
+    }
+}
+
+#[cfg(feature = "tasks")]
+fn task_http_failure(error: fastmcp_client::HttpClientError) -> McpError {
+    match error {
+        fastmcp_client::HttpClientError::CoreResult(cause) => super::operation_failure(
+            cause,
+            "interactive Task request failed; no update was retried",
+        ),
+        _ => {
+            McpError::internal_error("interactive Task HTTP request failed; no update was retried")
+        }
+    }
+}
+
+#[cfg(feature = "tasks")]
+fn task_update_timeout() -> McpError {
+    McpError::internal_error(
+        "Task input update reached its command or retention deadline; submission may have occurred and was not retried",
+    )
+}
+
 fn target<'a>(parameters: &'a Value, field: &str) -> McpResult<&'a str> {
     parameters
         .get(field)
@@ -407,6 +680,46 @@ fn terminal_unavailable() -> McpError {
 }
 
 impl Reviewer {
+    #[cfg(feature = "tasks")]
+    async fn respond_task(
+        &self,
+        cx: &Cx,
+        expected: &fastmcp_protocol::FinalTaskId,
+        task: &fastmcp_protocol::tasks_extension::Task,
+    ) -> McpResult<fastmcp_protocol::TaskInputResponses> {
+        if &task.base().task_id != expected {
+            return Err(McpError::invalid_request(
+                "Task update returned a different task identity",
+            ));
+        }
+        let fastmcp_protocol::tasks_extension::Task::InputRequired { input_requests, .. } = task
+        else {
+            return Err(McpError::invalid_request(
+                "interactive Task update requires a current input_required snapshot; nothing was submitted",
+            ));
+        };
+        if input_requests.is_empty() {
+            return Err(McpError::invalid_request(
+                "Task has no outstanding input requests",
+            ));
+        }
+        // Reuse complete key/kind and form admission without inventing or
+        // transmitting core continuation state. The original Task remains the
+        // SDK's update authority and is never reconstructed from this UI view.
+        let encoded = serde_json::to_string(input_requests).map_err(|_| invalid_response())?;
+        let fastmcp_protocol::ExactJsonValue::Object(requests) =
+            fastmcp_protocol::parse_exact_json(&encoded).map_err(|_| invalid_response())?
+        else {
+            return Err(invalid_response());
+        };
+        let input =
+            InputRequiredResult::new(Some(requests), None, fastmcp_protocol::ResultMeta::empty())
+                .map_err(|_| invalid_response())?;
+        let responses = self.respond(cx, &input).await?;
+        serde_json::from_value(serde_json::to_value(responses).map_err(|_| invalid_response())?)
+            .map_err(|_| invalid_response())
+    }
+
     async fn respond(&self, cx: &Cx, input: &InputRequiredResult) -> McpResult<MrtrInputResponses> {
         admit_terminal_effects(cx, self.budget)?;
         let Some(requests) = input.input_requests() else {

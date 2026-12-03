@@ -1360,11 +1360,25 @@ enum TaskAction {
             value_parser = clap::value_parser!(u64).range(1..=10_000))]
         max_events: u64,
     },
-    /// Answer the current input requests using a bounded JSON inputResponses file.
+    /// Answer the current input requests from a bounded JSON file or terminal review.
     Update {
         task_id: String,
-        #[arg(long)]
-        input_file: PathBuf,
+        /// Typed inputResponses map. Mutually exclusive with --interactive.
+        #[arg(
+            long,
+            required_unless_present = "interactive_input",
+            conflicts_with = "interactive_input"
+        )]
+        input_file: Option<PathBuf>,
+        /// Review the current Task's complete input batch on the controlling terminal.
+        /// Submit one explicit update on the same connection, without polling or retry.
+        /// Unix only; the original timeout and Task retention also bound review.
+        #[arg(
+            long = "interactive",
+            visible_alias = "interactive-input",
+            conflicts_with = "input_file"
+        )]
+        interactive_input: bool,
     },
     /// Request cancellation; acknowledgement does not prove terminal task state.
     Cancel { task_id: String },
@@ -9750,9 +9764,26 @@ async fn cmd_tasks(cx: &Cx, connection: &TaskConnection, action: &TaskAction) ->
         // Feature admission precedes credential/input reads and socket effects.
         validate_websocket_cli_policy(CliProtocolPolicy::ModernOnly)?;
     }
+    if matches!(
+        action,
+        TaskAction::Update {
+            interactive_input: true,
+            ..
+        }
+    ) {
+        #[cfg(unix)]
+        return Box::pin(interactive_input::task_update(
+            cx, connection, task_id, budget,
+        ))
+        .await;
+        #[cfg(not(unix))]
+        return Err(fastmcp_core::McpError::invalid_params(
+            "interactive Task updates require a Unix controlling terminal; use --input-file on this platform",
+        ));
+    }
     let output = TaskOutput::new(connection, budget);
     let inputs = match action {
-        TaskAction::Update { input_file, .. } => Some(read_task_inputs(input_file)?),
+        TaskAction::Update { input_file: Some(input_file), .. } => Some(read_task_inputs(input_file)?),
         _ => None,
     };
     if let Some(url) = &connection.websocket_url {
@@ -19701,6 +19732,77 @@ IFS= read -r end
                 };
                 assert_eq!(connection.websocket_url.as_deref(), Some("wss://example.test/mcp"));
                 assert_eq!(connection.bearer_token_file.as_deref(), Some(Path::new("token.txt")));
+            }
+        }
+
+        #[cfg(feature = "tasks")]
+        #[test]
+        fn task_update_requires_exactly_one_file_or_terminal_input_source() {
+            for flag in ["--interactive", "--interactive-input"] {
+                let parsed = Cli::try_parse_from([
+                    "fastmcp",
+                    "tasks",
+                    "update",
+                    "task-id",
+                    "--http-url",
+                    "https://example.test/mcp",
+                    flag,
+                ])
+                .unwrap();
+                let Commands::Tasks {
+                    action:
+                        TaskAction::Update {
+                            input_file,
+                            interactive_input,
+                            ..
+                        },
+                    ..
+                } = parsed.command
+                else {
+                    panic!("Task update expected");
+                };
+                assert!(input_file.is_none());
+                assert!(interactive_input);
+            }
+            let parsed = Cli::try_parse_from([
+                "fastmcp",
+                "tasks",
+                "update",
+                "task-id",
+                "--http-url",
+                "https://example.test/mcp",
+                "--input-file",
+                "answers.json",
+            ])
+            .unwrap();
+            let Commands::Tasks {
+                action:
+                    TaskAction::Update {
+                        input_file,
+                        interactive_input,
+                        ..
+                    },
+                ..
+            } = parsed.command
+            else {
+                panic!("Task update expected");
+            };
+            assert_eq!(input_file.as_deref(), Some(Path::new("answers.json")));
+            assert!(!interactive_input);
+            for inputs in [
+                vec![],
+                vec!["--input-file", "answers.json", "--interactive"],
+            ] {
+                let mut arguments = vec![
+                    "fastmcp",
+                    "tasks",
+                    "update",
+                    "task-id",
+                    "--http-url",
+                    "https://example.test/mcp",
+                ];
+                arguments.extend(inputs);
+                assert!(Cli::try_parse_from(arguments).is_err());
             }
         }
 

@@ -47,6 +47,7 @@ class Peer:
         self.calls = []
         self.semantic = None
         self.capabilities = None
+        self.task_get_id = None
 
     def respond(self, request):
         try:
@@ -62,10 +63,15 @@ class Peer:
         if "id" not in request:
             return None
         if request["method"] == "server/discover":
+            capabilities = {"tools": {}, "resources": {}, "prompts": {}}
+            if self.method == "tasks/update":
+                capabilities["extensions"] = {"io.modelcontextprotocol/tasks": {}}
             return {"resultType": "complete", "supportedVersions": ["2026-07-28"],
-                    "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+                    "capabilities": capabilities,
                     "ttlMs": 0, "cacheScope": "private",
                     "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "terminal-review-peer", "version": "1"}}}
+        if self.method == "tasks/update":
+            return self.task_response(request)
         assert request["method"] == self.method, request
         params = request["params"]
         semantic = {key: value for key, value in params.items()
@@ -116,6 +122,62 @@ class Peer:
         else:
             result["messages"] = [{"role": "assistant", "content": {"type": "text", "text": "review completed"}}]
         return result
+
+    def task_response(self, request):
+        from datetime import datetime, timezone
+        params = request["params"]
+        assert params["taskId"] == "task-reviewed", params
+        assert params["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+        assert params["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]["io.modelcontextprotocol/tasks"] == {}
+        assert "requestState" not in params
+        if request["method"] == "tasks/get":
+            assert self.task_get_id is None, "interactive update must read exactly one snapshot"
+            self.task_get_id = request["id"]
+            if self.mode == "task_deadline":
+                time.sleep(1.2)
+            created = datetime.now(timezone.utc).isoformat()
+            result = {"resultType": "complete", "taskId": "task-reviewed",
+                      "status": "input_required", "createdAt": created,
+                      "lastUpdatedAt": created, "ttlMs": None}
+            schema = {"type": "object", "properties": {"label": {"type": "string", "minLength": 2}},
+                      "required": ["label"]}
+            message = "Review this label; inert URL https://untrusted.example/ and bidi \u202e."
+            if self.mode == "oversized":
+                message = "x" * (70 * 1024)
+            if self.mode == "secret_form":
+                schema["description"] = "Enter your private key"
+            result["inputRequests"] = {
+                "form": {"method": "elicitation/create", "params": {"message": message, "requestedSchema": schema}},
+                "roots": {"method": "roots/list"},
+                "sample": {"method": "sampling/createMessage", "params": {
+                    "messages": [{"role": "user", "content": {"type": "text", "text": "Supply a reviewed reply"}}],
+                    "maxTokens": 16}}}
+            if self.mode == "task_url":
+                result["inputRequests"]["url"] = {"method": "elicitation/create", "params": {
+                    "mode": "url", "message": "Open a page", "url": "https://untrusted.example/",
+                    "elicitationId": "url-request"}}
+            if self.mode == "task_wrong_id":
+                result["taskId"] = "different-task"
+            if self.mode in ("task_working", "task_terminal"):
+                del result["inputRequests"]
+                result["status"] = "working" if self.mode == "task_working" else "completed"
+                if self.mode == "task_terminal":
+                    result["result"] = {"content": [{"type": "text", "text": "done"}]}
+            if self.mode == "task_expired":
+                result["createdAt"] = result["lastUpdatedAt"] = "2020-01-01T00:00:00Z"
+                result["ttlMs"] = 1
+            if self.mode == "task_ttl":
+                result["ttlMs"] = 1000
+            return result
+        assert request["method"] == "tasks/update", request
+        assert self.task_get_id is not None and request["id"] != self.task_get_id
+        assert not self.calls, "input update was replayed"
+        assert params["inputResponses"] == answer("decline" if self.mode == "decline" else "accept")
+        assert set(params) == {"_meta", "taskId", "inputResponses"}, params
+        self.calls.append(request)
+        if self.mode == "lost_update":
+            return None
+        return {"resultType": "complete"}
 
 def envelope(request, result):
     return {"jsonrpc": "2.0", "id": request["id"], "result": result}
@@ -309,6 +371,9 @@ def run(binary, directory, transport, method, mode):
         httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         endpoint = ["--http-url", "http://127.0.0.1:" + str(httpd.server_port) + "/mcp"]
+        if mode == "no_terminal_bearer":
+            endpoint = ["--http-url", endpoint[1].replace("http://", "https://", 1),
+                        "--bearer-token-file", str(directory / "unopened-private-credential")]
     elif transport == "websocket":
         websocket = WebSocketPeer(peer)
         endpoint = ["--websocket-url", websocket.endpoint]
@@ -319,12 +384,17 @@ def run(binary, directory, transport, method, mode):
         endpoint = ["--server", sys.executable]
         for argument in [str(pathlib.Path(__file__).resolve()), "peer", mode, method, str(log)]:
             endpoint += ["--server-arg=" + argument]
-    command = {"tools/call": ["call", "review", "--arguments", '{"message":"unchanged"}'],
-               "resources/read": ["read", "test://review"],
-               "prompts/get": ["prompt", "review", "--arguments", '{"name":"Ada"}']}[method]
-    command = [binary] + command + endpoint + ["--protocol-policy", "modern-only", "--interactive-input",
-        "--input-capability", "roots", "--input-capability", "elicitation-form", "--input-capability", "sampling",
-        "--timeout", "2" if mode in ("timeout", "deadline") else "8", "--json"]
+    timeout = "2" if mode in ("timeout", "deadline", "task_deadline", "lost_update") else "8"
+    if method == "tasks/update":
+        command = [binary, "tasks", "update", "task-reviewed", "--interactive"] + endpoint
+        command += ["--timeout", timeout, "--json"]
+    else:
+        command = {"tools/call": ["call", "review", "--arguments", '{"message":"unchanged"}'],
+                   "resources/read": ["read", "test://review"],
+                   "prompts/get": ["prompt", "review", "--arguments", '{"name":"Ada"}']}[method]
+        command = [binary] + command + endpoint + ["--protocol-policy", "modern-only", "--interactive-input",
+            "--input-capability", "roots", "--input-capability", "elicitation-form", "--input-capability", "sampling",
+            "--timeout", timeout, "--json"]
     if mode == "url_capability":
         command += ["--input-capability", "elicitation-url"]
     child = None
@@ -372,10 +442,20 @@ def run(binary, directory, transport, method, mode):
                 prompts += 1
                 if mode == "cancel":
                     os.write(master, b"/cancel\n")
-                elif mode == "signal":
-                    child.send_signal(signal.SIGINT)
-                elif mode == "timeout":
+                elif mode in ("signal", "terminate"):
+                    child.send_signal(signal.SIGINT if mode == "signal" else signal.SIGTERM)
+                elif mode in ("timeout", "task_ttl"):
                     pass
+                elif mode == "task_deadline":
+                    # Snapshot acquisition already spent 1.2s of this same
+                    # command's 2s budget; reviewing cannot restart that clock.
+                    time.sleep(0.9)
+                    if child.poll() is None:
+                        try:
+                            os.write(master, json.dumps(answer()).encode() + b"\n")
+                        except OSError as error:
+                            if error.errno != errno.EIO:
+                                raise
                 elif mode == "deadline":
                     if prompts == 1:
                         time.sleep(1.2)
@@ -403,7 +483,8 @@ def run(binary, directory, transport, method, mode):
                         assert len(requests(log, method)) == 2, "unreviewed partial line became a continuation"
                         os.write(master, b"/cancel\n")
                 elif mode == "correct" and prompts <= 4:
-                    assert len(requests(log, method)) == 1, "invalid draft was submitted"
+                    expected_calls = 0 if method == "tasks/update" else 1
+                    assert len(requests(log, method)) == expected_calls, "invalid draft was submitted"
                     if prompts == 1:
                         draft = b'{"roots":{"roots":[]}}'
                     elif prompts == 2:
@@ -437,9 +518,31 @@ def run(binary, directory, transport, method, mode):
         if websocket is not None and prompts:
             assert b'"transport": "websocket"' in terminal
             assert json.dumps(websocket.endpoint).encode().replace(b"/", b"\\/") in terminal
-        observed = requests(log, method)
+        observed = requests(log, "tasks/get" if method == "tasks/update" else method)
         assert observed, "the selected operation never reached its peer"
-        if mode in ("happy", "correct", "decline", "state_only"):
+        if method == "tasks/update":
+            updates = requests(log, "tasks/update")
+            assert len(observed) == 1, "Task input snapshot was polled or replayed"
+            assert b"reviewed sample" not in stdout + stderr, "Task answers leaked into command output"
+            if mode in ("happy", "correct", "decline"):
+                assert child.returncode == 0, (stdout, stderr, terminal)
+                assert len(updates) == 1
+                output = json.loads(stdout)
+                assert output["event"] == "update-acknowledged" and output["data"]["resultType"] == "complete", output
+                assert prompts == (5 if mode == "correct" else 1)
+            else:
+                assert child.returncode != 0, (stdout, stderr, terminal)
+                assert len(updates) == (1 if mode == "lost_update" else 0)
+                output = json.loads(stdout)
+                assert output["success"] is False
+                if mode in ("cancel", "signal", "terminate"):
+                    assert output["error"]["code"] == -32004, output
+                if mode in ("timeout", "task_deadline", "task_ttl"):
+                    assert elapsed < 4, "Task terminal review extended its original deadline or TTL"
+                if mode in ("oversized", "secret_form", "task_url", "task_wrong_id",
+                            "task_working", "task_terminal", "task_expired"):
+                    assert prompts == 0, "unreviewable Task input was offered for approval"
+        elif mode in ("happy", "correct", "decline", "state_only"):
             assert child.returncode == 0, (stdout, stderr, terminal)
             assert len(observed) == (3 if mode == "state_only" else 2)
             assert json.loads(stdout)["resultType"] == "complete"
@@ -467,7 +570,8 @@ def run(binary, directory, transport, method, mode):
             child.kill()
             child.communicate(timeout=2)
         if transport == "stdio":
-            for pgid in {entry["pgid"] for entry in requests(log, method)}:
+            observed_method = "tasks/get" if method == "tasks/update" else method
+            for pgid in {entry["pgid"] for entry in requests(log, observed_method)}:
                 if pgid > 1 and pgid != os.getpgrp():
                     try:
                         os.killpg(pgid, signal.SIGKILL)
@@ -547,6 +651,79 @@ fn interactive_cli_completes_tools_resources_and_prompts_on_the_original_connect
     for transport in ["stdio", "http"] {
         for method in ["tools/call", "resources/read", "prompts/get"] {
             run(transport, method, "happy");
+        }
+    }
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn interactive_task_updates_review_and_submit_once_on_each_original_connection() {
+    let mut transports = vec!["stdio", "http"];
+    if cfg!(feature = "websocket-experimental") {
+        transports.push("websocket");
+    }
+    for transport in transports {
+        for mode in ["happy", "correct", "decline", "lost_update"] {
+            run(transport, "tasks/update", mode);
+        }
+    }
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn interactive_task_updates_refuse_invalid_phases_identity_and_unreviewable_batches() {
+    let mut transports = vec!["stdio", "http"];
+    if cfg!(feature = "websocket-experimental") {
+        transports.push("websocket");
+    }
+    for transport in transports {
+        for mode in [
+            "task_wrong_id",
+            "task_working",
+            "task_terminal",
+            "task_expired",
+            "oversized",
+            "secret_form",
+            "task_url",
+        ] {
+            run(transport, "tasks/update", mode);
+        }
+    }
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn interactive_task_updates_cancellation_deadlines_and_retention_prevent_submission() {
+    let mut transports = vec!["stdio", "http"];
+    if cfg!(feature = "websocket-experimental") {
+        transports.push("websocket");
+    }
+    for transport in transports {
+        for mode in [
+            "cancel",
+            "signal",
+            "terminate",
+            "timeout",
+            "task_deadline",
+            "task_ttl",
+        ] {
+            run(transport, "tasks/update", mode);
+        }
+    }
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn interactive_task_updates_require_foreground_terminal_before_credentials_or_peer_effects() {
+    for transport in ["stdio", "http"] {
+        for mode in ["no_terminal", "background"] {
+            run(transport, "tasks/update", mode);
+        }
+    }
+    run("http", "tasks/update", "no_terminal_bearer");
+    if cfg!(feature = "websocket-experimental") {
+        for mode in ["no_terminal", "no_terminal_bearer", "background"] {
+            run("websocket", "tasks/update", mode);
         }
     }
 }
