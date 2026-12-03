@@ -6,6 +6,8 @@
 
 /// Purpose-bound local OIDC ID-token and ID-JAG claim verification.
 pub mod enterprise;
+/// Bounded, zero-XXE SAML 2.0 assertion & metadata verification.
+pub mod saml;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
