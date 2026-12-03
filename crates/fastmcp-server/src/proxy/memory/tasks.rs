@@ -298,7 +298,8 @@ impl MemoryTaskListener {
         };
         self.cleanup = Some(Box::pin(async move {
             let cx = turn.cx.clone();
-            turn.retired = turn.client.flush_deferred_controls(&cx).await.is_ok();
+            let retired = turn.client.flush_deferred_controls(&cx).await.is_ok();
+            turn.mark_retired(retired);
         }));
     }
 

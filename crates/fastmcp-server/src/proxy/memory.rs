@@ -177,6 +177,12 @@ struct MemoryTurn {
     retired: bool,
 }
 
+impl MemoryTurn {
+    fn mark_retired(&mut self, retired: bool) {
+        self.retired = retired;
+    }
+}
+
 impl Drop for MemoryTurn {
     fn drop(&mut self) {
         if !self.retired {
