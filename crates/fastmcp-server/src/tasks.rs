@@ -47,6 +47,7 @@
 mod authorization;
 mod control;
 mod creation;
+mod file_store;
 mod recovery;
 mod worker;
 #[cfg(test)]
@@ -60,6 +61,7 @@ pub use control::{
     FinalTaskRetentionAdmission,
 };
 pub use creation::FinalTaskCreationAdmission;
+pub use file_store::{FileFinalTaskStore, FileFinalTaskStoreConfig};
 pub use worker::FinalTaskWorkerAdmission;
 
 #[cfg(test)]
@@ -3377,7 +3379,7 @@ pub struct InMemoryFinalTaskStore {
     operator_generation: Option<u64>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct InMemoryFinalTaskState {
     tasks: BTreeMap<FinalTaskId, FinalTask>,
     task_states: OperatorTaskStates,
@@ -3495,7 +3497,7 @@ impl InMemoryFinalTaskState {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct InMemoryTaskRetentionJournal {
     policy: TaskRetentionPolicy,
     entries: BTreeMap<u64, InMemoryTaskRetentionEntry>,
@@ -3504,6 +3506,7 @@ struct InMemoryTaskRetentionJournal {
     retained_bytes: usize,
 }
 
+#[derive(Clone)]
 struct InMemoryTaskRetentionEntry {
     task_id: FinalTaskId,
     receipt: TaskRetentionReceipt,
@@ -3547,6 +3550,7 @@ struct InMemoryFinalTaskOwnerCharge {
     bytes: usize,
 }
 
+#[derive(Clone)]
 struct InMemoryFinalTaskPayloadAccounting {
     limit: usize,
     max_tasks_per_owner: usize,
@@ -4118,6 +4122,7 @@ impl Drop for InMemoryFinalTaskExecutionPermit {
 /// Both the claim and an elected dispatch have a renewable deadline. Expiry
 /// advances the task generation before another runner can recover the payload,
 /// fencing every late finish or restoration from the former owner.
+#[derive(Clone)]
 struct InMemoryFinalTaskHandoffLease {
     /// Immutable generation that admitted this invocation and its permit.
     generation: u64,

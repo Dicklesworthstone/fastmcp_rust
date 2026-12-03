@@ -6,7 +6,6 @@ license-file.workspace = true
 rust-version.workspace = true
 description = "Asupersync-based MCP framework for Rust"
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 documentation = "https://docs.rs/fastmcp-rust"
 keywords = ["mcp", "json-rpc", "async", "ai", "protocol"]
@@ -201,6 +200,13 @@ path = "tests/extension_authoring.rs"
 # REFUSE when it is named explicitly, so a zero-run can no longer read green.
 required-features = ["extension-authoring"]
 
+[[test]]
+name = "public_task_submission"
+path = "tests/public_task_submission.rs"
+# File-scope `#![cfg(all(unix, feature = "tasks"))]`; declare the required
+# feature so feature-off runs skip it instead of emitting a vacuous 0-passed.
+required-features = ["tasks"]
+
 [[bin]]
 name = "echo_server"
 path = "examples/echo_server.rs"
@@ -281,6 +287,9 @@ path = "examples/bench.rs"
 [[example]]
 name = "calculator_server"
 path = "examples/calculator_server.rs"
+# Uses dual-era `auto::ServerBuilder` so MCP Inspector (2024-11-05) and modern
+# 2026-07-28 clients both connect out of the box (included in default features).
+required-features = ["legacy-2024-11-05"]
 
 [[example]]
 name = "fnd_01_evidence_harness"
@@ -299,10 +308,12 @@ test = false
 [[example]]
 name = "notes_server"
 path = "examples/notes_server.rs"
+required-features = ["legacy-2024-11-05"]
 
 [[example]]
 name = "weather_server"
 path = "examples/weather_server.rs"
+required-features = ["legacy-2024-11-05"]
 
 [lints]
 workspace = true

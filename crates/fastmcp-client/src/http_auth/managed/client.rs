@@ -778,7 +778,7 @@ impl<'a> Call<'a> {
                 review,
             } => {
                 client
-                    .call_tool_with_reviewed_headers_and_cancellation(
+                    .call_tool_with_reviewed_headers_and_cancellation_sync(
                         cx,
                         cancellation,
                         arguments,

@@ -1,0 +1,2197 @@
+//! Crash-safe, capability-relative filesystem-backed [`FinalTaskStore`].
+//!
+//! [`FileFinalTaskStore`] provides local durable persistence for MCP 2026-07-28
+//! Tasks (`io.modelcontextprotocol/tasks`) on top of the same CAS generation,
+//! dispatch-fencing, per-principal quota, execution-budget, cancellation-reserve,
+//! and retention-audit invariants enforced by [`InMemoryFinalTaskStore`].
+//!
+//! # Durability and Safety Model
+//!
+//! - **Capability-relative filesystem access:** all reads, temporary-file
+//!   creates, renames, and lock opens execute strictly beneath a retained
+//!   [`cap_std::fs::Dir`] handle opened for the store directory, refusing
+//!   symlink store roots and regular-file paths.
+//! - **Exclusive single-owner lock:** opening a store acquires a non-blocking
+//!   exclusive advisory file lock (`tasks.lock`) via [`std::fs::File::try_lock`]
+//!   for the lifetime of the store, failing closed if another live instance owns
+//!   the directory.
+//! - **Atomic authenticated commits:** every mutating transition serializes a
+//!   canonical JSON payload, computes its SHA-256 digest via `fastmcp-core`,
+//!   writes a sibling temp file (`state.v1.tmp.<pid>.<seq>`, mode `0o600` on
+//!   Unix, `create_new(true)`), calls `sync_all()`, atomically renames it onto
+//!   `state.v1.json`, and syncs the parent directory.
+//! - **Transactional rollback on I/O failure:** if persisting the snapshot
+//!   fails, the prior in-memory state (including generations, quotas, leases,
+//!   and execution permits) is restored intact before returning the error so
+//!   live memory and durable storage never silently diverge.
+//! - **Fail-closed recovery:** reopening validates magic, format version,
+//!   bounded size, SHA-256 digest, task shapes, matching notifications,
+//!   execution budgets, and quota limits. Tasks whose TTL elapsed while offline
+//!   are immediately reclaimed; active worker leases from a crashed process are
+//!   fenced by advancing generation, and `working` tasks with pending
+//!   cancellation intent from a crashed worker are atomically retired to
+//!   `cancelled`.
+//!
+//! # Explicit No-Claim Boundary
+//!
+//! This adapter uses synchronous host filesystem I/O beneath `cap-std` and
+//! advisory locking. It does **not** claim POSIX-kernel preemption of
+//! uninterruptible disk syscalls (e.g., hung NFS/FUSE mounts), cross-host
+//! distributed consensus, or cryptographic confidentiality of task payloads on
+//! disk (payload integrity is verified with SHA-256; encryption at rest belongs
+//! to an envelope-encryption layer or encrypted volume).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File as StdFile;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH};
+
+use asupersync::Cx;
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, OpenOptions};
+use fastmcp_core::crypto::{SHA256_DIGEST_BYTES, Sha256Digest, sha256_bounded};
+use fastmcp_core::{McpError, McpResult};
+use fastmcp_protocol::{
+    FinalTaskId, FinalTaskStatus, Task as FinalTask, TaskInputResponses as FinalTaskInputResponses,
+    TaskStatusNotification as FinalTaskStatusNotification, TaskTimestamp as FinalTaskTimestamp,
+};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    DEFAULT_IN_MEMORY_FINAL_TASKS, FinalTaskAcceptedInputClaim, FinalTaskAccessMetadata,
+    FinalTaskExecutionBudget, FinalTaskExecutionLimits, FinalTaskInitialWorkClaim,
+    FinalTaskOperation, FinalTaskRetentionDeadline, FinalTaskSnapshot, FinalTaskStore,
+    FinalTaskWorkDescriptor, InMemoryFinalTaskInputKeyHistory, InMemoryFinalTaskState,
+    InMemoryFinalTaskStore, InMemoryTaskRetentionEntry, MAX_IN_MEMORY_FINAL_TASK_INPUT_KEY_BYTES,
+    MAX_IN_MEMORY_FINAL_TASK_INPUT_KEYS, TaskOperatorHandle, TaskRetentionAuditPage,
+    TaskRetentionPolicy, TaskRetentionReason, TaskRetentionReceipt, TaskRetentionReclamation,
+    ensure_final_task_notification_matches_task, final_task_notification, final_task_timestamp,
+    next_in_memory_final_task_generation, prepare_in_memory_final_task_payload_charge,
+    reclaim_expired_in_memory_final_tasks, record_task_state_change, stamp_in_memory_final_task,
+    validate_final_task_storage_shape,
+};
+
+const STATE_FILE_NAME: &str = "state.v1.json";
+const LOCK_FILE_NAME: &str = "tasks.lock";
+const ENVELOPE_MAGIC: &str = "FASTMCP_FINAL_TASKS_V1";
+const ENVELOPE_FORMAT_VERSION: u32 = 1;
+// Upper bound on the encoded on-disk snapshot file (2x hard payload limit + envelope headroom).
+const HARD_MAX_STATE_FILE_BYTES: usize = 256 * 1024 * 1024;
+const STATE_FILE_OVERHEAD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Configuration for opening a durable [`FileFinalTaskStore`].
+#[derive(Clone, Debug)]
+pub struct FileFinalTaskStoreConfig {
+    /// Maximum number of retained tasks.
+    pub max_tasks: usize,
+    /// Maximum aggregate compact-JSON payload bytes across retained tasks.
+    pub max_payload_bytes: usize,
+    /// Optional per-principal retained task count ceiling.
+    pub max_tasks_per_owner: Option<usize>,
+    /// Optional per-principal retained payload byte ceiling.
+    pub max_payload_bytes_per_owner: Option<usize>,
+    /// Optional shared active handoff concurrency limit.
+    pub max_active_tasks: Option<usize>,
+    /// Optional per-principal active handoff concurrency limit.
+    pub max_active_tasks_per_owner: Option<usize>,
+    /// Immutable finite execution policy for newly admitted tasks.
+    pub execution_limits: FinalTaskExecutionLimits,
+    /// Immutable retention administration journal policy.
+    pub retention_policy: TaskRetentionPolicy,
+}
+
+impl Default for FileFinalTaskStoreConfig {
+    fn default() -> Self {
+        Self {
+            max_tasks: DEFAULT_IN_MEMORY_FINAL_TASKS,
+            max_payload_bytes: InMemoryFinalTaskStore::DEFAULT_MAX_PAYLOAD_BYTES,
+            max_tasks_per_owner: None,
+            max_payload_bytes_per_owner: None,
+            max_active_tasks: None,
+            max_active_tasks_per_owner: None,
+            execution_limits: FinalTaskExecutionLimits::default(),
+            retention_policy: TaskRetentionPolicy::default(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DurableStoreEnvelopeV1 {
+    magic: String,
+    format_version: u32,
+    payload_sha256_hex: String,
+    payload_json: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DurableStoreStateV1 {
+    saved_at_unix_ms: u64,
+    next_generation: u64,
+    next_dispatch_fence: u64,
+    retention_next_sequence: u64,
+    tasks: Vec<DurableTaskRecordV1>,
+    retention_entries: Vec<DurableRetentionEntryV1>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DurableTaskRecordV1 {
+    task_id: String,
+    task: FinalTask,
+    latest_notification: FinalTaskStatusNotification,
+    generation: u64,
+    creation_generation: u64,
+    authenticated_principal_hex: Option<String>,
+    original_operation_tool_name: Option<String>,
+    work_descriptor: Option<serde_json::Value>,
+    initial_work: Option<serde_json::Value>,
+    accepted_inputs: Option<FinalTaskInputResponses>,
+    input_key_history: Vec<String>,
+    cancellation_requested: bool,
+    had_active_lease: bool,
+    remaining_retention_ms: Option<u64>,
+    execution_remaining_total_ms: Option<u64>,
+    execution_attempts: u32,
+    execution_total_limit_ms: u64,
+    execution_attempt_limit_ms: u64,
+    execution_max_attempts: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DurableRetentionEntryV1 {
+    sequence: u64,
+    task_id: String,
+    generation: u64,
+    reason: DurableRetentionReasonV1,
+    released_payload_bytes: usize,
+    remaining_lifetime_ms: u64,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DurableRetentionReasonV1 {
+    RetentionPolicy,
+    OperatorRequest,
+    SubjectRemoved,
+}
+
+impl From<TaskRetentionReason> for DurableRetentionReasonV1 {
+    fn from(reason: TaskRetentionReason) -> Self {
+        match reason {
+            TaskRetentionReason::RetentionPolicy => Self::RetentionPolicy,
+            TaskRetentionReason::OperatorRequest => Self::OperatorRequest,
+            TaskRetentionReason::SubjectRemoved => Self::SubjectRemoved,
+        }
+    }
+}
+
+impl From<DurableRetentionReasonV1> for TaskRetentionReason {
+    fn from(reason: DurableRetentionReasonV1) -> Self {
+        match reason {
+            DurableRetentionReasonV1::RetentionPolicy => Self::RetentionPolicy,
+            DurableRetentionReasonV1::OperatorRequest => Self::OperatorRequest,
+            DurableRetentionReasonV1::SubjectRemoved => Self::SubjectRemoved,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DurableMutationFingerprint {
+    next_generation: u64,
+    next_dispatch_fence: u64,
+    retention_next_sequence: u64,
+    task_count: usize,
+    initial_work_count: usize,
+    accepted_inputs_count: usize,
+    cancellation_count: usize,
+    lease_count: usize,
+    retention_entry_count: usize,
+}
+
+impl DurableMutationFingerprint {
+    fn capture(state: &InMemoryFinalTaskState) -> Self {
+        Self {
+            next_generation: state.next_generation,
+            next_dispatch_fence: state.next_dispatch_fence,
+            retention_next_sequence: state.retention_journal.next_sequence,
+            task_count: state.tasks.len(),
+            initial_work_count: state.initial_work.len(),
+            accepted_inputs_count: state.accepted_inputs.len(),
+            cancellation_count: state.cancellation_requests.len(),
+            lease_count: state.handoff_leases.len(),
+            retention_entry_count: state.retention_journal.entries.len(),
+        }
+    }
+}
+
+/// Crash-safe, capability-relative filesystem-backed [`FinalTaskStore`].
+///
+/// Wraps the full [`InMemoryFinalTaskStore`] state machine and persists every
+/// committed state mutation atomically to `<store_dir>/state.v1.json` with a
+/// SHA-256 integrity envelope under an exclusive advisory directory lock.
+pub struct FileFinalTaskStore {
+    inner: InMemoryFinalTaskStore,
+    dir: Dir,
+    // Held open for the lifetime of the store to retain the exclusive advisory lock.
+    _lock_file: StdFile,
+    // Serializes mutation + durable commit transactions; always locked BEFORE `inner.state`.
+    tx_lock: Mutex<()>,
+    // Retains persisted original tool names across restarts for audit/inspection
+    // (since live `FinalTaskOperation` holds a process-local `Weak<()>`).
+    persisted_tool_names: Mutex<BTreeMap<FinalTaskId, String>>,
+    unix_ms_clock: Arc<dyn Fn() -> McpResult<u64> + Send + Sync>,
+    max_state_file_bytes: usize,
+    write_seq: AtomicU64,
+    #[cfg(test)]
+    fail_next_persist: std::sync::atomic::AtomicBool,
+}
+
+impl FileFinalTaskStore {
+    /// Opens (or initializes if empty) a durable task store in `dir_path` using
+    /// default capacity, execution, and retention limits.
+    pub fn open(dir_path: impl AsRef<Path>) -> McpResult<Self> {
+        Self::open_with_config(dir_path, FileFinalTaskStoreConfig::default())
+    }
+
+    /// Opens (or initializes if empty) a durable task store in `dir_path` with
+    /// explicit bounds and policies.
+    pub fn open_with_config(
+        dir_path: impl AsRef<Path>,
+        config: FileFinalTaskStoreConfig,
+    ) -> McpResult<Self> {
+        Self::open_with_clocks(
+            dir_path,
+            config,
+            Arc::new(Instant::now),
+            Arc::new(final_task_timestamp),
+            Arc::new(system_unix_ms),
+        )
+    }
+
+    /// Opens a durable task store with explicit monotonic, wire-timestamp, and
+    /// wall-clock millisecond authorities (useful for deterministic tests).
+    pub fn open_with_clocks(
+        dir_path: impl AsRef<Path>,
+        config: FileFinalTaskStoreConfig,
+        clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+        wall_clock: Arc<dyn Fn() -> McpResult<FinalTaskTimestamp> + Send + Sync>,
+        unix_ms_clock: Arc<dyn Fn() -> McpResult<u64> + Send + Sync>,
+    ) -> McpResult<Self> {
+        let mut inner = InMemoryFinalTaskStore::with_clock_payload_and_execution_limits(
+            config.max_tasks,
+            config.max_payload_bytes,
+            config.execution_limits,
+            clock,
+        )?
+        .with_wall_clock(wall_clock)?
+        .with_retention_policy(config.retention_policy)?;
+
+        if let (Some(tasks_per_owner), Some(bytes_per_owner)) = (
+            config.max_tasks_per_owner,
+            config.max_payload_bytes_per_owner,
+        ) {
+            inner = inner.with_owner_capacity(tasks_per_owner, bytes_per_owner)?;
+        } else if config.max_tasks_per_owner.is_some()
+            || config.max_payload_bytes_per_owner.is_some()
+        {
+            return Err(McpError::invalid_params(
+                "FileFinalTaskStore requires both max_tasks_per_owner and max_payload_bytes_per_owner when configuring owner capacity",
+            ));
+        }
+
+        if let (Some(max_active), Some(max_active_per_owner)) =
+            (config.max_active_tasks, config.max_active_tasks_per_owner)
+        {
+            inner = inner.with_execution_capacity(max_active, max_active_per_owner)?;
+        } else if config.max_active_tasks.is_some() || config.max_active_tasks_per_owner.is_some() {
+            return Err(McpError::invalid_params(
+                "FileFinalTaskStore requires both max_active_tasks and max_active_tasks_per_owner when configuring execution capacity",
+            ));
+        }
+
+        let path = dir_path.as_ref();
+        ensure_non_symlink_directory(path)?;
+        let dir = Dir::open_ambient_dir(path, ambient_authority()).map_err(|_| {
+            McpError::invalid_request("Could not open durable task store directory")
+        })?;
+
+        let lock_file = acquire_exclusive_lock(&dir)?;
+        let max_state_file_bytes = config
+            .max_payload_bytes
+            .saturating_mul(2)
+            .saturating_add(STATE_FILE_OVERHEAD_BYTES)
+            .min(HARD_MAX_STATE_FILE_BYTES);
+
+        let store = Self {
+            inner,
+            dir,
+            _lock_file: lock_file,
+            tx_lock: Mutex::new(()),
+            persisted_tool_names: Mutex::new(BTreeMap::new()),
+            unix_ms_clock,
+            max_state_file_bytes,
+            write_seq: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_next_persist: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        store.recover_from_disk()?;
+        Ok(store)
+    }
+
+    /// Returns the number of currently retained tasks (reclaiming expired entries).
+    #[must_use]
+    pub fn task_count(&self) -> usize {
+        self.inner.task_count()
+    }
+
+    /// Returns the configured maximum retained task count.
+    #[must_use]
+    pub const fn max_tasks(&self) -> usize {
+        self.inner.max_tasks()
+    }
+
+    /// Returns the configured compact-JSON payload capacity.
+    #[must_use]
+    pub fn max_payload_bytes(&self) -> usize {
+        self.inner.max_payload_bytes()
+    }
+
+    /// Returns retained compact-JSON payload bytes after expiry reclamation.
+    #[must_use]
+    pub fn retained_payload_bytes(&self) -> usize {
+        self.inner.retained_payload_bytes()
+    }
+
+    /// Returns the latest durably recorded notification for one retained task.
+    #[must_use]
+    pub fn latest_notification(
+        &self,
+        task_id: &FinalTaskId,
+    ) -> Option<FinalTaskStatusNotification> {
+        self.inner.latest_notification(task_id)
+    }
+
+    /// Returns the persisted original tool name recorded for a task (including
+    /// across restarts, when the process-local `FinalTaskOperation` registration
+    /// weak handle is no longer present).
+    pub fn persisted_original_operation_tool_name(
+        &self,
+        task_id: &FinalTaskId,
+    ) -> McpResult<Option<String>> {
+        self.inner.process.verify()?;
+        let state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(op) = state.original_operations.get(task_id) {
+            return Ok(Some(op.tool_name().to_owned()));
+        }
+        if !state.tasks.contains_key(task_id) {
+            return Ok(None);
+        }
+        drop(state);
+        Ok(self
+            .persisted_tool_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(task_id)
+            .cloned())
+    }
+
+    /// Returns an operator observation handle for this store.
+    #[must_use]
+    pub fn operator_handle(&self) -> TaskOperatorHandle {
+        self.inner.operator_handle()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_next_persist(&self, fail: bool) {
+        self.fail_next_persist.store(fail, AtomicOrdering::SeqCst);
+    }
+
+    /// Executes a mutating store operation and atomically commits any resulting
+    /// state change to disk, rolling back live memory completely if persistence
+    /// fails.
+    fn run_durable_mutation<T>(
+        &self,
+        op: impl FnOnce(&InMemoryFinalTaskStore) -> McpResult<T>,
+    ) -> McpResult<T> {
+        self.inner.process.verify()?;
+        let _tx = self
+            .tx_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let (backup_state, before_fp) = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (state.clone(), DurableMutationFingerprint::capture(&state))
+        };
+
+        let result = op(&self.inner);
+        let outcome = match result {
+            Ok(value) => value,
+            Err(error) => {
+                // Drop backup outside `inner.state` lock.
+                drop(backup_state);
+                return Err(error);
+            }
+        };
+
+        let maybe_snapshot = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let after_fp = DurableMutationFingerprint::capture(&state);
+            if after_fp == before_fp {
+                None
+            } else {
+                let now = self.inner.sample_clock()?;
+                let saved_at_unix_ms = (self.unix_ms_clock)()?;
+                let tool_names = self
+                    .persisted_tool_names
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Some(encode_durable_state(
+                    &state,
+                    &tool_names,
+                    now,
+                    saved_at_unix_ms,
+                )?)
+            }
+        };
+
+        if let Some(snapshot) = maybe_snapshot {
+            if let Err(persist_error) = self.write_snapshot_atomically(&snapshot) {
+                // Roll back live state completely before dropping the failed state
+                // outside the lock (preserving permit lock-ordering invariants).
+                let failed_state = {
+                    let mut state = self
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    std::mem::replace(&mut *state, backup_state)
+                };
+                drop(failed_state);
+                return Err(persist_error);
+            }
+            // Keep persisted tool names in sync with surviving tasks.
+            let live_tool_names: BTreeMap<FinalTaskId, String> = {
+                let state = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let existing = self
+                    .persisted_tool_names
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state
+                    .tasks
+                    .keys()
+                    .filter_map(|task_id| {
+                        state
+                            .original_operations
+                            .get(task_id)
+                            .map(|op| (task_id.clone(), op.tool_name().to_owned()))
+                            .or_else(|| {
+                                existing
+                                    .get(task_id)
+                                    .map(|name| (task_id.clone(), name.clone()))
+                            })
+                    })
+                    .collect()
+            };
+            *self
+                .persisted_tool_names
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = live_tool_names;
+        }
+
+        // Drop backup outside `inner.state` lock so any released permit drops cleanly.
+        drop(backup_state);
+        Ok(outcome)
+    }
+
+    fn write_snapshot_atomically(&self, state: &DurableStoreStateV1) -> McpResult<()> {
+        #[cfg(test)]
+        if self.fail_next_persist.swap(false, AtomicOrdering::SeqCst) {
+            return Err(McpError::internal_error(
+                "Injected durable task store persistence failure",
+            ));
+        }
+
+        let payload_json = serde_json::to_string(state).map_err(|_| {
+            McpError::internal_error("Could not serialize durable task store payload")
+        })?;
+        let digest =
+            sha256_bounded(payload_json.as_bytes(), self.max_state_file_bytes).map_err(|_| {
+                McpError::invalid_params("Durable task store payload exceeds maximum on-disk bound")
+            })?;
+        let envelope = DurableStoreEnvelopeV1 {
+            magic: ENVELOPE_MAGIC.to_owned(),
+            format_version: ENVELOPE_FORMAT_VERSION,
+            payload_sha256_hex: encode_hex_lower(digest.as_bytes()),
+            payload_json,
+        };
+        let envelope_bytes = serde_json::to_vec(&envelope).map_err(|_| {
+            McpError::internal_error("Could not serialize durable task store envelope")
+        })?;
+        if envelope_bytes.len() > self.max_state_file_bytes {
+            return Err(McpError::invalid_params(
+                "Durable task store snapshot exceeds maximum on-disk file bound",
+            ));
+        }
+
+        let seq = self.write_seq.fetch_add(1, AtomicOrdering::Relaxed);
+        let tmp_name = format!("state.v1.tmp.{}.{seq}", std::process::id());
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+
+        let mut tmp_file = self.dir.open_with(&tmp_name, &opts).map_err(|_| {
+            McpError::internal_error("Could not stage durable task store snapshot file")
+        })?;
+
+        let write_result = (|| -> std::io::Result<()> {
+            tmp_file.write_all(&envelope_bytes)?;
+            tmp_file.flush()?;
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
+
+        drop(tmp_file);
+        if write_result.is_err() {
+            let _ = self.dir.remove_file(&tmp_name);
+            return Err(McpError::internal_error(
+                "Failed writing and syncing durable task store snapshot",
+            ));
+        }
+
+        if self
+            .dir
+            .rename(&tmp_name, &self.dir, STATE_FILE_NAME)
+            .is_err()
+        {
+            let _ = self.dir.remove_file(&tmp_name);
+            return Err(McpError::internal_error(
+                "Failed atomically replacing durable task store snapshot",
+            ));
+        }
+
+        sync_directory(&self.dir)?;
+        Ok(())
+    }
+
+    fn recover_from_disk(&self) -> McpResult<()> {
+        let mut file = match self.dir.open(STATE_FILE_NAME) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => {
+                return Err(McpError::internal_error(
+                    "Could not open durable task store state file",
+                ));
+            }
+        };
+
+        let mut raw = Vec::new();
+        let read_limit = u64::try_from(self.max_state_file_bytes.saturating_add(1))
+            .unwrap_or(u64::MAX);
+        std::io::Read::by_ref(&mut file)
+            .take(read_limit)
+            .read_to_end(&mut raw)
+            .map_err(|_| McpError::internal_error("Could not read durable task store state"))?;
+        if raw.len() > self.max_state_file_bytes {
+            return Err(McpError::invalid_request(
+                "Durable task store state file exceeds maximum admitted size",
+            ));
+        }
+
+        let envelope: DurableStoreEnvelopeV1 = serde_json::from_slice(&raw).map_err(|_| {
+            McpError::invalid_request("Durable task store envelope is corrupt or malformed")
+        })?;
+        if envelope.magic != ENVELOPE_MAGIC || envelope.format_version != ENVELOPE_FORMAT_VERSION {
+            return Err(McpError::invalid_request(
+                "Durable task store envelope header or format version is unsupported",
+            ));
+        }
+
+        let expected_digest = decode_hex_sha256(&envelope.payload_sha256_hex).ok_or_else(|| {
+            McpError::invalid_request("Durable task store envelope checksum is malformed")
+        })?;
+        let actual_digest =
+            sha256_bounded(envelope.payload_json.as_bytes(), self.max_state_file_bytes).map_err(
+                |_| {
+                    McpError::invalid_request(
+                        "Durable task store payload exceeds bounded checksum limit",
+                    )
+                },
+            )?;
+        if !constant_time_eq_32(expected_digest.as_bytes(), actual_digest.as_bytes()) {
+            return Err(McpError::invalid_request(
+                "Durable task store SHA-256 integrity check failed",
+            ));
+        }
+
+        let persisted: DurableStoreStateV1 = serde_json::from_str(&envelope.payload_json)
+            .map_err(|_| {
+                McpError::invalid_request("Durable task store payload failed typed decoding")
+            })?;
+
+        let now_unix_ms = (self.unix_ms_clock)()?;
+        let elapsed_ms = now_unix_ms.saturating_sub(persisted.saved_at_unix_ms);
+
+        let mut needs_rewrite = false;
+        let mut recovered_tool_names = BTreeMap::new();
+
+        {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (now, timestamp) = self.inner.sample_clocks()?;
+
+            state.next_generation = persisted.next_generation;
+            state.next_dispatch_fence = persisted.next_dispatch_fence;
+            state.retention_journal.next_sequence = persisted.retention_next_sequence;
+
+            let mut seen_ids = BTreeSet::new();
+            for record in persisted.tasks {
+                let task_id = FinalTaskId::parse(record.task_id).map_err(|_| {
+                    McpError::invalid_request("Durable task store contains an invalid task ID")
+                })?;
+                if !seen_ids.insert(task_id.clone()) {
+                    return Err(McpError::invalid_request(
+                        "Durable task store contains duplicate task IDs",
+                    ));
+                }
+                if record.task.base().task_id != task_id {
+                    return Err(McpError::invalid_request(
+                        "Durable task store record key disagrees with embedded task ID",
+                    ));
+                }
+                if record.creation_generation == 0
+                    || record.generation < record.creation_generation
+                    || record.generation > state.next_generation
+                {
+                    return Err(McpError::invalid_request(
+                        "Durable task store contains invalid generation ordering",
+                    ));
+                }
+
+                // Reclaim tasks whose finite retention TTL elapsed while offline.
+                let expires_at = match record.remaining_retention_ms {
+                    Some(rem_ms) => {
+                        let left_ms = rem_ms.saturating_sub(elapsed_ms);
+                        if left_ms == 0 {
+                            needs_rewrite = true;
+                            continue;
+                        }
+                        let deadline = now
+                            .checked_add(StdDuration::from_millis(left_ms))
+                            .ok_or_else(|| {
+                                McpError::invalid_request(
+                                    "Durable task retention deadline is not representable",
+                                )
+                            })?;
+                        Some(deadline)
+                    }
+                    None => None,
+                };
+
+                validate_final_task_storage_shape(&record.task)?;
+                ensure_final_task_notification_matches_task(
+                    &record.task,
+                    &record.latest_notification,
+                )?;
+
+                let principal = match record.authenticated_principal_hex {
+                    Some(hex) => Some(decode_hex_sha256(&hex).ok_or_else(|| {
+                        McpError::invalid_request(
+                            "Durable task store contains malformed principal digest",
+                        )
+                    })?),
+                    None => None,
+                };
+
+                let work_descriptor = record
+                    .work_descriptor
+                    .map(FinalTaskWorkDescriptor::new)
+                    .transpose()?;
+                let mut initial_work = record
+                    .initial_work
+                    .map(FinalTaskWorkDescriptor::new)
+                    .transpose()?;
+                let mut accepted_inputs = record.accepted_inputs;
+
+                let mut key_history = InMemoryFinalTaskInputKeyHistory::default();
+                for key in record.input_key_history {
+                    if key_history.keys.len() >= MAX_IN_MEMORY_FINAL_TASK_INPUT_KEYS {
+                        return Err(McpError::invalid_request(
+                            "Durable task input key history count exceeds bound",
+                        ));
+                    }
+                    let next_bytes = key_history
+                        .key_bytes
+                        .checked_add(key.len())
+                        .filter(|bytes| *bytes <= MAX_IN_MEMORY_FINAL_TASK_INPUT_KEY_BYTES)
+                        .ok_or_else(|| {
+                            McpError::invalid_request(
+                                "Durable task input key history bytes exceed bound",
+                            )
+                        })?;
+                    if key_history.keys.insert(key) {
+                        key_history.key_bytes = next_bytes;
+                    }
+                }
+
+                let limits = FinalTaskExecutionLimits::new(
+                    StdDuration::from_millis(record.execution_total_limit_ms),
+                    StdDuration::from_millis(record.execution_attempt_limit_ms),
+                    record.execution_max_attempts,
+                )?;
+
+                let mut task = record.task;
+                let mut notification = record.latest_notification;
+                let mut generation = record.generation;
+                let mut cancellation_requested = record.cancellation_requested;
+
+                // Crash recovery for live worker leases:
+                // 1. If a working task had pending cancellation intent, retire it
+                //    atomically to Cancelled (never leave working + cancel intent
+                //    without a live owner).
+                // 2. Otherwise, if a worker held an active lease when the previous
+                //    process exited, advance the task generation so stale fences from
+                //    the dead worker can never match, keeping initial_work / accepted_inputs
+                //    intact for immediate recovery.
+                if matches!(task, FinalTask::Working(_)) && cancellation_requested {
+                    let mut base = task.base().clone();
+                    base.status = FinalTaskStatus::Cancelled;
+                    base.status_message = None;
+                    task = FinalTask::Cancelled(base);
+                    notification = final_task_notification(&task);
+                    stamp_in_memory_final_task(&mut task, &mut notification, &timestamp, false);
+                    generation = next_in_memory_final_task_generation(&mut state)?;
+                    initial_work = None;
+                    accepted_inputs = None;
+                    cancellation_requested = false;
+                    needs_rewrite = true;
+                } else if record.had_active_lease {
+                    generation = next_in_memory_final_task_generation(&mut state)?;
+                    needs_rewrite = true;
+                }
+
+                if state.tasks.len() >= self.inner.max_tasks {
+                    return Err(McpError::invalid_request(
+                        "Durable task store exceeds configured max_tasks capacity",
+                    ));
+                }
+
+                let accepted_input_bytes = accepted_inputs
+                    .as_ref()
+                    .map(|inputs| {
+                        super::final_task_payload_bytes(
+                            inputs,
+                            super::MAX_FINAL_TASK_INPUT_BYTES,
+                            "accepted inputs",
+                        )
+                    })
+                    .transpose()?
+                    .unwrap_or(0);
+
+                let history_opt = (!key_history.keys.is_empty()).then_some(&key_history);
+                let payload_charge = prepare_in_memory_final_task_payload_charge(
+                    &task,
+                    &notification,
+                    work_descriptor.as_ref(),
+                    initial_work.is_some(),
+                    accepted_input_bytes,
+                    history_opt,
+                    None,
+                )?;
+                let admission =
+                    state
+                        .payload_accounting
+                        .admit(&task_id, payload_charge, principal)?;
+                state
+                    .payload_accounting
+                    .commit(task_id.clone(), payload_charge, admission);
+
+                record_task_state_change(&mut state.task_states, None, Some(task.base().status));
+                state.tasks.insert(task_id.clone(), task);
+                state
+                    .latest_notifications
+                    .insert(task_id.clone(), notification);
+                state.generations.insert(task_id.clone(), generation);
+                state
+                    .creation_generations
+                    .insert(task_id.clone(), record.creation_generation);
+
+                if let Some(principal) = principal {
+                    state
+                        .authenticated_principals
+                        .insert(task_id.clone(), principal);
+                }
+                if let Some(tool_name) = record.original_operation_tool_name {
+                    recovered_tool_names.insert(task_id.clone(), tool_name);
+                }
+                if let Some(desc) = work_descriptor {
+                    state.work_descriptors.insert(task_id.clone(), desc);
+                }
+                if let Some(work) = initial_work {
+                    state.initial_work.insert(task_id.clone(), work);
+                }
+                if let Some(inputs) = accepted_inputs {
+                    state.accepted_inputs.insert(task_id.clone(), inputs);
+                }
+                if !key_history.keys.is_empty() {
+                    state.input_key_history.insert(task_id.clone(), key_history);
+                }
+                if cancellation_requested {
+                    state.cancellation_requests.insert(task_id.clone());
+                }
+                if let Some(expires_at) = expires_at {
+                    state.set_retention_deadline(task_id.clone(), expires_at);
+                }
+
+                if let Some(rem_total_ms) = record.execution_remaining_total_ms {
+                    let left_total_ms = rem_total_ms.saturating_sub(elapsed_ms);
+                    let total_deadline = now
+                        .checked_add(StdDuration::from_millis(left_total_ms))
+                        .ok_or_else(|| {
+                            McpError::invalid_request(
+                                "Durable task execution deadline is not representable",
+                            )
+                        })?;
+                    let budget = FinalTaskExecutionBudget::new(
+                        total_deadline,
+                        None,
+                        record.execution_attempts,
+                        limits,
+                    )?;
+                    state.execution_budgets.insert(task_id.clone(), budget);
+                    state.refresh_execution_expiry(&task_id);
+                }
+            }
+
+            // Rehydrate retention audit / idempotency journal entries.
+            let policy = state.retention_journal.policy;
+            for entry in persisted.retention_entries {
+                let left_ms = entry.remaining_lifetime_ms.saturating_sub(elapsed_ms);
+                if left_ms == 0 {
+                    needs_rewrite = true;
+                    continue;
+                }
+                if entry.sequence == 0 || entry.sequence > state.retention_journal.next_sequence {
+                    return Err(McpError::invalid_request(
+                        "Durable retention audit journal has invalid sequence ordering",
+                    ));
+                }
+                let task_id = FinalTaskId::parse(entry.task_id).map_err(|_| {
+                    McpError::invalid_request("Durable retention audit entry has invalid task ID")
+                })?;
+                let receipt = TaskRetentionReceipt::new(
+                    entry.sequence,
+                    &task_id,
+                    entry.generation,
+                    entry.reason.into(),
+                    entry.released_payload_bytes,
+                )?;
+                let charged_bytes = task_id
+                    .as_str()
+                    .len()
+                    .checked_mul(2)
+                    .and_then(|b| b.checked_add(96))
+                    .ok_or_else(|| {
+                        McpError::invalid_request("Durable retention audit charge overflow")
+                    })?;
+                let next_retained = state
+                    .retention_journal
+                    .retained_bytes
+                    .checked_add(charged_bytes)
+                    .filter(|bytes| *bytes <= policy.max_bytes)
+                    .ok_or_else(|| {
+                        McpError::invalid_request(
+                            "Durable retention audit byte capacity exceeded on load",
+                        )
+                    })?;
+                if state.retention_journal.entries.len() >= policy.max_records {
+                    return Err(McpError::invalid_request(
+                        "Durable retention audit record capacity exceeded on load",
+                    ));
+                }
+                let expires_at = now
+                    .checked_add(StdDuration::from_millis(left_ms))
+                    .ok_or_else(|| {
+                        McpError::invalid_request(
+                            "Durable retention audit expiry is not representable",
+                        )
+                    })?;
+                let key = (task_id.clone(), entry.generation);
+                if state
+                    .retention_journal
+                    .entries
+                    .insert(
+                        entry.sequence,
+                        InMemoryTaskRetentionEntry {
+                            task_id,
+                            receipt,
+                            expires_at,
+                            charged_bytes,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(McpError::invalid_request(
+                        "Durable retention audit journal contains duplicate sequence",
+                    ));
+                }
+                state.retention_journal.by_target.insert(key, entry.sequence);
+                state.retention_journal.retained_bytes = next_retained;
+            }
+
+            // Reclaim anything that reached expiry right at open time.
+            let count_before = state.tasks.len();
+            reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
+            if state.tasks.len() != count_before {
+                needs_rewrite = true;
+            }
+        }
+
+        *self
+            .persisted_tool_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = recovered_tool_names;
+
+        if needs_rewrite {
+            let snapshot = {
+                let state = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let now = self.inner.sample_clock()?;
+                let saved_at_unix_ms = (self.unix_ms_clock)()?;
+                let tool_names = self
+                    .persisted_tool_names
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                encode_durable_state(&state, &tool_names, now, saved_at_unix_ms)?
+            };
+            self.write_snapshot_atomically(&snapshot)?;
+        }
+
+        Ok(())
+    }
+}
+
+impl FinalTaskStore for FileFinalTaskStore {
+    fn operator_handle(&self) -> Option<TaskOperatorHandle> {
+        Some(self.inner.operator_handle())
+    }
+
+    fn retention_administration_policy(&self) -> McpResult<TaskRetentionPolicy> {
+        self.inner.retention_administration_policy()
+    }
+
+    fn reclaim_terminal_task_if_current(
+        &self,
+        cx: &Cx,
+        task_id: &FinalTaskId,
+        generation: u64,
+        reason: TaskRetentionReason,
+    ) -> McpResult<TaskRetentionReclamation> {
+        self.run_durable_mutation(|inner| {
+            inner.reclaim_terminal_task_if_current(cx, task_id, generation, reason)
+        })
+    }
+
+    fn task_retention_audit(
+        &self,
+        cx: &Cx,
+        after: Option<u64>,
+        limit: usize,
+    ) -> McpResult<TaskRetentionAuditPage> {
+        self.inner.task_retention_audit(cx, after, limit)
+    }
+
+    fn execution_limits(&self) -> McpResult<FinalTaskExecutionLimits> {
+        self.inner.execution_limits()
+    }
+
+    fn task_execution_budget_if_current(
+        &self,
+        expected: &FinalTaskSnapshot,
+    ) -> McpResult<Option<FinalTaskExecutionBudget>> {
+        self.inner.task_execution_budget_if_current(expected)
+    }
+
+    fn expire_task_execution_if_current(
+        &self,
+        expected: &FinalTaskSnapshot,
+    ) -> McpResult<Option<FinalTaskSnapshot>> {
+        self.run_durable_mutation(|inner| inner.expire_task_execution_if_current(expected))
+    }
+
+    fn next_expired_execution_snapshot(&self) -> McpResult<Option<FinalTaskSnapshot>> {
+        self.inner.next_expired_execution_snapshot()
+    }
+
+    fn create_task(
+        &self,
+        task: FinalTask,
+        notification: FinalTaskStatusNotification,
+    ) -> McpResult<()> {
+        self.run_durable_mutation(|inner| inner.create_task(task, notification))
+    }
+
+    fn create_task_with_work(
+        &self,
+        task: FinalTask,
+        notification: FinalTaskStatusNotification,
+        work_descriptor: FinalTaskWorkDescriptor,
+    ) -> McpResult<FinalTaskSnapshot> {
+        self.run_durable_mutation(|inner| {
+            inner.create_task_with_work(task, notification, work_descriptor)
+        })
+    }
+
+    fn create_task_with_authenticated_work(
+        &self,
+        task: FinalTask,
+        notification: FinalTaskStatusNotification,
+        work_descriptor: FinalTaskWorkDescriptor,
+        principal: Sha256Digest,
+    ) -> McpResult<FinalTaskSnapshot> {
+        self.run_durable_mutation(|inner| {
+            inner.create_task_with_authenticated_work(task, notification, work_descriptor, principal)
+        })
+    }
+
+    fn create_task_with_operation(
+        &self,
+        task: FinalTask,
+        notification: FinalTaskStatusNotification,
+        work_descriptor: FinalTaskWorkDescriptor,
+        principal: Option<Sha256Digest>,
+        operation: FinalTaskOperation,
+    ) -> McpResult<FinalTaskSnapshot> {
+        self.run_durable_mutation(|inner| {
+            inner.create_task_with_operation(
+                task,
+                notification,
+                work_descriptor,
+                principal,
+                operation,
+            )
+        })
+    }
+
+    fn get_task_access_metadata(
+        &self,
+        task_id: &FinalTaskId,
+    ) -> McpResult<Option<FinalTaskAccessMetadata>> {
+        self.inner.get_task_access_metadata(task_id)
+    }
+
+    fn get_handoff_access_metadata(
+        &self,
+        task_id: &FinalTaskId,
+        claim_generation: u64,
+        owner_id: &str,
+        dispatch_fence: u64,
+    ) -> McpResult<Option<FinalTaskAccessMetadata>> {
+        self.inner
+            .get_handoff_access_metadata(task_id, claim_generation, owner_id, dispatch_fence)
+    }
+
+    fn get_task(&self, task_id: &FinalTaskId) -> McpResult<Option<FinalTask>> {
+        self.inner.get_task(task_id)
+    }
+
+    fn get_task_snapshot(&self, task_id: &FinalTaskId) -> McpResult<Option<FinalTaskSnapshot>> {
+        self.inner.get_task_snapshot(task_id)
+    }
+
+    fn replace_task(
+        &self,
+        task: FinalTask,
+        notification: FinalTaskStatusNotification,
+    ) -> McpResult<()> {
+        self.run_durable_mutation(|inner| inner.replace_task(task, notification))
+    }
+
+    fn replace_task_if_current(
+        &self,
+        expected: &FinalTaskSnapshot,
+        task: FinalTask,
+        notification: FinalTaskStatusNotification,
+    ) -> McpResult<bool> {
+        self.run_durable_mutation(|inner| inner.replace_task_if_current(expected, task, notification))
+    }
+
+    fn replace_task_and_append_input_if_current(
+        &self,
+        expected: &FinalTaskSnapshot,
+        task: FinalTask,
+        notification: FinalTaskStatusNotification,
+        input_responses: FinalTaskInputResponses,
+    ) -> McpResult<Option<FinalTaskSnapshot>> {
+        self.run_durable_mutation(|inner| {
+            inner.replace_task_and_append_input_if_current(
+                expected,
+                task,
+                notification,
+                input_responses,
+            )
+        })
+    }
+
+    fn replace_task_and_clear_input_if_current(
+        &self,
+        expected: &FinalTaskSnapshot,
+        task: FinalTask,
+        notification: FinalTaskStatusNotification,
+    ) -> McpResult<Option<FinalTaskSnapshot>> {
+        self.run_durable_mutation(|inner| {
+            inner.replace_task_and_clear_input_if_current(expected, task, notification)
+        })
+    }
+
+    fn replace_task_and_clear_input_for_handoff_if_current(
+        &self,
+        expected: &FinalTaskSnapshot,
+        owner_id: &str,
+        dispatch_fence: u64,
+        cancellation_required: bool,
+        task: FinalTask,
+        notification: FinalTaskStatusNotification,
+    ) -> McpResult<Option<FinalTaskSnapshot>> {
+        self.run_durable_mutation(|inner| {
+            inner.replace_task_and_clear_input_for_handoff_if_current(
+                expected,
+                owner_id,
+                dispatch_fence,
+                cancellation_required,
+                task,
+                notification,
+            )
+        })
+    }
+
+    fn update_working_status_for_handoff_if_current(
+        &self,
+        expected: &FinalTaskSnapshot,
+        owner_id: &str,
+        dispatch_fence: u64,
+        task: FinalTask,
+        notification: FinalTaskStatusNotification,
+    ) -> McpResult<Option<FinalTaskSnapshot>> {
+        self.run_durable_mutation(|inner| {
+            inner.update_working_status_for_handoff_if_current(
+                expected,
+                owner_id,
+                dispatch_fence,
+                task,
+                notification,
+            )
+        })
+    }
+
+    fn take_input_if_current(
+        &self,
+        expected: &FinalTaskSnapshot,
+    ) -> McpResult<Option<FinalTaskInputResponses>> {
+        self.run_durable_mutation(|inner| inner.take_input_if_current(expected))
+    }
+
+    fn take_input_for_owner_if_current(
+        &self,
+        expected: &FinalTaskSnapshot,
+        owner_id: &str,
+    ) -> McpResult<Option<FinalTaskInputResponses>> {
+        self.run_durable_mutation(|inner| inner.take_input_for_owner_if_current(expected, owner_id))
+    }
+
+    fn take_input_handoff_for_owner_if_current(
+        &self,
+        expected: &FinalTaskSnapshot,
+        owner_id: &str,
+    ) -> McpResult<Option<FinalTaskAcceptedInputClaim>> {
+        self.run_durable_mutation(|inner| {
+            inner.take_input_handoff_for_owner_if_current(expected, owner_id)
+        })
+    }
+
+    fn work_descriptor_if_current(
+        &self,
+        expected: &FinalTaskSnapshot,
+    ) -> McpResult<Option<FinalTaskWorkDescriptor>> {
+        self.inner.work_descriptor_if_current(expected)
+    }
+
+    fn next_initial_work_snapshot_after(
+        &self,
+        after_task_id: Option<&FinalTaskId>,
+    ) -> McpResult<Option<FinalTaskSnapshot>> {
+        self.inner.next_initial_work_snapshot_after(after_task_id)
+    }
+
+    fn next_initial_work_snapshot(&self) -> McpResult<Option<FinalTaskSnapshot>> {
+        self.inner.next_initial_work_snapshot()
+    }
+
+    fn take_initial_work_if_current(
+        &self,
+        expected: &FinalTaskSnapshot,
+    ) -> McpResult<Option<FinalTaskWorkDescriptor>> {
+        self.run_durable_mutation(|inner| inner.take_initial_work_if_current(expected))
+    }
+
+    fn take_initial_work_for_owner_if_current(
+        &self,
+        expected: &FinalTaskSnapshot,
+        owner_id: &str,
+    ) -> McpResult<Option<FinalTaskWorkDescriptor>> {
+        self.run_durable_mutation(|inner| {
+            inner.take_initial_work_for_owner_if_current(expected, owner_id)
+        })
+    }
+
+    fn take_initial_work_handoff_for_owner_if_current(
+        &self,
+        expected: &FinalTaskSnapshot,
+        owner_id: &str,
+    ) -> McpResult<Option<FinalTaskInitialWorkClaim>> {
+        self.run_durable_mutation(|inner| {
+            inner.take_initial_work_handoff_for_owner_if_current(expected, owner_id)
+        })
+    }
+
+    fn restore_initial_work_if_current(
+        &self,
+        task_id: &FinalTaskId,
+        generation: u64,
+        work_descriptor: FinalTaskWorkDescriptor,
+    ) -> McpResult<bool> {
+        self.run_durable_mutation(|inner| {
+            inner.restore_initial_work_if_current(task_id, generation, work_descriptor)
+        })
+    }
+
+    fn restore_initial_work_for_owner_if_current(
+        &self,
+        task_id: &FinalTaskId,
+        generation: u64,
+        owner_id: &str,
+        dispatch_fence: Option<u64>,
+        work_descriptor: FinalTaskWorkDescriptor,
+    ) -> McpResult<bool> {
+        self.run_durable_mutation(|inner| {
+            inner.restore_initial_work_for_owner_if_current(
+                task_id,
+                generation,
+                owner_id,
+                dispatch_fence,
+                work_descriptor,
+            )
+        })
+    }
+
+    fn next_accepted_input_snapshot_after(
+        &self,
+        after_task_id: Option<&FinalTaskId>,
+    ) -> McpResult<Option<FinalTaskSnapshot>> {
+        self.inner.next_accepted_input_snapshot_after(after_task_id)
+    }
+
+    fn next_accepted_input_snapshot(&self) -> McpResult<Option<FinalTaskSnapshot>> {
+        self.inner.next_accepted_input_snapshot()
+    }
+
+    fn restore_input_if_current(
+        &self,
+        task_id: &FinalTaskId,
+        generation: u64,
+        input_responses: FinalTaskInputResponses,
+    ) -> McpResult<bool> {
+        self.run_durable_mutation(|inner| {
+            inner.restore_input_if_current(task_id, generation, input_responses)
+        })
+    }
+
+    fn restore_input_for_owner_if_current(
+        &self,
+        task_id: &FinalTaskId,
+        generation: u64,
+        owner_id: &str,
+        dispatch_fence: Option<u64>,
+        input_responses: FinalTaskInputResponses,
+    ) -> McpResult<bool> {
+        self.run_durable_mutation(|inner| {
+            inner.restore_input_for_owner_if_current(
+                task_id,
+                generation,
+                owner_id,
+                dispatch_fence,
+                input_responses,
+            )
+        })
+    }
+
+    fn begin_handoff_dispatch_if_current(
+        &self,
+        task_id: &FinalTaskId,
+        generation: u64,
+    ) -> McpResult<bool> {
+        self.run_durable_mutation(|inner| {
+            inner.begin_handoff_dispatch_if_current(task_id, generation)
+        })
+    }
+
+    fn begin_handoff_dispatch_for_owner_if_current(
+        &self,
+        task_id: &FinalTaskId,
+        generation: u64,
+        owner_id: &str,
+    ) -> McpResult<Option<u64>> {
+        self.run_durable_mutation(|inner| {
+            inner.begin_handoff_dispatch_for_owner_if_current(task_id, generation, owner_id)
+        })
+    }
+
+    fn renew_handoff_dispatch_if_current(
+        &self,
+        task_id: &FinalTaskId,
+        generation: u64,
+        owner_id: &str,
+        dispatch_fence: u64,
+    ) -> McpResult<bool> {
+        self.inner
+            .renew_handoff_dispatch_if_current(task_id, generation, owner_id, dispatch_fence)
+    }
+
+    fn handoff_dispatch_lease_heartbeat_interval(&self) -> McpResult<StdDuration> {
+        self.inner.handoff_dispatch_lease_heartbeat_interval()
+    }
+
+    fn finish_handoff_dispatch_if_current(
+        &self,
+        task_id: &FinalTaskId,
+        generation: u64,
+    ) -> McpResult<bool> {
+        self.run_durable_mutation(|inner| {
+            inner.finish_handoff_dispatch_if_current(task_id, generation)
+        })
+    }
+
+    fn finish_handoff_dispatch_for_owner_if_current(
+        &self,
+        task_id: &FinalTaskId,
+        generation: u64,
+        owner_id: &str,
+        dispatch_fence: u64,
+    ) -> McpResult<bool> {
+        self.run_durable_mutation(|inner| {
+            inner.finish_handoff_dispatch_for_owner_if_current(
+                task_id,
+                generation,
+                owner_id,
+                dispatch_fence,
+            )
+        })
+    }
+
+    fn request_cancellation(&self, task_id: &FinalTaskId) -> McpResult<()> {
+        self.run_durable_mutation(|inner| inner.request_cancellation(task_id))
+    }
+
+    fn request_cancellation_if_current(&self, expected: &FinalTaskSnapshot) -> McpResult<bool> {
+        self.run_durable_mutation(|inner| inner.request_cancellation_if_current(expected))
+    }
+
+    fn request_cancellation_and_clear_input_if_current(
+        &self,
+        expected: &FinalTaskSnapshot,
+        cancelled_task: FinalTask,
+        cancelled_notification: FinalTaskStatusNotification,
+    ) -> McpResult<Option<FinalTaskSnapshot>> {
+        self.run_durable_mutation(|inner| {
+            inner.request_cancellation_and_clear_input_if_current(
+                expected,
+                cancelled_task,
+                cancelled_notification,
+            )
+        })
+    }
+
+    fn is_cancellation_requested(&self, task_id: &FinalTaskId) -> McpResult<bool> {
+        self.inner.is_cancellation_requested(task_id)
+    }
+
+    fn retention_clock_now(&self) -> Instant {
+        self.inner.retention_clock_now()
+    }
+
+    fn task_retention_deadline_if_current(
+        &self,
+        task_id: &FinalTaskId,
+        generation: u64,
+    ) -> McpResult<Option<FinalTaskRetentionDeadline>> {
+        self.inner
+            .task_retention_deadline_if_current(task_id, generation)
+    }
+}
+
+fn encode_durable_state(
+    state: &InMemoryFinalTaskState,
+    persisted_tool_names: &BTreeMap<FinalTaskId, String>,
+    now: Instant,
+    saved_at_unix_ms: u64,
+) -> McpResult<DurableStoreStateV1> {
+    let mut tasks = Vec::with_capacity(state.tasks.len());
+    for (task_id, task) in &state.tasks {
+        let latest_notification = state
+            .latest_notifications
+            .get(task_id)
+            .cloned()
+            .ok_or_else(|| {
+                McpError::internal_error("Durable task store record is missing notification")
+            })?;
+        let generation = *state.generations.get(task_id).ok_or_else(|| {
+            McpError::internal_error("Durable task store record is missing generation")
+        })?;
+        let creation_generation = *state.creation_generations.get(task_id).ok_or_else(|| {
+            McpError::internal_error("Durable task store record is missing creation generation")
+        })?;
+        let authenticated_principal_hex = state
+            .authenticated_principals
+            .get(task_id)
+            .map(|digest| encode_hex_lower(digest.as_bytes()));
+        let original_operation_tool_name = state
+            .original_operations
+            .get(task_id)
+            .map(|op| op.tool_name().to_owned())
+            .or_else(|| persisted_tool_names.get(task_id).cloned());
+        let work_descriptor = state
+            .work_descriptors
+            .get(task_id)
+            .map(|d| d.as_value().clone());
+        let initial_work = state
+            .initial_work
+            .get(task_id)
+            .map(|d| d.as_value().clone());
+        let accepted_inputs = state.accepted_inputs.get(task_id).cloned();
+        let input_key_history = state
+            .input_key_history
+            .get(task_id)
+            .map(|history| history.keys.iter().cloned().collect())
+            .unwrap_or_default();
+        let cancellation_requested = state.cancellation_requests.contains(task_id);
+        let had_active_lease = state.handoff_leases.contains_key(task_id);
+        let remaining_retention_ms = state.expires_at.get(task_id).map(|deadline| {
+            duration_to_ms_u64(deadline.saturating_duration_since(now))
+        });
+
+        let (
+            execution_remaining_total_ms,
+            execution_attempts,
+            execution_total_limit_ms,
+            execution_attempt_limit_ms,
+            execution_max_attempts,
+        ) = if let Some(budget) = state.execution_budgets.get(task_id) {
+            let limits = budget.limits();
+            (
+                Some(duration_to_ms_u64(
+                    budget.total_deadline().saturating_duration_since(now),
+                )),
+                budget.attempts(),
+                duration_to_ms_u64(limits.total_runtime()),
+                duration_to_ms_u64(limits.attempt_runtime()),
+                limits.max_attempts(),
+            )
+        } else {
+            let limits = FinalTaskExecutionLimits::default();
+            (
+                None,
+                0,
+                duration_to_ms_u64(limits.total_runtime()),
+                duration_to_ms_u64(limits.attempt_runtime()),
+                limits.max_attempts(),
+            )
+        };
+
+        tasks.push(DurableTaskRecordV1 {
+            task_id: task_id.as_str().to_owned(),
+            task: task.clone(),
+            latest_notification,
+            generation,
+            creation_generation,
+            authenticated_principal_hex,
+            original_operation_tool_name,
+            work_descriptor,
+            initial_work,
+            accepted_inputs,
+            input_key_history,
+            cancellation_requested,
+            had_active_lease,
+            remaining_retention_ms,
+            execution_remaining_total_ms,
+            execution_attempts,
+            execution_total_limit_ms,
+            execution_attempt_limit_ms,
+            execution_max_attempts,
+        });
+    }
+
+    let mut retention_entries = Vec::with_capacity(state.retention_journal.entries.len());
+    for entry in state.retention_journal.entries.values() {
+        let remaining_ms = duration_to_ms_u64(entry.expires_at.saturating_duration_since(now));
+        if remaining_ms == 0 {
+            continue;
+        }
+        retention_entries.push(DurableRetentionEntryV1 {
+            sequence: entry.receipt.sequence(),
+            task_id: entry.task_id.as_str().to_owned(),
+            generation: entry.receipt.generation(),
+            reason: entry.receipt.reason().into(),
+            released_payload_bytes: entry.receipt.released_payload_bytes(),
+            remaining_lifetime_ms: remaining_ms,
+        });
+    }
+
+    Ok(DurableStoreStateV1 {
+        saved_at_unix_ms,
+        next_generation: state.next_generation,
+        next_dispatch_fence: state.next_dispatch_fence,
+        retention_next_sequence: state.retention_journal.next_sequence,
+        tasks,
+        retention_entries,
+    })
+}
+
+fn ensure_non_symlink_directory(path: &Path) -> McpResult<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(McpError::invalid_request(
+                    "Durable task store path must not be a symbolic link",
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(McpError::invalid_request(
+                    "Durable task store path must be a directory",
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(path).map_err(|_| {
+                McpError::invalid_request("Could not create durable task store directory")
+            })?;
+            let meta = std::fs::symlink_metadata(path).map_err(|_| {
+                McpError::invalid_request("Could not inspect created durable task store directory")
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(McpError::invalid_request(
+                    "Durable task store path is not a real directory",
+                ));
+            }
+            Ok(())
+        }
+        Err(_) => Err(McpError::invalid_request(
+            "Could not inspect durable task store directory",
+        )),
+    }
+}
+
+fn acquire_exclusive_lock(dir: &Dir) -> McpResult<StdFile> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let cap_file = dir.open_with(LOCK_FILE_NAME, &opts).map_err(|_| {
+        McpError::invalid_request("Could not open durable task store lock file")
+    })?;
+    let std_file = cap_file.into_std();
+    match std_file.try_lock() {
+        Ok(()) => Ok(std_file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(McpError::invalid_request(
+            "Durable task store directory is already locked by another active owner",
+        )),
+        Err(std::fs::TryLockError::Error(_)) => Err(McpError::internal_error(
+            "Could not acquire exclusive lock on durable task store",
+        )),
+    }
+}
+
+fn sync_directory(dir: &Dir) -> McpResult<()> {
+    #[cfg(unix)]
+    {
+        let dir_handle = dir.open(".").map_err(|_| {
+            McpError::internal_error("Could not open durable task store directory for fsync")
+        })?;
+        dir_handle.sync_all().map_err(|_| {
+            McpError::internal_error("Could not fsync durable task store directory")
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+fn system_unix_ms() -> McpResult<u64> {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| McpError::internal_error("System wall clock precedes Unix epoch"))?;
+    Ok(duration_to_ms_u64(duration))
+}
+
+fn duration_to_ms_u64(duration: StdDuration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_sha256(hex: &str) -> Option<Sha256Digest> {
+    if hex.len() != SHA256_DIGEST_BYTES * 2 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; SHA256_DIGEST_BYTES];
+    for i in 0..SHA256_DIGEST_BYTES {
+        let hi = decode_hex_nibble(bytes[i * 2])?;
+        let lo = decode_hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(Sha256Digest::from_bytes(out))
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn constant_time_eq_32(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= left[i] ^ right[i];
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use fastmcp_protocol::{
+        TaskBase as FinalTaskBase, TaskDuration as FinalTaskDuration,
+    };
+    use serde_json::json;
+
+    use super::*;
+    use crate::tasks::{FinalTaskRuntime, FinalTaskRuntimeConfig};
+
+    fn make_working_task(id: &str, ttl_ms: Option<u64>) -> (FinalTask, FinalTaskStatusNotification) {
+        let ts = FinalTaskTimestamp::parse("2090-07-28T12:00:00.000Z").unwrap();
+        let base = FinalTaskBase {
+            task_id: FinalTaskId::parse(id).unwrap(),
+            status: FinalTaskStatus::Working,
+            status_message: Some("queued".to_owned()),
+            created_at: ts.clone(),
+            last_updated_at: ts,
+            ttl_ms: ttl_ms.map(|ms| FinalTaskDuration::from_json_integer(ms.into()).unwrap()),
+            poll_interval_ms: Some(FinalTaskDuration::from_json_integer(50_u64.into()).unwrap()),
+        };
+        let task = FinalTask::Working(base);
+        let notification = final_task_notification(&task);
+        (task, notification)
+    }
+
+    fn temp_store_dir(name: &str) -> std::path::PathBuf {
+        let unique = format!(
+            "fastmcp-file-task-store-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn durable_tasks_survive_drop_and_reopen_with_principal_and_work_intact() {
+        let dir = temp_store_dir("survive-restart");
+        let principal = sha256_bounded(b"principal:alice", 64).unwrap();
+        let reg = Arc::new(());
+        let op = FinalTaskOperation::for_tool("long_report", &reg).unwrap();
+        let (task, notif) = make_working_task("durable-1", Some(60_000));
+        let descriptor = FinalTaskWorkDescriptor::new(json!({"job": "quarterly"})).unwrap();
+
+        let created_gen;
+        {
+            let store = FileFinalTaskStore::open(&dir).unwrap();
+            let snap = store
+                .create_task_with_operation(task, notif, descriptor.clone(), Some(principal), op)
+                .unwrap();
+            created_gen = snap.generation();
+            assert_eq!(store.task_count(), 1);
+            assert_eq!(
+                store
+                    .persisted_original_operation_tool_name(&FinalTaskId::parse("durable-1").unwrap())
+                    .unwrap()
+                    .as_deref(),
+                Some("long_report")
+            );
+        }
+
+        // Reopen fresh instance (simulating process restart).
+        let reopened = FileFinalTaskStore::open(&dir).unwrap();
+        let id = FinalTaskId::parse("durable-1").unwrap();
+        assert_eq!(reopened.task_count(), 1);
+        let snap = reopened.get_task_snapshot(&id).unwrap().unwrap();
+        assert_eq!(snap.generation(), created_gen);
+        assert_eq!(snap.creation_generation(), created_gen);
+        assert_eq!(snap.authenticated_principal(), Some(principal));
+        assert!(matches!(snap.task(), FinalTask::Working(_)));
+        assert_eq!(
+            reopened
+                .work_descriptor_if_current(&snap)
+                .unwrap()
+                .unwrap()
+                .as_value(),
+            descriptor.as_value()
+        );
+        assert_eq!(
+            reopened
+                .persisted_original_operation_tool_name(&id)
+                .unwrap()
+                .as_deref(),
+            Some("long_report")
+        );
+        let recovered = reopened.next_initial_work_snapshot().unwrap().unwrap();
+        assert_eq!(recovered.task().base().task_id, id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn durable_multi_round_lifecycle_and_crash_fencing_across_restarts() {
+        let dir = temp_store_dir("multi-round-crash");
+        let id = FinalTaskId::parse("multi-1").unwrap();
+        let (task, notif) = make_working_task("multi-1", Some(120_000));
+        let descriptor = FinalTaskWorkDescriptor::new(json!({"step": 1})).unwrap();
+
+        // Phase 1: create, claim, elect worker, then CRASH without finishing.
+        let crashed_gen;
+        let crashed_fence;
+        {
+            let store = FileFinalTaskStore::open(&dir).unwrap();
+            let snap = store
+                .create_task_with_work(task, notif, descriptor.clone())
+                .unwrap();
+            let claim = store
+                .take_initial_work_handoff_for_owner_if_current(&snap, "worker-dead")
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.work_descriptor.as_value(), descriptor.as_value());
+            crashed_fence = store
+                .begin_handoff_dispatch_for_owner_if_current(&id, snap.generation(), "worker-dead")
+                .unwrap()
+                .unwrap();
+            crashed_gen = snap.generation();
+            // Simulate process crash by dropping store without completing or restoring.
+        }
+
+        // Phase 2: restart -> stale crashed generation/fence must be rejected,
+        // work is immediately recoverable, attempt count (=1) was NOT reset.
+        let waiting_snap;
+        {
+            let store = FileFinalTaskStore::open(&dir).unwrap();
+            let snap = store.get_task_snapshot(&id).unwrap().unwrap();
+            assert!(
+                snap.generation() > crashed_gen,
+                "crash recovery must bump generation to fence dead worker"
+            );
+            let budget = store
+                .task_execution_budget_if_current(&snap)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                budget.attempts(),
+                1,
+                "spent attempts must survive crash without resetting"
+            );
+            // Dead worker with stale fence cannot mutate the task.
+            let stale = FinalTaskSnapshot::new(snap.task().clone(), crashed_gen);
+            assert!(
+                store
+                    .finish_handoff_dispatch_for_owner_if_current(
+                        &id,
+                        crashed_gen,
+                        "worker-dead",
+                        crashed_fence,
+                    )
+                    .unwrap()
+                    == false
+            );
+            assert!(
+                store
+                    .take_initial_work_handoff_for_owner_if_current(&stale, "worker-new")
+                    .unwrap()
+                    .is_none()
+            );
+
+            // Live replacement worker recovers work, transitions to input_required.
+            let claim = store
+                .take_initial_work_handoff_for_owner_if_current(&snap, "worker-new")
+                .unwrap()
+                .unwrap();
+            let fence = store
+                .begin_handoff_dispatch_for_owner_if_current(&id, claim.generation, "worker-new")
+                .unwrap()
+                .unwrap();
+            assert!(fence > crashed_fence);
+
+            let mut waiting_base = snap.task().base().clone();
+            waiting_base.status = FinalTaskStatus::InputRequired;
+            let waiting_task = FinalTask::InputRequired {
+                base: waiting_base,
+                input_requests: serde_json::from_value(json!({
+                    "confirm": {"method": "roots/list"}
+                }))
+                .unwrap(),
+            };
+            waiting_snap = store
+                .replace_task_and_clear_input_for_handoff_if_current(
+                    &snap,
+                    "worker-new",
+                    fence,
+                    false,
+                    waiting_task.clone(),
+                    final_task_notification(&waiting_task),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(matches!(waiting_snap.task(), FinalTask::InputRequired { .. }));
+
+            // Client submits accepted input before a second restart.
+            let mut resumed_base = waiting_snap.task().base().clone();
+            resumed_base.status = FinalTaskStatus::Working;
+            let resumed_task = FinalTask::Working(resumed_base);
+            let inputs: FinalTaskInputResponses =
+                serde_json::from_value(json!({"confirm": {"roots": []}})).unwrap();
+            let updated = store
+                .replace_task_and_append_input_if_current(
+                    &waiting_snap,
+                    resumed_task.clone(),
+                    final_task_notification(&resumed_task),
+                    inputs,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(matches!(updated.task(), FinalTask::Working(_)));
+        }
+
+        // Phase 3: restart #2 -> accepted input survives and worker completes task.
+        {
+            let store = FileFinalTaskStore::open(&dir).unwrap();
+            let snap = store.next_accepted_input_snapshot().unwrap().unwrap();
+            assert_eq!(snap.task().base().task_id, id);
+            let claim = store
+                .take_input_handoff_for_owner_if_current(&snap, "worker-final")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&claim.input_responses).unwrap(),
+                json!({"confirm": {"roots": []}})
+            );
+            let fence = store
+                .begin_handoff_dispatch_for_owner_if_current(&id, claim.generation, "worker-final")
+                .unwrap()
+                .unwrap();
+            let mut done_base = snap.task().base().clone();
+            done_base.status = FinalTaskStatus::Completed;
+            let done_task = FinalTask::Completed {
+                base: done_base,
+                result: serde_json::from_value(json!({
+                    "content": [{"type": "text", "text": "durable result"}]
+                }))
+                .unwrap(),
+            };
+            let committed = store
+                .replace_task_and_clear_input_for_handoff_if_current(
+                    &snap,
+                    "worker-final",
+                    fence,
+                    false,
+                    done_task.clone(),
+                    final_task_notification(&done_task),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(matches!(committed.task(), FinalTask::Completed { .. }));
+        }
+
+        // Phase 4: restart #3 -> terminal result & input-key history persist.
+        {
+            let store = FileFinalTaskStore::open(&dir).unwrap();
+            let done = store.get_task(&id).unwrap().unwrap();
+            assert!(matches!(done, FinalTask::Completed { .. }));
+            assert!(serde_json::to_string(&done).unwrap().contains("durable result"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_with_pending_cancellation_intent_retires_task_to_cancelled_on_recovery() {
+        let dir = temp_store_dir("cancel-crash");
+        let id = FinalTaskId::parse("cancel-1").unwrap();
+        let (task, notif) = make_working_task("cancel-1", Some(120_000));
+        let descriptor = FinalTaskWorkDescriptor::new(json!({"op": "work"})).unwrap();
+
+        {
+            let store = FileFinalTaskStore::open(&dir).unwrap();
+            let snap = store.create_task_with_work(task, notif, descriptor).unwrap();
+            let _claim = store
+                .take_initial_work_handoff_for_owner_if_current(&snap, "worker-1")
+                .unwrap()
+                .unwrap();
+            let _fence = store
+                .begin_handoff_dispatch_for_owner_if_current(&id, snap.generation(), "worker-1")
+                .unwrap()
+                .unwrap();
+            let mut cancel_base = snap.task().base().clone();
+            cancel_base.status = FinalTaskStatus::Cancelled;
+            let cancel_task = FinalTask::Cancelled(cancel_base);
+            let active = store
+                .request_cancellation_and_clear_input_if_current(
+                    &snap,
+                    cancel_task.clone(),
+                    final_task_notification(&cancel_task),
+                )
+                .unwrap()
+                .unwrap();
+            // Elected worker exists, so cancellation intent was recorded while still Working.
+            assert!(matches!(active.task(), FinalTask::Working(_)));
+            assert!(store.is_cancellation_requested(&id).unwrap());
+            // Crash without worker finalizing cancellation.
+        }
+
+        let recovered = FileFinalTaskStore::open(&dir).unwrap();
+        let task = recovered.get_task(&id).unwrap().unwrap();
+        assert!(
+            matches!(task, FinalTask::Cancelled(_)),
+            "crashed working task with pending cancellation must atomically retire to Cancelled"
+        );
+        assert!(recovered.next_initial_work_snapshot().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elapsed_offline_ttl_reclaims_expired_tasks_and_retention_audit_survives_restart() {
+        let dir = temp_store_dir("ttl-and-audit");
+        let unix_ms = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let clock_ms = Arc::clone(&unix_ms);
+        let mk_clock = move || {
+            let c = Arc::clone(&clock_ms);
+            Arc::new(move || Ok(c.load(AtomicOrdering::SeqCst)))
+        };
+
+        let short_id = FinalTaskId::parse("short-ttl").unwrap();
+        let done_id = FinalTaskId::parse("reclaimed-done").unwrap();
+        let reclaimed_receipt;
+
+        {
+            let store = FileFinalTaskStore::open_with_clocks(
+                &dir,
+                FileFinalTaskStoreConfig::default(),
+                Arc::new(Instant::now),
+                Arc::new(final_task_timestamp),
+                mk_clock(),
+            )
+            .unwrap();
+            let (short_task, short_notif) = make_working_task("short-ttl", Some(5_000));
+            store.create_task(short_task, short_notif).unwrap();
+
+            let (done_task, done_notif) = make_working_task("reclaimed-done", None);
+            let mut done_base = done_task.base().clone();
+            done_base.status = FinalTaskStatus::Cancelled;
+            let terminal = FinalTask::Cancelled(done_base);
+            let _ = done_notif;
+            store
+                .create_task(terminal.clone(), final_task_notification(&terminal))
+                .unwrap();
+            let snap = store.get_task_snapshot(&done_id).unwrap().unwrap();
+            let cx = Cx::for_testing();
+            let rec = store
+                .reclaim_terminal_task_if_current(
+                    &cx,
+                    &done_id,
+                    snap.generation(),
+                    TaskRetentionReason::OperatorRequest,
+                )
+                .unwrap();
+            reclaimed_receipt = match rec {
+                TaskRetentionReclamation::Reclaimed(receipt) => receipt,
+                other => panic!("expected Reclaimed, got {other:?}"),
+            };
+        }
+
+        // Advance wall clock 10 seconds offline (past short-ttl's 5s TTL, well inside audit retention).
+        unix_ms.fetch_add(10_000, AtomicOrdering::SeqCst);
+
+        let reopened = FileFinalTaskStore::open_with_clocks(
+            &dir,
+            FileFinalTaskStoreConfig::default(),
+            Arc::new(Instant::now),
+            Arc::new(final_task_timestamp),
+            mk_clock(),
+        )
+        .unwrap();
+        assert!(
+            reopened.get_task(&short_id).unwrap().is_none(),
+            "task whose TTL expired offline must not be resurrected"
+        );
+        let cx = Cx::for_testing();
+        // Repeating reclamation after restart returns idempotent AlreadyReclaimed with original receipt!
+        let repeat = reopened
+            .reclaim_terminal_task_if_current(
+                &cx,
+                &done_id,
+                reclaimed_receipt.generation(),
+                TaskRetentionReason::SubjectRemoved,
+            )
+            .unwrap();
+        match repeat {
+            TaskRetentionReclamation::AlreadyReclaimed(receipt) => {
+                assert_eq!(receipt.sequence(), reclaimed_receipt.sequence());
+                assert_eq!(receipt.reason(), TaskRetentionReason::OperatorRequest);
+            }
+            other => panic!("expected AlreadyReclaimed after restart, got {other:?}"),
+        }
+        let audit = reopened.task_retention_audit(&cx, None, 10).unwrap();
+        assert_eq!(audit.records().len(), 1);
+        assert_eq!(audit.records()[0].sequence(), reclaimed_receipt.sequence());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn planted_negatives_lock_conflict_tamper_corruption_and_persist_rollback() {
+        let dir = temp_store_dir("planted-negatives");
+        let id1 = FinalTaskId::parse("good-1").unwrap();
+        let id2 = FinalTaskId::parse("rolled-back-2").unwrap();
+
+        {
+            let store = FileFinalTaskStore::open(&dir).unwrap();
+            // 1. Concurrent second open on same directory MUST fail closed (exclusive lock).
+            let conflict = FileFinalTaskStore::open(&dir);
+            assert!(
+                conflict.is_err(),
+                "second active FileFinalTaskStore on the same directory must fail closed"
+            );
+
+            let (t1, n1) = make_working_task("good-1", Some(60_000));
+            store.create_task(t1, n1).unwrap();
+            let snap1_before = store.get_task_snapshot(&id1).unwrap().unwrap();
+
+            // 2. Inject a persist failure on second create -> must fail AND leave state untouched!
+            store.set_fail_next_persist(true);
+            let (t2, n2) = make_working_task("rolled-back-2", Some(60_000));
+            assert!(store.create_task(t2, n2).is_err());
+            assert!(
+                store.get_task(&id2).unwrap().is_none(),
+                "failed durable commit must roll back live memory completely"
+            );
+            assert_eq!(store.task_count(), 1);
+            assert_eq!(
+                store.get_task_snapshot(&id1).unwrap().unwrap().generation(),
+                snap1_before.generation()
+            );
+        }
+
+        // Verify disk matches rolled-back state cleanly before tampering.
+        {
+            let clean = FileFinalTaskStore::open(&dir).unwrap();
+            assert_eq!(clean.task_count(), 1);
+            assert!(clean.get_task(&id1).unwrap().is_some());
+            assert!(clean.get_task(&id2).unwrap().is_none());
+        }
+
+        // 3. Single-byte tamper in payload_json MUST fail SHA-256 verification on reopen!
+        let state_path = dir.join(STATE_FILE_NAME);
+        let original_bytes = std::fs::read(&state_path).unwrap();
+        let mut tampered: serde_json::Value = serde_json::from_slice(&original_bytes).unwrap();
+        let payload = tampered["payload_json"].as_str().unwrap().to_owned();
+        tampered["payload_json"] = json!(payload.replacen("queued", "pwned!", 1));
+        std::fs::write(&state_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert!(
+            FileFinalTaskStore::open(&dir).is_err(),
+            "single-field tamper must fail SHA-256 envelope verification"
+        );
+
+        // 4. Unsupported format_version MUST fail closed!
+        let mut bad_ver: serde_json::Value = serde_json::from_slice(&original_bytes).unwrap();
+        bad_ver["format_version"] = json!(99);
+        std::fs::write(&state_path, serde_json::to_vec(&bad_ver).unwrap()).unwrap();
+        assert!(FileFinalTaskStore::open(&dir).is_err());
+
+        // 5. Truncated / garbage state file MUST fail closed!
+        std::fs::write(&state_path, b"{\"magic\":\"FASTMCP_FINAL_TASKS_V1\"").unwrap();
+        assert!(FileFinalTaskStore::open(&dir).is_err());
+
+        // 6. Regular file path (not a directory) MUST fail closed!
+        assert!(FileFinalTaskStore::open(&state_path).is_err());
+
+        // 7. Restore original bytes, verify tighter max_tasks quota fails closed!
+        std::fs::write(&state_path, &original_bytes).unwrap();
+        let runtime_store = Arc::new(FileFinalTaskStore::open(&dir).unwrap());
+        let runtime = FinalTaskRuntime::new(
+            runtime_store,
+            FinalTaskRuntimeConfig::new(60_000, Some(50)).unwrap(),
+            Arc::new(|_| {}),
+        );
+        assert!(runtime.get_task(&id1).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

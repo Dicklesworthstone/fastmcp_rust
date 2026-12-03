@@ -11,7 +11,8 @@ use std::sync::Arc;
 use asupersync::Cx;
 use fastmcp_core::runtime::CallerContextFuture;
 use fastmcp_core::{McpError, McpRequestCancellation, McpResult};
-use fastmcp_protocol::{CoreRequest, JsonRpcRequest, ProtocolEra, RequestId};
+use fastmcp_protocol::protocol_policy::ProtocolEra;
+use fastmcp_protocol::{CoreRequest, JsonRpcRequest, RequestId};
 use serde_json::Value;
 
 use super::super::io::PublicationObservation;

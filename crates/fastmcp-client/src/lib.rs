@@ -19461,12 +19461,14 @@ impl HttpClient {
     }
 
     /// Re-reviews the approved tool from a fresh, uncached `tools/list`.
-    async fn refreshed_parameter_headers(
+    async fn refreshed_parameter_headers<
+        R: Fn(&fastmcp_protocol::http_headers::ParameterHeaderBinding) -> bool + ?Sized,
+    >(
         &mut self,
         cx: &Cx,
         cancellation: Option<&McpRequestCancellation>,
         reviewed: &http_executor::parameter_headers::ReviewedToolHeaders,
-        review: &dyn Fn(&fastmcp_protocol::http_headers::ParameterHeaderBinding) -> bool,
+        review: &R,
     ) -> Result<http_executor::parameter_headers::ReviewedToolHeaders, HttpClientError> {
         const MAX_REFRESH_PAGES: usize = 64;
         let mut budget = PaginationBudget::for_request(self.request_timeout_policy);
@@ -19476,12 +19478,14 @@ impl HttpClient {
     }
 
     /// Shares full-catalog admission between one-round and MRTR header repair.
-    async fn refreshed_parameter_headers_with_budget(
+    async fn refreshed_parameter_headers_with_budget<
+        R: Fn(&fastmcp_protocol::http_headers::ParameterHeaderBinding) -> bool + ?Sized,
+    >(
         &mut self,
         cx: &Cx,
         cancellation: Option<&McpRequestCancellation>,
         reviewed: &http_executor::parameter_headers::ReviewedToolHeaders,
-        review: &dyn Fn(&fastmcp_protocol::http_headers::ParameterHeaderBinding) -> bool,
+        review: &R,
         mut budget: PaginationBudget,
     ) -> Result<http_executor::parameter_headers::ReviewedToolHeaders, HttpClientError> {
         if cx.checkpoint().is_err()
@@ -19599,7 +19603,9 @@ impl HttpClient {
                 })?;
                 // No binding is reviewed until later pages can no longer make the
                 // selected definition ambiguous or change its catalog identity.
-                let refreshed = reviewed.re_review(schema, review).map_err(|error| {
+                let refreshed = reviewed
+                    .re_review(schema, |binding| review(binding))
+                    .map_err(|error| {
                     HttpClientError::Connection(ClientHttpConnectionError::Modern(
                         ModernHttpClientError::ParameterHeaders(error),
                     ))

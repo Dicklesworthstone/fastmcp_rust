@@ -318,11 +318,13 @@ where
             }
             // The native turn retains partial ingress and owns any bounded
             // reverse-response cleanup before releasing the connection lock.
+            let request_cancellation = ctx.request_cancellation();
             let notification = client
-                .poll_legacy_notification(ctx.cx(), Some(ctx.request_cancellation()))
+                .poll_legacy_notification(ctx.cx(), Some(&request_cancellation))
                 .await?;
             self.backend.retain_legacy_resource_notifications(notification)?;
-            ctx.ensure_live()
+            ctx.ensure_live()?;
+            Ok(())
         })
     }
 }
@@ -841,7 +843,7 @@ where
         Err(websocket_requires_async())
     }
 
-    fn set_log_level(&mut self, _level: fastmcp_protocol::LoggingLevel) -> McpResult<()> {
+    fn set_log_level(&mut self, _level: fastmcp_client::LoggingLevel) -> McpResult<()> {
         Err(websocket_requires_async())
     }
 

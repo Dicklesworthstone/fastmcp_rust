@@ -9030,6 +9030,11 @@ fn http_watch_event(
                 "watch received an unrequested Tasks notification",
             ))
         }
+        #[cfg(not(feature = "tasks"))]
+        #[allow(unreachable_patterns)]
+        Some(_) => Err(fastmcp_core::McpError::invalid_request(
+            "watch received an unrequested Tasks notification",
+        )),
         None => Err(fastmcp_core::McpError::invalid_request(
             "watch HTTP stream ended without an admitted terminal signal",
         )),

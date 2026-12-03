@@ -13,16 +13,20 @@ use fastmcp_rust::{
     ApplicationTaskSupervisor, AsyncStdioClient, ClientInfo, Cx, FinalTask,
     FinalTaskCallToolResult, FinalTaskId, FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskStore,
     FinalTaskSubmissionError, FinalTaskSubmissionEvent, FinalTaskSubmissionState,
-    FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff, FinalTaskTimestamp, FinalTaskWorkDescriptor,
-    FinalToolCallOutcome, FinalToolOutcome, InMemoryFinalTaskStore, McpContext, McpError,
-    McpRequestCancellation, McpResult, MemorySubscriptionEvent, MemorySubscriptionExecution,
-    SubscriptionFilter, create_native_pipe, json, modern, tool,
+    FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff, FinalTaskTimestamp,
+    FinalTaskWorkDescriptor, FinalToolCallOutcome, FileFinalTaskStore, InMemoryFinalTaskStore,
+    McpContext, McpError, McpErrorCode, McpRequestCancellation, McpResult,
+    MemorySubscriptionEvent, MemorySubscriptionExecution, SubscriptionFilter, create_native_pipe,
+    json, modern, tool,
 };
 
 #[tool(tasks)]
-async fn submitted_background(ctx: &McpContext, label: String) -> McpResult<FinalToolOutcome> {
+async fn submitted_background(
+    ctx: &McpContext,
+    label: String,
+) -> McpResult<fastmcp_rust::FinalToolOutcome> {
     ctx.checkpoint()?;
-    Ok(FinalToolOutcome::CreateTask {
+    Ok(fastmcp_rust::FinalToolOutcome::CreateTask {
         work_descriptor: FinalTaskWorkDescriptor::new(json!({"label":label}))?,
         status_message: Some("accepted by the native Task service".to_owned()),
     })
@@ -467,6 +471,17 @@ fn public_native_task_timestamps_follow_store_commits_through_inputs_and_cancell
                 original.authenticated_principal(),
             );
             client.cancel_subscription(&cx, &mut observation).unwrap();
+            assert_eq!(
+                client
+                    .next_subscription_event(&cx, &cancellation, &mut observation)
+                    .await
+                    .unwrap_err()
+                    .code,
+                McpErrorCode::RequestCancelled,
+            );
+            // Synchronize one ordinary request after cancelling the subscription
+            // so the server finishes retiring its listen child before pipe EOF.
+            client.list_tools(&cx, &cancellation, None).await.unwrap();
             client.close(&cx).unwrap();
             serving.join(&cx).await.unwrap().unwrap();
             assert!(!tasks.is_task_service_ready());
@@ -476,4 +491,162 @@ fn public_native_task_timestamps_follow_store_commits_through_inputs_and_cancell
         .expect("committed Task clocks must remain bounded on the caller runtime");
     });
     assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+}
+
+#[test]
+fn public_file_final_task_store_survives_full_server_restart() {
+    let dir = std::env::temp_dir().join(format!(
+        "fastmcp-public-file-task-store-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let runtime = RuntimeBuilder::current_thread()
+        .with_reactor(create_reactor().unwrap())
+        .blocking_threads(0, 0)
+        .build()
+        .unwrap();
+
+    let created_task_id: FinalTaskId = runtime.block_on(async {
+        let cx = Cx::current().unwrap();
+        asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
+            let store = Arc::new(FileFinalTaskStore::open(&dir).unwrap());
+            let tasks = FinalTaskRuntime::new(
+                store.clone(),
+                FinalTaskRuntimeConfig::new(60_000, Some(5)).unwrap(),
+                Arc::new(|_| {}),
+            );
+            let started = Arc::new(Mutex::new(Vec::new()));
+            let server = modern::ServerBuilder::new("durable-peer-1", "1")
+                .tool(SubmittedBackground)
+                .final_tasks(tasks.clone())
+                .unwrap()
+                .task_supervisor(Arc::new(CompleteSubmittedTask(Arc::clone(&started))))
+                .build();
+            let (server_input, client_output) = create_native_pipe(&cx).unwrap();
+            let (client_input, server_output) = create_native_pipe(&cx).unwrap();
+            let mut serving = cx
+                .spawn(move |server_cx| async move {
+                    server
+                        .serve_stdio_io(&server_cx, server_input, server_output)
+                        .await
+                })
+                .unwrap();
+            let mut client = AsyncStdioClient::builder(ClientInfo {
+                name: "durable-consumer-1".to_owned(),
+                version: "1".to_owned(),
+            })
+            .with_tasks()
+            .connect_stdio_io(&cx, client_input, client_output)
+            .await
+            .unwrap();
+            let live = McpRequestCancellation::new();
+            let FinalToolCallOutcome::Task(created) = client
+                .call_tool_final_outcome(
+                    &cx,
+                    &live,
+                    "submitted_background",
+                    json!({"label": "survives-restart"}),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("submitted_background must create a Task");
+            };
+            let task_id = created.task.base().task_id.clone();
+            loop {
+                if matches!(
+                    tasks.get_task(&task_id).unwrap().task,
+                    FinalTask::Completed { .. }
+                ) {
+                    break;
+                }
+                asupersync::runtime::yield_now().await;
+            }
+            client.close(&cx).unwrap();
+            serving.join(&cx).await.unwrap().unwrap();
+            task_id
+        })
+        .await
+        .expect("server #1 must complete cleanly")
+    });
+
+    // Server #1 and store #1 are completely dropped. Reopen fresh store #2 and
+    // verify the durable result is served via public MCP `tasks/get` and
+    // persisted tool name survives restart.
+    runtime.block_on(async {
+        let cx = Cx::current().unwrap();
+        asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
+            let reopened = Arc::new(FileFinalTaskStore::open(&dir).unwrap());
+            assert_eq!(
+                reopened
+                    .persisted_original_operation_tool_name(&created_task_id)
+                    .unwrap()
+                    .as_deref(),
+                Some("submitted_background")
+            );
+            let tasks = FinalTaskRuntime::new(
+                reopened,
+                FinalTaskRuntimeConfig::new(60_000, Some(5)).unwrap(),
+                Arc::new(|_| {}),
+            );
+            let server = modern::ServerBuilder::new("durable-peer-2", "1")
+                .tool(SubmittedBackground)
+                .final_tasks(tasks)
+                .unwrap()
+                .build();
+            let (server_input, client_output) = create_native_pipe(&cx).unwrap();
+            let (client_input, server_output) = create_native_pipe(&cx).unwrap();
+            let mut serving = cx
+                .spawn(move |server_cx| async move {
+                    server
+                        .serve_stdio_io(&server_cx, server_input, server_output)
+                        .await
+                })
+                .unwrap();
+            let mut client = AsyncStdioClient::builder(ClientInfo {
+                name: "durable-consumer-2".to_owned(),
+                version: "1".to_owned(),
+            })
+            .with_tasks()
+            .connect_stdio_io(&cx, client_input, client_output)
+            .await
+            .unwrap();
+            let live = McpRequestCancellation::new();
+            let fetched = client
+                .get_task_final(&cx, &live, created_task_id.clone())
+                .await
+                .unwrap();
+            assert!(matches!(fetched.task, FinalTask::Completed { .. }));
+            assert!(
+                serde_json::to_string(&fetched.task)
+                    .unwrap()
+                    .contains("survives-restart")
+            );
+            client.close(&cx).unwrap();
+            serving.join(&cx).await.unwrap().unwrap();
+        })
+        .await
+        .expect("server #2 must serve persisted task after restart")
+    });
+
+    // Planted negative: tampering with state.v1.json refuses reopening.
+    let state_file = dir.join("state.v1.json");
+    let raw = std::fs::read_to_string(&state_file).unwrap();
+    std::fs::write(
+        &state_file,
+        raw.replacen("survives-restart", "forged!!-restart", 1),
+    )
+    .unwrap();
+    assert!(
+        FileFinalTaskStore::open(&dir).is_err(),
+        "tampered durable task state must fail SHA-256 verification on restart"
+    );
+
+    assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+    let _ = std::fs::remove_dir_all(&dir);
 }

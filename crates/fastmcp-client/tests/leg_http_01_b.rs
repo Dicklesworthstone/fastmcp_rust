@@ -39,7 +39,7 @@ use asupersync::{CancelKind, Cx};
 use fastmcp_client::http_auth::BoundBearerCredential;
 use fastmcp_client::http_executor::{
     ClientHttpConnection, ClientHttpConnectionError, LegacySseHttpClient, LegacySseHttpClientError,
-    ModernHttpClient, ModernHttpExecutorError,
+    ModernHttpClient, ModernHttpClientError, ModernHttpExecutorError,
 };
 use fastmcp_client::{
     CanonicalHttpUrl, ClientBuilder, ClientProtocolPlan, LEG_HTTP_01_B_EVALUATOR_MANIFEST_V1,
@@ -1237,8 +1237,14 @@ fn ready_legacy_http_reconnect_refreshes_session_preserves_callbacks_and_never_r
             assert_eq!(client.connection().protocol_version(), Some("2024-11-05"));
             assert_eq!(client.server_info().unwrap().name, "reconnected-peer");
             assert_eq!(client.instructions(), Some("instructions from the new session"));
-            assert_eq!(client.client_info(), &identity);
-            assert_eq!(client.client_capabilities(), &capabilities);
+            assert_eq!(
+                serde_json::to_value(client.client_info()).unwrap(),
+                serde_json::to_value(&identity).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(client.client_capabilities()).unwrap(),
+                serde_json::to_value(&capabilities).unwrap()
+            );
             assert_eq!(
                 serde_json::to_value(client.legacy_server_capabilities().unwrap()).unwrap()
                     ["tools"]["listChanged"],
@@ -1901,10 +1907,16 @@ fn legacy_sse_open_cancellation_closes_get_before_response_headers() {
             .protocol_plan(plan(&peer.modern, &peer.sse, &peer.message))
             .connect_http_with_cx(&cx),
     );
-    assert!(matches!(
-        result,
-        Err(ClientHttpConnectionError::Legacy(LegacySseHttpClientError::Cancelled))
-    ));
+    let err = result.err();
+    assert!(
+        matches!(
+            err,
+            Some(ClientHttpConnectionError::Modern(
+                ModernHttpClientError::LegacySse(LegacySseHttpClientError::Cancelled)
+            ))
+        ),
+        "expected Modern(LegacySse(Cancelled)), got {err:?}"
+    );
     cancel.join().unwrap();
     let log = peer.finish();
     assert_eq!(log.held_closed_by_client, Some(true));

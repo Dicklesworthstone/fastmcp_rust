@@ -22,7 +22,6 @@ license-file = "LICENSE"
 # pinned in rust-toolchain.toml (nightly-2026-12-02 / rustc 1.102.0-nightly).
 rust-version = "1.100"
 repository = "https://github.com/Dicklesworthstone/fastmcp_rust"
-homepage = "https://github.com/Dicklesworthstone/fastmcp_rust"
 readme = "README.md"
 
 [profile.release]
@@ -119,7 +118,6 @@ fastmcp-server = { version = "0.14.0", path = "crates/fastmcp-server", default-f
 fastmcp-client = { version = "0.14.0", path = "crates/fastmcp-client", default-features = false }
 fastmcp-derive = { version = "0.14.0", path = "crates/fastmcp-macros" }
 fastmcp-console = { version = "0.14.0", path = "crates/fastmcp-console" }
-fastmcp-cli = { version = "0.13.0", path = "crates/fastmcp-cli" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

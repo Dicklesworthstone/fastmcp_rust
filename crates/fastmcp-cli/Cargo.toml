@@ -6,7 +6,6 @@ license-file.workspace = true
 rust-version.workspace = true
 description = "CLI tooling for FastMCP - run, inspect, and install MCP servers"
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 documentation = "https://github.com/Dicklesworthstone/fastmcp_rust#cli-binaries-github-releases"
 keywords = ["mcp", "cli", "server", "tools", "json-rpc"]
@@ -144,7 +143,8 @@ rustix = { workspace = true, features = ["fs", "process", "std", "termios"] }
 # FND-01 CLI-NO-UREQ / CLI-NO-SEMVER: no eager network update client.
 
 [dev-dependencies]
-# Production CLI entry owns its explicit top-level runtime; this is test-only.
+# Production CLI entry owns its explicit top-level runtime; these are test-only.
+asupersync = { workspace = true, features = ["test-internals"] }
 fastmcp-core = { workspace = true, features = ["test-runtime"] }
 
 [lints]

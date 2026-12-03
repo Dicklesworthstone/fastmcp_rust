@@ -832,7 +832,10 @@ mod tests {
                 assert!(error.message.contains("I/O and time authority"));
             });
         }
-        assert!(admit_terminal_effects(&Cx::for_testing(), budget).is_err());
+        let detached = Cx::for_request();
+        assert!(detached.timer_driver().is_none());
+        let detached_error = admit_terminal_effects(&detached, budget).unwrap_err();
+        assert!(detached_error.message.contains("timer driver"));
         drop(caller);
         assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
     }

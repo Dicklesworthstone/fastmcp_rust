@@ -103,7 +103,18 @@ fn memory_task_submission_prepares_without_effects_and_preserves_every_result_fa
                 submitted_result(&cx, &mut client, &mut submission).await,
             ) {
                 ("complete", FinalToolCallOutcome::Complete(result)) => {
-                    assert!(serde_json::to_string(&result).unwrap().contains("done"));
+                    assert!(
+                        serde_json::to_string(&result.payload)
+                            .unwrap()
+                            .contains("done")
+                    );
+                    assert!(
+                        result
+                            .extras
+                            .members()
+                            .iter()
+                            .any(|member| member.name == "vendor")
+                    );
                 }
                 ("input", FinalToolCallOutcome::InputRequired(result)) => {
                     assert_eq!(result.request_state(), Some("explicit-continuation-only"));

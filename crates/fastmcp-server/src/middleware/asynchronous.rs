@@ -143,8 +143,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Wake, Waker};
 
+    use asupersync::cx::cap::CapMask;
     use asupersync::{Budget, Cx};
-    use fastmcp_core::runtime::CapMask;
     use fastmcp_core::{McpErrorCode, McpRequestCancellation};
 
     use super::*;

@@ -104,13 +104,25 @@ impl HttpClient {
             .await
     }
 
-    async fn bounded_reviewed_tool_call(
+    pub(crate) async fn call_tool_with_reviewed_headers_and_cancellation_sync(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        arguments: Value,
+        reviewed: &ReviewedToolHeaders,
+        review: &(dyn Fn(&ParameterHeaderBinding) -> bool + Send + Sync),
+    ) -> Result<CoreResult, HttpClientError> {
+        self.bounded_reviewed_tool_call(cx, Some(cancellation), arguments, reviewed, review)
+            .await
+    }
+
+    async fn bounded_reviewed_tool_call<R: Fn(&ParameterHeaderBinding) -> bool + ?Sized>(
         &mut self,
         cx: &Cx,
         cancellation: Option<&McpRequestCancellation>,
         arguments: Value,
         reviewed: &ReviewedToolHeaders,
-        review: &dyn Fn(&ParameterHeaderBinding) -> bool,
+        review: &R,
     ) -> Result<CoreResult, HttpClientError> {
         checkpoint(cx, cancellation)?;
         if self.selected_protocol_era() != ProtocolEra::Modern2026 {
@@ -136,13 +148,13 @@ impl HttpClient {
         .await
     }
 
-    async fn drive_reviewed_tool_call(
+    async fn drive_reviewed_tool_call<R: Fn(&ParameterHeaderBinding) -> bool + ?Sized>(
         &mut self,
         cx: &Cx,
         cancellation: Option<&McpRequestCancellation>,
         arguments: Value,
         reviewed: &ReviewedToolHeaders,
-        review: &dyn Fn(&ParameterHeaderBinding) -> bool,
+        review: &R,
     ) -> Result<CoreResult, HttpClientError> {
         let handlers = self
             .connection

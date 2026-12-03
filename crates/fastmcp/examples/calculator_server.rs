@@ -22,7 +22,7 @@
     clippy::cast_possible_truncation
 )]
 
-use fastmcp_rust::modern::ServerBuilder;
+use fastmcp_rust::auto::ServerBuilder;
 use fastmcp_rust::prelude::*;
 
 // ============================================================================

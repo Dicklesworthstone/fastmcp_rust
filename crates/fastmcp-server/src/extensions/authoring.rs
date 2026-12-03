@@ -1790,7 +1790,7 @@ fn ensure_live(context: &McpContext) -> McpResult<()> {
 
 async fn poll_live<T, F>(context: &McpContext, future: F) -> McpResult<T>
 where
-    F: Future<Output = McpResult<T>>,
+    F: Future<Output = McpResult<T>> + Send,
 {
     let mut future = Some(Box::pin(future));
     let mut cancelled = std::pin::pin!(context.request_cancelled());
