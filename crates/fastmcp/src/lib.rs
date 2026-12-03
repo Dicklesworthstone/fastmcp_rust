@@ -3670,6 +3670,8 @@ pub mod modern {
         pub mod authoring {
             #[cfg(feature = "proxy")]
             pub use fastmcp_server::extensions::authoring::ExtensionHttpUpstream;
+            #[cfg(feature = "proxy")]
+            pub use fastmcp_server::extensions::authoring::ExtensionMemoryUpstream;
             #[cfg(all(feature = "proxy", unix))]
             pub use fastmcp_server::extensions::authoring::ExtensionStdioUpstream;
             #[cfg(all(feature = "proxy", feature = "websocket-experimental"))]

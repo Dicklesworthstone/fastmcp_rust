@@ -3361,6 +3361,62 @@ and its receive turns retain the native client's bounded synchronous slices.
 After dropping installed routes and other handles, consume the last handle
 with `close_with_cx` to await observable subprocess cleanup.
 
+### Typed extension gateways to memory and asynchronous stdio
+
+With `extension-authoring` and `proxy` enabled, a typed gateway can connect
+directly to an in-process peer or caller-owned asynchronous NDJSON streams.
+Using the typed echo declaration above:
+
+```rust
+let upstream = EchoExtension.register(make_builder()?)?.build()?
+    .connect_memory_upstream(
+        cx,
+        modern::MemoryClient::builder(modern::ClientInfo {
+            name: "echo-gateway".to_owned(),
+            version: "1".to_owned(),
+        }),
+        transport,
+        &Settings {},
+    )
+    .await?;
+let registration = make_builder()?
+    .typed_memory_proxy_request::<Message, Message>(
+        "com.example/echo",
+        "echo-params-v1",
+        "echo-result-v1",
+        upstream.clone(),
+    )?
+    .build()?;
+```
+
+For native stdio, use `connect_async_stdio_upstream` with the same builder,
+an asynchronous reader and writer, and client settings. Both constructors
+return `modern::extensions::authoring::ExtensionMemoryUpstream`; install the
+same typed memory proxy routes for either transport. The caller supplies the
+runtime and nonblocking I/O adapters. The gateway creates no subprocess or
+background reader.
+
+Each leg independently negotiates the complete declaration. Schema identities
+and effective settings must match before forwarding. Requests receive fresh
+upstream IDs and metadata; typed serialization cannot inject framework metadata
+or collapse duplicate JSON keys. Cloned handles share one receive driver and
+admit at most 64 active or waiting operations.
+
+For request-owned server events, declare the notification and use
+`typed_memory_proxy_request_with_notifications::<Request, Response, Notification>`.
+The gateway validates each event and rebuilds its downstream request correlation.
+Standalone client notifications use `typed_memory_proxy_notification` with an
+explicit typed authorization policy and fresh upstream activation proof. They
+allocate no result waiter and are never retried automatically.
+
+Awaited cancellation retires the native execution and flushes bounded controls
+before connection reuse. Dropping the forwarding future retains its cancellation
+for the next native operation. Close the shared handle with
+`upstream.close(cx).await?` after serving finishes; a busy close has a finite
+acquisition bound and can be retried. Interrupted stdio writes close the
+connection rather than replaying a partial frame. This extension handle grants
+no Tasks or core catalog subscription authority.
+
 ### Typed extension gateways to WebSocket upstreams
 
 Enable `extension-authoring`, `proxy`, and `websocket-experimental`. The caller

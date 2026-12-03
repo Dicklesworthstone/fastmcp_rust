@@ -49,6 +49,11 @@ mod http_proxy;
 #[cfg(feature = "proxy")]
 pub use http_proxy::ExtensionHttpUpstream;
 
+#[cfg(feature = "proxy")]
+mod memory_proxy;
+#[cfg(feature = "proxy")]
+pub use memory_proxy::ExtensionMemoryUpstream;
+
 #[cfg(all(feature = "proxy", unix))]
 mod stdio_proxy;
 #[cfg(all(feature = "proxy", unix))]
