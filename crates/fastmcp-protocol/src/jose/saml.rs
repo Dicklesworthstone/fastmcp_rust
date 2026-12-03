@@ -797,8 +797,13 @@ fn verify_saml_assertion_inner(
     let (matched_key_id, assertion_digest) =
         verify_enveloped_xml_signature(assertion, sig_idx, signature_el, assertion_id, keys)?;
 
-    // Verify <saml:Issuer>.
+    // Verify <saml:Issuer> (SAML 2.0 Core §2.2.5: Format, if present, must be entity).
     let issuer_el = single_child_element(assertion, NS_SAML2_ASSERTION, "Issuer")?;
+    if let Some(format_attr) = issuer_el.attr(None, "Format") {
+        if format_attr != "urn:oasis:names:tc:SAML:2.0:nameid-format:entity" {
+            return Err(SamlVerificationError::InvalidClaims);
+        }
+    }
     let issuer = issuer_el.text_content()?;
     if issuer != keys.issuer() {
         return Err(SamlVerificationError::BindingMismatch);
@@ -913,6 +918,11 @@ fn validate_outer_response<'a>(
         if issuers.next().is_some() {
             return Err(SamlVerificationError::InvalidStructure);
         }
+        if let Some(format_attr) = issuer_el.attr(None, "Format") {
+            if format_attr != "urn:oasis:names:tc:SAML:2.0:nameid-format:entity" {
+                return Err(SamlVerificationError::InvalidClaims);
+            }
+        }
         if issuer_el.text_content()? != keys.issuer() {
             return Err(SamlVerificationError::BindingMismatch);
         }
@@ -932,7 +942,9 @@ fn verify_enveloped_xml_signature(
     assertion_id: &str,
     keys: &SamlVerificationKeys,
 ) -> Result<(String, Sha256Digest), SamlVerificationError> {
-    // Only SignedInfo, SignatureValue, and optional KeyInfo are allowed direct children.
+    // Only SignedInfo, SignatureValue, and optional KeyInfo are allowed direct children
+    // (no unexpected elements or non-whitespace text).
+    ensure_no_non_ws_text(signature_el)?;
     for child in &signature_el.children {
         if let XmlNode::Element(el) = child {
             let allowed = el.is_element(NS_XMLDSIG, "SignedInfo")
@@ -945,6 +957,7 @@ fn verify_enveloped_xml_signature(
     }
     let signed_info = single_child_element(signature_el, NS_XMLDSIG, "SignedInfo")?;
     let sig_value_el = single_child_element(signature_el, NS_XMLDSIG, "SignatureValue")?;
+    ensure_no_non_ws_text(signed_info)?;
 
     // Only CanonicalizationMethod, SignatureMethod, and Reference are allowed inside SignedInfo.
     for child in signed_info.child_elements() {
@@ -973,6 +986,7 @@ fn verify_enveloped_xml_signature(
 
     // Check single Reference targeting exactly #<assertion_id>
     let reference = single_child_element(signed_info, NS_XMLDSIG, "Reference")?;
+    ensure_no_non_ws_text(reference)?;
     for child in reference.child_elements() {
         let allowed = child.is_element(NS_XMLDSIG, "Transforms")
             || child.is_element(NS_XMLDSIG, "DigestMethod")
@@ -988,6 +1002,7 @@ fn verify_enveloped_xml_signature(
 
     // Check Transforms: MUST contain exactly [enveloped-signature, xml-exc-c14n#] in order.
     let transforms_el = single_child_element(reference, NS_XMLDSIG, "Transforms")?;
+    ensure_no_non_ws_text(transforms_el)?;
     let transform_children: Vec<&XmlElement> = transforms_el.child_elements().collect();
     if transform_children.len() != 2
         || !transform_children[0].is_element(NS_XMLDSIG, "Transform")
@@ -1097,6 +1112,7 @@ fn extract_key_info_hints(
     if key_infos.next().is_some() {
         return Err(SamlVerificationError::InvalidStructure);
     }
+    ensure_no_non_ws_text(key_info)?;
     let mut key_name = None;
     let mut cert_sha256 = None;
     let mut saw_x509_data = false;
@@ -1119,6 +1135,7 @@ fn extract_key_info_hints(
                 return Err(SamlVerificationError::InvalidStructure);
             }
             saw_x509_data = true;
+            ensure_no_non_ws_text(child)?;
             for x509_child in child.child_elements() {
                 if !x509_child.is_element(NS_XMLDSIG, "X509Certificate") {
                     return Err(SamlVerificationError::InvalidStructure);
@@ -1260,12 +1277,18 @@ fn validate_conditions(
         expectations.time.max_lifetime(),
     )?;
 
+    // SAML 2.0 Core §2.5.1.1: fail closed on any unimplemented condition element.
     let mut saw_restriction = false;
-    for restriction in conditions_el.child_elements_named(NS_SAML2_ASSERTION, "AudienceRestriction")
-    {
+    for child in conditions_el.child_elements() {
+        if !child.is_element(NS_SAML2_ASSERTION, "AudienceRestriction") {
+            return Err(SamlVerificationError::InvalidClaims);
+        }
         saw_restriction = true;
         let mut matched = false;
-        for aud in restriction.child_elements_named(NS_SAML2_ASSERTION, "Audience") {
+        for aud in child.child_elements() {
+            if !aud.is_element(NS_SAML2_ASSERTION, "Audience") {
+                return Err(SamlVerificationError::InvalidStructure);
+            }
             if aud.text_content()? == expectations.audience {
                 matched = true;
             }
@@ -1304,6 +1327,16 @@ fn validate_authn_statement(
                 return Err(SamlVerificationError::AuthenticationTooOld);
             }
         }
+        let session_index = authn_el.attr(None, "SessionIndex");
+        if let Some(idx) = session_index {
+            if idx.is_empty()
+                || idx.len() > MAX_SAML_ASSERTION_ID_BYTES
+                || idx.trim() != idx
+                || idx.chars().any(char::is_control)
+            {
+                return Err(SamlVerificationError::InvalidClaims);
+            }
+        }
         let context_class = authn_el
             .child_elements_named(NS_SAML2_ASSERTION, "AuthnContext")
             .next()
@@ -1314,7 +1347,7 @@ fn validate_authn_statement(
             .map(XmlElement::text_content)
             .transpose()?;
         if earliest_authn_instant.is_none() {
-            first_session_index = authn_el.attr(None, "SessionIndex").map(str::to_owned);
+            first_session_index = session_index.map(str::to_owned);
             first_authn_context_class = context_class;
         }
         earliest_authn_instant = Some(match earliest_authn_instant {
@@ -1719,6 +1752,20 @@ impl XmlElement {
         }
         Ok(out)
     }
+}
+
+fn ensure_no_non_ws_text(el: &XmlElement) -> Result<(), SamlVerificationError> {
+    for child in &el.children {
+        if let XmlNode::Text(text) = child {
+            if !text
+                .bytes()
+                .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            {
+                return Err(SamlVerificationError::InvalidStructure);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn single_child_element<'a>(
@@ -3300,6 +3347,159 @@ mod tests {
             verify_saml_assertion(signed_two_authns.as_bytes(), &keys(), &age_exp, now())
                 .unwrap_err(),
             SamlVerificationError::AuthenticationTooOld
+        );
+
+        // 8. Stray non-whitespace text inside <ds:SignedInfo> MUST fail InvalidStructure.
+        let stray_text = valid.replace(
+            "<ds:SignatureMethod ",
+            "smuggled-text<ds:SignatureMethod ",
+        );
+        assert_ne!(stray_text, valid);
+        assert_eq!(
+            verify_saml_assertion(stray_text.as_bytes(), &keys(), &base_expectations(), now())
+                .unwrap_err(),
+            SamlVerificationError::InvalidStructure
+        );
+
+        // 9. Mismatched outer Response vs inner SubjectConfirmationData @InResponseTo MUST fail
+        //    even when expectations.in_response_to is None!
+        let mismatched_irt_response = format!(
+            concat!(
+                r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp_irt_mm" Version="2.0" IssueInstant="{issue}" Destination="{rec}" InResponseTo="_different_req">"#,
+                r#"<saml:Issuer>{issuer}</saml:Issuer>"#,
+                r#"<samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>"#,
+                "{assertion}",
+                r#"</samlp:Response>"#
+            ),
+            issue = ISSUE,
+            rec = RECIPIENT,
+            issuer = ISSUER,
+            assertion = valid,
+        );
+        let mut no_irt_exp = base_expectations();
+        no_irt_exp.in_response_to = None;
+        assert_eq!(
+            verify_saml_assertion(
+                mismatched_irt_response.as_bytes(),
+                &keys(),
+                &no_irt_exp,
+                now(),
+            )
+            .unwrap_err(),
+            SamlVerificationError::BindingMismatch
+        );
+
+        // 10. Unimplemented <saml:Conditions> child (<saml:ProxyRestriction>) MUST fail closed.
+        let sign_raw_assertion = |unsigned_xml: &str, id: &str| -> String {
+            let parsed =
+                parse_xml_strict(unsigned_xml.as_bytes(), MAX_SAML_ASSERTION_BYTES).unwrap();
+            let c14n = canonicalize_exc_c14n(&parsed, &BTreeSet::new(), None).unwrap();
+            let digest = sha256_bounded(&c14n, MAX_C14N_OUTPUT_BYTES).unwrap();
+            let digest_b64 = BASE64_STANDARD.encode(digest.as_bytes());
+            let signed_info = format!(
+                concat!(
+                    r#"<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">"#,
+                    r#"<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>"#,
+                    r#"<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>"#,
+                    r##"<ds:Reference URI="#{id}">"##,
+                    r#"<ds:Transforms>"#,
+                    r#"<ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>"#,
+                    r#"<ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>"#,
+                    r#"</ds:Transforms>"#,
+                    r#"<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>"#,
+                    r#"<ds:DigestValue>{digest}</ds:DigestValue>"#,
+                    r#"</ds:Reference></ds:SignedInfo>"#
+                ),
+                id = id,
+                digest = digest_b64,
+            );
+            let si_el =
+                parse_xml_strict(signed_info.as_bytes(), MAX_SAML_ASSERTION_BYTES).unwrap();
+            let si_c14n = canonicalize_exc_c14n(&si_el, &BTreeSet::new(), None).unwrap();
+            let mut sig_out = vec![0u8; kp.public().modulus_len()];
+            kp.sign(
+                &ring::signature::RSA_PKCS1_SHA256,
+                &rng,
+                &si_c14n,
+                &mut sig_out,
+            )
+            .unwrap();
+            let sig_b64 = BASE64_STANDARD.encode(&sig_out);
+            let sig_block = format!(
+                r#"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">{signed_info}<ds:SignatureValue>{sig_b64}</ds:SignatureValue><ds:KeyInfo><ds:KeyName>saml-idp-key-1</ds:KeyName></ds:KeyInfo></ds:Signature>"#
+            );
+            unsigned_xml.replacen("</saml:Issuer>", &format!("</saml:Issuer>{sig_block}"), 1)
+        };
+
+        let unsigned_proxy_cond = format!(
+            concat!(
+                r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_assert_proxy_cond" Version="2.0" IssueInstant="{issue}">"#,
+                r#"<saml:Issuer>{issuer}</saml:Issuer>"#,
+                r#"<saml:Subject><saml:NameID>alice-saml-sub</saml:NameID>"#,
+                r#"<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">"#,
+                r#"<saml:SubjectConfirmationData Recipient="{rec}" NotOnOrAfter="{after}" InResponseTo="_req_12345"/>"#,
+                r#"</saml:SubjectConfirmation></saml:Subject>"#,
+                r#"<saml:Conditions NotBefore="{before}" NotOnOrAfter="{after}">"#,
+                r#"<saml:AudienceRestriction><saml:Audience>{aud}</saml:Audience></saml:AudienceRestriction>"#,
+                r#"<saml:ProxyRestriction Count="0"/>"#,
+                r#"</saml:Conditions>"#,
+                r#"<saml:AuthnStatement AuthnInstant="{authn}"/>"#,
+                r#"</saml:Assertion>"#
+            ),
+            issue = ISSUE,
+            issuer = ISSUER,
+            rec = RECIPIENT,
+            before = NOT_BEFORE,
+            after = NOT_AFTER,
+            aud = AUDIENCE,
+            authn = AUTHN,
+        );
+        let signed_proxy_cond = sign_raw_assertion(&unsigned_proxy_cond, "_assert_proxy_cond");
+        assert_eq!(
+            verify_saml_assertion(
+                signed_proxy_cond.as_bytes(),
+                &keys(),
+                &base_expectations(),
+                now(),
+            )
+            .unwrap_err(),
+            SamlVerificationError::InvalidClaims
+        );
+
+        // 11. Non-entity <saml:Issuer @Format> MUST fail InvalidClaims per SAML 2.0 §2.2.5.
+        let unsigned_bad_issuer_fmt = format!(
+            concat!(
+                r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_assert_bad_issfmt" Version="2.0" IssueInstant="{issue}">"#,
+                r#"<saml:Issuer Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">{issuer}</saml:Issuer>"#,
+                r#"<saml:Subject><saml:NameID>alice-saml-sub</saml:NameID>"#,
+                r#"<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">"#,
+                r#"<saml:SubjectConfirmationData Recipient="{rec}" NotOnOrAfter="{after}" InResponseTo="_req_12345"/>"#,
+                r#"</saml:SubjectConfirmation></saml:Subject>"#,
+                r#"<saml:Conditions NotBefore="{before}" NotOnOrAfter="{after}">"#,
+                r#"<saml:AudienceRestriction><saml:Audience>{aud}</saml:Audience></saml:AudienceRestriction>"#,
+                r#"</saml:Conditions>"#,
+                r#"<saml:AuthnStatement AuthnInstant="{authn}"/>"#,
+                r#"</saml:Assertion>"#
+            ),
+            issue = ISSUE,
+            issuer = ISSUER,
+            rec = RECIPIENT,
+            before = NOT_BEFORE,
+            after = NOT_AFTER,
+            aud = AUDIENCE,
+            authn = AUTHN,
+        );
+        let signed_bad_issuer_fmt =
+            sign_raw_assertion(&unsigned_bad_issuer_fmt, "_assert_bad_issfmt");
+        assert_eq!(
+            verify_saml_assertion(
+                signed_bad_issuer_fmt.as_bytes(),
+                &keys(),
+                &base_expectations(),
+                now(),
+            )
+            .unwrap_err(),
+            SamlVerificationError::InvalidClaims
         );
     }
 }
