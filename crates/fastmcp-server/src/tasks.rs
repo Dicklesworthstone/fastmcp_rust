@@ -49,6 +49,8 @@ mod control;
 mod creation;
 mod recovery;
 mod worker;
+#[cfg(test)]
+mod clock_tests;
 pub use authorization::{
     FinalTaskAccessMetadata, FinalTaskOperation, TaskAccessAction, TaskAccessAuthorizer,
     TaskExecutionAuthorizer,
@@ -1657,6 +1659,16 @@ impl<'a> FinalTaskRetirementAdmission<'a> {
 /// satisfied key before changing task, generation, notification, input, or
 /// dispatch-lease state. This history survives recovery and terminal
 /// transitions and is removed only when the task is reclaimed.
+///
+/// The store owns wire timestamps. Creation atomically assigns equal
+/// `createdAt` and `lastUpdatedAt` from its wall clock; every later task-state
+/// transition preserves `createdAt` and replaces `lastUpdatedAt` with its wall
+/// sample. Supplied timestamps are proposals, never clock authority. The
+/// retained notification and returned snapshot must contain the stamped task.
+/// Equal or regressing wall samples are valid: generations and independently
+/// sampled monotonic deadlines, not wire timestamps, govern ordering, leases,
+/// execution and retention. Sample both clocks within the same locked or
+/// transactional transition and reject unavailable time before mutating state.
 pub trait FinalTaskStore: Send + Sync {
     /// Reads redacted access metadata under the requesting caller's context.
     /// The framework authorizes this metadata before requesting any payload.
@@ -3360,6 +3372,7 @@ pub struct InMemoryFinalTaskStore {
     execution_limits: FinalTaskExecutionLimits,
     execution_admission: Arc<InMemoryFinalTaskExecutionAdmission>,
     clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+    wall_clock: Arc<dyn Fn() -> McpResult<FinalTaskTimestamp> + Send + Sync>,
     state: Arc<Mutex<InMemoryFinalTaskState>>,
     operator_generation: Option<u64>,
 }
@@ -4265,6 +4278,23 @@ impl InMemoryFinalTaskStore {
             .unwrap_or_else(|_| panic!("{TASK_PROCESS_UNAVAILABLE}"))
     }
 
+    /// Both time domains belong to one locked transition. A failed wall-clock
+    /// sample must precede every state change, including maintenance which can
+    /// retire an abandoned cancellation. Wire time never supplies a deadline.
+    fn sample_clocks(&self) -> McpResult<(Instant, FinalTaskTimestamp)> {
+        let now = self.sample_clock()?;
+        let timestamp = (self.wall_clock)();
+        self.process.verify()?;
+        Ok((now, timestamp?))
+    }
+
+    fn sample_clocks_or_panic(&self) -> (Instant, FinalTaskTimestamp) {
+        self.sample_clocks().unwrap_or_else(|_| {
+            self.process.assert_current();
+            panic!("In-memory Task clocks are unavailable")
+        })
+    }
+
     /// Default maximum retained tasks in one immutable principal partition.
     pub const DEFAULT_MAX_TASKS_PER_OWNER: usize = 1_024;
     /// Maximum configurable retained tasks in one principal partition.
@@ -4465,6 +4495,43 @@ impl InMemoryFinalTaskStore {
         Self::with_clock_and_payload_capacity(max_tasks, Self::DEFAULT_MAX_PAYLOAD_BYTES, clock)
     }
 
+    /// Creates a store with independent monotonic and wall-clock authorities.
+    /// Both callbacks run under the state mutex and must be bounded and
+    /// non-reentrant. The wall clock supplies canonical wire timestamps only;
+    /// equal or regressing samples never reset deadlines or private revisions.
+    pub fn with_clocks(
+        max_tasks: usize,
+        clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+        wall_clock: Arc<dyn Fn() -> McpResult<FinalTaskTimestamp> + Send + Sync>,
+    ) -> McpResult<Self> {
+        Self::with_clock(max_tasks, clock)?.with_wall_clock(wall_clock)
+    }
+
+    /// Installs the wire timestamp authority before this store is used.
+    /// A callback failure refuses the transition before retained state changes.
+    /// The callback may not re-enter this store or perform unbounded work.
+    pub fn with_wall_clock(
+        mut self,
+        wall_clock: Arc<dyn Fn() -> McpResult<FinalTaskTimestamp> + Send + Sync>,
+    ) -> McpResult<Self> {
+        self.process.verify()?;
+        let state = Arc::get_mut(&mut self.state)
+            .ok_or_else(|| {
+                McpError::invalid_params(
+                    "Task clock configuration requires an unpublished operator handle",
+                )
+            })?
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.next_generation != 0 || state.retention_journal.next_sequence != 0 {
+            return Err(McpError::invalid_params(
+                "Task clock configuration requires an unused task store",
+            ));
+        }
+        self.wall_clock = wall_clock;
+        Ok(self)
+    }
+
     /// Creates a byte-bounded store with an application-supplied monotonic clock.
     /// The clock has the same bounded, non-reentrant contract as [`Self::with_clock`].
     pub fn with_clock_and_payload_capacity(
@@ -4524,6 +4591,7 @@ impl InMemoryFinalTaskStore {
                 max_active.min(Self::DEFAULT_MAX_ACTIVE_TASKS_PER_OWNER),
             )),
             clock,
+            wall_clock: Arc::new(final_task_timestamp),
             state: Arc::new(Mutex::new(InMemoryFinalTaskState {
                 payload_accounting: InMemoryFinalTaskPayloadAccounting {
                     limit: max_payload_bytes,
@@ -4596,7 +4664,8 @@ impl InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reclaim_expired_in_memory_final_tasks(&mut state, self.sample_clock_or_panic());
+        let (now, timestamp) = self.sample_clocks_or_panic();
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         state.payload_accounting.total
     }
 
@@ -4614,8 +4683,8 @@ impl InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock_or_panic();
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks_or_panic();
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         state.tasks.len()
     }
 
@@ -4630,15 +4699,15 @@ impl InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock_or_panic();
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks_or_panic();
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         state.latest_notifications.get(task_id).cloned()
     }
 
     fn persist_task_with_work(
         &self,
-        task: FinalTask,
-        notification: FinalTaskStatusNotification,
+        mut task: FinalTask,
+        mut notification: FinalTaskStatusNotification,
         work_descriptor: FinalTaskWorkDescriptor,
         principal: Option<Sha256Digest>,
         operation: Option<FinalTaskOperation>,
@@ -4657,11 +4726,12 @@ impl InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
+        let (now, timestamp) = self.sample_clocks()?;
+        stamp_in_memory_final_task(&mut task, &mut notification, &timestamp, true);
         let expires_at = in_memory_final_task_expiry(&task, now)?;
         let execution_budget =
             new_in_memory_final_task_execution_budget(self.execution_limits, now)?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if state.tasks.contains_key(&task_id) {
             return Err(McpError::invalid_params("Task already exists"));
         }
@@ -4894,7 +4964,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reclaim_expired_in_memory_final_tasks(&mut state, self.sample_clock()?);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         let task_id = &expected.task().base().task_id;
         if state.generations.get(task_id) != Some(&expected.generation()) {
             return Ok(None);
@@ -4918,8 +4989,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         let task_id = &expected.task().base().task_id;
         if state.generations.get(task_id) != Some(&expected.generation()) {
             return Ok(None);
@@ -4930,12 +5001,11 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
         let retained = state.tasks.get(task_id).ok_or_else(|| {
             McpError::internal_error("In-memory final task is missing its retained task")
         })?;
+        let mut base = retained.base().clone();
+        base.status = FinalTaskStatus::Failed;
+        base.status_message = None;
         let task = FinalTask::Failed {
-            base: transition_terminal_final_task_base(
-                retained.base().clone(),
-                FinalTaskStatus::Failed,
-                None,
-            )?,
+            base,
             error: FinalTaskError {
                 code: (-32000).into(),
                 message: reason.to_owned(),
@@ -4948,6 +5018,7 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             task.clone(),
             final_task_notification(&task),
             now,
+            &timestamp,
             InMemoryFinalTaskInputMutation::ExecutionExpiry,
         )?;
         committed_in_memory_final_task_snapshot(&state, task_id).map(Some)
@@ -4959,8 +5030,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         // Due deadlines take priority over retry exhaustion. Each index has
         // at most one entry per live task; no snapshot of the corpus or scan
         // of retained terminal results is needed for a single candidate.
@@ -4978,8 +5049,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
 
     fn create_task(
         &self,
-        task: FinalTask,
-        notification: FinalTaskStatusNotification,
+        mut task: FinalTask,
+        mut notification: FinalTaskStatusNotification,
     ) -> McpResult<()> {
         self.process.verify()?;
         let task_id = task.base().task_id.clone();
@@ -4990,11 +5061,12 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
+        let (now, timestamp) = self.sample_clocks()?;
+        stamp_in_memory_final_task(&mut task, &mut notification, &timestamp, true);
         let expires_at = in_memory_final_task_expiry(&task, now)?;
         let execution_budget =
             new_in_memory_final_task_execution_budget(self.execution_limits, now)?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if state.tasks.contains_key(&task_id) {
             return Err(McpError::invalid_params("Task already exists"));
         }
@@ -5158,8 +5230,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         Ok(state.tasks.get(task_id).cloned())
     }
 
@@ -5169,8 +5241,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         let Some(task) = state.tasks.get(task_id).cloned() else {
             return Ok(None);
         };
@@ -5198,8 +5270,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if !state.tasks.contains_key(&task_id) {
             return Err(McpError::invalid_params("Task not found"));
         }
@@ -5208,6 +5280,7 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             task,
             notification,
             now,
+            &timestamp,
             InMemoryFinalTaskInputMutation::Clear,
         )?;
         Ok(())
@@ -5235,8 +5308,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
         if state.generations.get(&task_id) != Some(&expected.generation()) {
             return Ok(false);
         }
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if state.generations.get(&task_id) != Some(&expected.generation()) {
             return Ok(false);
         }
@@ -5245,6 +5318,7 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             task,
             notification,
             now,
+            &timestamp,
             InMemoryFinalTaskInputMutation::Clear,
         )?;
         Ok(true)
@@ -5273,8 +5347,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
         if state.generations.get(&task_id) != Some(&expected.generation()) {
             return Ok(None);
         }
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if state.generations.get(&task_id) != Some(&expected.generation()) {
             return Ok(None);
         }
@@ -5283,6 +5357,7 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             task,
             notification,
             now,
+            &timestamp,
             InMemoryFinalTaskInputMutation::Append(input_responses),
         )?;
         committed_in_memory_final_task_snapshot(&state, &task_id).map(Some)
@@ -5310,8 +5385,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
         if state.generations.get(&task_id) != Some(&expected.generation()) {
             return Ok(None);
         }
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if state.generations.get(&task_id) != Some(&expected.generation()) {
             return Ok(None);
         }
@@ -5320,6 +5395,7 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             task,
             notification,
             now,
+            &timestamp,
             InMemoryFinalTaskInputMutation::Clear,
         )?;
         committed_in_memory_final_task_snapshot(&state, &task_id).map(Some)
@@ -5357,8 +5433,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         let owns_exact_dispatch = state.handoff_leases.get(&task_id).is_some_and(|lease| {
             lease.current_generation == expected.generation()
                 && lease.dispatch_elected
@@ -5379,6 +5455,7 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             task,
             notification,
             now,
+            &timestamp,
             InMemoryFinalTaskInputMutation::Clear,
         )?;
         committed_in_memory_final_task_snapshot(&state, &task_id).map(Some)
@@ -5389,8 +5466,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
         expected: &FinalTaskSnapshot,
         owner_id: &str,
         dispatch_fence: u64,
-        task: FinalTask,
-        notification: FinalTaskStatusNotification,
+        mut task: FinalTask,
+        mut notification: FinalTaskStatusNotification,
     ) -> McpResult<Option<FinalTaskSnapshot>> {
         self.process.verify()?;
         let task_id = task.base().task_id.clone();
@@ -5403,19 +5480,14 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
                 "Working status updates require the same working Task and an elected owner",
             ));
         }
-        final_task_payload_bytes(
-            task.base(),
-            MAX_FINAL_TASK_METADATA_BYTES - FINAL_TASK_CANCELLATION_METADATA_RESERVE_BYTES,
-            "metadata",
-        )?;
         ensure_final_task_notification_matches_task(&task, &notification)?;
         validate_final_task_runtime_durations(&task)?;
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         let owns_exact_dispatch = state.handoff_leases.get(&task_id).is_some_and(|lease| {
             lease.current_generation == expected.generation()
                 && lease.dispatch_elected
@@ -5441,6 +5513,12 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
         // Both variants are Working. The transition validator preserves every
         // other base field, so only statusMessage and lastUpdatedAt can change.
         validate_final_task_transition(current, &task)?;
+        stamp_in_memory_final_task(&mut task, &mut notification, &timestamp, false);
+        final_task_payload_bytes(
+            task.base(),
+            MAX_FINAL_TASK_METADATA_BYTES - FINAL_TASK_CANCELLATION_METADATA_RESERVE_BYTES,
+            "metadata",
+        )?;
         let accepted_input_bytes = state
             .accepted_inputs
             .get(&task_id)
@@ -5516,8 +5594,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if state.generations.get(task_id) != Some(&expected.generation())
             || !state
                 .tasks
@@ -5573,8 +5651,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if state.generations.get(task_id) != Some(&expected.generation())
             || !state
                 .tasks
@@ -5606,8 +5684,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         let admission = self
             .execution_admission
             .state
@@ -5688,8 +5766,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if state.generations.get(task_id) != Some(&expected.generation())
             || !state
                 .tasks
@@ -5749,8 +5827,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         let current_generation = state
             .handoff_leases
             .get(task_id)
@@ -5803,8 +5881,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
 
         let admission = self
             .execution_admission
@@ -5878,8 +5956,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         let current_generation = state
             .handoff_leases
             .get(task_id)
@@ -5948,8 +6026,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if state.generations.get(task_id) != Some(&generation)
             || !state
                 .tasks
@@ -5995,8 +6073,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if in_memory_final_task_execution_exhaustion(&state, task_id, now).is_some() {
             return Ok(false);
         }
@@ -6054,8 +6132,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if in_memory_final_task_execution_exhaustion(&state, task_id, now).is_some() {
             return Ok(false);
         }
@@ -6116,8 +6194,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if !state.tasks.contains_key(task_id) {
             return Err(McpError::invalid_params("Task not found"));
         }
@@ -6135,8 +6213,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if state.generations.get(task_id) != Some(&expected.generation()) {
             return Ok(false);
         }
@@ -6172,8 +6250,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if state.generations.get(task_id) != Some(&expected.generation()) {
             return Ok(None);
         }
@@ -6206,20 +6284,13 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
         }
         replace_in_memory_final_task(
             &mut state,
-            cancelled_task.clone(),
+            cancelled_task,
             cancelled_notification,
             now,
+            &timestamp,
             InMemoryFinalTaskInputMutation::Clear,
         )?;
-        let generation = state.generations.get(task_id).copied().ok_or_else(|| {
-            McpError::internal_error("In-memory final task store lost a cancelled task generation")
-        })?;
-        Ok(Some(
-            FinalTaskSnapshot::new(cancelled_task, generation)
-                .with_creation_generation(in_memory_task_creation_generation(&state, task_id)?)
-                .with_authenticated_principal(state.authenticated_principals.get(task_id).copied())
-                .with_original_operation(state.original_operations.get(task_id).cloned()),
-        ))
+        committed_in_memory_final_task_snapshot(&state, task_id).map(Some)
     }
 
     fn is_cancellation_requested(&self, task_id: &FinalTaskId) -> McpResult<bool> {
@@ -6228,8 +6299,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if !state.tasks.contains_key(task_id) {
             return Err(McpError::invalid_params("Task not found"));
         }
@@ -6251,8 +6322,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.sample_clock()?;
-        reclaim_expired_in_memory_final_tasks(&mut state, now);
+        let (now, timestamp) = self.sample_clocks()?;
+        reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
         if state.generations.get(task_id) != Some(&generation) {
             return Ok(None);
         }
@@ -6333,6 +6404,30 @@ fn final_tasks_match_exactly(left: &FinalTask, right: &FinalTask) -> McpResult<b
         ))
     })?;
     Ok(left == right)
+}
+
+/// A store may stamp only the update timestamp while committing a transition.
+/// Compare every other wire field, including open-preserved result members,
+/// exactly. In particular, this never permits a different creation timestamp,
+/// identity, status, retention policy, input request, or application result.
+fn final_task_transition_matches_receipt(
+    prepared: &FinalTask,
+    committed: &FinalTask,
+) -> McpResult<bool> {
+    let mut prepared = serde_json::to_value(prepared).map_err(|_| {
+        McpError::internal_error("Could not encode prepared final task for receipt validation")
+    })?;
+    let mut committed = serde_json::to_value(committed).map_err(|_| {
+        McpError::internal_error("Could not encode committed final task for receipt validation")
+    })?;
+    let (Some(prepared), Some(committed)) =
+        (prepared.as_object_mut(), committed.as_object_mut())
+    else {
+        return Err(McpError::internal_error("Invalid final task receipt shape"));
+    };
+    prepared.remove("lastUpdatedAt");
+    committed.remove("lastUpdatedAt");
+    Ok(prepared == committed)
 }
 
 fn validate_final_task_runtime_durations(task: &FinalTask) -> McpResult<()> {
@@ -6582,11 +6677,31 @@ enum InMemoryFinalTaskInputMutation {
     Append(FinalTaskInputResponses),
 }
 
+fn stamp_in_memory_final_task(
+    task: &mut FinalTask,
+    notification: &mut FinalTaskStatusNotification,
+    timestamp: &FinalTaskTimestamp,
+    creation: bool,
+) {
+    let base = match task {
+        FinalTask::Working(base) | FinalTask::Cancelled(base) => base,
+        FinalTask::InputRequired { base, .. }
+        | FinalTask::Completed { base, .. }
+        | FinalTask::Failed { base, .. } => base,
+    };
+    if creation {
+        base.created_at = timestamp.clone();
+    }
+    base.last_updated_at = timestamp.clone();
+    notification.params.task = task.clone();
+}
+
 fn replace_in_memory_final_task(
     state: &mut InMemoryFinalTaskState,
-    task: FinalTask,
-    notification: FinalTaskStatusNotification,
+    mut task: FinalTask,
+    mut notification: FinalTaskStatusNotification,
     now: Instant,
+    timestamp: &FinalTaskTimestamp,
     input_mutation: InMemoryFinalTaskInputMutation,
 ) -> McpResult<()> {
     let task_id = task.base().task_id.clone();
@@ -6602,6 +6717,7 @@ fn replace_in_memory_final_task(
         .get(&task_id)
         .ok_or_else(|| McpError::invalid_params("Task not found"))?;
     validate_final_task_transition(current, &task)?;
+    stamp_in_memory_final_task(&mut task, &mut notification, timestamp, false);
     let input_key_history = prepare_in_memory_final_task_input_key_history(
         state.input_key_history.get(&task_id),
         Some(current),
@@ -6694,7 +6810,11 @@ fn replace_in_memory_final_task(
     Ok(())
 }
 
-fn reclaim_expired_in_memory_final_tasks(state: &mut InMemoryFinalTaskState, now: Instant) {
+fn reclaim_expired_in_memory_final_tasks(
+    state: &mut InMemoryFinalTaskState,
+    now: Instant,
+    timestamp: &FinalTaskTimestamp,
+) {
     // Visit only due entries while holding the shared store lock. Retaining
     // an expired entry until its transition succeeds preserves retryability
     // on generation exhaustion and cancellation-retirement failure. Collect
@@ -6729,7 +6849,12 @@ fn reclaim_expired_in_memory_final_tasks(state: &mut InMemoryFinalTaskState, now
             // Turn intent into a terminal state while this expired lease still
             // identifies the retiring owner. If a checked transition fails,
             // retaining the fence is safer than exposing working+cancellation.
-            let _ = terminalize_expired_in_memory_final_task_cancellation(state, &task_id, now);
+            let _ = terminalize_expired_in_memory_final_task_cancellation(
+                state,
+                &task_id,
+                now,
+                timestamp,
+            );
             continue;
         }
         let still_recoverable = state.generations.get(&task_id) == Some(&lease_generation)
@@ -6796,22 +6921,22 @@ fn terminalize_expired_in_memory_final_task_cancellation(
     state: &mut InMemoryFinalTaskState,
     task_id: &FinalTaskId,
     now: Instant,
+    timestamp: &FinalTaskTimestamp,
 ) -> McpResult<()> {
-    let Some(FinalTask::Working(base)) = state.tasks.get(task_id).cloned() else {
+    let Some(FinalTask::Working(mut base)) = state.tasks.get(task_id).cloned() else {
         return Err(McpError::internal_error(
             "Expired cancellation lease no longer owns a working final task",
         ));
     };
-    let task = FinalTask::Cancelled(transition_terminal_final_task_base(
-        base,
-        FinalTaskStatus::Cancelled,
-        None,
-    )?);
+    base.status = FinalTaskStatus::Cancelled;
+    base.status_message = None;
+    let task = FinalTask::Cancelled(base);
     replace_in_memory_final_task(
         state,
         task.clone(),
         final_task_notification(&task),
         now,
+        timestamp,
         InMemoryFinalTaskInputMutation::Clear,
     )
 }
@@ -9200,7 +9325,7 @@ impl FinalTaskRuntime {
             ctx.checkpoint()?;
         }
         let task = self.new_task_for_creation(status_message)?;
-        self.persist_new_with_work_while_service_ready(
+        let committed = self.persist_new_with_work_while_service_ready(
             &task,
             work_descriptor,
             principal,
@@ -9208,7 +9333,7 @@ impl FinalTaskRuntime {
             ctx,
         )?;
         Ok(CreateTaskResult {
-            task,
+            task: committed.into_task(),
             meta: None,
             additional: BTreeMap::new(),
         })
@@ -9371,8 +9496,8 @@ impl FinalTaskRuntime {
             return Err(stale_final_task_handoff_error());
         };
         let committed = self.validate_committed_transition(&current, &task, committed)?;
-        self.emit_committed(notification, &committed);
-        Ok(task)
+        self.emit_committed(&committed);
+        Ok(committed.into_task())
     }
 
     fn fenced_require_input(
@@ -9405,14 +9530,14 @@ impl FinalTaskRuntime {
             )?,
             input_requests,
         };
-        self.persist_fenced_handoff_transition_clearing_input(
+        let committed = self.persist_fenced_handoff_transition_clearing_input(
             &current,
             owner_id,
             dispatch_fence,
             false,
-            task.clone(),
+            task,
         )?;
-        Ok(task)
+        Ok(committed.into_task())
     }
 
     fn fenced_complete_task(
@@ -9436,14 +9561,14 @@ impl FinalTaskRuntime {
             )?,
             result,
         };
-        self.persist_fenced_handoff_transition_clearing_input(
+        let committed = self.persist_fenced_handoff_transition_clearing_input(
             &current,
             owner_id,
             dispatch_fence,
             false,
-            task.clone(),
+            task,
         )?;
-        Ok(task)
+        Ok(committed.into_task())
     }
 
     fn fenced_fail_task(
@@ -9470,14 +9595,14 @@ impl FinalTaskRuntime {
             )?,
             error,
         };
-        self.persist_fenced_handoff_transition_clearing_input(
+        let committed = self.persist_fenced_handoff_transition_clearing_input(
             &current,
             owner_id,
             dispatch_fence,
             false,
-            task.clone(),
+            task,
         )?;
-        Ok(task)
+        Ok(committed.into_task())
     }
 
     /// Authorization loss is a framework transition, never an application
@@ -9610,14 +9735,14 @@ impl FinalTaskRuntime {
             FinalTaskStatus::Cancelled,
             status_message,
         )?);
-        self.persist_fenced_handoff_transition_clearing_input(
+        let committed = self.persist_fenced_handoff_transition_clearing_input(
             &current,
             owner_id,
             dispatch_fence,
             true,
-            task.clone(),
+            task,
         )?;
-        Ok(task)
+        Ok(committed.into_task())
     }
 
     fn fenced_cancellation_requested(
@@ -9660,8 +9785,8 @@ impl FinalTaskRuntime {
             )?,
             input_requests,
         };
-        self.persist_transition_clearing_input(&current, task.clone())?;
-        Ok(task)
+        let committed = self.persist_transition_clearing_input(&current, task)?;
+        Ok(committed.into_task())
     }
 
     /// Applies matching typed input responses and returns the empty final acknowledgement.
@@ -9729,11 +9854,12 @@ impl FinalTaskRuntime {
             ));
         };
         let cancellation = self.validate_loaded_task_snapshot(cancellation, Some(task_id))?;
+        let committed_notification = final_task_notification(cancellation.task());
         let terminal_cancellation =
             self.validate_cancellation_store_result(current, &cancelled_task, cancellation)?;
         if terminal_cancellation {
             self.emit(
-                cancelled_notification,
+                committed_notification,
                 current.authenticated_principal(),
                 current.creation_generation(),
             );
@@ -9770,7 +9896,7 @@ impl FinalTaskRuntime {
                     )
                 })?;
                 if returned.generation() <= expected.generation()
-                    || !final_tasks_match_exactly(returned.task(), cancelled_task)?
+                    || !final_task_transition_matches_receipt(cancelled_task, returned.task())?
                 {
                     return Err(McpError::internal_error(
                         "Final task store substituted the intended terminal cancellation",
@@ -9870,8 +9996,8 @@ impl FinalTaskRuntime {
             FinalTaskStatus::Cancelled,
             status_message,
         )?);
-        self.persist_transition_clearing_input(&current, task.clone())?;
-        Ok(task)
+        let committed = self.persist_transition_clearing_input(&current, task)?;
+        Ok(committed.into_task())
     }
 
     /// Records a typed final tools/call result for a working task.
@@ -9894,8 +10020,8 @@ impl FinalTaskRuntime {
             )?,
             result,
         };
-        self.persist_transition_clearing_input(&current, task.clone())?;
-        Ok(task)
+        let committed = self.persist_transition_clearing_input(&current, task)?;
+        Ok(committed.into_task())
     }
 
     /// Records a typed final task failure for an active task.
@@ -9921,8 +10047,8 @@ impl FinalTaskRuntime {
             )?,
             error,
         };
-        self.persist_transition_clearing_input(&current, task.clone())?;
-        Ok(task)
+        let committed = self.persist_transition_clearing_input(&current, task)?;
+        Ok(committed.into_task())
     }
 
     fn load_optional_task_snapshot(
@@ -9965,7 +10091,7 @@ impl FinalTaskRuntime {
             ));
         }
         validate_final_task_transition(expected.task(), committed.task())?;
-        self.emit_committed(final_task_notification(committed.task()), &committed);
+        self.emit_committed(&committed);
         Ok(Some(committed))
     }
 
@@ -10160,7 +10286,7 @@ impl FinalTaskRuntime {
             || committed.creation_generation() != expected.creation_generation()
             || committed.authenticated_principal() != expected.authenticated_principal()
             || committed.original_operation() != expected.original_operation()
-            || !final_tasks_match_exactly(committed.task(), intended)?
+            || !final_task_transition_matches_receipt(intended, committed.task())?
         {
             return Err(McpError::internal_error(
                 "Final task store substituted a durable task transition",
@@ -10180,7 +10306,18 @@ impl FinalTaskRuntime {
     ) -> McpResult<FinalTaskSnapshot> {
         let committed =
             self.validate_loaded_task_snapshot(committed, Some(&intended.base().task_id))?;
-        if !final_tasks_match_exactly(committed.task(), intended)? {
+        let FinalTask::Working(mut prepared_base) = intended.clone() else {
+            return Err(McpError::internal_error(
+                "New final tasks must enter the working state",
+            ));
+        };
+        prepared_base.created_at = committed.task().base().created_at.clone();
+        if committed.task().base().created_at != committed.task().base().last_updated_at
+            || !final_task_transition_matches_receipt(
+                &FinalTask::Working(prepared_base),
+                committed.task(),
+            )?
+        {
             return Err(McpError::internal_error(
                 "Final task store substituted a newly created durable task",
             ));
@@ -10229,7 +10366,7 @@ impl FinalTaskRuntime {
         &self,
         task: FinalTask,
         work_descriptor: FinalTaskWorkDescriptor,
-    ) -> McpResult<()> {
+    ) -> McpResult<FinalTaskSnapshot> {
         let task_id = task.base().task_id.clone();
         let notification = final_task_notification(&task);
         self.validate_new_task_write(&task, &notification)?;
@@ -10243,9 +10380,9 @@ impl FinalTaskRuntime {
         // Creation has crossed the durable create-before-reply boundary. A
         // post-commit observer failure must never erase the client handle by
         // turning this accepted operation into an RPC error.
-        self.emit_committed(notification, &committed);
+        self.emit_committed(&committed);
         self.signal_task_service(task_id);
-        Ok(())
+        Ok(committed)
     }
 
     fn prepare_task_creation(
@@ -10295,7 +10432,7 @@ impl FinalTaskRuntime {
         principal: Option<Sha256Digest>,
         operation: Option<FinalTaskOperation>,
         ctx: Option<&McpContext>,
-    ) -> McpResult<()> {
+    ) -> McpResult<FinalTaskSnapshot> {
         let (permit, notification) =
             self.prepare_task_creation(task, &work_descriptor, principal, ctx)?;
         let task_id = task.base().task_id.clone();
@@ -10325,10 +10462,10 @@ impl FinalTaskRuntime {
         // and caller/service cancellation cannot revoke the returned handle.
         // A missed wakeup never rolls back or retries this proven create: the
         // service's bounded authoritative scan is the recovery backstop.
-        self.emit_committed(notification, &committed);
+        self.emit_committed(&committed);
         self.signal_task_service(task_id);
         drop(permit);
-        Ok(())
+        Ok(committed)
     }
 
     fn reserve_task_creation(
@@ -10423,7 +10560,7 @@ impl FinalTaskRuntime {
             ));
         };
         let committed = self.validate_committed_transition(expected, &task, committed)?;
-        self.emit_committed(notification, &committed);
+        self.emit_committed(&committed);
         if let Some(task_id) = wakeup_task_id {
             self.signal_task_service(task_id);
         }
@@ -10435,7 +10572,7 @@ impl FinalTaskRuntime {
         &self,
         expected: &FinalTaskSnapshot,
         task: FinalTask,
-    ) -> McpResult<()> {
+    ) -> McpResult<FinalTaskSnapshot> {
         let notification = final_task_notification(&task);
         self.validate_task_transition_write(expected, &task, &notification)?;
         let Some(committed) = self.store.replace_task_and_clear_input_if_current(
@@ -10449,8 +10586,8 @@ impl FinalTaskRuntime {
             ));
         };
         let committed = self.validate_committed_transition(expected, &task, committed)?;
-        self.emit_committed(notification, &committed);
-        Ok(())
+        self.emit_committed(&committed);
+        Ok(committed)
     }
 
     fn persist_fenced_handoff_transition_clearing_input(
@@ -10460,7 +10597,7 @@ impl FinalTaskRuntime {
         dispatch_fence: u64,
         cancellation_required: bool,
         task: FinalTask,
-    ) -> McpResult<()> {
+    ) -> McpResult<FinalTaskSnapshot> {
         let notification = final_task_notification(&task);
         self.validate_task_transition_write(expected, &task, &notification)?;
         let result = self
@@ -10483,8 +10620,8 @@ impl FinalTaskRuntime {
             return Err(stale_final_task_handoff_error());
         };
         let committed = self.validate_committed_transition(expected, &task, committed)?;
-        self.emit_committed(notification, &committed);
-        Ok(())
+        self.emit_committed(&committed);
+        Ok(committed)
     }
 
     /// Suppresses a notification already superseded when publication starts.
@@ -10494,7 +10631,6 @@ impl FinalTaskRuntime {
     /// callback runs while a backend transaction or record lock is retained.
     fn emit_committed(
         &self,
-        notification: FinalTaskStatusNotification,
         committed: &FinalTaskSnapshot,
     ) {
         let current = self.load_task_snapshot(&committed.task().base().task_id);
@@ -10506,7 +10642,7 @@ impl FinalTaskRuntime {
                 && final_tasks_match_exactly(current.task(), committed.task()).unwrap_or(false)
         }) {
             self.emit(
-                notification,
+                final_task_notification(committed.task()),
                 committed.authenticated_principal(),
                 committed.creation_generation(),
             );
@@ -19513,11 +19649,11 @@ mod tests {
                 .transpose()
                 .expect("configured fixture poll interval is a valid final task duration"),
         });
-        runtime
+        let committed = runtime
             .persist_new_with_work(task.clone(), final_test_work_descriptor())
             .expect("persist final task state fixture with durable work descriptor");
         CreateTaskResult {
-            task,
+            task: committed.into_task(),
             meta: None,
             additional: BTreeMap::new(),
         }
@@ -20340,6 +20476,10 @@ mod tests {
             Arc::new(
                 InMemoryFinalTaskStore::with_clock(max_tasks, clock)
                     .expect("positive bounded store capacity is valid")
+                    .with_wall_clock(Arc::new(|| {
+                        Ok(FinalTaskTimestamp::parse("2026-07-28T12:00:00.000Z").unwrap())
+                    }))
+                    .expect("fixed fixture wall time is valid")
                     .with_owner_capacity(
                         max_tasks,
                         InMemoryFinalTaskStore::DEFAULT_MAX_PAYLOAD_BYTES,
@@ -20927,7 +21067,12 @@ mod tests {
                 base.status_message = Some("x".repeat(100));
             }
             let limit = charge(&grown);
-            let store = InMemoryFinalTaskStore::with_payload_capacity(4, 2 * limit).unwrap();
+            let store = InMemoryFinalTaskStore::with_payload_capacity(4, 2 * limit)
+                .unwrap()
+                .with_wall_clock(Arc::new(|| {
+                    Ok(FinalTaskTimestamp::parse("2026-07-28T12:00:00.000Z").unwrap())
+                }))
+                .unwrap();
             assert_eq!(store.max_payload_bytes_per_owner(), limit);
             let alice = principal("alice", 1);
             let bob = principal("bob", 1);
@@ -21051,6 +21196,7 @@ mod tests {
             let store = InMemoryFinalTaskStore::new(4).unwrap();
             let task = final_working_task_with_ttl("owner-rebinding", 60_000);
             let current = insert(&store, task.clone(), Some(principal("alice", 1))).unwrap();
+            let task = current.task().clone();
             // Plant a changed backend owner independently of the immutable
             // charge. A future writer may not silently transfer quota to it.
             store
@@ -21076,7 +21222,7 @@ mod tests {
             let store = InMemoryFinalTaskStore::with_payload_capacity(2, 2 * limit).unwrap();
             let owner = principal("alice", 1);
             let current = insert(&store, task.clone(), Some(owner)).unwrap();
-            let mut cancelled_base = task.base().clone();
+            let mut cancelled_base = current.task().base().clone();
             cancelled_base.status = FinalTaskStatus::Cancelled;
             let cancelled = FinalTask::Cancelled(cancelled_base);
             let terminal = store
@@ -21784,6 +21930,107 @@ mod tests {
     }
 
     #[test]
+    fn task_02_creation_receipt_accepts_only_store_owned_timestamp_changes() {
+        let prepared = final_working_task_without_ttl("store-timestamp-create");
+        let store = Arc::new(RuntimeBoundaryProbeFinalTaskStore::new(prepared.clone()));
+        let runtime = FinalTaskRuntime::new(
+            store,
+            FinalTaskRuntimeConfig::new(60_000, None).unwrap(),
+            Arc::new(|_| {}),
+        );
+        let FinalTask::Working(mut base) = prepared.clone() else {
+            unreachable!();
+        };
+        let wall = FinalTaskTimestamp::parse("2026-08-01T00:00:00.000Z").unwrap();
+        base.created_at = wall.clone();
+        base.last_updated_at = wall.clone();
+        let committed = FinalTaskSnapshot::new(FinalTask::Working(base.clone()), 7);
+        let admitted = runtime
+            .validate_committed_new_task(&prepared, None, None, committed)
+            .expect("creation accepts the store's paired wall timestamps");
+        assert_eq!(admitted.task().base().created_at, wall);
+        assert_eq!(admitted.task().base().last_updated_at, wall);
+
+        let mut unequal = base.clone();
+        unequal.last_updated_at = prepared.base().last_updated_at.clone();
+        assert!(runtime
+            .validate_committed_new_task(
+                &prepared,
+                None,
+                None,
+                FinalTaskSnapshot::new(FinalTask::Working(unequal), 7),
+            )
+            .is_err());
+        base.status_message = Some("substituted application metadata".to_owned());
+        assert!(runtime
+            .validate_committed_new_task(
+                &prepared,
+                None,
+                None,
+                FinalTaskSnapshot::new(FinalTask::Working(base), 7),
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn task_02_transition_publishes_committed_wall_time_and_preserves_payload_checks() {
+        let initial = final_working_task_without_ttl("store-timestamp-transition");
+        let store = Arc::new(RuntimeBoundaryProbeFinalTaskStore::new(initial.clone()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observer = Arc::clone(&events);
+        let runtime = FinalTaskRuntime::new(
+            store.clone(),
+            FinalTaskRuntimeConfig::new(60_000, None).unwrap(),
+            Arc::new(move |notification| observer.lock().unwrap().push(notification.params.task)),
+        );
+        let expected = store.snapshot();
+        let intended = FinalTask::Completed {
+            base: transition_terminal_final_task_base(
+                initial.base().clone(),
+                FinalTaskStatus::Completed,
+                Some("finished".to_owned()),
+            )
+            .unwrap(),
+            result: serde_json::from_value(serde_json::json!({
+                "content": [],
+                "application": {"lastUpdatedAt": "must remain exact"}
+            }))
+            .unwrap(),
+        };
+        let mut stamped = intended.clone();
+        let FinalTask::Completed { base, .. } = &mut stamped else {
+            unreachable!();
+        };
+        base.last_updated_at = FinalTaskTimestamp::parse("2026-07-27T00:00:00.000Z").unwrap();
+        *store.transition_result_override.lock().unwrap() = Some(stamped.clone());
+        let committed = runtime
+            .persist_transition_clearing_input(&expected, intended.clone())
+            .expect("a regressed backend wall sample does not invalidate the commit");
+        assert!(committed.generation() > expected.generation());
+        assert!(final_tasks_match_exactly(committed.task(), &stamped).unwrap());
+        assert_eq!(events.lock().unwrap().len(), 1);
+        assert!(final_tasks_match_exactly(&events.lock().unwrap()[0], &stamped).unwrap());
+
+        let mut changed_creation = stamped.clone();
+        let FinalTask::Completed { base, .. } = &mut changed_creation else {
+            unreachable!();
+        };
+        base.created_at = base.last_updated_at.clone();
+        assert!(runtime
+            .validate_committed_transition(
+                &expected,
+                &intended,
+                FinalTaskSnapshot::new(changed_creation, committed.generation())
+                    .with_creation_generation(expected.creation_generation()),
+            )
+            .is_err());
+        let mut wire = serde_json::to_value(&stamped).unwrap();
+        wire["result"]["application"]["lastUpdatedAt"] = serde_json::json!("substituted");
+        let changed_payload: FinalTask = serde_json::from_value(wire).unwrap();
+        assert!(!final_task_transition_matches_receipt(&intended, &changed_payload).unwrap());
+    }
+
+    #[test]
     fn task_03_runtime_rejects_malformed_custom_store_read_without_mutating_the_snapshot() {
         let valid = final_working_task_without_ttl("task-runtime-custom-read");
         let task_id = valid.base().task_id.clone();
@@ -22431,6 +22678,7 @@ mod tests {
                         runtime.persist_fenced_handoff_transition_clearing_input(
                             &initial, OWNER, fence, false, awaiting,
                         )
+                        .map(|_| ())
                     }
                     AtomicTaskCommitPhase::Create => unreachable!(),
                 }
@@ -23239,13 +23487,21 @@ mod tests {
 
     #[test]
     fn task_02_final_metadata_payload_boundary_preserves_create_state() {
-        let store = InMemoryFinalTaskStore::new(1).unwrap();
+        let wall = Arc::new(Mutex::new(
+            FinalTaskTimestamp::parse("2026-07-28T12:00:00Z").unwrap(),
+        ));
+        let wall_reader = Arc::clone(&wall);
+        let store = InMemoryFinalTaskStore::new(1)
+            .unwrap()
+            .with_wall_clock(Arc::new(move || Ok(wall_reader.lock().unwrap().clone())))
+            .unwrap();
         let FinalTask::Working(mut base) = final_working_task_without_ttl("task-metadata-boundary")
         else {
             unreachable!();
         };
         base.status_message = Some(String::new());
-        base.last_updated_at = FinalTaskTimestamp::parse("2026-07-28T12:00:00Z").unwrap();
+        base.created_at = wall.lock().unwrap().clone();
+        base.last_updated_at = base.created_at.clone();
         let overhead = encoded_final_task_test_bytes(&base);
         let metadata_limit =
             MAX_FINAL_TASK_METADATA_BYTES - FINAL_TASK_CANCELLATION_METADATA_RESERVE_BYTES;
@@ -23269,6 +23525,7 @@ mod tests {
         base.status = FinalTaskStatus::Cancelled;
         base.last_updated_at =
             FinalTaskTimestamp::parse("2026-07-28T12:00:00.123456789+00:00").unwrap();
+        *wall.lock().unwrap() = base.last_updated_at.clone();
         assert_eq!(
             encoded_final_task_test_bytes(&base),
             MAX_FINAL_TASK_METADATA_BYTES,
@@ -23511,6 +23768,10 @@ mod tests {
             Arc::new(move || *clock.lock().unwrap()),
         )
         .unwrap()
+        .with_wall_clock(Arc::new(|| {
+            Ok(FinalTaskTimestamp::parse("2026-07-28T12:00:00.000Z").unwrap())
+        }))
+        .unwrap()
         .with_owner_capacity(2, limit)
         .unwrap();
         store
@@ -23683,16 +23944,21 @@ mod tests {
         let mut task = final_working_task_with_ttl("task-full-cancel", 60_000);
         if let FinalTask::Working(base) = &mut task {
             base.last_updated_at = FinalTaskTimestamp::parse("2026-07-28T12:00:00Z").unwrap();
+            base.created_at = base.last_updated_at.clone();
         }
         let task_id = task.base().task_id.clone();
         let initial_bytes = encoded_final_task_test_bytes(&task)
             + encoded_final_task_test_bytes(&final_task_notification(&task));
         for maximum_timestamp in [false, true] {
+            let wall = Arc::new(Mutex::new(task.base().created_at.clone()));
+            let wall_reader = Arc::clone(&wall);
             let store = Arc::new(
                 InMemoryFinalTaskStore::with_payload_capacity(
                     1,
                     initial_bytes + FINAL_TASK_CANCELLATION_RESERVE_BYTES,
                 )
+                .unwrap()
+                .with_wall_clock(Arc::new(move || Ok(wall_reader.lock().unwrap().clone())))
                 .unwrap()
                 .with_owner_capacity(1, initial_bytes + FINAL_TASK_CANCELLATION_RESERVE_BYTES)
                 .unwrap(),
@@ -23706,6 +23972,7 @@ mod tests {
                 base.status = FinalTaskStatus::Cancelled;
                 base.last_updated_at =
                     FinalTaskTimestamp::parse("2026-07-28T12:00:00.123456789+00:00").unwrap();
+                *wall.lock().unwrap() = base.last_updated_at.clone();
                 let cancelled = FinalTask::Cancelled(base);
                 assert!(
                     store
@@ -23737,6 +24004,8 @@ mod tests {
             let mut sibling = final_working_task_with_ttl("task-full-cancel-sibling", 60_000);
             if let FinalTask::Working(base) = &mut sibling {
                 base.status_message = Some("x".repeat(256));
+                base.created_at = task.base().created_at.clone();
+                base.last_updated_at = base.created_at.clone();
             }
             let sibling_id = sibling.base().task_id.clone();
             let sibling_charge = encoded_final_task_test_bytes(&sibling)
@@ -23750,12 +24019,15 @@ mod tests {
                 initial_bytes + 2 * sibling_charge + FINAL_TASK_CANCELLATION_RESERVE_BYTES;
             let now = Arc::new(Mutex::new(Instant::now()));
             let clock = Arc::clone(&now);
+            let timestamp = task.base().created_at.clone();
             let store = Arc::new(
                 InMemoryFinalTaskStore::with_clock_and_payload_capacity(
                     2,
                     capacity,
                     Arc::new(move || *clock.lock().unwrap()),
                 )
+                .unwrap()
+                .with_wall_clock(Arc::new(move || Ok(timestamp.clone())))
                 .unwrap()
                 .with_owner_capacity(2, capacity)
                 .unwrap(),
@@ -26341,6 +26613,10 @@ mod tests {
             Arc::new(move || *clock_reader.lock().unwrap()),
         )
         .unwrap()
+        .with_wall_clock(Arc::new(|| {
+            Ok(FinalTaskTimestamp::parse("2026-07-28T12:00:00.000Z").unwrap())
+        }))
+        .unwrap()
         .with_owner_capacity(4, InMemoryFinalTaskStore::DEFAULT_MAX_PAYLOAD_BYTES)
         .unwrap();
         (Arc::new(store), clock)
@@ -27522,7 +27798,7 @@ mod tests {
             .expire_task_execution_if_current(&forged)
             .unwrap()
             .unwrap();
-        assert_eq!(expired.task().base().created_at, task.base().created_at);
+        assert_eq!(expired.task().base().created_at, snapshot.task().base().created_at);
         assert_eq!(expired.task().base().ttl_ms, task.base().ttl_ms);
         assert!(matches!(expired.task(), FinalTask::Failed { .. }));
         assert!(store.retained_payload_bytes() <= store.max_payload_bytes());
@@ -29944,7 +30220,11 @@ mod tests {
     }
 
     fn assert_input_key_history_limit(count_limit: bool, over_limit: bool) {
-        let store = InMemoryFinalTaskStore::default();
+        let store = InMemoryFinalTaskStore::default()
+            .with_wall_clock(Arc::new(|| {
+                Ok(FinalTaskTimestamp::parse("2026-07-28T12:00:00.000Z").unwrap())
+            }))
+            .unwrap();
         let working = final_working_task_without_ttl("task-key-history-bound");
         let task_id = working.base().task_id.clone();
         store
@@ -30174,7 +30454,13 @@ mod tests {
     }
 
     fn assert_outstanding_input_schema_identity(change_schema: bool) {
-        let store = Arc::new(InMemoryFinalTaskStore::default());
+        let store = Arc::new(
+            InMemoryFinalTaskStore::default()
+                .with_wall_clock(Arc::new(|| {
+                    Ok(FinalTaskTimestamp::parse("2026-07-28T12:00:00.000Z").unwrap())
+                }))
+                .unwrap(),
+        );
         let runtime = final_task_runtime(Arc::clone(&store), Arc::new(AtomicBool::new(false)));
         let working = final_working_task_without_ttl("task-outstanding-schema-identity");
         let task_id = working.base().task_id.clone();
@@ -30322,6 +30608,7 @@ mod tests {
             .get_task_snapshot(&task_id)
             .expect("read task snapshot")
             .expect("snapshot exists");
+        let base = snapshot.task().base().clone();
         let before_store_state = input_key_store_snapshot(&store, &task_id);
 
         // Attempt 1: Change key "query" from Roots to Sampling.
@@ -30436,7 +30723,11 @@ mod tests {
     #[test]
     fn task_02_b_input_key_history_retains_unmodified_outstanding_keys() {
         assert_outstanding_input_schema_identity(false);
-        let store = InMemoryFinalTaskStore::default();
+        let store = InMemoryFinalTaskStore::default()
+            .with_wall_clock(Arc::new(|| {
+                Ok(FinalTaskTimestamp::parse("2026-07-28T12:00:00.000Z").unwrap())
+            }))
+            .unwrap();
         let working = final_working_task_without_ttl("task-key-history-retain-matching");
         let task_id = working.base().task_id.clone();
         let mut base = working.base().clone();
@@ -30477,13 +30768,10 @@ mod tests {
         }
 
         // Retain "query" alone with matching kind (Roots)
+        let mut same_base = snapshot.task().base().clone();
+        same_base.status_message = Some("retaining query with matching kind".to_owned());
         let replacement_same = FinalTask::InputRequired {
-            base: transition_final_task_base(
-                base.clone(),
-                FinalTaskStatus::InputRequired,
-                Some("retaining query with matching kind".to_owned()),
-            )
-            .expect("base transition is valid"),
+            base: same_base,
             input_requests: initial_requests.clone(),
         };
         assert!(
@@ -30525,13 +30813,10 @@ mod tests {
             serde_json::from_value(serde_json::json!({"method": "roots/list"}))
                 .expect("typed roots input request"),
         );
+        let mut extended_base = snapshot_2.task().base().clone();
+        extended_base.status_message = Some("retaining query and adding query-2".to_owned());
         let replacement_extended = FinalTask::InputRequired {
-            base: transition_final_task_base(
-                base,
-                FinalTaskStatus::InputRequired,
-                Some("retaining query and adding query-2".to_owned()),
-            )
-            .expect("base transition is valid"),
+            base: extended_base,
             input_requests: updated_requests,
         };
         assert!(
@@ -30579,6 +30864,7 @@ mod tests {
             .get_task_snapshot(&task_id)
             .expect("working task snapshot is readable")
             .expect("working task snapshot is retained");
+        let working = working_snapshot.task().clone();
 
         let mut cancelled_base = working.base().clone();
         cancelled_base.status = FinalTaskStatus::Cancelled;
@@ -30629,7 +30915,11 @@ mod tests {
 
     #[test]
     fn task_03_in_memory_store_generation_rejects_aba_replacement() {
-        let store = InMemoryFinalTaskStore::default();
+        let store = InMemoryFinalTaskStore::default()
+            .with_wall_clock(Arc::new(|| {
+                Ok(FinalTaskTimestamp::parse("2026-07-28T12:00:00.000Z").unwrap())
+            }))
+            .unwrap();
         let working = final_working_task_without_ttl("task-generation-aba");
         let task_id = working.base().task_id.clone();
         store
@@ -30897,6 +31187,8 @@ mod tests {
             .get_task_snapshot(&task_id)
             .expect("stored task snapshot is readable")
             .expect("created task is retained");
+        let task = snapshot_before.task().clone();
+        let notification = store.latest_notification(&task_id).unwrap();
         let task_before = serde_json::to_value(snapshot_before.task())
             .expect("serialize retained task before rejection");
         let notification_before = serde_json::to_value(&notification)
@@ -31230,12 +31522,13 @@ mod tests {
             .store
             .create_task(notification.params.task.clone(), notification.clone())
             .unwrap();
-        let creation_generation = runtime
+        let committed = runtime
             .store
             .get_task_snapshot(&notification.params.task.base().task_id)
             .unwrap()
-            .unwrap()
-            .creation_generation();
+            .unwrap();
+        let creation_generation = committed.creation_generation();
+        let notification = final_task_notification(committed.task());
         for expected in 1..=2 {
             runtime.emit(notification.clone(), None, creation_generation);
             assert_eq!(retired_events.load(AtomicOrdering::SeqCst), 0);

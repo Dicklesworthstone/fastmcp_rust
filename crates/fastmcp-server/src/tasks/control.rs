@@ -594,13 +594,7 @@ impl FinalTaskRuntime {
         let snapshot = self.validate_loaded_task_snapshot(snapshot, Some(task_id))?;
         let snapshot = match self.expire_control_snapshot(ctx, &snapshot).await? {
             Some(expired) => {
-                self.emit_control_commit(
-                    ctx,
-                    action,
-                    final_task_notification(expired.task()),
-                    &expired,
-                )
-                .await;
+                self.emit_control_commit(ctx, action, &expired).await;
                 expired
             }
             None => snapshot,
@@ -663,7 +657,7 @@ impl FinalTaskRuntime {
                 .replace_task_and_append_input_if_current_with_context(
                     admission,
                     task.clone(),
-                    notification.clone(),
+                    notification,
                     outstanding_responses,
                 );
             let result = settle_request_control(
@@ -687,13 +681,8 @@ impl FinalTaskRuntime {
                     .is_ok()
                 && let Some(expired) = self.expire_control_snapshot(ctx, &current).await?
             {
-                self.emit_control_commit(
-                    ctx,
-                    TaskAccessAction::Update,
-                    final_task_notification(expired.task()),
-                    &expired,
-                )
-                .await;
+                self.emit_control_commit(ctx, TaskAccessAction::Update, &expired)
+                    .await;
             }
             let Some(committed) = result? else {
                 return Err(McpError::invalid_params(
@@ -708,7 +697,7 @@ impl FinalTaskRuntime {
             if matches!(task, FinalTask::Working(_)) {
                 self.signal_task_service(task_id.clone());
             }
-            self.emit_control_commit(ctx, TaskAccessAction::Update, notification, &committed)
+            self.emit_control_commit(ctx, TaskAccessAction::Update, &committed)
                 .await;
             Ok(UpdateTaskResult::default())
         })
@@ -766,7 +755,7 @@ impl FinalTaskRuntime {
                 .request_cancellation_and_clear_input_if_current_with_context(
                     admission,
                     cancelled_task.clone(),
-                    notification.clone(),
+                    notification,
                 );
             let cancellation = settle_request_control(
                 self,
@@ -801,13 +790,8 @@ impl FinalTaskRuntime {
                 })?;
             receipt.committed();
             if retained {
-                self.emit_control_commit(
-                    ctx,
-                    TaskAccessAction::Cancel,
-                    notification,
-                    &cancellation,
-                )
-                .await;
+                self.emit_control_commit(ctx, TaskAccessAction::Cancel, &cancellation)
+                    .await;
             }
             Ok(FinalCancelTaskResult::default())
         })
@@ -916,13 +900,8 @@ impl FinalTaskRuntime {
             .await?;
         let committed = match self.expire_control_snapshot(ctx, &committed).await? {
             Some(expired) => {
-                self.emit_control_commit(
-                    ctx,
-                    TaskAccessAction::Cancel,
-                    final_task_notification(expired.task()),
-                    &expired,
-                )
-                .await;
+                self.emit_control_commit(ctx, TaskAccessAction::Cancel, &expired)
+                    .await;
                 expired
             }
             None => committed,
@@ -967,7 +946,6 @@ impl FinalTaskRuntime {
         &self,
         ctx: &McpContext,
         action: TaskAccessAction,
-        notification: FinalTaskStatusNotification,
         committed: &FinalTaskSnapshot,
     ) {
         let Ok(current) = self.read_control_successor(ctx, action, committed).await else {
@@ -975,13 +953,7 @@ impl FinalTaskRuntime {
         };
         let current = match self.expire_control_snapshot(ctx, &current).await {
             Ok(Some(expired)) => {
-                self.emit_control_notification(
-                    ctx,
-                    action,
-                    final_task_notification(expired.task()),
-                    &expired,
-                )
-                .await;
+                self.emit_control_notification(ctx, action, &expired).await;
                 return;
             }
             Ok(None) => current,
@@ -995,7 +967,7 @@ impl FinalTaskRuntime {
         {
             return;
         }
-        self.emit_control_notification(ctx, action, notification, committed)
+        self.emit_control_notification(ctx, action, committed)
             .await;
     }
 
@@ -1003,9 +975,11 @@ impl FinalTaskRuntime {
         &self,
         ctx: &McpContext,
         action: TaskAccessAction,
-        notification: FinalTaskStatusNotification,
         committed: &FinalTaskSnapshot,
     ) {
+        // Storage owns the committed timestamps. Reconstruct the event from
+        // that exact receipt, never from the earlier proposed transition.
+        let notification = final_task_notification(committed.task());
         if self
             .authorize_original_operation(ctx, action, committed.original_operation())
             .is_err()
@@ -1271,7 +1245,7 @@ fn validate_control_cancellation_receipt(
                 )
             })?;
             if returned.generation() <= expected.generation()
-                || !final_tasks_match_exactly(returned.task(), cancelled_task)?
+                || !final_task_transition_matches_receipt(cancelled_task, returned.task())?
             {
                 return Err(McpError::internal_error(
                     "Final task store substituted the intended terminal cancellation",

@@ -3533,6 +3533,31 @@ surface. These client observations cover the executor-backed stdio and memory
 paths; they do not imply readiness of other client transports, durable task
 workers, credentials, or the entire application.
 
+### Store-owned Task timestamps
+
+`FinalTaskStore` assigns wire timestamps inside the same atomic transition
+that retains the Task, notification, revision, and deadline. Creation assigns
+the same wall-clock sample to `createdAt` and `lastUpdatedAt`; later status,
+input, completion, failure, and cancellation transitions preserve `createdAt`
+and stamp `lastUpdatedAt` again. Creation responses, worker results, and
+notifications use the committed snapshot returned by the store.
+
+`InMemoryFinalTaskStore::with_clocks` accepts separate monotonic and wall-clock
+callbacks. Existing capacity and execution-limit constructors can use
+`.with_wall_clock(...)` before the store has been used or an operator handle
+has been published. The wall callback returns `McpResult<TaskTimestamp>` and
+must be bounded and non-reentrant because both clocks are sampled under the
+store mutex. The default wall clock renders UTC with millisecond precision.
+A failed wall sample refuses the operation before retained state changes.
+
+Equal or backward wall-clock samples remain visible without changing the
+strictly increasing private revision. Retention, lease, and execution deadlines
+use the independent monotonic clock and retain their original limits.
+Custom stores must also assign timestamps atomically and return the actual
+committed values; receipt validation still requires every other task and
+authority field to match. This clock separation does not add restart durability
+to the process-local in-memory store.
+
 ### Asynchronous Task worker transitions
 
 With `tasks` enabled, an elected `FinalTaskInitialWork` or

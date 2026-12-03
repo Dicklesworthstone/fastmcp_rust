@@ -1874,6 +1874,10 @@ mod tests {
         let clock = Arc::clone(&now);
         let store = Arc::new(
             InMemoryFinalTaskStore::with_clock(4, Arc::new(move || *clock.lock().unwrap()))
+                .unwrap()
+                .with_wall_clock(Arc::new(|| {
+                    Ok(FinalTaskTimestamp::parse("2026-07-28T12:00:00.000Z").unwrap())
+                }))
                 .unwrap(),
         );
         let runtime = FinalTaskRuntime::new(
@@ -1964,6 +1968,10 @@ mod tests {
         let clock = Arc::clone(&now);
         let store = Arc::new(
             InMemoryFinalTaskStore::with_clock(4, Arc::new(move || *clock.lock().unwrap()))
+                .unwrap()
+                .with_wall_clock(Arc::new(|| {
+                    Ok(FinalTaskTimestamp::parse("2026-07-28T12:00:00.000Z").unwrap())
+                }))
                 .unwrap(),
         );
         let registration = Arc::new(());
@@ -2003,7 +2011,7 @@ mod tests {
         let _observer = runtime.add_owned_notification_emitter(Arc::new(move |_, _| {
             count.fetch_add(1, Ordering::SeqCst);
         }));
-        runtime.emit_committed(final_task_notification(&original), &committed);
+        runtime.emit_committed(&committed);
         let current = store
             .get_task_snapshot(&original.base().task_id)
             .unwrap()
@@ -2354,6 +2362,10 @@ mod tests {
         let mut probe = ProbeStore::new();
         probe.inner =
             InMemoryFinalTaskStore::with_clock(4, Arc::new(move || *clock.lock().unwrap()))
+                .unwrap()
+                .with_wall_clock(Arc::new(|| {
+                    Ok(FinalTaskTimestamp::parse("2026-07-28T12:00:00.000Z").unwrap())
+                }))
                 .unwrap();
         let (store, runtime, id, registration) = fixture_with_store(probe);
         let original = store.inner.get_task_snapshot(&id).unwrap().unwrap();
@@ -3669,7 +3681,7 @@ mod tests {
         assert!(ready_task_control(runtime.notification_matches_task_access_async(
             &caller,
             &admitted,
-            &final_task_notification(&newer),
+            &store.inner.inner.latest_notification(&id).unwrap(),
         ))
         .unwrap());
     }
@@ -3945,8 +3957,8 @@ mod tests {
             _ => panic!("fixture must retain a working Task"),
         }
         let event = final_task_notification(&task);
-        store.inner.inner.replace_task(task, event.clone()).unwrap();
-        event
+        store.inner.inner.replace_task(task, event).unwrap();
+        store.inner.inner.latest_notification(id).unwrap()
     }
 
     #[test]

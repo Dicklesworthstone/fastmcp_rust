@@ -127,7 +127,7 @@ impl FinalTaskRuntime {
             self.emit_embedding_commit(&ctx, &committed).await;
             drop(permit);
             Ok(CreateTaskResult {
-                task,
+                task: committed.task().clone(),
                 meta: None,
                 additional: BTreeMap::new(),
             })
@@ -182,7 +182,7 @@ impl FinalTaskRuntime {
             let pending = self.store.create_task_with_operation_with_context(
                 admission,
                 task.clone(),
-                notification.clone(),
+                notification,
                 work_descriptor,
                 principal,
                 operation.clone(),
@@ -197,11 +197,11 @@ impl FinalTaskRuntime {
             // observer I/O, revocation or failure cannot erase the handle.
             // The admission permit remains charged across every suspension.
             self.signal_task_service(task.base().task_id.clone());
-            self.emit_control_commit(ctx, TaskAccessAction::Create, notification, &committed)
+            self.emit_control_commit(ctx, TaskAccessAction::Create, &committed)
                 .await;
             drop(permit);
             Ok(CreateTaskResult {
-                task,
+                task: committed.task().clone(),
                 meta: None,
                 additional: BTreeMap::new(),
             })

@@ -423,7 +423,6 @@ impl FinalTaskHandoffAuthority {
             let uncertain = Arc::clone(&self.pending_write.uncertain);
             let provider_ctx = Arc::clone(&ctx);
             let provider_authority = Arc::clone(&authority);
-            let provider_notification = notification.clone();
             let future = CallerContextFuture::new(ctx.cx(), async move {
                 let authorize = || {
                     if abort.load(TaskServiceOrdering::Acquire) {
@@ -443,11 +442,11 @@ impl FinalTaskHandoffAuthority {
                 };
                 let operation = if status_only {
                     provider_authority.runtime.store.update_working_status_for_handoff_with_context(
-                        admission, task.clone(), provider_notification,
+                        admission, task.clone(), notification,
                     )
                 } else {
                     provider_authority.runtime.store.replace_task_and_clear_input_for_handoff_with_context(
-                        admission, task.clone(), provider_notification,
+                        admission, task.clone(), notification,
                     )
                 };
                 let outcome = await_worker_write(
@@ -505,8 +504,7 @@ impl FinalTaskHandoffAuthority {
             drop(observer);
             // A validated committed receipt is authoritative. Publication is
             // best effort and cannot replace it with a late cancellation.
-            authority.emit_worker_commit(&ctx, notification, &committed)
-                .await;
+            authority.emit_worker_commit(&ctx, &committed).await;
             Ok(committed.task().clone())
         })
     }
@@ -543,9 +541,9 @@ impl WorkerAuthority {
     async fn emit_worker_commit(
         &self,
         ctx: &McpContext,
-        notification: FinalTaskStatusNotification,
         committed: &FinalTaskSnapshot,
     ) {
+        let notification = final_task_notification(committed.task());
         let metadata = FinalTaskAccessMetadata::new(
             self.task_id.clone(),
             committed.generation(),

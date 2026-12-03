@@ -164,10 +164,11 @@
 //!
 //! # Why the clock is injected
 //!
-//! `InMemoryFinalTaskStore::with_clock` takes the monotonic retention clock as
-//! a parameter. Every time-dependent assertion below advances that counter
+//! `InMemoryFinalTaskStore::with_clocks` takes independent monotonic retention
+//! and wall clocks. Every time-dependent assertion below advances its authority
 //! explicitly. No assertion sleeps, and none compares against `Instant::now()`,
-//! so none of them can pass or fail because of machine load.
+//! so none of them can pass or fail because of machine load. Wire timestamps
+//! come from the injected store clock, not a writer's proposed Task payload.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -179,7 +180,7 @@ use std::sync::Mutex;
 use fastmcp_core::{McpError, McpResult};
 use fastmcp_protocol::FinalTaskId;
 use fastmcp_protocol::tasks_extension::{
-    Task, TaskStatusNotification, TaskStatusNotificationParams,
+    Task, TaskStatusNotification, TaskStatusNotificationParams, TaskTimestamp,
 };
 use fastmcp_server::{
     FinalTaskRetentionDeadline, FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSnapshot,
@@ -198,6 +199,7 @@ struct Fixture {
     store: Arc<InMemoryFinalTaskStore>,
     advanced_ms: Arc<AtomicU64>,
     base: Instant,
+    wall_now: Arc<Mutex<TaskTimestamp>>,
     /// Taken from the created task rather than reconstructed, so the tests
     /// cannot disagree with the store about which identifier they mean.
     id: FinalTaskId,
@@ -209,11 +211,23 @@ impl Fixture {
     fn new(task_id: &str, ttl_ms: u64) -> Self {
         let base = Instant::now();
         let advanced_ms = Arc::new(AtomicU64::new(0));
+        let wall_now = Arc::new(Mutex::new(
+            TaskTimestamp::parse("2026-07-28T12:00:00.000Z").expect("valid fixture wall time"),
+        ));
         let store = Arc::new(
-            InMemoryFinalTaskStore::with_clock(4, {
-                let advanced_ms = Arc::clone(&advanced_ms);
-                Arc::new(move || base + Duration::from_millis(advanced_ms.load(Ordering::SeqCst)))
-            })
+            InMemoryFinalTaskStore::with_clocks(
+                4,
+                {
+                    let advanced_ms = Arc::clone(&advanced_ms);
+                    Arc::new(move || {
+                        base + Duration::from_millis(advanced_ms.load(Ordering::SeqCst))
+                    })
+                },
+                {
+                    let wall_now = Arc::clone(&wall_now);
+                    Arc::new(move || Ok(wall_now.lock().unwrap().clone()))
+                },
+            )
             .expect("a positive capacity yields a store"),
         );
         let task: Task = serde_json::from_value(serde_json::json!({
@@ -242,8 +256,15 @@ impl Fixture {
             store,
             advanced_ms,
             base,
+            wall_now,
             id,
         }
+    }
+
+    /// Changes wire timestamp authority without moving any retention deadline.
+    fn set_wall(&self, stamp: &str) {
+        *self.wall_now.lock().unwrap() =
+            TaskTimestamp::parse(stamp).expect("valid fixture wall time");
     }
 
     /// Moves the store's authoritative clock BACKWARDS, to the given offset
@@ -612,7 +633,7 @@ fn b28_durable_time_authority() {
     );
 }
 
-/// Builds a `working` replacement for TASK carrying a distinguishable stamp.
+/// Builds a `working` replacement with a proposed wire timestamp.
 fn stamped_replacement(stamp: &str) -> (Task, TaskStatusNotification) {
     let task: Task = serde_json::from_value(serde_json::json!({
         "taskId": TASK,
@@ -653,6 +674,7 @@ fn b31_revision_order_is_a_chain() {
 
     // Writer A wins the race.
     let (task_a, notif_a) = stamped_replacement("2026-07-28T12:01:00.000Z");
+    fixture.set_wall("2026-07-28T12:01:00.000Z");
     assert!(
         fixture
             .store
@@ -666,6 +688,7 @@ fn b31_revision_order_is_a_chain() {
     // Writer B loses, with the read it actually made. Its write does not
     // interleave and does not overwrite A's.
     let (task_b, notif_b) = stamped_replacement("2026-07-28T12:02:00.000Z");
+    fixture.set_wall("2026-07-28T12:02:00.000Z");
     assert!(
         !fixture
             .store
@@ -682,6 +705,7 @@ fn b31_revision_order_is_a_chain() {
     // Writer B re-reads and extends the new head. This is the only way
     // forward, and it works.
     let (task_b2, notif_b2) = stamped_replacement("2026-07-28T12:03:00.000Z");
+    fixture.set_wall("2026-07-28T12:03:00.000Z");
     assert!(
         fixture
             .store
@@ -702,6 +726,7 @@ fn b31_revision_order_is_a_chain() {
     assert_ne!(g2.generation(), g1.generation());
     assert_ne!(g2.generation(), g0.generation());
     let (stale, stale_notif) = stamped_replacement("2026-07-28T12:04:00.000Z");
+    fixture.set_wall("2026-07-28T12:04:00.000Z");
     assert!(
         !fixture
             .store
@@ -1017,6 +1042,7 @@ fn b24_persist_ambiguous_commit() {
     });
 
     // The commit lands.
+    fixture.set_wall("2026-07-28T12:05:00.000Z");
     assert!(
         fixture
             .store
@@ -1034,6 +1060,7 @@ fn b24_persist_ambiguous_commit() {
     // AMBIGUITY: the caller never saw that result. It retries the IDENTICAL
     // call with the IDENTICAL expectation, which is the only thing it can
     // safely do.
+    fixture.set_wall("2026-07-28T12:06:00.000Z");
     assert!(
         !fixture
             .store
@@ -1159,15 +1186,30 @@ impl MinimalBackend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    /// Samples this fixture backend's fixed wall authority under its state lock.
+    fn stamp_task(task: &mut Task, created_at: Option<TaskTimestamp>) {
+        let now = TaskTimestamp::parse("2026-07-28T12:10:00.000Z")
+            .expect("valid backend-owned wall time");
+        let base = match task {
+            Task::Working(base) | Task::Cancelled(base) => base,
+            Task::InputRequired { base, .. }
+            | Task::Completed { base, .. }
+            | Task::Failed { base, .. } => base,
+        };
+        base.created_at = created_at.unwrap_or_else(|| now.clone());
+        base.last_updated_at = now;
+    }
 }
 
 impl FinalTaskStore for MinimalBackend {
-    fn create_task(&self, task: Task, _notification: TaskStatusNotification) -> McpResult<()> {
+    fn create_task(&self, mut task: Task, _notification: TaskStatusNotification) -> McpResult<()> {
         let id = task.base().task_id.clone();
         let mut state = self.locked();
         if state.contains_key(&id) {
             return Err(McpError::invalid_params("duplicate task identifier"));
         }
+        Self::stamp_task(&mut task, None);
         state.insert(id, (task, 1, 1));
         Ok(())
     }
@@ -1186,12 +1228,13 @@ impl FinalTaskStore for MinimalBackend {
             }))
     }
 
-    fn replace_task(&self, task: Task, _notification: TaskStatusNotification) -> McpResult<()> {
+    fn replace_task(&self, mut task: Task, _notification: TaskStatusNotification) -> McpResult<()> {
         let id = task.base().task_id.clone();
         let mut state = self.locked();
         let Some((slot, generation, _)) = state.get_mut(&id) else {
             return Err(McpError::invalid_params("unknown task identifier"));
         };
+        Self::stamp_task(&mut task, Some(slot.base().created_at.clone()));
         *slot = task;
         *generation += 1;
         Ok(())
@@ -1200,7 +1243,7 @@ impl FinalTaskStore for MinimalBackend {
     fn replace_task_if_current(
         &self,
         expected: &FinalTaskSnapshot,
-        task: Task,
+        mut task: Task,
         _notification: TaskStatusNotification,
     ) -> McpResult<bool> {
         let id = task.base().task_id.clone();
@@ -1211,6 +1254,7 @@ impl FinalTaskStore for MinimalBackend {
         if *generation != expected.generation() {
             return Ok(false);
         }
+        Self::stamp_task(&mut task, Some(slot.base().created_at.clone()));
         *slot = task;
         *generation += 1;
         Ok(true)
