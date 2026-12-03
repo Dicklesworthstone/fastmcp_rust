@@ -56,7 +56,7 @@ use super::oidc::{
 };
 use super::policy::{
     EnterpriseClientAuthentication, EnterpriseProfile, ID_JAG_TOKEN_TYPE, IdJagGrantedScopeSet,
-    JWT_BEARER_GRANT, TOKEN_EXCHANGE_GRANT,
+    JWT_BEARER_GRANT, RequestedEnterpriseScopeSet, TOKEN_EXCHANGE_GRANT,
 };
 use super::replay::{
     IdentityAssertionExchangeGuard, IdentityAssertionReplay, IdentityAssertionReplayError,
@@ -1833,6 +1833,227 @@ impl EnterpriseExchangeDriver {
         Ok((outcome, observation))
     }
 
+    /// Stage 1 (RFC 8693, SAML 2.0 branch): consumes a one-shot replay-fenced
+    /// [`super::saml::VerifiedSamlAssertionGrant`] at the IdP token endpoint
+    /// over the guarded HTTPS transport and returns a branch-tagged
+    /// [`super::saml::SamlExchangedIdJag`].
+    ///
+    /// Preserves strict OIDC/SAML branch isolation (`EnterpriseAuthBranch::Saml`)
+    /// while reusing the exact same single-flight permit, caller deadline,
+    /// redirect refusal, TLS peer-provenance verification, and signed ID-JAG
+    /// admission boundary as OIDC exchanges.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exchange_saml_grant_for_id_jag(
+        &self,
+        cx: &Cx,
+        grant: super::saml::VerifiedSamlAssertionGrant,
+        idp_client_secret: &EnterpriseClientSecret,
+        id_jag_keys: &IdJagVerificationKeys,
+        idp_tenant: TenantExpectation<'_>,
+        resource_tenant: ResourceTenantExpectation<'_>,
+        requested_scopes_override: Option<&RequestedEnterpriseScopeSet>,
+        received_at: SystemTime,
+    ) -> Result<
+        (
+            EnterpriseResponseOutcome<super::saml::SamlExchangedIdJag>,
+            EnterpriseExchangeObservation,
+        ),
+        EnterpriseExchangeError,
+    > {
+        self.exchange_saml_grant_using(
+            cx,
+            grant,
+            ExchangeCredentials::Local(idp_client_secret),
+            id_jag_keys,
+            idp_tenant,
+            resource_tenant,
+            requested_scopes_override,
+            received_at,
+        )
+        .await
+    }
+
+    /// Stage 1 (RFC 8693, SAML 2.0 branch) using a protected IdP credential
+    /// provider bound to `expected_snapshot`.
+    ///
+    /// Profile, response policy, key authority, tenancy, and scope bounds are
+    /// admitted before any credential read or network dispatch; credential
+    /// revocation invalidates the pending stage before response admission.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exchange_saml_grant_for_id_jag_with_provider(
+        &self,
+        cx: &Cx,
+        grant: super::saml::VerifiedSamlAssertionGrant,
+        provider: &EnterpriseClientCredentialProvider,
+        expected_snapshot: &EnterpriseIdentitySnapshotKey,
+        id_jag_keys: &IdJagVerificationKeys,
+        idp_tenant: TenantExpectation<'_>,
+        resource_tenant: ResourceTenantExpectation<'_>,
+        requested_scopes_override: Option<&RequestedEnterpriseScopeSet>,
+        received_at: SystemTime,
+    ) -> Result<
+        (
+            EnterpriseResponseOutcome<super::saml::SamlExchangedIdJag>,
+            EnterpriseExchangeObservation,
+        ),
+        EnterpriseExchangeError,
+    > {
+        self.exchange_saml_grant_using(
+            cx,
+            grant,
+            ExchangeCredentials::Protected {
+                provider,
+                expected_snapshot,
+            },
+            id_jag_keys,
+            idp_tenant,
+            resource_tenant,
+            requested_scopes_override,
+            received_at,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_saml_grant_using(
+        &self,
+        cx: &Cx,
+        grant: super::saml::VerifiedSamlAssertionGrant,
+        credentials: ExchangeCredentials<'_>,
+        id_jag_keys: &IdJagVerificationKeys,
+        idp_tenant: TenantExpectation<'_>,
+        resource_tenant: ResourceTenantExpectation<'_>,
+        requested_scopes_override: Option<&RequestedEnterpriseScopeSet>,
+        received_at: SystemTime,
+    ) -> Result<
+        (
+            EnterpriseResponseOutcome<super::saml::SamlExchangedIdJag>,
+            EnterpriseExchangeObservation,
+        ),
+        EnterpriseExchangeError,
+    > {
+        let admitted = crate::http_auth::caller::with_caller(cx, admit_exchange_caller)?;
+        let clock = ExchangeClock::new(received_at, admitted.now());
+        let profile = &self.inner.profile;
+        if grant.profile() != profile
+            || grant.response_policy() != self.inner.response_policy
+            || id_jag_keys.issuer() != profile.idp_issuer()
+            || id_jag_keys.generation() != profile.id_jag_key_generation()
+            || !matches_tenant(grant.identity().tenant(), idp_tenant)
+        {
+            return Err(EnterpriseExchangeError::ResponseRejected(
+                EnterpriseResponseError::PolicyBindingMismatch,
+            ));
+        }
+        if let Some(override_scopes) = requested_scopes_override {
+            let allowed = profile.requested_scopes().as_slice();
+            if (!allowed.is_empty() && override_scopes.as_slice().is_empty())
+                || !override_scopes
+                    .as_slice()
+                    .iter()
+                    .all(|scope| allowed.contains(scope))
+            {
+                return Err(EnterpriseExchangeError::InvalidPolicy);
+            }
+        }
+        let input_deadline = clock.deadline(grant.assertion().not_on_or_after())?;
+        let deadline = ExchangeDeadline::new(
+            &admitted,
+            &clock,
+            input_deadline,
+            self.inner.fetcher.policy().deadline(),
+        )?;
+        let permit = credentials.acquire_permit(&self.inner.busy)?;
+        let (credential, deadline) = credentials
+            .acquire(
+                &admitted,
+                profile,
+                EnterpriseCredentialRole::Idp,
+                deadline,
+                None,
+                || Ok(()),
+            )
+            .await?;
+        let (request, pending) = super::saml::build_saml_to_id_jag_exchange_request_with_secret(
+            grant,
+            profile,
+            credential.as_str()?,
+            requested_scopes_override,
+            clock.wall_now()?,
+        )
+        .map_err(|err| match err {
+            super::saml::SamlExchangeError::AssertionExpired => EnterpriseExchangeError::TimedOut,
+            super::saml::SamlExchangeError::ScopeExpansion => {
+                EnterpriseExchangeError::InvalidPolicy
+            }
+            super::saml::SamlExchangeError::ExchangeEncoding(enc) => enc,
+            super::saml::SamlExchangeError::ResponseRejected(resp) => {
+                EnterpriseExchangeError::ResponseRejected(resp)
+            }
+            super::saml::SamlExchangeError::ProfileMismatch
+            | super::saml::SamlExchangeError::InvalidConfiguration
+            | super::saml::SamlExchangeError::Verification(_)
+            | super::saml::SamlExchangeError::MetadataDrift
+            | super::saml::SamlExchangeError::MetadataKeyPinMismatch
+            | super::saml::SamlExchangeError::ReplayDetected
+            | super::saml::SamlExchangeError::ReplayCapacityExhausted => {
+                EnterpriseExchangeError::ResponseRejected(
+                    EnterpriseResponseError::PolicyBindingMismatch,
+                )
+            }
+        })?;
+        let response = self
+            .dispatch_post(
+                &admitted,
+                &self.inner.idp_token_url,
+                &request,
+                deadline,
+                &credential,
+                Arc::clone(&permit),
+                || Ok(()),
+            )
+            .await?;
+        let observation = EnterpriseExchangeObservation {
+            endpoint: profile.idp_token_endpoint().to_owned(),
+            provenance: response.provenance().clone(),
+        };
+        let outcome = deadline.admit_response(&admitted, || {
+            pending
+                .admit_id_jag_response(
+                    EnterpriseTokenResponse {
+                        status: response.status(),
+                        headers: response.headers(),
+                        body: response.body(),
+                    },
+                    id_jag_keys,
+                    idp_tenant,
+                    resource_tenant,
+                    clock.wall_now()?,
+                )
+                .map_err(|err| match err {
+                    super::saml::SamlExchangeError::ScopeExpansion => {
+                        EnterpriseExchangeError::ResponseRejected(
+                            EnterpriseResponseError::ScopeRejected,
+                        )
+                    }
+                    super::saml::SamlExchangeError::ResponseRejected(resp) => {
+                        EnterpriseExchangeError::ResponseRejected(resp)
+                    }
+                    _ => EnterpriseExchangeError::ResponseRejected(
+                        EnterpriseResponseError::PolicyBindingMismatch,
+                    ),
+                })
+        })?;
+        credential.check()?;
+        if let EnterpriseResponseOutcome::Success { value, .. } = &outcome {
+            let expires_at_monotonic = clock.deadline(value.id_jag().effective_expires_at)?;
+            if Instant::now() >= expires_at_monotonic {
+                return Err(EnterpriseExchangeError::TimedOut);
+            }
+        }
+        Ok((outcome, observation))
+    }
+
     /// Stage 2 (RFC 7523): consumes the first-stage exchange's sealed ID-JAG
     /// owner at the Resource AS for a resource-bound final MCP access token.
     ///
@@ -2609,6 +2830,22 @@ pub(super) fn build_confidential_token_request<'a>(
     client_secret: &'a str,
     fields: &mut Vec<(&str, &'a str)>,
 ) -> Result<GuardedHttpRequest, EnterpriseExchangeError> {
+    build_confidential_token_request_with_limit(
+        auth,
+        client_id,
+        client_secret,
+        fields,
+        MAX_ENTERPRISE_EXCHANGE_FORM_BYTES,
+    )
+}
+
+pub(super) fn build_confidential_token_request_with_limit<'a>(
+    auth: EnterpriseClientAuthentication,
+    client_id: &'a str,
+    client_secret: &'a str,
+    fields: &mut Vec<(&str, &'a str)>,
+    max_form_bytes: usize,
+) -> Result<GuardedHttpRequest, EnterpriseExchangeError> {
     let basic_header = match auth {
         EnterpriseClientAuthentication::ClientSecretBasic => {
             let encoded_id = encode_form_component(client_id);
@@ -2641,7 +2878,7 @@ pub(super) fn build_confidential_token_request<'a>(
             .saturating_add(encoded_name.as_str().len())
             .saturating_add(1)
             .saturating_add(encoded_value.as_str().len());
-        if total_len > MAX_ENTERPRISE_EXCHANGE_FORM_BYTES {
+        if total_len > max_form_bytes {
             return Err(EnterpriseExchangeError::EncodingFailed);
         }
         encoded_fields.push((encoded_name, encoded_value));

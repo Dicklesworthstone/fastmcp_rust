@@ -881,14 +881,14 @@ pub(super) trait ExchangePoster: Send + Sync {
     >;
 }
 
-struct RecordedPost {
-    host: String,
-    content_type: String,
-    has_authorization: bool,
-    body: String,
+pub(in crate::http_auth::enterprise) struct RecordedPost {
+    pub(in crate::http_auth::enterprise) host: String,
+    pub(in crate::http_auth::enterprise) content_type: String,
+    pub(in crate::http_auth::enterprise) has_authorization: bool,
+    pub(in crate::http_auth::enterprise) body: String,
 }
 
-struct ScriptedExchangePoster {
+pub(in crate::http_auth::enterprise) struct ScriptedExchangePoster {
     responses: std::sync::Mutex<
         std::collections::VecDeque<Result<GuardedHttpFetchResponse, GuardedHttpFetchError>>,
     >,
@@ -898,7 +898,9 @@ struct ScriptedExchangePoster {
 }
 
 impl ScriptedExchangePoster {
-    fn new(responses: Vec<Result<GuardedHttpFetchResponse, GuardedHttpFetchError>>) -> Arc<Self> {
+    pub(in crate::http_auth::enterprise) fn new(
+        responses: Vec<Result<GuardedHttpFetchResponse, GuardedHttpFetchError>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             responses: std::sync::Mutex::new(responses.into()),
             recorded: std::sync::Mutex::new(Vec::new()),
@@ -907,7 +909,7 @@ impl ScriptedExchangePoster {
         })
     }
 
-    fn take_recorded(&self) -> Vec<RecordedPost> {
+    pub(in crate::http_auth::enterprise) fn take_recorded(&self) -> Vec<RecordedPost> {
         std::mem::take(&mut *self.recorded.lock().unwrap())
     }
 }
@@ -961,7 +963,7 @@ fn test_fetcher() -> GuardedHttpFetcher {
     GuardedHttpFetcher::new(policy).expect("webpki guarded fetcher")
 }
 
-fn ok_exchange_response(
+pub(in crate::http_auth::enterprise) fn ok_exchange_response(
     host: &str,
     root_identity: &str,
     body: Vec<u8>,
@@ -985,7 +987,7 @@ fn ok_exchange_response(
     }
 }
 
-fn driver_with_poster(
+pub(in crate::http_auth::enterprise) fn driver_with_poster(
     selected: EnterpriseProfile,
     poster: Arc<ScriptedExchangePoster>,
 ) -> (EnterpriseExchangeDriver, String) {
@@ -1011,7 +1013,7 @@ fn driver_with_poster(
     )
 }
 
-fn run_exchange_async<T>(f: impl Future<Output = T>) -> T {
+pub(in crate::http_auth::enterprise) fn run_exchange_async<T>(f: impl Future<Output = T>) -> T {
     let rt = asupersync::runtime::RuntimeBuilder::current_thread()
         .with_reactor(asupersync::runtime::reactor::create_reactor().expect("reactor"))
         .build()
@@ -1019,7 +1021,7 @@ fn run_exchange_async<T>(f: impl Future<Output = T>) -> T {
     rt.block_on(f)
 }
 
-async fn protected_exchange_provider(
+pub(in crate::http_auth::enterprise) async fn protected_exchange_provider(
     cx: &Cx,
     fixture: &CredentialStoreFixture,
     selected: &EnterpriseProfile,

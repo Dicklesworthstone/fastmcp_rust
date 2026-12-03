@@ -15,17 +15,20 @@
 //!   principal substitution even when issuer, subject, and tenant strings match.
 //! - `EnterpriseBranchReadiness` keeps OIDC and SAML readiness strictly
 //!   independent so one branch can never mask the other.
-//! - `build_saml_to_id_jag_exchange_request` consumes a one-shot
-//!   `VerifiedSamlAssertionGrant` and constructs the RFC 8693 token-exchange
-//!   POST (`subject_token_type=urn:ietf:params:oauth:token-type:saml2`,
-//!   `requested_token_type=urn:ietf:params:oauth:token-type:id-jag`) feeding
-//!   into the exact same signed ID-JAG admission boundary (`EnterpriseIdJagResponse`).
+//! - `build_saml_to_id_jag_exchange_request` and
+//!   `EnterpriseExchangeDriver::exchange_saml_grant_for_id_jag` /
+//!   `exchange_saml_grant_for_id_jag_with_provider` consume a one-shot
+//!   `VerifiedSamlAssertionGrant`, post the RFC 8693 token-exchange request
+//!   (`subject_token_type=urn:ietf:params:oauth:token-type:saml2`,
+//!   `requested_token_type=urn:ietf:params:oauth:token-type:id-jag`) over the
+//!   guarded HTTPS transport, and feed into the exact same signed ID-JAG
+//!   admission boundary (`EnterpriseIdJagResponse`).
 //!
 //! No-claim boundary: this module provides bounded local SAML verification,
-//! metadata-drift pinning, in-process replay fencing, and RFC 8693 exchange
-//! request/response codecs. Browser SSO launch, ACS HTTP reception, durable
-//! multi-node replay storage, and live external IdP interop remain deployment
-//! responsibilities outside this unit.
+//! metadata-drift pinning, in-process replay fencing, and guarded HTTPS RFC
+//! 8693 Stage-1 SAML-to-ID-JAG exchange. Browser SSO launch, ACS HTTP
+//! reception, durable multi-node replay storage, and live external IdP interop
+//! remain deployment responsibilities outside this unit.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -45,8 +48,8 @@ pub use fastmcp_protocol::jose::saml::{
     MAX_SAML_SUBJECT_BYTES, NS_EXC_C14N, NS_SAML2_ASSERTION, NS_SAML2_METADATA, NS_SAML2_PROTOCOL,
     NS_XMLDSIG, SAML2_CM_BEARER, SAML2_STATUS_SUCCESS, SamlAssertionExpectations, SamlRsaKeySpec,
     SamlSubjectId, SamlTenantId, SamlVerificationError, SamlVerificationKeys,
-    VerifiedSamlAssertion, admit_saml_idp_metadata, validate_saml_entity_id, verify_saml_assertion,
-    verify_standalone_saml_assertion,
+    VerifiedSamlAssertion, admit_saml_idp_metadata, validate_saml_entity_id,
+    validate_saml_expectations, verify_saml_assertion, verify_standalone_saml_assertion,
 };
 use fastmcp_transport::GuardedHttpRequest;
 
@@ -56,7 +59,7 @@ use super::policy::{
 use super::response::{
     EnterpriseClientSecret, EnterpriseExchangeError, EnterpriseIdJagResponse,
     EnterpriseResponseError, EnterpriseResponseOutcome, EnterpriseResponsePolicy,
-    EnterpriseTokenResponse, build_confidential_token_request,
+    EnterpriseTokenResponse, build_confidential_token_request_with_limit,
 };
 
 /// RFC 8693 §3 token type identifier for SAML 2.0 assertions.
@@ -65,6 +68,10 @@ pub const SAML2_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:saml2";
 pub const SAML2_BEARER_GRANT: &str = "urn:ietf:params:oauth:grant-type:saml2-bearer";
 /// Maximum entries retained by one in-process `SamlAssertionReplayGuard`.
 pub const MAX_SAML_REPLAY_ENTRIES: usize = 16_384;
+/// Maximum `application/x-www-form-urlencoded` body size for RFC 8693 SAML
+/// token exchange (fits a full `MAX_SAML_ASSERTION_BYTES` base64url payload
+/// plus bounded client credentials and exchange parameters).
+pub const MAX_SAML_EXCHANGE_FORM_BYTES: usize = 96 * 1_024;
 
 /// Redacted SAML admission and exchange diagnostics. Never exposes XML,
 /// assertions, keys, secrets, subjects, or peer bodies.
@@ -386,8 +393,19 @@ impl SamlIdentityProviderPolicy {
         if config.policy_generation == 0
             || config.verification_keys.issuer() != config.entity_id
             || validate_saml_entity_id(&config.entity_id).is_err()
-            || validate_saml_entity_id(&config.expected_audience).is_err()
         {
+            return Err(SamlExchangeError::InvalidConfiguration);
+        }
+        let static_expectations = SamlAssertionExpectations {
+            audience: &config.expected_audience,
+            recipient: &config.expected_acs_recipient,
+            in_response_to: None,
+            tenant: config.tenant.as_expectation(),
+            tenant_attribute_name: config.tenant_attribute_name.as_deref(),
+            max_authentication_age: config.max_authentication_age,
+            time: config.time_policy,
+        };
+        if validate_saml_expectations(&static_expectations).is_err() {
             return Err(SamlExchangeError::InvalidConfiguration);
         }
         let actual_digest = sha256_bounded(metadata_xml, MAX_SAML_METADATA_BYTES)
@@ -477,6 +495,17 @@ impl SamlIdentityProviderPolicy {
         }
     }
 
+    fn check_metadata_not_expired(&self, now: SystemTime) -> Result<(), SamlExchangeError> {
+        if let Some(valid_until) = self.metadata.valid_until() {
+            if now >= valid_until {
+                return Err(SamlExchangeError::Verification(
+                    SamlVerificationError::Expired,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Cryptographically verifies a SAML `<saml:Assertion>` or `<samlp:Response>`
     /// against this policy without reserving replay state.
     pub fn verify_assertion(
@@ -485,6 +514,7 @@ impl SamlIdentityProviderPolicy {
         in_response_to: Option<&str>,
         now: SystemTime,
     ) -> Result<VerifiedSamlAssertion, SamlExchangeError> {
+        self.check_metadata_not_expired(now)?;
         let exp = self.expectations(in_response_to);
         verify_saml_assertion(xml, &self.config.verification_keys, &exp, now)
             .map_err(SamlExchangeError::Verification)
@@ -502,6 +532,7 @@ impl SamlIdentityProviderPolicy {
         replay_guard: &SamlAssertionReplayGuard,
         now: SystemTime,
     ) -> Result<VerifiedSamlAssertionGrant, SamlExchangeError> {
+        self.check_metadata_not_expired(now)?;
         if profile.idp_issuer() != self.config.entity_id {
             return Err(SamlExchangeError::ProfileMismatch);
         }
@@ -513,6 +544,10 @@ impl SamlIdentityProviderPolicy {
             now,
         )
         .map_err(SamlExchangeError::Verification)?;
+
+        if assertion.not_on_or_after() <= now {
+            return Err(SamlExchangeError::AssertionExpired);
+        }
 
         let retain_until = assertion
             .not_on_or_after()
@@ -659,6 +694,14 @@ impl VerifiedSamlAssertionGrant {
     pub const fn policy_generation(&self) -> u64 {
         self.policy_generation
     }
+
+    pub(super) const fn profile(&self) -> &EnterpriseProfile {
+        &self.profile
+    }
+
+    pub(super) const fn response_policy(&self) -> EnterpriseResponsePolicy {
+        self.response_policy
+    }
 }
 
 impl fmt::Debug for VerifiedSamlAssertionGrant {
@@ -703,6 +746,14 @@ impl PendingSamlIdJagExchange {
         resource_tenant: ResourceTenantExpectation<'_>,
         received_at: SystemTime,
     ) -> Result<EnterpriseResponseOutcome<SamlExchangedIdJag>, SamlExchangeError> {
+        let tenant_matches = match (self.saml_identity.tenant(), idp_tenant) {
+            (None, TenantExpectation::SingleTenant) => true,
+            (Some(actual), TenantExpectation::Exact(expected)) => actual == expected,
+            _ => false,
+        };
+        if !tenant_matches {
+            return Err(SamlExchangeError::ProfileMismatch);
+        }
         let outcome = self
             .profile
             .admit_id_jag_response(
@@ -799,6 +850,22 @@ pub fn build_saml_to_id_jag_exchange_request(
     requested_scopes_override: Option<&RequestedEnterpriseScopeSet>,
     now: SystemTime,
 ) -> Result<(GuardedHttpRequest, PendingSamlIdJagExchange), SamlExchangeError> {
+    build_saml_to_id_jag_exchange_request_with_secret(
+        grant,
+        profile,
+        client_secret.as_str(),
+        requested_scopes_override,
+        now,
+    )
+}
+
+pub(super) fn build_saml_to_id_jag_exchange_request_with_secret(
+    grant: VerifiedSamlAssertionGrant,
+    profile: &EnterpriseProfile,
+    client_secret: &str,
+    requested_scopes_override: Option<&RequestedEnterpriseScopeSet>,
+    now: SystemTime,
+) -> Result<(GuardedHttpRequest, PendingSamlIdJagExchange), SamlExchangeError> {
     if grant.profile != *profile {
         return Err(SamlExchangeError::ProfileMismatch);
     }
@@ -808,10 +875,11 @@ pub fn build_saml_to_id_jag_exchange_request(
 
     let effective_scopes = if let Some(override_scopes) = requested_scopes_override {
         let allowed = profile.requested_scopes().as_slice();
-        if !override_scopes
-            .as_slice()
-            .iter()
-            .all(|s| allowed.contains(s))
+        if (!allowed.is_empty() && override_scopes.as_slice().is_empty())
+            || !override_scopes
+                .as_slice()
+                .iter()
+                .all(|s| allowed.contains(s))
         {
             return Err(SamlExchangeError::ScopeExpansion);
         }
@@ -833,11 +901,12 @@ pub fn build_saml_to_id_jag_exchange_request(
         fields.push(("scope", scope.as_str()));
     }
 
-    let request = build_confidential_token_request(
+    let request = build_confidential_token_request_with_limit(
         profile.idp_authentication(),
         profile.idp_client_id(),
-        client_secret.as_str(),
+        client_secret,
         &mut fields,
+        MAX_SAML_EXCHANGE_FORM_BYTES,
     )
     .map_err(SamlExchangeError::ExchangeEncoding)?;
 
@@ -1323,5 +1392,580 @@ mod tests {
         assert!(saml_only.is_branch_ready(EnterpriseAuthBranch::Saml));
         assert!(!saml_only.both_ready());
         assert!(saml_only.any_ready());
+    }
+
+    #[test]
+    fn enforces_eager_config_metadata_expiry_skew_replay_tenant_and_large_assertion_bounds() {
+        let md = saml_metadata_xml();
+        let md_digest = sha256_bounded(&md, MAX_SAML_METADATA_BYTES).unwrap();
+
+        // 1. Eager config refusal for non-HTTPS ACS recipient and empty Exact tenant.
+        let bad_acs_cfg = SamlIdentityProviderConfiguration {
+            entity_id: IDP_ISSUER.to_owned(),
+            expected_audience: "https://as.example".to_owned(),
+            expected_acs_recipient: "http://insecure.example/acs".to_owned(),
+            pinned_metadata_digest: md_digest,
+            verification_keys: saml_keys(),
+            require_metadata_cert_pin_match: true,
+            tenant: SamlTenantPolicy::SingleTenant,
+            tenant_attribute_name: None,
+            max_authentication_age: None,
+            time_policy: JwtTimePolicy::oidc_default(),
+            policy_generation: 7,
+            response_policy: EnterpriseResponsePolicy::default(),
+        };
+        assert_eq!(
+            SamlIdentityProviderPolicy::from_metadata_document(bad_acs_cfg, &md, now())
+                .unwrap_err(),
+            SamlExchangeError::InvalidConfiguration
+        );
+        let bad_tenant_cfg = SamlIdentityProviderConfiguration {
+            entity_id: IDP_ISSUER.to_owned(),
+            expected_audience: "https://as.example".to_owned(),
+            expected_acs_recipient: ACS_RECIPIENT.to_owned(),
+            pinned_metadata_digest: md_digest,
+            verification_keys: saml_keys(),
+            require_metadata_cert_pin_match: true,
+            tenant: SamlTenantPolicy::Exact(String::new()),
+            tenant_attribute_name: None,
+            max_authentication_age: None,
+            time_policy: JwtTimePolicy::oidc_default(),
+            policy_generation: 7,
+            response_policy: EnterpriseResponsePolicy::default(),
+        };
+        assert_eq!(
+            SamlIdentityProviderPolicy::from_metadata_document(bad_tenant_cfg, &md, now())
+                .unwrap_err(),
+            SamlExchangeError::InvalidConfiguration
+        );
+
+        // 2. Runtime metadata validUntil expiration (metadata validUntil is 2034-01-01T00:00:00Z).
+        let policy = saml_policy(&md);
+        let prof = enterprise_profile(&["read"]);
+        let replay = SamlAssertionReplayGuard::new(16).unwrap();
+        let xml = sign_saml_assertion_xml("_saml_md_exp", "alice-corp");
+        let after_2034 = UNIX_EPOCH + Duration::from_secs(2_050_000_000);
+        assert_eq!(
+            policy
+                .verify_assertion(&xml, Some("_authn_req_1"), after_2034)
+                .unwrap_err(),
+            SamlExchangeError::Verification(SamlVerificationError::Expired)
+        );
+        assert_eq!(
+            policy
+                .admit_assertion_grant(&prof, &xml, Some("_authn_req_1"), &replay, after_2034)
+                .unwrap_err(),
+            SamlExchangeError::Verification(SamlVerificationError::Expired)
+        );
+        assert_eq!(replay.active_count(), 0);
+
+        // 3. Expired-within-clock-skew assertion fails AssertionExpired WITHOUT burning replay slot.
+        // NOT_AFTER_ISO is 2033-05-18T03:38:20Z == NOW_SECS + 300; +310s is past NotOnOrAfter
+        // yet inside the 60s skew window (with max_authentication_age: None isolating expiry).
+        let no_age_policy = SamlIdentityProviderPolicy::from_metadata_document(
+            SamlIdentityProviderConfiguration {
+                entity_id: IDP_ISSUER.to_owned(),
+                expected_audience: "https://as.example".to_owned(),
+                expected_acs_recipient: ACS_RECIPIENT.to_owned(),
+                pinned_metadata_digest: md_digest,
+                verification_keys: saml_keys(),
+                require_metadata_cert_pin_match: true,
+                tenant: SamlTenantPolicy::SingleTenant,
+                tenant_attribute_name: None,
+                max_authentication_age: None,
+                time_policy: JwtTimePolicy::oidc_default(),
+                policy_generation: 7,
+                response_policy: EnterpriseResponsePolicy::default(),
+            },
+            &md,
+            now(),
+        )
+        .unwrap();
+        let within_skew_expired = UNIX_EPOCH + Duration::from_secs(NOW_SECS + 310);
+        assert_eq!(
+            no_age_policy
+                .admit_assertion_grant(
+                    &prof,
+                    &xml,
+                    Some("_authn_req_1"),
+                    &replay,
+                    within_skew_expired,
+                )
+                .unwrap_err(),
+            SamlExchangeError::AssertionExpired
+        );
+        assert_eq!(
+            replay.active_count(),
+            0,
+            "expired-within-skew assertion must not consume a replay slot"
+        );
+
+        // 4. Narrowing non-empty profile scopes to empty MUST fail ScopeExpansion.
+        let secret = EnterpriseClientSecret::try_new("idp-confidential-secret-1").unwrap();
+        let grant_empty_scope = policy
+            .admit_assertion_grant(
+                &prof,
+                &sign_saml_assertion_xml("_saml_empty_scope", "alice-corp"),
+                Some("_authn_req_1"),
+                &replay,
+                now(),
+            )
+            .unwrap();
+        let empty_scopes = RequestedEnterpriseScopeSet::from_literals(Vec::<String>::new()).unwrap();
+        assert!(matches!(
+            build_saml_to_id_jag_exchange_request(
+                grant_empty_scope,
+                &prof,
+                &secret,
+                Some(&empty_scopes),
+                now(),
+            ),
+            Err(SamlExchangeError::ScopeExpansion)
+        ));
+
+        // 5. SAML-vs-ID-JAG IdP tenant mismatch MUST fail ProfileMismatch.
+        let grant_tenant_check = policy
+            .admit_assertion_grant(
+                &prof,
+                &sign_saml_assertion_xml("_saml_tenant_mismatch", "alice-corp"),
+                Some("_authn_req_1"),
+                &replay,
+                now(),
+            )
+            .unwrap();
+        let (_, pending) = build_saml_to_id_jag_exchange_request(
+            grant_tenant_check,
+            &prof,
+            &secret,
+            None,
+            now(),
+        )
+        .unwrap();
+        let id_jag_keys = id_jag_keys_for_profile(&prof);
+        assert!(matches!(
+            pending.admit_id_jag_response(
+                EnterpriseTokenResponse {
+                    status: 200,
+                    headers: &[],
+                    body: b"{}",
+                },
+                &id_jag_keys,
+                TenantExpectation::Exact("acme-eu"),
+                ResourceTenantExpectation::SingleTenant,
+                now(),
+            ),
+            Err(SamlExchangeError::ProfileMismatch)
+        ));
+
+        // 6. Large (>28 KiB XML, ~38 KiB base64url) signed SAML assertion exceeds OIDC's 32 KiB
+        // form limit yet succeeds under MAX_SAML_EXCHANGE_FORM_BYTES!
+        let large_padding = "A".repeat(28 * 1024);
+        let cert_b64 = BASE64_STANDARD.encode(CERT_DER);
+        let large_unsigned = format!(
+            concat!(
+                r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_saml_large_1" IssueInstant="{issue}" Version="2.0">"#,
+                r#"<saml:Issuer>{issuer}</saml:Issuer>"#,
+                r#"<saml:Subject>"#,
+                r#"<saml:NameID Format="urn:oasis:names:tc:SAML:2.0:nameid-format:persistent">alice-large</saml:NameID>"#,
+                r#"<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">"#,
+                r#"<saml:SubjectConfirmationData InResponseTo="_authn_req_1" NotOnOrAfter="{not_after}" Recipient="{recipient}"></saml:SubjectConfirmationData>"#,
+                r#"</saml:SubjectConfirmation>"#,
+                r#"</saml:Subject>"#,
+                r#"<saml:Conditions NotBefore="{not_before}" NotOnOrAfter="{not_after}">"#,
+                r#"<saml:AudienceRestriction><saml:Audience>https://as.example</saml:Audience></saml:AudienceRestriction>"#,
+                r#"</saml:Conditions>"#,
+                r#"<saml:AuthnStatement AuthnInstant="{authn}" SessionIndex="saml-sess-large"></saml:AuthnStatement>"#,
+                r#"<saml:AttributeStatement><saml:Attribute Name="groups"><saml:AttributeValue>{pad}</saml:AttributeValue></saml:Attribute></saml:AttributeStatement>"#,
+                r#"</saml:Assertion>"#
+            ),
+            issue = ISSUE_ISO,
+            issuer = IDP_ISSUER,
+            not_after = NOT_AFTER_ISO,
+            recipient = ACS_RECIPIENT,
+            not_before = NOT_BEFORE_ISO,
+            authn = AUTHN_ISO,
+            pad = large_padding,
+        );
+        let digest = sha256_bounded(large_unsigned.as_bytes(), MAX_SAML_ASSERTION_BYTES).unwrap();
+        let digest_b64 = BASE64_STANDARD.encode(digest.as_bytes());
+        let signed_info = format!(
+            concat!(
+                r#"<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">"#,
+                r#"<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"></ds:CanonicalizationMethod>"#,
+                r#"<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"></ds:SignatureMethod>"#,
+                r##"<ds:Reference URI="#_saml_large_1">"##,
+                r#"<ds:Transforms>"#,
+                r#"<ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"></ds:Transform>"#,
+                r#"<ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"></ds:Transform>"#,
+                r#"</ds:Transforms>"#,
+                r#"<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"></ds:DigestMethod>"#,
+                r#"<ds:DigestValue>{digest_b64}</ds:DigestValue>"#,
+                r#"</ds:Reference></ds:SignedInfo>"#
+            ),
+            digest_b64 = digest_b64,
+        );
+        let kp = RsaKeyPair::from_pkcs8(&BASE64_STANDARD.decode(SAML_PRIVATE_KEY_PKCS8).unwrap())
+            .unwrap();
+        let mut sig = vec![0u8; kp.public().modulus_len()];
+        kp.sign(
+            &RSA_PKCS1_SHA256,
+            &SystemRandom::new(),
+            signed_info.as_bytes(),
+            &mut sig,
+        )
+        .unwrap();
+        let sig_b64 = BASE64_STANDARD.encode(&sig);
+        let sig_block = format!(
+            r#"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">{signed_info}<ds:SignatureValue>{sig_b64}</ds:SignatureValue><ds:KeyInfo><ds:KeyName>saml-key-1</ds:KeyName><ds:X509Data><ds:X509Certificate>{cert_b64}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>"#
+        );
+        let large_xml = large_unsigned.replacen(
+            "</saml:Issuer>",
+            &format!("</saml:Issuer>{sig_block}"),
+            1,
+        );
+        assert!(large_xml.len() > 28 * 1024);
+        let large_grant = policy
+            .admit_assertion_grant(
+                &prof,
+                large_xml.as_bytes(),
+                Some("_authn_req_1"),
+                &replay,
+                now(),
+            )
+            .expect("large SAML assertion must admit");
+        let (large_req, _) = build_saml_to_id_jag_exchange_request(
+            large_grant,
+            &prof,
+            &secret,
+            None,
+            now(),
+        )
+        .expect("large SAML assertion must encode within MAX_SAML_EXCHANGE_FORM_BYTES");
+        assert!(large_req.body().len() > 36 * 1024);
+    }
+
+    #[test]
+    fn guarded_https_driver_exchanges_saml_grant_for_id_jag_and_enforces_transport_and_key_gates() {
+        use crate::http_auth::enterprise::response::tests::{
+            ScriptedExchangePoster, driver_with_poster, ok_exchange_response, run_exchange_async,
+        };
+        use asupersync::Cx;
+
+        let md = saml_metadata_xml();
+        let policy = saml_policy(&md);
+        let prof = enterprise_profile(&["read"]);
+        let replay = SamlAssertionReplayGuard::new(16).unwrap();
+        let secret = EnterpriseClientSecret::try_new("idp-driver-secret-1").unwrap();
+        let id_jag_keys = id_jag_keys_for_profile(&prof);
+
+        let signed_id_jag = sign_rs256_jwt(
+            ID_JAG_PRIVATE_KEY_PKCS8,
+            &json!({"alg": "RS256", "typ": "oauth-id-jag+jwt", "kid": "id-jag-key-1"}),
+            &json!({
+                "iss": IDP_ISSUER,
+                "sub": "alice-resource-sub",
+                "aud": "https://as.example",
+                "client_id": "native-resource",
+                "jti": "id-jag-driver-saml-1",
+                "iat": NOW_SECS - 10,
+                "exp": NOW_SECS + 180,
+                "resource": "https://mcp.example/mcp",
+                "scope": "read"
+            }),
+        );
+        let ok_body = serde_json::to_vec(&json!({
+            "access_token": signed_id_jag,
+            "issued_token_type": ID_JAG_TOKEN_TYPE,
+            "token_type": "N_A",
+            "expires_in": 180,
+            "scope": "read"
+        }))
+        .unwrap();
+
+        // 1. Positive guarded HTTPS SAML-to-ID-JAG exchange over EnterpriseExchangeDriver.
+        run_exchange_async(async {
+            let cx = Cx::current().expect("runtime Cx");
+            let poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+                "idp.example",
+                "test-root-rev-1",
+                ok_body.clone(),
+            ))]);
+            let (driver, _) = driver_with_poster(prof.clone(), std::sync::Arc::clone(&poster));
+            let xml = sign_saml_assertion_xml("_saml_driver_ok", "alice-corp");
+            let grant = policy
+                .admit_assertion_grant(&prof, &xml, Some("_authn_req_1"), &replay, now())
+                .unwrap();
+
+            let (outcome, observation) = driver
+                .exchange_saml_grant_for_id_jag(
+                    &cx,
+                    grant,
+                    &secret,
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    now(),
+                )
+                .await
+                .expect("guarded HTTPS SAML exchange must succeed");
+            assert_eq!(observation.endpoint(), "https://idp.example/token");
+            assert_eq!(observation.provenance().host, "idp.example");
+            let EnterpriseResponseOutcome::Success {
+                value: exchanged, ..
+            } = outcome
+            else {
+                panic!("expected Success outcome");
+            };
+            assert_eq!(
+                exchanged.saml_identity().branch(),
+                EnterpriseAuthBranch::Saml
+            );
+            assert_eq!(exchanged.saml_identity().subject(), "alice-corp");
+            assert_eq!(exchanged.id_jag().assertion().jti(), "id-jag-driver-saml-1");
+            let recorded = poster.take_recorded();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].host, "idp.example");
+            assert!(recorded[0].has_authorization);
+            assert!(recorded[0].body.contains("subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Asaml2"));
+
+            // 2. Planted negative: tenant mismatch fails closed BEFORE any network dispatch.
+            let empty_poster = ScriptedExchangePoster::new(vec![]);
+            let (mismatch_driver, _) =
+                driver_with_poster(prof.clone(), std::sync::Arc::clone(&empty_poster));
+            let xml_tm = sign_saml_assertion_xml("_saml_driver_tm", "alice-corp");
+            let grant_tm = policy
+                .admit_assertion_grant(&prof, &xml_tm, Some("_authn_req_1"), &replay, now())
+                .unwrap();
+            let err = mismatch_driver
+                .exchange_saml_grant_for_id_jag(
+                    &cx,
+                    grant_tm,
+                    &secret,
+                    &id_jag_keys,
+                    TenantExpectation::Exact("acme-eu"),
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    now(),
+                )
+                .await
+                .err()
+                .expect("tenant mismatch must fail");
+            assert_eq!(
+                err,
+                EnterpriseExchangeError::ResponseRejected(
+                    EnterpriseResponseError::PolicyBindingMismatch
+                )
+            );
+            assert!(
+                empty_poster.take_recorded().is_empty(),
+                "policy mismatch must refuse before any HTTP dispatch"
+            );
+
+            // 3. Planted negative: HTTP redirect from IdP fails RedirectRefused.
+            let mut redir_resp = ok_exchange_response("idp.example", "test-root-rev-1", ok_body.clone());
+            redir_resp.status = 302;
+            redir_resp.redirect = Some(fastmcp_transport::GuardedHttpRedirect {
+                status: 302,
+                location: Some("https://evil.example/token".to_owned()),
+            });
+            let redir_poster = ScriptedExchangePoster::new(vec![Ok(redir_resp)]);
+            let (redir_driver, _) = driver_with_poster(prof.clone(), redir_poster);
+            let xml_redir = sign_saml_assertion_xml("_saml_driver_redir", "alice-corp");
+            let grant_redir = policy
+                .admit_assertion_grant(&prof, &xml_redir, Some("_authn_req_1"), &replay, now())
+                .unwrap();
+            let err = redir_driver
+                .exchange_saml_grant_for_id_jag(
+                    &cx,
+                    grant_redir,
+                    &secret,
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    now(),
+                )
+                .await
+                .err()
+                .expect("redirect must be refused");
+            assert_eq!(err, EnterpriseExchangeError::RedirectRefused);
+
+            // 4. Planted negative: wrong TLS peer host fails EvidenceMismatch.
+            let wrong_host_poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+                "evil.example",
+                "test-root-rev-1",
+                ok_body.clone(),
+            ))]);
+            let (host_driver, _) = driver_with_poster(prof.clone(), wrong_host_poster);
+            let xml_host = sign_saml_assertion_xml("_saml_driver_host", "alice-corp");
+            let grant_host = policy
+                .admit_assertion_grant(&prof, &xml_host, Some("_authn_req_1"), &replay, now())
+                .unwrap();
+            let err = host_driver
+                .exchange_saml_grant_for_id_jag(
+                    &cx,
+                    grant_host,
+                    &secret,
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    now(),
+                )
+                .await
+                .err()
+                .expect("wrong TLS peer host must fail");
+            assert_eq!(err, EnterpriseExchangeError::EvidenceMismatch);
+
+            // 5. Planted negative: ID-JAG signed with the SAML key (wrong key authority!) fails.
+            let cross_signed_id_jag = sign_rs256_jwt(
+                SAML_PRIVATE_KEY_PKCS8,
+                &json!({"alg": "RS256", "typ": "oauth-id-jag+jwt", "kid": "id-jag-key-1"}),
+                &json!({
+                    "iss": IDP_ISSUER,
+                    "sub": "alice-resource-sub",
+                    "aud": "https://as.example",
+                    "client_id": "native-resource",
+                    "jti": "id-jag-wrong-key",
+                    "iat": NOW_SECS - 10,
+                    "exp": NOW_SECS + 180,
+                    "resource": "https://mcp.example/mcp",
+                    "scope": "read"
+                }),
+            );
+            let bad_sig_body = serde_json::to_vec(&json!({
+                "access_token": cross_signed_id_jag,
+                "issued_token_type": ID_JAG_TOKEN_TYPE,
+                "token_type": "N_A",
+                "expires_in": 180,
+                "scope": "read"
+            }))
+            .unwrap();
+            let bad_sig_poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+                "idp.example",
+                "test-root-rev-1",
+                bad_sig_body,
+            ))]);
+            let (bad_sig_driver, _) = driver_with_poster(prof.clone(), bad_sig_poster);
+            let xml_badsig = sign_saml_assertion_xml("_saml_driver_badsig", "alice-corp");
+            let grant_badsig = policy
+                .admit_assertion_grant(&prof, &xml_badsig, Some("_authn_req_1"), &replay, now())
+                .unwrap();
+            let err = bad_sig_driver
+                .exchange_saml_grant_for_id_jag(
+                    &cx,
+                    grant_badsig,
+                    &secret,
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    now(),
+                )
+                .await
+                .err()
+                .expect("ID-JAG signed by SAML key must fail verification");
+            assert_eq!(
+                err,
+                EnterpriseExchangeError::ResponseRejected(
+                    EnterpriseResponseError::AssertionRejected
+                )
+            );
+
+            // 6. Positive + planted negative for exchange_saml_grant_for_id_jag_with_provider:
+            //    protected IdP credential provider succeeds, while ResourceAS-role provider fails
+            //    closed before any HTTP dispatch!
+            use crate::http_auth::enterprise::credentials::EnterpriseCredentialRole;
+            use crate::http_auth::enterprise::credentials::tests::CredentialStoreFixture;
+            use crate::http_auth::enterprise::response::tests::{
+                protected_exchange_provider, subject_mappings,
+            };
+
+            let mappings = subject_mappings(&prof);
+            let cred_fixture = CredentialStoreFixture::new(&cx).await;
+            let (idp_provider, _) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &prof,
+                mappings.snapshot(),
+                EnterpriseCredentialRole::Idp,
+                "protected-saml-idp-secret-1",
+            )
+            .await;
+            let (resource_as_provider, _) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &prof,
+                mappings.snapshot(),
+                EnterpriseCredentialRole::ResourceAuthorizationServer,
+                "protected-resource-secret-1",
+            )
+            .await;
+
+            let prov_poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+                "idp.example",
+                "test-root-rev-1",
+                ok_body.clone(),
+            ))]);
+            let (prov_driver, _) =
+                driver_with_poster(prof.clone(), std::sync::Arc::clone(&prov_poster));
+            let xml_prov = sign_saml_assertion_xml("_saml_driver_prov_ok", "alice-corp");
+            let grant_prov = policy
+                .admit_assertion_grant(&prof, &xml_prov, Some("_authn_req_1"), &replay, now())
+                .unwrap();
+            let (prov_outcome, prov_obs) = prov_driver
+                .exchange_saml_grant_for_id_jag_with_provider(
+                    &cx,
+                    grant_prov,
+                    &idp_provider,
+                    mappings.snapshot(),
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    now(),
+                )
+                .await
+                .expect("protected IdP credential provider SAML exchange must succeed");
+            assert_eq!(prov_obs.endpoint(), "https://idp.example/token");
+            assert!(matches!(
+                prov_outcome,
+                EnterpriseResponseOutcome::Success { .. }
+            ));
+            assert_eq!(prov_poster.take_recorded().len(), 1);
+
+            // Planted negative: ResourceAS-role provider cannot be used for IdP SAML exchange!
+            let wrong_role_poster = ScriptedExchangePoster::new(vec![]);
+            let (wrong_role_driver, _) =
+                driver_with_poster(prof.clone(), std::sync::Arc::clone(&wrong_role_poster));
+            let xml_role = sign_saml_assertion_xml("_saml_driver_wrong_role", "alice-corp");
+            let grant_role = policy
+                .admit_assertion_grant(&prof, &xml_role, Some("_authn_req_1"), &replay, now())
+                .unwrap();
+            let role_err = wrong_role_driver
+                .exchange_saml_grant_for_id_jag_with_provider(
+                    &cx,
+                    grant_role,
+                    &resource_as_provider,
+                    mappings.snapshot(),
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    now(),
+                )
+                .await
+                .err()
+                .expect("wrong credential role provider must fail closed");
+            assert!(matches!(
+                role_err,
+                EnterpriseExchangeError::CredentialRejected(_)
+            ));
+            assert!(
+                wrong_role_poster.take_recorded().is_empty(),
+                "wrong credential role must refuse before any HTTP dispatch"
+            );
+        });
     }
 }

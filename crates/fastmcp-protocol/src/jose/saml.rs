@@ -645,9 +645,10 @@ pub fn admit_saml_idp_metadata(
 
     let mut signing_cert_sha256s = Vec::new();
     for kd in idp.child_elements_named(NS_SAML2_METADATA, "KeyDescriptor") {
-        let use_attr = kd.attr(None, "use");
-        if use_attr.is_some() && use_attr != Some("signing") {
-            continue;
+        match kd.attr(None, "use") {
+            None | Some("signing") => {}
+            Some("encryption") => continue,
+            Some(_) => return Err(SamlVerificationError::InvalidClaims),
         }
         for key_info in kd.child_elements_named(NS_XMLDSIG, "KeyInfo") {
             for x509_data in key_info.child_elements_named(NS_XMLDSIG, "X509Data") {
@@ -720,7 +721,7 @@ fn verify_saml_assertion_inner(
     now: SystemTime,
     allow_response_envelope: bool,
 ) -> Result<VerifiedSamlAssertion, SamlVerificationError> {
-    validate_expectations(expectations)?;
+    validate_saml_expectations(expectations)?;
     if xml.is_empty() || xml.len() > MAX_SAML_ASSERTION_BYTES {
         return Err(SamlVerificationError::TooLarge);
     }
@@ -816,14 +817,16 @@ fn verify_saml_assertion_inner(
     }
     let name_id_format = name_id_el.attr(None, "Format").map(str::to_owned);
 
-    let (confirmation_not_on_or_after, in_response_to) =
+    let (confirmation_not_before, confirmation_not_on_or_after, in_response_to) =
         validate_subject_confirmation(subject_el, expectations, issue_instant, now)?;
 
     // Verify <saml:Conditions> -> NotBefore, NotOnOrAfter, AudienceRestriction.
     let conditions_el = single_child_element(assertion, NS_SAML2_ASSERTION, "Conditions")?;
-    let (not_before, conditions_not_on_or_after) =
+    let (conditions_not_before, conditions_not_on_or_after) =
         validate_conditions(conditions_el, expectations, issue_instant, now)?;
 
+    let not_before = confirmation_not_before
+        .map_or(conditions_not_before, |cnb| conditions_not_before.max(cnb));
     let effective_not_on_or_after = conditions_not_on_or_after.min(confirmation_not_on_or_after);
     if effective_not_on_or_after <= not_before {
         return Err(SamlVerificationError::InvalidTime);
@@ -928,6 +931,16 @@ fn verify_enveloped_xml_signature(
     let signed_info = single_child_element(signature_el, NS_XMLDSIG, "SignedInfo")?;
     let sig_value_el = single_child_element(signature_el, NS_XMLDSIG, "SignatureValue")?;
 
+    // Only CanonicalizationMethod, SignatureMethod, and Reference are allowed inside SignedInfo.
+    for child in signed_info.child_elements() {
+        let allowed = child.is_element(NS_XMLDSIG, "CanonicalizationMethod")
+            || child.is_element(NS_XMLDSIG, "SignatureMethod")
+            || child.is_element(NS_XMLDSIG, "Reference");
+        if !allowed {
+            return Err(SamlVerificationError::InvalidStructure);
+        }
+    }
+
     // Check CanonicalizationMethod == xml-exc-c14n#
     let c14n_method = single_child_element(signed_info, NS_XMLDSIG, "CanonicalizationMethod")?;
     if c14n_method.attr(None, "Algorithm") != Some(NS_EXC_C14N) {
@@ -935,50 +948,48 @@ fn verify_enveloped_xml_signature(
     }
     let signed_info_inclusive = parse_inclusive_namespaces(c14n_method)?;
 
-    // Check SignatureMethod == rsa-sha256
+    // Check SignatureMethod == rsa-sha256 with no unexpected parameter children.
     let sig_method = single_child_element(signed_info, NS_XMLDSIG, "SignatureMethod")?;
-    if sig_method.attr(None, "Algorithm") != Some(ALG_RSA_SHA256) {
+    if sig_method.attr(None, "Algorithm") != Some(ALG_RSA_SHA256)
+        || sig_method.child_elements().next().is_some()
+    {
         return Err(SamlVerificationError::UnsupportedAlgorithm);
     }
 
     // Check single Reference targeting exactly #<assertion_id>
     let reference = single_child_element(signed_info, NS_XMLDSIG, "Reference")?;
+    for child in reference.child_elements() {
+        let allowed = child.is_element(NS_XMLDSIG, "Transforms")
+            || child.is_element(NS_XMLDSIG, "DigestMethod")
+            || child.is_element(NS_XMLDSIG, "DigestValue");
+        if !allowed {
+            return Err(SamlVerificationError::InvalidStructure);
+        }
+    }
     let expected_uri = format!("#{assertion_id}");
     if reference.attr(None, "URI") != Some(expected_uri.as_str()) {
         return Err(SamlVerificationError::InvalidStructure);
     }
 
-    // Check Transforms: MUST contain exactly enveloped-signature + xml-exc-c14n#
+    // Check Transforms: MUST contain exactly [enveloped-signature, xml-exc-c14n#] in order.
     let transforms_el = single_child_element(reference, NS_XMLDSIG, "Transforms")?;
-    let mut saw_enveloped = false;
-    let mut saw_exc_c14n = false;
-    let mut assertion_inclusive = BTreeSet::new();
-    for transform in transforms_el.child_elements_named(NS_XMLDSIG, "Transform") {
-        match transform.attr(None, "Algorithm") {
-            Some(ALG_ENVELOPED_SIGNATURE) => {
-                if saw_enveloped {
-                    return Err(SamlVerificationError::UnsupportedAlgorithm);
-                }
-                saw_enveloped = true;
-            }
-            Some(NS_EXC_C14N) => {
-                if saw_exc_c14n {
-                    return Err(SamlVerificationError::UnsupportedAlgorithm);
-                }
-                saw_exc_c14n = true;
-                assertion_inclusive = parse_inclusive_namespaces(transform)?;
-            }
-            _ => return Err(SamlVerificationError::UnsupportedAlgorithm),
-        }
-    }
-    // Reject non-Transform element children inside Transforms.
-    if transforms_el.child_elements().count() != 2 || !saw_enveloped || !saw_exc_c14n {
+    let transform_children: Vec<&XmlElement> = transforms_el.child_elements().collect();
+    if transform_children.len() != 2
+        || !transform_children[0].is_element(NS_XMLDSIG, "Transform")
+        || !transform_children[1].is_element(NS_XMLDSIG, "Transform")
+        || transform_children[0].attr(None, "Algorithm") != Some(ALG_ENVELOPED_SIGNATURE)
+        || transform_children[0].child_elements().next().is_some()
+        || transform_children[1].attr(None, "Algorithm") != Some(NS_EXC_C14N)
+    {
         return Err(SamlVerificationError::UnsupportedAlgorithm);
     }
+    let assertion_inclusive = parse_inclusive_namespaces(transform_children[1])?;
 
-    // Check DigestMethod == sha256
+    // Check DigestMethod == sha256 with no unexpected parameter children.
     let digest_method = single_child_element(reference, NS_XMLDSIG, "DigestMethod")?;
-    if digest_method.attr(None, "Algorithm") != Some(ALG_SHA256) {
+    if digest_method.attr(None, "Algorithm") != Some(ALG_SHA256)
+        || digest_method.child_elements().next().is_some()
+    {
         return Err(SamlVerificationError::UnsupportedAlgorithm);
     }
     let digest_value_el = single_child_element(reference, NS_XMLDSIG, "DigestValue")?;
@@ -1073,22 +1084,34 @@ fn extract_key_info_hints(
     }
     let mut key_name = None;
     let mut cert_sha256 = None;
+    let mut saw_x509_data = false;
     for child in key_info.child_elements() {
         if child.is_element(NS_XMLDSIG, "KeyName") {
             if key_name.is_some() {
                 return Err(SamlVerificationError::InvalidStructure);
             }
             let text = child.text_content()?;
-            if text.is_empty() || text.len() > MAX_KID_BYTES {
+            if text.is_empty()
+                || text.len() > MAX_KID_BYTES
+                || text.trim() != text
+                || text.chars().any(char::is_control)
+            {
                 return Err(SamlVerificationError::KeyMismatch);
             }
             key_name = Some(text);
         } else if child.is_element(NS_XMLDSIG, "X509Data") {
-            for cert_el in child.child_elements_named(NS_XMLDSIG, "X509Certificate") {
+            if saw_x509_data {
+                return Err(SamlVerificationError::InvalidStructure);
+            }
+            saw_x509_data = true;
+            for x509_child in child.child_elements() {
+                if !x509_child.is_element(NS_XMLDSIG, "X509Certificate") {
+                    return Err(SamlVerificationError::InvalidStructure);
+                }
                 if cert_sha256.is_some() {
                     return Err(SamlVerificationError::InvalidStructure);
                 }
-                let der = decode_xml_base64(&cert_el.text_content()?, MAX_SAML_CERT_DER_BYTES)?;
+                let der = decode_xml_base64(&x509_child.text_content()?, MAX_SAML_CERT_DER_BYTES)?;
                 if der.is_empty() {
                     return Err(SamlVerificationError::KeyMismatch);
                 }
@@ -1097,6 +1120,12 @@ fn extract_key_info_hints(
                         .map_err(|_| SamlVerificationError::KeyMismatch)?,
                 );
             }
+            if cert_sha256.is_none() {
+                return Err(SamlVerificationError::InvalidStructure);
+            }
+        } else {
+            // Refuse RetrievalMethod, KeyValue, or any unpinned/unexpected KeyInfo child.
+            return Err(SamlVerificationError::InvalidStructure);
         }
     }
     Ok((key_name, cert_sha256))
@@ -1134,11 +1163,14 @@ fn validate_subject_confirmation(
     expectations: &SamlAssertionExpectations<'_>,
     issue_instant: SystemTime,
     now: SystemTime,
-) -> Result<(SystemTime, Option<String>), SamlVerificationError> {
-    let mut bearer_match: Option<(SystemTime, Option<String>)> = None;
+) -> Result<(Option<SystemTime>, SystemTime, Option<String>), SamlVerificationError> {
+    let mut bearer_match: Option<(Option<SystemTime>, SystemTime, Option<String>)> = None;
     for confirmation in subject_el.child_elements_named(NS_SAML2_ASSERTION, "SubjectConfirmation") {
         if confirmation.attr(None, "Method") != Some(SAML2_CM_BEARER) {
             continue;
+        }
+        if bearer_match.is_some() {
+            return Err(SamlVerificationError::InvalidStructure);
         }
         let data =
             single_child_element(confirmation, NS_SAML2_ASSERTION, "SubjectConfirmationData")?;
@@ -1158,18 +1190,23 @@ fn validate_subject_confirmation(
             not_on_or_after,
             expectations.time.max_lifetime(),
         )?;
-        if let Some(not_before) = data.attr(None, "NotBefore") {
+        let confirmation_not_before = if let Some(not_before) = data.attr(None, "NotBefore") {
             let nb = parse_rfc3339_utc(not_before)?;
             check_not_future(nb, expectations.time.clock_skew(), now)?;
-        }
+            if nb >= not_on_or_after {
+                return Err(SamlVerificationError::InvalidTime);
+            }
+            Some(nb)
+        } else {
+            None
+        };
         let irt = data.attr(None, "InResponseTo").map(str::to_owned);
         if let Some(expected_irt) = expectations.in_response_to {
             if irt.as_deref() != Some(expected_irt) {
                 return Err(SamlVerificationError::BindingMismatch);
             }
         }
-        bearer_match = Some((not_on_or_after, irt));
-        break;
+        bearer_match = Some((confirmation_not_before, not_on_or_after, irt));
     }
     bearer_match.ok_or(SamlVerificationError::InvalidClaims)
 }
@@ -1224,36 +1261,45 @@ fn validate_authn_statement(
     expectations: &SamlAssertionExpectations<'_>,
     now: SystemTime,
 ) -> Result<(SystemTime, Option<String>, Option<String>), SamlVerificationError> {
-    let authn_el = assertion
-        .child_elements_named(NS_SAML2_ASSERTION, "AuthnStatement")
-        .next()
-        .ok_or(SamlVerificationError::InvalidClaims)?;
-    let authn_instant = parse_rfc3339_utc(
-        authn_el
-            .attr(None, "AuthnInstant")
-            .ok_or(SamlVerificationError::InvalidTime)?,
-    )?;
-    check_not_future(authn_instant, expectations.time.clock_skew(), now)?;
-    if let Some(max_age) = expectations.max_authentication_age {
-        let max_valid = authn_instant
-            .checked_add(max_age)
-            .and_then(|t| t.checked_add(expectations.time.clock_skew()))
-            .ok_or(SamlVerificationError::InvalidTime)?;
-        if now > max_valid {
-            return Err(SamlVerificationError::AuthenticationTooOld);
+    let mut earliest_authn_instant: Option<SystemTime> = None;
+    let mut first_session_index: Option<String> = None;
+    let mut first_authn_context_class: Option<String> = None;
+    for authn_el in assertion.child_elements_named(NS_SAML2_ASSERTION, "AuthnStatement") {
+        let authn_instant = parse_rfc3339_utc(
+            authn_el
+                .attr(None, "AuthnInstant")
+                .ok_or(SamlVerificationError::InvalidTime)?,
+        )?;
+        check_not_future(authn_instant, expectations.time.clock_skew(), now)?;
+        if let Some(max_age) = expectations.max_authentication_age {
+            let max_valid = authn_instant
+                .checked_add(max_age)
+                .and_then(|t| t.checked_add(expectations.time.clock_skew()))
+                .ok_or(SamlVerificationError::InvalidTime)?;
+            if now > max_valid {
+                return Err(SamlVerificationError::AuthenticationTooOld);
+            }
         }
+        let context_class = authn_el
+            .child_elements_named(NS_SAML2_ASSERTION, "AuthnContext")
+            .next()
+            .and_then(|ctx| {
+                ctx.child_elements_named(NS_SAML2_ASSERTION, "AuthnContextClassRef")
+                    .next()
+            })
+            .map(XmlElement::text_content)
+            .transpose()?;
+        if earliest_authn_instant.is_none() {
+            first_session_index = authn_el.attr(None, "SessionIndex").map(str::to_owned);
+            first_authn_context_class = context_class;
+        }
+        earliest_authn_instant = Some(match earliest_authn_instant {
+            Some(prev) => prev.min(authn_instant),
+            None => authn_instant,
+        });
     }
-    let session_index = authn_el.attr(None, "SessionIndex").map(str::to_owned);
-    let authn_context_class = authn_el
-        .child_elements_named(NS_SAML2_ASSERTION, "AuthnContext")
-        .next()
-        .and_then(|ctx| {
-            ctx.child_elements_named(NS_SAML2_ASSERTION, "AuthnContextClassRef")
-                .next()
-        })
-        .map(XmlElement::text_content)
-        .transpose()?;
-    Ok((authn_instant, session_index, authn_context_class))
+    let authn_instant = earliest_authn_instant.ok_or(SamlVerificationError::InvalidClaims)?;
+    Ok((authn_instant, first_session_index, first_authn_context_class))
 }
 
 fn validate_tenant_attribute(
@@ -1289,7 +1335,9 @@ fn validate_tenant_attribute(
     }
 }
 
-fn validate_expectations(
+/// Validates SAML assertion expectations (audience, HTTPS recipient, tenant,
+/// attribute name, and optional `InResponseTo`) eagerly.
+pub fn validate_saml_expectations(
     expectations: &SamlAssertionExpectations<'_>,
 ) -> Result<(), SamlVerificationError> {
     validate_saml_entity_id(expectations.audience)?;
@@ -1336,7 +1384,11 @@ pub fn validate_saml_entity_id(value: &str) -> Result<(), SamlVerificationError>
     if value.starts_with("https://") {
         let url = CanonicalHttpUrl::parse(value)
             .map_err(|_| SamlVerificationError::InvalidConfiguration)?;
-        if !url.as_str().starts_with("https://")
+        let canonical = url.as_str();
+        let spelling_matches = canonical == value
+            || (!value.ends_with('/') && canonical.strip_suffix('/') == Some(value));
+        if !canonical.starts_with("https://")
+            || !spelling_matches
             || url.has_syntax_violation()
             || url.has_userinfo()
             || url.query().is_some()
@@ -1373,6 +1425,7 @@ fn validate_https_endpoint(value: &str) -> Result<(), SamlVerificationError> {
     let url =
         CanonicalHttpUrl::parse(value).map_err(|_| SamlVerificationError::InvalidConfiguration)?;
     if !url.as_str().starts_with("https://")
+        || url.as_str() != value
         || url.has_syntax_violation()
         || url.has_userinfo()
         || url.fragment().is_some()
@@ -1773,7 +1826,9 @@ impl<'a> XmlParser<'a> {
         if body.contains('<') || body.contains('?') {
             return Err(SamlVerificationError::ForbiddenXmlConstruct);
         }
-        // Validate pseudo-attributes (version, optional encoding=UTF-8, optional standalone).
+        // Validate pseudo-attributes per XML 1.0 §2.8:
+        // mandatory `version="1.0"`, optional `encoding="UTF-8"`, optional `standalone="yes"|"no"`,
+        // in strict order with whitespace separation and no duplicates.
         let mut sub = XmlParser {
             src: body,
             pos: 0,
@@ -1781,11 +1836,17 @@ impl<'a> XmlParser<'a> {
             seen_ids: BTreeSet::new(),
         };
         let mut saw_version = false;
+        let mut saw_encoding = false;
+        let mut saw_standalone = false;
         let mut count = 0usize;
         loop {
+            let ws_before = sub.pos;
             sub.skip_ws();
             if sub.pos == sub.src.len() {
                 break;
+            }
+            if count > 0 && sub.pos == ws_before {
+                return Err(SamlVerificationError::MalformedXml);
             }
             count += 1;
             if count > 3 {
@@ -1801,20 +1862,26 @@ impl<'a> XmlParser<'a> {
             let val = sub.parse_quoted_literal()?;
             match name {
                 "version" => {
-                    if val != "1.0" {
+                    if saw_version || saw_encoding || saw_standalone || val != "1.0" {
                         return Err(SamlVerificationError::MalformedXml);
                     }
                     saw_version = true;
                 }
                 "encoding" => {
-                    if !val.eq_ignore_ascii_case("UTF-8") {
+                    if !saw_version
+                        || saw_encoding
+                        || saw_standalone
+                        || !val.eq_ignore_ascii_case("UTF-8")
+                    {
                         return Err(SamlVerificationError::MalformedXml);
                     }
+                    saw_encoding = true;
                 }
                 "standalone" => {
-                    if val != "yes" && val != "no" {
+                    if !saw_version || saw_standalone || (val != "yes" && val != "no") {
                         return Err(SamlVerificationError::MalformedXml);
                     }
+                    saw_standalone = true;
                 }
                 _ => return Err(SamlVerificationError::MalformedXml),
             }
@@ -2134,12 +2201,20 @@ impl<'a> XmlParser<'a> {
             "quot" => Ok('"'),
             "apos" => Ok('\''),
             _ if name.starts_with("#x") => {
-                let code = u32::from_str_radix(&name[2..], 16)
+                let digits = &name[2..];
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(SamlVerificationError::MalformedXml);
+                }
+                let code = u32::from_str_radix(digits, 16)
                     .map_err(|_| SamlVerificationError::MalformedXml)?;
                 decode_xml_char_code(code)
             }
             _ if name.starts_with('#') => {
-                let code = name[1..]
+                let digits = &name[1..];
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(SamlVerificationError::MalformedXml);
+                }
+                let code = digits
                     .parse::<u32>()
                     .map_err(|_| SamlVerificationError::MalformedXml)?;
                 decode_xml_char_code(code)
@@ -2257,7 +2332,9 @@ fn write_exc_c14n_element(
         }
     }
     for inc in inclusive_prefixes {
-        if element.in_scope_ns.contains_key(inc) {
+        if element.in_scope_ns.contains_key(inc)
+            || (inc.is_empty() && rendered_ns.contains_key(""))
+        {
             utilized.insert(inc.clone());
         }
     }
@@ -2376,7 +2453,7 @@ pub(crate) mod test_support {
     use super::*;
 
     // Public test-only RSA-2048 PKCS#8 keypair (same fixture family as oauth.rs tests).
-    const TEST_PRIVATE_KEY_PKCS8: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC3wxLvB3SX9fKLLBY8rXXENHK3d78DfxpG7Uq1q9RbtvOHs2m/iU4p0xqHeD35ZG4FGXdzhQWtfp4ydwdqd098z5JHMWyR5naVmF37sykkkNSyBKA6eRYfurtlep9GVlrjpTbqEvo6777nSL9Ozq6hUzU4fPdmk8U1yZ/prSbiDbUcH8HgrgoOHfBM0vg9bM8EVtpKJtwjc1sAfG96k2TEB5tRSCaolhkpMpXdHF6zCZukHvK1DrLVpUvYlgrPfIfucb/8Ws4WxNMOg7M36actazuged0lVpNpbRNHIg+Wss+wUsRKgXhDCAlmWivcyhoLM+Jj5dnWZpeqNE4J6cXBAgMBAAECgf9ofHL3lrWk8iPHHnpGZhrgRTI1P9FMm6jFS4d/ZQSKYax3LHyke94FyhL7lFMoywIDxEc3WBuyWpx49VUyJET+Ish50pB5JSGoTcqio2xxbiiCUD8LAG6j+/kx6ldGFzP23Koszj2Z5VgXCjY9CSgicr2AMQ47NSqdOtfCdsH1Jf4A2D8U6sLFR1FDKZVie5SiZC41/91897QyySDdxEO2bbxb4ZA47EBF+dfQyEXtXDJ34oBrncVepELv9B5hWu+Z4Uf5DK78Ww8NiU1U+bLVIL5yreK/UaHgVgEJQepTKAzTr4OMT0ZXTAZT5OfoMKmWbq6iQ5mukU8rLUg1xLECgYEA8g2q98V+XvyZQ5kFI/Skj6bxwbRw+mr0SbrWoCSP0VOV4gQ5ED7VnPwGFW8GPR3nqA4Rdx9qul7kttHQnEpbYgk4A2NTRzgqWeu0dfOS2+u+UB44SstamiZfxbNKzLHayJzPMZSZMq2fJhNs8FQtGa3ES3qRJavSOtB34meI4HECgYEAwlmY9AEthueuEaU4ZDHNeYaNwv+TO8QAixl6lj2vztTmVAAFOL7aXNWb+WCQ3SyyDkSty/Kk19e+e5s496keZLxUbyTsboP2LTu0H+45gIUkDAVp/ACXK5dOJT4Vj3jjPUuY9R3CxXvIUEDuzN2hmxTVOq7y53u71sYx5mRn4lECgYEAmNq8vp7/AKjveFqnfl89lGHOhY6XUew8vFq6soKkN4JbQlF8X5/ucaZNiTeFbw71fZD0wo8abPsD39d7r1bdgnlj3+/XZUA4rnREj7/zW+HxWtLapZDpdDMLg+OHNuCR0uIDjcHTRMeTmw3lW5csq+yp6yhJhMqOhgmjy1uqemECgYEAtNeWQYZPDLbL/FNW87R709bmVkpmgDhToRtmPCLOUpE8eXFDapf8rGF/rz6xzXxnemthpOL1jHqOHopDKgBN7cJodrtO3U8hZNmnNAcBrps0/ZKUGg+ams9BwdnRSh1cpY6Ql5THxeb2b+bbzfl1BM8P0nk0QT2bfbASgqVvHOECgYEA2D+89N+YGmI052k8Ow/QBjB/IBhO90syi3TvinbK4B2Y1wQDqt7f50lPvWzoUYFH0cq8RlroCou71gkiBxFnd7BFHVDFuyA24o7sPctQ322KMty/eSHXwQugJRRylNBXFvJXrIhfdiV+OvZ9NVXTESeVT0x5eGAI+1QTdjZCKiQ=";
+    pub(super) const TEST_PRIVATE_KEY_PKCS8: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC3wxLvB3SX9fKLLBY8rXXENHK3d78DfxpG7Uq1q9RbtvOHs2m/iU4p0xqHeD35ZG4FGXdzhQWtfp4ydwdqd098z5JHMWyR5naVmF37sykkkNSyBKA6eRYfurtlep9GVlrjpTbqEvo6777nSL9Ozq6hUzU4fPdmk8U1yZ/prSbiDbUcH8HgrgoOHfBM0vg9bM8EVtpKJtwjc1sAfG96k2TEB5tRSCaolhkpMpXdHF6zCZukHvK1DrLVpUvYlgrPfIfucb/8Ws4WxNMOg7M36actazuged0lVpNpbRNHIg+Wss+wUsRKgXhDCAlmWivcyhoLM+Jj5dnWZpeqNE4J6cXBAgMBAAECgf9ofHL3lrWk8iPHHnpGZhrgRTI1P9FMm6jFS4d/ZQSKYax3LHyke94FyhL7lFMoywIDxEc3WBuyWpx49VUyJET+Ish50pB5JSGoTcqio2xxbiiCUD8LAG6j+/kx6ldGFzP23Koszj2Z5VgXCjY9CSgicr2AMQ47NSqdOtfCdsH1Jf4A2D8U6sLFR1FDKZVie5SiZC41/91897QyySDdxEO2bbxb4ZA47EBF+dfQyEXtXDJ34oBrncVepELv9B5hWu+Z4Uf5DK78Ww8NiU1U+bLVIL5yreK/UaHgVgEJQepTKAzTr4OMT0ZXTAZT5OfoMKmWbq6iQ5mukU8rLUg1xLECgYEA8g2q98V+XvyZQ5kFI/Skj6bxwbRw+mr0SbrWoCSP0VOV4gQ5ED7VnPwGFW8GPR3nqA4Rdx9qul7kttHQnEpbYgk4A2NTRzgqWeu0dfOS2+u+UB44SstamiZfxbNKzLHayJzPMZSZMq2fJhNs8FQtGa3ES3qRJavSOtB34meI4HECgYEAwlmY9AEthueuEaU4ZDHNeYaNwv+TO8QAixl6lj2vztTmVAAFOL7aXNWb+WCQ3SyyDkSty/Kk19e+e5s496keZLxUbyTsboP2LTu0H+45gIUkDAVp/ACXK5dOJT4Vj3jjPUuY9R3CxXvIUEDuzN2hmxTVOq7y53u71sYx5mRn4lECgYEAmNq8vp7/AKjveFqnfl89lGHOhY6XUew8vFq6soKkN4JbQlF8X5/ucaZNiTeFbw71fZD0wo8abPsD39d7r1bdgnlj3+/XZUA4rnREj7/zW+HxWtLapZDpdDMLg+OHNuCR0uIDjcHTRMeTmw3lW5csq+yp6yhJhMqOhgmjy1uqemECgYEAtNeWQYZPDLbL/FNW87R709bmVkpmgDhToRtmPCLOUpE8eXFDapf8rGF/rz6xzXxnemthpOL1jHqOHopDKgBN7cJodrtO3U8hZNmnNAcBrps0/ZKUGg+ams9BwdnRSh1cpY6Ql5THxeb2b+bbzfl1BM8P0nk0QT2bfbASgqVvHOECgYEA2D+89N+YGmI052k8Ow/QBjB/IBhO90syi3TvinbK4B2Y1wQDqt7f50lPvWzoUYFH0cq8RlroCou71gkiBxFnd7BFHVDFuyA24o7sPctQ322KMty/eSHXwQugJRRylNBXFvJXrIhfdiV+OvZ9NVXTESeVT0x5eGAI+1QTdjZCKiQ=";
     const TEST_MODULUS_B64URL: &str = "t8MS7wd0l_XyiywWPK11xDRyt3e_A38aRu1KtavUW7bzh7Npv4lOKdMah3g9-WRuBRl3c4UFrX6eMncHandPfM-SRzFskeZ2lZhd-7MpJJDUsgSgOnkWH7q7ZXqfRlZa46U26hL6Ou--50i_Ts6uoVM1OHz3ZpPFNcmf6a0m4g21HB_B4K4KDh3wTNL4PWzPBFbaSibcI3NbAHxvepNkxAebUUgmqJYZKTKV3RxeswmbpB7ytQ6y1aVL2JYKz3yH7nG__FrOFsTTDoOzN-mnLWs7oHndJVaTaW0TRyIPlrLPsFLESoF4QwgJZlor3MoaCzPiY-XZ1maXqjROCenFwQ";
 
     const OTHER_PRIVATE_KEY_PKCS8: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCY2wvRBbfWvU+0NMSMlm+FPpoUnUgNPvq0bNVdGsOuQ9VUEAdwttd0Ieca2xjKpNoe/Qd7l1IRth2X6aEQWaXVvlKfjz0UWbJ0LVUJwit+rHSxq0Oxb/0fRtAJKudeLZ1n0ME8t62oFDuSIl8Vkg1sSQoIUXwhfZ7lCu+4YU8rcH83d4PxBMu9BwDPQN1tuaD7rYuxRsqXBM9zbsKseZpVCs1K3b2TbkqZTU/JrbnVZuGuni1z95g368kIzuPtvSn/bLkQnY0qQYadjb3dV7BXj+IDZtKaIVvrqwN9aU4PGKk8O7gtlbA6JkttgCgIQxy8EH+jnxFGWXJRRHL35wDvAgMBAAECggEAFQ7dpTbedCJciqetCZk9VTlMoi5mMLz5GPDYFsg10RozQi4lzZdtkz2LHci1X6WFDzkuALmAwEPl9nm54LYZAfCtvUxPI9s/mdXCSLfhT3A+xgNMLh5kMXI1/YKq9pneJ4vmMzvdcVxoNeJaVcRrPlHJpLUPyXq0ReWoei7zEzlpKyy+iJe3HKYlRVuEw73np6SLKXiEs4XoyXpqtRhhkoGv3TcBmZBFtdQKIPwC3Xpj3YxtXBmMlC6/rCI/pZh88W2I/u01GMfRySvcj1RCScjme7i/Jx72uWyaEfACgNiv9wps+EoYliZP86IrQcLECRIxEta8vtSYMZV6wTQjsQKBgQDIFDvBPWjvYG3NVb157CGkn6UftDbHaShr6j/+HLJ66/EK57tvzxwEAOm1JC1mW0A5mLkIO94jywjcj8WLlaeZmwZjRdeuu6cKNkFjGLsZvpzf2NSaKBhh/LGVN2Lrqr4H7lb8HW0BgARkOUYNF6647lSi0t/NjFlHw3OCsh58SwKBgQDDk/P55cUKE7/XL8Ul3c0en8ZVeZWEh45ZdYvgpWP/IyTE5QcnvL64+RVxQhtLjW8cTSiQjY1KX9Mk31v+gPK62aPVKiaEm0N6uxqqtjjsxhyucn/D+G4qyT6hEZ/ONTvG1X2jgc9SwhpR/Lmd6z+ZDq1hAs6Wa2JHwPBANj0fbQKBgQCgt8AYReAZCXiqTIlbeta7ipH1mam3HT2fEhg9Y4frPcPuYp8p/VAf1yvkmh7t7bb1jTx05MJYNiv0IHkq2xg6R1EmRWAvuAVCKrrzg1YoI/mXxnFhM3wCmh18I3WOoSTs8gNlma2KWu8sIuWmdrOfUbMi6Alm76p3/wS2o6XhaQKBgHneBofwAdCer8qhrKJEzFzJyGdYhK95XF0oHsoTpPTFbFL4N3YuaVWPeCoDvEhe0B59gcpZOfJfNY1jVMqIhTejCDB6vFei+/BNCHfZZi074YFePXjao6MrlUf+WGrAxwfF3iz1ZT+3TXlLFkpt3Uo9WBH8EsiuDyaQ9eO9KGcdAoGAHBD48RH14kGmEgdrn8nNJ/U+E13OGaFNCBmMSJJ5/bKn9Kd0rvMMtQZOKKoMQlave6AFKgoDLpfGr6HcjZ3JDcB7CsKTn435ZCs+aBUKSqh+uTTm1YmVDHEyGovtLWZwg8NaGTBKgLrwzJt9kG5Eaje7bManLoIXPmxDYiCfnlE=";
@@ -2992,6 +3069,197 @@ mod tests {
         assert_eq!(
             admit_saml_idp_metadata(md_xml.as_bytes(), ISSUER, after_valid_until).unwrap_err(),
             SamlVerificationError::Expired
+        );
+
+        // Unknown KeyDescriptor @use -> InvalidClaims
+        let bad_use_md = md_xml.replace(r#"use="signing""#, r#"use="bogus""#);
+        assert_eq!(
+            admit_saml_idp_metadata(bad_use_md.as_bytes(), ISSUER, now()).unwrap_err(),
+            SamlVerificationError::InvalidClaims
+        );
+    }
+
+    #[test]
+    fn enforces_closed_dsig_vocab_transform_order_decl_and_entity_strictness() {
+        let valid = valid_signed_assertion();
+
+        // 1. Reversed Transform order (exc-c14n before enveloped-signature) MUST fail closed.
+        let swapped_transforms = valid.replace(
+            r#"<ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms>"#,
+            r#"<ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/></ds:Transforms>"#,
+        );
+        assert_ne!(swapped_transforms, valid);
+        assert_eq!(
+            verify_saml_assertion(
+                swapped_transforms.as_bytes(),
+                &keys(),
+                &base_expectations(),
+                now(),
+            )
+            .unwrap_err(),
+            SamlVerificationError::UnsupportedAlgorithm
+        );
+
+        // 2. Unexpected KeyInfo child (RetrievalMethod) MUST fail closed.
+        let retrieval_key_info = valid.replace(
+            "<ds:KeyInfo><ds:KeyName>saml-idp-key-1</ds:KeyName></ds:KeyInfo>",
+            r#"<ds:KeyInfo><ds:KeyName>saml-idp-key-1</ds:KeyName><ds:RetrievalMethod URI="https://evil.example/key"/></ds:KeyInfo>"#,
+        );
+        assert_ne!(retrieval_key_info, valid);
+        assert_eq!(
+            verify_saml_assertion(
+                retrieval_key_info.as_bytes(),
+                &keys(),
+                &base_expectations(),
+                now(),
+            )
+            .unwrap_err(),
+            SamlVerificationError::InvalidStructure
+        );
+
+        // 3. Duplicate / out-of-order / glued XML declaration pseudo-attributes MUST fail closed.
+        for bad_decl in [
+            r#"<?xml version="1.0"encoding="UTF-8"?>"#,
+            r#"<?xml encoding="UTF-8" version="1.0"?>"#,
+            r#"<?xml version="1.0" version="1.0"?>"#,
+            r#"<?xml version="1.0" standalone="yes" encoding="UTF-8"?>"#,
+        ] {
+            let xml = format!("{bad_decl}{valid}");
+            assert_eq!(
+                verify_saml_assertion(xml.as_bytes(), &keys(), &base_expectations(), now())
+                    .unwrap_err(),
+                SamlVerificationError::MalformedXml,
+                "bad XML decl must be refused: {bad_decl}"
+            );
+        }
+
+        // 4. Signed numeric char ref (`&#+65;` / `&#x+41;`) MUST fail closed.
+        let plus_char_ref = valid.replace("alice-saml-sub", "&#+65;lice");
+        assert_eq!(
+            verify_saml_assertion(
+                plus_char_ref.as_bytes(),
+                &keys(),
+                &base_expectations(),
+                now(),
+            )
+            .unwrap_err(),
+            SamlVerificationError::MalformedXml
+        );
+
+        // 5. Non-canonical uppercase host or explicit :443 in entityID / endpoint MUST fail closed.
+        assert_eq!(
+            validate_saml_entity_id("https://IDP.enterprise.example").unwrap_err(),
+            SamlVerificationError::InvalidConfiguration
+        );
+        assert_eq!(
+            validate_saml_entity_id("https://idp.enterprise.example:443").unwrap_err(),
+            SamlVerificationError::InvalidConfiguration
+        );
+        assert_eq!(
+            validate_https_endpoint("https://CLIENT.enterprise.example/saml/acs").unwrap_err(),
+            SamlVerificationError::InvalidConfiguration
+        );
+        assert_eq!(
+            validate_https_endpoint("https://client.enterprise.example/saml/../acs").unwrap_err(),
+            SamlVerificationError::InvalidConfiguration
+        );
+
+        // 6. Inherited ancestor xmlns:saml inside <samlp:Response> must still canonicalize & verify!
+        let inner_without_xmlns = valid
+            .replacen(r#" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion""#, "", 1);
+        assert_ne!(inner_without_xmlns, valid);
+        let response_with_inherited_ns = format!(
+            concat!(
+                r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp_inh" Version="2.0" IssueInstant="{issue}" Destination="{rec}" InResponseTo="_req_12345">"#,
+                r#"<saml:Issuer>{issuer}</saml:Issuer>"#,
+                r#"<samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>"#,
+                "{assertion}",
+                r#"</samlp:Response>"#
+            ),
+            issue = ISSUE,
+            rec = RECIPIENT,
+            issuer = ISSUER,
+            assertion = inner_without_xmlns,
+        );
+        let verified_inherited = verify_saml_assertion(
+            response_with_inherited_ns.as_bytes(),
+            &keys(),
+            &base_expectations(),
+            now(),
+        )
+        .expect("Exc-C14N must emit visibly utilized inherited xmlns:saml on <saml:Assertion>");
+        assert_eq!(verified_inherited.subject().as_str(), "alice-saml-sub");
+
+        // 7. Second stale AuthnStatement must fail max_authentication_age even if first is fresh.
+        let unsigned_with_two_authns = format!(
+            concat!(
+                r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_assert_two_authn" Version="2.0" IssueInstant="{issue}">"#,
+                r#"<saml:Issuer>{issuer}</saml:Issuer>"#,
+                r#"<saml:Subject><saml:NameID>alice-saml-sub</saml:NameID>"#,
+                r#"<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">"#,
+                r#"<saml:SubjectConfirmationData Recipient="{rec}" NotOnOrAfter="{after}" InResponseTo="_req_12345"/>"#,
+                r#"</saml:SubjectConfirmation></saml:Subject>"#,
+                r#"<saml:Conditions NotBefore="{before}" NotOnOrAfter="{after}">"#,
+                r#"<saml:AudienceRestriction><saml:Audience>{aud}</saml:Audience></saml:AudienceRestriction>"#,
+                r#"</saml:Conditions>"#,
+                r#"<saml:AuthnStatement AuthnInstant="{authn}"/>"#,
+                r#"<saml:AuthnStatement AuthnInstant="2026-12-02T00:00:00Z"/>"#,
+                r#"</saml:Assertion>"#
+            ),
+            issue = ISSUE,
+            issuer = ISSUER,
+            rec = RECIPIENT,
+            before = NOT_BEFORE,
+            after = NOT_AFTER,
+            aud = AUDIENCE,
+            authn = AUTHN,
+        );
+        let parsed = parse_xml_strict(unsigned_with_two_authns.as_bytes(), MAX_SAML_ASSERTION_BYTES).unwrap();
+        let c14n = canonicalize_exc_c14n(&parsed, &BTreeSet::new(), None).unwrap();
+        let digest = sha256_bounded(&c14n, MAX_C14N_OUTPUT_BYTES).unwrap();
+        let digest_b64 = BASE64_STANDARD.encode(digest.as_bytes());
+        let signed_info = format!(
+            concat!(
+                r#"<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">"#,
+                r#"<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>"#,
+                r#"<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>"#,
+                r##"<ds:Reference URI="#_assert_two_authn">"##,
+                r#"<ds:Transforms>"#,
+                r#"<ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>"#,
+                r#"<ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>"#,
+                r#"</ds:Transforms>"#,
+                r#"<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>"#,
+                r#"<ds:DigestValue>{digest}</ds:DigestValue>"#,
+                r#"</ds:Reference></ds:SignedInfo>"#
+            ),
+            digest = digest_b64,
+        );
+        let si_el = parse_xml_strict(signed_info.as_bytes(), MAX_SAML_ASSERTION_BYTES).unwrap();
+        let si_c14n = canonicalize_exc_c14n(&si_el, &BTreeSet::new(), None).unwrap();
+        let kp = ring::signature::RsaKeyPair::from_pkcs8(
+            &BASE64_STANDARD
+                .decode(test_support::TEST_PRIVATE_KEY_PKCS8)
+                .unwrap(),
+        )
+        .unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let mut sig_out = vec![0u8; kp.public().modulus_len()];
+        kp.sign(&ring::signature::RSA_PKCS1_SHA256, &rng, &si_c14n, &mut sig_out).unwrap();
+        let sig_b64 = BASE64_STANDARD.encode(&sig_out);
+        let sig_block = format!(
+            r#"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">{signed_info}<ds:SignatureValue>{sig_b64}</ds:SignatureValue><ds:KeyInfo><ds:KeyName>saml-idp-key-1</ds:KeyName></ds:KeyInfo></ds:Signature>"#
+        );
+        let signed_two_authns = unsigned_with_two_authns.replacen(
+            "</saml:Issuer>",
+            &format!("</saml:Issuer>{sig_block}"),
+            1,
+        );
+        let mut age_exp = base_expectations();
+        age_exp.max_authentication_age = Some(Duration::from_secs(300));
+        assert_eq!(
+            verify_saml_assertion(signed_two_authns.as_bytes(), &keys(), &age_exp, now())
+                .unwrap_err(),
+            SamlVerificationError::AuthenticationTooOld
         );
     }
 }
