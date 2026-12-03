@@ -14015,12 +14015,6 @@ where
         transport_error_to_mcp(error)
     }
 
-    async fn terminal_cancellation(&mut self, cx: &Cx) -> McpError {
-        self.closed = true;
-        let _ = self.settle_close(cx).await;
-        McpError::request_cancelled()
-    }
-
     async fn terminal_callback_error(&mut self, cx: &Cx, error: McpError) -> McpError {
         self.closed = true;
         let _ = self.settle_close(cx).await;
