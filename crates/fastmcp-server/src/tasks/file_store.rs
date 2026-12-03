@@ -1177,6 +1177,7 @@ impl FileFinalTaskStore {
             if state.tasks.len() != count_before {
                 needs_rewrite = true;
             }
+            recovered_tool_names.retain(|task_id, _| state.tasks.contains_key(task_id));
         }
 
         *self
@@ -2329,6 +2330,13 @@ mod tests {
         assert!(
             reopened.get_task(&short_id).unwrap().is_none(),
             "task whose TTL expired offline must not be resurrected"
+        );
+        assert!(
+            reopened
+                .persisted_original_operation_tool_name(&short_id)
+                .unwrap()
+                .is_none(),
+            "reclaimed offline-expired task must not leak persisted tool names"
         );
         let cx = Cx::for_testing();
         // Repeating reclamation after restart returns idempotent AlreadyReclaimed with original receipt!
