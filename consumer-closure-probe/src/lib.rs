@@ -734,8 +734,10 @@ pub fn probe_enterprise_resource_provider_consumer(
     verifier: fastmcp_rust::providers::JwtResourceVerifier,
 ) -> Result<fastmcp_rust::modern::ServerBuilder, fastmcp_rust::EnterpriseResourceError> {
     let provider = policy.provider(verifier)?;
-    Ok(fastmcp_rust::modern::ServerBuilder::new("enterprise-resource", "1")
-        .auth_provider(provider))
+    Ok(
+        fastmcp_rust::modern::ServerBuilder::new("enterprise-resource", "1")
+            .auth_provider(provider),
+    )
 }
 
 /// The exchange result reaches the real era-pinned HTTP builder without
@@ -851,7 +853,10 @@ pub fn probe_file_final_task_store_facade_closure(
         std::sync::Arc::new(|_| {}),
     )?;
     let builder = fastmcp_rust::modern::ServerBuilder::new("durable-tasks-server", "1.0.0")
-        .final_tasks(runtime)?;
+        .final_tasks(runtime)
+        .map_err(|err: fastmcp_rust::ServerExtensionConfigurationError| {
+            fastmcp_rust::McpError::invalid_params(err.to_string())
+        })?;
     Ok((builder, store))
 }
 
