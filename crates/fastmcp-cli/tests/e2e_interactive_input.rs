@@ -408,10 +408,14 @@ def run(binary, directory, transport, method, mode):
                                        stderr=subprocess.PIPE, start_new_session=True, timeout=6)
             assert completed.returncode != 0
             assert not log.exists() or not log.read_text(), "admission refusal contacted the peer"
-            output = json.loads(completed.stdout)
-            assert output["success"] is False
             expected = "transaction URL policy" if mode == "url_capability" else "controlling terminal"
-            assert expected in output["error"]["message"], output
+            if method == "tasks/update":
+                assert completed.stdout == b"", completed.stdout
+                assert expected.encode() in completed.stderr, completed.stderr
+            else:
+                output = json.loads(completed.stdout)
+                assert output["success"] is False
+                assert expected in output["error"]["message"], output
             return
         master, slave = pty.openpty()
         settings = termios.tcgetattr(slave)
@@ -512,8 +516,12 @@ def run(binary, directory, transport, method, mode):
         if mode == "background":
             assert child.returncode != 0
             assert not log.exists() or not log.read_text(), "background admission contacted the peer"
-            output = json.loads(stdout)
-            assert "foreground terminal process group" in output["error"]["message"], output
+            if method == "tasks/update":
+                assert stdout == b"", stdout
+                assert b"foreground terminal process group" in stderr, stderr
+            else:
+                output = json.loads(stdout)
+                assert "foreground terminal process group" in output["error"]["message"], output
             return
         if websocket is not None and prompts:
             assert b'"transport": "websocket"' in terminal
@@ -533,10 +541,12 @@ def run(binary, directory, transport, method, mode):
             else:
                 assert child.returncode != 0, (stdout, stderr, terminal)
                 assert len(updates) == (1 if mode == "lost_update" else 0)
-                output = json.loads(stdout)
-                assert output["success"] is False
+                assert stdout == b"", stdout
+                assert b"Error:" in stderr, stderr
                 if mode in ("cancel", "signal", "terminate"):
-                    assert output["error"]["code"] == -32004, output
+                    assert b"[-32004]" in stderr, stderr
+                if mode == "lost_update":
+                    assert b"not retried" in stderr or b"no update was retried" in stderr, stderr
                 if mode in ("timeout", "task_deadline", "task_ttl"):
                     assert elapsed < 4, "Task terminal review extended its original deadline or TTL"
                 if mode in ("oversized", "secret_form", "task_url", "task_wrong_id",
