@@ -48,8 +48,8 @@ use super::credentials::{
 };
 use super::http::{EnterpriseHttpPolicy, EnterpriseHttpPolicyError};
 use super::identity::{
-    EnterpriseIdentityError, EnterpriseIdentitySnapshotKey, EnterpriseSubjectMappingTable,
-    LocalEnterpriseSubjectId,
+    EnterpriseIdentityError, EnterpriseIdentitySnapshotKey, EnterpriseSamlSubjectMappingTable,
+    EnterpriseSubjectMappingTable, LocalEnterpriseSubjectId,
 };
 use super::oidc::{
     OidcAuthorizationCodeAssertionEvidence, OidcCodeFlowError, OidcCodeGrant,
@@ -60,8 +60,9 @@ use super::policy::{
 };
 use super::replay::{
     IdentityAssertionExchangeGuard, IdentityAssertionReplay, IdentityAssertionReplayError,
-    ReservedIdentityAssertion,
+    ReservedIdentityAssertion, ReservedSamlAssertionGrant,
 };
+use super::saml::{NormalizedEnterpriseIdentity, SamlExchangedIdJag};
 use super::verification::disclosure::{IdJagDisclosureFacts, IdJagDisclosurePolicy};
 use super::verification::{
     IdJagExpectations, IdJagVerificationKeys, JwtTimePolicy, OidcIdTokenExpectations,
@@ -1167,6 +1168,155 @@ impl fmt::Debug for EnterpriseBoundAccessToken {
     }
 }
 
+/// Same-flow SAML and ID-JAG facts retaining the completed durable reservation.
+/// Only the reserved SAML driver can construct this owner; a locally admitted
+/// stage-one response cannot be substituted into guarded resource-AS redemption.
+pub struct ReservedSamlExchangedIdJag {
+    response: SamlExchangedIdJag,
+    reservation: IdentityAssertionExchangeGuard,
+    expires_at_monotonic: Instant,
+}
+
+impl ReservedSamlExchangedIdJag {
+    pub fn response(&self) -> &SamlExchangedIdJag {
+        &self.response
+    }
+    pub fn saml_identity(&self) -> &NormalizedEnterpriseIdentity {
+        self.response.saml_identity()
+    }
+    pub fn granted_scopes(&self) -> &[String] {
+        self.response.id_jag().granted_scopes()
+    }
+    pub fn effective_expires_at(&self) -> SystemTime {
+        self.response
+            .id_jag()
+            .effective_expires_at()
+            .min(self.response.saml_effective_expires_at())
+    }
+}
+
+/// Explicit reviewed binding between one SAML identity and its resource-side
+/// IdP subject. The branch, issuer, tenant and NameID format remain observable;
+/// no email or equal-subject inference joins this identity to the OIDC branch.
+pub struct EnterpriseSamlSubjectBinding {
+    identity: NormalizedEnterpriseIdentity,
+    name_id_format: Option<String>,
+    local_subject: LocalEnterpriseSubjectId,
+    snapshot: EnterpriseIdentitySnapshotKey,
+    saml_digest: Sha256Digest,
+    id_jag_digest: Sha256Digest,
+    binding_digest: Sha256Digest,
+    checked_at: SystemTime,
+    expires_at: SystemTime,
+}
+
+impl EnterpriseSamlSubjectBinding {
+    pub fn identity(&self) -> &NormalizedEnterpriseIdentity {
+        &self.identity
+    }
+    pub fn name_id_format(&self) -> Option<&str> {
+        self.name_id_format.as_deref()
+    }
+    pub fn local_subject(&self) -> &LocalEnterpriseSubjectId {
+        &self.local_subject
+    }
+    pub fn snapshot(&self) -> &EnterpriseIdentitySnapshotKey {
+        &self.snapshot
+    }
+    pub const fn saml_digest(&self) -> Sha256Digest {
+        self.saml_digest
+    }
+    pub const fn id_jag_digest(&self) -> Sha256Digest {
+        self.id_jag_digest
+    }
+    pub const fn binding_digest(&self) -> Sha256Digest {
+        self.binding_digest
+    }
+    pub const fn expires_at(&self) -> SystemTime {
+        self.expires_at
+    }
+
+    fn check(&self, now: SystemTime) -> Result<(), EnterpriseExchangeError> {
+        if now < self.checked_at || now >= self.expires_at {
+            return Err(EnterpriseExchangeError::SubjectMappingRejected(
+                EnterpriseIdentityError::TokenTimeInvalid,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Final resource-bound bearer grant from the durably reserved SAML branch.
+/// Browser SSO/ACS acquisition and policy-owned native EMA activation are
+/// separate capabilities; this owner does not manufacture OIDC origin evidence.
+pub struct EnterpriseSamlBoundAccessToken {
+    response: EnterpriseAccessTokenResponse,
+    profile: EnterpriseProfile,
+    subject_binding: EnterpriseSamlSubjectBinding,
+    reservation: IdentityAssertionExchangeGuard,
+    received_at: SystemTime,
+    expires_at_monotonic: Instant,
+}
+
+impl EnterpriseSamlBoundAccessToken {
+    pub fn response(&self) -> &EnterpriseAccessTokenResponse {
+        &self.response
+    }
+    pub fn profile(&self) -> &EnterpriseProfile {
+        &self.profile
+    }
+    pub fn subject_binding(&self) -> &EnterpriseSamlSubjectBinding {
+        &self.subject_binding
+    }
+
+    /// Binds the token to the exact HTTPS MCP resource and the earliest signed,
+    /// metadata, authentication-age, review, and original monotonic deadline.
+    /// Every clone retains the live process and restore guard.
+    pub fn into_bound_bearer_credential(
+        self,
+        now_monotonic: Instant,
+        received_at_wall: SystemTime,
+    ) -> Result<BoundBearerCredential, EnterpriseExchangeError> {
+        self.reservation.check().map_err(map_reservation_error)?;
+        if received_at_wall < self.received_at || Instant::now() >= self.expires_at_monotonic {
+            return Err(EnterpriseExchangeError::CredentialBindingFailed);
+        }
+        self.subject_binding.check(received_at_wall)?;
+        let ttl = self
+            .response
+            .expires_at
+            .duration_since(received_at_wall)
+            .map_err(|_| EnterpriseExchangeError::CredentialBindingFailed)?;
+        if ttl.is_zero() {
+            return Err(EnterpriseExchangeError::CredentialBindingFailed);
+        }
+        let deadline = now_monotonic
+            .checked_add(ttl)
+            .ok_or(EnterpriseExchangeError::CredentialBindingFailed)?
+            .min(self.expires_at_monotonic);
+        let resource = CanonicalHttpUrl::parse(self.response.resource())
+            .map_err(|_| EnterpriseExchangeError::CredentialBindingFailed)?;
+        let mut credential = BoundBearerCredential::bind_with_expiry(
+            resource,
+            self.response.access_token.as_str(),
+            deadline,
+        )
+        .map_err(|_| EnterpriseExchangeError::CredentialBindingFailed)?;
+        credential.enterprise_exchange_guard = Some(Arc::new(
+            super::http::EnterpriseHttpGrantGuard::new(self.reservation),
+        ));
+        Ok(credential)
+    }
+}
+
+impl fmt::Debug for EnterpriseSamlBoundAccessToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EnterpriseSamlBoundAccessToken")
+            .finish_non_exhaustive()
+    }
+}
+
 struct ExchangeDriverInner {
     profile: EnterpriseProfile,
     idp_token_url: GuardedHttpsUrl,
@@ -1873,8 +2023,77 @@ impl EnterpriseExchangeDriver {
             resource_tenant,
             requested_scopes_override,
             received_at,
+            None,
         )
         .await
+    }
+
+    /// Stage one for the durably reserved SAML branch. Every poll retains the
+    /// original reservation's process/restore guard; all outcomes consume the
+    /// assertion and keep its replay tombstone. This local-credential entry
+    /// point does not claim native SAML browser/ACS acquisition custody.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exchange_reserved_saml_grant_for_id_jag(
+        &self,
+        cx: &Cx,
+        reserved: ReservedSamlAssertionGrant,
+        idp_client_secret: &EnterpriseClientSecret,
+        id_jag_keys: &IdJagVerificationKeys,
+        idp_tenant: TenantExpectation<'_>,
+        resource_tenant: ResourceTenantExpectation<'_>,
+        requested_scopes_override: Option<&RequestedEnterpriseScopeSet>,
+        received_at: SystemTime,
+    ) -> Result<
+        (
+            EnterpriseResponseOutcome<ReservedSamlExchangedIdJag>,
+            EnterpriseExchangeObservation,
+        ),
+        EnterpriseExchangeError,
+    > {
+        let admitted = crate::http_auth::caller::with_caller(cx, admit_exchange_caller)?;
+        let clock = ExchangeClock::new(received_at, admitted.now());
+        let (grant, reservation) = reserved
+            .into_exchange(&self.inner.profile)
+            .map_err(map_reservation_error)?;
+        let (outcome, observation) = self
+            .exchange_saml_grant_using(
+                &admitted,
+                grant,
+                ExchangeCredentials::Local(idp_client_secret),
+                id_jag_keys,
+                idp_tenant,
+                resource_tenant,
+                requested_scopes_override,
+                received_at,
+                Some(&reservation),
+            )
+            .await?;
+        reservation.check().map_err(map_reservation_error)?;
+        let outcome = match outcome {
+            EnterpriseResponseOutcome::Success { value, cache } => {
+                let expires_at_monotonic = clock
+                    .deadline(value.id_jag().effective_expires_at())?
+                    .min(reservation.identity_deadline());
+                if Instant::now() >= expires_at_monotonic {
+                    return Err(EnterpriseExchangeError::TimedOut);
+                }
+                EnterpriseResponseOutcome::Success {
+                    value: ReservedSamlExchangedIdJag {
+                        response: value,
+                        reservation,
+                        expires_at_monotonic,
+                    },
+                    cache,
+                }
+            }
+            EnterpriseResponseOutcome::Denied { denial, cache } => {
+                EnterpriseResponseOutcome::Denied { denial, cache }
+            }
+            EnterpriseResponseOutcome::StepUpRequired { requirement, cache } => {
+                EnterpriseResponseOutcome::StepUpRequired { requirement, cache }
+            }
+        };
+        Ok((outcome, observation))
     }
 
     /// Stage 1 (RFC 8693, SAML 2.0 branch) using a protected IdP credential
@@ -1914,6 +2133,7 @@ impl EnterpriseExchangeDriver {
             resource_tenant,
             requested_scopes_override,
             received_at,
+            None,
         )
         .await
     }
@@ -1929,6 +2149,7 @@ impl EnterpriseExchangeDriver {
         resource_tenant: ResourceTenantExpectation<'_>,
         requested_scopes_override: Option<&RequestedEnterpriseScopeSet>,
         received_at: SystemTime,
+        reservation: Option<&IdentityAssertionExchangeGuard>,
     ) -> Result<
         (
             EnterpriseResponseOutcome<super::saml::SamlExchangedIdJag>,
@@ -1939,6 +2160,9 @@ impl EnterpriseExchangeDriver {
         let admitted = crate::http_auth::caller::with_caller(cx, admit_exchange_caller)?;
         let clock = ExchangeClock::new(received_at, admitted.now());
         let profile = &self.inner.profile;
+        let check_reservation =
+            || reservation.map_or(Ok(()), |guard| guard.check().map_err(map_reservation_error));
+        check_reservation()?;
         if grant.profile() != profile
             || grant.response_policy() != self.inner.response_policy
             || id_jag_keys.issuer() != profile.idp_issuer()
@@ -1961,9 +2185,12 @@ impl EnterpriseExchangeDriver {
             }
         }
         let metadata_valid_until = grant.metadata_valid_until();
-        let mut input_deadline = clock.deadline(grant.assertion().not_on_or_after())?;
+        let mut input_deadline = clock.deadline(grant.effective_expires_at())?;
         if let Some(md_exp) = metadata_valid_until {
             input_deadline = input_deadline.min(clock.deadline(md_exp)?);
+        }
+        if let Some(guard) = reservation {
+            input_deadline = input_deadline.min(guard.identity_deadline());
         }
         let deadline = ExchangeDeadline::new(
             &admitted,
@@ -1979,7 +2206,7 @@ impl EnterpriseExchangeDriver {
                 EnterpriseCredentialRole::Idp,
                 deadline,
                 None,
-                || Ok(()),
+                check_reservation,
             )
             .await?;
         let (request, pending) = super::saml::build_saml_to_id_jag_exchange_request_with_secret(
@@ -2021,7 +2248,7 @@ impl EnterpriseExchangeDriver {
                 deadline,
                 &credential,
                 Arc::clone(&permit),
-                || Ok(()),
+                check_reservation,
             )
             .await?;
         let observation = EnterpriseExchangeObservation {
@@ -2060,6 +2287,7 @@ impl EnterpriseExchangeDriver {
                 })
         })?;
         credential.check()?;
+        check_reservation()?;
         let post_check_now = clock.wall_now()?;
         if metadata_valid_until.is_some_and(|exp| post_check_now >= exp) {
             return Err(EnterpriseExchangeError::TimedOut);
@@ -2162,6 +2390,7 @@ impl EnterpriseExchangeDriver {
         let admitted = crate::http_auth::caller::with_caller(cx, admit_exchange_caller)?;
         let clock = ExchangeClock::new(received_at, admitted.now());
         let profile = &self.inner.profile;
+        let saml_effective_expires_at = exchanged.saml_effective_expires_at();
         let (id_jag, saml_identity, saml_policy_generation, metadata_valid_until) =
             exchanged.into_driver_parts();
         if id_jag.profile != *profile || id_jag.policy != self.inner.response_policy {
@@ -2170,7 +2399,9 @@ impl EnterpriseExchangeDriver {
             ));
         }
         let checked_at = clock.wall_now()?;
-        if metadata_valid_until.is_some_and(|exp| checked_at >= exp) {
+        if checked_at >= saml_effective_expires_at
+            || metadata_valid_until.is_some_and(|exp| checked_at >= exp)
+        {
             return Err(EnterpriseExchangeError::TimedOut);
         }
         let mut subject_binding = mappings
@@ -2183,6 +2414,7 @@ impl EnterpriseExchangeDriver {
             )
             .map_err(EnterpriseExchangeError::SubjectMappingRejected)?;
         subject_binding.clamp_expiry(id_jag.effective_expires_at);
+        subject_binding.clamp_expiry(saml_effective_expires_at);
         if let Some(md_exp) = metadata_valid_until {
             subject_binding.clamp_expiry(md_exp);
         }
@@ -2516,6 +2748,171 @@ impl EnterpriseExchangeDriver {
             }
         };
         Ok((mapped, observation))
+    }
+
+    /// Stage two for a durably reserved SAML flow. The reviewed NameID mapping
+    /// and original assertion authority are checked before secret access or a
+    /// Resource-AS POST. Redirects, TLS evidence, response scope, cancellation,
+    /// deadlines, and durable-restore invalidation use the same guarded driver
+    /// as OIDC. The closed JWT-bearer form contains no resource/scope override.
+    pub async fn exchange_reserved_saml_id_jag_for_access_token(
+        &self,
+        cx: &Cx,
+        exchanged: ReservedSamlExchangedIdJag,
+        mappings: &EnterpriseSamlSubjectMappingTable,
+        expected_snapshot: &EnterpriseIdentitySnapshotKey,
+        resource_as_client_secret: &EnterpriseClientSecret,
+        received_at: SystemTime,
+    ) -> Result<
+        (
+            EnterpriseResponseOutcome<EnterpriseSamlBoundAccessToken>,
+            EnterpriseExchangeObservation,
+        ),
+        EnterpriseExchangeError,
+    > {
+        let admitted = crate::http_auth::caller::with_caller(cx, admit_exchange_caller)?;
+        let clock = ExchangeClock::new(received_at, admitted.now());
+        let profile = &self.inner.profile;
+        let ReservedSamlExchangedIdJag {
+            response: exchanged,
+            reservation,
+            expires_at_monotonic,
+        } = exchanged;
+        reservation.check().map_err(map_reservation_error)?;
+        reservation
+            .admit_credential_snapshot(None)
+            .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
+        if exchanged.id_jag().profile != *profile
+            || exchanged.id_jag().policy != self.inner.response_policy
+        {
+            return Err(EnterpriseExchangeError::ResponseRejected(
+                EnterpriseResponseError::PolicyBindingMismatch,
+            ));
+        }
+        let mut input_deadline = clock
+            .input_deadline(
+                exchanged.id_jag().received_at,
+                exchanged.id_jag().effective_expires_at(),
+            )?
+            .min(expires_at_monotonic)
+            .min(reservation.identity_deadline())
+            .min(mappings.review_deadline());
+        if let Some(expiry) = exchanged.metadata_valid_until() {
+            input_deadline = input_deadline.min(clock.deadline(expiry)?);
+        }
+        let subject_binding = {
+            let resolved = mappings
+                .resolve(profile, &exchanged, expected_snapshot, clock.wall_now()?)
+                .map_err(EnterpriseExchangeError::SubjectMappingRejected)?;
+            EnterpriseSamlSubjectBinding {
+                identity: exchanged.saml_identity().clone(),
+                name_id_format: exchanged
+                    .saml_assertion()
+                    .name_id_format()
+                    .map(str::to_owned),
+                local_subject: resolved.local_subject().clone(),
+                snapshot: resolved.snapshot().clone(),
+                saml_digest: resolved.saml_digest(),
+                id_jag_digest: resolved.id_jag_digest(),
+                binding_digest: resolved.binding_digest(),
+                checked_at: clock.wall,
+                expires_at: resolved.expires_at(),
+            }
+        };
+        input_deadline = input_deadline.min(clock.deadline(subject_binding.expires_at)?);
+        let deadline = ExchangeDeadline::new(
+            &admitted,
+            &clock,
+            input_deadline,
+            self.inner.fetcher.policy().deadline(),
+        )?;
+        let credentials = ExchangeCredentials::Local(resource_as_client_secret);
+        let permit = credentials.acquire_permit(&self.inner.busy)?;
+        let (credential, deadline) = credentials
+            .acquire(
+                &admitted,
+                profile,
+                EnterpriseCredentialRole::ResourceAuthorizationServer,
+                deadline,
+                None,
+                || {
+                    reservation.check().map_err(map_reservation_error)?;
+                    subject_binding.check(clock.wall_now()?)
+                },
+            )
+            .await?;
+        let (id_jag, _) = exchanged.into_parts();
+        let mut fields = vec![
+            ("grant_type", JWT_BEARER_GRANT),
+            ("assertion", id_jag.compact_assertion.as_str()),
+        ];
+        let request = build_confidential_token_request(
+            profile.resource_as_authentication(),
+            profile.resource_as_client_id(),
+            credential.as_str()?,
+            &mut fields,
+        )?;
+        let response = self
+            .dispatch_post(
+                &admitted,
+                &self.inner.resource_as_token_url,
+                &request,
+                deadline,
+                &credential,
+                Arc::clone(&permit),
+                || {
+                    reservation.check().map_err(map_reservation_error)?;
+                    subject_binding.check(clock.wall_now()?)
+                },
+            )
+            .await?;
+        let observation = EnterpriseExchangeObservation {
+            endpoint: profile.resource_as_token_endpoint().to_owned(),
+            provenance: response.provenance().clone(),
+        };
+        let received_at = clock.wall_now()?;
+        let outcome = deadline.admit_response(&admitted, || {
+            id_jag
+                .admit_access_token_response(
+                    EnterpriseTokenResponse {
+                        status: response.status(),
+                        headers: response.headers(),
+                        body: response.body(),
+                    },
+                    received_at,
+                )
+                .map_err(EnterpriseExchangeError::ResponseRejected)
+        })?;
+        credential.check()?;
+        reservation.check().map_err(map_reservation_error)?;
+        subject_binding.check(clock.wall_now()?)?;
+        let outcome = match outcome {
+            EnterpriseResponseOutcome::Success { mut value, cache } => {
+                value.expires_at = value.expires_at.min(subject_binding.expires_at);
+                let expires_at_monotonic = clock.deadline(value.expires_at)?.min(input_deadline);
+                if Instant::now() >= expires_at_monotonic {
+                    return Err(EnterpriseExchangeError::TimedOut);
+                }
+                EnterpriseResponseOutcome::Success {
+                    value: EnterpriseSamlBoundAccessToken {
+                        response: value,
+                        profile: profile.clone(),
+                        subject_binding,
+                        reservation,
+                        received_at: clock.wall,
+                        expires_at_monotonic,
+                    },
+                    cache,
+                }
+            }
+            EnterpriseResponseOutcome::Denied { denial, cache } => {
+                EnterpriseResponseOutcome::Denied { denial, cache }
+            }
+            EnterpriseResponseOutcome::StepUpRequired { requirement, cache } => {
+                EnterpriseResponseOutcome::StepUpRequired { requirement, cache }
+            }
+        };
+        Ok((outcome, observation))
     }
 
     #[allow(clippy::too_many_arguments)]
