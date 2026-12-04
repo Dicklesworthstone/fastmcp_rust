@@ -18203,6 +18203,36 @@ impl Server {
         self.final_task_runtime.as_ref()
     }
 
+    /// Explicitly reauthorizes one recovered filesystem Task against this
+    /// server's current tool registration and output schema.
+    ///
+    /// This is a trusted embedding decision, suitable for startup after the
+    /// application has reviewed the retained owner, work, and deployment change.
+    /// It is never called automatically or exposed as an MCP method. The exact
+    /// snapshot must still be current, its original tool must still support
+    /// Tasks, and no worker may own it. A successful transition advances the
+    /// generation while retaining its owner, work, deadlines, and attempt budget.
+    /// Current request and execution policies still apply to protected Tasks.
+    ///
+    /// Reopening the store invalidates this process-local grant again. This
+    /// API does not supply a durable authorization or automatic name-based
+    /// recovery contract. `Ok(None)` means the reviewed snapshot became stale,
+    /// expired, or acquired a worker; it proves no reauthorization was committed.
+    #[cfg(feature = "tasks")]
+    pub fn reauthorize_file_task(
+        &self,
+        store: &FileFinalTaskStore,
+        expected: &FinalTaskSnapshot,
+    ) -> McpResult<Option<FinalTaskSnapshot>> {
+        let original = expected.original_operation().ok_or_else(|| {
+            McpError::invalid_params("Recovered Task has no original tool operation")
+        })?;
+        let operation = self
+            .router
+            .task_operation_for_reauthorization(original.tool_name())?;
+        store.reauthorize_recovered_operation(expected, operation)
+    }
+
     #[cfg(feature = "tasks")]
     async fn start_hosted_task_service(
         &self,

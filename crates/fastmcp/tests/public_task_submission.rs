@@ -575,9 +575,10 @@ fn public_file_final_task_store_survives_full_server_restart() {
         .expect("server #1 must complete cleanly")
     });
 
-    // Server #1 and store #1 are completely dropped. Reopen fresh store #2 and
-    // verify the durable result is served via public MCP `tasks/get` and
-    // persisted tool name survives restart.
+    // Server #1 and store #1 are completely dropped. Reopen fresh store #2.
+    // The result and original name survive, but their old registration does
+    // not authorize the new process. Prove refusal on the real wire, then the
+    // positive path after the embedding explicitly reviews this exact Task.
     runtime.block_on(async {
         let cx = Cx::current().unwrap();
         asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
@@ -590,45 +591,68 @@ fn public_file_final_task_store_survives_full_server_restart() {
                 Some("submitted_background")
             );
             let tasks = FinalTaskRuntime::new(
-                reopened,
+                reopened.clone(),
                 FinalTaskRuntimeConfig::new(60_000, Some(5)).unwrap(),
                 Arc::new(|_| {}),
             );
-            let server = modern::ServerBuilder::new("durable-peer-2", "1")
-                .tool(SubmittedBackground)
-                .final_tasks(tasks)
-                .unwrap()
-                .build();
-            let (server_input, client_output) = create_native_pipe(&cx).unwrap();
-            let (client_input, server_output) = create_native_pipe(&cx).unwrap();
-            let mut serving = cx
-                .spawn(move |server_cx| async move {
-                    server
-                        .serve_stdio_io(&server_cx, server_input, server_output)
-                        .await
+            for reauthorize in [false, true] {
+                let server = modern::ServerBuilder::new("durable-peer-2", "1")
+                    .tool(SubmittedBackground)
+                    .final_tasks(tasks.clone())
+                    .unwrap()
+                    .build();
+                if reauthorize {
+                    let reviewed = reopened
+                        .get_task_snapshot(&created_task_id)
+                        .unwrap()
+                        .unwrap();
+                    let rebound = server
+                        .reauthorize_file_task(&reopened, &reviewed)
+                        .unwrap()
+                        .expect("exact reviewed Task is reauthorized");
+                    assert!(rebound.generation() > reviewed.generation());
+                    assert_eq!(
+                        rebound.creation_generation(),
+                        reviewed.creation_generation()
+                    );
+                }
+                let (server_input, client_output) = create_native_pipe(&cx).unwrap();
+                let (client_input, server_output) = create_native_pipe(&cx).unwrap();
+                let mut serving = cx
+                    .spawn(move |server_cx| async move {
+                        server
+                            .serve_stdio_io(&server_cx, server_input, server_output)
+                            .await
+                    })
+                    .unwrap();
+                let mut client = AsyncStdioClient::builder(ClientInfo {
+                    name: "durable-consumer-2".to_owned(),
+                    version: "1".to_owned(),
                 })
-                .unwrap();
-            let mut client = AsyncStdioClient::builder(ClientInfo {
-                name: "durable-consumer-2".to_owned(),
-                version: "1".to_owned(),
-            })
-            .with_tasks()
-            .connect_stdio_io(&cx, client_input, client_output)
-            .await
-            .unwrap();
-            let live = McpRequestCancellation::new();
-            let fetched = client
-                .get_task_final(&cx, &live, created_task_id.clone())
+                .with_tasks()
+                .connect_stdio_io(&cx, client_input, client_output)
                 .await
                 .unwrap();
-            assert!(matches!(fetched.task, FinalTask::Completed { .. }));
-            assert!(
-                serde_json::to_string(&fetched.task)
-                    .unwrap()
-                    .contains("survives-restart")
-            );
-            client.close(&cx).unwrap();
-            serving.join(&cx).await.unwrap().unwrap();
+                let live = McpRequestCancellation::new();
+                let response = client
+                    .get_task_final(&cx, &live, created_task_id.clone())
+                    .await;
+                if reauthorize {
+                    let fetched = response.unwrap();
+                    assert!(matches!(fetched.task, FinalTask::Completed { .. }));
+                    assert!(
+                        serde_json::to_string(&fetched.task)
+                            .unwrap()
+                            .contains("survives-restart")
+                    );
+                } else {
+                    let denied = response.unwrap_err();
+                    assert_eq!(denied.code, McpErrorCode::InvalidParams);
+                    assert_eq!(denied.message, "Task not found");
+                }
+                client.close(&cx).unwrap();
+                serving.join(&cx).await.unwrap().unwrap();
+            }
         })
         .await
         .expect("server #2 must serve persisted task after restart")

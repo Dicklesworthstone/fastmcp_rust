@@ -3249,6 +3249,18 @@ pub mod auto {
             self.inner.final_task_runtime()
         }
 
+        /// Explicit host review of one recovered Task against the current tool.
+        /// See [`fastmcp_server::Server::reauthorize_file_task`] for its authority,
+        /// CAS, output-schema, and restart boundaries.
+        #[cfg(feature = "tasks")]
+        pub fn reauthorize_file_task(
+            &self,
+            store: &crate::FileFinalTaskStore,
+            expected: &crate::FinalTaskSnapshot,
+        ) -> McpResult<Option<crate::FinalTaskSnapshot>> {
+            self.inner.reauthorize_file_task(store, expected)
+        }
+
         pub fn publish_subscription_notification(
             &self,
             notification: crate::ServerNotification,
@@ -10516,6 +10528,18 @@ pub mod modern {
         #[cfg(feature = "tasks")]
         pub fn final_task_runtime(&self) -> Option<&FinalTaskRuntime> {
             self.inner.final_task_runtime()
+        }
+
+        /// Explicit host review of one recovered Task against the current tool.
+        /// See [`fastmcp_server::Server::reauthorize_file_task`] for its authority,
+        /// CAS, output-schema, and restart boundaries.
+        #[cfg(feature = "tasks")]
+        pub fn reauthorize_file_task(
+            &self,
+            store: &crate::FileFinalTaskStore,
+            expected: &crate::FinalTaskSnapshot,
+        ) -> McpResult<Option<crate::FinalTaskSnapshot>> {
+            self.inner.reauthorize_file_task(store, expected)
         }
 
         /// Publishes a final catalog or resource change notification.

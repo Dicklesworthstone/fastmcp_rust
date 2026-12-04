@@ -37,6 +37,11 @@
 //!   fenced by advancing generation, and `working` tasks with pending
 //!   cancellation intent from a crashed worker are atomically retired to
 //!   `cancelled`.
+//! - **Restart authorization:** persisted original tool names recover as
+//!   unavailable registrations. Wire access and worker execution remain denied
+//!   until the embedding explicitly reviews and reauthorizes the exact Task
+//!   through [`crate::Server::reauthorize_file_task`]. Current owner, access,
+//!   execution, and output-schema checks continue to apply after that decision.
 //!
 //! # Explicit No-Claim Boundary
 //!
@@ -495,6 +500,63 @@ impl FileFinalTaskStore {
             .cloned())
     }
 
+    /// Binds one explicitly reviewed recovered record to a live registration.
+    /// Only the server's trusted embedding API can supply that registration;
+    /// neither persisted names nor MCP requests can invoke this transition.
+    pub(crate) fn reauthorize_recovered_operation(
+        &self,
+        expected: &FinalTaskSnapshot,
+        operation: FinalTaskOperation,
+    ) -> McpResult<Option<FinalTaskSnapshot>> {
+        self.run_durable_mutation(|inner| {
+            let mut state = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let task_id = &expected.task().base().task_id;
+            let now = inner.sample_clock()?;
+            if !state.tasks.contains_key(task_id)
+                || state.handoff_leases.contains_key(task_id)
+                || state.expires_at.get(task_id).is_some_and(|deadline| *deadline <= now)
+            {
+                return Ok(None);
+            }
+            let current = super::committed_in_memory_final_task_snapshot(&state, task_id)?;
+            if current.generation() != expected.generation()
+                || current.creation_generation() != expected.creation_generation()
+                || current.authenticated_principal() != expected.authenticated_principal()
+                || current.original_operation() != expected.original_operation()
+                || !super::final_tasks_match_exactly(current.task(), expected.task())?
+            {
+                return Ok(None);
+            }
+            let Some(original) = current.original_operation() else {
+                return Err(McpError::invalid_params(
+                    "Recovered Task has no original tool operation to reauthorize",
+                ));
+            };
+            if original.is_registered()
+                || !operation.is_registered()
+                || original.tool_name() != operation.tool_name()
+            {
+                return Err(McpError::invalid_params(
+                    "Recovered Task reauthorization requires its unavailable original tool and a live matching registration",
+                ));
+            }
+            if let FinalTask::Completed { result, .. } = current.task() {
+                operation.validate_completed_result(result)?;
+            }
+            // The name and representation size are unchanged, so the retained
+            // operation has the same quota charge. Advance generation to fence
+            // every snapshot and pending claim from before reauthorization.
+            let generation = next_in_memory_final_task_generation(&mut state)?;
+            state.original_operations.insert(task_id.clone(), operation);
+            state.generations.insert(task_id.clone(), generation);
+            state.refresh_execution_expiry(task_id);
+            super::committed_in_memory_final_task_snapshot(&state, task_id).map(Some)
+        })
+    }
+
     /// Returns an aggregate operator observation handle for this store.
     /// A captured handle reports last-known process gauges even during quarantine;
     /// it cannot authorize Task access or prove a snapshot was durably committed.
@@ -897,6 +959,11 @@ impl FileFinalTaskStore {
                     .work_descriptor
                     .map(FinalTaskWorkDescriptor::new)
                     .transpose()?;
+                let original_operation = record
+                    .original_operation_tool_name
+                    .as_deref()
+                    .map(FinalTaskOperation::unavailable_after_restart)
+                    .transpose()?;
                 let mut initial_work = record
                     .initial_work
                     .map(FinalTaskWorkDescriptor::new)
@@ -1005,7 +1072,7 @@ impl FileFinalTaskStore {
                     initial_work.is_some(),
                     accepted_input_bytes,
                     history_opt,
-                    None,
+                    original_operation.as_ref(),
                 )?;
                 let admission =
                     state
@@ -1032,6 +1099,9 @@ impl FileFinalTaskStore {
                 }
                 if let Some(tool_name) = record.original_operation_tool_name {
                     recovered_tool_names.insert(task_id.clone(), tool_name);
+                }
+                if let Some(operation) = original_operation {
+                    state.original_operations.insert(task_id.clone(), operation);
                 }
                 if let Some(desc) = work_descriptor {
                     state.work_descriptors.insert(task_id.clone(), desc);
@@ -1951,7 +2021,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::tasks::{FinalTaskRuntime, FinalTaskRuntimeConfig};
+    use crate::tasks::{
+        FinalTaskRuntime, FinalTaskRuntimeConfig, TaskAccessAction, TaskAccessAuthorizer,
+        TaskExecutionAuthorizer,
+    };
 
     fn make_working_task(
         id: &str,
@@ -1984,6 +2057,576 @@ mod tests {
         let path = std::env::temp_dir().join(unique);
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    struct AllowRegisteredTask;
+
+    impl TaskAccessAuthorizer for AllowRegisteredTask {
+        fn authorize(
+            &self,
+            _ctx: &fastmcp_core::McpContext,
+            _action: TaskAccessAction,
+            operation: &FinalTaskOperation,
+        ) -> McpResult<()> {
+            assert!(operation.is_registered());
+            Ok(())
+        }
+    }
+
+    impl TaskExecutionAuthorizer for AllowRegisteredTask {
+        fn authorize(&self, task: &FinalTaskAccessMetadata) -> McpResult<()> {
+            assert!(task.original_operation().unwrap().is_registered());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn recovered_tool_tasks_require_explicit_reauthorization_and_current_policies() {
+        for protected in [false, true] {
+            let dir = temp_store_dir("operation-reauthorization");
+            let mut ctx = fastmcp_core::McpContext::with_state(
+                Cx::for_testing(),
+                1,
+                fastmcp_core::SessionState::new(),
+            );
+            if protected {
+                ctx = ctx.with_auth(
+                    fastmcp_core::AuthContext::with_subject("alice")
+                        .with_session_owner(Sha256Digest::from_bytes([17; 32])),
+                );
+            }
+            let principal = super::super::task_request_principal(&ctx).unwrap();
+            let id = FinalTaskId::parse("reauthorize-1").unwrap();
+            let descriptor = FinalTaskWorkDescriptor::new(json!({"job":"retained"})).unwrap();
+            let first_generation;
+            {
+                let registration = Arc::new(());
+                let store = FileFinalTaskStore::open(&dir).unwrap();
+                let (task, notification) = make_working_task(id.as_str(), Some(60_000));
+                first_generation = store
+                    .create_task_with_operation(
+                        task,
+                        notification,
+                        descriptor.clone(),
+                        principal,
+                        FinalTaskOperation::for_tool("long_report", &registration).unwrap(),
+                    )
+                    .unwrap()
+                    .generation();
+            }
+            let store = Arc::new(FileFinalTaskStore::open(&dir).unwrap());
+            let runtime = FinalTaskRuntime::new(
+                store.clone(),
+                FinalTaskRuntimeConfig::new(60_000, Some(5)).unwrap(),
+                Arc::new(|_| {}),
+            );
+            let recovered = store.get_task_snapshot(&id).unwrap().unwrap();
+            let original = recovered.original_operation().unwrap();
+            assert_eq!(original.tool_name(), "long_report");
+            assert!(!original.is_registered());
+            for action in [
+                TaskAccessAction::Get,
+                TaskAccessAction::Update,
+                TaskAccessAction::Cancel,
+                TaskAccessAction::Listen,
+            ] {
+                assert!(runtime.task_for_request(&ctx, &id, action).is_err());
+            }
+            assert!(
+                runtime
+                    .authorize_task_execution(
+                        &store.get_task_access_metadata(&id).unwrap().unwrap()
+                    )
+                    .is_err()
+            );
+            let budget = store
+                .task_execution_budget_if_current(&recovered)
+                .unwrap()
+                .unwrap();
+            let charge = store.retained_payload_bytes();
+            let registration = Arc::new(());
+            let operation = FinalTaskOperation::for_tool("long_report", &registration).unwrap();
+
+            // A refused durable commit does not leak the newly reviewed grant.
+            store.set_fail_next_persist(true);
+            assert!(
+                store
+                    .reauthorize_recovered_operation(&recovered, operation.clone())
+                    .is_err()
+            );
+            assert_eq!(
+                store.get_task_snapshot(&id).unwrap().unwrap().generation(),
+                first_generation
+            );
+            assert!(
+                !store
+                    .get_task_access_metadata(&id)
+                    .unwrap()
+                    .unwrap()
+                    .original_operation()
+                    .unwrap()
+                    .is_registered()
+            );
+            let admitted = store
+                .reauthorize_recovered_operation(&recovered, operation.clone())
+                .unwrap()
+                .unwrap();
+            assert!(admitted.generation() > first_generation);
+            assert_eq!(
+                admitted.creation_generation(),
+                recovered.creation_generation()
+            );
+            assert_eq!(admitted.authenticated_principal(), principal);
+            assert_eq!(store.retained_payload_bytes(), charge);
+            let retained_budget = store
+                .task_execution_budget_if_current(&admitted)
+                .unwrap()
+                .unwrap();
+            assert_eq!(retained_budget.total_deadline(), budget.total_deadline());
+            assert_eq!(retained_budget.attempts(), budget.attempts());
+            assert_eq!(
+                store
+                    .work_descriptor_if_current(&admitted)
+                    .unwrap()
+                    .unwrap()
+                    .as_value(),
+                descriptor.as_value()
+            );
+            assert!(
+                store
+                    .reauthorize_recovered_operation(&recovered, operation)
+                    .unwrap()
+                    .is_none()
+            );
+
+            if protected {
+                assert!(
+                    runtime
+                        .task_for_request(&ctx, &id, TaskAccessAction::Get)
+                        .is_err()
+                );
+                assert!(
+                    runtime
+                        .authorize_task_execution(
+                            &store.get_task_access_metadata(&id).unwrap().unwrap()
+                        )
+                        .is_err()
+                );
+                runtime
+                    .install_access_authorizer(Arc::new(AllowRegisteredTask))
+                    .unwrap();
+                runtime
+                    .install_execution_authorizer(Arc::new(AllowRegisteredTask))
+                    .unwrap();
+            }
+            runtime
+                .task_for_request(&ctx, &id, TaskAccessAction::Get)
+                .unwrap();
+            runtime
+                .authorize_task_execution(&store.get_task_access_metadata(&id).unwrap().unwrap())
+                .unwrap();
+            assert!(ctx.disable_tool("long_report"));
+            assert!(
+                runtime
+                    .task_for_request(&ctx, &id, TaskAccessAction::Get)
+                    .is_err()
+            );
+
+            drop(runtime);
+            drop(store);
+            let reopened = FileFinalTaskStore::open(&dir).unwrap();
+            assert!(
+                !reopened
+                    .get_task_access_metadata(&id)
+                    .unwrap()
+                    .unwrap()
+                    .original_operation()
+                    .unwrap()
+                    .is_registered(),
+                "a still-live same-name registration is not a restart grant"
+            );
+        }
+    }
+
+    fn recovered_operation_fixture(
+        label: &str,
+        principal: Option<Sha256Digest>,
+        completed_result: Option<serde_json::Value>,
+    ) -> (
+        std::path::PathBuf,
+        FileFinalTaskStore,
+        FinalTaskSnapshot,
+        usize,
+    ) {
+        let dir = temp_store_dir(label);
+        let id = FinalTaskId::parse("reauthorization-adversarial").unwrap();
+        let original_charge;
+        {
+            let store = FileFinalTaskStore::open(&dir).unwrap();
+            let registration = Arc::new(());
+            let (task, notification) = make_working_task(id.as_str(), Some(60_000));
+            let snapshot = store
+                .create_task_with_operation(
+                    task,
+                    notification,
+                    FinalTaskWorkDescriptor::new(json!({"job":"reviewed"})).unwrap(),
+                    principal,
+                    FinalTaskOperation::for_tool("long_report", &registration).unwrap(),
+                )
+                .unwrap();
+            if let Some(result) = completed_result {
+                let mut base = snapshot.task().base().clone();
+                base.status = FinalTaskStatus::Completed;
+                let completed = FinalTask::Completed {
+                    base,
+                    result: serde_json::from_value(result).unwrap(),
+                };
+                store
+                    .replace_task(completed.clone(), final_task_notification(&completed))
+                    .unwrap();
+            }
+            original_charge = store.retained_payload_bytes();
+        }
+        let store = FileFinalTaskStore::open(&dir).unwrap();
+        let snapshot = store.get_task_snapshot(&id).unwrap().unwrap();
+        (dir, store, snapshot, original_charge)
+    }
+
+    fn assert_reauthorization_preserves_state(
+        store: &FileFinalTaskStore,
+        expected: &FinalTaskSnapshot,
+        dir: &Path,
+        before_disk: &[u8],
+        before_charge: usize,
+    ) {
+        // Read without maintenance so an expired record can also prove that a
+        // rejected authorization did not silently remove or rewrite its state.
+        let current = {
+            let state = store.inner.state.lock().unwrap();
+            super::super::committed_in_memory_final_task_snapshot(
+                &state,
+                &expected.task().base().task_id,
+            )
+            .unwrap()
+        };
+        assert_eq!(current.generation(), expected.generation());
+        assert_eq!(
+            current.creation_generation(),
+            expected.creation_generation()
+        );
+        assert_eq!(
+            current.authenticated_principal(),
+            expected.authenticated_principal()
+        );
+        assert_eq!(current.original_operation(), expected.original_operation());
+        assert!(super::super::final_tasks_match_exactly(current.task(), expected.task()).unwrap());
+        assert_eq!(store.retained_payload_bytes(), before_charge);
+        assert_eq!(
+            std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(),
+            before_disk
+        );
+    }
+
+    #[test]
+    fn reauthorization_rejects_forged_snapshot_authority_and_payload() {
+        let principal = Some(Sha256Digest::from_bytes([31; 32]));
+        let (dir, store, recovered, original_charge) =
+            recovered_operation_fixture("reauthorization-snapshot", principal, None);
+        assert_eq!(store.retained_payload_bytes(), original_charge);
+        let before_disk = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        let registration = Arc::new(());
+        let operation = FinalTaskOperation::for_tool("long_report", &registration).unwrap();
+        let mut altered_base = recovered.task().base().clone();
+        altered_base.status_message = Some("unreviewed replacement".to_owned());
+        let altered_payload =
+            FinalTaskSnapshot::new(FinalTask::Working(altered_base), recovered.generation())
+                .with_creation_generation(recovered.creation_generation())
+                .with_authenticated_principal(principal)
+                .with_original_operation(recovered.original_operation().cloned());
+
+        for forged in [
+            recovered
+                .clone()
+                .with_authenticated_principal(Some(Sha256Digest::from_bytes([32; 32]))),
+            recovered.clone().with_creation_generation(0),
+            recovered.clone().with_original_operation(None),
+            altered_payload,
+        ] {
+            assert!(
+                store
+                    .reauthorize_recovered_operation(&forged, operation.clone())
+                    .unwrap()
+                    .is_none()
+            );
+            assert_reauthorization_preserves_state(
+                &store,
+                &recovered,
+                &dir,
+                &before_disk,
+                original_charge,
+            );
+        }
+
+        let admitted = store
+            .reauthorize_recovered_operation(&recovered, operation)
+            .unwrap()
+            .unwrap();
+        assert!(admitted.generation() > recovered.generation());
+        assert!(
+            super::super::final_tasks_match_exactly(admitted.task(), recovered.task()).unwrap()
+        );
+        assert_eq!(admitted.authenticated_principal(), principal);
+    }
+
+    #[test]
+    fn reauthorization_refuses_mismatched_dead_and_already_live_registrations() {
+        let (dir, store, recovered, charge) =
+            recovered_operation_fixture("reauthorization-registration", None, None);
+        let before_disk = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        let registration = Arc::new(());
+        let wrong_name = FinalTaskOperation::for_tool("another_report", &registration).unwrap();
+        let dead_registration = Arc::new(());
+        let dead = FinalTaskOperation::for_tool("long_report", &dead_registration).unwrap();
+        drop(dead_registration);
+        for rejected in [wrong_name, dead] {
+            assert!(
+                store
+                    .reauthorize_recovered_operation(&recovered, rejected)
+                    .is_err()
+            );
+            assert_reauthorization_preserves_state(&store, &recovered, &dir, &before_disk, charge);
+        }
+
+        let admitted = store
+            .reauthorize_recovered_operation(
+                &recovered,
+                FinalTaskOperation::for_tool("long_report", &registration).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        let admitted_disk = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        let replacement_registration = Arc::new(());
+        assert!(
+            store
+                .reauthorize_recovered_operation(
+                    &admitted,
+                    FinalTaskOperation::for_tool("long_report", &replacement_registration).unwrap(),
+                )
+                .is_err()
+        );
+        assert_reauthorization_preserves_state(&store, &admitted, &dir, &admitted_disk, charge);
+    }
+
+    #[test]
+    fn reauthorization_cannot_replace_an_active_worker_lease() {
+        for has_lease in [false, true] {
+            let (dir, store, recovered, _) =
+                recovered_operation_fixture("reauthorization-lease", None, None);
+            if has_lease {
+                store
+                    .take_initial_work_handoff_for_owner_if_current(&recovered, "active-worker")
+                    .unwrap()
+                    .unwrap();
+            }
+            let current = store
+                .get_task_snapshot(&recovered.task().base().task_id)
+                .unwrap()
+                .unwrap();
+            let before_disk = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+            let charge = store.retained_payload_bytes();
+            let registration = Arc::new(());
+            let admitted = store
+                .reauthorize_recovered_operation(
+                    &current,
+                    FinalTaskOperation::for_tool("long_report", &registration).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(admitted.is_some(), !has_lease);
+            if has_lease {
+                assert_reauthorization_preserves_state(
+                    &store,
+                    &current,
+                    &dir,
+                    &before_disk,
+                    charge,
+                );
+                assert!(
+                    store
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap()
+                        .handoff_leases
+                        .contains_key(&current.task().base().task_id)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reauthorization_does_not_revive_expired_retention() {
+        for elapsed_ms in [99, 100] {
+            let dir = temp_store_dir("reauthorization-retention");
+            let elapsed = Arc::new(AtomicU64::new(0));
+            let origin = Instant::now();
+            let open_store = || {
+                let monotonic_elapsed = Arc::clone(&elapsed);
+                let persisted_elapsed = Arc::clone(&elapsed);
+                FileFinalTaskStore::open_with_clocks(
+                    &dir,
+                    FileFinalTaskStoreConfig::default(),
+                    Arc::new(move || {
+                        origin
+                            + StdDuration::from_millis(
+                                monotonic_elapsed.load(AtomicOrdering::SeqCst),
+                            )
+                    }),
+                    Arc::new(|| Ok(FinalTaskTimestamp::parse("2090-07-28T12:00:00.000Z").unwrap())),
+                    Arc::new(
+                        move || Ok(1_000_000 + persisted_elapsed.load(AtomicOrdering::SeqCst)),
+                    ),
+                )
+                .unwrap()
+            };
+            let id = FinalTaskId::parse("reauthorization-expiry").unwrap();
+            {
+                let store = open_store();
+                let registration = Arc::new(());
+                let (task, notification) = make_working_task(id.as_str(), Some(100));
+                let created = store
+                    .create_task_with_operation(
+                        task,
+                        notification,
+                        FinalTaskWorkDescriptor::new(json!({"job":"retained-result"})).unwrap(),
+                        None,
+                        FinalTaskOperation::for_tool("long_report", &registration).unwrap(),
+                    )
+                    .unwrap();
+                let mut base = created.task().base().clone();
+                base.status = FinalTaskStatus::Completed;
+                let completed = FinalTask::Completed {
+                    base,
+                    result: serde_json::from_value(json!({"content":[]})).unwrap(),
+                };
+                store
+                    .replace_task(completed.clone(), final_task_notification(&completed))
+                    .unwrap();
+            }
+            let store = open_store();
+            let recovered = store.get_task_snapshot(&id).unwrap().unwrap();
+            let before_disk = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+            let charge = store.retained_payload_bytes();
+            elapsed.store(elapsed_ms, AtomicOrdering::SeqCst);
+            let registration = Arc::new(());
+            let admitted = store
+                .reauthorize_recovered_operation(
+                    &recovered,
+                    FinalTaskOperation::for_tool("long_report", &registration).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(admitted.is_some(), elapsed_ms < 100);
+            if elapsed_ms == 100 {
+                assert_reauthorization_preserves_state(
+                    &store,
+                    &recovered,
+                    &dir,
+                    &before_disk,
+                    charge,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reauthorization_validates_retained_result_against_current_output_schema() {
+        for answer in [7, 8] {
+            let (dir, store, recovered, charge) = recovered_operation_fixture(
+                "reauthorization-output-schema",
+                None,
+                Some(json!({"content":[],"structuredContent":{"answer":answer}})),
+            );
+            let before_disk = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+            let registration = Arc::new(());
+            let output_schema = Arc::new(
+                fastmcp_protocol::admit_final_schema(json!({
+                    "type":"object",
+                    "properties":{"answer":{"const":7}},
+                    "required":["answer"],
+                    "additionalProperties":false
+                }))
+                .unwrap(),
+            );
+            let admitted = store.reauthorize_recovered_operation(
+                &recovered,
+                FinalTaskOperation::for_tool_with_output_schema(
+                    "long_report",
+                    &registration,
+                    Some(output_schema),
+                )
+                .unwrap(),
+            );
+            if answer == 7 {
+                let admitted = admitted.unwrap().unwrap();
+                assert!(admitted.generation() > recovered.generation());
+                assert!(
+                    super::super::final_tasks_match_exactly(admitted.task(), recovered.task())
+                        .unwrap()
+                );
+            } else {
+                assert!(admitted.is_err());
+                assert_reauthorization_preserves_state(
+                    &store,
+                    &recovered,
+                    &dir,
+                    &before_disk,
+                    charge,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reauthorized_task_still_requires_its_live_registration() {
+        let (_, store, recovered, _) =
+            recovered_operation_fixture("reauthorization-lifetime", None, None);
+        let store = Arc::new(store);
+        let runtime = FinalTaskRuntime::new(
+            store.clone(),
+            FinalTaskRuntimeConfig::new(60_000, Some(5)).unwrap(),
+            Arc::new(|_| {}),
+        );
+        let ctx = fastmcp_core::McpContext::with_state(
+            Cx::for_testing(),
+            1,
+            fastmcp_core::SessionState::new(),
+        );
+        let id = &recovered.task().base().task_id;
+        let registration = Arc::new(());
+        store
+            .reauthorize_recovered_operation(
+                &recovered,
+                FinalTaskOperation::for_tool("long_report", &registration).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        runtime
+            .task_for_request(&ctx, id, TaskAccessAction::Get)
+            .unwrap();
+        runtime
+            .authorize_task_execution(&store.get_task_access_metadata(id).unwrap().unwrap())
+            .unwrap();
+
+        drop(registration);
+        assert!(
+            runtime
+                .task_for_request(&ctx, id, TaskAccessAction::Get)
+                .is_err()
+        );
+        assert!(
+            runtime
+                .authorize_task_execution(&store.get_task_access_metadata(id).unwrap().unwrap(),)
+                .is_err()
+        );
     }
 
     #[test]

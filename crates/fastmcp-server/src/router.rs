@@ -4048,6 +4048,30 @@ impl Router {
         self.tools.len()
     }
 
+    /// Resolves the immutable current registration for an explicit host-side
+    /// reauthorization of recovered work. No handler metadata hook is invoked.
+    #[cfg(feature = "tasks")]
+    pub(crate) fn task_operation_for_reauthorization(
+        &self,
+        tool_name: &str,
+    ) -> McpResult<crate::FinalTaskOperation> {
+        let entry = self.tools.get(tool_name).ok_or_else(|| {
+            McpError::invalid_params("Recovered Task original tool is not registered")
+        })?;
+        let registration = entry
+            .final_registration
+            .as_ref()
+            .filter(|registration| registration.declares_final_tasks)
+            .ok_or_else(|| {
+                McpError::invalid_params("Recovered Task original tool no longer supports Tasks")
+            })?;
+        crate::FinalTaskOperation::for_tool_with_output_schema(
+            &entry.definition.name,
+            &entry.task_operation_registration,
+            registration.schemas.output.clone(),
+        )
+    }
+
     /// Returns the number of registered resources.
     #[must_use]
     pub fn resources_count(&self) -> usize {

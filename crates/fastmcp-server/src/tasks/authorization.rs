@@ -72,6 +72,20 @@ impl FinalTaskOperation {
         registration: &Arc<()>,
         output_schema: Option<Arc<AdmittedSchema>>,
     ) -> McpResult<Self> {
+        Self::with_registration(tool_name, Arc::downgrade(registration), output_schema)
+    }
+
+    /// Retains the original operation's identity without reviving a dead
+    /// registration. A persisted name is not a current authorization grant.
+    pub(super) fn unavailable_after_restart(tool_name: &str) -> McpResult<Self> {
+        Self::with_registration(tool_name, Weak::new(), None)
+    }
+
+    fn with_registration(
+        tool_name: &str,
+        registration: Weak<()>,
+        output_schema: Option<Arc<AdmittedSchema>>,
+    ) -> McpResult<Self> {
         if tool_name.is_empty()
             || tool_name.len() > MAX_TASK_OPERATION_NAME_BYTES
             || tool_name.chars().any(char::is_control)
@@ -81,7 +95,7 @@ impl FinalTaskOperation {
         Ok(Self {
             process: TaskProcessGuard::new()?,
             tool_name: tool_name.to_owned(),
-            registration: Arc::downgrade(registration),
+            registration,
             output_schema,
         })
     }
