@@ -754,6 +754,107 @@ pub fn probe_enterprise_http_credential_consumer(
     Ok(fastmcp_rust::modern::ClientBuilder::new().http_bearer_credential(credential))
 }
 
+/// External facade-only closure for the SAML 2.0 enterprise branch: proves a
+/// downstream consumer depending solely on `fastmcp_rust` can admit SAML
+/// metadata/assertions, run Stage 1 & Stage 2 exchanges with protected
+/// credentials bound to `SamlSubjectMappingTable::snapshot()`, bind the
+/// resulting `SamlBoundAccessToken` into `EnterpriseHttpPolicy`, and hand the
+/// policy-bound credential straight to `modern::ClientBuilder`.
+#[cfg(feature = "enterprise-auth")]
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_enterprise_saml_http_credential_consumer(
+    cx: &fastmcp_rust::Cx,
+    driver: &fastmcp_rust::http_auth::enterprise::response::EnterpriseExchangeDriver,
+    grant: fastmcp_rust::http_auth::enterprise::saml::VerifiedSamlAssertionGrant,
+    idp_provider: &fastmcp_rust::http_auth::enterprise::credentials::EnterpriseClientCredentialProvider,
+    ras_provider: &fastmcp_rust::http_auth::enterprise::credentials::EnterpriseClientCredentialProvider,
+    id_jag_keys: &fastmcp_rust::http_auth::enterprise::verification::IdJagVerificationKeys,
+    mappings: &fastmcp_rust::http_auth::enterprise::saml::SamlSubjectMappingTable,
+    policy: &fastmcp_rust::http_auth::enterprise::http::EnterpriseHttpPolicy,
+    now_monotonic: std::time::Instant,
+    wall_now: std::time::SystemTime,
+) -> Result<
+    Option<fastmcp_rust::modern::ClientBuilder>,
+    fastmcp_rust::http_auth::enterprise::response::EnterpriseExchangeError,
+> {
+    use fastmcp_rust::http_auth::enterprise::response::EnterpriseResponseOutcome;
+    use fastmcp_rust::http_auth::enterprise::saml::{
+        EnterpriseAuthBranch, EnterpriseBranchReadiness, NormalizedEnterpriseIdentity,
+        PreexistingSamlSubjectMapping, SamlAssertionReplayGuard, SamlIdentityProviderPolicy,
+        SamlVerificationKeys,
+    };
+    use fastmcp_rust::http_auth::enterprise::verification::{
+        ResourceTenantExpectation, TenantExpectation,
+    };
+
+    let _: Option<EnterpriseAuthBranch> = None;
+    let _: Option<EnterpriseBranchReadiness> = None;
+    let _: Option<NormalizedEnterpriseIdentity> = None;
+    let _: Option<PreexistingSamlSubjectMapping> = None;
+    let _: Option<SamlAssertionReplayGuard> = None;
+    let _: Option<SamlIdentityProviderPolicy> = None;
+    let _: Option<SamlVerificationKeys> = None;
+
+    let (stage1, _) = driver
+        .exchange_saml_grant_for_id_jag_with_provider(
+            cx,
+            grant,
+            idp_provider,
+            mappings.snapshot(),
+            id_jag_keys,
+            TenantExpectation::SingleTenant,
+            ResourceTenantExpectation::SingleTenant,
+            None,
+            wall_now,
+        )
+        .await?;
+    let EnterpriseResponseOutcome::Success { value: id_jag, .. } = stage1 else {
+        return Ok(None);
+    };
+    let (stage2, _) = driver
+        .exchange_saml_id_jag_for_access_token_with_provider(
+            cx,
+            id_jag,
+            mappings,
+            mappings.snapshot_digest(),
+            ras_provider,
+            mappings.snapshot(),
+            wall_now,
+        )
+        .await?;
+    let EnterpriseResponseOutcome::Success { value: token, .. } = stage2 else {
+        return Ok(None);
+    };
+    let Ok(credential) = token.into_http_credential(policy, now_monotonic, wall_now) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        fastmcp_rust::modern::ClientBuilder::new().http_bearer_credential(credential),
+    ))
+}
+
+/// External facade-only closure for crash-safe file-backed Task persistence:
+/// proves `FileFinalTaskStore`, `FileFinalTaskStoreConfig`, and
+/// `FinalTaskRuntime::open_file_store` wire straight into `modern::ServerBuilder`
+/// through `fastmcp_rust` alone.
+#[cfg(feature = "readme-default")]
+pub fn probe_file_final_task_store_facade_closure(
+    dir_path: &std::path::Path,
+) -> fastmcp_rust::McpResult<(
+    fastmcp_rust::modern::ServerBuilder,
+    std::sync::Arc<fastmcp_rust::FileFinalTaskStore>,
+)> {
+    let (runtime, store) = fastmcp_rust::FinalTaskRuntime::open_file_store(
+        dir_path,
+        fastmcp_rust::FileFinalTaskStoreConfig::default(),
+        fastmcp_rust::FinalTaskRuntimeConfig::new(60_000, Some(100))?,
+        std::sync::Arc::new(|_| {}),
+    )?;
+    let builder = fastmcp_rust::modern::ServerBuilder::new("durable-tasks-server", "1.0.0")
+        .final_tasks(runtime)?;
+    Ok((builder, store))
+}
+
 /// NEGATIVE 1 — the EXTERN PRELUDE half. Differs from the positive above in
 /// exactly one dimension: a leading `::`. That is the defect verbatim; the
 /// prompt and resource expansions emitted
