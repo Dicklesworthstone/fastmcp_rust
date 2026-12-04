@@ -394,26 +394,30 @@ where
         ctx: &McpContext,
     ) -> BoxFuture<'_, McpResult<Box<dyn ProxyCatalogListener>>> {
         Box::pin(async move {
+            let Self {
+                backend,
+                notifications,
+            } = *self;
             ctx.ensure_live()?;
-            let metadata = self.backend.request_metadata(ctx)?;
-            let backend_client = Arc::clone(&self.backend.client);
-            let mut client = self.backend.lock_open_client(ctx).await?;
+            let metadata = backend.request_metadata(ctx)?;
+            let backend_client = Arc::clone(&backend.client);
+            let mut client = backend.lock_open_client(ctx).await?;
             ctx.ensure_live()?;
             // A dropped send retains the native client's uncertainty guard;
             // after commitment the returned owner marks this exact listen for
             // retirement if cancellation wins before its acknowledgement.
-            let owner = await_native_admission(ctx, &self.backend.stop, async {
+            let owner = await_native_admission(ctx, &backend.stop, async {
                 client
-                    .open_owned_subscriptions_listener(ctx.cx(), self.notifications, metadata)
+                    .open_owned_subscriptions_listener(ctx.cx(), notifications, metadata)
                     .await
             })
             .await?;
             drop(client);
             ctx.ensure_live()?;
-            self.backend.ensure_open()?;
+            backend.ensure_open()?;
             Ok(Box::new(WebSocketCatalogListener {
                 client: backend_client,
-                stop: self.backend.stop.clone(),
+                stop: backend.stop.clone(),
                 owner,
                 context: ctx.clone(),
             }) as Box<dyn ProxyCatalogListener>)

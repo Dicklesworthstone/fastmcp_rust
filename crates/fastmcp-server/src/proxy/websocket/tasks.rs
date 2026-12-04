@@ -227,16 +227,20 @@ where
         ctx: &McpContext,
     ) -> BoxFuture<'_, McpResult<Box<dyn ProxyFinalTaskListener>>> {
         Box::pin(async move {
+            let Self {
+                backend,
+                notifications,
+            } = *self;
             ctx.ensure_live()?;
-            let metadata = self.backend.task_request_metadata(ctx)?;
-            let backend_client = Arc::clone(&self.backend.client);
-            let mut client = self.backend.lock_open_client(ctx).await?;
+            let metadata = backend.task_request_metadata(ctx)?;
+            let backend_client = Arc::clone(&backend.client);
+            let mut client = backend.lock_open_client(ctx).await?;
             ctx.ensure_live()?;
-            let owner = await_native_admission(ctx, &self.backend.stop, async {
+            let owner = await_native_admission(ctx, &backend.stop, async {
                 client
                     .open_owned_final_task_subscription_listener(
                         ctx.cx(),
-                        self.notifications,
+                        notifications,
                         metadata,
                     )
                     .await
@@ -244,10 +248,10 @@ where
             .await?;
             drop(client);
             ctx.ensure_live()?;
-            self.backend.ensure_open()?;
+            backend.ensure_open()?;
             Ok(Box::new(WebSocketTaskListener {
                 client: backend_client,
-                stop: self.backend.stop.clone(),
+                stop: backend.stop.clone(),
                 owner,
                 context: ctx.clone(),
             }) as Box<dyn ProxyFinalTaskListener>)
