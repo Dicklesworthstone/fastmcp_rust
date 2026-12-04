@@ -997,6 +997,7 @@ pub struct PreexistingSamlSubjectMapping {
     pub local_subject: String,
 }
 
+#[allow(clippy::struct_field_names)]
 struct SamlSubjectMappingRow {
     id_jag_subject: String,
     resource_audience_subject: Option<String>,
