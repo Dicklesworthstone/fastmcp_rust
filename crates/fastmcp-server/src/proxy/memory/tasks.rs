@@ -9,7 +9,7 @@ use fastmcp_protocol::{FinalCoreResult, SubscriptionFilter};
 use super::*;
 use crate::proxy::{
     ProxyFinalTaskListener, ProxyFinalTaskListenerEvent, ProxyFinalTaskOperation,
-    ProxyFinalTaskResponse, ProxyNativeCatalogCleanup, await_proxy_operation_or_cancellation,
+    ProxyFinalTaskResponse, ProxyNativeCatalogCleanup,
 };
 
 impl ProxyMemoryClient {
@@ -346,36 +346,18 @@ impl ProxyFinalTaskListener for MemoryTaskListener {
                 &wire_cancellation,
                 async {
                     loop {
-                        let mut client = await_proxy_operation_or_cancellation(
+                        let event = next_native_subscription_event(
+                            &self.client,
                             cx,
                             &wire_cancellation,
-                            Box::pin(async {
-                                OwnedMutexGuard::lock(Arc::clone(&self.client), cx)
-                                    .await
-                                    .map_err(memory_lock_error)
-                            }),
+                            self.execution
+                                .as_mut()
+                                .expect("live listener retains its owner"),
                         )
                         .await?;
-                        let event = client
-                            .poll_subscription_event(
-                                cx,
-                                &wire_cancellation,
-                                self.execution
-                                    .as_mut()
-                                    .expect("live listener retains its owner"),
-                            )
-                            .await;
-                        // A sibling can retire during this receive turn. Settle
-                        // its queued control before returning a Task event and
-                        // releasing the driver, without replacing an event error.
-                        let cleanup = client.flush_deferred_controls(cx).await;
                         // Connection logs and unrelated progress have no place in
                         // a Task status stream. The native executor never treats
                         // either as this subscription's activity or deadline refresh.
-                        let _ = client.take_server_notifications();
-                        drop(client);
-                        let event = event?;
-                        cleanup?;
                         match event {
                             Some(MemorySubscriptionEvent::Acknowledged { accepted, .. }) => {
                                 return Ok(ProxyFinalTaskListenerEvent::Acknowledged(accepted));

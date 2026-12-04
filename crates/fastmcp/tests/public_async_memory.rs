@@ -455,6 +455,11 @@ mod subscriptions {
     use std::pin::pin;
     use std::task::Poll;
 
+    #[cfg(feature = "proxy")]
+    use fastmcp_rust::{
+        BoxFuture, Content, FinalToolOutcome, McpOutcome, MemoryRequestEvent, Tool,
+        ToolExecutionMode, ToolHandler,
+    };
     use fastmcp_rust::{
         ClientInfo, CoreResult, FinalCoreResult, McpError, McpErrorCode, McpRequestCancellation,
         MemorySubscriptionEvent, ServerNotification, SubscriptionFilter, resource, serde_json,
@@ -478,6 +483,50 @@ mod subscriptions {
             "tools" => Ok(ctx.disable_tool("memory_echo")),
             "restore" => Ok(ctx.enable_tool("memory_echo")),
             _ => Err(McpError::invalid_params("unknown fixture category")),
+        }
+    }
+
+    #[cfg(feature = "proxy")]
+    struct MemoryEmitHeld(Arc<AtomicBool>);
+
+    #[cfg(feature = "proxy")]
+    impl ToolHandler for MemoryEmitHeld {
+        fn definition(&self) -> Tool {
+            serde_json::from_value(json!({
+                "name": "memory_emit_held",
+                "inputSchema": {"type": "object"},
+            }))
+            .unwrap()
+        }
+
+        fn call(&self, ctx: &McpContext, _arguments: JsonValue) -> McpResult<Vec<Content>> {
+            ctx.checkpoint()?;
+            Ok(vec![Content::text("released")])
+        }
+
+        fn execution_mode(&self) -> ToolExecutionMode {
+            ToolExecutionMode::Async
+        }
+
+        fn call_final_outcome_async_in_request<'a>(
+            &'a self,
+            ctx: &'a McpContext,
+            request_cx: &'a Cx,
+            arguments: JsonValue,
+        ) -> BoxFuture<'a, McpOutcome<FinalToolOutcome>> {
+            Box::pin(async move {
+                assert!(ctx.notify_resource_updated(RESOURCE));
+                while !self.0.load(Ordering::Acquire) {
+                    if let Err(error) = ctx.checkpoint() {
+                        return asupersync::Outcome::Err(error);
+                    }
+                    asupersync::time::sleep(request_cx.now(), Duration::from_millis(1)).await;
+                }
+                match self.call_final_outcome(ctx, arguments) {
+                    Ok(outcome) => asupersync::Outcome::Ok(outcome),
+                    Err(error) => asupersync::Outcome::Err(error),
+                }
+            })
         }
     }
 
@@ -711,9 +760,11 @@ mod subscriptions {
             assert!(cx.blocking_pool_handle().is_none());
             asupersync::time::timeout(cx.now(), Duration::from_secs(12), async {
                 let upstream_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let release_held = Arc::new(AtomicBool::new(false));
                 let upstream = modern::ServerBuilder::new("native-proxy-upstream", "1")
                     .tool(MemoryEcho)
                     .tool(MemoryEmit)
+                    .tool(MemoryEmitHeld(Arc::clone(&release_held)))
                     .resource(MemoryObservedResource)
                     .middleware(SubscriptionIds(Arc::clone(&upstream_ids)))
                     .build();
@@ -825,6 +876,32 @@ mod subscriptions {
                 assert_eq!(observed_ids.len(), 2, "each listen must reach the real upstream");
                 assert_ne!(&observed_ids[0], catalog.request_id());
                 assert_ne!(&observed_ids[1], resource.request_id());
+
+                // The real upstream holds this tool's result until the real
+                // downstream observes its resource event. A listener waiting
+                // for the proxy's core-request mutex would deadlock here.
+                let mut held = client
+                    .execute_core(
+                        &cx,
+                        &live,
+                        "tools/call",
+                        json!({"name": "upstream/memory_emit_held", "arguments": {}}),
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    client.next_subscription_event(&cx, &live, &mut resource).await.unwrap(),
+                    Some(MemorySubscriptionEvent::Notification(notification))
+                        if matches!(*notification, ServerNotification::ResourceUpdated(_))
+                ));
+                assert!(!release_held.load(Ordering::Acquire));
+                release_held.store(true, Ordering::Release);
+                let Some(MemoryRequestEvent::Result(result)) =
+                    client.next_event(&cx, &live, &mut held).await.unwrap()
+                else {
+                    panic!("the held tool must retain its result after subscription delivery");
+                };
+                assert!(result.encode().unwrap().contains("released"));
 
                 assert_eq!(proxy_emit(&cx, &mut client, "resource").await, "true");
                 assert_eq!(proxy_emit(&cx, &mut client, "tools").await, "true");

@@ -18,7 +18,9 @@ use std::task::Poll;
 
 use asupersync::Cx;
 use asupersync::sync::{LockError, Mutex, OwnedMutexGuard};
-use fastmcp_client::{MemoryClient, MemoryRequestEvent};
+use fastmcp_client::{
+    MemoryClient, MemoryRequestEvent, MemorySubscriptionEvent, MemorySubscriptionExecution,
+};
 use fastmcp_core::{McpContext, McpError, McpErrorCode, McpRequestCancellation, McpResult};
 use fastmcp_protocol::common_types::Implementation;
 use fastmcp_protocol::protocol_policy::ProtocolEra;
@@ -189,6 +191,61 @@ impl Drop for MemoryTurn {
             let _ = self.client.close(&self.cx);
         }
     }
+}
+
+/// An active core/control request may own the driver until its result arrives,
+/// because identifier-free logs must retain one downstream request owner. Its
+/// receive turns still correlate subscription frames into independent queues.
+/// Drain those queues while waiting for the driver instead of parking behind
+/// the unrelated response. The enclosing native wait supplies bounded wakeups;
+/// this helper neither reads concurrently nor borrows another request's logs.
+async fn next_native_subscription_event(
+    connection: &Arc<Mutex<MemoryClient>>,
+    cx: &Cx,
+    cancellation: &McpRequestCancellation,
+    execution: &mut MemorySubscriptionExecution,
+) -> McpResult<Option<MemorySubscriptionEvent>> {
+    let mut buffered = None;
+    let client = {
+        let mut acquiring = std::pin::pin!(OwnedMutexGuard::lock(Arc::clone(connection), cx));
+        std::future::poll_fn(|task_cx| {
+            match execution.try_next_event(cx, cancellation) {
+                Ok(Some(event)) => {
+                    buffered = Some(event);
+                    return Poll::Ready(Ok(None));
+                }
+                Ok(None) => {}
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+            acquiring
+                .as_mut()
+                .poll(task_cx)
+                .map(|result| result.map(Some).map_err(memory_lock_error))
+        })
+        .await?
+    };
+    if let Some(event) = buffered {
+        // When custody is free, keep the normal cleanup-before-event contract.
+        // A busy driver already owns deferred controls; never wait for its
+        // unrelated result or steal its connection notifications to drain data.
+        if let Ok(mut client) = connection.try_lock_owned() {
+            let cleanup = client.flush_deferred_controls(cx).await;
+            let _ = client.take_server_notifications();
+            cleanup?;
+        }
+        return Ok(Some(event));
+    }
+    let mut client = client.expect("a receive turn owns the client or a buffered event");
+    let event = client
+        .poll_subscription_event(cx, cancellation, execution)
+        .await;
+    // A sibling can retire during this bounded receive turn. Settle its
+    // control before releasing custody, without replacing an event error.
+    let cleanup = client.flush_deferred_controls(cx).await;
+    let _ = client.take_server_notifications();
+    let event = event?;
+    cleanup?;
+    Ok(event)
 }
 
 impl ProxyAsyncRequest for MemoryCoreRequest {
@@ -1308,6 +1365,193 @@ mod tests {
                     .unwrap()
                     .is_closed()
             );
+            backend.close(&cx).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn native_memory_catalog_events_progress_while_core_response_is_pending() {
+        run(|cx| async move {
+            let (client, mut peer) =
+                connected(&cx, json!({"tools":{},"resources":{},"logging":{}})).await;
+            let backend = ProxyMemoryClient::new(client).unwrap();
+            let proxy = ProxyClient::from_backend(backend.clone());
+            let listener_ctx = McpContext::new(cx.clone(), 88);
+            let mut listener = proxy
+                .open_catalog_listener_async(&listener_ctx, catalog_filter())
+                .await
+                .unwrap();
+            let live = McpRequestCancellation::new();
+            peer.send_async(&cx, &catalog_acknowledgement(2))
+                .await
+                .unwrap();
+            assert!(matches!(
+                listener.next_async(&cx, &live).await.unwrap(),
+                ProxyCatalogListenerEvent::Acknowledged(_)
+            ));
+            receive(&cx, &mut peer, "subscriptions/listen", Some(2)).await;
+
+            let sink = Arc::new(Notifications::default());
+            let ctx = McpContext::new(cx.clone(), 89)
+                .with_final_request_surface(true)
+                .with_min_log_level(Some(McpLogLevel::Info))
+                .with_log_sender(sink.clone());
+            let mut core = Box::pin(proxy.try_custom_async_request(
+                &ctx,
+                "tools/call",
+                json!({"name":"slow","arguments":{}}),
+            ));
+            pending(core.as_mut()).await;
+            receive(&cx, &mut peer, "tools/call", Some(3)).await;
+            let mut waiting = Box::pin(listener.next_async(&cx, &live));
+            pending(waiting.as_mut()).await;
+            peer.send_async(
+                &cx,
+                &serde_json::from_value(json!({
+                    "jsonrpc":"2.0", "method":"notifications/message",
+                    "params":{"level":"info","data":{"stage":"still running"}},
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            peer.send_async(
+                &cx,
+                &catalog_notification("notifications/tools/list_changed", 2, json!({})),
+            )
+            .await
+            .unwrap();
+            pending(core.as_mut()).await;
+            assert!(backend.client.try_lock_owned().is_err());
+            assert!(matches!(
+                waiting.await.unwrap(),
+                ProxyCatalogListenerEvent::Notification(ServerNotification::ToolsListChanged(_))
+            ));
+            assert_eq!(
+                *sink.logs.lock().unwrap(),
+                vec![json!({"stage":"still running"})],
+                "only the core request consumes identifier-free logs",
+            );
+            // The event crossed the gateway before the peer supplied this
+            // unrelated result; observing it did not release core custody.
+            pending(core.as_mut()).await;
+            peer.send_async(
+                &cx,
+                &response(3, json!({"resultType":"complete","content":[]})),
+            )
+            .await
+            .unwrap();
+            assert!(core.await.unwrap().is_some());
+            finish_proxy_catalog_listener(listener.as_mut()).await;
+            let cancelled = receive(&cx, &mut peer, "notifications/cancelled", None).await;
+            assert_eq!(cancelled.params.unwrap()["requestId"], 2);
+            backend.close(&cx).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn native_memory_catalog_cancelled_queue_waiter_does_not_deliver_or_cancel_siblings() {
+        run(|cx| async move {
+            let (client, mut peer) = connected(&cx, json!({"tools":{},"resources":{}})).await;
+            let backend = ProxyMemoryClient::new(client).unwrap();
+            let proxy = ProxyClient::from_backend(backend.clone());
+            let ctx = McpContext::new(cx.clone(), 90);
+            let mut listener = proxy
+                .open_catalog_listener_async(&ctx, catalog_filter())
+                .await
+                .unwrap();
+            let cancelled = McpRequestCancellation::new();
+            peer.send_async(&cx, &catalog_acknowledgement(2))
+                .await
+                .unwrap();
+            assert!(matches!(
+                listener.next_async(&cx, &cancelled).await.unwrap(),
+                ProxyCatalogListenerEvent::Acknowledged(_)
+            ));
+            receive(&cx, &mut peer, "subscriptions/listen", Some(2)).await;
+            let mut sibling = proxy
+                .open_catalog_listener_async(&ctx, catalog_filter())
+                .await
+                .unwrap();
+            let live = McpRequestCancellation::new();
+            peer.send_async(&cx, &catalog_acknowledgement(3))
+                .await
+                .unwrap();
+            assert!(matches!(
+                sibling.next_async(&cx, &live).await.unwrap(),
+                ProxyCatalogListenerEvent::Acknowledged(_)
+            ));
+            receive(&cx, &mut peer, "subscriptions/listen", Some(3)).await;
+
+            let mut core = Box::pin(proxy.try_custom_async_request(
+                &ctx,
+                "tools/call",
+                json!({"name":"slow","arguments":{}}),
+            ));
+            pending(core.as_mut()).await;
+            receive(&cx, &mut peer, "tools/call", Some(4)).await;
+            let mut waiting = Box::pin(listener.next_async(&cx, &cancelled));
+            pending(waiting.as_mut()).await;
+            peer.send_async(
+                &cx,
+                &catalog_notification("notifications/tools/list_changed", 2, json!({})),
+            )
+            .await
+            .unwrap();
+            pending(core.as_mut()).await;
+            cancelled.cancel();
+            assert_eq!(
+                waiting.await.unwrap_err().code,
+                McpErrorCode::RequestCancelled
+            );
+            finish_proxy_catalog_listener(listener.as_mut()).await;
+            pending(core.as_mut()).await;
+            let control = receive(&cx, &mut peer, "notifications/cancelled", None).await;
+            assert_eq!(control.params.unwrap()["requestId"], 2);
+
+            let mut sibling_wait = Box::pin(sibling.next_async(&cx, &live));
+            pending(sibling_wait.as_mut()).await;
+            peer.send_async(
+                &cx,
+                &catalog_notification(
+                    "notifications/resources/updated",
+                    3,
+                    json!({"uri":"memory://item"}),
+                ),
+            )
+            .await
+            .unwrap();
+            pending(core.as_mut()).await;
+            assert!(matches!(
+                sibling_wait.await.unwrap(),
+                ProxyCatalogListenerEvent::Notification(ServerNotification::ResourceUpdated(_))
+            ));
+            assert!(!live.is_cancel_requested());
+            assert!(ctx.ensure_live().is_ok());
+            peer.send_async(
+                &cx,
+                &response(4, json!({"resultType":"complete","content":[]})),
+            )
+            .await
+            .unwrap();
+            assert!(core.await.unwrap().is_some());
+            peer.send_async(
+                &cx,
+                &response(5, json!({"resultType":"complete","content":[]})),
+            )
+            .await
+            .unwrap();
+            request(
+                &proxy,
+                &ctx,
+                "tools/call",
+                json!({"name":"echo","arguments":{}}),
+            )
+            .await;
+            receive(&cx, &mut peer, "tools/call", Some(5)).await;
+            finish_proxy_catalog_listener(sibling.as_mut()).await;
+            let control = receive(&cx, &mut peer, "notifications/cancelled", None).await;
+            assert_eq!(control.params.unwrap()["requestId"], 3);
             backend.close(&cx).await.unwrap();
         });
     }

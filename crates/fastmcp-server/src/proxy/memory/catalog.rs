@@ -6,10 +6,7 @@ use fastmcp_client::{
 use fastmcp_protocol::SubscriptionFilter;
 
 use super::*;
-use crate::proxy::{
-    ProxyCatalogListener, ProxyCatalogListenerEvent, ProxyNativeCatalogCleanup,
-    await_proxy_operation_or_cancellation,
-};
+use crate::proxy::{ProxyCatalogListener, ProxyCatalogListenerEvent, ProxyNativeCatalogCleanup};
 
 /// Sealed opening for a native memory or asynchronous stdio catalog listener.
 #[doc(hidden)]
@@ -178,36 +175,18 @@ impl ProxyCatalogListener for MemoryCatalogListener {
                 &wire_cancellation,
                 async {
                     loop {
-                        let mut client = await_proxy_operation_or_cancellation(
+                        let event = next_native_subscription_event(
+                            &self.client,
                             cx,
                             &wire_cancellation,
-                            Box::pin(async {
-                                OwnedMutexGuard::lock(Arc::clone(&self.client), cx)
-                                    .await
-                                    .map_err(memory_lock_error)
-                            }),
+                            self.execution
+                                .as_mut()
+                                .expect("live listener retains its owner"),
                         )
                         .await?;
-                        let event = client
-                            .poll_subscription_event(
-                                cx,
-                                &wire_cancellation,
-                                self.execution
-                                    .as_mut()
-                                    .expect("live listener retains its owner"),
-                            )
-                            .await;
-                        // A sibling can retire while this bounded receive turn
-                        // owns the driver. Flush its control before returning an
-                        // event, even if this listener will never be polled again.
-                        let cleanup = client.flush_deferred_controls(cx).await;
                         // The native client correlates every subscription event
                         // before this point. Connection logs and unrelated
                         // progress cannot become catalog events.
-                        let _ = client.take_server_notifications();
-                        drop(client);
-                        let event = event?;
-                        cleanup?;
                         match event {
                             Some(MemorySubscriptionEvent::Acknowledged { accepted, .. }) => {
                                 return Ok(ProxyCatalogListenerEvent::Acknowledged(accepted));
