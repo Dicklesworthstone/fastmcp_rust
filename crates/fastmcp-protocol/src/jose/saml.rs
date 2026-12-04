@@ -3350,10 +3350,7 @@ mod tests {
         );
 
         // 8. Stray non-whitespace text inside <ds:SignedInfo> MUST fail InvalidStructure.
-        let stray_text = valid.replace(
-            "<ds:SignatureMethod ",
-            "smuggled-text<ds:SignatureMethod ",
-        );
+        let stray_text = valid.replace("<ds:SignatureMethod ", "smuggled-text<ds:SignatureMethod ");
         assert_ne!(stray_text, valid);
         assert_eq!(
             verify_saml_assertion(stray_text.as_bytes(), &keys(), &base_expectations(), now())
@@ -3413,8 +3410,7 @@ mod tests {
                 id = id,
                 digest = digest_b64,
             );
-            let si_el =
-                parse_xml_strict(signed_info.as_bytes(), MAX_SAML_ASSERTION_BYTES).unwrap();
+            let si_el = parse_xml_strict(signed_info.as_bytes(), MAX_SAML_ASSERTION_BYTES).unwrap();
             let si_c14n = canonicalize_exc_c14n(&si_el, &BTreeSet::new(), None).unwrap();
             let mut sig_out = vec![0u8; kp.public().modulus_len()];
             kp.sign(
