@@ -471,6 +471,10 @@ impl EnterpriseAccessTokenResponse {
     pub fn id_jag_disclosure(&self) -> Option<&IdJagDisclosureFacts> {
         self.id_jag_disclosure.as_ref()
     }
+
+    pub(super) fn access_token_str(&self) -> &str {
+        self.access_token.as_str()
+    }
 }
 
 impl EnterpriseProfile {
@@ -2038,6 +2042,10 @@ impl EnterpriseExchangeDriver {
                     clock.wall_now()?,
                 )
                 .map_err(|err| match err {
+                    super::saml::SamlExchangeError::AssertionExpired
+                    | super::saml::SamlExchangeError::Verification(
+                        super::saml::SamlVerificationError::Expired,
+                    ) => EnterpriseExchangeError::TimedOut,
                     super::saml::SamlExchangeError::ScopeExpansion => {
                         EnterpriseExchangeError::ResponseRejected(
                             EnterpriseResponseError::ScopeRejected,
@@ -2052,7 +2060,8 @@ impl EnterpriseExchangeDriver {
                 })
         })?;
         credential.check()?;
-        if metadata_valid_until.is_some_and(|exp| clock.wall_now().is_ok_and(|now| now >= exp)) {
+        let post_check_now = clock.wall_now()?;
+        if metadata_valid_until.is_some_and(|exp| post_check_now >= exp) {
             return Err(EnterpriseExchangeError::TimedOut);
         }
         if let EnterpriseResponseOutcome::Success { value, .. } = &outcome {
@@ -2062,6 +2071,220 @@ impl EnterpriseExchangeDriver {
             }
         }
         Ok((outcome, observation))
+    }
+
+    /// Stage 2 (RFC 7523, SAML 2.0 branch): consumes a Stage-1
+    /// [`super::saml::SamlExchangedIdJag`] at the Resource AS token endpoint
+    /// after verifying an explicit preexisting row in
+    /// [`super::saml::SamlSubjectMappingTable`] and returns a branch-tagged
+    /// [`super::saml::SamlBoundAccessToken`].
+    ///
+    /// Preserves strict OIDC/SAML branch isolation (`EnterpriseAuthBranch::Saml`):
+    /// subject mapping resolution runs before any Resource-AS credential read or
+    /// HTTP dispatch, and the returned token expiry is clamped to the earliest
+    /// of the token response, reviewed mapping, ID-JAG, and IdP metadata expiry.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exchange_saml_id_jag_for_access_token(
+        &self,
+        cx: &Cx,
+        exchanged: super::saml::SamlExchangedIdJag,
+        mappings: &super::saml::SamlSubjectMappingTable,
+        expected_snapshot_digest: Sha256Digest,
+        resource_as_client_secret: &EnterpriseClientSecret,
+        received_at: SystemTime,
+    ) -> Result<
+        (
+            EnterpriseResponseOutcome<super::saml::SamlBoundAccessToken>,
+            EnterpriseExchangeObservation,
+        ),
+        EnterpriseExchangeError,
+    > {
+        self.exchange_saml_id_jag_using(
+            cx,
+            exchanged,
+            mappings,
+            expected_snapshot_digest,
+            ExchangeCredentials::Local(resource_as_client_secret),
+            received_at,
+        )
+        .await
+    }
+
+    /// Stage 2 (RFC 7523, SAML 2.0 branch) using a protected Resource-AS
+    /// credential provider bound to `expected_credential_snapshot`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exchange_saml_id_jag_for_access_token_with_provider(
+        &self,
+        cx: &Cx,
+        exchanged: super::saml::SamlExchangedIdJag,
+        mappings: &super::saml::SamlSubjectMappingTable,
+        expected_snapshot_digest: Sha256Digest,
+        provider: &EnterpriseClientCredentialProvider,
+        expected_credential_snapshot: &EnterpriseIdentitySnapshotKey,
+        received_at: SystemTime,
+    ) -> Result<
+        (
+            EnterpriseResponseOutcome<super::saml::SamlBoundAccessToken>,
+            EnterpriseExchangeObservation,
+        ),
+        EnterpriseExchangeError,
+    > {
+        self.exchange_saml_id_jag_using(
+            cx,
+            exchanged,
+            mappings,
+            expected_snapshot_digest,
+            ExchangeCredentials::Protected {
+                provider,
+                expected_snapshot: expected_credential_snapshot,
+            },
+            received_at,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_saml_id_jag_using(
+        &self,
+        cx: &Cx,
+        exchanged: super::saml::SamlExchangedIdJag,
+        mappings: &super::saml::SamlSubjectMappingTable,
+        expected_snapshot_digest: Sha256Digest,
+        credentials: ExchangeCredentials<'_>,
+        received_at: SystemTime,
+    ) -> Result<
+        (
+            EnterpriseResponseOutcome<super::saml::SamlBoundAccessToken>,
+            EnterpriseExchangeObservation,
+        ),
+        EnterpriseExchangeError,
+    > {
+        let admitted = crate::http_auth::caller::with_caller(cx, admit_exchange_caller)?;
+        let clock = ExchangeClock::new(received_at, admitted.now());
+        let profile = &self.inner.profile;
+        let (id_jag, saml_identity, saml_policy_generation, metadata_valid_until) =
+            exchanged.into_driver_parts();
+        if id_jag.profile != *profile || id_jag.policy != self.inner.response_policy {
+            return Err(EnterpriseExchangeError::ResponseRejected(
+                EnterpriseResponseError::PolicyBindingMismatch,
+            ));
+        }
+        let checked_at = clock.wall_now()?;
+        if metadata_valid_until.is_some_and(|exp| checked_at >= exp) {
+            return Err(EnterpriseExchangeError::TimedOut);
+        }
+        let mut subject_binding = mappings
+            .resolve(
+                profile,
+                &saml_identity,
+                id_jag.assertion(),
+                expected_snapshot_digest,
+                checked_at,
+            )
+            .map_err(EnterpriseExchangeError::SubjectMappingRejected)?;
+        subject_binding.clamp_expiry(id_jag.effective_expires_at);
+        if let Some(md_exp) = metadata_valid_until {
+            subject_binding.clamp_expiry(md_exp);
+        }
+        let mut input_deadline = clock
+            .input_deadline(id_jag.received_at, id_jag.effective_expires_at)?
+            .min(mappings.review_deadline())
+            .min(clock.deadline(subject_binding.expires_at())?);
+        if let Some(md_exp) = metadata_valid_until {
+            input_deadline = input_deadline.min(clock.deadline(md_exp)?);
+        }
+        let deadline = ExchangeDeadline::new(
+            &admitted,
+            &clock,
+            input_deadline,
+            self.inner.fetcher.policy().deadline(),
+        )?;
+        let permit = credentials.acquire_permit(&self.inner.busy)?;
+        let (credential, deadline) = credentials
+            .acquire(
+                &admitted,
+                profile,
+                EnterpriseCredentialRole::ResourceAuthorizationServer,
+                deadline,
+                None,
+                || subject_binding.check(clock.wall_now()?),
+            )
+            .await?;
+        let mut fields: Vec<(&str, &str)> = vec![
+            ("grant_type", JWT_BEARER_GRANT),
+            ("assertion", id_jag.compact_assertion.as_str()),
+        ];
+        let request = build_confidential_token_request(
+            profile.resource_as_authentication(),
+            profile.resource_as_client_id(),
+            credential.as_str()?,
+            &mut fields,
+        )?;
+        let response = self
+            .dispatch_post(
+                &admitted,
+                &self.inner.resource_as_token_url,
+                &request,
+                deadline,
+                &credential,
+                Arc::clone(&permit),
+                || subject_binding.check(clock.wall_now()?),
+            )
+            .await?;
+        let observation = EnterpriseExchangeObservation {
+            endpoint: profile.resource_as_token_endpoint().to_owned(),
+            provenance: response.provenance().clone(),
+        };
+        let response_time = clock.wall_now()?;
+        let outcome = deadline.admit_response(&admitted, || {
+            id_jag
+                .admit_access_token_response(
+                    EnterpriseTokenResponse {
+                        status: response.status(),
+                        headers: response.headers(),
+                        body: response.body(),
+                    },
+                    response_time,
+                )
+                .map_err(EnterpriseExchangeError::ResponseRejected)
+        })?;
+        credential.check()?;
+        let post_check_now = clock.wall_now()?;
+        subject_binding.check(post_check_now)?;
+        if metadata_valid_until.is_some_and(|exp| post_check_now >= exp) {
+            return Err(EnterpriseExchangeError::TimedOut);
+        }
+        let mapped = match outcome {
+            EnterpriseResponseOutcome::Success { mut value, cache } => {
+                value.expires_at = value.expires_at.min(subject_binding.expires_at());
+                if value.expires_at <= post_check_now {
+                    return Err(EnterpriseExchangeError::TimedOut);
+                }
+                let expires_at_monotonic = clock.deadline(value.expires_at)?.min(input_deadline);
+                if Instant::now() >= expires_at_monotonic {
+                    return Err(EnterpriseExchangeError::TimedOut);
+                }
+                EnterpriseResponseOutcome::Success {
+                    value: super::saml::SamlBoundAccessToken::new(
+                        value,
+                        profile.clone(),
+                        saml_identity,
+                        subject_binding,
+                        saml_policy_generation,
+                        response_time,
+                        expires_at_monotonic,
+                    ),
+                    cache,
+                }
+            }
+            EnterpriseResponseOutcome::Denied { denial, cache } => {
+                EnterpriseResponseOutcome::Denied { denial, cache }
+            }
+            EnterpriseResponseOutcome::StepUpRequired { requirement, cache } => {
+                EnterpriseResponseOutcome::StepUpRequired { requirement, cache }
+            }
+        };
+        Ok((mapped, observation))
     }
 
     /// Stage 2 (RFC 7523): consumes the first-stage exchange's sealed ID-JAG
