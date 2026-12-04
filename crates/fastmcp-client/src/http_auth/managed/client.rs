@@ -325,6 +325,36 @@ impl ManagedHttpClient {
         self.connection = None;
     }
 
+    /// Returns the admitted discovery snapshot for the current managed grant.
+    ///
+    /// The first call performs authenticated discovery. Reuse still acquires
+    /// and checks the current credential: renewal discards the old connection
+    /// and discovers again, while expiry, cancellation or closure cannot expose
+    /// a snapshot from a retired grant. This returns completed metadata only,
+    /// never a raw client or a promise that cached capabilities remain current.
+    pub async fn server_discovery(
+        &mut self,
+        cx: &Cx,
+    ) -> Result<fastmcp_protocol::ServerDiscoverResult, ManagedHttpClientError> {
+        self.server_discovery_with_cancellation(cx, &McpRequestCancellation::new())
+            .await
+    }
+
+    /// Observes discovery with operation-local cancellation and the same
+    /// credential, runtime and deadline guards as every managed MCP call.
+    pub async fn server_discovery_with_cancellation(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+    ) -> Result<fastmcp_protocol::ServerDiscoverResult, ManagedHttpClientError> {
+        match self.perform(cx, cancellation, Call::Discovery).await? {
+            CoreResult::Final(fastmcp_protocol::FinalCoreResult::Discover(discovery)) => {
+                Ok(discovery)
+            }
+            _ => Err(ManagedHttpClientError::InvalidPolicy),
+        }
+    }
+
     pub async fn list_tools(
         &mut self,
         cx: &Cx,
@@ -683,6 +713,7 @@ impl ManagedHttpClient {
 }
 
 enum Call<'a> {
+    Discovery,
     Tools(Option<&'a str>),
     Resources(Option<&'a str>),
     Templates(Option<&'a str>),
@@ -732,6 +763,19 @@ impl<'a> Call<'a> {
         boundary: &callbacks::CallbackBoundary,
     ) -> Result<CallResult, HttpClientError> {
         let result = match self {
+            Self::Discovery => {
+                boundary.check(cx).map_err(HttpClientError::CoreResult)?;
+                client
+                    .server_discovery()
+                    .map(|discovery| {
+                        CoreResult::Final(fastmcp_protocol::FinalCoreResult::Discover(discovery))
+                    })
+                    .ok_or_else(|| {
+                        HttpClientError::CoreResult(fastmcp_core::McpError::invalid_request(
+                            "Managed HTTP connection has no modern discovery result",
+                        ))
+                    })
+            }
             Self::Tools(_) => client.list_tools(cx, wire_cursor).await,
             Self::Resources(_) => client.list_resources(cx, wire_cursor).await,
             Self::Templates(_) => client.list_resource_templates(cx, wire_cursor).await,

@@ -392,6 +392,56 @@ async fn warmup(cx: &Cx, peer: &Peer, client: &mut ManagedHttpClient) {
     assert_catalog(listed.unwrap(), "lookup");
 }
 
+#[test]
+fn managed_discovery_renews_its_grant_and_withholds_cancelled_or_revoked_cache() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let peer = Peer::new().await;
+        let session = peer.login(&cx).await;
+        let mut client = ManagedHttpClient::new(
+            session.clone(),
+            peer.client_builder(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let (first, ()) = pair(client.server_discovery(&cx), peer.discovery("access-one")).await;
+        assert_eq!(first.unwrap().server_info().unwrap().name, "managed-peer");
+        assert_eq!(client.cached_credential_generation(), Some(1));
+        let cached = client.server_discovery(&cx).await.unwrap();
+        assert_eq!(cached.server_info().unwrap().name, "managed-peer");
+        peer.no_more(&cx).await;
+
+        force_renewal(&session);
+        let (renewed, ()) = pair(client.server_discovery(&cx), async {
+            peer.token("refresh_token", true).await;
+            let mut changed = discovery();
+            changed["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] =
+                json!("renewed-peer");
+            peer.mcp("server/discover", "access-two", changed).await;
+        })
+        .await;
+        assert_eq!(renewed.unwrap().server_info().unwrap().name, "renewed-peer");
+        assert_eq!(client.cached_credential_generation(), Some(2));
+
+        let cancellation = McpRequestCancellation::new();
+        cancellation.cancel();
+        assert!(matches!(
+            client.server_discovery_with_cancellation(&cx, &cancellation).await,
+            Err(ManagedHttpClientError::Session(OAuthSessionError::Cancelled))
+        ));
+        assert_eq!(client.cached_credential_generation(), None);
+        let (again, ()) = pair(client.server_discovery(&cx), peer.discovery("access-two")).await;
+        assert_eq!(again.unwrap().server_info().unwrap().name, "managed-peer");
+        session.close();
+        assert!(matches!(
+            client.server_discovery(&cx).await,
+            Err(ManagedHttpClientError::Session(OAuthSessionError::Closed))
+        ));
+        assert_eq!(client.cached_credential_generation(), None);
+        peer.no_more(&cx).await;
+    });
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "enterprise-auth"))]
 #[test]
 fn enterprise_http_public_builder_stamps_every_request_and_observes_owner_revocation() {

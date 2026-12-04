@@ -28,6 +28,7 @@
 
 #[cfg(unix)]
 mod interactive_input;
+mod oauth;
 #[cfg(feature = "tasks")]
 mod task_poll;
 #[cfg(feature = "websocket-experimental")]
@@ -673,6 +674,10 @@ enum Commands {
         #[arg(long, value_name = "PATH")]
         bearer_token_file: Option<PathBuf>,
 
+        /// Explicit per-command native OAuth login; credentials stay in memory.
+        #[command(flatten)]
+        oauth: oauth::Arguments,
+
         /// Explicit MCP 2024-11-05 SSE GET endpoint (requires the legacy feature).
         #[arg(long, value_name = "URL")]
         legacy_sse_url: Option<String>,
@@ -705,15 +710,19 @@ enum Commands {
         max_pages: u32,
 
         /// Total acquisition budget in seconds (1-900) for Unix child stdio,
-        /// HTTP, or WebSocket. Covers connection setup and all catalog pages.
+        /// HTTP, or WebSocket. Covers connection setup and all catalog pages;
+        /// an explicit OAuth login defaults this budget to 300 seconds.
         /// Expiry discards the partial report. Child cleanup can finish afterward.
         #[cfg_attr(not(unix), arg(conflicts_with = "server"))]
         #[arg(long, default_value_t = 120,
+            default_value_if("oauth_client_id", clap::builder::ArgPredicate::IsPresent, "300"),
             value_parser = clap::value_parser!(u64).range(1..=900))]
         timeout: u64,
 
-        /// Protocol-policy selection for the client connection.
-        #[arg(long, value_enum, default_value_t = CliProtocolPolicy::default())]
+        /// Protocol-policy selection for the client connection. Explicit OAuth
+        /// selects modern-only by default; an explicit different policy is refused.
+        #[arg(long, value_enum, default_value_t = CliProtocolPolicy::default(),
+            default_value_if("oauth_client_id", clap::builder::ArgPredicate::IsPresent, "modern-only"))]
         protocol_policy: CliProtocolPolicy,
     },
 
@@ -1063,14 +1072,19 @@ struct OperationConnection {
     /// Read a bearer token from a regular file (at most 16 KiB); HTTPS or WSS only.
     #[arg(long, value_name = "PATH")]
     bearer_token_file: Option<PathBuf>,
+    /// Explicit per-command native OAuth login; credentials stay in memory.
+    #[command(flatten)]
+    oauth: oauth::Arguments,
     /// Explicit MCP 2024-11-05 SSE GET endpoint (requires the legacy feature).
     #[arg(long, value_name = "URL")]
     legacy_sse_url: Option<String>,
     /// Explicit MCP 2024-11-05 message POST endpoint (requires the legacy feature).
     #[arg(long, value_name = "URL")]
     legacy_message_url: Option<String>,
-    /// Protocol-policy selection for this connection.
-    #[arg(long, value_enum, default_value_t = CliProtocolPolicy::default())]
+    /// Protocol-policy selection for this connection. Explicit OAuth selects
+    /// modern-only by default; an explicit different policy is refused.
+    #[arg(long, value_enum, default_value_t = CliProtocolPolicy::default(),
+        default_value_if("oauth_client_id", clap::builder::ArgPredicate::IsPresent, "modern-only"))]
     protocol_policy: CliProtocolPolicy,
     /// Embedded input capability (repeatable). Requires modern-only HTTP,
     /// or same-connection stdio/WebSocket with --interactive-input.
@@ -1095,10 +1109,12 @@ struct OperationConnection {
     /// Emit the admitted MCP result JSON, including its unredacted content.
     #[arg(long)]
     json: bool,
-    /// Connection and request budget in seconds (1-900).
+    /// Connection and request budget in seconds (1-900). Explicit OAuth login
+    /// defaults this budget to 300 seconds, including browser approval.
     /// Unix stdout pipes share the remaining budget; other platforms may block
     /// on output. Bounded subprocess cleanup may continue after expiry.
     #[arg(long, default_value_t = 30,
+        default_value_if("oauth_client_id", clap::builder::ArgPredicate::IsPresent, "300"),
         value_parser = clap::value_parser!(u64).range(1..=900))]
     timeout: u64,
 }
@@ -1788,6 +1804,7 @@ async fn run_cli(cx: &Cx, cli: Cli) -> McpResult<()> {
             http_url,
             websocket_url,
             bearer_token_file,
+            oauth,
             legacy_sse_url,
             legacy_message_url,
             args,
@@ -1797,6 +1814,9 @@ async fn run_cli(cx: &Cx, cli: Cli) -> McpResult<()> {
             timeout,
             protocol_policy,
         } => match server.as_deref() {
+            Some(_) if oauth.enabled() => Err(fastmcp_core::McpError::invalid_params(
+                "OAuth inspection requires an explicit HTTPS --http-url, not a stdio server",
+            )),
             Some(server) => {
                 if bearer_token_file.is_some() {
                     return Err(fastmcp_core::McpError::invalid_params(
@@ -1816,6 +1836,11 @@ async fn run_cli(cx: &Cx, cli: Cli) -> McpResult<()> {
                 .await
             }
             None if websocket_url.is_some() => {
+                if oauth.enabled() {
+                    return Err(fastmcp_core::McpError::invalid_params(
+                        "OAuth inspection requires an explicit HTTPS --http-url",
+                    ));
+                }
                 let url = websocket_url.as_deref().expect("matched WebSocket endpoint");
                 validate_websocket_cli_policy(protocol_policy)?;
                 #[cfg(feature = "websocket-experimental")]
@@ -1842,6 +1867,28 @@ async fn run_cli(cx: &Cx, cli: Cli) -> McpResult<()> {
                 || legacy_sse_url.is_some()
                 || legacy_message_url.is_some() =>
             {
+                if oauth.enabled() {
+                    if bearer_token_file.is_some() {
+                        return Err(fastmcp_core::McpError::invalid_params(
+                            "OAuth inspection cannot combine a login with a bearer token file",
+                        ));
+                    }
+                    return Box::pin(oauth::inspect(
+                        cx,
+                        &oauth,
+                        http_inspect_protocol_plan(
+                            http_url.as_deref(),
+                            legacy_sse_url.as_deref(),
+                            legacy_message_url.as_deref(),
+                            protocol_policy,
+                        )?,
+                        format,
+                        output.as_deref(),
+                        max_pages,
+                        timeout,
+                    ))
+                    .await;
+                }
                 Box::pin(cmd_inspect_http(
                     cx,
                     http_inspect_protocol_plan(
@@ -7395,6 +7442,7 @@ async fn cmd_operation(
         }
     }
     validate_operation_input_policy(connection)?;
+    oauth::validate_operation(connection, mode)?;
     #[cfg(not(unix))]
     if mode == CallTaskMode::Wait {
         return Err(fastmcp_core::McpError::invalid_params(
@@ -7429,7 +7477,9 @@ async fn cmd_operation(
         ));
     }
     apply_operation_resume(cx, connection, operation.method(), &mut parameters, budget)?;
-    let result = if let Some(server) = connection.server.as_deref() {
+    let result = if connection.oauth.enabled() {
+        Box::pin(oauth::operation(cx, connection, operation.method(), parameters, budget)).await?
+    } else if let Some(server) = connection.server.as_deref() {
         if connection.bearer_token_file.is_some() {
             return Err(fastmcp_core::McpError::invalid_params(
                 "--bearer-token-file requires an HTTPS --http-url",
@@ -11181,6 +11231,8 @@ async fn inspect_catalogs(
 enum InspectClient<'a> {
     Stdio(&'a mut Client),
     Http(&'a mut fastmcp_client::HttpClient),
+    #[cfg(unix)]
+    OAuth(&'a mut fastmcp_client::http_auth::managed::client::ManagedHttpClient),
     #[cfg(feature = "websocket-experimental")]
     WebSocket(&'a mut websocket::Connection),
 }
@@ -11227,6 +11279,17 @@ impl InspectClient<'_> {
                             "inspect HTTP {method} request failed: {error}"
                         ))
                     })
+            }
+            #[cfg(unix)]
+            Self::OAuth(client) => {
+                let result = match method {
+                    "tools/list" => client.list_tools(cx, cursor).await,
+                    "resources/list" => client.list_resources(cx, cursor).await,
+                    "resources/templates/list" => client.list_resource_templates(cx, cursor).await,
+                    "prompts/list" => client.list_prompts(cx, cursor).await,
+                    _ => return Err(unexpected_inspect_result(method)),
+                };
+                result.map_err(oauth::managed_error)
             }
             #[cfg(feature = "websocket-experimental")]
             Self::WebSocket(client) => client.page(cx, method, parameters).await,
