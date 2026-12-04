@@ -33,10 +33,9 @@ use fastmcp_protocol::{
 use super::{
     ProgressCallback, ProxyAsyncRequest, ProxyBackend, ProxyCatalogListener,
     ProxyCatalogListenerEvent, ProxyNativeCatalogCleanup, ProxyPollTimer,
-    await_proxy_operation_or_cancellation, await_proxy_request_or_cancellation, catalog_capability,
-    discovery_supports_final_capability, discovery_supports_final_completion,
-    inbound_client_capabilities, inbound_identity_implementation, inbound_logging_level,
-    relay_upstream_log_message,
+    await_proxy_request_or_cancellation, catalog_capability, discovery_supports_final_capability,
+    discovery_supports_final_completion, inbound_client_capabilities,
+    inbound_identity_implementation, inbound_logging_level, relay_upstream_log_message,
 };
 use crate::handler::BoxFuture;
 
@@ -415,7 +414,7 @@ where
             Ok(Box::new(WebSocketCatalogListener {
                 client: backend_client,
                 stop: self.backend.stop.clone(),
-                _owner: owner,
+                owner,
                 context: ctx.clone(),
             }) as Box<dyn ProxyCatalogListener>)
         })
@@ -428,8 +427,71 @@ where
 {
     client: Arc<Mutex<WebSocketClient<IO>>>,
     stop: McpRequestCancellation,
-    _owner: WebSocketCatalogSubscriptionOwner,
+    owner: WebSocketCatalogSubscriptionOwner,
     context: McpContext,
+}
+
+enum WebSocketSubscriptionTurn<IO, Event>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    Event(Event),
+    Client(OwnedMutexGuard<WebSocketClient<IO>>),
+}
+
+/// A core request keeps exclusive ingress and identifier-free log custody,
+/// but can route independently owned subscription events while it waits. Poll
+/// that exact owner's queue alongside mutex acquisition; its registered wake
+/// also observes settled cleanup after the outer cancellation timer stops.
+async fn next_subscription_turn<IO, Event>(
+    connection: &Arc<Mutex<WebSocketClient<IO>>>,
+    cx: &Cx,
+    wire_cancellation: &McpRequestCancellation,
+    mut poll_owned_event: impl FnMut(&mut std::task::Context<'_>) -> Poll<McpResult<Event>>,
+) -> McpResult<WebSocketSubscriptionTurn<IO, Event>>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut acquiring = Some(Box::pin(OwnedMutexGuard::lock(Arc::clone(connection), cx)));
+    // A cancelled caller cannot park on the ordinary mutex future. After
+    // electing this owner's retirement, a capability-free context may only
+    // acquire cleanup custody. It is never passed to ingress, expiry checks,
+    // request admission, or I/O; those retain the original caller and token.
+    let cleanup_cx = Cx::<asupersync::cx::cap::None>::detached_cancel_context();
+    let mut cleanup_acquiring =
+        Box::pin(OwnedMutexGuard::lock(Arc::clone(connection), &cleanup_cx));
+    std::future::poll_fn(|task_cx| {
+        loop {
+            if let Poll::Ready(event) = poll_owned_event(task_cx) {
+                return Poll::Ready(event.map(WebSocketSubscriptionTurn::Event));
+            }
+            let acquired = if let Some(acquiring) = acquiring.as_mut() {
+                acquiring.as_mut().poll(task_cx)
+            } else {
+                cleanup_acquiring.as_mut().poll(task_cx)
+            };
+            match acquired {
+                Poll::Ready(Ok(client)) => {
+                    // A previous receive owner can publish a terminal immediately
+                    // before releasing custody. Never let an old owner fall
+                    // through to the replacement listener in the native slot.
+                    if let Poll::Ready(event) = poll_owned_event(task_cx) {
+                        return Poll::Ready(event.map(WebSocketSubscriptionTurn::Event));
+                    }
+                    return Poll::Ready(Ok(WebSocketSubscriptionTurn::Client(client)));
+                }
+                Poll::Ready(Err(LockError::Cancelled)) if acquiring.is_some() => {
+                    wire_cancellation.cancel();
+                    acquiring = None;
+                    // Re-probe the original owner to elect retirement before the
+                    // capability-free mutex wait is polled for the first time.
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(websocket_lock_error(error))),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    })
+    .await
 }
 
 impl<IO> ProxyCatalogListener for WebSocketCatalogListener<IO>
@@ -455,23 +517,24 @@ where
                 &self.stop,
                 async {
                     loop {
-                        let mut client = await_proxy_operation_or_cancellation(
+                        let turn = next_subscription_turn(
+                            &self.client,
                             cx,
                             &wire_cancellation,
-                            Box::pin(async {
-                                OwnedMutexGuard::lock(Arc::clone(&self.client), cx)
-                                    .await
-                                    .map_err(websocket_lock_error)
-                            }),
+                            |task_cx| self.owner.poll_next_event(cx, &wire_cancellation, task_cx),
                         )
                         .await?;
                         // Only the native receive is time-sliced. A selected timeout
                         // or cancellation retains its bounded control-write cleanup;
                         // dropping that write just to yield the mutex is not safe.
-                        let event = client
-                            .poll_subscription_event(cx, &wire_cancellation)
-                            .await?;
-                        drop(client);
+                        let event = match turn {
+                            WebSocketSubscriptionTurn::Event(event) => Some(event),
+                            WebSocketSubscriptionTurn::Client(mut client) => {
+                                client
+                                    .poll_subscription_event(cx, &wire_cancellation)
+                                    .await?
+                            }
+                        };
                         if let Some(event) = event {
                             return Ok(match event {
                                 StdioSubscriptionEvent::Acknowledged(filter) => {

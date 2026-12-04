@@ -248,7 +248,7 @@ where
             Ok(Box::new(WebSocketTaskListener {
                 client: backend_client,
                 stop: self.backend.stop.clone(),
-                _owner: owner,
+                owner,
                 context: ctx.clone(),
             }) as Box<dyn ProxyFinalTaskListener>)
         })
@@ -261,7 +261,7 @@ where
 {
     client: Arc<Mutex<WebSocketClient<IO>>>,
     stop: McpRequestCancellation,
-    _owner: WebSocketTaskSubscriptionOwner,
+    owner: WebSocketTaskSubscriptionOwner,
     context: McpContext,
 }
 
@@ -299,20 +299,21 @@ where
                 &self.stop,
                 async {
                     loop {
-                        let mut client = await_proxy_operation_or_cancellation(
+                        let turn = next_subscription_turn(
+                            &self.client,
                             cx,
                             &wire_cancellation,
-                            Box::pin(async {
-                                OwnedMutexGuard::lock(Arc::clone(&self.client), cx)
-                                    .await
-                                    .map_err(websocket_lock_error)
-                            }),
+                            |task_cx| self.owner.poll_next_event(cx, &wire_cancellation, task_cx),
                         )
                         .await?;
-                        let event = client
-                            .poll_final_task_subscription_event(cx, &wire_cancellation)
-                            .await?;
-                        drop(client);
+                        let event = match turn {
+                            WebSocketSubscriptionTurn::Event(event) => Some(event),
+                            WebSocketSubscriptionTurn::Client(mut client) => {
+                                client
+                                    .poll_final_task_subscription_event(cx, &wire_cancellation)
+                                    .await?
+                            }
+                        };
                         if let Some(event) = event {
                             return Ok(match event {
                                 StdioTaskSubscriptionEvent::Acknowledged(filter) => {

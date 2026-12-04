@@ -1,0 +1,419 @@
+//! Detached owners drain only their admitted queue and retain native cleanup.
+
+use super::*;
+
+struct ExpiryDeliveryObserver {
+    owner: std::sync::Mutex<WebSocketCatalogSubscriptionOwner>,
+    context: Cx,
+    cancellation: McpRequestCancellation,
+    ready: std::sync::Mutex<Vec<McpResult<StdioSubscriptionEvent>>>,
+}
+
+impl ExpiryDeliveryObserver {
+    fn observe(self: &Arc<Self>) {
+        let waker = std::task::Waker::from(Arc::clone(self));
+        let mut task_cx = std::task::Context::from_waker(&waker);
+        let result = self.owner.lock().unwrap().poll_next_event(
+            &self.context,
+            &self.cancellation,
+            &mut task_cx,
+        );
+        if let Poll::Ready(result) = result {
+            self.ready.lock().unwrap().push(result);
+        }
+    }
+}
+
+impl std::task::Wake for ExpiryDeliveryObserver {
+    fn wake(self: Arc<Self>) {
+        self.observe();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.observe();
+    }
+}
+
+#[test]
+fn websocket_owned_expiry_publishes_only_settled_control_outcomes_to_reentrant_observers() {
+    run_test(|| async {
+        let cx = Cx::current().unwrap();
+        for completion in ["commit", "fail", "drop"] {
+            let (io, mut peer_io) = async_websocket_pair();
+            let probe = Arc::new(WebSocketWriteProbe::default());
+            write_server_text_frame(&mut peer_io, &raw_modern_discovery_source("1")).await;
+            let mut client = ClientBuilder::new()
+                .protocol_plan(ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly))
+                .connect_websocket_with_cx(
+                    &cx,
+                    AsyncWsClientTransport::from_upgraded(WebSocketWriteProbeIo {
+                        inner: io,
+                        probe: Arc::clone(&probe),
+                        active: false,
+                    }),
+                )
+                .await
+                .unwrap();
+            let owner = client
+                .open_owned_subscriptions_listener(
+                    &cx,
+                    websocket_catalog_test_filter(),
+                    FinalRequestMeta::new(ClientCapabilities::default()),
+                )
+                .await
+                .unwrap();
+            write_server_text_frame(
+                &mut peer_io,
+                &websocket_subscription_test_ack(2, serde_json::json!({"toolsListChanged":true})),
+            )
+            .await;
+            assert!(matches!(
+                client
+                    .next_subscription_event(&cx, &McpRequestCancellation::new())
+                    .await
+                    .unwrap(),
+                StdioSubscriptionEvent::Acknowledged(_)
+            ));
+            let mut core = Box::pin(client.list_tools(&cx, None));
+            assert!(
+                std::future::poll_fn(|task_cx| Poll::Ready(core.as_mut().poll(task_cx)))
+                    .await
+                    .is_pending()
+            );
+            let mut peer = Some(AsyncWsServerTransport::from_upgraded(peer_io));
+            for expected in [SERVER_DISCOVER_METHOD, "subscriptions/listen", "tools/list"] {
+                let JsonRpcMessage::Request(request) =
+                    peer.as_mut().unwrap().recv(&cx).await.unwrap()
+                else {
+                    panic!("expected native request");
+                };
+                assert_eq!(request.method, expected);
+            }
+            // Make the original committed listen expired without asking its
+            // detached owner to cancel it. An unrelated inbound frame lets
+            // the native RPC driver observe expiry while its slot is installed.
+            update_websocket_delivery(&owner.delivery, |state| state.lifetime.idle = cx.now());
+            probe.arm(0x1, 1, false);
+            peer.as_mut().unwrap().send(&cx, &serde_json::from_str(
+                r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":99}}}"#,
+            ).unwrap()).await.unwrap();
+            std::future::poll_fn(|task_cx| {
+                assert!(core.as_mut().poll(task_cx).is_pending());
+                if probe.started.load(Ordering::Acquire)
+                    && probe.accepted.lock().unwrap().len() == 1
+                {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            let observer = Arc::new(ExpiryDeliveryObserver {
+                owner: std::sync::Mutex::new(owner),
+                context: cx.clone(),
+                cancellation: McpRequestCancellation::new(),
+                ready: std::sync::Mutex::new(Vec::new()),
+            });
+            observer.observe();
+            assert!(observer.ready.lock().unwrap().is_empty());
+
+            if completion == "drop" {
+                drop(core);
+                assert!(
+                    observer.ready.lock().unwrap().is_empty(),
+                    "dropping the in-flight send cannot publish its provisional timeout"
+                );
+                let _ = client.close(&cx).await;
+            } else {
+                if completion == "fail" {
+                    drop(peer.take());
+                } else {
+                    peer.as_mut()
+                        .unwrap()
+                        .send(
+                            &cx,
+                            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                                RequestId::Number(3),
+                                async_modern_tools_list_result(),
+                            )),
+                        )
+                        .await
+                        .unwrap();
+                }
+                probe.release();
+                let core_result = asupersync::time::timeout(cx.now(), Duration::from_secs(2), core)
+                    .await
+                    .unwrap();
+                assert_eq!(core_result.is_ok(), completion == "commit");
+            }
+            // Publication invokes this observer synchronously. It probes the
+            // queue even during nested connection close, before the outer
+            // cancellation send can return its eventual failure.
+            let error = {
+                let mut ready = observer.ready.lock().unwrap();
+                assert_eq!(ready.len(), 1);
+                ready.pop().unwrap().unwrap_err()
+            };
+            if completion == "commit" {
+                assert_eq!(
+                    error.data,
+                    Some(serde_json::json!({"timeoutSource":"idle"}))
+                );
+                assert!(!client.closed);
+                let JsonRpcMessage::Request(control) =
+                    peer.as_mut().unwrap().recv(&cx).await.unwrap()
+                else {
+                    panic!("expected committed listener cancellation");
+                };
+                assert_eq!(control.method, "notifications/cancelled");
+                assert_eq!(control.params.unwrap()["requestId"], 2);
+            } else {
+                assert_eq!(error.code, McpErrorCode::InternalError);
+                assert!(
+                    error.data.is_none(),
+                    "a failed or dropped control must not expose provisional idle expiry"
+                );
+                assert!(client.closed);
+            }
+            let _ = client.close(&cx).await;
+        }
+    });
+}
+
+#[test]
+fn websocket_owned_queue_preserves_order_validates_raw_terminal_and_rejects_stale_owner() {
+    run_test(|| async {
+        let cx = Cx::current().unwrap();
+        for valid_terminal_id in [true, false] {
+            let (mut client, mut peer_io) = websocket_subscription_test_client(
+                &cx,
+                SubscriptionTimeoutPolicy::default(),
+                false,
+                false,
+            )
+            .await;
+            let filter = websocket_catalog_test_filter();
+            let mut owner = client
+                .open_owned_subscriptions_listener(
+                    &cx,
+                    filter.clone(),
+                    FinalRequestMeta::new(ClientCapabilities::default()),
+                )
+                .await
+                .unwrap();
+            write_server_text_frame(
+                &mut peer_io,
+                &websocket_subscription_test_ack(2, serde_json::json!({"toolsListChanged":true})),
+            )
+            .await;
+            write_server_text_frame(
+                &mut peer_io,
+                r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"revision":1,"_meta":{"io.modelcontextprotocol/subscriptionId":2}}}"#,
+            )
+            .await;
+            let terminal = if valid_terminal_id {
+                websocket_subscription_test_terminal(2)
+            } else {
+                r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","_meta":{"io.modelcontextprotocol/subscriptionId":99}}}"#.to_owned()
+            };
+            write_server_text_frame(&mut peer_io, &terminal).await;
+            write_server_text_frame(
+                &mut peer_io,
+                &serde_json::to_string(&JsonRpcResponse::success(
+                    RequestId::Number(3),
+                    async_modern_tools_list_result(),
+                ))
+                .unwrap(),
+            )
+            .await;
+            client.list_tools(&cx, None).await.unwrap();
+
+            // Selection happened in the ordinary receive owner. Later caller
+            // cancellation cannot replace the selected peer terminal, and
+            // draining requires neither another read nor a mutable client.
+            let cancelled = McpRequestCancellation::new();
+            cancelled.cancel();
+            assert!(matches!(
+                owner.try_next_event(&cx, &cancelled).unwrap(),
+                Some(StdioSubscriptionEvent::Acknowledged(accepted)) if accepted == filter
+            ));
+            assert!(matches!(
+                owner.try_next_event(&cx, &cancelled).unwrap(),
+                Some(StdioSubscriptionEvent::Notification(
+                    ServerNotification::ToolsListChanged(_)
+                ))
+            ));
+            let terminal = owner.try_next_event(&cx, &cancelled);
+            if valid_terminal_id {
+                assert!(matches!(
+                    terminal.unwrap(),
+                    Some(StdioSubscriptionEvent::Terminal)
+                ));
+            } else {
+                assert_eq!(terminal.unwrap_err().code, McpErrorCode::InvalidRequest);
+            }
+            assert_eq!(
+                owner
+                    .try_next_event(&cx, &McpRequestCancellation::new())
+                    .unwrap_err()
+                    .code,
+                McpErrorCode::InvalidRequest,
+            );
+
+            let mut replacement = client
+                .open_owned_subscriptions_listener(
+                    &cx,
+                    filter,
+                    FinalRequestMeta::new(ClientCapabilities::default()),
+                )
+                .await
+                .unwrap();
+            write_server_text_frame(
+                &mut peer_io,
+                &websocket_subscription_test_ack(4, serde_json::json!({"toolsListChanged":true})),
+            )
+            .await;
+            write_server_text_frame(
+                &mut peer_io,
+                &serde_json::to_string(&JsonRpcResponse::success(
+                    RequestId::Number(5),
+                    async_modern_tools_list_result(),
+                ))
+                .unwrap(),
+            )
+            .await;
+            client.list_tools(&cx, None).await.unwrap();
+            let live = McpRequestCancellation::new();
+            assert_eq!(
+                owner.try_next_event(&cx, &live).unwrap_err().code,
+                McpErrorCode::InvalidRequest
+            );
+            assert!(matches!(
+                replacement.try_next_event(&cx, &live).unwrap(),
+                Some(StdioSubscriptionEvent::Acknowledged(_))
+            ));
+            assert!(
+                client
+                    .poll_subscription_event(&cx, &live)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "the native reader shares the owner's already-consumed acknowledgement cursor"
+            );
+            client.close(&cx).await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn websocket_owned_queue_retains_receipt_deadlines_and_waits_for_selected_cleanup() {
+    run_test(|| async {
+        let cx = Cx::current().unwrap();
+        for cancelled in [false, true] {
+            let policy =
+                SubscriptionTimeoutPolicy::new(Duration::from_millis(100), Duration::from_secs(2))
+                    .unwrap();
+            let (mut client, mut peer_io) =
+                websocket_subscription_test_client(&cx, policy, false, false).await;
+            let mut owner = client
+                .open_owned_subscriptions_listener(
+                    &cx,
+                    websocket_catalog_test_filter(),
+                    FinalRequestMeta::new(ClientCapabilities::default()),
+                )
+                .await
+                .unwrap();
+            write_server_text_frame(
+                &mut peer_io,
+                &websocket_subscription_test_ack(2, serde_json::json!({"toolsListChanged":true})),
+            )
+            .await;
+            write_server_text_frame(
+                &mut peer_io,
+                r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2}}}"#,
+            )
+            .await;
+            write_server_text_frame(
+                &mut peer_io,
+                &serde_json::to_string(&JsonRpcResponse::success(
+                    RequestId::Number(3),
+                    async_modern_tools_list_result(),
+                ))
+                .unwrap(),
+            )
+            .await;
+            client.list_tools(&cx, None).await.unwrap();
+            let original_deadlines = inspect_websocket_delivery(&owner.delivery, |state| {
+                (state.lifetime.idle, state.lifetime.absolute)
+            });
+            asupersync::time::sleep(cx.now(), Duration::from_millis(10)).await;
+            let cancellation = McpRequestCancellation::new();
+            assert!(matches!(
+                owner.try_next_event(&cx, &cancellation).unwrap(),
+                Some(StdioSubscriptionEvent::Acknowledged(_))
+            ));
+            assert_eq!(
+                inspect_websocket_delivery(&owner.delivery, |state| (
+                    state.lifetime.idle,
+                    state.lifetime.absolute
+                )),
+                original_deadlines,
+                "queued delivery never extends receipt-time lifetime",
+            );
+            if cancelled {
+                cancellation.cancel();
+            } else {
+                asupersync::time::sleep(cx.now(), Duration::from_millis(120)).await;
+            }
+            assert!(owner.try_next_event(&cx, &cancellation).unwrap().is_none());
+            inspect_websocket_delivery(&owner.delivery, |state| {
+                assert!(state.cleanup_pending);
+                assert!(state.pending_notifications.is_empty());
+                assert_eq!(
+                    (state.lifetime.idle, state.lifetime.absolute),
+                    original_deadlines
+                );
+            });
+
+            // An ordinary request services the selected cancellation without
+            // consuming this owner's retained terminal error.
+            write_server_text_frame(
+                &mut peer_io,
+                &serde_json::to_string(&JsonRpcResponse::success(
+                    RequestId::Number(4),
+                    async_modern_tools_list_result(),
+                ))
+                .unwrap(),
+            )
+            .await;
+            client.list_tools(&cx, None).await.unwrap();
+            let error = owner.try_next_event(&cx, &cancellation).unwrap_err();
+            if cancelled {
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+            } else {
+                assert_eq!(
+                    error.data,
+                    Some(serde_json::json!({"timeoutSource":"idle"}))
+                );
+            }
+            assert!(!client.closed);
+            let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+            for expected in [
+                SERVER_DISCOVER_METHOD,
+                "subscriptions/listen",
+                "tools/list",
+                "notifications/cancelled",
+                "tools/list",
+            ] {
+                let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                    panic!("expected native request");
+                };
+                assert_eq!(request.method, expected);
+                if expected == "notifications/cancelled" {
+                    assert_eq!(request.params.unwrap()["requestId"], 2);
+                }
+            }
+            client.close(&cx).await.unwrap();
+        }
+    });
+}

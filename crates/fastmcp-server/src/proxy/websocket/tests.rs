@@ -27,6 +27,7 @@ use crate::proxy::{MultiplexedProxyCatalogListener, ProxyClient, finish_proxy_ca
 #[derive(Default)]
 struct ControlGate {
     armed: AtomicBool,
+    fail_write: AtomicBool,
     accepted: AtomicUsize,
     parked: AtomicBool,
     released: AtomicBool,
@@ -71,6 +72,12 @@ impl AsyncWrite for GatedIo {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        if this.gate.fail_write.load(Ordering::Acquire) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "planted control failure",
+            )));
+        }
         if this.gate.armed.load(Ordering::Acquire) && !this.gate.released.load(Ordering::Acquire) {
             if this.gate.accepted.load(Ordering::Acquire) != 0 {
                 this.gate.park(cx);
@@ -189,6 +196,349 @@ async fn pending<F: Future>(mut future: Pin<&mut F>) {
         Poll::Ready(())
     })
     .await;
+}
+
+#[derive(Default)]
+struct QueuedWake(AtomicBool);
+
+impl std::task::Wake for QueuedWake {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[test]
+fn websocket_proxy_catalog_events_unlock_a_core_response_waiting_for_downstream_delivery() {
+    run(|cx| async move {
+        let (backend, mut peer) = close_fixture(&cx, Arc::new(ControlGate::default())).await;
+        let proxy = ProxyClient::from_backend(backend.clone());
+        let ctx = McpContext::new(cx.clone(), 201);
+        let filter = SubscriptionFilter {
+            tools_list_changed: Some(true),
+            ..SubscriptionFilter::default()
+        };
+        let mut listener = proxy
+            .open_catalog_listener_async(&ctx, filter.clone())
+            .await
+            .unwrap();
+        receive_request(&cx, &mut peer, "subscriptions/listen", Some(2)).await;
+        let token = McpRequestCancellation::new();
+        let mut active = Box::pin(proxy.try_custom_async_request(
+            &ctx,
+            "tools/call",
+            json!({"name":"wait_for_delivery"}),
+        ));
+        pending(active.as_mut()).await;
+        receive_request(&cx, &mut peer, "tools/call", Some(3)).await;
+        for notification in [
+            json!({"jsonrpc":"2.0", "method":"notifications/subscriptions/acknowledged",
+                "params":{"notifications":filter,"_meta":{"io.modelcontextprotocol/subscriptionId":2}}}),
+            json!({"jsonrpc":"2.0", "method":"notifications/tools/list_changed",
+                "params":{"revision":7,"_meta":{"io.modelcontextprotocol/subscriptionId":2}}}),
+        ] {
+            peer.send(&cx, &serde_json::from_value(notification).unwrap())
+                .await
+                .unwrap();
+        }
+        // The ordinary request routes both frames but retains receive/log
+        // custody until the peer receives evidence of downstream delivery.
+        pending(active.as_mut()).await;
+        assert!(backend.client.try_lock_owned().is_err());
+        let acknowledged = {
+            let mut next = Box::pin(listener.next_async(&cx, &token));
+            std::future::poll_fn(|task_cx| {
+                assert!(active.as_mut().poll(task_cx).is_pending());
+                next.as_mut().poll(task_cx)
+            })
+            .await
+            .unwrap()
+        };
+        assert!(matches!(
+            acknowledged,
+            ProxyCatalogListenerEvent::Acknowledged(accepted) if accepted == filter
+        ));
+        let delivered = {
+            let mut next = Box::pin(listener.next_async(&cx, &token));
+            std::future::poll_fn(|task_cx| {
+                assert!(active.as_mut().poll(task_cx).is_pending());
+                next.as_mut().poll(task_cx)
+            })
+            .await
+            .unwrap()
+        };
+        let ProxyCatalogListenerEvent::Notification(notification) = delivered
+        else {
+            panic!("the queued catalog event must reach the downstream listener");
+        };
+        assert_eq!(notification.method(), "notifications/tools/list_changed");
+        assert_eq!(
+            notification.encode().unwrap().params.unwrap()["revision"],
+            7
+        );
+        assert!(backend.client.try_lock_owned().is_err());
+
+        // The peer cannot complete the tool before that event is delivered.
+        peer.send(
+            &cx,
+            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                RequestId::Number(3),
+                json!({"resultType":"complete","content":[]}),
+            )),
+        )
+        .await
+        .unwrap();
+        active.await.unwrap().unwrap();
+        drop(listener);
+        backend.close(&cx).await.unwrap();
+    });
+}
+
+#[test]
+fn websocket_proxy_cancelled_catalog_queue_waiter_cannot_deliver_or_steal_replacement_events() {
+    run(|cx| async move {
+        let (backend, mut peer) = close_fixture(&cx, Arc::new(ControlGate::default())).await;
+        let proxy = ProxyClient::from_backend(backend.clone());
+        let ctx = McpContext::new(cx.clone(), 202);
+        let filter = SubscriptionFilter {
+            tools_list_changed: Some(true),
+            ..SubscriptionFilter::default()
+        };
+        let mut listener = proxy
+            .open_catalog_listener_async(&ctx, filter.clone())
+            .await
+            .unwrap();
+        receive_request(&cx, &mut peer, "subscriptions/listen", Some(2)).await;
+        peer.send(&cx, &serde_json::from_value(json!({
+            "jsonrpc":"2.0", "method":"notifications/subscriptions/acknowledged",
+            "params":{"notifications":filter,"_meta":{"io.modelcontextprotocol/subscriptionId":2}}
+        })).unwrap()).await.unwrap();
+        let token = McpRequestCancellation::new();
+        assert!(matches!(
+            listener.next_async(&cx, &token).await.unwrap(),
+            ProxyCatalogListenerEvent::Acknowledged(_)
+        ));
+        let mut active = Box::pin(proxy.try_custom_async_request(
+            &ctx,
+            "tools/call",
+            json!({"name":"unrelated"}),
+        ));
+        pending(active.as_mut()).await;
+        receive_request(&cx, &mut peer, "tools/call", Some(3)).await;
+        let mut waiting = Box::pin(listener.next_async(&cx, &token));
+        pending(waiting.as_mut()).await;
+        peer.send(
+            &cx,
+            &serde_json::from_value(json!({
+                "jsonrpc":"2.0", "method":"notifications/tools/list_changed",
+                "params":{"revision":1,"_meta":{"io.modelcontextprotocol/subscriptionId":2}}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        pending(active.as_mut()).await;
+        token.cancel();
+        // Keep the sole ingress owner alive through the selected cancellation
+        // write; the unrelated tool remains pending throughout retirement.
+        let error = std::future::poll_fn(|task_cx| {
+            assert!(active.as_mut().poll(task_cx).is_pending());
+            waiting.as_mut().poll(task_cx)
+        })
+        .await
+        .unwrap_err();
+        drop(waiting);
+        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+        assert!(!ctx.request_cancellation().is_cancel_requested());
+        assert!(!backend.stop.is_cancel_requested());
+        let control = receive_request(&cx, &mut peer, "notifications/cancelled", None).await;
+        assert_eq!(control.params.unwrap()["requestId"], 2);
+        peer.send(
+            &cx,
+            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                RequestId::Number(3),
+                json!({"resultType":"complete","content":[]}),
+            )),
+        )
+        .await
+        .unwrap();
+        active.await.unwrap().unwrap();
+
+        // The retired owner remains alive while a new generation uses the
+        // same native catalog slot. Its queue cannot become the replacement's.
+        let mut replacement = proxy
+            .open_catalog_listener_async(&ctx, filter.clone())
+            .await
+            .unwrap();
+        receive_request(&cx, &mut peer, "subscriptions/listen", Some(4)).await;
+        for notification in [
+            json!({"jsonrpc":"2.0", "method":"notifications/subscriptions/acknowledged",
+                "params":{"notifications":filter,"_meta":{"io.modelcontextprotocol/subscriptionId":4}}}),
+            json!({"jsonrpc":"2.0", "method":"notifications/tools/list_changed",
+                "params":{"revision":2,"_meta":{"io.modelcontextprotocol/subscriptionId":4}}}),
+        ] {
+            peer.send(&cx, &serde_json::from_value(notification).unwrap())
+                .await
+                .unwrap();
+        }
+        let live = McpRequestCancellation::new();
+        assert!(matches!(
+            listener.next_async(&cx, &live).await,
+            Err(_) | Ok(ProxyCatalogListenerEvent::Terminal)
+        ));
+        assert!(matches!(
+            replacement.next_async(&cx, &live).await.unwrap(),
+            ProxyCatalogListenerEvent::Acknowledged(_)
+        ));
+        let ProxyCatalogListenerEvent::Notification(notification) =
+            replacement.next_async(&cx, &live).await.unwrap()
+        else {
+            panic!("replacement owner retains its event");
+        };
+        assert_eq!(
+            notification.encode().unwrap().params.unwrap()["revision"],
+            2
+        );
+        drop(listener);
+        drop(replacement);
+        backend.close(&cx).await.unwrap();
+    });
+}
+
+#[test]
+fn websocket_proxy_queued_listener_waits_for_partial_cancellation_cleanup_and_preserves_failure() {
+    run(|cx| async move {
+        for (fail_cleanup, cancelled_caller) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let gate = Arc::new(ControlGate::default());
+            let (backend, mut peer) = close_fixture(&cx, gate.clone()).await;
+            let proxy = ProxyClient::from_backend(backend.clone());
+            let ctx = McpContext::new(cx.clone(), 203);
+            let filter = SubscriptionFilter {
+                tools_list_changed: Some(true),
+                ..SubscriptionFilter::default()
+            };
+            let mut listener = proxy
+                .open_catalog_listener_async(&ctx, filter.clone())
+                .await
+                .unwrap();
+            receive_request(&cx, &mut peer, "subscriptions/listen", Some(2)).await;
+            peer.send(&cx, &serde_json::from_value(json!({
+                "jsonrpc":"2.0", "method":"notifications/subscriptions/acknowledged",
+                "params":{"notifications":filter,"_meta":{"io.modelcontextprotocol/subscriptionId":2}}
+            })).unwrap()).await.unwrap();
+            let token = McpRequestCancellation::new();
+            assert!(matches!(
+                listener.next_async(&cx, &token).await.unwrap(),
+                ProxyCatalogListenerEvent::Acknowledged(_)
+            ));
+            let mut active = Box::pin(proxy.try_custom_async_request(
+                &ctx,
+                "tools/call",
+                json!({"name":"unrelated"}),
+            ));
+            pending(active.as_mut()).await;
+            receive_request(&cx, &mut peer, "tools/call", Some(3)).await;
+            gate.armed.store(true, Ordering::Release);
+            let wait_cx = if cancelled_caller {
+                let cancelled = Cx::for_testing();
+                cancelled.set_cancel_requested(true);
+                cancelled
+            } else {
+                cx.clone()
+            };
+            let mut waiting = Box::pin(listener.next_async(&wait_cx, &token));
+            pending(waiting.as_mut()).await;
+            if !cancelled_caller {
+                token.cancel();
+            }
+            std::future::poll_fn(|task_cx| {
+                assert!(waiting.as_mut().poll(task_cx).is_pending());
+                assert!(active.as_mut().poll(task_cx).is_pending());
+                if gate.parked.load(Ordering::Acquire) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            assert_eq!(gate.accepted.load(Ordering::Acquire), 1);
+            let queued_wake = Arc::new(QueuedWake::default());
+            let queue_waker = Waker::from(queued_wake.clone());
+            assert!(
+                waiting
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&queue_waker))
+                    .is_pending()
+            );
+            assert!(!queued_wake.0.load(Ordering::Acquire));
+            gate.fail_write.store(fail_cleanup, Ordering::Release);
+            gate.release();
+            let mut active_result = None;
+            std::future::poll_fn(|task_cx| {
+                if active_result.is_none()
+                    && let Poll::Ready(result) = active.as_mut().poll(task_cx)
+                {
+                    active_result = Some(result);
+                }
+                if queued_wake.0.load(Ordering::Acquire) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            // The cancelled outer driver has stopped its periodic timer. Its
+            // exact queue must wake it when cleanup settles, even though the
+            // core still owns the mutex and has received no terminal result.
+            let error = waiting.await.unwrap_err();
+            assert_eq!(token.is_cancel_requested(), !cancelled_caller);
+            assert!(
+                ctx.ensure_live().is_ok(),
+                "listener retirement cannot cancel the core caller"
+            );
+            if fail_cleanup {
+                assert_ne!(error.code, McpErrorCode::RequestCancelled);
+                let active_error = match active_result {
+                    Some(result) => result,
+                    None => active.await,
+                }
+                .unwrap_err();
+                assert_ne!(active_error.code, McpErrorCode::RequestCancelled);
+                assert!(
+                    OwnedMutexGuard::lock(backend.client.clone(), &cx)
+                        .await
+                        .unwrap()
+                        .is_closed()
+                );
+            } else {
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                assert!(
+                    active_result.is_none(),
+                    "listener cleanup cannot end the unrelated tool"
+                );
+                let control =
+                    receive_request(&cx, &mut peer, "notifications/cancelled", None).await;
+                assert_eq!(control.params.unwrap()["requestId"], 2);
+                peer.send(
+                    &cx,
+                    &JsonRpcMessage::Response(JsonRpcResponse::success(
+                        RequestId::Number(3),
+                        json!({"resultType":"complete","content":[]}),
+                    )),
+                )
+                .await
+                .unwrap();
+                active.await.unwrap().unwrap();
+            }
+            drop(listener);
+            let _ = backend.close(&cx).await;
+        }
+    });
 }
 
 #[test]
@@ -619,7 +969,7 @@ fn cancelled_proxy_wait_retains_partial_native_control_until_epilogue() {
         let listener = WebSocketCatalogListener {
             client: Arc::clone(&shared),
             stop: McpRequestCancellation::new(),
-            _owner: owner,
+            owner,
             context: McpContext::new(cx.clone(), 2),
         };
         let mut mux = MultiplexedProxyCatalogListener::new(vec![Box::new(listener)], filter);
