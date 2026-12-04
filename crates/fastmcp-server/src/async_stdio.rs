@@ -1506,21 +1506,6 @@ fn prepare_request(
                 .budget()
                 .deadline
                 .map(|deadline| Box::pin(Sleep::new(deadline)));
-            let mut dispatch = Box::pin(CallerContextFuture::new(
-                &request_cx,
-                Arc::clone(&server).dispatch_with_protocol_policy_owned(
-                    ProtocolPolicy::ModernOnly,
-                    &inbound,
-                    request,
-                    raw_params.map(Arc::<str>::from),
-                    Some(receipt),
-                    None,
-                    None,
-                    dispatch_cancellation.clone(),
-                    owner.subscription_terminal.clone(),
-                    notifications,
-                ),
-            ));
             let mut progress = ModernDispatchProgress {
                 admitted: owner
                     .reservation
@@ -1529,52 +1514,142 @@ fn prepare_request(
                     == ModernDispatchStart::Ready,
                 ..ModernDispatchProgress::default()
             };
-            let selected = poll_fn(|task| with_caller_context(&request_cx, || {
-                if !progress.admitted || owner.cancelled() || caller.checkpoint().is_err() {
-                    dispatch_cancellation.cancel();
-                    interrupted = true;
-                    return Poll::Ready(None);
-                }
-                if cancelled.as_mut().poll(task).is_ready() {
-                    dispatch_cancellation.cancel();
-                    interrupted = true;
-                    return Poll::Ready(None);
-                }
-                if deadline
-                    .as_mut()
-                    .is_some_and(|deadline| deadline.as_mut().poll(task).is_ready())
-                {
-                    dispatch_cancellation.cancel();
-                    interrupted = true;
-                    return Poll::Ready(response_id.clone().map(|id| {
-                        JsonRpcResponse::error(
-                            Some(id),
-                            JsonRpcError {
-                                code: McpErrorCode::RequestCancelled.into(),
-                                message: "Request timeout exceeded".to_owned(),
-                                data: None,
-                            },
-                        )
-                    }));
-                }
-                progress.started = true;
-                let response = dispatch.as_mut().poll(task);
-                progress.completed = response.is_ready();
-                response
-            }))
-            .await;
-            if interrupted {
-                finish_native_proxy_subscription_dispatch(
-                    &caller,
-                    &request_cx,
-                    owner.subscription_terminal.as_deref(),
-                    &progress,
-                    dispatch.as_mut(),
-                    selected,
-                )
-                .await
+            if !progress.admitted || owner.cancelled() || caller.checkpoint().is_err() {
+                dispatch_cancellation.cancel();
+                interrupted = true;
+                None
+            } else if request_cx
+                .budget()
+                .deadline
+                .is_some_and(|deadline| request_cx.now() >= deadline)
+            {
+                dispatch_cancellation.cancel();
+                interrupted = true;
+                response_id.clone().map(|id| {
+                    JsonRpcResponse::error(
+                        Some(id),
+                        JsonRpcError {
+                            code: McpErrorCode::RequestCancelled.into(),
+                            message: "Request timeout exceeded".to_owned(),
+                            data: None,
+                        },
+                    )
+                })
             } else {
-                selected
+                // `ChildRegion::cx()` is a region principal without a live task
+                // obligation record. Running dispatch in a task spawned inside
+                // `region` gives middleware and streaming subscriptions a live
+                // task context while preserving region budget, narrowed host
+                // capabilities, and structured close.
+                let dispatch_cx = with_caller_context(&request_cx, || {
+                    Cx::current().expect("request region context is installed")
+                });
+                let task_cancellation = dispatch_cancellation.clone();
+                let task_terminal = owner.subscription_terminal.clone();
+                let task_server = Arc::clone(&server);
+                let mut task = match dispatch_cx.spawn(move |child_cx| async move {
+                    let inbound = inbound.with_cx(child_cx.clone());
+                    CallerContextFuture::new(
+                        &child_cx,
+                        task_server.dispatch_with_protocol_policy_owned(
+                            ProtocolPolicy::ModernOnly,
+                            &inbound,
+                            request,
+                            raw_params.map(Arc::<str>::from),
+                            Some(receipt),
+                            None,
+                            None,
+                            task_cancellation,
+                            task_terminal,
+                            notifications,
+                        ),
+                    )
+                    .await
+                }) {
+                    Ok(task) => task,
+                    Err(_) => {
+                        region.close().await.map_err(|_| {
+                            server_run_error(
+                                "dispatch",
+                                "region_close",
+                                "Request region did not close",
+                            )
+                        })?;
+                        return Err(server_run_error(
+                            "dispatch",
+                            "request_spawn",
+                            "Modern request task could not be scheduled",
+                        ));
+                    }
+                };
+                progress.started = true;
+                let fallback_response_id = response_id.clone();
+                let mut dispatch = Box::pin(poll_fn(move |task_cx| {
+                    task.poll_join(task_cx).map(|joined| match joined {
+                        Ok(response) => response,
+                        Err(asupersync::runtime::JoinError::Panicked(_)) => {
+                            fallback_response_id.clone().map(|id| {
+                                JsonRpcResponse::error(
+                                    Some(id),
+                                    JsonRpcError {
+                                        code: McpErrorCode::InternalError.into(),
+                                        message: "Internal error".to_owned(),
+                                        data: None,
+                                    },
+                                )
+                            })
+                        }
+                        Err(_) => None,
+                    })
+                }));
+                let selected = poll_fn(|task| {
+                    with_caller_context(&request_cx, || {
+                        if owner.cancelled() || caller.checkpoint().is_err() {
+                            dispatch_cancellation.cancel();
+                            interrupted = true;
+                            return Poll::Ready(None);
+                        }
+                        if cancelled.as_mut().poll(task).is_ready() {
+                            dispatch_cancellation.cancel();
+                            interrupted = true;
+                            return Poll::Ready(None);
+                        }
+                        if deadline
+                            .as_mut()
+                            .is_some_and(|deadline| deadline.as_mut().poll(task).is_ready())
+                        {
+                            dispatch_cancellation.cancel();
+                            interrupted = true;
+                            return Poll::Ready(response_id.clone().map(|id| {
+                                JsonRpcResponse::error(
+                                    Some(id),
+                                    JsonRpcError {
+                                        code: McpErrorCode::RequestCancelled.into(),
+                                        message: "Request timeout exceeded".to_owned(),
+                                        data: None,
+                                    },
+                                )
+                            }));
+                        }
+                        let response = dispatch.as_mut().poll(task);
+                        progress.completed = response.is_ready();
+                        response
+                    })
+                })
+                .await;
+                if interrupted {
+                    finish_native_proxy_subscription_dispatch(
+                        &caller,
+                        &request_cx,
+                        owner.subscription_terminal.as_deref(),
+                        &progress,
+                        dispatch.as_mut(),
+                        selected,
+                    )
+                    .await
+                } else {
+                    selected
+                }
             }
         };
         if interrupted || owner.cancelled() || caller.checkpoint().is_err() {
@@ -5130,21 +5205,22 @@ mod tests {
             mut serving: Pin<&mut F>,
             ready: impl Fn() -> bool,
         ) {
-            asupersync::time::timeout(
-                cx.now(),
-                Duration::from_secs(3),
-                poll_fn(|task| {
-                    assert!(
-                        serving.as_mut().poll(task).is_pending(),
-                        "server stopped before the expected peer observation",
-                    );
-                    if ready() {
-                        Poll::Ready(())
-                    } else {
-                        Poll::Pending
+            asupersync::time::timeout(cx.now(), Duration::from_secs(3), async {
+                loop {
+                    let satisfied = poll_fn(|task| {
+                        assert!(
+                            serving.as_mut().poll(task).is_pending(),
+                            "server stopped before the expected peer observation",
+                        );
+                        Poll::Ready(ready())
+                    })
+                    .await;
+                    if satisfied {
+                        return;
                     }
-                }),
-            )
+                    asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+                }
+            })
             .await
             .expect("public native serve must make progress");
         }
