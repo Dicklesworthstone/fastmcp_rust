@@ -440,6 +440,14 @@ pub struct EnterpriseIdentitySnapshotKey {
     digest: Sha256Digest,
 }
 impl EnterpriseIdentitySnapshotKey {
+    pub(super) const fn new_for_branch(id: String, generation: u64, digest: Sha256Digest) -> Self {
+        Self {
+            id,
+            generation,
+            digest,
+        }
+    }
+
     #[must_use]
     pub fn id(&self) -> &str {
         &self.id
