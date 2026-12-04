@@ -8767,6 +8767,29 @@ impl FinalTaskRuntime {
         }
     }
 
+    /// Opens (or initializes) a crash-safe [`FileFinalTaskStore`] beneath
+    /// `dir_path` and binds a [`FinalTaskRuntime`] to it in one step.
+    ///
+    /// Returns both the runtime (ready for [`crate::ServerBuilder::final_tasks`])
+    /// and the underlying [`FileFinalTaskStore`] handle for direct inspection.
+    pub fn open_file_store(
+        dir_path: impl AsRef<std::path::Path>,
+        store_config: FileFinalTaskStoreConfig,
+        config: FinalTaskRuntimeConfig,
+        notification_emitter: FinalTaskNotificationEmitter,
+    ) -> McpResult<(Self, Arc<FileFinalTaskStore>)> {
+        let store = Arc::new(FileFinalTaskStore::open_with_config(
+            dir_path,
+            store_config,
+        )?);
+        let runtime = Self::new(
+            Arc::clone(&store) as Arc<dyn FinalTaskStore>,
+            config,
+            notification_emitter,
+        );
+        Ok((runtime, store))
+    }
+
     /// Returns the sealed store observation source captured at construction.
     /// Custom stores may publish no source; absence is never reported as empty,
     /// healthy storage. Calling this method or capturing its handle performs no

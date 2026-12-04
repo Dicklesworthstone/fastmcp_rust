@@ -2631,15 +2631,22 @@ mod tests {
         // 6. Regular file path (not a directory) MUST fail closed!
         assert!(FileFinalTaskStore::open(&state_path).is_err());
 
-        // 7. Restore original bytes, verify FinalTaskRuntime integration works on the reopened store.
+        // 7. Restore original bytes, verify FinalTaskRuntime::open_file_store + ServerBuilder wiring.
         std::fs::write(&state_path, &original_bytes).unwrap();
-        let runtime_store = Arc::new(FileFinalTaskStore::open(&dir).unwrap());
-        let runtime = FinalTaskRuntime::new(
-            runtime_store,
+        let (runtime, runtime_store) = FinalTaskRuntime::open_file_store(
+            &dir,
+            FileFinalTaskStoreConfig::default(),
             FinalTaskRuntimeConfig::new(60_000, Some(50)).unwrap(),
             Arc::new(|_| {}),
-        );
+        )
+        .unwrap();
+        assert_eq!(runtime_store.task_count(), 1);
         assert!(runtime.get_task(&id1).is_ok());
+        let _server = crate::ServerBuilder::new("file-store-server", "1.0.0")
+            .final_tasks(runtime)
+            .expect("ServerBuilder::final_tasks accepts file-backed FinalTaskRuntime")
+            .build();
+        drop(runtime_store);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
