@@ -66,8 +66,8 @@ pub use fastmcp_protocol::jose::saml::{
 use fastmcp_transport::GuardedHttpRequest;
 
 use super::identity::{
-    EnterpriseIdentityError, MAX_ENTERPRISE_IDENTITY_REVIEW_LIFETIME,
-    MAX_ENTERPRISE_SUBJECT_MAPPINGS,
+    EnterpriseIdentityError, EnterpriseIdentitySnapshotKey,
+    MAX_ENTERPRISE_IDENTITY_REVIEW_LIFETIME, MAX_ENTERPRISE_SUBJECT_MAPPINGS,
 };
 use super::policy::{
     EnterpriseProfile, ID_JAG_TOKEN_TYPE, RequestedEnterpriseScopeSet, TOKEN_EXCHANGE_GRANT,
@@ -1011,9 +1011,7 @@ struct SamlSubjectMappingRow {
 /// equal subject strings without a preexisting reviewed row fail closed.
 pub struct SamlSubjectMappingTable {
     profile: EnterpriseProfile,
-    snapshot_id: String,
-    snapshot_generation: u64,
-    snapshot_digest: Sha256Digest,
+    snapshot: EnterpriseIdentitySnapshotKey,
     idp_tenant: SamlTenantPolicy,
     resource_as_tenant: Option<String>,
     reviewed_at: SystemTime,
@@ -1178,12 +1176,15 @@ impl SamlSubjectMappingTable {
         }
         let snapshot_digest = sha256_bounded(&digest_input, MAX_SAML_MAPPING_SNAPSHOT_BYTES)
             .map_err(|_| EnterpriseIdentityError::CapacityExceeded)?;
-
-        Ok(Self {
-            profile: profile.clone(),
+        let snapshot = EnterpriseIdentitySnapshotKey::new_for_branch(
             snapshot_id,
             snapshot_generation,
             snapshot_digest,
+        );
+
+        Ok(Self {
+            profile: profile.clone(),
+            snapshot,
             idp_tenant,
             resource_as_tenant,
             reviewed_at,
@@ -1193,19 +1194,26 @@ impl SamlSubjectMappingTable {
         })
     }
 
+    /// Returns the branch-domain-separated snapshot identity key suitable for
+    /// binding protected credential providers and [`super::http::EnterpriseHttpPolicy`].
+    #[must_use]
+    pub const fn snapshot(&self) -> &EnterpriseIdentitySnapshotKey {
+        &self.snapshot
+    }
+
     #[must_use]
     pub fn snapshot_id(&self) -> &str {
-        &self.snapshot_id
+        self.snapshot.id()
     }
 
     #[must_use]
     pub const fn snapshot_generation(&self) -> u64 {
-        self.snapshot_generation
+        self.snapshot.generation()
     }
 
     #[must_use]
     pub const fn snapshot_digest(&self) -> Sha256Digest {
-        self.snapshot_digest
+        self.snapshot.digest()
     }
 
     #[must_use]
@@ -1242,7 +1250,7 @@ impl SamlSubjectMappingTable {
         if saml_identity.branch() != EnterpriseAuthBranch::Saml {
             return Err(EnterpriseIdentityError::TokenBindingMismatch);
         }
-        if self.snapshot_digest != expected_snapshot_digest {
+        if self.snapshot.digest() != expected_snapshot_digest {
             return Err(EnterpriseIdentityError::SnapshotMismatch);
         }
         if self.profile != *profile {
@@ -1290,7 +1298,7 @@ impl SamlSubjectMappingTable {
 
         let mut binding_input = Vec::with_capacity(256);
         push_len_prefixed(&mut binding_input, b"fastmcp-saml-subject-binding-v1");
-        binding_input.extend_from_slice(self.snapshot_digest.as_bytes());
+        binding_input.extend_from_slice(self.snapshot.digest().as_bytes());
         binding_input.extend_from_slice(saml_identity.assertion_digest().as_bytes());
         binding_input.extend_from_slice(id_jag.compact_digest().as_bytes());
         push_len_prefixed(&mut binding_input, row.local_subject.as_bytes());
@@ -1299,9 +1307,7 @@ impl SamlSubjectMappingTable {
 
         Ok(SamlSubjectBinding {
             local_subject: row.local_subject.clone(),
-            snapshot_id: self.snapshot_id.clone(),
-            snapshot_generation: self.snapshot_generation,
-            snapshot_digest: self.snapshot_digest,
+            snapshot: self.snapshot.clone(),
             saml_digest: saml_identity.assertion_digest(),
             id_jag_digest: id_jag.compact_digest(),
             binding_digest,
@@ -1315,7 +1321,7 @@ impl fmt::Debug for SamlSubjectMappingTable {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SamlSubjectMappingTable")
-            .field("snapshot_generation", &self.snapshot_generation)
+            .field("snapshot_generation", &self.snapshot.generation())
             .field("record_count", &self.records.len())
             .finish_non_exhaustive()
     }
@@ -1326,9 +1332,7 @@ impl fmt::Debug for SamlSubjectMappingTable {
 #[derive(Clone)]
 pub struct SamlSubjectBinding {
     local_subject: String,
-    snapshot_id: String,
-    snapshot_generation: u64,
-    snapshot_digest: Sha256Digest,
+    snapshot: EnterpriseIdentitySnapshotKey,
     saml_digest: Sha256Digest,
     id_jag_digest: Sha256Digest,
     binding_digest: Sha256Digest,
@@ -1343,18 +1347,23 @@ impl SamlSubjectBinding {
     }
 
     #[must_use]
+    pub const fn snapshot(&self) -> &EnterpriseIdentitySnapshotKey {
+        &self.snapshot
+    }
+
+    #[must_use]
     pub fn snapshot_id(&self) -> &str {
-        &self.snapshot_id
+        self.snapshot.id()
     }
 
     #[must_use]
     pub const fn snapshot_generation(&self) -> u64 {
-        self.snapshot_generation
+        self.snapshot.generation()
     }
 
     #[must_use]
     pub const fn snapshot_digest(&self) -> Sha256Digest {
-        self.snapshot_digest
+        self.snapshot.digest()
     }
 
     #[must_use]
@@ -1395,7 +1404,7 @@ impl fmt::Debug for SamlSubjectBinding {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SamlSubjectBinding")
-            .field("snapshot_generation", &self.snapshot_generation)
+            .field("snapshot_generation", &self.snapshot.generation())
             .finish_non_exhaustive()
     }
 }
@@ -1463,8 +1472,50 @@ impl SamlBoundAccessToken {
         &self.profile
     }
 
+    /// Consumes this Stage-2 SAML grant and binds it to an explicit
+    /// [`super::http::EnterpriseHttpPolicy`] for use with
+    /// `ClientBuilder::http_bearer_credential`.
+    ///
+    /// Enforces exact policy profile match, exact SAML snapshot identity key
+    /// match (refusing any OIDC policy with
+    /// [`super::http::EnterpriseHttpPolicyError::IdentitySnapshotMismatch`]),
+    /// metadata freshness clamping, policy-owner revocation propagation, and
+    /// the `io.modelcontextprotocol/enterprise-managed-authorization` outgoing
+    /// request declaration.
+    pub fn into_http_credential(
+        self,
+        policy: &super::http::EnterpriseHttpPolicy,
+        now_monotonic: Instant,
+        received_at_wall: SystemTime,
+    ) -> Result<BoundBearerCredential, super::http::EnterpriseHttpPolicyError> {
+        use super::http::EnterpriseHttpPolicyError;
+
+        policy.admit(&self.profile, self.subject_binding.snapshot())?;
+        let credential = self
+            .into_bound_bearer_credential(now_monotonic, received_at_wall)
+            .map_err(|_| EnterpriseHttpPolicyError::CredentialUnavailable)?;
+        let mut credential = credential
+            .for_owner(policy.cancellation())
+            .ok_or(EnterpriseHttpPolicyError::CredentialUnavailable)?;
+        let deadline = credential
+            .expires_at
+            .ok_or(EnterpriseHttpPolicyError::CredentialUnavailable)?
+            .min(policy.metadata_valid_until());
+        if now_monotonic >= deadline || Instant::now() >= deadline {
+            return Err(EnterpriseHttpPolicyError::CredentialUnavailable);
+        }
+        credential.expires_at = Some(deadline);
+        credential.enterprise_request_binding = true;
+        if credential.is_revoked() {
+            return Err(EnterpriseHttpPolicyError::CredentialUnavailable);
+        }
+        Ok(credential)
+    }
+
     /// Consumes this Stage-2 grant and binds it strictly to its exact HTTPS MCP
     /// resource URL with a monotonic deadline no later than the admitted expiry.
+    /// Use [`Self::into_http_credential`] to also bind [`super::http::EnterpriseHttpPolicy`]
+    /// revocation, metadata freshness, and the outgoing MCP enterprise declaration.
     pub fn into_bound_bearer_credential(
         self,
         now_monotonic: Instant,
@@ -2836,14 +2887,21 @@ mod tests {
                 "unmapped subject must refuse before any Resource-AS HTTP POST"
             );
 
-            // 4. Positive + wrong-role negative for exchange_saml_id_jag_for_access_token_with_provider!
+            // 4. Positive + wrong-role negative for exchange_saml_id_jag_for_access_token_with_provider
+            //    registered directly on saml_mappings.snapshot() (zero OIDC dependency!),
+            //    plus EnterpriseHttpPolicy binding, revocation propagation, and cross-branch refusal!
             let oidc_mappings = subject_mappings(&prof);
+            assert_ne!(
+                saml_mappings.snapshot(),
+                oidc_mappings.snapshot(),
+                "SAML and OIDC snapshot keys must be domain-separated"
+            );
             let cred_fixture = CredentialStoreFixture::new(&cx).await;
             let (idp_provider, _) = protected_exchange_provider(
                 &cx,
                 &cred_fixture,
                 &prof,
-                oidc_mappings.snapshot(),
+                saml_mappings.snapshot(),
                 EnterpriseCredentialRole::Idp,
                 "protected-idp-2stage",
             )
@@ -2852,12 +2910,32 @@ mod tests {
                 &cx,
                 &cred_fixture,
                 &prof,
-                oidc_mappings.snapshot(),
+                saml_mappings.snapshot(),
                 EnterpriseCredentialRole::ResourceAuthorizationServer,
                 "protected-ras-2stage",
             )
             .await;
             let prov_poster = ScriptedExchangePoster::new(vec![
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    id_jag_body.clone(),
+                )),
+                Ok(ok_exchange_response(
+                    "as.example",
+                    "test-root-rev-1",
+                    access_token_body.clone(),
+                )),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    id_jag_body.clone(),
+                )),
+                Ok(ok_exchange_response(
+                    "as.example",
+                    "test-root-rev-1",
+                    access_token_body.clone(),
+                )),
                 Ok(ok_exchange_response(
                     "idp.example",
                     "test-root-rev-1",
@@ -2880,7 +2958,7 @@ mod tests {
                     &cx,
                     grant_prov,
                     &idp_provider,
-                    oidc_mappings.snapshot(),
+                    saml_mappings.snapshot(),
                     &id_jag_keys,
                     TenantExpectation::SingleTenant,
                     ResourceTenantExpectation::SingleTenant,
@@ -2902,7 +2980,7 @@ mod tests {
                     &saml_mappings,
                     snap_digest,
                     &resource_as_provider,
-                    oidc_mappings.snapshot(),
+                    saml_mappings.snapshot(),
                     stage2_now,
                 )
                 .await
@@ -2914,6 +2992,91 @@ mod tests {
                 panic!("expected Stage 2 provider success");
             };
             assert_eq!(prov_poster.take_recorded().len(), 2);
+
+            // Bind SAML token into EnterpriseHttpPolicy and prove revocation + enterprise declaration!
+            let policy_meta_exp = Instant::now() + Duration::from_secs(600);
+            let saml_http_policy = super::super::http::EnterpriseHttpPolicy::new(
+                prof.clone(),
+                saml_mappings.snapshot().clone(),
+                policy_meta_exp,
+                policy_meta_exp,
+            )
+            .expect("SAML EnterpriseHttpPolicy admission succeeds");
+            let saml_http_cred = prov_token
+                .into_http_credential(
+                    &saml_http_policy,
+                    Instant::now(),
+                    stage2_now + Duration::from_secs(1),
+                )
+                .expect("SamlBoundAccessToken must bind to matching SAML EnterpriseHttpPolicy");
+            assert!(saml_http_cred.requires_enterprise_declaration());
+            assert!(!saml_http_cred.is_revoked());
+            saml_http_policy.revoke();
+            assert!(
+                saml_http_cred.is_revoked(),
+                "revoking EnterpriseHttpPolicy must immediately revoke SAML HTTP credential"
+            );
+
+            // Planted negative: OIDC EnterpriseHttpPolicy MUST refuse SamlBoundAccessToken!
+            let oidc_http_policy = super::super::http::EnterpriseHttpPolicy::new(
+                prof.clone(),
+                oidc_mappings.snapshot().clone(),
+                policy_meta_exp,
+                policy_meta_exp,
+            )
+            .unwrap();
+            let xml_cross = sign_saml_assertion_xml("_saml_2stage_cross_pol", "alice-corp");
+            let grant_cross = policy
+                .admit_assertion_grant(&prof, &xml_cross, Some("_authn_req_1"), &replay, now())
+                .unwrap();
+            let (s1_cross, _) = prov_driver
+                .exchange_saml_grant_for_id_jag_with_provider(
+                    &cx,
+                    grant_cross,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    now(),
+                )
+                .await
+                .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: cross_jag, ..
+            } = s1_cross
+            else {
+                panic!("expected Stage 1 success");
+            };
+            let (s2_cross, _) = prov_driver
+                .exchange_saml_id_jag_for_access_token_with_provider(
+                    &cx,
+                    cross_jag,
+                    &saml_mappings,
+                    snap_digest,
+                    &resource_as_provider,
+                    saml_mappings.snapshot(),
+                    stage2_now,
+                )
+                .await
+                .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: cross_token, ..
+            } = s2_cross
+            else {
+                panic!("expected Stage 2 success");
+            };
+            assert_eq!(
+                cross_token
+                    .into_http_credential(
+                        &oidc_http_policy,
+                        Instant::now(),
+                        stage2_now + Duration::from_secs(1),
+                    )
+                    .unwrap_err(),
+                super::super::http::EnterpriseHttpPolicyError::IdentitySnapshotMismatch
+            );
 
             // Pass-2 regression checks:
             // (a) Changing review_expires_at must change SamlSubjectMappingTable::snapshot_digest.
@@ -2940,9 +3103,48 @@ mod tests {
                 "snapshot_digest must bind review_expires_at"
             );
             // (b) Advancing caller now_monotonic past expires_at_monotonic fails closed.
+            let xml_exp = sign_saml_assertion_xml("_saml_2stage_exp_mono", "alice-corp");
+            let grant_exp = policy
+                .admit_assertion_grant(&prof, &xml_exp, Some("_authn_req_1"), &replay, now())
+                .unwrap();
+            let (s1_exp, _) = prov_driver
+                .exchange_saml_grant_for_id_jag_with_provider(
+                    &cx,
+                    grant_exp,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    now(),
+                )
+                .await
+                .unwrap();
+            let EnterpriseResponseOutcome::Success { value: exp_jag, .. } = s1_exp else {
+                panic!("expected Stage 1 success");
+            };
+            let (s2_exp, _) = prov_driver
+                .exchange_saml_id_jag_for_access_token_with_provider(
+                    &cx,
+                    exp_jag,
+                    &saml_mappings,
+                    snap_digest,
+                    &resource_as_provider,
+                    saml_mappings.snapshot(),
+                    stage2_now,
+                )
+                .await
+                .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: exp_token, ..
+            } = s2_exp
+            else {
+                panic!("expected Stage 2 success");
+            };
             let expired_mono = Instant::now() + Duration::from_secs(10_000);
             assert_eq!(
-                prov_token
+                exp_token
                     .into_bound_bearer_credential(expired_mono, stage2_now + Duration::from_secs(1))
                     .unwrap_err(),
                 EnterpriseExchangeError::CredentialBindingFailed
@@ -2984,7 +3186,7 @@ mod tests {
                     &saml_mappings,
                     snap_digest,
                     &idp_provider,
-                    oidc_mappings.snapshot(),
+                    saml_mappings.snapshot(),
                     stage2_now,
                 )
                 .await
