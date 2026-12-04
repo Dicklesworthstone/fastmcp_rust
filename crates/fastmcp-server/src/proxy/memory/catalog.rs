@@ -50,12 +50,7 @@ impl PreparedProxyMemoryCatalogListener {
             .additional_metadata
             .remove(FINAL_LOG_LEVEL_META_KEY);
         let connection = Arc::clone(&self.backend.client);
-        let client = await_proxy_request_or_cancellation(ctx, async {
-            OwnedMutexGuard::lock(Arc::clone(&connection), ctx.cx())
-                .await
-                .map_err(memory_lock_error)
-        })
-        .await?;
+        let client = self.backend.lock_open_client(ctx).await?;
         ctx.ensure_live()?;
         let mut turn = MemoryTurn {
             client,
@@ -66,6 +61,7 @@ impl PreparedProxyMemoryCatalogListener {
         let opening = drive_native_request(
             ctx,
             &cancellation,
+            &self.backend.stop,
             turn.client.subscribe_with_metadata(
                 ctx.cx(),
                 &cancellation,
@@ -91,15 +87,20 @@ impl PreparedProxyMemoryCatalogListener {
                 });
             }
         };
-        if let Err(error) = ctx.ensure_live() {
+        if let Err(error) = ctx
+            .ensure_live()
+            .map_err(McpError::from)
+            .and_then(|()| self.backend.ensure_open())
+        {
             drop(execution);
             turn.retired = turn.client.flush_deferred_controls(ctx.cx()).await.is_ok();
-            return Err(error.into());
+            return Err(error);
         }
         turn.retired = true;
         drop(turn);
         Ok(Box::new(MemoryCatalogListener {
             client: connection,
+            stop: self.backend.stop.clone(),
             execution: Some(execution),
             context: ctx.clone(),
             finished: false,
@@ -110,6 +111,7 @@ impl PreparedProxyMemoryCatalogListener {
 
 struct MemoryCatalogListener {
     client: Arc<Mutex<MemoryClient>>,
+    stop: McpRequestCancellation,
     execution: Option<MemorySubscriptionExecution>,
     context: McpContext,
     finished: bool,
@@ -173,6 +175,7 @@ impl ProxyCatalogListener for MemoryCatalogListener {
             let outcome = drive_native_request_with_priority(
                 &context,
                 &wire_cancellation,
+                &self.stop,
                 async {
                     loop {
                         let event = next_native_subscription_event(

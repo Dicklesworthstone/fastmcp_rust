@@ -63,6 +63,7 @@ where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
     client: Arc<Mutex<WebSocketClient<IO>>>,
+    stop: McpRequestCancellation,
     peer: WebSocketPeer,
     client_implementation: Implementation,
     client_capabilities: ClientCapabilities,
@@ -101,6 +102,7 @@ where
     fn clone(&self) -> Self {
         Self {
             client: Arc::clone(&self.client),
+            stop: self.stop.clone(),
             peer: self.peer.clone(),
             client_implementation: self.client_implementation.clone(),
             client_capabilities: self.client_capabilities.clone(),
@@ -167,6 +169,7 @@ where
         let instructions = session.instructions().map(str::to_owned);
         Ok(Self {
             client: Arc::new(Mutex::new(client)),
+            stop: McpRequestCancellation::new(),
             peer,
             client_implementation,
             client_capabilities,
@@ -233,16 +236,44 @@ where
         Ok(())
     }
 
-    /// Closes the shared upstream connection on the caller's runtime.
+    /// Stops admission on every clone and closes the shared upstream connection.
     ///
     /// Keep a clone before installing this backend when explicit connection
-    /// shutdown is needed. All clones observe the native client's terminal
-    /// state, and repeated closes retain any native cleanup failure.
+    /// shutdown is needed. Active requests and listeners are signalled before
+    /// waiting for their receive custody; their native cancellation cleanup
+    /// remains owned until completion. Keep driving those futures while close
+    /// waits. Cancelling or dropping this wait does not reopen admission; a
+    /// later close finishes teardown and retains any native cleanup failure.
     pub async fn close(&self, cx: &Cx) -> McpResult<()> {
+        self.stop.cancel();
         let mut client = OwnedMutexGuard::lock(Arc::clone(&self.client), cx)
             .await
             .map_err(websocket_lock_error)?;
         client.close(cx).await
+    }
+
+    fn ensure_open(&self) -> McpResult<()> {
+        if self.stop.is_cancel_requested() {
+            return Err(McpError::invalid_request(
+                "Proxy WebSocket upstream connection is closing or closed",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn lock_open_client(
+        &self,
+        ctx: &McpContext,
+    ) -> McpResult<OwnedMutexGuard<WebSocketClient<IO>>> {
+        self.ensure_open()?;
+        let client = await_native_admission(ctx, &self.stop, async {
+            OwnedMutexGuard::lock(Arc::clone(&self.client), ctx.cx())
+                .await
+                .map_err(websocket_lock_error)
+        })
+        .await?;
+        self.ensure_open()?;
+        Ok(client)
     }
 }
 
@@ -297,12 +328,7 @@ where
     fn poll(self: Box<Self>, ctx: &McpContext) -> BoxFuture<'_, McpResult<()>> {
         Box::pin(async move {
             ctx.ensure_live()?;
-            let mut client = await_proxy_request_or_cancellation(ctx, async {
-                OwnedMutexGuard::lock(Arc::clone(&self.backend.client), ctx.cx())
-                    .await
-                    .map_err(websocket_lock_error)
-            })
-            .await?;
+            let mut client = self.backend.lock_open_client(ctx).await?;
             ctx.ensure_live()?;
             self.backend.retain_legacy_resource_updates(&mut client)?;
             let pending = !self
@@ -318,10 +344,14 @@ where
             }
             // The native turn retains partial ingress and owns any bounded
             // reverse-response cleanup before releasing the connection lock.
-            let request_cancellation = ctx.request_cancellation();
-            let notification = client
-                .poll_legacy_notification(ctx.cx(), Some(&request_cancellation))
-                .await?;
+            let cancellation = McpRequestCancellation::new();
+            let notification = drive_native_request(
+                ctx,
+                &cancellation,
+                &self.backend.stop,
+                client.poll_legacy_notification(ctx.cx(), Some(&cancellation)),
+            )
+            .await?;
             self.backend.retain_legacy_resource_notifications(notification)?;
             ctx.ensure_live()?;
             Ok(())
@@ -368,17 +398,12 @@ where
             ctx.ensure_live()?;
             let metadata = self.backend.request_metadata(ctx)?;
             let backend_client = Arc::clone(&self.backend.client);
-            let mut client = await_proxy_request_or_cancellation(ctx, async {
-                OwnedMutexGuard::lock(Arc::clone(&backend_client), ctx.cx())
-                    .await
-                    .map_err(websocket_lock_error)
-            })
-            .await?;
+            let mut client = self.backend.lock_open_client(ctx).await?;
             ctx.ensure_live()?;
             // A dropped send retains the native client's uncertainty guard;
             // after commitment the returned owner marks this exact listen for
             // retirement if cancellation wins before its acknowledgement.
-            let owner = await_proxy_request_or_cancellation(ctx, async {
+            let owner = await_native_admission(ctx, &self.backend.stop, async {
                 client
                     .open_owned_subscriptions_listener(ctx.cx(), self.notifications, metadata)
                     .await
@@ -386,9 +411,12 @@ where
             .await?;
             drop(client);
             ctx.ensure_live()?;
+            self.backend.ensure_open()?;
             Ok(Box::new(WebSocketCatalogListener {
                 client: backend_client,
+                stop: self.backend.stop.clone(),
                 _owner: owner,
+                context: ctx.clone(),
             }) as Box<dyn ProxyCatalogListener>)
         })
     }
@@ -399,7 +427,9 @@ where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
     client: Arc<Mutex<WebSocketClient<IO>>>,
+    stop: McpRequestCancellation,
     _owner: WebSocketCatalogSubscriptionOwner,
+    context: McpContext,
 }
 
 impl<IO> ProxyCatalogListener for WebSocketCatalogListener<IO>
@@ -416,39 +446,53 @@ where
         request_cancellation: &'a McpRequestCancellation,
     ) -> BoxFuture<'a, McpResult<ProxyCatalogListenerEvent>> {
         Box::pin(async move {
-            loop {
-                let mut client = await_proxy_operation_or_cancellation(
-                    cx,
-                    request_cancellation,
-                    Box::pin(async {
-                        OwnedMutexGuard::lock(Arc::clone(&self.client), cx)
-                            .await
-                            .map_err(websocket_lock_error)
-                    }),
-                )
-                .await?;
-                // Only the native receive is time-sliced. A selected timeout
-                // or cancellation retains its bounded control-write cleanup;
-                // dropping that write just to yield the mutex is not safe.
-                let event = client
-                    .poll_subscription_event(cx, request_cancellation)
-                    .await?;
-                drop(client);
-                if let Some(event) = event {
-                    return Ok(match event {
-                        StdioSubscriptionEvent::Acknowledged(filter) => {
-                            ProxyCatalogListenerEvent::Acknowledged(filter)
+            let context = self.context.clone().with_request_cx(cx.clone());
+            let wire_cancellation = McpRequestCancellation::new();
+            drive_native_listener(
+                &context,
+                &wire_cancellation,
+                request_cancellation,
+                &self.stop,
+                async {
+                    loop {
+                        let mut client = await_proxy_operation_or_cancellation(
+                            cx,
+                            &wire_cancellation,
+                            Box::pin(async {
+                                OwnedMutexGuard::lock(Arc::clone(&self.client), cx)
+                                    .await
+                                    .map_err(websocket_lock_error)
+                            }),
+                        )
+                        .await?;
+                        // Only the native receive is time-sliced. A selected timeout
+                        // or cancellation retains its bounded control-write cleanup;
+                        // dropping that write just to yield the mutex is not safe.
+                        let event = client
+                            .poll_subscription_event(cx, &wire_cancellation)
+                            .await?;
+                        drop(client);
+                        if let Some(event) = event {
+                            return Ok(match event {
+                                StdioSubscriptionEvent::Acknowledged(filter) => {
+                                    ProxyCatalogListenerEvent::Acknowledged(filter)
+                                }
+                                StdioSubscriptionEvent::Notification(notification) => {
+                                    ProxyCatalogListenerEvent::Notification(notification)
+                                }
+                                StdioSubscriptionEvent::Terminal => {
+                                    ProxyCatalogListenerEvent::Terminal
+                                }
+                            });
                         }
-                        StdioSubscriptionEvent::Notification(notification) => {
-                            ProxyCatalogListenerEvent::Notification(notification)
-                        }
-                        StdioSubscriptionEvent::Terminal => ProxyCatalogListenerEvent::Terminal,
-                    });
-                }
-                // Let queued ordinary requests acquire the sole receive owner
-                // before the listener begins another bounded ingress turn.
-                asupersync::runtime::yield_now().await;
-            }
+                        // Let queued ordinary requests acquire the sole receive owner
+                        // before the listener begins another bounded ingress turn.
+                        asupersync::runtime::yield_now().await;
+                    }
+                },
+                |result| matches!(result, Ok(ProxyCatalogListenerEvent::Terminal)),
+            )
+            .await
         })
     }
 }
@@ -489,12 +533,7 @@ where
             // acquisition immediately. Once acquired, the native client owns
             // bounded retirement and cancellation-frame cleanup through the
             // end of its request future.
-            let mut client = await_proxy_request_or_cancellation(ctx, async {
-                OwnedMutexGuard::lock(Arc::clone(&self.backend.client), ctx.cx())
-                    .await
-                    .map_err(websocket_lock_error)
-            })
-            .await?;
+            let mut client = self.backend.lock_open_client(ctx).await?;
             ctx.checkpoint()?;
 
             // Notifications retained before this request belong to an earlier
@@ -517,6 +556,7 @@ where
                 let response = drive_native_request(
                     ctx,
                     &cancellation,
+                    &self.backend.stop,
                     client.request_with_raw_result_and_progress_and_logs(
                         ctx.cx(),
                         "logging/setLevel",
@@ -545,6 +585,7 @@ where
             let outcome = drive_native_request_with_priority(
                 ctx,
                 &cancellation,
+                &self.backend.stop,
                 client.request_with_raw_result_and_progress_and_logs(
                     ctx.cx(),
                     request.method(),
@@ -608,6 +649,7 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     fn request_metadata(&self, ctx: &McpContext) -> McpResult<FinalRequestMeta> {
+        self.ensure_open()?;
         let mut capabilities =
             inbound_client_capabilities(ctx).unwrap_or_else(|| self.client_capabilities.clone());
         capabilities.extensions = None;
@@ -636,6 +678,7 @@ where
         request: CoreRequest,
         allow_tasks: bool,
     ) -> McpResult<(CoreRequest, Option<serde_json::Value>)> {
+        self.ensure_open()?;
         if request.era() != self.peer.era() {
             return Err(McpError::invalid_request(
                 "Proxy WebSocket request contradicts the selected protocol era",
@@ -733,6 +776,7 @@ where
     fn prepare_native_websocket_request(
         &mut self,
     ) -> McpResult<Option<PreparedProxyWebSocketRequest>> {
+        self.ensure_open()?;
         Ok(Some(PreparedProxyWebSocketRequest {
             execution: Box::new(WebSocketCoreRequest {
                 backend: self.clone(),
@@ -745,6 +789,7 @@ where
     fn prepare_native_websocket_legacy_poll(
         &mut self,
     ) -> McpResult<Option<PreparedProxyWebSocketLegacyPoll>> {
+        self.ensure_open()?;
         if self.peer.era() != ProtocolEra::Legacy2024 {
             return Err(McpError::invalid_request(
                 "Proxy idle legacy receive requires an MCP 2024-11-05 WebSocket upstream",
@@ -761,6 +806,7 @@ where
     fn prepare_native_websocket_tasks_core_request(
         &mut self,
     ) -> McpResult<Option<PreparedProxyWebSocketRequest>> {
+        self.ensure_open()?;
         super::discovery_admits_final_tasks_relay(self.modern_discovery()?)?;
         Ok(Some(PreparedProxyWebSocketRequest {
             execution: Box::new(WebSocketCoreRequest {
@@ -782,6 +828,7 @@ where
         &mut self,
         operation: super::ProxyFinalTaskOperation,
     ) -> McpResult<Option<super::ProxyFinalTaskRequest>> {
+        self.ensure_open()?;
         super::discovery_admits_final_tasks_relay(self.modern_discovery()?)?;
         Ok(Some(super::ProxyFinalTaskRequest {
             kind: super::ProxyFinalTaskRequestKind::WebSocket(
@@ -795,6 +842,7 @@ where
         &mut self,
         notifications: SubscriptionFilter,
     ) -> McpResult<Option<super::ProxyFinalTaskListenerRequest>> {
+        self.ensure_open()?;
         super::discovery_admits_final_tasks_relay(self.modern_discovery()?)?;
         Ok(Some(super::ProxyFinalTaskListenerRequest {
             kind: super::ProxyFinalTaskListenerRequestKind::WebSocket(
@@ -811,6 +859,7 @@ where
         &mut self,
         notifications: SubscriptionFilter,
     ) -> McpResult<Option<PreparedProxyWebSocketCatalogListener>> {
+        self.ensure_open()?;
         self.modern_discovery()?;
         Ok(Some(PreparedProxyWebSocketCatalogListener {
             opening: Box::new(WebSocketCatalogRequest {
@@ -954,31 +1003,68 @@ fn websocket_lock_error(error: LockError) -> McpError {
     }
 }
 
+/// Only mutex acquisition and native guarded listen sends may be dropped at
+/// this boundary. An interrupted send records writer uncertainty before the
+/// guard releases custody; close then retires that writer without flushing it.
+async fn await_native_admission<T>(
+    ctx: &McpContext,
+    connection_stop: &McpRequestCancellation,
+    operation: impl Future<Output = McpResult<T>>,
+) -> McpResult<T> {
+    await_proxy_request_or_cancellation(ctx, async {
+        let mut operation = std::pin::pin!(operation);
+        let mut stopped = std::pin::pin!(connection_stop.cancelled());
+        std::future::poll_fn(|task_cx| {
+            if stopped.as_mut().poll(task_cx).is_ready() {
+                return Poll::Ready(Err(McpError::request_cancelled()));
+            }
+            let result = operation.as_mut().poll(task_cx);
+            if matches!(&result, Poll::Ready(Ok(_))) && connection_stop.is_cancel_requested() {
+                return Poll::Ready(Err(McpError::request_cancelled()));
+            }
+            result
+        })
+        .await
+    })
+    .await
+}
+
 /// Converts request-local deadlines into native cancellation without revoking
 /// the future that owns cleanup. The private wire token deliberately does not
 /// change the context's cause: a deadline must remain a deadline downstream.
 async fn drive_native_request<T>(
     ctx: &McpContext,
     wire_cancellation: &McpRequestCancellation,
-    operation: impl Future<Output = McpResult<T>>,
-) -> McpResult<T> {
-    drive_native_request_with_priority(ctx, wire_cancellation, operation, |_| false, None).await
-}
-
-/// Observes a detached listener owner without replacing the opening request's
-/// cancellation domain, which remains part of its managed context authority.
-#[cfg(feature = "tasks")]
-async fn drive_native_listener<T>(
-    ctx: &McpContext,
-    wire_cancellation: &McpRequestCancellation,
-    listener_cancellation: &McpRequestCancellation,
+    connection_stop: &McpRequestCancellation,
     operation: impl Future<Output = McpResult<T>>,
 ) -> McpResult<T> {
     drive_native_request_with_priority(
         ctx,
         wire_cancellation,
+        connection_stop,
         operation,
         |_| false,
+        None,
+    )
+    .await
+}
+
+/// Observes a detached listener owner without replacing the opening request's
+/// cancellation domain, which remains part of its managed context authority.
+async fn drive_native_listener<T>(
+    ctx: &McpContext,
+    wire_cancellation: &McpRequestCancellation,
+    listener_cancellation: &McpRequestCancellation,
+    connection_stop: &McpRequestCancellation,
+    operation: impl Future<Output = McpResult<T>>,
+    keep_selected_terminal: impl Fn(&McpResult<T>) -> bool,
+) -> McpResult<T> {
+    drive_native_request_with_priority(
+        ctx,
+        wire_cancellation,
+        connection_stop,
+        operation,
+        keep_selected_terminal,
         Some(listener_cancellation),
     )
     .await
@@ -987,6 +1073,7 @@ async fn drive_native_listener<T>(
 async fn drive_native_request_with_priority<T>(
     ctx: &McpContext,
     wire_cancellation: &McpRequestCancellation,
+    connection_stop: &McpRequestCancellation,
     operation: impl Future<Output = McpResult<T>>,
     keep_committed_result: impl Fn(&McpResult<T>) -> bool,
     additional_cancellation: Option<&McpRequestCancellation>,
@@ -994,6 +1081,7 @@ async fn drive_native_request_with_priority<T>(
     let mut operation = std::pin::pin!(operation);
     let request_cancellation = ctx.request_cancellation();
     let mut cancelled = std::pin::pin!(request_cancellation.cancelled());
+    let mut stopped = std::pin::pin!(connection_stop.cancelled());
     let mut additional_cancelled =
         additional_cancellation.map(|signal| Box::pin(signal.cancelled()));
     let mut timer = ProxyPollTimer::new(ctx.cx());
@@ -1002,6 +1090,7 @@ async fn drive_native_request_with_priority<T>(
         if cancellation_error.is_none()
             && (ctx.ensure_live().is_err()
                 || cancelled.as_mut().poll(task_cx).is_ready()
+                || stopped.as_mut().poll(task_cx).is_ready()
                 || additional_cancelled
                     .as_mut()
                     .is_some_and(|signal| signal.as_mut().poll(task_cx).is_ready()))
@@ -1020,6 +1109,7 @@ async fn drive_native_request_with_priority<T>(
             if cancellation_error.is_none()
                 && (ctx.ensure_live().is_err()
                     || cancelled.as_mut().poll(task_cx).is_ready()
+                    || stopped.as_mut().poll(task_cx).is_ready()
                     || additional_cancelled
                         .as_mut()
                         .is_some_and(|signal| signal.as_mut().poll(task_cx).is_ready()))
@@ -1043,6 +1133,7 @@ async fn drive_native_request_with_priority<T>(
         }
         if ctx.ensure_live().is_err()
             || cancelled.as_mut().poll(task_cx).is_ready()
+            || stopped.as_mut().poll(task_cx).is_ready()
             || additional_cancelled
                 .as_mut()
                 .is_some_and(|signal| signal.as_mut().poll(task_cx).is_ready())

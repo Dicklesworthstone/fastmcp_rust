@@ -65,6 +65,7 @@ use crate::handler::BoxFuture;
 #[derive(Clone)]
 pub struct ProxyMemoryClient {
     client: Arc<Mutex<MemoryClient>>,
+    stop: McpRequestCancellation,
     discovery: Arc<ServerDiscoverResult>,
     client_implementation: Implementation,
     client_capabilities: ClientCapabilities,
@@ -109,6 +110,7 @@ impl ProxyMemoryClient {
         let tasks_active = client.tasks_active();
         Ok(Self {
             client: Arc::new(Mutex::new(client)),
+            stop: McpRequestCancellation::new(),
             discovery,
             client_implementation,
             client_capabilities,
@@ -118,15 +120,54 @@ impl ProxyMemoryClient {
         })
     }
 
-    /// Closes both transport directions after any current receive turn retires.
+    /// Stops admission on every clone, then closes both transport directions.
+    ///
+    /// An active request or listener is signalled immediately and retains its
+    /// native cancellation cleanup before releasing receive custody. Cancelling
+    /// or dropping this close wait does not reopen admission; a later close can
+    /// finish teardown. The caller must keep driving any active request futures
+    /// until their cleanup finishes.
     pub async fn close(&self, cx: &Cx) -> McpResult<()> {
+        self.stop.cancel();
         let mut client = OwnedMutexGuard::lock(Arc::clone(&self.client), cx)
             .await
             .map_err(memory_lock_error)?;
         client.close(cx)
     }
 
+    fn ensure_open(&self) -> McpResult<()> {
+        if self.stop.is_cancel_requested() {
+            return Err(McpError::invalid_request(
+                "Proxy memory upstream connection is closing or closed",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn lock_open_client(&self, ctx: &McpContext) -> McpResult<OwnedMutexGuard<MemoryClient>> {
+        self.ensure_open()?;
+        let client = await_proxy_request_or_cancellation(ctx, async {
+            let mut acquiring =
+                std::pin::pin!(OwnedMutexGuard::lock(Arc::clone(&self.client), ctx.cx(),));
+            let mut stopped = std::pin::pin!(self.stop.cancelled());
+            std::future::poll_fn(|task_cx| {
+                if stopped.as_mut().poll(task_cx).is_ready() {
+                    return Poll::Ready(Err(McpError::request_cancelled()));
+                }
+                acquiring
+                    .as_mut()
+                    .poll(task_cx)
+                    .map(|result| result.map_err(memory_lock_error))
+            })
+            .await
+        })
+        .await?;
+        self.ensure_open()?;
+        Ok(client)
+    }
+
     fn request_metadata(&self, ctx: &McpContext) -> McpResult<FinalRequestMeta> {
+        self.ensure_open()?;
         let mut capabilities =
             inbound_client_capabilities(ctx).unwrap_or_else(|| self.client_capabilities.clone());
         capabilities.extensions = None;
@@ -325,12 +366,7 @@ impl ProxyAsyncRequest for MemoryCoreRequest {
                     serde_json::to_value(metadata).map_err(McpError::from)?,
                 );
 
-            let client = await_proxy_request_or_cancellation(ctx, async {
-                OwnedMutexGuard::lock(Arc::clone(&self.backend.client), ctx.cx())
-                    .await
-                    .map_err(memory_lock_error)
-            })
-            .await?;
+            let client = self.backend.lock_open_client(ctx).await?;
             ctx.checkpoint()?;
             let mut turn = MemoryTurn {
                 client,
@@ -341,7 +377,7 @@ impl ProxyAsyncRequest for MemoryCoreRequest {
             // the identity of the next downstream caller.
             let _ = turn.client.take_server_notifications();
             let cancellation = McpRequestCancellation::new();
-            let result = drive_native_request_with_priority(ctx, &cancellation, async {
+            let result = drive_native_request_with_priority(ctx, &cancellation, &self.backend.stop, async {
                 let mut execution = if self.allow_tasks {
                     #[cfg(feature = "tasks")]
                     { turn.client.execute_task_core_for_proxy(
@@ -428,14 +464,24 @@ impl ProxyAsyncRequest for MemoryCoreRequest {
 async fn drive_native_request<T>(
     ctx: &McpContext,
     cancellation: &McpRequestCancellation,
+    connection_stop: &McpRequestCancellation,
     operation: impl Future<Output = McpResult<T>>,
 ) -> McpResult<T> {
-    drive_native_request_with_priority(ctx, cancellation, operation, |_| false, None).await
+    drive_native_request_with_priority(
+        ctx,
+        cancellation,
+        connection_stop,
+        operation,
+        |_| false,
+        None,
+    )
+    .await
 }
 
 async fn drive_native_request_with_priority<T>(
     ctx: &McpContext,
     cancellation: &McpRequestCancellation,
+    connection_stop: &McpRequestCancellation,
     operation: impl Future<Output = McpResult<T>>,
     keep_committed_result: impl Fn(&McpResult<T>) -> bool,
     additional_cancellation: Option<&McpRequestCancellation>,
@@ -443,6 +489,7 @@ async fn drive_native_request_with_priority<T>(
     let mut operation = std::pin::pin!(operation);
     let request_cancellation = ctx.request_cancellation();
     let mut cancelled = std::pin::pin!(request_cancellation.cancelled());
+    let mut stopped = std::pin::pin!(connection_stop.cancelled());
     let mut additional_cancelled =
         additional_cancellation.map(|signal| Box::pin(signal.cancelled()));
     let mut timer = ProxyPollTimer::new(ctx.cx());
@@ -451,6 +498,7 @@ async fn drive_native_request_with_priority<T>(
         if failure.is_none()
             && (ctx.ensure_live().is_err()
                 || cancelled.as_mut().poll(task_cx).is_ready()
+                || stopped.as_mut().poll(task_cx).is_ready()
                 || additional_cancelled
                     .as_mut()
                     .is_some_and(|signal| signal.as_mut().poll(task_cx).is_ready()))
@@ -467,6 +515,7 @@ async fn drive_native_request_with_priority<T>(
             if failure.is_none()
                 && (ctx.ensure_live().is_err()
                     || cancelled.as_mut().poll(task_cx).is_ready()
+                    || stopped.as_mut().poll(task_cx).is_ready()
                     || additional_cancelled
                         .as_mut()
                         .is_some_and(|signal| signal.as_mut().poll(task_cx).is_ready()))
@@ -509,6 +558,7 @@ impl ProxyBackend for ProxyMemoryClient {
     }
 
     fn prepare_native_memory_request(&mut self) -> McpResult<Option<PreparedProxyMemoryRequest>> {
+        self.ensure_open()?;
         Ok(Some(PreparedProxyMemoryRequest {
             backend: self.clone(),
             allow_tasks: false,
@@ -523,6 +573,7 @@ impl ProxyBackend for ProxyMemoryClient {
         &mut self,
         notifications: fastmcp_protocol::SubscriptionFilter,
     ) -> McpResult<Option<PreparedProxyMemoryCatalogListener>> {
+        self.ensure_open()?;
         Ok(Some(PreparedProxyMemoryCatalogListener::new(
             self.clone(),
             notifications,
@@ -1123,6 +1174,182 @@ mod tests {
                 .await
                 .unwrap();
             assert!(guard.is_closed());
+            assert!(peer.recv_async(&cx).await.is_err());
+        });
+    }
+
+    #[test]
+    fn native_memory_close_retires_silent_core_and_queued_work_without_stopping_other_connections()
+    {
+        run(|cx| async move {
+            let (client, mut peer) = connected(&cx, json!({"tools":{}})).await;
+            let mut backend = ProxyMemoryClient::new(client).unwrap();
+            let prepared = backend.prepare_native_memory_request().unwrap().unwrap();
+            let proxy = ProxyClient::from_backend(backend.clone());
+            let ctx = McpContext::new(cx.clone(), 101);
+            let mut active = Box::pin(proxy.try_custom_async_request(
+                &ctx,
+                "tools/call",
+                json!({"name":"silent","arguments":{}}),
+            ));
+            pending(active.as_mut()).await;
+            receive(&cx, &mut peer, "tools/call", Some(2)).await;
+            let mut queued = Box::pin(proxy.try_custom_async_request(
+                &ctx,
+                "tools/call",
+                json!({"name":"queued","arguments":{}}),
+            ));
+            pending(queued.as_mut()).await;
+
+            let (other_client, mut other_peer) = connected(&cx, json!({"tools":{}})).await;
+            let other = ProxyMemoryClient::new(other_client).unwrap();
+            let other_proxy = ProxyClient::from_backend(other.clone());
+            let mut closing = Box::pin(backend.close(&cx));
+            pending(closing.as_mut()).await;
+            assert_eq!(
+                queued.await.unwrap_err().code,
+                McpErrorCode::RequestCancelled
+            );
+            assert!(!ctx.request_cancellation().is_cancel_requested());
+            assert!(cx.checkpoint().is_ok());
+
+            // Abandoning only the close waiter must not reopen admission.
+            drop(closing);
+            assert_eq!(
+                active.await.unwrap_err().code,
+                McpErrorCode::RequestCancelled,
+                "a silent peer cannot keep close waiting for its result"
+            );
+            let cancelled = receive(&cx, &mut peer, "notifications/cancelled", None).await;
+            assert_eq!(cancelled.params.unwrap()["requestId"], 2);
+            let old_request = CoreRequest::decode(
+                ProtocolEra::Modern2026,
+                "tools/call",
+                Some(&json!({"name":"prepared","arguments":{}})),
+            )
+            .unwrap();
+            assert_eq!(
+                prepared
+                    .into_execution()
+                    .execute(&ctx, old_request, &mut |_| {})
+                    .await
+                    .unwrap_err()
+                    .code,
+                McpErrorCode::InvalidRequest
+            );
+            assert!(backend.prepare_native_memory_request().is_err());
+            assert_eq!(
+                proxy
+                    .try_custom_async_request(&ctx, "tools/call", json!({"name":"new"}))
+                    .await
+                    .unwrap_err()
+                    .code,
+                McpErrorCode::InvalidRequest
+            );
+
+            other_peer
+                .send_async(
+                    &cx,
+                    &response(2, json!({"resultType":"complete","content":[]})),
+                )
+                .await
+                .unwrap();
+            request(
+                &other_proxy,
+                &ctx,
+                "tools/call",
+                json!({"name":"independent"}),
+            )
+            .await;
+            receive(&cx, &mut other_peer, "tools/call", Some(2)).await;
+            backend.close(&cx).await.unwrap();
+            backend.close(&cx).await.unwrap();
+            assert!(
+                peer.recv_async(&cx).await.is_err(),
+                "no queued or new request was sent"
+            );
+            other.close(&cx).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn native_memory_cancelled_close_wait_keeps_admission_stopped_until_retry() {
+        run(|cx| async move {
+            let (client, mut peer) = connected(&cx, json!({"tools":{}})).await;
+            let backend = ProxyMemoryClient::new(client).unwrap();
+            let proxy = ProxyClient::from_backend(backend.clone());
+            let ctx = McpContext::new(cx.clone(), 102);
+            let mut active = Box::pin(proxy.try_custom_async_request(
+                &ctx,
+                "tools/call",
+                json!({"name":"silent"}),
+            ));
+            pending(active.as_mut()).await;
+            receive(&cx, &mut peer, "tools/call", Some(2)).await;
+            let cancelled = Cx::for_testing();
+            cancelled.set_cancel_requested(true);
+            assert_eq!(
+                backend.close(&cancelled).await.unwrap_err().code,
+                McpErrorCode::RequestCancelled
+            );
+            assert_eq!(
+                active.await.unwrap_err().code,
+                McpErrorCode::RequestCancelled
+            );
+            let control = receive(&cx, &mut peer, "notifications/cancelled", None).await;
+            assert_eq!(control.params.unwrap()["requestId"], 2);
+            assert!(
+                !OwnedMutexGuard::lock(backend.client.clone(), &cx)
+                    .await
+                    .unwrap()
+                    .is_closed()
+            );
+            assert!(backend.ensure_open().is_err());
+            backend.close(&cx).await.unwrap();
+            assert!(peer.recv_async(&cx).await.is_err());
+        });
+    }
+
+    #[test]
+    fn native_memory_close_stops_catalog_waiters_and_prepared_openings() {
+        run(|cx| async move {
+            let (client, mut peer) = connected(&cx, json!({"tools":{},"resources":{}})).await;
+            let mut backend = ProxyMemoryClient::new(client).unwrap();
+            let prepared = backend
+                .prepare_native_memory_catalog_listener(catalog_filter())
+                .unwrap()
+                .unwrap();
+            let proxy = ProxyClient::from_backend(backend.clone());
+            let ctx = McpContext::new(cx.clone(), 103);
+            let mut listener = proxy
+                .open_catalog_listener_async(&ctx, catalog_filter())
+                .await
+                .unwrap();
+            receive(&cx, &mut peer, "subscriptions/listen", Some(2)).await;
+            peer.send_async(&cx, &catalog_acknowledgement(2))
+                .await
+                .unwrap();
+            let token = McpRequestCancellation::new();
+            assert!(matches!(
+                listener.next_async(&cx, &token).await.unwrap(),
+                ProxyCatalogListenerEvent::Acknowledged(_)
+            ));
+            let mut waiting = Box::pin(listener.next_async(&cx, &token));
+            pending(waiting.as_mut()).await;
+            let mut closing = Box::pin(backend.close(&cx));
+            pending(closing.as_mut()).await;
+            assert_eq!(
+                waiting.await.unwrap_err().code,
+                McpErrorCode::RequestCancelled
+            );
+            assert!(!token.is_cancel_requested());
+            assert!(!ctx.request_cancellation().is_cancel_requested());
+            closing.await.unwrap();
+            assert!(
+                matches!(prepared.open(&ctx).await, Err(error) if error.code == McpErrorCode::InvalidRequest)
+            );
+            let control = receive(&cx, &mut peer, "notifications/cancelled", None).await;
+            assert_eq!(control.params.unwrap()["requestId"], 2);
             assert!(peer.recv_async(&cx).await.is_err());
         });
     }
