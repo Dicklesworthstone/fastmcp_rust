@@ -669,6 +669,106 @@ fn websocket_tasks_proxy_requires_upstream_support_and_explicit_retention() {
 }
 
 #[test]
+fn websocket_proxy_task_and_catalog_events_unlock_a_core_response_without_crossing_owners() {
+    run(|cx| async move {
+        let (client, peer_io) = connect(&cx, true).await;
+        let (proxy, backend) = retained_proxy(client);
+        let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+        receive(&cx, &mut peer, "server/discover", Some(1)).await;
+        let ctx = context(&cx, "owner");
+        let task_filter = task_filter(FinalTaskId::parse("upstream-only").unwrap());
+        let catalog_filter = SubscriptionFilter {
+            tools_list_changed: Some(true),
+            ..SubscriptionFilter::default()
+        };
+        let mut tasks = proxy
+            .open_final_task_listener_async(&ctx, task_filter.clone())
+            .await
+            .unwrap();
+        receive(&cx, &mut peer, "subscriptions/listen", Some(2)).await;
+        let mut catalog = proxy
+            .open_catalog_listener_async(&ctx, catalog_filter.clone())
+            .await
+            .unwrap();
+        receive(&cx, &mut peer, "subscriptions/listen", Some(3)).await;
+        for (id, filter) in [(2, &task_filter), (3, &catalog_filter)] {
+            peer.send(
+                &cx,
+                &serde_json::from_str(&acknowledgement(id, filter)).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        let token = McpRequestCancellation::new();
+        assert!(matches!(
+            tasks.next_async(&cx, &token).await.unwrap(),
+            ProxyFinalTaskListenerEvent::Acknowledged(_)
+        ));
+        assert!(matches!(
+            catalog.next_async(&cx, &token).await.unwrap(),
+            ProxyCatalogListenerEvent::Acknowledged(_)
+        ));
+        let mut active = Box::pin(proxy.try_custom_async_request(
+            &ctx,
+            "tools/call",
+            json!({"name":"wait_for_both_deliveries"}),
+        ));
+        pending(active.as_mut()).await;
+        receive(&cx, &mut peer, "tools/call", Some(4)).await;
+        let mut task_wait = Box::pin(tasks.next_async(&cx, &token));
+        pending(task_wait.as_mut()).await;
+        peer.send(
+            &cx,
+            &serde_json::from_value(json!({
+                "jsonrpc":"2.0", "method":"notifications/tools/list_changed",
+                "params":{"_meta":{"io.modelcontextprotocol/subscriptionId":3}}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        pending(active.as_mut()).await;
+        pending(task_wait.as_mut()).await;
+        assert!(matches!(
+            catalog.next_async(&cx, &token).await.unwrap(),
+            ProxyCatalogListenerEvent::Notification(_)
+        ));
+        assert!(backend.client.try_lock_owned().is_err());
+
+        let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        peer.send(
+            &cx,
+            &serde_json::from_str(&status_notification(2, &task(&timestamp, "working"))).unwrap(),
+        )
+        .await
+        .unwrap();
+        pending(active.as_mut()).await;
+        let ProxyFinalTaskListenerEvent::Notification(notification) = task_wait.await.unwrap()
+        else {
+            panic!("the Task owner must receive its queued status before the core response");
+        };
+        assert_eq!(
+            notification.params.task.base().task_id.as_str(),
+            "upstream-only"
+        );
+        assert!(backend.client.try_lock_owned().is_err());
+        peer.send(
+            &cx,
+            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                RequestId::Number(4),
+                json!({"resultType":"complete","content":[]}),
+            )),
+        )
+        .await
+        .unwrap();
+        active.await.unwrap().unwrap();
+        drop(tasks);
+        drop(catalog);
+        backend.close(&cx).await.unwrap();
+    });
+}
+
+#[test]
 fn websocket_tasks_detached_owner_drop_preserves_sibling_catalog_and_connection() {
     run(|cx| async move {
         for abandon in [false, true] {

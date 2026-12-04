@@ -6,10 +6,7 @@ use fastmcp_client::{
 use fastmcp_protocol::SubscriptionFilter;
 
 use super::*;
-use crate::proxy::{
-    ProxyCatalogListener, ProxyCatalogListenerEvent, ProxyNativeCatalogCleanup,
-    await_proxy_operation_or_cancellation,
-};
+use crate::proxy::{ProxyCatalogListener, ProxyCatalogListenerEvent, ProxyNativeCatalogCleanup};
 
 /// Sealed opening for a native memory or asynchronous stdio catalog listener.
 #[doc(hidden)]
@@ -53,12 +50,7 @@ impl PreparedProxyMemoryCatalogListener {
             .additional_metadata
             .remove(FINAL_LOG_LEVEL_META_KEY);
         let connection = Arc::clone(&self.backend.client);
-        let client = await_proxy_request_or_cancellation(ctx, async {
-            OwnedMutexGuard::lock(Arc::clone(&connection), ctx.cx())
-                .await
-                .map_err(memory_lock_error)
-        })
-        .await?;
+        let client = self.backend.lock_open_client(ctx).await?;
         ctx.ensure_live()?;
         let mut turn = MemoryTurn {
             client,
@@ -69,6 +61,7 @@ impl PreparedProxyMemoryCatalogListener {
         let opening = drive_native_request(
             ctx,
             &cancellation,
+            &self.backend.stop,
             turn.client.subscribe_with_metadata(
                 ctx.cx(),
                 &cancellation,
@@ -94,15 +87,20 @@ impl PreparedProxyMemoryCatalogListener {
                 });
             }
         };
-        if let Err(error) = ctx.ensure_live() {
+        if let Err(error) = ctx
+            .ensure_live()
+            .map_err(McpError::from)
+            .and_then(|()| self.backend.ensure_open())
+        {
             drop(execution);
             turn.retired = turn.client.flush_deferred_controls(ctx.cx()).await.is_ok();
-            return Err(error.into());
+            return Err(error);
         }
         turn.retired = true;
         drop(turn);
         Ok(Box::new(MemoryCatalogListener {
             client: connection,
+            stop: self.backend.stop.clone(),
             execution: Some(execution),
             context: ctx.clone(),
             finished: false,
@@ -113,6 +111,7 @@ impl PreparedProxyMemoryCatalogListener {
 
 struct MemoryCatalogListener {
     client: Arc<Mutex<MemoryClient>>,
+    stop: McpRequestCancellation,
     execution: Option<MemorySubscriptionExecution>,
     context: McpContext,
     finished: bool,
@@ -176,38 +175,21 @@ impl ProxyCatalogListener for MemoryCatalogListener {
             let outcome = drive_native_request_with_priority(
                 &context,
                 &wire_cancellation,
+                &self.stop,
                 async {
                     loop {
-                        let mut client = await_proxy_operation_or_cancellation(
+                        let event = next_native_subscription_event(
+                            &self.client,
                             cx,
                             &wire_cancellation,
-                            Box::pin(async {
-                                OwnedMutexGuard::lock(Arc::clone(&self.client), cx)
-                                    .await
-                                    .map_err(memory_lock_error)
-                            }),
+                            self.execution
+                                .as_mut()
+                                .expect("live listener retains its owner"),
                         )
                         .await?;
-                        let event = client
-                            .poll_subscription_event(
-                                cx,
-                                &wire_cancellation,
-                                self.execution
-                                    .as_mut()
-                                    .expect("live listener retains its owner"),
-                            )
-                            .await;
-                        // A sibling can retire while this bounded receive turn
-                        // owns the driver. Flush its control before returning an
-                        // event, even if this listener will never be polled again.
-                        let cleanup = client.flush_deferred_controls(cx).await;
                         // The native client correlates every subscription event
                         // before this point. Connection logs and unrelated
                         // progress cannot become catalog events.
-                        let _ = client.take_server_notifications();
-                        drop(client);
-                        let event = event?;
-                        cleanup?;
                         match event {
                             Some(MemorySubscriptionEvent::Acknowledged { accepted, .. }) => {
                                 return Ok(ProxyCatalogListenerEvent::Acknowledged(accepted));

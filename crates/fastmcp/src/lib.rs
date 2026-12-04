@@ -531,6 +531,7 @@ pub mod server {
         FinalTaskRuntimeConfig, FinalTaskSnapshot, FinalTaskStore, FinalTaskStoreFuture,
         FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff, FinalTaskWorkDescriptor,
         FinalTaskWorkerAdmission, FileFinalTaskStore, FileFinalTaskStoreConfig,
+        FileTaskReauthorizationPage,
         InMemoryFinalTaskStore, TaskAccessAction, TaskAccessAuthorizer,
         TaskExecutionAuthorizer, TaskOperatorHandle, TaskRetentionAdministrator,
         TaskRetentionAuditPage, TaskRetentionAuthorization, TaskRetentionPolicy,
@@ -1045,7 +1046,7 @@ pub use fastmcp_server::{
     FinalTaskRetentionDeadline, FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSnapshot,
     FinalTaskStore, FinalTaskStoreFuture, FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff,
     FinalTaskWorkDescriptor, FinalTaskWorkerAdmission, FileFinalTaskStore,
-    FileFinalTaskStoreConfig, InMemoryFinalTaskStore, TaskAccessAction,
+    FileFinalTaskStoreConfig, FileTaskReauthorizationPage, InMemoryFinalTaskStore, TaskAccessAction,
     TaskAccessAuthorizer, TaskExecutionAuthorizer, TaskOperatorHandle, TaskRetentionAdministrator,
     TaskRetentionAuditPage, TaskRetentionAuthorization, TaskRetentionPolicy, TaskRetentionReason,
     TaskRetentionReceipt, TaskRetentionReclamation, TaskRetentionTarget,
@@ -3249,6 +3250,18 @@ pub mod auto {
             self.inner.final_task_runtime()
         }
 
+        /// Explicit host review of one recovered Task against the current tool.
+        /// See [`fastmcp_server::Server::reauthorize_file_task`] for its authority,
+        /// CAS, output-schema, and restart boundaries.
+        #[cfg(feature = "tasks")]
+        pub fn reauthorize_file_task(
+            &self,
+            store: &crate::FileFinalTaskStore,
+            expected: &crate::FinalTaskSnapshot,
+        ) -> McpResult<Option<crate::FinalTaskSnapshot>> {
+            self.inner.reauthorize_file_task(store, expected)
+        }
+
         pub fn publish_subscription_notification(
             &self,
             notification: crate::ServerNotification,
@@ -3825,6 +3838,7 @@ pub mod modern {
         FinalTaskRuntimeConfig, FinalTaskSnapshot, FinalTaskStore, FinalTaskStoreFuture,
         FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff, FinalTaskWorkDescriptor,
         FinalTaskWorkerAdmission, FileFinalTaskStore, FileFinalTaskStoreConfig,
+        FileTaskReauthorizationPage,
         InMemoryFinalTaskStore, TaskAccessAction, TaskAccessAuthorizer,
         TaskExecutionAuthorizer, TaskOperatorHandle, TaskRetentionAdministrator,
         TaskRetentionAuditPage, TaskRetentionAuthorization, TaskRetentionPolicy,
@@ -10518,6 +10532,18 @@ pub mod modern {
             self.inner.final_task_runtime()
         }
 
+        /// Explicit host review of one recovered Task against the current tool.
+        /// See [`fastmcp_server::Server::reauthorize_file_task`] for its authority,
+        /// CAS, output-schema, and restart boundaries.
+        #[cfg(feature = "tasks")]
+        pub fn reauthorize_file_task(
+            &self,
+            store: &crate::FileFinalTaskStore,
+            expected: &crate::FinalTaskSnapshot,
+        ) -> McpResult<Option<crate::FinalTaskSnapshot>> {
+            self.inner.reauthorize_file_task(store, expected)
+        }
+
         /// Publishes a final catalog or resource change notification.
         pub fn publish_subscription_notification(
             &self,
@@ -15097,7 +15123,8 @@ pub mod prelude {
     #[cfg(feature = "tasks")]
     pub use crate::{
         ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
-        FileFinalTaskStore, FileFinalTaskStoreConfig, FinalTask, FinalTaskAcceptedInput,
+        FileFinalTaskStore, FileFinalTaskStoreConfig, FileTaskReauthorizationPage,
+        FinalTask, FinalTaskAcceptedInput,
         FinalTaskAccessMetadata,
         FinalTaskApplicationControlAdmission, FinalTaskCallToolResult, FinalTaskCreationAdmission,
         FinalTaskExecutionBudget, FinalTaskExecutionLimits, FinalTaskHandle, FinalTaskId,

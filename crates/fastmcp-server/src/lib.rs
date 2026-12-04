@@ -219,7 +219,7 @@ pub use tasks::{
     FinalTaskRetentionDeadline, FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSnapshot,
     FinalTaskStore, FinalTaskStoreFuture, FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff,
     FinalTaskWorkDescriptor, FinalTaskWorkerAdmission, FileFinalTaskStore,
-    FileFinalTaskStoreConfig, InMemoryFinalTaskStore,
+    FileFinalTaskStoreConfig, FileTaskReauthorizationPage, InMemoryFinalTaskStore,
     MAX_IN_MEMORY_FINAL_TASK_INPUT_KEY_BYTES, MAX_IN_MEMORY_FINAL_TASK_INPUT_KEYS,
     TaskAccessAction, TaskAccessAuthorizer, TaskExecutionAuthorizer, TaskOperatorHandle,
     TaskRetentionAdministrator, TaskRetentionAuditPage, TaskRetentionAuthorization,
@@ -14462,6 +14462,45 @@ fn oauth_authorization_request(
     })
 }
 
+fn authorize_oauth_http_request(
+    routes: &OAuthHttpRoutes,
+    admission: &mut OAuthParameterAdmission,
+    authorization: &AuthorizationRequest,
+) -> Result<(String, String), OAuthError> {
+    #[cfg(feature = "builtin-auth-server")]
+    if let Some(oidc) = routes.oidc_routes() {
+        // These controls need authentication-session and richer consent
+        // evidence that this bounded code-flow adapter does not provide.
+        // Never silently treat max_age=0 or prompt=login as satisfied.
+        if admission.parameters().iter().any(|parameter| {
+            matches!(parameter.name(),
+                "max_age" | "prompt" | "claims" | "acr_values" | "id_token_hint"
+                    | "request" | "request_uri"
+            ) || (matches!(parameter.name(), "nonce" | "response_mode") && parameter.value_len() == 0)
+        }) {
+            return Err(OAuthError::InvalidRequest(
+                "OIDC authorization parameters are outside the supported code-flow profile".to_string(),
+            ));
+        }
+        let nonce = admission.take_defined_value(OAuthParameterName::Nonce)
+            .map(|value| zeroize::Zeroizing::new(value.into_string()));
+        if admission.take_defined_value(OAuthParameterName::ResponseMode)
+            .is_some_and(|value| value.into_string() != "query")
+        {
+            return Err(OAuthError::InvalidRequest(
+                "OIDC supports only the query response mode".to_string(),
+            ));
+        }
+        return oidc.provider().authorize(
+            authorization,
+            nonce.as_ref().map(|value| value.as_str()),
+        );
+    }
+    #[cfg(not(feature = "builtin-auth-server"))]
+    let _ = admission;
+    routes.server().authorize(authorization)
+}
+
 fn oauth_token_request(
     admission: &mut OAuthParameterAdmission,
     client_id: String,
@@ -14732,7 +14771,7 @@ fn dispatch_oauth_h1_request(
             Ok(authorization) => authorization,
             Err(error) => return oauth_http_error(error),
         };
-        return match routes.server().authorize(&authorization) {
+        return match authorize_oauth_http_request(routes, &mut admission, &authorization) {
             Ok((_code, redirect)) => oauth_http_no_store(
                 HttpResponse::new(HttpStatus(303)).with_header("location", redirect),
             ),
@@ -14874,6 +14913,238 @@ fn dispatch_oauth_h1_request(
     ) {
         Ok(()) => oauth_http_no_store(HttpResponse::ok()),
         Err(error) => oauth_http_client_authentication_error(error, authorization_header.is_some()),
+    }
+}
+
+enum OAuthH1Dispatch {
+    Ready(HttpResponse),
+    #[cfg(feature = "builtin-auth-server")]
+    PendingIdToken(Box<PendingOidcCodeResponse>),
+}
+
+#[cfg(feature = "builtin-auth-server")]
+struct PendingOidcCodeResponse {
+    provider: Arc<oidc::OidcProvider>,
+    prepared: oauth::PreparedAuthorizationCodeExchange,
+    signing: oidc::PreparedOidcIdToken,
+    expires: asupersync::Time,
+}
+
+#[cfg(feature = "builtin-auth-server")]
+fn native_oidc_exchange_deadline(cx: &Cx) -> asupersync::Time {
+    let limit = cx.now().saturating_add_nanos(5_000_000_000);
+    cx.budget().deadline.map_or(limit, |caller| caller.min(limit))
+}
+
+#[cfg(feature = "builtin-auth-server")]
+fn native_oidc_checkpoint(
+    cx: &Cx,
+    shutdown: &HttpListenerShutdown,
+    expires: asupersync::Time,
+) -> Result<(), OAuthError> {
+    oidc::oidc_exchange_checkpoint(cx, expires)?;
+    if shutdown.is_requested() {
+        return Err(OAuthError::TemporarilyUnavailable("OIDC transport stopped".to_string()));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "builtin-auth-server")]
+fn native_oidc_error(error: oidc::OidcError) -> HttpResponse {
+    match error {
+        oidc::OidcError::OAuth(error) => oauth_http_error(error),
+        _ => oauth_http_error(OAuthError::TemporarilyUnavailable(
+            "OIDC ID-token issuance is unavailable".to_string(),
+        )),
+    }
+}
+
+/// Runs on the admitted blocking lane, including confidential-client KDF
+/// verification. Only an uncommitted OpenID code exchange crosses back to
+/// the asynchronous lane; ordinary OAuth and refresh behavior stay unchanged.
+fn prepare_oauth_h1_dispatch(
+    cx: &Cx,
+    routes: &OAuthHttpRoutes,
+    request: &asupersync::http::h1::Request,
+    raw_path: &str,
+    raw_query: &str,
+) -> OAuthH1Dispatch {
+    #[cfg(feature = "builtin-auth-server")]
+    if let Some(oidc) = routes.oidc_routes()
+        && raw_path == routes.token_path()
+    {
+        return prepare_oidc_code_h1_dispatch(cx, routes, oidc, request, raw_query);
+    }
+    #[cfg(not(feature = "builtin-auth-server"))]
+    let _ = cx;
+    OAuthH1Dispatch::Ready(dispatch_oauth_h1_request(routes, request, raw_path, raw_query))
+}
+
+#[cfg(feature = "builtin-auth-server")]
+fn prepare_oidc_code_h1_dispatch(
+    cx: &Cx,
+    routes: &OAuthHttpRoutes,
+    oidc: &oauth::OidcHttpRoutes,
+    request: &asupersync::http::h1::Request,
+    raw_query: &str,
+) -> OAuthH1Dispatch {
+    let authorization_header = match h1_oauth_singleton_header(request, "authorization") {
+        Ok(header) => header,
+        Err(response) => return OAuthH1Dispatch::Ready(response),
+    };
+    if !raw_query.is_empty() {
+        return OAuthH1Dispatch::Ready(oauth_http_invalid_request());
+    }
+    if !matches!(request.method, Http1Method::Post) {
+        return OAuthH1Dispatch::Ready(oauth_http_method_not_allowed("POST"));
+    }
+    if let Err(response) = oauth_form_content_type(request) {
+        return OAuthH1Dispatch::Ready(oauth_http_no_store(response));
+    }
+    let mut admission = match OAuthParameterAdmission::admit(
+        OAuthParameterEndpoint::TokenForm, &request.body,
+    ) {
+        Ok(admission) => admission,
+        Err(_) => return OAuthH1Dispatch::Ready(oauth_http_invalid_request()),
+    };
+    #[cfg(feature = "oauth-client-credentials")]
+    if oauth_http_has_client_assertion(&admission) {
+        let assertion = match oauth_http_private_key_jwt(&mut admission, authorization_header) {
+            Ok(assertion) => assertion,
+            Err(response) => return OAuthH1Dispatch::Ready(response),
+        };
+        return OAuthH1Dispatch::Ready(oauth_http_private_key_jwt_token(routes, &mut admission, &assertion));
+    }
+    let (client_id, client_secret, method) =
+        match oauth_http_client_credentials(&mut admission, authorization_header) {
+            Ok(credentials) => credentials,
+            Err(response) => return OAuthH1Dispatch::Ready(response),
+        };
+    let token = match oauth_token_request(
+        &mut admission, client_id, client_secret, method,
+        routes.server().development_client_credentials_enabled(),
+    ) {
+        Ok(token) => token,
+        Err(error) => return OAuthH1Dispatch::Ready(oauth_http_error(error)),
+    };
+    let result = if token.grant_type == "authorization_code" {
+        match routes.server().prepare_authorization_code_exchange(&token) {
+            Ok(prepared) if prepared.requests_openid() => {
+                let expires = native_oidc_exchange_deadline(cx);
+                let signing = match oidc.provider().prepare_authorization_code_id_token(cx, &prepared) {
+                    Ok(signing) => signing,
+                    Err(error) => return OAuthH1Dispatch::Ready(native_oidc_error(error)),
+                };
+                if let Err(error) = oidc::oidc_exchange_checkpoint(cx, expires) {
+                    return OAuthH1Dispatch::Ready(oauth_http_error(error));
+                }
+                return OAuthH1Dispatch::PendingIdToken(Box::new(PendingOidcCodeResponse {
+                    provider: Arc::clone(oidc.provider()),
+                    prepared,
+                    signing,
+                    expires,
+                }));
+            }
+            Ok(prepared) => routes.server().commit_authorization_code_exchange(prepared),
+            Err(error) => Err(error),
+        }
+    } else {
+        // OIDC permits a refresh response to omit an ID token. This issuer
+        // rotates its refresh family without inventing a new login or nonce.
+        routes.server().token(&token)
+    };
+    OAuthH1Dispatch::Ready(match result {
+        Ok(response) => oauth_http_no_store(HttpResponse::ok().with_json(&response)),
+        // Follow AUTH-06's existing method-specific server precedence: Basic
+        // authentication failure is 401/challenge; body/none is 400. This is
+        // a deliberate emitter rule, not the external IdP admission union.
+        Err(error) => oauth_http_client_authentication_error(error, authorization_header.is_some()),
+    })
+}
+
+async fn complete_oauth_h1_dispatch(
+    cx: &Cx,
+    listener_shutdown: &HttpListenerShutdown,
+    dispatch: OAuthH1Dispatch,
+) -> HttpResponse {
+    #[cfg(not(feature = "builtin-auth-server"))]
+    let _ = (cx, listener_shutdown);
+    match dispatch {
+        OAuthH1Dispatch::Ready(response) => response,
+        #[cfg(feature = "builtin-auth-server")]
+        OAuthH1Dispatch::PendingIdToken(pending) => {
+            match complete_native_oidc_code_exchange(cx, listener_shutdown, *pending).await {
+                Ok(response) => oauth_http_no_store(HttpResponse::ok().with_json(&response)),
+                Err(error) => native_oidc_error(error),
+            }
+        }
+    }
+}
+
+#[cfg(feature = "builtin-auth-server")]
+async fn complete_native_oidc_code_exchange(
+    cx: &Cx,
+    listener_shutdown: &HttpListenerShutdown,
+    pending: PendingOidcCodeResponse,
+) -> Result<oidc::OidcCodeTokenResponse, oidc::OidcError> {
+    let PendingOidcCodeResponse { provider, prepared, signing, expires } = pending;
+    native_oidc_checkpoint(cx, listener_shutdown, expires)?;
+    let deadline = fastmcp_protocol::jose::ExternalRs256SigningDeadline::new(
+        Duration::from_nanos(expires.duration_since(cx.now())),
+    ).map_err(|_| OAuthError::TemporarilyUnavailable("OIDC signing deadline expired".to_string()))?;
+    // This phase owns only immutable signing inputs and the external async
+    // signer. Claims and activation-store callbacks have no path onto it.
+    let signed = {
+        let signing = signing.sign(cx, deadline);
+        let mut signing = std::pin::pin!(signing);
+        loop {
+            native_oidc_checkpoint(cx, listener_shutdown, expires)?;
+            let now = cx.now();
+            let wait = HTTP_ACCEPT_CANCEL_POLL.min(Duration::from_nanos(expires.duration_since(now)));
+            if let Ok(result) = asupersync::time::timeout(now, wait, signing.as_mut()).await {
+                break result?;
+            }
+        }
+    };
+    native_oidc_checkpoint(cx, listener_shutdown, expires)?;
+    let permit = try_reserve_blocking_dispatch().ok_or_else(|| {
+        OAuthError::TemporarilyUnavailable("OIDC finalization capacity is unavailable".to_string())
+    })?;
+    let scope = cx.scope_with_budget(cx.budget().with_deadline(expires));
+    let original_cx = cx.clone();
+    let shutdown = listener_shutdown.clone();
+    let mut finalize = cx.spawn_blocking_drained_in(&scope, move |worker_cx| {
+        let _permit = permit;
+        let _lane = fastmcp_core::runtime::enter_blocking_lane();
+        fastmcp_core::runtime::with_caller_context(&worker_cx, || {
+            let checkpoint = || {
+                native_oidc_checkpoint(&original_cx, &shutdown, expires)?;
+                native_oidc_checkpoint(&worker_cx, &shutdown, expires)
+            };
+            provider.finalize_authorization_code_exchange(&worker_cx, prepared, signed, checkpoint)
+        })
+    }).map_err(|_| OAuthError::TemporarilyUnavailable("OIDC finalization worker is unavailable".to_string()))?;
+    loop {
+        if let Err(error) = native_oidc_checkpoint(cx, listener_shutdown, expires) {
+            let reason = if cx.now() >= expires {
+                asupersync::CancelReason::deadline()
+            } else {
+                cx.cancel_reason().unwrap_or_else(asupersync::CancelReason::shutdown)
+            };
+            finalize.abort_with_reason(reason);
+            // Keep the permit, candidates and callback captures owned until
+            // actual retirement; a late callback cannot commit active tokens.
+            let _ = finalize.join().await;
+            return Err(error.into());
+        }
+        let now = cx.now();
+        let wait = HTTP_ACCEPT_CANCEL_POLL.min(Duration::from_nanos(expires.duration_since(now)));
+        if let Ok(joined) = asupersync::time::timeout(now, wait, finalize.join()).await {
+            native_oidc_checkpoint(cx, listener_shutdown, expires)?;
+            return joined.map_err(|_| OAuthError::TemporarilyUnavailable(
+                "OIDC finalization worker failed".to_string(),
+            ))?;
+        }
     }
 }
 
@@ -15146,6 +15417,20 @@ where
     // before cloning any request state, and never allow spawn_blocking's
     // no-pool fallback to run it on the reactor. The drained child retains its
     // dispatch reservation and request custody until the closure retires.
+    let route_deadline: Option<asupersync::Time> = {
+        #[cfg(feature = "builtin-auth-server")]
+        {
+            (routes.oidc_routes().is_some() && raw_path == routes.token_path())
+                .then(|| native_oidc_exchange_deadline(cx))
+        }
+        #[cfg(not(feature = "builtin-auth-server"))]
+        {
+            None
+        }
+    };
+    let dispatch_scope = cx.scope_with_budget(route_deadline.map_or(cx.budget(), |deadline| {
+        cx.budget().with_deadline(deadline)
+    }));
     let Some(dispatch_permit) = try_reserve_blocking_dispatch() else {
         let _ = send_h1_response(
             cx,
@@ -15160,19 +15445,19 @@ where
     let request = request.clone();
     let raw_path = raw_path.to_owned();
     let raw_query = raw_query.to_owned();
-    let response = match cx.spawn_blocking_drained(move |route_cx| {
+    let response = match cx.spawn_blocking_drained_in(&dispatch_scope, move |route_cx| {
         let _dispatch_permit = dispatch_permit;
         let _lane = fastmcp_core::runtime::enter_blocking_lane();
         if route_cx.checkpoint().is_err() {
-            return HttpResponse::new(HttpStatus::SERVICE_UNAVAILABLE);
+            return OAuthH1Dispatch::Ready(HttpResponse::new(HttpStatus::SERVICE_UNAVAILABLE));
         }
         fastmcp_core::runtime::with_caller_context(&route_cx, || {
-            dispatch_oauth_h1_request(&routes, &request, &raw_path, &raw_query)
+            prepare_oauth_h1_dispatch(&route_cx, &routes, &request, &raw_path, &raw_query)
         })
     }) {
         Ok(mut dispatch) => {
             let joined = loop {
-                let expired = cx
+                let expired = route_deadline.is_some_and(|deadline| cx.now() >= deadline) || cx
                     .budget()
                     .deadline
                     .is_some_and(|deadline| cx.now() >= deadline);
@@ -15202,13 +15487,14 @@ where
             match joined {
                 Ok(response) => response,
                 Err(asupersync::runtime::JoinError::Cancelled(_)) => {
-                    HttpResponse::new(HttpStatus::SERVICE_UNAVAILABLE)
+                    OAuthH1Dispatch::Ready(HttpResponse::new(HttpStatus::SERVICE_UNAVAILABLE))
                 }
-                Err(_) => HttpResponse::internal_error(),
+                Err(_) => OAuthH1Dispatch::Ready(HttpResponse::internal_error()),
             }
         }
-        Err(_) => HttpResponse::new(HttpStatus::SERVICE_UNAVAILABLE),
+        Err(_) => OAuthH1Dispatch::Ready(HttpResponse::new(HttpStatus::SERVICE_UNAVAILABLE)),
     };
+    let response = complete_oauth_h1_dispatch(cx, listener_shutdown, response).await;
     let _ = send_h1_response(cx, listener_shutdown, framed, response).await;
     true
 }
@@ -18201,6 +18487,36 @@ impl Server {
     #[cfg(feature = "tasks")]
     pub fn final_task_runtime(&self) -> Option<&FinalTaskRuntime> {
         self.final_task_runtime.as_ref()
+    }
+
+    /// Explicitly reauthorizes one recovered filesystem Task against this
+    /// server's current tool registration and output schema.
+    ///
+    /// This is a trusted embedding decision, suitable for startup after the
+    /// application has reviewed the retained owner, work, and deployment change.
+    /// It is never called automatically or exposed as an MCP method. The exact
+    /// snapshot must still be current, its original tool must still support
+    /// Tasks, and no worker may own it. A successful transition advances the
+    /// generation while retaining its owner, work, deadlines, and attempt budget.
+    /// Current request and execution policies still apply to protected Tasks.
+    ///
+    /// Reopening the store invalidates this process-local grant again. This
+    /// API does not supply a durable authorization or automatic name-based
+    /// recovery contract. `Ok(None)` means the reviewed snapshot became stale,
+    /// expired, or acquired a worker; it proves no reauthorization was committed.
+    #[cfg(feature = "tasks")]
+    pub fn reauthorize_file_task(
+        &self,
+        store: &FileFinalTaskStore,
+        expected: &FinalTaskSnapshot,
+    ) -> McpResult<Option<FinalTaskSnapshot>> {
+        let original = expected.original_operation().ok_or_else(|| {
+            McpError::invalid_params("Recovered Task has no original tool operation")
+        })?;
+        let operation = self
+            .router
+            .task_operation_for_reauthorization(original.tool_name())?;
+        store.reauthorize_recovered_operation(expected, operation)
     }
 
     #[cfg(feature = "tasks")]
@@ -29150,6 +29466,11 @@ impl TestHttpEndpoint for ServerBuilder {
 
 #[cfg(test)]
 mod lib_unit_tests {
+    #[cfg(feature = "builtin-auth-server")]
+    mod oidc_code_flow_tests {
+        include!("oidc/code_exchange_http_tests.rs");
+    }
+
     #[cfg(feature = "tasks")]
     mod async_task_control_http_tests {
         include!("tasks/control/http_tests.rs");

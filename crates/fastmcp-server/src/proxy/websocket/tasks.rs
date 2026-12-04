@@ -104,18 +104,13 @@ where
                 return Ok(ProxyFinalTaskResponse::CallTool(outcome));
             }
 
-            let mut client = await_proxy_request_or_cancellation(ctx, async {
-                OwnedMutexGuard::lock(Arc::clone(&backend.client), ctx.cx())
-                    .await
-                    .map_err(websocket_lock_error)
-            })
-            .await?;
+            let mut client = backend.lock_open_client(ctx).await?;
             ctx.ensure_live()?;
             let _ = client.take_final_server_notifications();
             let _ = client.take_final_progress_notifications();
             let cancellation = McpRequestCancellation::new();
             let mut forward_log = |message| relay_upstream_log_message(ctx, &message);
-            let outcome = drive_native_request(ctx, &cancellation, async {
+            let outcome = drive_native_request(ctx, &cancellation, &backend.stop, async {
                 match operation {
                     ProxyFinalTaskOperation::Get { task_id } => client
                         .get_task_final_with_metadata(
@@ -235,14 +230,9 @@ where
             ctx.ensure_live()?;
             let metadata = self.backend.task_request_metadata(ctx)?;
             let backend_client = Arc::clone(&self.backend.client);
-            let mut client = await_proxy_request_or_cancellation(ctx, async {
-                OwnedMutexGuard::lock(Arc::clone(&backend_client), ctx.cx())
-                    .await
-                    .map_err(websocket_lock_error)
-            })
-            .await?;
+            let mut client = self.backend.lock_open_client(ctx).await?;
             ctx.ensure_live()?;
-            let owner = await_proxy_request_or_cancellation(ctx, async {
+            let owner = await_native_admission(ctx, &self.backend.stop, async {
                 client
                     .open_owned_final_task_subscription_listener(
                         ctx.cx(),
@@ -254,9 +244,11 @@ where
             .await?;
             drop(client);
             ctx.ensure_live()?;
+            self.backend.ensure_open()?;
             Ok(Box::new(WebSocketTaskListener {
                 client: backend_client,
-                _owner: owner,
+                stop: self.backend.stop.clone(),
+                owner,
                 context: ctx.clone(),
             }) as Box<dyn ProxyFinalTaskListener>)
         })
@@ -268,7 +260,8 @@ where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
     client: Arc<Mutex<WebSocketClient<IO>>>,
-    _owner: WebSocketTaskSubscriptionOwner,
+    stop: McpRequestCancellation,
+    owner: WebSocketTaskSubscriptionOwner,
     context: McpContext,
 }
 
@@ -299,38 +292,46 @@ where
             // The MCP operation deadline can be earlier than its caller Cx or
             // the native subscription timeout. Keep driving the selected read
             // after that deadline so its bounded cancellation write completes.
-            drive_native_listener(&context, &wire_cancellation, cancellation, async {
-                loop {
-                    let mut client = await_proxy_operation_or_cancellation(
-                        cx,
-                        &wire_cancellation,
-                        Box::pin(async {
-                            OwnedMutexGuard::lock(Arc::clone(&self.client), cx)
-                                .await
-                                .map_err(websocket_lock_error)
-                        }),
-                    )
-                    .await?;
-                    let event = client
-                        .poll_final_task_subscription_event(cx, &wire_cancellation)
+            drive_native_listener(
+                &context,
+                &wire_cancellation,
+                cancellation,
+                &self.stop,
+                async {
+                    loop {
+                        let turn = next_subscription_turn(
+                            &self.client,
+                            cx,
+                            &wire_cancellation,
+                            |task_cx| self.owner.poll_next_event(cx, &wire_cancellation, task_cx),
+                        )
                         .await?;
-                    drop(client);
-                    if let Some(event) = event {
-                        return Ok(match event {
-                            StdioTaskSubscriptionEvent::Acknowledged(filter) => {
-                                ProxyFinalTaskListenerEvent::Acknowledged(filter)
+                        let event = match turn {
+                            WebSocketSubscriptionTurn::Event(event) => Some(event),
+                            WebSocketSubscriptionTurn::Client(mut client) => {
+                                client
+                                    .poll_final_task_subscription_event(cx, &wire_cancellation)
+                                    .await?
                             }
-                            StdioTaskSubscriptionEvent::Notification(notification) => {
-                                ProxyFinalTaskListenerEvent::Notification(notification)
-                            }
-                            StdioTaskSubscriptionEvent::Terminal => {
-                                ProxyFinalTaskListenerEvent::Terminal
-                            }
-                        });
+                        };
+                        if let Some(event) = event {
+                            return Ok(match event {
+                                StdioTaskSubscriptionEvent::Acknowledged(filter) => {
+                                    ProxyFinalTaskListenerEvent::Acknowledged(filter)
+                                }
+                                StdioTaskSubscriptionEvent::Notification(notification) => {
+                                    ProxyFinalTaskListenerEvent::Notification(notification)
+                                }
+                                StdioTaskSubscriptionEvent::Terminal => {
+                                    ProxyFinalTaskListenerEvent::Terminal
+                                }
+                            });
+                        }
+                        asupersync::runtime::yield_now().await;
                     }
-                    asupersync::runtime::yield_now().await;
-                }
-            })
+                },
+                |result| matches!(result, Ok(ProxyFinalTaskListenerEvent::Terminal)),
+            )
             .await
         })
     }

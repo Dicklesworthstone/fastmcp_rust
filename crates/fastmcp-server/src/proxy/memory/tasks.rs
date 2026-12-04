@@ -9,11 +9,12 @@ use fastmcp_protocol::{FinalCoreResult, SubscriptionFilter};
 use super::*;
 use crate::proxy::{
     ProxyFinalTaskListener, ProxyFinalTaskListenerEvent, ProxyFinalTaskOperation,
-    ProxyFinalTaskResponse, ProxyNativeCatalogCleanup, await_proxy_operation_or_cancellation,
+    ProxyFinalTaskResponse, ProxyNativeCatalogCleanup,
 };
 
 impl ProxyMemoryClient {
     pub(super) fn require_tasks_relay(&self) -> McpResult<()> {
+        self.ensure_open()?;
         if !self.tasks_active {
             return Err(McpError::invalid_request(
                 "Proxy memory Tasks require the native client's explicit Tasks policy",
@@ -88,12 +89,7 @@ impl PreparedProxyMemoryTaskRequest {
             }));
         }
 
-        let client = await_proxy_request_or_cancellation(ctx, async {
-            OwnedMutexGuard::lock(Arc::clone(&backend.client), ctx.cx())
-                .await
-                .map_err(memory_lock_error)
-        })
-        .await?;
+        let client = backend.lock_open_client(ctx).await?;
         ctx.ensure_live()?;
         let mut turn = MemoryTurn {
             client,
@@ -103,7 +99,7 @@ impl PreparedProxyMemoryTaskRequest {
         let _ = turn.client.take_server_notifications();
         let cancellation = McpRequestCancellation::new();
         let mut forward_log = |message| relay_upstream_log_message(ctx, &message);
-        let outcome = drive_native_request(ctx, &cancellation, async {
+        let outcome = drive_native_request(ctx, &cancellation, &backend.stop, async {
             match operation {
                 ProxyFinalTaskOperation::Get { task_id } => turn
                     .client
@@ -189,12 +185,7 @@ impl PreparedProxyMemoryTaskListener {
             .remove(FINAL_LOG_LEVEL_META_KEY);
         admit_task_filter(&self.notifications)?;
         let connection = Arc::clone(&self.backend.client);
-        let client = await_proxy_request_or_cancellation(ctx, async {
-            OwnedMutexGuard::lock(Arc::clone(&connection), ctx.cx())
-                .await
-                .map_err(memory_lock_error)
-        })
-        .await?;
+        let client = self.backend.lock_open_client(ctx).await?;
         ctx.ensure_live()?;
         let mut turn = MemoryTurn {
             client,
@@ -205,6 +196,7 @@ impl PreparedProxyMemoryTaskListener {
         let opening = drive_native_request(
             ctx,
             &cancellation,
+            &self.backend.stop,
             turn.client.subscribe_with_metadata(
                 ctx.cx(),
                 &cancellation,
@@ -230,15 +222,20 @@ impl PreparedProxyMemoryTaskListener {
                 });
             }
         };
-        if let Err(error) = ctx.ensure_live() {
+        if let Err(error) = ctx
+            .ensure_live()
+            .map_err(McpError::from)
+            .and_then(|()| self.backend.ensure_open())
+        {
             drop(execution);
             turn.retired = turn.client.flush_deferred_controls(ctx.cx()).await.is_ok();
-            return Err(error.into());
+            return Err(error);
         }
         turn.retired = true;
         drop(turn);
         Ok(Box::new(MemoryTaskListener {
             client: connection,
+            stop: self.backend.stop.clone(),
             execution: Some(execution),
             context: ctx.clone(),
             finished: false,
@@ -272,6 +269,7 @@ fn admit_task_filter(filter: &SubscriptionFilter) -> McpResult<()> {
 
 struct MemoryTaskListener {
     client: Arc<Mutex<MemoryClient>>,
+    stop: McpRequestCancellation,
     execution: Option<MemorySubscriptionExecution>,
     context: McpContext,
     finished: bool,
@@ -344,38 +342,21 @@ impl ProxyFinalTaskListener for MemoryTaskListener {
             let outcome = drive_native_request_with_priority(
                 &context,
                 &wire_cancellation,
+                &self.stop,
                 async {
                     loop {
-                        let mut client = await_proxy_operation_or_cancellation(
+                        let event = next_native_subscription_event(
+                            &self.client,
                             cx,
                             &wire_cancellation,
-                            Box::pin(async {
-                                OwnedMutexGuard::lock(Arc::clone(&self.client), cx)
-                                    .await
-                                    .map_err(memory_lock_error)
-                            }),
+                            self.execution
+                                .as_mut()
+                                .expect("live listener retains its owner"),
                         )
                         .await?;
-                        let event = client
-                            .poll_subscription_event(
-                                cx,
-                                &wire_cancellation,
-                                self.execution
-                                    .as_mut()
-                                    .expect("live listener retains its owner"),
-                            )
-                            .await;
-                        // A sibling can retire during this receive turn. Settle
-                        // its queued control before returning a Task event and
-                        // releasing the driver, without replacing an event error.
-                        let cleanup = client.flush_deferred_controls(cx).await;
                         // Connection logs and unrelated progress have no place in
                         // a Task status stream. The native executor never treats
                         // either as this subscription's activity or deadline refresh.
-                        let _ = client.take_server_notifications();
-                        drop(client);
-                        let event = event?;
-                        cleanup?;
                         match event {
                             Some(MemorySubscriptionEvent::Acknowledged { accepted, .. }) => {
                                 return Ok(ProxyFinalTaskListenerEvent::Acknowledged(accepted));

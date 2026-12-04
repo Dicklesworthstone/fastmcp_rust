@@ -29,6 +29,7 @@ use fastmcp_protocol::jose::enterprise::{
 };
 
 use super::policy::EnterpriseProfile;
+use super::saml::{SamlExchangedIdJag, SamlIdentityProviderPolicy};
 
 pub mod sector;
 pub use sector::{OidcSectorDocumentReview, OidcSectorRegistrationRole, OidcSectorReviewError};
@@ -297,6 +298,26 @@ pub struct EnterpriseIdentityConfiguration {
     pub tenant_relationship: EnterpriseTenantRelationshipConfiguration,
     pub cross_domain_binding_generation: u64,
     pub subject_continuity_generation: u64,
+}
+
+/// Independently reviewed SAML-to-resource subject relationship. The SAML
+/// client namespace comes from the exact pinned IdP policy and NameID format;
+/// it is never represented as an OIDC relying party. Resource-side IdP subject
+/// namespaces and client registration rules remain independently configured.
+#[derive(Clone)]
+pub struct EnterpriseSamlIdentityConfiguration {
+    pub snapshot: EnterpriseIdentitySnapshotConfiguration,
+    pub profile_policy_generation: u64,
+    pub trust_domains: EnterpriseIdentityTrustDomains,
+    pub idp_tenancy: EnterpriseIdpTenancyConfiguration,
+    pub resource_as_tenancy: EnterpriseResourceAsTenancyConfiguration,
+    pub client_id_model: EnterpriseClientIdModel,
+    pub resource_as_relying_party: ResourceAsIdpRelyingPartyConfiguration,
+    pub tenant_relationship: EnterpriseTenantRelationshipConfiguration,
+    pub cross_domain_binding_generation: u64,
+    pub subject_continuity_generation: u64,
+    /// `None` admits only an omitted Format; it is not a wildcard.
+    pub name_id_format: Option<String>,
 }
 
 /// An explicit preexisting reviewed association. No email, display name,
@@ -789,6 +810,333 @@ impl EnterpriseSubjectMappingTable {
     }
 }
 
+/// Immutable reviewed SAML NameID-to-resource subject mappings. Import and
+/// lookup perform no I/O or account linking. A row's `client_subject` is the
+/// exact NameID in the configured format, issuer, tenant, audience, and ACS
+/// namespace. Equal OIDC subject text does not qualify this separate table.
+pub struct EnterpriseSamlSubjectMappingTable {
+    profile: EnterpriseProfile,
+    saml_policy: SamlIdentityProviderPolicy,
+    name_id_format: Option<String>,
+    snapshot: EnterpriseIdentitySnapshotKey,
+    reviewed_at: SystemTime,
+    review_expires_at: SystemTime,
+    review_expires_at_monotonic: Instant,
+    resource_client: EnterpriseClientKey,
+    resource_rp: ResourceAsIdpRelyingPartyKey,
+    resource_namespace: OidcSubjectNamespace,
+    expected_resource_claim_tenant: Option<ConfiguredResourceAsTenantId>,
+    records: BTreeMap<String, MappingRecord>,
+}
+
+impl EnterpriseSamlSubjectMappingTable {
+    pub fn from_trusted_configuration(
+        profile: &EnterpriseProfile,
+        saml_policy: &SamlIdentityProviderPolicy,
+        configuration: EnterpriseSamlIdentityConfiguration,
+        mappings: Vec<PreexistingEnterpriseSubjectMapping>,
+        now: SystemTime,
+    ) -> Result<Self, EnterpriseIdentityError> {
+        Self::from_trusted_configuration_with_sector_review(
+            profile,
+            saml_policy,
+            configuration,
+            mappings,
+            None,
+            now,
+        )
+    }
+
+    pub fn from_trusted_configuration_with_sector_review(
+        profile: &EnterpriseProfile,
+        saml_policy: &SamlIdentityProviderPolicy,
+        configuration: EnterpriseSamlIdentityConfiguration,
+        mappings: Vec<PreexistingEnterpriseSubjectMapping>,
+        resource_sector: Option<&OidcSectorDocumentReview>,
+        now: SystemTime,
+    ) -> Result<Self, EnterpriseIdentityError> {
+        let admitted_at = Instant::now();
+        admit_review(&configuration.snapshot, now)?;
+        let review_remaining = configuration
+            .snapshot
+            .review_expires_at
+            .duration_since(now)
+            .map_err(|_| EnterpriseIdentityError::InvalidSnapshot)?;
+        let review_expires_at_monotonic = admitted_at
+            .checked_add(review_remaining)
+            .ok_or(EnterpriseIdentityError::InvalidSnapshot)?;
+        if configuration.profile_policy_generation != profile.policy_generation()
+            || configuration.cross_domain_binding_generation == 0
+            || configuration.subject_continuity_generation == 0
+            || saml_policy.entity_id() != profile.idp_issuer()
+            || saml_policy
+                .admitted_metadata()
+                .valid_until()
+                .is_some_and(|expiry| now >= expiry)
+        {
+            return Err(EnterpriseIdentityError::InvalidConfiguration);
+        }
+        if let Some(format) = &configuration.name_id_format {
+            admit_text(format, MAX_IDENTIFIER_BYTES)?;
+        }
+        for domain in [
+            &configuration.trust_domains.client,
+            &configuration.trust_domains.idp,
+            &configuration.trust_domains.resource_as,
+        ] {
+            admit_text(domain, MAX_TENANT_BYTES)?;
+        }
+        if configuration.trust_domains.idp == configuration.trust_domains.resource_as {
+            return Err(EnterpriseIdentityError::TrustDomainMismatch);
+        }
+        let idp_tenant = match &configuration.idp_tenancy {
+            EnterpriseIdpTenancyConfiguration::SingleTenant => None,
+            EnterpriseIdpTenancyConfiguration::MultiTenant { tenant } => {
+                admit_text(tenant, MAX_TENANT_BYTES)?;
+                Some(ConfiguredIdpTenantId(tenant.clone()))
+            }
+        };
+        let (resource_tenant, resource_claim_tenant) = match &configuration.resource_as_tenancy {
+            EnterpriseResourceAsTenancyConfiguration::SingleTenant { identity } => {
+                admit_text(identity, MAX_TENANT_BYTES)?;
+                (ConfiguredResourceAsTenantId(identity.clone()), None)
+            }
+            EnterpriseResourceAsTenancyConfiguration::MultiTenant { tenant } => {
+                admit_text(tenant, MAX_TENANT_BYTES)?;
+                let tenant = ConfiguredResourceAsTenantId(tenant.clone());
+                (tenant.clone(), Some(tenant))
+            }
+        };
+        let expected_idp_tenant = idp_tenant.as_ref().map(ConfiguredIdpTenantId::as_str);
+        let relationship = &configuration.tenant_relationship;
+        if relationship.generation == 0
+            || relationship.idp_tenant.as_deref() != expected_idp_tenant
+            || relationship.resource_as_tenant != resource_tenant.as_str()
+            || saml_policy.tenant() != expected_idp_tenant
+        {
+            return Err(EnterpriseIdentityError::TenantMismatch);
+        }
+        let resource = &configuration.resource_as_relying_party;
+        if resource.relying_party.issuer != profile.idp_issuer()
+            || resource.relying_party.tenant.as_deref() != expected_idp_tenant
+            || resource.resource_as_issuer != profile.resource_as_issuer()
+            || resource.resource_as_tenant != resource_tenant.as_str()
+        {
+            return Err(EnterpriseIdentityError::RegistrationMismatch);
+        }
+        admit_client_id(&resource.relying_party.client_id)?;
+        let resource_namespace = namespace(
+            &resource.relying_party,
+            OidcSectorRegistrationRole::ResourceAuthorizationServer,
+            resource_sector,
+        )?;
+        let inventory = admit_inventory(&configuration.client_id_model, profile, &resource_tenant)?;
+        let scope = match &configuration.client_id_model {
+            EnterpriseClientIdModel::Global { .. } => EnterpriseClientIdScope::Global,
+            EnterpriseClientIdModel::TenantScoped => EnterpriseClientIdScope::TenantScoped,
+        };
+        let records =
+            admit_mappings_for_namespace(mappings, resource_claim_tenant.is_some(), true)?;
+        let digest = saml_snapshot_digest(
+            &configuration,
+            profile_digest(profile)?,
+            saml_policy,
+            &inventory,
+            &records,
+            resource_sector,
+        )?;
+        Ok(Self {
+            profile: profile.clone(),
+            saml_policy: saml_policy.clone(),
+            name_id_format: configuration.name_id_format,
+            snapshot: EnterpriseIdentitySnapshotKey {
+                id: configuration.snapshot.id,
+                generation: configuration.snapshot.generation,
+                digest,
+            },
+            reviewed_at: configuration.snapshot.reviewed_at,
+            review_expires_at: configuration.snapshot.review_expires_at,
+            review_expires_at_monotonic,
+            resource_client: EnterpriseClientKey {
+                resource_as_issuer: profile.resource_as_issuer().to_owned(),
+                resource_as_tenant: (scope == EnterpriseClientIdScope::TenantScoped)
+                    .then(|| resource_tenant.clone()),
+                client_id: profile.resource_as_client_id().to_owned(),
+                registration_generation: profile.resource_as_registration_generation(),
+                scope,
+            },
+            resource_rp: ResourceAsIdpRelyingPartyKey {
+                idp_issuer: resource.relying_party.issuer.clone(),
+                idp_tenant,
+                resource_as_issuer: resource.resource_as_issuer.clone(),
+                resource_as_tenant: resource_tenant,
+                relying_party_client_id: resource.relying_party.client_id.clone(),
+                registration_generation: resource.relying_party.registration_generation,
+            },
+            resource_namespace,
+            expected_resource_claim_tenant: resource_claim_tenant,
+            records,
+        })
+    }
+
+    pub fn snapshot(&self) -> &EnterpriseIdentitySnapshotKey {
+        &self.snapshot
+    }
+    pub fn resource_client(&self) -> &EnterpriseClientKey {
+        &self.resource_client
+    }
+    pub fn resource_as_relying_party(&self) -> &ResourceAsIdpRelyingPartyKey {
+        &self.resource_rp
+    }
+    pub fn resource_namespace(&self) -> &OidcSubjectNamespace {
+        &self.resource_namespace
+    }
+    pub fn name_id_format(&self) -> Option<&str> {
+        self.name_id_format.as_deref()
+    }
+    pub(super) fn review_deadline(&self) -> Instant {
+        self.review_expires_at_monotonic
+    }
+
+    /// Resolves the original SAML assertion and exact same-flow ID-JAG against
+    /// one explicit reviewed row. No positive clock skew extends redemption,
+    /// authentication age, metadata, or the immutable review lifetime.
+    pub fn resolve<'a>(
+        &'a self,
+        current_profile: &EnterpriseProfile,
+        exchanged: &SamlExchangedIdJag,
+        expected_snapshot: &EnterpriseIdentitySnapshotKey,
+        now: SystemTime,
+    ) -> Result<ResolvedSamlEnterpriseSubject<'a>, EnterpriseIdentityError> {
+        if expected_snapshot != &self.snapshot {
+            return Err(EnterpriseIdentityError::SnapshotMismatch);
+        }
+        if current_profile != &self.profile {
+            return Err(EnterpriseIdentityError::ProfileMismatch);
+        }
+        if now < self.reviewed_at
+            || now >= self.review_expires_at
+            || Instant::now() >= self.review_expires_at_monotonic
+        {
+            return Err(EnterpriseIdentityError::ExpiredSnapshot);
+        }
+        let saml = exchanged.saml_assertion();
+        let id_jag = exchanged.id_jag().assertion();
+        let idp_tenant = self
+            .resource_rp
+            .idp_tenant()
+            .map(ConfiguredIdpTenantId::as_str);
+        let resource_tenant = self
+            .expected_resource_claim_tenant
+            .as_ref()
+            .map(ConfiguredResourceAsTenantId::as_str);
+        if saml.issuer() != self.saml_policy.entity_id()
+            || saml.audience() != self.saml_policy.expected_audience()
+            || saml.recipient() != self.saml_policy.expected_acs_recipient()
+            || saml.name_id_format() != self.name_id_format.as_deref()
+            || saml.tenant().map(|tenant| tenant.as_str()) != idp_tenant
+            || exchanged.saml_tenant_attribute_name() != self.saml_policy.tenant_attribute_name()
+            || saml.key_generation() != self.saml_policy.verification_key_generation()
+            || exchanged.saml_policy_generation() != self.saml_policy.policy_generation()
+            || exchanged.saml_metadata_digest() != self.saml_policy.metadata_digest()
+            || id_jag.issuer() != self.resource_rp.idp_issuer()
+            || id_jag.audience() != self.resource_client.issuer()
+            || id_jag.client_id() != self.resource_client.client_id()
+            || id_jag.idp_tenant().map(|tenant| tenant.as_str()) != idp_tenant
+            || id_jag.resource_tenant().map(|tenant| tenant.as_str()) != resource_tenant
+            || id_jag.generation() != self.profile.id_jag_key_generation()
+            || id_jag.resource() != Some(self.profile.resource().as_str())
+        {
+            return Err(EnterpriseIdentityError::TokenBindingMismatch);
+        }
+        let mut expires_at = self
+            .review_expires_at
+            .min(saml.not_on_or_after())
+            .min(exchanged.saml_effective_expires_at())
+            .min(id_jag.expires_at())
+            .min(exchanged.id_jag().effective_expires_at());
+        if let Some(expiry) = self.saml_policy.admitted_metadata().valid_until() {
+            expires_at = expires_at.min(expiry);
+        }
+        if let Some(maximum_age) = self.saml_policy.max_authentication_age() {
+            let expiry = saml
+                .authn_instant()
+                .checked_add(maximum_age)
+                .ok_or(EnterpriseIdentityError::TokenTimeInvalid)?;
+            expires_at = expires_at.min(expiry);
+        }
+        if let Some(disclosure) = id_jag.disclosure() {
+            expires_at = expires_at.min(disclosure.review_expires_at());
+        }
+        if now < saml.issue_instant()
+            || now < saml.not_before()
+            || now < saml.authn_instant()
+            || now < id_jag.issued_at()
+            || now >= expires_at
+        {
+            return Err(EnterpriseIdentityError::TokenTimeInvalid);
+        }
+        let row = self
+            .records
+            .get(saml.subject().as_str())
+            .filter(|row| {
+                row.resource_subject == id_jag.subject().as_str()
+                    && row.audience_subject.as_deref()
+                        == id_jag.audience_subject().map(|subject| subject.as_str())
+            })
+            .ok_or(EnterpriseIdentityError::MappingUnavailable)?;
+        let mut binding = IdentityEncoding::new(b"fastmcp-enterprise-saml-subject-resolution-v1");
+        binding.field(self.snapshot.digest.as_bytes())?;
+        binding.field(saml.assertion_digest().as_bytes())?;
+        binding.field(id_jag.compact_digest().as_bytes())?;
+        binding.field(&[u8::from(id_jag.disclosure().is_some())])?;
+        if let Some(disclosure) = id_jag.disclosure() {
+            binding.field(disclosure.configuration_digest().as_bytes())?;
+        }
+        binding.text(row.local_subject.as_str())?;
+        Ok(ResolvedSamlEnterpriseSubject {
+            local_subject: &row.local_subject,
+            snapshot: &self.snapshot,
+            saml_digest: saml.assertion_digest(),
+            id_jag_digest: id_jag.compact_digest(),
+            binding_digest: binding.finish()?,
+            expires_at,
+        })
+    }
+}
+
+/// Read-only evidence of a preexisting SAML-to-resource subject association.
+/// It does not mint a principal or grant token-redemption authority.
+pub struct ResolvedSamlEnterpriseSubject<'a> {
+    local_subject: &'a LocalEnterpriseSubjectId,
+    snapshot: &'a EnterpriseIdentitySnapshotKey,
+    saml_digest: Sha256Digest,
+    id_jag_digest: Sha256Digest,
+    binding_digest: Sha256Digest,
+    expires_at: SystemTime,
+}
+
+impl ResolvedSamlEnterpriseSubject<'_> {
+    pub fn local_subject(&self) -> &LocalEnterpriseSubjectId {
+        self.local_subject
+    }
+    pub fn snapshot(&self) -> &EnterpriseIdentitySnapshotKey {
+        self.snapshot
+    }
+    pub const fn saml_digest(&self) -> Sha256Digest {
+        self.saml_digest
+    }
+    pub const fn id_jag_digest(&self) -> Sha256Digest {
+        self.id_jag_digest
+    }
+    pub const fn binding_digest(&self) -> Sha256Digest {
+        self.binding_digest
+    }
+    pub const fn expires_at(&self) -> SystemTime {
+        self.expires_at
+    }
+}
+
 pub struct ClientSessionSubjectKey<'a> {
     registration: &'a ClientIdpRelyingPartyKey,
     namespace: &'a OidcSubjectNamespace,
@@ -912,6 +1260,14 @@ fn admit_mappings(
     mappings: Vec<PreexistingEnterpriseSubjectMapping>,
     audience_required: bool,
 ) -> Result<BTreeMap<String, MappingRecord>, EnterpriseIdentityError> {
+    admit_mappings_for_namespace(mappings, audience_required, false)
+}
+
+fn admit_mappings_for_namespace(
+    mappings: Vec<PreexistingEnterpriseSubjectMapping>,
+    audience_required: bool,
+    saml: bool,
+) -> Result<BTreeMap<String, MappingRecord>, EnterpriseIdentityError> {
     if mappings.len() > MAX_ENTERPRISE_SUBJECT_MAPPINGS {
         return Err(EnterpriseIdentityError::CapacityExceeded);
     }
@@ -919,7 +1275,12 @@ fn admit_mappings(
     let mut resource_subjects = BTreeSet::new();
     let mut audience_subjects = BTreeSet::new();
     for mapping in mappings {
-        if !valid_oidc_subject(&mapping.client_subject)
+        let valid_client = if saml {
+            admit_text(&mapping.client_subject, MAX_IDENTIFIER_BYTES).is_ok()
+        } else {
+            valid_oidc_subject(&mapping.client_subject)
+        };
+        if !valid_client
             || !valid_oidc_subject(&mapping.resource_subject)
             || admit_text(&mapping.local_subject, MAX_IDENTIFIER_BYTES).is_err()
             || mapping.resource_audience_subject.is_some() != audience_required
@@ -1281,6 +1642,81 @@ fn snapshot_digest(
     encoded.finish()
 }
 
+fn saml_snapshot_digest(
+    configuration: &EnterpriseSamlIdentityConfiguration,
+    profile: Sha256Digest,
+    policy: &SamlIdentityProviderPolicy,
+    inventory: &BTreeMap<String, (String, u64)>,
+    records: &BTreeMap<String, MappingRecord>,
+    resource_sector: Option<&OidcSectorDocumentReview>,
+) -> Result<Sha256Digest, EnterpriseIdentityError> {
+    let mut encoded = IdentityEncoding::new(b"fastmcp-enterprise-saml-identity-snapshot-v1");
+    encoded.field(profile.as_bytes())?;
+    encoded.text(&configuration.snapshot.id)?;
+    encoded.number(configuration.snapshot.generation)?;
+    encoded.time(configuration.snapshot.reviewed_at)?;
+    encoded.time(configuration.snapshot.review_expires_at)?;
+    encoded.number(configuration.profile_policy_generation)?;
+    encoded.text(&configuration.trust_domains.client)?;
+    encoded.text(&configuration.trust_domains.idp)?;
+    encoded.text(&configuration.trust_domains.resource_as)?;
+    encoded.text(match &configuration.idp_tenancy {
+        EnterpriseIdpTenancyConfiguration::SingleTenant => "single",
+        EnterpriseIdpTenancyConfiguration::MultiTenant { .. } => "multi",
+    })?;
+    encoded.text(match &configuration.resource_as_tenancy {
+        EnterpriseResourceAsTenancyConfiguration::SingleTenant { .. } => "single",
+        EnterpriseResourceAsTenancyConfiguration::MultiTenant { .. } => "multi",
+    })?;
+    encoded.text(match &configuration.client_id_model {
+        EnterpriseClientIdModel::Global { .. } => "global",
+        EnterpriseClientIdModel::TenantScoped => "tenant-scoped",
+    })?;
+    encoded.text(policy.entity_id())?;
+    encoded.text(policy.expected_audience())?;
+    encoded.text(policy.expected_acs_recipient())?;
+    encoded.optional(policy.tenant())?;
+    encoded.text(policy.tenant_attribute_name())?;
+    encoded.number(policy.policy_generation())?;
+    encoded.number(policy.verification_key_generation())?;
+    encoded.field(policy.metadata_digest().as_bytes())?;
+    encoded.optional(configuration.name_id_format.as_deref())?;
+    encoded.field(&[u8::from(policy.max_authentication_age().is_some())])?;
+    if let Some(age) = policy.max_authentication_age() {
+        encoded.number(age.as_secs())?;
+        encoded.number(u64::from(age.subsec_nanos()))?;
+    }
+    encode_rp(
+        &mut encoded,
+        &configuration.resource_as_relying_party.relying_party,
+    )?;
+    encoded.field(&[u8::from(resource_sector.is_some())])?;
+    if let Some(review) = resource_sector {
+        encoded.field(review.binding_digest().as_bytes())?;
+    }
+    encoded.text(&configuration.resource_as_relying_party.resource_as_issuer)?;
+    encoded.text(&configuration.resource_as_relying_party.resource_as_tenant)?;
+    encoded.optional(configuration.tenant_relationship.idp_tenant.as_deref())?;
+    encoded.text(&configuration.tenant_relationship.resource_as_tenant)?;
+    encoded.number(configuration.tenant_relationship.generation)?;
+    encoded.number(configuration.cross_domain_binding_generation)?;
+    encoded.number(configuration.subject_continuity_generation)?;
+    encoded.number(inventory.len() as u64)?;
+    for (client, (tenant, generation)) in inventory {
+        encoded.text(client)?;
+        encoded.text(tenant)?;
+        encoded.number(*generation)?;
+    }
+    encoded.number(records.len() as u64)?;
+    for (saml_subject, record) in records {
+        encoded.text(saml_subject)?;
+        encoded.text(&record.resource_subject)?;
+        encoded.optional(record.audience_subject.as_deref())?;
+        encoded.text(record.local_subject.as_str())?;
+    }
+    encoded.finish()
+}
+
 macro_rules! redacted_debug {
     ($($name:ty),+ $(,)?) => {$ (
         impl fmt::Debug for $name {
@@ -1302,6 +1738,7 @@ redacted_debug!(
     EnterpriseIdentityTrustDomains,
     EnterpriseIdentitySnapshotConfiguration,
     EnterpriseIdentityConfiguration,
+    EnterpriseSamlIdentityConfiguration,
     PreexistingEnterpriseSubjectMapping,
     ConfiguredIdpTenantId,
     ConfiguredResourceAsTenantId,
@@ -1311,9 +1748,11 @@ redacted_debug!(
     ResourceAsIdpRelyingPartyKey,
     EnterpriseIdentitySnapshotKey,
     EnterpriseSubjectMappingTable,
+    EnterpriseSamlSubjectMappingTable,
     ClientSessionSubjectKey<'_>,
     EnterpriseSubjectKey<'_>,
     ResolvedEnterpriseSubject<'_>,
+    ResolvedSamlEnterpriseSubject<'_>,
 );
 
 #[cfg(test)]

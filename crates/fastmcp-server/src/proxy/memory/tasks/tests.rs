@@ -833,6 +833,84 @@ fn native_async_stdio_tasks_receipt_survives_cancellation_and_connection_remains
 }
 
 #[test]
+fn native_async_stdio_proxy_stop_preserves_only_a_committed_task_creation_receipt() {
+    run(|cx| async move {
+        for task_receipt in [false, true] {
+            let stop = McpRequestCancellation::new();
+            let result = if task_receipt {
+                task_response(2, "task", &task(&timestamp(), "working"))
+            } else {
+                serde_json::to_string(&response(2, json!({"resultType":"complete","content":[]})))
+                    .unwrap()
+            };
+            let frames = [
+                serde_json::to_string(&response(1, discovery(true))).unwrap(),
+                result,
+            ]
+            .into_iter()
+            .map(|frame| format!("{frame}\n").into_bytes())
+            .collect();
+            let output = Arc::new(StdMutex::new(Vec::new()));
+            let client = MemoryClient::builder(ClientInfo {
+                name: "native-gateway".to_owned(),
+                version: "1".to_owned(),
+            })
+            .with_tasks()
+            .connect_stdio_io(
+                &cx,
+                NativeReader {
+                    frames,
+                    offset: 0,
+                    delivered: 0,
+                    cancellation: Some(stop.clone()),
+                },
+                NativeWriter(output.clone()),
+            )
+            .await
+            .unwrap();
+            let mut backend = ProxyMemoryClient::new(client).unwrap();
+            // Publish the exact shared close signal during ingress, after the
+            // native driver consumes the complete response but before the
+            // proxy chooses its result. No caller cancellation is involved.
+            backend.stop = stop.clone();
+            let prepared = backend
+                .prepare_native_memory_tasks_core_request()
+                .unwrap()
+                .unwrap();
+            let ctx = context(&cx, "owner");
+            let request = CoreRequest::decode(
+                ProtocolEra::Modern2026,
+                "tools/call",
+                Some(&json!({"name":"work","arguments":{}})),
+            )
+            .unwrap();
+            let result = prepared
+                .into_execution()
+                .execute(&ctx, request, &mut |_| {})
+                .await;
+            if task_receipt {
+                assert!(matches!(
+                    result,
+                    Ok(CoreResult::Final(FinalCoreResult::ToolsCallTask { .. }))
+                ));
+            } else {
+                assert_eq!(result.unwrap_err().code, McpErrorCode::RequestCancelled);
+            }
+            assert!(stop.is_cancel_requested());
+            assert!(ctx.ensure_live().is_ok());
+            assert!(backend.prepare_native_memory_request().is_err());
+            backend.close(&cx).await.unwrap();
+            let wire = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+            let methods: Vec<String> = wire
+                .lines()
+                .map(|line| serde_json::from_str::<JsonRpcRequest>(line).unwrap().method)
+                .collect();
+            assert_eq!(methods, ["server/discover", "tools/call"]);
+        }
+    });
+}
+
+#[test]
 fn native_async_stdio_task_read_withholds_same_turn_cancelled_result_and_reuses_connection() {
     run(|cx| async move {
         let timestamp = timestamp();

@@ -273,6 +273,8 @@ impl OAuthParameterEndpoint {
                 "resource" => Some(OAuthParameterName::Resource),
                 "scope" => Some(OAuthParameterName::Scope),
                 "state" => Some(OAuthParameterName::State),
+                "nonce" => Some(OAuthParameterName::Nonce),
+                "response_mode" => Some(OAuthParameterName::ResponseMode),
                 "code_challenge" => Some(OAuthParameterName::CodeChallenge),
                 "code_challenge_method" => Some(OAuthParameterName::CodeChallengeMethod),
                 _ => None,
@@ -339,6 +341,10 @@ pub enum OAuthParameterName {
     Scope,
     /// `state`
     State,
+    /// OIDC `nonce`, bound to an authorization code when OIDC is enabled.
+    Nonce,
+    /// OIDC `response_mode`; this issuer supports only `query`.
+    ResponseMode,
     /// `code_challenge`
     CodeChallenge,
     /// `code_challenge_method`
@@ -591,10 +597,13 @@ impl OAuthHttpRoutes {
         })
     }
 
-    /// Adds fixed OIDC discovery, JWKS and UserInfo routes for a provider that has
-    /// already entered signer activation. The provider must be layered over
-    /// this exact OAuth server; neither issuer nor endpoint paths are inferred
-    /// from requests.
+    /// Adds OIDC discovery, JWKS and UserInfo, and connects OpenID authorization
+    /// codes to asynchronous signed ID-token responses on the native listener.
+    /// The provider must have entered signer activation and be layered over
+    /// this exact OAuth server. Successful activation is required before an
+    /// OpenID code can be exchanged; neither issuer nor paths are inferred
+    /// from requests. Refresh responses rotate OAuth credentials without a new
+    /// ID token. This remains the bounded single-process development issuer.
     #[cfg(feature = "builtin-auth-server")]
     pub fn with_oidc(
         mut self,
@@ -2745,7 +2754,7 @@ impl CodeChallengeMethod {
 /// The raw code is returned once by [`OAuthServer::authorize`]; server state
 /// indexes this metadata by a domain-separated digest and never retains the
 /// raw credential.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuthorizationCode {
     /// Client ID this code was issued to.
     pub client_id: String,
@@ -2769,6 +2778,10 @@ pub struct AuthorizationCode {
     pub state: Option<String>,
     /// Exact client registration that received the authorization decision.
     registration_epoch: OAuthRegistrationEpoch,
+    /// Original OIDC nonce; never supplied by the token request.
+    oidc_nonce: Option<String>,
+    /// Authentication time asserted by the installed consent backend.
+    authenticated_at: Option<i64>,
 }
 
 impl std::fmt::Debug for AuthorizationCode {
@@ -2781,6 +2794,7 @@ impl std::fmt::Debug for AuthorizationCode {
             .field("code_challenge_len", &self.code_challenge.len())
             .field("subject_present", &self.subject.is_some())
             .field("state_present", &self.state.is_some())
+            .field("nonce_present", &self.oidc_nonce.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -3241,6 +3255,7 @@ struct AuthorizationApprovalBinding {
     scopes: Vec<String>,
     resource: Option<String>,
     state: Option<String>,
+    oidc_nonce: Option<String>,
     code_challenge: String,
     code_challenge_method: CodeChallengeMethod,
     registration_epoch: OAuthRegistrationEpoch,
@@ -3287,6 +3302,12 @@ impl AuthorizationApprovalRequest {
         self.binding.state.as_deref()
     }
 
+    /// Original bounded OIDC nonce, if this is an OpenID authorization.
+    #[must_use]
+    pub fn oidc_nonce(&self) -> Option<&str> {
+        self.binding.oidc_nonce.as_deref()
+    }
+
     /// S256 PKCE challenge identifier.
     #[must_use]
     pub fn code_challenge(&self) -> &str {
@@ -3319,6 +3340,7 @@ impl AuthorizationApprovalRequest {
             approved_scopes,
             approved_resource,
             generation,
+            authenticated_at: None,
         })
     }
 }
@@ -3348,6 +3370,19 @@ pub struct AuthorizationApprovalDecision {
     approved_scopes: Vec<String>,
     approved_resource: Option<String>,
     generation: AuthorizationApprovalGeneration,
+    authenticated_at: Option<i64>,
+}
+
+impl AuthorizationApprovalDecision {
+    /// Attaches the resource owner's actual authentication time, in Unix
+    /// seconds, as established by this deployment's authentication backend.
+    /// The framework never substitutes authorization-code or token issuance
+    /// time for an existing login. OIDC omits `auth_time` when it is absent.
+    pub fn with_authentication_time(mut self, authenticated_at: i64) -> Result<Self, OAuthError> {
+        validate_authentication_time(authenticated_at)?;
+        self.authenticated_at = Some(authenticated_at);
+        Ok(self)
+    }
 }
 
 impl std::fmt::Debug for AuthorizationApprovalDecision {
@@ -4099,10 +4134,10 @@ impl OAuthServerState {
 }
 
 struct PreparedTokenPair {
-    access_value: String,
+    access_value: Zeroizing<String>,
     access_digest: CredentialDigest,
     access_metadata: StoredOAuthToken,
-    refresh_value: String,
+    refresh_value: Zeroizing<String>,
     refresh_digest: CredentialDigest,
     refresh_metadata: StoredOAuthToken,
     access_lifetime_secs: u64,
@@ -4114,17 +4149,17 @@ impl PreparedTokenPair {
     }
 
     fn into_response_and_records(
-        self,
+        mut self,
     ) -> (
         TokenResponse,
         (CredentialDigest, StoredOAuthToken),
         (CredentialDigest, StoredOAuthToken),
     ) {
         let response = TokenResponse {
-            access_token: self.access_value,
+            access_token: std::mem::take(&mut *self.access_value),
             token_type: self.access_metadata.token_type.as_str().to_string(),
             expires_in: self.access_lifetime_secs,
-            refresh_token: Some(self.refresh_value),
+            refresh_token: Some(std::mem::take(&mut *self.refresh_value)),
             scope: if self.access_metadata.scopes.is_empty() {
                 None
             } else {
@@ -4136,6 +4171,33 @@ impl PreparedTokenPair {
             (self.access_digest, self.access_metadata),
             (self.refresh_digest, self.refresh_metadata),
         )
+    }
+}
+
+/// Uncommitted, request-owned credentials. Dropping this value, including
+/// while an external signer is pending, zeroizes both raw token candidates.
+pub(crate) struct PreparedAuthorizationCodeExchange {
+    code_digest: CredentialDigest,
+    authorization: AuthorizationCode,
+    tokens: PreparedTokenPair,
+}
+
+#[cfg(feature = "builtin-auth-server")]
+impl PreparedAuthorizationCodeExchange {
+    pub(crate) fn access_metadata(&self) -> &OAuthToken {
+        &self.tokens.access_metadata.metadata
+    }
+
+    pub(crate) fn nonce(&self) -> Option<&str> {
+        self.authorization.oidc_nonce.as_deref()
+    }
+
+    pub(crate) const fn authenticated_at(&self) -> Option<i64> {
+        self.authorization.authenticated_at
+    }
+
+    pub(crate) fn requests_openid(&self) -> bool {
+        self.authorization.scopes.iter().any(|scope| scope == "openid")
     }
 }
 
@@ -4731,6 +4793,15 @@ impl OAuthServer {
         self.authorize_with_token_draw(request, draw_security_identifier)
     }
 
+    #[cfg(feature = "builtin-auth-server")]
+    pub(crate) fn authorize_with_oidc_nonce(
+        &self,
+        request: &AuthorizationRequest,
+        nonce: Option<&str>,
+    ) -> Result<(String, String), OAuthError> {
+        self.authorize_with_nonce_and_token_draw(request, nonce, draw_security_identifier)
+    }
+
     /// Builds a safe authorization-error redirect after an authorization
     /// request failed.
     ///
@@ -4788,6 +4859,19 @@ impl OAuthServer {
         F: FnOnce() -> Result<SecurityIdentifier, E>,
         E: std::fmt::Display,
     {
+        self.authorize_with_nonce_and_token_draw(request, None, draw)
+    }
+
+    fn authorize_with_nonce_and_token_draw<F, E>(
+        &self,
+        request: &AuthorizationRequest,
+        nonce: Option<&str>,
+        draw: F,
+    ) -> Result<(String, String), OAuthError>
+    where
+        F: FnOnce() -> Result<SecurityIdentifier, E>,
+        E: std::fmt::Display,
+    {
         validate_client_id_admission(&request.client_id)?;
         if parse_redirect_uri(&request.redirect_uri).is_none() {
             return Err(OAuthError::InvalidRequest(
@@ -4801,6 +4885,12 @@ impl OAuthServer {
         )?;
         validate_optional_authorization_resource(request.resource.as_deref())?;
         let canonical_scopes = canonicalize_request_scopes(&request.scopes)?;
+        validate_optional_authorization_value(nonce, 1_024, "OIDC nonce is outside admitted bounds")?;
+        if nonce.is_some() && !canonical_scopes.iter().any(|scope| scope == "openid") {
+            return Err(OAuthError::InvalidRequest(
+                "OIDC nonce requires the openid scope".to_string(),
+            ));
+        }
 
         // Validate response_type
         if request.response_type != "code" {
@@ -4857,6 +4947,7 @@ impl OAuthServer {
                 scopes: canonical_scopes.clone(),
                 resource: request.resource.clone(),
                 state: request.state.clone(),
+                oidc_nonce: nonce.map(str::to_owned),
                 code_challenge: request.code_challenge.clone(),
                 code_challenge_method: request.code_challenge_method,
                 registration_epoch: approved_registration_epoch,
@@ -4894,6 +4985,9 @@ impl OAuthServer {
         // denial, backend error, cancellation, or binding mismatch reaches
         // either random generation or mutable OAuth state.
         let subject = approval.subject;
+        if let Some(authenticated_at) = approval.authenticated_at {
+            validate_authentication_time(authenticated_at)?;
+        }
 
         // Generate authorization code
         let code_value = generate_token_with_draw(draw)?;
@@ -4948,6 +5042,8 @@ impl OAuthServer {
                 subject: Some(subject),
                 state: request.state.clone(),
                 registration_epoch: approved_registration_epoch,
+                oidc_nonce: nonce.map(str::to_owned),
+                authenticated_at: approval.authenticated_at,
             };
             checkpoint_oauth_operation()?;
             state.authorization_codes.insert(code_digest, code);
@@ -5395,8 +5491,34 @@ impl OAuthServer {
     fn token_authorization_code_with_draw<F, E>(
         &self,
         request: &TokenRequest,
-        mut draw: F,
+        draw: F,
     ) -> Result<TokenResponse, OAuthError>
+    where
+        F: FnMut() -> Result<SecurityIdentifier, E>,
+        E: std::fmt::Display,
+    {
+        let prepared = self.prepare_authorization_code_exchange_with_draw(request, draw)?;
+        self.commit_authorization_code_exchange(prepared)
+    }
+
+    #[cfg(feature = "builtin-auth-server")]
+    pub(crate) fn prepare_authorization_code_exchange(
+        &self,
+        request: &TokenRequest,
+    ) -> Result<PreparedAuthorizationCodeExchange, OAuthError> {
+        if request.grant_type != "authorization_code" {
+            return Err(OAuthError::UnsupportedGrantType(
+                OAUTH_GRANT_TYPE_UNSUPPORTED_ERROR.to_string(),
+            ));
+        }
+        self.prepare_authorization_code_exchange_with_draw(request, draw_security_identifier)
+    }
+
+    fn prepare_authorization_code_exchange_with_draw<F, E>(
+        &self,
+        request: &TokenRequest,
+        mut draw: F,
+    ) -> Result<PreparedAuthorizationCodeExchange, OAuthError>
     where
         F: FnMut() -> Result<SecurityIdentifier, E>,
         E: std::fmt::Display,
@@ -5456,11 +5578,10 @@ impl OAuthServer {
             }
         }
 
-        // Validation, capacity admission, credential generation, one-time code
-        // consumption, and token insertion share one write-side critical
-        // section. Failed validation, capacity checks, or either random draw
-        // leaves the authorization code available for a legitimate retry.
-        let (mut state, now, current_registration_epoch) = self
+        // Stage candidates without consuming the code. OIDC retains this exact
+        // snapshot across asynchronous signing; the final commit rechecks its
+        // registration, full code binding, expiry, collisions and capacities.
+        let (state, now, current_registration_epoch) = self
             .state_for_authenticated_resource_checked_mutation(
                 &request.client_id,
                 request.client_secret.as_deref(),
@@ -5529,16 +5650,83 @@ impl OAuthServer {
         }
         ensure_fresh_token_pair(&state, &prepared)?;
         checkpoint_oauth_operation()?;
-        let (response, access, refresh) = prepared.into_response_and_records();
+        Ok(PreparedAuthorizationCodeExchange {
+            code_digest,
+            authorization: auth_code,
+            tokens: prepared,
+        })
+    }
 
-        state
-            .authorization_codes
-            .remove(&code_digest)
-            .ok_or_else(invalid_grant_error)?;
-        state.access_tokens.insert(access.0, access.1);
-        state.refresh_tokens.insert(refresh.0, refresh.1);
+    #[cfg(feature = "builtin-auth-server")]
+    pub(crate) fn validate_authorization_code_exchange(
+        &self,
+        prepared: &PreparedAuthorizationCodeExchange,
+    ) -> Result<(), OAuthError> {
+        checkpoint_oauth_operation()?;
+        let state = self.state.try_read().map_err(|_| {
+            OAuthError::TemporarilyUnavailable("OIDC grant state is busy".to_string())
+        })?;
+        validate_prepared_authorization_code(&state, prepared, Instant::now())
+    }
 
-        Ok(response)
+    pub(crate) fn commit_authorization_code_exchange(
+        &self,
+        prepared: PreparedAuthorizationCodeExchange,
+    ) -> Result<TokenResponse, OAuthError> {
+        let (mut state, now) = self.state_for_mutation()?;
+        self.validate_authorization_code_commit(&state, &prepared, now)?;
+        checkpoint_oauth_operation()?;
+        commit_prepared_authorization_code(&mut state, prepared)
+    }
+
+    /// The native driver calls this on its admitted, drained blocking lane.
+    /// The original caller, transport and absolute exchange deadline must
+    /// remain valid under the winning state lock, after all provider work.
+    #[cfg(feature = "builtin-auth-server")]
+    pub(crate) fn commit_authorization_code_exchange_checked(
+        &self,
+        mut prepared: PreparedAuthorizationCodeExchange,
+        checkpoint: impl Fn() -> Result<(), OAuthError>,
+    ) -> Result<TokenResponse, OAuthError> {
+        let (mut state, now) = self.state_for_mutation()?;
+        checkpoint()?;
+        self.validate_authorization_code_commit(&state, &prepared, now)?;
+        let remaining = prepared.tokens.access_metadata.expires_at
+            .saturating_duration_since(now).as_secs();
+        if remaining == 0 {
+            return Err(invalid_grant_error());
+        }
+        // Both the request and transport/local signing deadline are checked
+        // inside the winning lock, immediately before code consumption.
+        checkpoint_oauth_operation()?;
+        checkpoint()?;
+        prepared.tokens.access_lifetime_secs = remaining;
+        commit_prepared_authorization_code(&mut state, prepared)
+    }
+
+    fn validate_authorization_code_commit(
+        &self,
+        state: &OAuthServerState,
+        prepared: &PreparedAuthorizationCodeExchange,
+        now: Instant,
+    ) -> Result<(), OAuthError> {
+        validate_prepared_authorization_code(state, prepared, now)?;
+        ensure_capacity(
+            state.access_tokens.len(),
+            state.access_token_count_for_client(&prepared.authorization.client_id),
+            self.config.max_access_tokens,
+            self.config.max_access_tokens_per_client,
+            "access tokens",
+        )?;
+        ensure_capacity(
+            state.refresh_tokens.len(),
+            state.refresh_token_count_for_client(&prepared.authorization.client_id),
+            self.config.max_refresh_tokens,
+            self.config.max_refresh_tokens_per_client,
+            "refresh tokens",
+        )?;
+        ensure_fresh_token_pair(state, &prepared.tokens)?;
+        Ok(())
     }
 
     fn token_refresh_token(&self, request: &TokenRequest) -> Result<TokenResponse, OAuthError> {
@@ -5729,8 +5917,8 @@ impl OAuthServer {
         F: FnMut() -> Result<SecurityIdentifier, E>,
         E: std::fmt::Display,
     {
-        let access_value = generate_token_with_draw(&mut draw)?;
-        let refresh_value = generate_token_with_draw(&mut draw)?;
+        let access_value = Zeroizing::new(generate_token_with_draw(&mut draw)?);
+        let refresh_value = Zeroizing::new(generate_token_with_draw(&mut draw)?);
         let access_digest = digest_credential(CredentialKind::AccessToken, &access_value)?;
         let refresh_digest = digest_credential(CredentialKind::RefreshToken, &refresh_value)?;
         // Credential generation may block behind the platform RNG. Token and
@@ -6487,6 +6675,54 @@ fn canonicalize_request_scopes(scopes: &[String]) -> Result<Vec<String>, OAuthEr
         }
     }
     Ok(canonical)
+}
+
+fn commit_prepared_authorization_code(
+    state: &mut OAuthServerState,
+    prepared: PreparedAuthorizationCodeExchange,
+) -> Result<TokenResponse, OAuthError> {
+    state.authorization_codes.remove(&prepared.code_digest).ok_or_else(invalid_grant_error)?;
+    let (response, access, refresh) = prepared.tokens.into_response_and_records();
+    state.access_tokens.insert(access.0, access.1);
+    state.refresh_tokens.insert(refresh.0, refresh.1);
+    Ok(response)
+}
+
+fn validate_prepared_authorization_code(
+    state: &OAuthServerState,
+    prepared: &PreparedAuthorizationCodeExchange,
+    now: Instant,
+) -> Result<(), OAuthError> {
+    let code = &prepared.authorization;
+    if state.authorization_codes.get(&prepared.code_digest) != Some(code)
+        || code.expires_at <= now
+        || prepared.tokens.access_metadata.expires_at <= now
+        || prepared.tokens.refresh_metadata.expires_at <= now
+        || !state.clients.get(&code.client_id).is_some_and(|client| {
+            client.registration_epoch == code.registration_epoch
+                && client.validate_redirect_uri(&code.redirect_uri)
+                && client.validate_scopes(&code.scopes)
+        })
+    {
+        return Err(invalid_grant_error());
+    }
+    Ok(())
+}
+
+fn validate_authentication_time(authenticated_at: i64) -> Result<(), OAuthError> {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .ok_or_else(|| OAuthError::TemporarilyUnavailable(
+            "authentication time authority is unavailable".to_string(),
+        ))?;
+    if authenticated_at < 0 || authenticated_at > now {
+        return Err(OAuthError::InvalidRequest(
+            "authentication time is outside admitted bounds".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_fresh_token_pair(
@@ -9201,6 +9437,8 @@ mod tests {
                 subject: None,
                 state: None,
                 registration_epoch,
+                oidc_nonce: None,
+                authenticated_at: None,
             },
         );
         digest
@@ -11349,6 +11587,7 @@ mod tests {
                 scopes: Vec::new(),
                 resource: None,
                 state: None,
+                oidc_nonce: None,
                 code_challenge: compute_s256_challenge(
                     "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
                 )
@@ -12233,6 +12472,8 @@ mod tests {
             subject: None,
             state: None,
             registration_epoch: test_registration_epoch(1),
+            oidc_nonce: None,
+            authenticated_at: None,
         };
         assert!(!code.is_expired());
     }
@@ -12251,6 +12492,8 @@ mod tests {
             subject: None,
             state: None,
             registration_epoch: test_registration_epoch(1),
+            oidc_nonce: None,
+            authenticated_at: None,
         };
         assert!(code.is_expired());
     }
@@ -12272,6 +12515,8 @@ mod tests {
             subject: None,
             state: None,
             registration_epoch: test_registration_epoch(1),
+            oidc_nonce: None,
+            authenticated_at: None,
         };
         assert!(!code.validate_code_verifier(verifier));
         assert!(!code.validate_code_verifier("wrong"));
@@ -12295,6 +12540,8 @@ mod tests {
             subject: None,
             state: None,
             registration_epoch: test_registration_epoch(1),
+            oidc_nonce: None,
+            authenticated_at: None,
         };
         assert!(code.validate_code_verifier(verifier));
         assert!(!code.validate_code_verifier("wrong-verifier"));
@@ -12316,6 +12563,8 @@ mod tests {
             subject: Some("user".to_string()),
             state: Some("state".to_string()),
             registration_epoch: test_registration_epoch(1),
+            oidc_nonce: None,
+            authenticated_at: None,
         };
         let debug = format!("{:?}", code);
         assert!(debug.contains("AuthorizationCode"));
@@ -12511,6 +12760,8 @@ mod tests {
             subject: Some(format!("subject-{CANARY}")),
             state: Some(format!("state-{CANARY}")),
             registration_epoch: test_registration_epoch(1),
+            oidc_nonce: Some(format!("nonce-{CANARY}")),
+            authenticated_at: None,
         };
         let oauth_token = OAuthToken {
             token: String::new(),
@@ -16165,6 +16416,8 @@ mod tests {
                     subject: None,
                     state: None,
                     registration_epoch: test_registration_epoch(1),
+                    oidc_nonce: None,
+                    authenticated_at: None,
                 },
             );
             state.access_tokens.insert(

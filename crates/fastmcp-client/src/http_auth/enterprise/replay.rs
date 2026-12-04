@@ -47,6 +47,7 @@ use super::identity::{EnterpriseIdentitySnapshotKey, profile_digest};
 use super::oidc::{OidcAuthorizationCodeAssertionEvidence, OidcCodeFlowError};
 use super::policy::EnterpriseProfile;
 use super::response::EnterpriseIdentityAssertion;
+use super::saml::{EnterpriseAuthBranch, VerifiedSamlAssertionGrant};
 use crate::http_auth::caller;
 
 /// Persistent MAC provider contracts available through the enterprise client facade.
@@ -206,8 +207,40 @@ pub struct IdentityAssertionReservationEvidence {
     profile_digest: Sha256Digest,
     assertion_expires_at: SystemTime,
     retain_until: SystemTime,
+    saml: Option<SamlAssertionReservationEvidence>,
 }
+
+/// Branch-specific verification authority retained by a durable SAML reservation.
+/// No assertion ID, NameID, XML, or unkeyed assertion digest is persisted here.
+pub struct SamlAssertionReservationEvidence {
+    key_generation: u64,
+    policy_generation: u64,
+    metadata_digest: Sha256Digest,
+}
+
+impl SamlAssertionReservationEvidence {
+    pub const fn key_generation(&self) -> u64 {
+        self.key_generation
+    }
+    pub const fn policy_generation(&self) -> u64 {
+        self.policy_generation
+    }
+    pub const fn metadata_digest(&self) -> Sha256Digest {
+        self.metadata_digest
+    }
+}
+
 impl IdentityAssertionReservationEvidence {
+    pub const fn branch(&self) -> EnterpriseAuthBranch {
+        if self.saml.is_some() {
+            EnterpriseAuthBranch::Saml
+        } else {
+            EnterpriseAuthBranch::Oidc
+        }
+    }
+    pub const fn saml(&self) -> Option<&SamlAssertionReservationEvidence> {
+        self.saml.as_ref()
+    }
     pub const fn flow(&self) -> &IdentityAssertionFlowEvidence {
         &self.flow
     }
@@ -220,6 +253,8 @@ impl IdentityAssertionReservationEvidence {
     pub const fn policy_generation(&self) -> u64 {
         self.policy_generation
     }
+    /// OIDC key generation, or zero for the independently keyed SAML branch.
+    /// SAML adapters read [`Self::saml`] for their verification authority.
     pub const fn oidc_key_generation(&self) -> u64 {
         self.oidc_key_generation
     }
@@ -460,16 +495,153 @@ impl IdentityAssertionReplay {
             .ok_or(IdentityAssertionReplayError::InvalidLifetime)?;
         deadline = deadline.min(Time::from_nanos(expires));
         check_context(&cx, deadline)?;
+        let reserved = self
+            .reserve_record(
+                &cx,
+                assertion.identity().issuer(),
+                assertion.identity().compact_digest(),
+                evidence,
+                expires_at_monotonic,
+                deadline,
+                &check_origin,
+            )
+            .await?;
+        Ok(ReservedIdentityAssertion {
+            assertion,
+            evidence: reserved.evidence,
+            aliases: reserved.aliases,
+            completed: reserved.completed,
+            store_identity: reserved.store_identity,
+            ring_acknowledgement_digest: reserved.ring_acknowledgement_digest,
+            process: reserved.process,
+            restore: reserved.restore,
+            expires_at_monotonic: reserved.expires_at_monotonic,
+        })
+    }
+
+    /// Durably consumes an independently verified SAML assertion on every
+    /// outcome. Its exact issuer and assertion ID determine a domain-separated
+    /// replay identity, so a fresh process-local replay guard, different XML
+    /// serialization, policy revision, or flow cannot redeem the same ID again.
+    /// The atomic MAC-alias transaction and restore receipt are the same ones
+    /// required for OIDC. This does not manufacture browser or ACS custody.
+    pub async fn reserve_saml(
+        &self,
+        cx: &Cx,
+        profile: &EnterpriseProfile,
+        grant: VerifiedSamlAssertionGrant,
+        flow: IdentityAssertionFlowEvidence,
+        now: SystemTime,
+        deadline: Time,
+    ) -> Result<ReservedSamlAssertionGrant, IdentityAssertionReplayError> {
+        let started = Instant::now();
+        self.process
+            .verify()
+            .map_err(|_| IdentityAssertionReplayError::ProcessChanged)?;
+        let cx = caller::with_caller(cx, Cx::current)
+            .ok_or(IdentityAssertionReplayError::RuntimeUnavailable)?;
+        let mut deadline = admit_deadline(&cx, deadline)?;
+        if self.backend.store_id() != self.store_id
+            || self.restore.store_id() != self.store_id
+            || self.backend.identity() != &self.store_identity
+        {
+            return Err(IdentityAssertionReplayError::InvalidConfiguration);
+        }
+        if self.restore.is_quarantined() {
+            return Err(IdentityAssertionReplayError::RestoreUnavailable);
+        }
+        if grant.profile() != profile
+            || grant.assertion().issuer() != profile.idp_issuer()
+            || grant.policy_generation() == 0
+            || grant
+                .metadata_valid_until()
+                .is_some_and(|expiry| now >= expiry)
+        {
+            return Err(IdentityAssertionReplayError::InvalidAssertion);
+        }
+        let assertion = grant.assertion();
+        if now < assertion.issue_instant()
+            || now < assertion.not_before()
+            || now >= assertion.not_on_or_after()
+        {
+            return Err(IdentityAssertionReplayError::InvalidLifetime);
+        }
+        let retain_until = assertion
+            .not_on_or_after()
+            .checked_add(MAX_ENTERPRISE_CLOCK_SKEW)
+            .ok_or(IdentityAssertionReplayError::InvalidLifetime)?;
+        let _ = timestamp(now)?;
+        let _ = timestamp(retain_until)?;
+        let evidence = IdentityAssertionReservationEvidence {
+            flow,
+            idp_client_id: profile.idp_client_id().to_owned(),
+            idp_registration_generation: profile.idp_registration_generation(),
+            policy_generation: profile.policy_generation(),
+            // SAML verification authority is never presented as OIDC authority.
+            oidc_key_generation: 0,
+            profile_digest: profile_digest(profile)
+                .map_err(|_| IdentityAssertionReplayError::InvalidConfiguration)?,
+            assertion_expires_at: assertion.not_on_or_after(),
+            retain_until,
+            saml: Some(SamlAssertionReservationEvidence {
+                key_generation: assertion.key_generation(),
+                policy_generation: grant.policy_generation(),
+                metadata_digest: grant.metadata_digest(),
+            }),
+        };
+        let mut replay_identity = b"fastmcp-saml-assertion-id-v1".to_vec();
+        put_field(
+            &mut replay_identity,
+            assertion.assertion_id().as_bytes(),
+            MAX_RECORD_BYTES,
+        )?;
+        let replay_digest = sha256_bounded(&replay_identity, MAX_RECORD_BYTES)
+            .map_err(|_| IdentityAssertionReplayError::InvalidAssertion)?;
+        let expires_at = grant.effective_expires_at();
+        let remaining = expires_at
+            .duration_since(now)
+            .map_err(|_| IdentityAssertionReplayError::InvalidLifetime)?;
+        let expires_at_monotonic = started
+            .checked_add(remaining)
+            .ok_or(IdentityAssertionReplayError::InvalidLifetime)?;
+        let operation_remaining = remaining.min(MAX_ASSERTION_RESERVATION_DURATION);
+        let expires = cx
+            .now()
+            .as_nanos()
+            .checked_add(operation_remaining.as_nanos() as u64)
+            .ok_or(IdentityAssertionReplayError::InvalidLifetime)?;
+        deadline = deadline.min(Time::from_nanos(expires));
+        check_context(&cx, deadline)?;
+        let reserved = self
+            .reserve_record(
+                &cx,
+                assertion.issuer(),
+                replay_digest,
+                evidence,
+                expires_at_monotonic,
+                deadline,
+                &|| Ok(()),
+            )
+            .await?;
+        Ok(ReservedSamlAssertionGrant { grant, reserved })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reserve_record(
+        &self,
+        cx: &Cx,
+        issuer: &str,
+        assertion_digest: Sha256Digest,
+        evidence: IdentityAssertionReservationEvidence,
+        expires_at_monotonic: Instant,
+        deadline: Time,
+        check_origin: &impl Fn() -> Result<(), IdentityAssertionReplayError>,
+    ) -> Result<CompletedAssertionReservation, IdentityAssertionReplayError> {
         let _permit = ReservationPermit::new(&self.pending)?;
-        within(&cx, &self.process, deadline, &check_origin, async {
+        within(cx, &self.process, deadline, check_origin, async {
             let aliases = self
                 .digests
-                .derive_identity_assertion(
-                    &cx,
-                    assertion.identity().issuer(),
-                    &assertion.identity().compact_digest(),
-                    deadline,
-                )
+                .derive_identity_assertion(cx, issuer, &assertion_digest, deadline)
                 .await
                 .map_err(|_| IdentityAssertionReplayError::DigestUnavailable)?;
             check_origin()?;
@@ -482,14 +654,14 @@ impl IdentityAssertionReplay {
             )?;
             let fence = self
                 .restore
-                .prepare_write(&cx, record_digest, deadline)
+                .prepare_write(cx, record_digest, deadline)
                 .await
                 .map_err(|_| IdentityAssertionReplayError::RestoreUnavailable)?;
             check_origin()?;
             // A store transaction cannot outlive its independently issued
             // write fence, even when the caller's overall budget is longer.
             let store_deadline = deadline.min(fence.expires_at());
-            check_context(&cx, store_deadline)?;
+            check_context(cx, store_deadline)?;
             let request = IdentityAssertionReservationRequest {
                 store_identity: &self.store_identity,
                 aliases: &aliases,
@@ -498,19 +670,19 @@ impl IdentityAssertionReplay {
                 fence: &fence,
                 deadline: store_deadline,
             };
-            let result = within(&cx, &self.process, store_deadline, &check_origin, async {
-                check_context(&cx, store_deadline)?;
+            let result = within(cx, &self.process, store_deadline, check_origin, async {
+                check_context(cx, store_deadline)?;
                 check_origin()?;
                 self.process
                     .verify()
                     .map_err(|_| IdentityAssertionReplayError::ProcessChanged)?;
                 self.backend
-                    .reserve_all(&cx, request)
+                    .reserve_all(cx, request)
                     .await
                     .map_err(|_| IdentityAssertionReplayError::StoreUnavailable)
             })
             .await?;
-            check_context(&cx, store_deadline)?;
+            check_context(cx, store_deadline)?;
             check_origin()?;
             let IdentityAssertionStoreResult::Committed { decision, receipt } = result else {
                 return Err(IdentityAssertionReplayError::UnknownStoreOutcome);
@@ -521,10 +693,10 @@ impl IdentityAssertionReplay {
             }
             let completed = self
                 .restore
-                .complete_write(&cx, fence, receipt, deadline)
+                .complete_write(cx, fence, receipt, deadline)
                 .await
                 .map_err(|_| IdentityAssertionReplayError::RestoreUnavailable)?;
-            check_context(&cx, deadline)?;
+            check_context(cx, deadline)?;
             check_origin()?;
             if completed.commit_digest() != expected_commit {
                 return Err(IdentityAssertionReplayError::InvalidReceipt);
@@ -536,20 +708,79 @@ impl IdentityAssertionReplay {
                 IdentityAssertionReservationDecision::AlreadyReserved => {
                     Err(IdentityAssertionReplayError::AlreadyReserved)
                 }
-                IdentityAssertionReservationDecision::Reserved => Ok(ReservedIdentityAssertion {
-                    assertion,
-                    evidence,
-                    aliases,
-                    completed,
-                    store_identity: self.store_identity.clone(),
-                    ring_acknowledgement_digest: self.ring_acknowledgement_digest,
-                    process: self.process,
-                    restore: self.restore.clone(),
-                    expires_at_monotonic,
-                }),
+                IdentityAssertionReservationDecision::Reserved => {
+                    Ok(CompletedAssertionReservation {
+                        evidence,
+                        aliases,
+                        completed,
+                        store_identity: self.store_identity.clone(),
+                        ring_acknowledgement_digest: self.ring_acknowledgement_digest,
+                        process: self.process,
+                        restore: self.restore.clone(),
+                        expires_at_monotonic,
+                    })
+                }
             }
         })
         .await
+    }
+}
+
+struct CompletedAssertionReservation {
+    evidence: IdentityAssertionReservationEvidence,
+    aliases: PersistentReplayAliasSet,
+    completed: CompletedRestoreWrite,
+    store_identity: IdentityAssertionStoreIdentity,
+    ring_acknowledgement_digest: Sha256Digest,
+    process: ProcessBoundToken,
+    restore: RegisteredRestoreStore,
+    expires_at_monotonic: Instant,
+}
+
+/// Exclusive SAML grant whose complete alias set has a durable reservation and
+/// an accepted restore-authority receipt. It cannot be cloned, released, or
+/// converted back to a locally admitted grant.
+pub struct ReservedSamlAssertionGrant {
+    grant: VerifiedSamlAssertionGrant,
+    reserved: CompletedAssertionReservation,
+}
+
+impl ReservedSamlAssertionGrant {
+    pub fn assertion(&self) -> &super::saml::VerifiedSamlAssertion {
+        self.grant.assertion()
+    }
+    pub fn evidence(&self) -> &IdentityAssertionReservationEvidence {
+        &self.reserved.evidence
+    }
+    pub fn alias_set_digest(&self) -> Sha256Digest {
+        self.reserved.aliases.digest()
+    }
+    pub fn commit_digest(&self) -> [u8; 32] {
+        self.reserved.completed.commit_digest()
+    }
+    pub(super) fn into_exchange(
+        self,
+        profile: &EnterpriseProfile,
+    ) -> Result<
+        (VerifiedSamlAssertionGrant, IdentityAssertionExchangeGuard),
+        IdentityAssertionReplayError,
+    > {
+        if self.grant.profile() != profile
+            || self.reserved.evidence.branch() != EnterpriseAuthBranch::Saml
+            || self.reserved.evidence.profile_digest
+                != profile_digest(profile)
+                    .map_err(|_| IdentityAssertionReplayError::InvalidConfiguration)?
+        {
+            return Err(IdentityAssertionReplayError::InvalidAssertion);
+        }
+        let guard = IdentityAssertionExchangeGuard {
+            process: self.reserved.process,
+            restore: self.reserved.restore,
+            identity_expires_at_monotonic: self.reserved.expires_at_monotonic,
+            authorization_code_evidence: None,
+        };
+        guard.check()?;
+        Ok((self.grant, guard))
     }
 }
 
@@ -731,6 +962,7 @@ fn evidence(
             .map_err(|_| IdentityAssertionReplayError::InvalidConfiguration)?,
         assertion_expires_at: identity.expires_at(),
         retain_until,
+        saml: None,
     })
 }
 
@@ -764,6 +996,14 @@ fn record_digest(
     bytes.extend_from_slice(evidence.profile_digest.as_bytes());
     bytes.extend_from_slice(&timestamp(evidence.assertion_expires_at)?);
     bytes.extend_from_slice(&timestamp(evidence.retain_until)?);
+    // Preserve the existing OIDC record representation. SAML adds an explicit
+    // branch marker and its independently admitted verification authority.
+    if let Some(saml) = &evidence.saml {
+        bytes.extend_from_slice(b"FMCPSAML\x01");
+        bytes.extend_from_slice(&saml.key_generation.to_be_bytes());
+        bytes.extend_from_slice(&saml.policy_generation.to_be_bytes());
+        bytes.extend_from_slice(saml.metadata_digest.as_bytes());
+    }
     sha256_bounded(&bytes, MAX_RECORD_BYTES)
         .map(Sha256Digest::into_bytes)
         .map_err(|_| IdentityAssertionReplayError::InvalidConfiguration)
