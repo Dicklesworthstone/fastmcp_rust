@@ -1277,12 +1277,15 @@ fn validate_conditions(
         expectations.time.max_lifetime(),
     )?;
 
-    // SAML 2.0 Core §2.5.1.1: fail closed on any unimplemented condition element.
+    // SAML 2.0 Core §2.5.1.1: fail closed on any unimplemented condition element
+    // or smuggled non-whitespace text inside Conditions / AudienceRestriction.
+    ensure_no_non_ws_text(conditions_el)?;
     let mut saw_restriction = false;
     for child in conditions_el.child_elements() {
         if !child.is_element(NS_SAML2_ASSERTION, "AudienceRestriction") {
             return Err(SamlVerificationError::InvalidClaims);
         }
+        ensure_no_non_ws_text(child)?;
         saw_restriction = true;
         let mut matched = false;
         for aud in child.child_elements() {
@@ -3496,6 +3499,39 @@ mod tests {
             )
             .unwrap_err(),
             SamlVerificationError::InvalidClaims
+        );
+
+        // 12. Smuggled non-whitespace text inside <saml:Conditions> MUST fail InvalidStructure.
+        let unsigned_cond_text = format!(
+            concat!(
+                r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_assert_cond_text" Version="2.0" IssueInstant="{issue}">"#,
+                r#"<saml:Issuer>{issuer}</saml:Issuer>"#,
+                r#"<saml:Subject><saml:NameID>alice-saml-sub</saml:NameID>"#,
+                r#"<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">"#,
+                r#"<saml:SubjectConfirmationData Recipient="{rec}" NotOnOrAfter="{after}" InResponseTo="_req_12345"/>"#,
+                r#"</saml:SubjectConfirmation></saml:Subject>"#,
+                r#"<saml:Conditions NotBefore="{before}" NotOnOrAfter="{after}">smuggled<saml:AudienceRestriction><saml:Audience>{aud}</saml:Audience></saml:AudienceRestriction></saml:Conditions>"#,
+                r#"<saml:AuthnStatement AuthnInstant="{authn}"/>"#,
+                r#"</saml:Assertion>"#
+            ),
+            issue = ISSUE,
+            issuer = ISSUER,
+            rec = RECIPIENT,
+            before = NOT_BEFORE,
+            after = NOT_AFTER,
+            aud = AUDIENCE,
+            authn = AUTHN,
+        );
+        let signed_cond_text = sign_raw_assertion(&unsigned_cond_text, "_assert_cond_text");
+        assert_eq!(
+            verify_saml_assertion(
+                signed_cond_text.as_bytes(),
+                &keys(),
+                &base_expectations(),
+                now(),
+            )
+            .unwrap_err(),
+            SamlVerificationError::InvalidStructure
         );
     }
 }
