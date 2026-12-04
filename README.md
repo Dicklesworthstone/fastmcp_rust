@@ -2368,6 +2368,54 @@ The profile without `builtin-auth-server` retains its development-only salted
 SHA-256 verifier. This change does not promote the in-memory issuer to durable
 or production-qualified OAuth/OIDC support.
 
+### Built-in OpenID authorization-code flow (current source tree)
+
+With `builtin-auth-server`, `OAuthHttpRoutes::with_oidc(provider)` connects the
+native authorization and token endpoints to the configured `OidcProvider`.
+An approved `openid` authorization-code exchange with S256 PKCE returns its
+access and refresh credentials together with an externally signed RS256
+`id_token`. Before serving these exchanges, install the provider's signer
+activation store and public-JWKS read-back verifier, publish the configured
+keys, and complete `activate_id_token_signing`. Applications still supply
+their authentication/consent backend through `OAuthServer::with_approval_backend`.
+
+The authorization endpoint retains the original optional `nonce` in the exact
+approved code record. The ID token binds that nonce, issuer, authenticated
+subject, and registered client audience; a token-request parameter cannot
+replace them. A backend can attach its actual login time with
+`AuthorizationApprovalDecision::with_authentication_time`. Without that
+evidence, the ID token omits `auth_time`. Duplicate or empty nonce values fail
+before code issuance. The supported response mode is `query`; controls needing
+additional session evidence, including `max_age`, `prompt`, `claims`,
+`acr_values`, request objects and `request_uri`, are explicitly rejected.
+
+Native token exchanges use one absolute five-second ceiling, shortened by the
+caller's deadline, from credential preparation through finalization. Client
+verification, application claims callbacks and activation-store preparation
+run on an admitted blocking worker. Only the external asynchronous signer runs
+on the listener's asynchronous lane. Prepared access and refresh credentials
+remain inactive in zeroizing storage while signing is pending. Finalization
+uses another admitted blocking worker for activation-store updates and the
+issuer-state lock. It rechecks the complete code, registration, expiry,
+capacity, cancellation and original deadline under that lock before committing.
+Workers retain their admission permit and candidate credentials until their
+callbacks retire; cancellation and shutdown drain this work, and late callbacks
+cannot activate credentials. Signing failure or a competing redemption exposes
+no candidate credentials. A disconnect after the successful commit still has
+ordinary at-most-once delivery semantics: the consumed code cannot be replayed.
+
+Only grants containing `openid` receive an ID token. Refresh exchanges rotate
+the refresh family and deliberately omit a new ID token; they neither invent a
+new login time nor reuse the original nonce for another authentication event.
+The native emitter retains the existing OAuth client-authentication status
+rule: failed Basic authentication receives 401 with a matching challenge;
+body or public-client authentication failures receive 400. Token responses and
+errors carry `Cache-Control: no-store` and `Pragma: no-cache`.
+
+This adds a usable OpenID code flow to the existing process-local issuer. It
+does not add durable issuer storage, a browser login UI, or a production OIDC
+profile-conformance claim.
+
 ### Enterprise authorization components (native, opt-in)
 
 Enable `enterprise-auth` to use

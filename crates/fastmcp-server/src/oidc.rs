@@ -62,12 +62,15 @@ use fastmcp_protocol::jose::{
     ExternalRs256Signer, ExternalRs256SigningDeadline, JwksEndpointReadBack, JwsSigningError,
     JwsSigningProfile, MAX_JWKS_BYTES, MAX_JWKS_KEYS, MAX_KID_BYTES, Rs256PublicKeyRing,
     Rs256SigningBinding, SigningActivationProfile, SigningActivationReceipt,
+    SelfVerifiedRs256Jws,
     verify_compact_jws_rs256,
 };
 #[cfg(feature = "builtin-auth-server")]
 use url::Url;
 
 use crate::oauth::{OAuthError, OAuthServer, OAuthServerConfig, OAuthToken, validate_oauth_issuer};
+#[cfg(feature = "builtin-auth-server")]
+use crate::oauth::{AuthorizationRequest, PreparedAuthorizationCodeExchange, TokenResponse};
 
 #[cfg(feature = "builtin-auth-server")]
 const MAX_OIDC_NONCE_BYTES: usize = 1_024;
@@ -478,6 +481,58 @@ pub struct IdToken {
     pub raw: String,
     /// The parsed claims.
     pub claims: IdTokenClaims,
+}
+
+/// One committed OpenID authorization-code response. The flattened OAuth
+/// credentials and ID token are serialized together only after the same
+/// authorization code wins its final one-use commit.
+#[cfg(feature = "builtin-auth-server")]
+#[derive(serde::Serialize)]
+pub(crate) struct OidcCodeTokenResponse {
+    #[serde(flatten)]
+    tokens: TokenResponse,
+    id_token: String,
+}
+
+/// Owned output of the admitted blocking preparation lane. No application
+/// claims or activation-store callback is needed to invoke the async signer.
+#[cfg(feature = "builtin-auth-server")]
+pub(crate) struct PreparedOidcIdToken {
+    signer: Arc<ExternalRs256Signer>,
+    signing_claims: BoundedJwsClaims,
+    finalization: OidcIdTokenFinalization,
+}
+
+#[cfg(feature = "builtin-auth-server")]
+struct OidcIdTokenFinalization {
+    claims: IdTokenClaims,
+    binding: Rs256SigningBinding,
+    read_back_keys: AdmittedRsaJwks,
+    dependencies: OidcSigningActivationDependencies,
+    durable_before_sign: OidcSigningActivationStoreRecord,
+    key_ring_generation: u64,
+    signer_key_id: String,
+    signer_key_identity: Vec<u8>,
+}
+
+#[cfg(feature = "builtin-auth-server")]
+pub(crate) struct SignedOidcIdToken {
+    finalization: OidcIdTokenFinalization,
+    signed: SelfVerifiedRs256Jws,
+}
+
+#[cfg(feature = "builtin-auth-server")]
+impl PreparedOidcIdToken {
+    pub(crate) async fn sign(
+        self,
+        cx: &Cx,
+        deadline: ExternalRs256SigningDeadline,
+    ) -> Result<SignedOidcIdToken, OidcError> {
+        let signed = self.signer.sign(
+            cx, JwsSigningProfile::OidcIdToken, self.signing_claims, deadline,
+        ).await.map_err(OidcError::ExternalSigning)?;
+        Ok(SignedOidcIdToken { finalization: self.finalization, signed })
+    }
 }
 
 impl std::fmt::Debug for IdToken {
@@ -1182,6 +1237,21 @@ fn validate_oidc_config(config: &OidcProviderConfig) -> Result<(), OidcError> {
 }
 
 impl OidcProvider {
+    /// Authorizes a code flow and binds its optional nonce to the approved
+    /// request. Authentication time comes only from the installed approval
+    /// backend's evidence; it is never inferred from token issuance time.
+    #[cfg(feature = "builtin-auth-server")]
+    pub fn authorize(
+        &self,
+        request: &AuthorizationRequest,
+        nonce: Option<&str>,
+    ) -> Result<(String, String), OAuthError> {
+        validate_oidc_nonce(nonce).map_err(|_| {
+            OAuthError::InvalidRequest("OIDC nonce is outside admitted bounds".to_string())
+        })?;
+        self.oauth.authorize_with_oidc_nonce(request, nonce)
+    }
+
     /// Creates a new OIDC provider with the given OAuth server.
     ///
     /// # Errors
@@ -1974,15 +2044,137 @@ impl OidcProvider {
         nonce: Option<&str>,
         deadline: ExternalRs256SigningDeadline,
     ) -> Result<IdToken, OidcError> {
-        let access_token_credential = access_token;
-        let access_token = self.validated_oidc_access_token(access_token)?;
+        let authorization = self.validated_oidc_access_token(access_token)?;
+        self.sign_authorized_id_token(cx, &authorization, nonce, None, deadline, || {
+            let revalidated = self.validated_oidc_access_token(access_token)?;
+            if !same_id_token_authorization(&authorization, &revalidated) {
+                return Err(OidcError::SigningError(
+                    "OIDC access-token authorization changed during external signing".to_string(),
+                ));
+            }
+            Ok(())
+        }).await
+    }
+
+    /// Unit-test composition of the production preparation/sign/finalization
+    /// phases. The native adapter owns the real admitted blocking lanes.
+    #[cfg(all(test, feature = "builtin-auth-server"))]
+    async fn complete_authorization_code_exchange(
+        &self,
+        cx: &Cx,
+        prepared: PreparedAuthorizationCodeExchange,
+        deadline: ExternalRs256SigningDeadline,
+        transport_cancelled: impl Fn() -> bool,
+    ) -> Result<OidcCodeTokenResponse, OidcError> {
+        if !prepared.requests_openid() {
+            return Err(OidcError::MissingOpenIdScope);
+        }
+        let started = cx.now();
+        let expires = started.saturating_add_nanos(
+            u64::try_from(deadline.duration().as_nanos()).unwrap_or(u64::MAX),
+        );
+        let expires = cx.budget().deadline.map_or(expires, |caller| caller.min(expires));
+        let checkpoint = || {
+            if transport_cancelled() {
+                return Err(OAuthError::TemporarilyUnavailable(
+                    "OIDC token exchange transport was cancelled".to_string(),
+                ));
+            }
+            oidc_exchange_checkpoint(cx, expires)
+        };
+        let signed = {
+            let signing = self.prepare_authorization_code_id_token(cx, &prepared)?;
+            let sign = signing.sign(cx, deadline);
+            let mut sign = std::pin::pin!(sign);
+            loop {
+                checkpoint()?;
+                let now = cx.now();
+                let wait = std::time::Duration::from_millis(25)
+                    .min(std::time::Duration::from_nanos(expires.duration_since(now)));
+                if let Ok(result) = asupersync::time::timeout(now, wait, sign.as_mut()).await {
+                    break result?;
+                }
+            }
+        };
+        self.finalize_authorization_code_exchange(cx, prepared, signed, checkpoint)
+    }
+
+    #[cfg(feature = "builtin-auth-server")]
+    async fn sign_authorized_id_token(
+        &self,
+        cx: &Cx,
+        access_token: &OAuthToken,
+        nonce: Option<&str>,
+        authenticated_at: Option<i64>,
+        deadline: ExternalRs256SigningDeadline,
+        revalidate: impl Fn() -> Result<(), OidcError>,
+    ) -> Result<IdToken, OidcError> {
+        revalidate()?;
         let subject = access_token
             .subject
             .as_deref()
             .ok_or_else(|| OidcError::ClaimsNotFound("no subject in access token".to_string()))?;
         validate_oidc_nonce(nonce)?;
         let user_claims = self.get_user_claims(subject, &access_token.scopes)?;
+        let prepared = self.prepare_id_token(
+            cx, access_token, nonce, authenticated_at, user_claims,
+        )?;
+        let signed = prepared.sign(cx, deadline).await?;
+        cx.checkpoint().map_err(|_| {
+            OidcError::SigningError("OIDC request cancelled after external signing".to_string())
+        })?;
+        revalidate()?;
+        self.finalize_id_token(cx, signed)
+    }
+
+    /// Native HTTP calls this only on its admitted blocking preparation lane.
+    #[cfg(feature = "builtin-auth-server")]
+    pub(crate) fn prepare_authorization_code_id_token(
+        &self,
+        cx: &Cx,
+        prepared: &PreparedAuthorizationCodeExchange,
+    ) -> Result<PreparedOidcIdToken, OidcError> {
+        if !prepared.requests_openid() {
+            return Err(OidcError::MissingOpenIdScope);
+        }
+        self.oauth.validate_authorization_code_exchange(prepared)?;
+        let metadata = prepared.access_metadata();
+        let subject = metadata.subject.as_deref().ok_or_else(|| {
+            OidcError::ClaimsNotFound("no subject in authorization code".to_string())
+        })?;
+        let user_claims = self.get_user_claims_checked(subject, &metadata.scopes, || {
+            cx.checkpoint().map_err(|_| {
+                OidcError::SigningError("OIDC claims lookup was cancelled before dispatch".to_string())
+            })
+        })?;
+        cx.checkpoint().map_err(|_| {
+            OidcError::SigningError("OIDC claims lookup was cancelled".to_string())
+        })?;
+        self.oauth.validate_authorization_code_exchange(prepared)?;
+        self.prepare_id_token(
+            cx, metadata, prepared.nonce(), prepared.authenticated_at(), user_claims,
+        )
+    }
+
+    #[cfg(feature = "builtin-auth-server")]
+    fn prepare_id_token(
+        &self,
+        cx: &Cx,
+        access_token: &OAuthToken,
+        nonce: Option<&str>,
+        authenticated_at: Option<i64>,
+        user_claims: UserClaims,
+    ) -> Result<PreparedOidcIdToken, OidcError> {
+        let subject = access_token.subject.as_deref().ok_or_else(|| {
+            OidcError::ClaimsNotFound("no subject in ID-token authorization".to_string())
+        })?;
+        validate_oidc_nonce(nonce)?;
         let now = oidc_unix_timestamp()?;
+        if authenticated_at.is_some_and(|time| time < 0 || time > now) {
+            return Err(OidcError::InvalidIdToken(
+                "authentication time is outside ID-token bounds".to_string(),
+            ));
+        }
         let expires_in = access_token
             .expires_at
             .saturating_duration_since(Instant::now())
@@ -2004,7 +2196,7 @@ impl OidcProvider {
             aud: access_token.client_id.clone(),
             exp,
             iat: now,
-            auth_time: None,
+            auth_time: authenticated_at,
             nonce: nonce.map(str::to_string),
             acr: None,
             amr: None,
@@ -2024,6 +2216,9 @@ impl OidcProvider {
         ) = {
             let slot = self.signing_activation.read().map_err(|_| {
                 OidcError::SigningError("OIDC signing activation state is unavailable".to_string())
+            })?;
+            cx.checkpoint().map_err(|_| {
+                OidcError::SigningError("OIDC signing preparation was cancelled".to_string())
             })?;
             let activation = slot.active().ok_or_else(|| {
                 OidcError::SigningError("OIDC signing activation is required".to_string())
@@ -2088,10 +2283,25 @@ impl OidcProvider {
             })?
             .as_bytes()
             .to_vec();
-        let signed = signer
-            .sign(cx, JwsSigningProfile::OidcIdToken, signing_claims, deadline)
-            .await
-            .map_err(OidcError::ExternalSigning)?;
+        Ok(PreparedOidcIdToken {
+            signer,
+            signing_claims,
+            finalization: OidcIdTokenFinalization {
+                claims, binding, read_back_keys, dependencies, durable_before_sign,
+                key_ring_generation, signer_key_id, signer_key_identity,
+            },
+        })
+    }
+
+    /// Native HTTP calls this only on its admitted, drained blocking lane.
+    #[cfg(feature = "builtin-auth-server")]
+    fn finalize_id_token(&self, cx: &Cx, candidate: SignedOidcIdToken) -> Result<IdToken, OidcError> {
+        let SignedOidcIdToken { finalization, signed } = candidate;
+        let OidcIdTokenFinalization {
+            claims, binding, read_back_keys, dependencies, durable_before_sign,
+            key_ring_generation, signer_key_id, signer_key_identity,
+        } = finalization;
+        let exp = claims.exp;
         if signed.binding() != binding {
             return Err(OidcError::SigningError(
                 "external ID-token signing binding changed before exposure".to_string(),
@@ -2100,12 +2310,6 @@ impl OidcProvider {
         cx.checkpoint().map_err(|_| {
             OidcError::SigningError("OIDC request cancelled after external signing".to_string())
         })?;
-        let revalidated = self.validated_oidc_access_token(access_token_credential)?;
-        if !same_id_token_authorization(&access_token, &revalidated) {
-            return Err(OidcError::SigningError(
-                "OIDC access-token authorization changed during external signing".to_string(),
-            ));
-        }
         let next_activation_generation = durable_before_sign
             .activation_generation()
             .checked_add(1)
@@ -2144,6 +2348,9 @@ impl OidcProvider {
             maximum_id_token_expires_at,
             key_id_maximum_id_token_expires_at.clone(),
         )?;
+        cx.checkpoint().map_err(|_| {
+            OidcError::SigningError("OIDC signing finalization was cancelled before dispatch".to_string())
+        })?;
         let committed = dependencies.store.compare_and_set(
             cx,
             Some(durable_before_sign.activation_generation()),
@@ -2194,6 +2401,23 @@ impl OidcProvider {
         Ok(IdToken { raw, claims })
     }
 
+    #[cfg(feature = "builtin-auth-server")]
+    pub(crate) fn finalize_authorization_code_exchange(
+        &self,
+        cx: &Cx,
+        prepared: PreparedAuthorizationCodeExchange,
+        signed: SignedOidcIdToken,
+        checkpoint: impl Fn() -> Result<(), OAuthError>,
+    ) -> Result<OidcCodeTokenResponse, OidcError> {
+        checkpoint()?;
+        self.oauth.validate_authorization_code_exchange(&prepared)?;
+        let signed = self.finalize_id_token(cx, signed)?;
+        let mut raw = zeroize::Zeroizing::new(signed.raw);
+        checkpoint()?;
+        let tokens = self.oauth.commit_authorization_code_exchange_checked(prepared, checkpoint)?;
+        Ok(OidcCodeTokenResponse { tokens, id_token: std::mem::take(&mut *raw) })
+    }
+
     // -------------------------------------------------------------------------
     // UserInfo Endpoint
     // -------------------------------------------------------------------------
@@ -2237,11 +2461,21 @@ impl OidcProvider {
     // -------------------------------------------------------------------------
 
     fn get_user_claims(&self, subject: &str, scopes: &[String]) -> Result<UserClaims, OidcError> {
+        self.get_user_claims_checked(subject, scopes, || Ok(()))
+    }
+
+    fn get_user_claims_checked(
+        &self,
+        subject: &str,
+        scopes: &[String],
+        checkpoint: impl FnOnce() -> Result<(), OidcError>,
+    ) -> Result<UserClaims, OidcError> {
         let provider = self
             .claims_provider
             .read()
             .ok()
             .and_then(|guard| guard.clone());
+        checkpoint()?;
 
         let claims = match provider {
             Some(p) => p
@@ -2331,6 +2565,9 @@ fn fence_active_oidc_activation_store(
     key_ring_generation: u64,
     activation_generation: u64,
 ) -> Result<OidcSigningActivationStoreRecord, OidcError> {
+    cx.checkpoint().map_err(|_| {
+        OidcError::SigningError("OIDC activation lookup was cancelled before dispatch".to_string())
+    })?;
     let record = dependencies.store.load(cx, issuer)?.ok_or_else(|| {
         OidcError::SigningError("OIDC durable activation record is absent".to_string())
     })?;
@@ -2343,6 +2580,9 @@ fn fence_active_oidc_activation_store(
             "OIDC durable activation record no longer authorizes this signer".to_string(),
         ));
     }
+    cx.checkpoint().map_err(|_| {
+        OidcError::SigningError("OIDC activation fence was cancelled before dispatch".to_string())
+    })?;
     let fenced = dependencies.store.compare_and_set(
         cx,
         Some(record.activation_generation()),
@@ -2388,6 +2628,16 @@ fn oidc_key_ring_public_identities(
         }
     }
     Ok(identities)
+}
+
+#[cfg(feature = "builtin-auth-server")]
+pub(crate) fn oidc_exchange_checkpoint(cx: &Cx, deadline: asupersync::Time) -> Result<(), OAuthError> {
+    if cx.checkpoint().is_err() || cx.now() >= deadline {
+        return Err(OAuthError::TemporarilyUnavailable(
+            "OIDC token exchange is no longer available".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "builtin-auth-server")]
@@ -2941,7 +3191,7 @@ mod non_signing_tests {
 }
 
 #[cfg(all(test, feature = "builtin-auth-server"))]
-mod signer_activation_tests {
+pub(crate) mod signer_activation_tests {
     use std::collections::BTreeMap;
     use std::future::Future;
     use std::pin::Pin;
@@ -3331,6 +3581,13 @@ mod signer_activation_tests {
         )
     }
 
+    pub(crate) fn native_dynamic_test_signer() -> Arc<ExternalRs256Signer> {
+        dynamic_test_signer(Arc::new(TestOnlyDynamicRs256Backend {
+            calls: Arc::new(AtomicUsize::new(0)),
+            signing_inputs: Mutex::new(Vec::new()),
+        }))
+    }
+
     fn dynamic_test_signer_with_kid(
         backend: Arc<dyn ExternalRs256SignerBackend>,
         kid: &str,
@@ -3499,6 +3756,187 @@ mod signer_activation_tests {
     fn signing_deadline() -> ExternalRs256SigningDeadline {
         ExternalRs256SigningDeadline::new(std::time::Duration::from_secs(1))
             .expect("bounded test deadline")
+    }
+
+    struct CodeFlowConsent;
+
+    impl crate::oauth::AuthorizationApprovalBackend for CodeFlowConsent {
+        fn generation(&self) -> crate::oauth::AuthorizationApprovalGeneration {
+            crate::oauth::AuthorizationApprovalGeneration::from_bytes([44; 32])
+        }
+
+        fn approve(&self, request: &crate::oauth::AuthorizationApprovalRequest) -> crate::oauth::AuthorizationApprovalDisposition {
+            assert_eq!(request.oidc_nonce(), Some("original-code-nonce"));
+            crate::oauth::AuthorizationApprovalDisposition::Approved(request.approve(
+                "code-flow-owner".to_string(), request.scopes().to_vec(),
+                request.resource().map(str::to_owned), self.generation(),
+            ).unwrap())
+        }
+    }
+
+    fn code_exchange_fixture(signer: Arc<ExternalRs256Signer>) -> (OidcProvider, TokenRequest) {
+        let oauth = Arc::new(OAuthServer::with_approval_backend(
+            OAuthServerConfig::default(), Arc::new(CodeFlowConsent),
+        ));
+        oauth.register_client(
+            OAuthClient::builder(TEST_CLIENT_ID)
+                .redirect_uri(TEST_REDIRECT_URI)
+                .scope("openid")
+                .build().unwrap(),
+        ).unwrap();
+        let provider = provider_with_published_jwks(Arc::clone(&oauth), signer);
+        activate_provider(&provider).unwrap();
+        let (code, _) = provider.authorize(&AuthorizationRequest {
+            response_type: "code".to_string(),
+            client_id: TEST_CLIENT_ID.to_string(),
+            redirect_uri: TEST_REDIRECT_URI.to_string(),
+            scopes: vec!["openid".to_string()],
+            resource: None,
+            state: Some("state-for-code-exchange".to_string()),
+            code_challenge: TEST_CODE_CHALLENGE.to_string(),
+            code_challenge_method: CodeChallengeMethod::S256,
+        }, Some("original-code-nonce")).unwrap();
+        (provider, TokenRequest {
+            grant_type: "authorization_code".to_string(),
+            code: Some(code),
+            redirect_uri: Some(TEST_REDIRECT_URI.to_string()),
+            client_id: TEST_CLIENT_ID.to_string(),
+            client_secret: None,
+            client_authentication_method: crate::oauth::TokenEndpointAuthMethod::None,
+            code_verifier: Some(TEST_CODE_VERIFIER.to_string()),
+            refresh_token: None,
+            scopes: None,
+            resource: None,
+        })
+    }
+
+    #[test]
+    fn oidc_code_exchange_stages_credentials_and_allows_exactly_one_competing_commit() {
+        let (provider, request) = code_exchange_fixture(native_dynamic_test_signer());
+        let first = provider.oauth.prepare_authorization_code_exchange(&request).unwrap();
+        let competing = provider.oauth.prepare_authorization_code_exchange(&request).unwrap();
+        {
+            let state = provider.oauth.state.read().unwrap();
+            assert_eq!(state.authorization_codes.len(), 1);
+            assert!(state.access_tokens.is_empty());
+            assert!(state.refresh_tokens.is_empty());
+        }
+        let response = fastmcp_core::block_on(provider.complete_authorization_code_exchange(
+            &Cx::for_testing(), first, signing_deadline(), || false,
+        )).expect("a real external test signer completes the winning exchange");
+        let keys = AdmittedRsaJwks::from_json(&provider.activated_jwks_document().unwrap()).unwrap();
+        let verified = verify_compact_jws_rs256(&response.id_token, &keys).unwrap();
+        assert_eq!(verified.claims().get("nonce"), Some(&serde_json::json!("original-code-nonce")));
+        assert_eq!(verified.claims().get("aud"), Some(&serde_json::json!(TEST_CLIENT_ID)));
+        assert_eq!(verified.claims().get("sub"), Some(&serde_json::json!("code-flow-owner")));
+        assert!(verified.claims().get("auth_time").is_none(), "no authentication event was asserted");
+        assert!(provider.oauth.validate_access_token(&response.tokens.access_token).is_some());
+        let loser = fastmcp_core::block_on(provider.complete_authorization_code_exchange(
+            &Cx::for_testing(), competing, signing_deadline(), || false,
+        ));
+        assert!(matches!(loser, Err(OidcError::OAuth(OAuthError::InvalidGrant(_)))));
+        let state = provider.oauth.state.read().unwrap();
+        assert!(state.authorization_codes.is_empty());
+        assert_eq!(state.access_tokens.len(), 1);
+        assert_eq!(state.refresh_tokens.len(), 1);
+    }
+
+    #[test]
+    fn oidc_code_exchange_cancellation_during_signing_preserves_the_code_and_no_tokens() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let signer = test_signer(Arc::new(CancelIdTokenAfterSigningBackend {
+            calls: Arc::clone(&calls),
+        }));
+        let (provider, request) = code_exchange_fixture(signer);
+        let prepared = provider.oauth.prepare_authorization_code_exchange(&request).unwrap();
+        let cx = Cx::for_testing();
+        let result = fastmcp_core::block_on(provider.complete_authorization_code_exchange(
+            &cx, prepared, signing_deadline(), || false,
+        ));
+        assert!(matches!(result, Err(OidcError::ExternalSigning(
+            JwsSigningError::CancelledAfterDispatch(_)
+        ))), "cancellation must win before signature verification, not merely fail on its bytes");
+        assert!(cx.is_cancel_requested());
+        assert_eq!(calls.load(Ordering::Acquire), 2, "canary and one ID-token attempt");
+        let state = provider.oauth.state.read().unwrap();
+        assert_eq!(state.authorization_codes.len(), 1);
+        assert!(state.access_tokens.is_empty());
+        assert!(state.refresh_tokens.is_empty());
+        drop(state);
+        assert!(provider.oauth.prepare_authorization_code_exchange(&request).is_ok());
+    }
+
+    #[test]
+    fn oidc_code_exchange_transport_cancellation_after_signing_prevents_commit() {
+        let (provider, request) = code_exchange_fixture(native_dynamic_test_signer());
+        let prepared = provider.oauth.prepare_authorization_code_exchange(&request).unwrap();
+        let checks = AtomicUsize::new(0);
+        let result = fastmcp_core::block_on(provider.complete_authorization_code_exchange(
+            &Cx::for_testing(), prepared, signing_deadline(),
+            || checks.fetch_add(1, Ordering::AcqRel) >= 2,
+        ));
+        assert!(result.is_err());
+        assert!(checks.load(Ordering::Acquire) >= 3);
+        assert!(provider.signing_activation.read().unwrap().active().unwrap()
+            .maximum_id_token_expires_at > 0,
+            "the real signature and durable retention watermark committed before transport cancellation");
+        let state = provider.oauth.state.read().unwrap();
+        assert_eq!(state.authorization_codes.len(), 1);
+        assert!(state.access_tokens.is_empty());
+        assert!(state.refresh_tokens.is_empty());
+    }
+
+    #[test]
+    fn oidc_code_exchange_revalidates_expiry_and_registration_after_preparation() {
+        for replace_registration in [false, true] {
+            let (provider, request) = code_exchange_fixture(native_dynamic_test_signer());
+            let prepared = provider.oauth.prepare_authorization_code_exchange(&request).unwrap();
+            if replace_registration {
+                provider.oauth.unregister_client(TEST_CLIENT_ID).unwrap();
+                provider.oauth.register_client(
+                    OAuthClient::builder(TEST_CLIENT_ID).redirect_uri(TEST_REDIRECT_URI)
+                        .scope("openid").build().unwrap(),
+                ).unwrap();
+            } else {
+                for code in provider.oauth.state.write().unwrap().authorization_codes.values_mut() {
+                    code.expires_at = Instant::now();
+                }
+            }
+            let result = fastmcp_core::block_on(provider.complete_authorization_code_exchange(
+                &Cx::for_testing(), prepared, signing_deadline(), || false,
+            ));
+            assert!(matches!(result, Err(OidcError::OAuth(OAuthError::InvalidGrant(_)))));
+            let state = provider.oauth.state.read().unwrap();
+            assert!(state.access_tokens.is_empty());
+            assert!(state.refresh_tokens.is_empty());
+        }
+    }
+
+    #[test]
+    fn oidc_code_exchange_checks_stop_inside_winning_commit_lock() {
+        let (provider, request) = code_exchange_fixture(native_dynamic_test_signer());
+        let prepared = provider.oauth.prepare_authorization_code_exchange(&request).unwrap();
+
+        let checks = AtomicUsize::new(0);
+        let result = provider.oauth.commit_authorization_code_exchange_checked(prepared, || {
+            if checks.fetch_add(1, Ordering::AcqRel) == 1 {
+                assert!(provider.oauth.state.try_read().is_err(), "final checkpoint owns the write lock");
+                return Err(OAuthError::TemporarilyUnavailable("transport stopped".to_string()));
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(OAuthError::TemporarilyUnavailable(_))));
+        let state = provider.oauth.state.read().unwrap();
+        assert_eq!(state.authorization_codes.len(), 1);
+        assert!(state.access_tokens.is_empty());
+        assert!(state.refresh_tokens.is_empty());
+        drop(state);
+
+        let cx = Cx::for_testing();
+        let prepared = provider.oauth.prepare_authorization_code_exchange(&request).unwrap();
+        assert!(provider.oauth.commit_authorization_code_exchange_checked(prepared, || {
+            oidc_exchange_checkpoint(&cx, cx.now())
+        }).is_err(), "the original deadline cannot be renewed before commit");
     }
 
     /// FND-01 surface 2, the security half of frozen case 4.
