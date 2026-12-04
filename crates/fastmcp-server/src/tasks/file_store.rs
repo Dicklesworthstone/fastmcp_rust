@@ -1076,15 +1076,6 @@ impl FileFinalTaskStore {
             let policy = state.retention_journal.policy;
             let policy_lifetime_ms = duration_to_ms_u64(policy.lifetime);
             for entry in persisted.retention_entries {
-                let mut left_ms = entry.remaining_lifetime_ms.saturating_sub(elapsed_ms);
-                if left_ms == 0 {
-                    needs_rewrite = true;
-                    continue;
-                }
-                if left_ms > policy_lifetime_ms {
-                    left_ms = policy_lifetime_ms;
-                    needs_rewrite = true;
-                }
                 if entry.sequence == 0 || entry.sequence > state.retention_journal.next_sequence {
                     return Err(McpError::invalid_request(
                         "Durable retention audit journal has invalid sequence ordering",
@@ -1094,6 +1085,15 @@ impl FileFinalTaskStore {
                     return Err(McpError::invalid_request(
                         "Durable retention audit journal has invalid task generation",
                     ));
+                }
+                let mut left_ms = entry.remaining_lifetime_ms.saturating_sub(elapsed_ms);
+                if left_ms == 0 {
+                    needs_rewrite = true;
+                    continue;
+                }
+                if left_ms > policy_lifetime_ms {
+                    left_ms = policy_lifetime_ms;
+                    needs_rewrite = true;
                 }
                 let task_id = FinalTaskId::parse(entry.task_id).map_err(|_| {
                     McpError::invalid_request("Durable retention audit entry has invalid task ID")
