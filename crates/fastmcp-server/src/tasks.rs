@@ -61,7 +61,7 @@ pub use control::{
     FinalTaskRetentionAdmission,
 };
 pub use creation::FinalTaskCreationAdmission;
-pub use file_store::{FileFinalTaskStore, FileFinalTaskStoreConfig};
+pub use file_store::{FileFinalTaskStore, FileFinalTaskStoreConfig, FileTaskReauthorizationPage};
 pub use worker::FinalTaskWorkerAdmission;
 
 #[cfg(test)]

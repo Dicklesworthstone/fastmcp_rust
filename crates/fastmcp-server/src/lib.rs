@@ -219,7 +219,7 @@ pub use tasks::{
     FinalTaskRetentionDeadline, FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSnapshot,
     FinalTaskStore, FinalTaskStoreFuture, FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff,
     FinalTaskWorkDescriptor, FinalTaskWorkerAdmission, FileFinalTaskStore,
-    FileFinalTaskStoreConfig, InMemoryFinalTaskStore,
+    FileFinalTaskStoreConfig, FileTaskReauthorizationPage, InMemoryFinalTaskStore,
     MAX_IN_MEMORY_FINAL_TASK_INPUT_KEY_BYTES, MAX_IN_MEMORY_FINAL_TASK_INPUT_KEYS,
     TaskAccessAction, TaskAccessAuthorizer, TaskExecutionAuthorizer, TaskOperatorHandle,
     TaskRetentionAdministrator, TaskRetentionAuditPage, TaskRetentionAuthorization,
