@@ -546,7 +546,7 @@ def run(binary, directory, transport, method, mode):
                 if mode in ("cancel", "signal", "terminate"):
                     assert b"[-32004]" in stderr, stderr
                 if mode == "lost_update":
-                    assert b"not retried" in stderr or b"no update was retried" in stderr, stderr
+                    assert b"[-32603]" in stderr and b"retried" in stderr, stderr
                 if mode in ("timeout", "task_deadline", "task_ttl"):
                     assert elapsed < 4, "Task terminal review extended its original deadline or TTL"
                 if mode in ("oversized", "secret_form", "task_url", "task_wrong_id",
