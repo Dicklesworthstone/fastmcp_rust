@@ -1677,7 +1677,7 @@ impl fmt::Debug for SamlBoundAccessToken {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::http_auth) mod tests {
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use fastmcp_protocol::jose::enterprise::verify_oidc_id_token;
     use ring::rand::SystemRandom;
@@ -2449,6 +2449,10 @@ mod tests {
     }
 
     fn saml_id_jag_body() -> Vec<u8> {
+        saml_id_jag_body_for_resource("https://mcp.example/mcp")
+    }
+
+    fn saml_id_jag_body_for_resource(resource: &str) -> Vec<u8> {
         let assertion = sign_rs256_jwt(
             ID_JAG_PRIVATE_KEY_PKCS8,
             &json!({"alg":"RS256","typ":"oauth-id-jag+jwt","kid":"id-jag-key-1"}),
@@ -2456,7 +2460,7 @@ mod tests {
                 "iss":IDP_ISSUER,"sub":"alice-resource-sub","aud":"https://as.example",
                 "client_id":"native-resource","jti":"reserved-saml-jag",
                 "iat":NOW_SECS-10,"exp":NOW_SECS+180,
-                "resource":"https://mcp.example/mcp","scope":"read"
+                "resource":resource,"scope":"read"
             }),
         );
         serde_json::to_vec(&json!({
@@ -2535,6 +2539,391 @@ mod tests {
             EnterpriseResponseOutcome::Success { value, .. } => value,
             _ => panic!("expected a verified SAML ID-JAG success"),
         }
+    }
+
+    async fn final_saml_token_for_http(
+        cx: &asupersync::Cx,
+        resource: &CanonicalHttpUrl,
+        assertion_id: &str,
+    ) -> (
+        super::super::response::EnterpriseSamlBoundAccessToken,
+        super::super::identity::EnterpriseSamlSubjectMappingTable,
+        super::super::replay::tests::ExchangeReplayFixture,
+    ) {
+        use super::super::identity::EnterpriseSamlSubjectMappingTable;
+        use super::super::policy::EnterpriseClientAuthentication;
+        use super::super::replay::tests::ExchangeReplayFixture;
+        use super::super::response::tests::{
+            ScriptedExchangePoster, driver_with_poster, ok_exchange_response,
+            profile_for_http_resource,
+        };
+        use std::sync::Arc;
+
+        let profile = profile_for_http_resource(
+            &["read"],
+            EnterpriseClientAuthentication::ClientSecretBasic,
+            EnterpriseClientAuthentication::ClientSecretPost,
+            resource.as_str(),
+            30,
+        );
+        let policy = saml_policy(&saml_metadata_xml());
+        let mappings = EnterpriseSamlSubjectMappingTable::from_trusted_configuration(
+            &profile,
+            &policy,
+            saml_subject_configuration(&profile),
+            vec![saml_subject_row()],
+            now(),
+        )
+        .unwrap();
+        let replay = ExchangeReplayFixture::new(cx);
+        let mut access_body = saml_access_body();
+        access_body["resource"] = json!(resource.as_str());
+        let poster = ScriptedExchangePoster::new(vec![
+            Ok(ok_exchange_response(
+                "idp.example",
+                "test-root-rev-1",
+                saml_id_jag_body_for_resource(resource.as_str()),
+            )),
+            Ok(ok_exchange_response(
+                "as.example",
+                "test-root-rev-1",
+                serde_json::to_vec(&access_body).unwrap(),
+            )),
+        ]);
+        let (driver, _) = driver_with_poster(profile.clone(), Arc::clone(&poster));
+        let exchanged =
+            exchange_test_saml(cx, &replay, &driver, &profile, &policy, assertion_id).await;
+        let secret = EnterpriseClientSecret::try_new("reserved-saml-resource-secret").unwrap();
+        let (outcome, _) = driver
+            .exchange_reserved_saml_id_jag_for_access_token(
+                cx,
+                exchanged,
+                &mappings,
+                mappings.snapshot(),
+                &secret,
+                now() + Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        let EnterpriseResponseOutcome::Success { value: token, .. } = outcome else {
+            panic!("expected a durably reserved final SAML grant");
+        };
+        assert_eq!(token.response().resource(), resource.as_str());
+        assert_eq!(token.subject_binding().snapshot(), mappings.snapshot());
+        assert_eq!(
+            token.subject_binding().identity().branch(),
+            EnterpriseAuthBranch::Saml
+        );
+        assert_eq!(poster.take_recorded().len(), 2);
+        assert_eq!(replay.reserved_aliases(), 2);
+        (token, mappings, replay)
+    }
+
+    /// The signed ID-JAG, reviewed profile, final response and credential all
+    /// name the TLS peer's original resource. Only the external IdP/resource-AS
+    /// transport is scripted; no admitted credential is retargeted for the test.
+    pub(in crate::http_auth) struct HttpSamlExchangeCredentialFixture {
+        owner: super::super::http::EnterpriseHttpPolicy,
+        credential: BoundBearerCredential,
+        replay: super::super::replay::tests::ExchangeReplayFixture,
+    }
+
+    impl HttpSamlExchangeCredentialFixture {
+        pub(in crate::http_auth) fn credential(&self) -> BoundBearerCredential {
+            self.credential.clone()
+        }
+
+        pub(in crate::http_auth) fn revoke(&self) {
+            self.owner.revoke();
+        }
+
+        pub(in crate::http_auth) async fn quarantine(&self, cx: &asupersync::Cx) {
+            self.replay.quarantine(cx).await;
+        }
+    }
+
+    pub(in crate::http_auth) async fn http_saml_exchange_credential_for_test(
+        cx: &asupersync::Cx,
+        resource: &CanonicalHttpUrl,
+        assertion_id: &str,
+    ) -> HttpSamlExchangeCredentialFixture {
+        use super::super::http::EnterpriseHttpPolicy;
+
+        let (token, mappings, replay) = final_saml_token_for_http(cx, resource, assertion_id).await;
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let owner = EnterpriseHttpPolicy::new(
+            token.profile().clone(),
+            mappings.snapshot().clone(),
+            deadline,
+            deadline,
+        )
+        .unwrap();
+        let credential = token
+            .into_http_credential(&owner, Instant::now(), now() + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(credential.resource(), resource);
+        assert!(credential.requires_enterprise_declaration());
+        HttpSamlExchangeCredentialFixture {
+            owner,
+            credential,
+            replay,
+        }
+    }
+
+    fn saml_http_request(
+        resource: &CanonicalHttpUrl,
+        settings: Option<serde_json::Value>,
+        credential: &BoundBearerCredential,
+    ) -> crate::http_executor::ModernHttpRequest {
+        use super::super::http::ENTERPRISE_AUTHORIZATION_EXTENSION_ID;
+
+        let mut body = json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/list",
+            "params":{"_meta":{
+                "io.modelcontextprotocol/protocolVersion":fastmcp_protocol::FINAL_PROTOCOL_VERSION,
+                "io.modelcontextprotocol/clientCapabilities":{"extensions":{}}
+            }}
+        });
+        if let Some(settings) = settings {
+            body["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]
+                [ENTERPRISE_AUTHORIZATION_EXTENSION_ID] = settings;
+        }
+        crate::http_executor::ModernHttpRequest::new(
+            resource.as_str(),
+            serde_json::to_vec(&body).unwrap(),
+            fastmcp_protocol::FINAL_PROTOCOL_VERSION,
+            "tools/list",
+            None,
+        )
+        .unwrap()
+        .with_authorization(credential)
+    }
+
+    fn has_saml_authorization(request: &crate::http_executor::ModernHttpRequest) -> bool {
+        request.headers().iter().any(|(name, value)| {
+            name == "Authorization" && value == "Bearer saml-final-opaque-token"
+        })
+    }
+
+    #[test]
+    fn durable_saml_http_binding_retains_policy_scope_snapshot_and_deadlines() {
+        use super::super::http::{EnterpriseHttpPolicy, EnterpriseHttpPolicyError};
+        use super::super::identity::EnterpriseSamlSubjectMappingTable;
+        use super::super::response::tests::{run_exchange_async, subject_mappings};
+
+        run_exchange_async(async {
+            let cx = asupersync::Cx::current().unwrap();
+            let resource = CanonicalHttpUrl::parse("https://mcp.example/mcp").unwrap();
+            for changed in [
+                "baseline", "scope", "oidc", "mapping", "wall", "metadata", "expiry", "original",
+                "baseline",
+            ] {
+                let (token, mappings, replay) =
+                    final_saml_token_for_http(&cx, &resource, "_saml_http_binding").await;
+                let mut profile = token.profile().clone();
+                let mut snapshot = mappings.snapshot().clone();
+                let expected = match changed {
+                    "scope" => {
+                        profile = enterprise_profile(&["read", "write"]);
+                        Some(EnterpriseHttpPolicyError::ProfileMismatch)
+                    }
+                    "oidc" => {
+                        snapshot = subject_mappings(&profile).snapshot().clone();
+                        Some(EnterpriseHttpPolicyError::IdentitySnapshotMismatch)
+                    }
+                    "mapping" => {
+                        let mut row = saml_subject_row();
+                        row.local_subject = "different-preexisting-account".into();
+                        snapshot = EnterpriseSamlSubjectMappingTable::from_trusted_configuration(
+                            &profile,
+                            &saml_policy(&saml_metadata_xml()),
+                            saml_subject_configuration(&profile),
+                            vec![row],
+                            now(),
+                        )
+                        .unwrap()
+                        .snapshot()
+                        .clone();
+                        Some(EnterpriseHttpPolicyError::IdentitySnapshotMismatch)
+                    }
+                    "wall" | "metadata" | "expiry" => {
+                        Some(EnterpriseHttpPolicyError::CredentialUnavailable)
+                    }
+                    _ => None,
+                };
+                let metadata_deadline = Instant::now()
+                    + Duration::from_secs(if matches!(changed, "expiry" | "original") {
+                        3600
+                    } else {
+                        60
+                    });
+                let owner = EnterpriseHttpPolicy::new(
+                    profile,
+                    snapshot,
+                    metadata_deadline,
+                    metadata_deadline + Duration::from_secs(30),
+                )
+                .unwrap();
+                let monotonic = match changed {
+                    "metadata" => metadata_deadline,
+                    "expiry" => Instant::now() + Duration::from_secs(600),
+                    "original" => Instant::now() + Duration::from_secs(30),
+                    _ => Instant::now(),
+                };
+                let wall = if changed == "wall" {
+                    now()
+                } else {
+                    now() + Duration::from_secs(1)
+                };
+                let original_latest = Instant::now() + Duration::from_secs(180);
+                let result = token.into_http_credential(&owner, monotonic, wall);
+                if let Some(expected) = expected {
+                    assert_eq!(result.err(), Some(expected), "changed input: {changed}");
+                } else {
+                    let credential = result.unwrap();
+                    if changed == "original" {
+                        assert!(credential.expires_at().unwrap() <= original_latest);
+                        assert!(credential.expires_at().unwrap() < metadata_deadline);
+                    } else {
+                        assert_eq!(credential.expires_at(), Some(metadata_deadline));
+                    }
+                    assert!(credential.requires_enterprise_declaration());
+                    assert!(credential.authorization_for_target(&resource).is_none());
+                    assert!(has_saml_authorization(&saml_http_request(
+                        &resource,
+                        Some(json!({})),
+                        &credential,
+                    )));
+                    for settings in [
+                        None,
+                        Some(json!(null)),
+                        Some(json!(true)),
+                        Some(json!({"enabled":true})),
+                    ] {
+                        assert!(!has_saml_authorization(&saml_http_request(
+                            &resource,
+                            settings,
+                            &credential,
+                        )));
+                        assert!(
+                            has_saml_authorization(&saml_http_request(
+                                &resource,
+                                Some(json!({})),
+                                &credential,
+                            )),
+                            "the unchanged declaration must remain usable"
+                        );
+                    }
+                    let other = CanonicalHttpUrl::parse("https://mcp.example/other").unwrap();
+                    assert!(!has_saml_authorization(&saml_http_request(
+                        &other,
+                        Some(json!({})),
+                        &credential,
+                    )));
+                    assert_eq!(
+                        EnterpriseHttpPolicy::new(
+                            owner.profile().clone(),
+                            owner.identity_snapshot().clone(),
+                            Instant::now(),
+                            metadata_deadline,
+                        )
+                        .err(),
+                        Some(EnterpriseHttpPolicyError::StaleMetadata),
+                    );
+                    assert!(has_saml_authorization(&saml_http_request(
+                        &resource,
+                        Some(json!({})),
+                        &credential,
+                    )));
+                }
+                assert_eq!(
+                    replay.reserved_aliases(),
+                    2,
+                    "HTTP conversion must not reopen replay aliases"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn durable_saml_http_binding_keeps_policy_and_restore_fences_across_clones() {
+        use super::super::identity::EnterpriseSamlSubjectMappingTable;
+        use super::super::policy::EnterpriseClientAuthentication;
+        use super::super::response::tests::{profile_for_http_resource, run_exchange_async};
+
+        run_exchange_async(async {
+            let cx = asupersync::Cx::current().unwrap();
+            let resource = CanonicalHttpUrl::parse("https://mcp.example/mcp").unwrap();
+            for fence in ["revoke", "drop", "replace", "restore"] {
+                let primary =
+                    http_saml_exchange_credential_for_test(&cx, &resource, "_saml_http_primary")
+                        .await;
+                let independent = http_saml_exchange_credential_for_test(
+                    &cx,
+                    &resource,
+                    "_saml_http_independent",
+                )
+                .await;
+                let credential = primary.credential();
+                let sibling = credential.clone();
+                let request = saml_http_request(&resource, Some(json!({})), &credential);
+                drop(credential.clone());
+                drop(request.clone());
+                assert!(!sibling.is_revoked());
+                assert!(has_saml_authorization(&request));
+                let HttpSamlExchangeCredentialFixture { owner, replay, .. } = primary;
+                let mut owner = Some(owner);
+                match fence {
+                    "revoke" => owner.as_ref().unwrap().revoke(),
+                    "drop" => drop(owner.take()),
+                    "restore" => replay.quarantine(&cx).await,
+                    "replace" => {
+                        let profile = profile_for_http_resource(
+                            &["read"],
+                            EnterpriseClientAuthentication::ClientSecretBasic,
+                            EnterpriseClientAuthentication::ClientSecretPost,
+                            resource.as_str(),
+                            31,
+                        );
+                        let mut configuration = saml_subject_configuration(&profile);
+                        configuration.snapshot.generation += 1;
+                        let mappings =
+                            EnterpriseSamlSubjectMappingTable::from_trusted_configuration(
+                                &profile,
+                                &saml_policy(&saml_metadata_xml()),
+                                configuration,
+                                vec![saml_subject_row()],
+                                now(),
+                            )
+                            .unwrap();
+                        let deadline = Instant::now() + Duration::from_secs(90);
+                        owner
+                            .as_mut()
+                            .unwrap()
+                            .replace(profile, mappings.snapshot().clone(), deadline, deadline)
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(credential.is_revoked(), "missing {fence} fence");
+                assert!(sibling.is_revoked(), "clone lost {fence} fence");
+                assert!(!has_saml_authorization(&request));
+                assert!(!has_saml_authorization(&saml_http_request(
+                    &resource,
+                    Some(json!({})),
+                    &sibling,
+                )));
+                assert!(
+                    has_saml_authorization(&saml_http_request(
+                        &resource,
+                        Some(json!({})),
+                        &independent.credential(),
+                    )),
+                    "{fence} must not invalidate an independent exchange/policy owner"
+                );
+                assert_eq!(replay.reserved_aliases(), 2);
+            }
+        });
     }
 
     #[test]

@@ -88,7 +88,7 @@ fn profile_with_authentication(
     )
 }
 
-fn profile_for_http_resource(
+pub(in crate::http_auth::enterprise) fn profile_for_http_resource(
     requested: &[&str],
     idp_authentication: EnterpriseClientAuthentication,
     resource_as_authentication: EnterpriseClientAuthentication,

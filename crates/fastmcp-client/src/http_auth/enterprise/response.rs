@@ -1247,8 +1247,9 @@ impl EnterpriseSamlSubjectBinding {
 }
 
 /// Final resource-bound bearer grant from the durably reserved SAML branch.
-/// Browser SSO/ACS acquisition and policy-owned native EMA activation are
-/// separate capabilities; this owner does not manufacture OIDC origin evidence.
+/// Its explicit HTTP-policy conversion retains the durable reservation and
+/// reviewed SAML identity. Browser SSO/ACS acquisition remains a separate
+/// capability; this owner does not manufacture OIDC origin evidence.
 pub struct EnterpriseSamlBoundAccessToken {
     response: EnterpriseAccessTokenResponse,
     profile: EnterpriseProfile,
@@ -1269,9 +1270,56 @@ impl EnterpriseSamlBoundAccessToken {
         &self.subject_binding
     }
 
+    /// Consumes this durably reserved SAML grant into a policy-owned credential
+    /// for [`crate::ClientBuilder::http_bearer_credential`]. The policy must name
+    /// the exact exchange profile and independently selected SAML mapping
+    /// snapshot; an OIDC snapshot cannot substitute for that mapping.
+    ///
+    /// Every clone retains both the live process/restore guard and the policy
+    /// owner. Revocation, replacement, owner drop, or restore quarantine prevents
+    /// subsequent authorization. Metadata deadlines can only shorten the
+    /// original grant lifetime. The native HTTP builder adds the exact enterprise
+    /// declaration to discovery and subsequent requests; raw requests must carry
+    /// that declaration themselves.
+    ///
+    /// This binds an already exchanged grant to a local deployment policy. It
+    /// does not attest browser SSO/ACS acquisition, protected SAML credential
+    /// custody, or end-to-end Enterprise-Managed Authorization readiness.
+    pub fn into_http_credential(
+        self,
+        policy: &super::http::EnterpriseHttpPolicy,
+        now_monotonic: Instant,
+        received_at_wall: SystemTime,
+    ) -> Result<BoundBearerCredential, super::http::EnterpriseHttpPolicyError> {
+        use super::http::EnterpriseHttpPolicyError;
+
+        policy.admit(&self.profile, self.subject_binding.snapshot())?;
+        let credential = self
+            .into_bound_bearer_credential(now_monotonic, received_at_wall)
+            .map_err(|_| EnterpriseHttpPolicyError::CredentialUnavailable)?;
+        let mut credential = credential
+            .for_owner(policy.cancellation())
+            .ok_or(EnterpriseHttpPolicyError::CredentialUnavailable)?;
+        let deadline = credential
+            .expires_at
+            .ok_or(EnterpriseHttpPolicyError::CredentialUnavailable)?
+            .min(policy.metadata_valid_until());
+        if now_monotonic >= deadline || Instant::now() >= deadline {
+            return Err(EnterpriseHttpPolicyError::CredentialUnavailable);
+        }
+        credential.expires_at = Some(deadline);
+        credential.enterprise_request_binding = true;
+        if credential.is_revoked() {
+            return Err(EnterpriseHttpPolicyError::CredentialUnavailable);
+        }
+        Ok(credential)
+    }
+
     /// Binds the token to the exact HTTPS MCP resource and the earliest signed,
     /// metadata, authentication-age, review, and original monotonic deadline.
-    /// Every clone retains the live process and restore guard.
+    /// Every clone retains the live process and restore guard. Use
+    /// [`Self::into_http_credential`] to also bind deployment policy revocation,
+    /// metadata freshness, and the request-local enterprise declaration.
     pub fn into_bound_bearer_credential(
         self,
         now_monotonic: Instant,

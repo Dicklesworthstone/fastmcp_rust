@@ -526,6 +526,190 @@ fn enterprise_http_public_builder_stamps_every_request_and_observes_owner_revoca
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "enterprise-auth"))]
 #[test]
+fn durable_saml_http_public_builder_stamps_requests_and_fences_cached_results() {
+    use crate::HttpClientError;
+    use crate::http_auth::enterprise::http::ENTERPRISE_AUTHORIZATION_EXTENSION_ID;
+    use crate::http_auth::enterprise::saml::tests::http_saml_exchange_credential_for_test;
+    use crate::http_executor::{
+        ClientHttpConnectionError, ModernHttpClientError, ModernHttpExecutorError,
+    };
+
+    run(async {
+        let cx = Cx::current().unwrap();
+        let peer = Peer::new().await;
+        let quarantined =
+            http_saml_exchange_credential_for_test(&cx, &peer.resource(), "_native_saml_restore")
+                .await;
+        let revoked =
+            http_saml_exchange_credential_for_test(&cx, &peer.resource(), "_native_saml_policy")
+                .await;
+        let independent = http_saml_exchange_credential_for_test(
+            &cx,
+            &peer.resource(),
+            "_native_saml_independent",
+        )
+        .await;
+
+        for settings in [json!(null), json!(true), json!({"enabled":true})] {
+            let refused = peer
+                .client_builder()
+                .capabilities(fastmcp_protocol::ClientCapabilities {
+                    extensions: Some(BTreeMap::from([(
+                        ENTERPRISE_AUTHORIZATION_EXTENSION_ID.to_owned(),
+                        settings,
+                    )])),
+                    ..fastmcp_protocol::ClientCapabilities::default()
+                })
+                .http_bearer_credential(quarantined.credential())
+                .connect_http_client_with_cx(&cx)
+                .await;
+            assert!(matches!(
+                refused,
+                Err(HttpClientError::Connection(
+                    ClientHttpConnectionError::Modern(ModernHttpClientError::Executor(
+                        ModernHttpExecutorError::InvalidRequestMetadata
+                    ))
+                ))
+            ));
+        }
+        peer.no_more(&cx).await;
+
+        let assert_declaration = |body: &Value,
+                                  headers: &BTreeMap<String, String>,
+                                  method: &str| {
+            assert_eq!(
+                body["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]
+                    [ENTERPRISE_AUTHORIZATION_EXTENSION_ID],
+                json!({}),
+            );
+            assert_eq!(
+                body["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]
+                    ["com.example/preserved"],
+                json!({"mode":"read"}),
+            );
+            assert_eq!(headers["mcp-method"], method);
+            assert_eq!(headers["mcp-protocol-version"], FINAL_PROTOCOL_VERSION);
+        };
+        let mut clients = Vec::new();
+        for (fixture, name) in [
+            (&quarantined, "saml-restore"),
+            (&revoked, "saml-policy"),
+            (&independent, "saml-independent"),
+        ] {
+            drop(fixture.credential());
+            let (client, ()) = Box::pin(pair(
+                peer.client_builder()
+                    .capabilities(fastmcp_protocol::ClientCapabilities {
+                        extensions: Some(BTreeMap::from([(
+                            "com.example/preserved".to_owned(),
+                            json!({"mode":"read"}),
+                        )])),
+                        ..fastmcp_protocol::ClientCapabilities::default()
+                    })
+                    .http_bearer_credential(fixture.credential())
+                    .connect_http_client_with_cx(&cx),
+                async {
+                    let (mut stream, request, headers) = peer
+                        .mcp_request("server/discover", "saml-final-opaque-token")
+                        .await;
+                    assert_declaration(&request, &headers, "server/discover");
+                    reply(
+                        &mut stream,
+                        200,
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":discovery()}),
+                    )
+                    .await;
+                },
+            ))
+            .await;
+            let mut client = client.unwrap();
+            let (listed, ()) = Box::pin(pair(client.list_tools(&cx, None), async {
+                let (mut stream, request, headers) = peer
+                    .mcp_request("tools/list", "saml-final-opaque-token")
+                    .await;
+                assert_declaration(&request, &headers, "tools/list");
+                reply(
+                    &mut stream,
+                    200,
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":catalog(name)}),
+                )
+                .await;
+            }))
+            .await;
+            assert_catalog(listed.unwrap(), name);
+            assert_eq!(client.final_result_cache_stats().fills, 1);
+            assert_catalog(client.list_tools(&cx, None).await.unwrap(), name);
+            assert_eq!(client.final_result_cache_stats().hits, 1);
+            clients.push(client);
+        }
+        for capabilities in [
+            json!(null),
+            json!({"extensions":null}),
+            json!({"extensions":{ENTERPRISE_AUTHORIZATION_EXTENSION_ID:{"enabled":true}}}),
+        ] {
+            assert!(
+                clients[0]
+                    .request_final_core(
+                        &cx,
+                        "tools/list",
+                        json!({"_meta":{"io.modelcontextprotocol/clientCapabilities":capabilities}}),
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        peer.no_more(&cx).await;
+
+        quarantined.quarantine(&cx).await;
+        revoked.revoke();
+        for client in &mut clients[..2] {
+            let cached = client.list_tools(&cx, None).await.unwrap_err();
+            assert!(matches!(
+                cached,
+                HttpClientError::Connection(ClientHttpConnectionError::Modern(
+                    ModernHttpClientError::Executor(ModernHttpExecutorError::CredentialUnavailable)
+                ))
+            ));
+            assert_eq!(client.final_result_cache_stats().hits, 1);
+            let fresh = client.list_resources(&cx, None).await.unwrap_err();
+            assert!(matches!(
+                fresh,
+                HttpClientError::Connection(ClientHttpConnectionError::Modern(
+                    ModernHttpClientError::Executor(ModernHttpExecutorError::CredentialUnavailable)
+                ))
+            ));
+        }
+        peer.no_more(&cx).await;
+        assert_catalog(
+            clients[2].list_tools(&cx, None).await.unwrap(),
+            "saml-independent",
+        );
+        assert_eq!(clients[2].final_result_cache_stats().hits, 2);
+        let (resources, ()) = Box::pin(pair(clients[2].list_resources(&cx, None), async {
+            let (mut stream, request, headers) = peer
+                .mcp_request("resources/list", "saml-final-opaque-token")
+                .await;
+            assert_declaration(&request, &headers, "resources/list");
+            reply(
+                &mut stream,
+                200,
+                json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                    "resultType":"complete","resources":[],"ttlMs":0,"cacheScope":"private"
+                }}),
+            )
+            .await;
+        }))
+        .await;
+        assert!(
+            resources.is_ok(),
+            "an independent SAML owner must remain usable after both fences"
+        );
+        peer.no_more(&cx).await;
+    });
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "enterprise-auth"))]
+#[test]
 fn enterprise_exchange_bearer_conversion_fences_public_http_cache_after_quarantine() {
     use crate::HttpClientError;
     use crate::http_auth::enterprise::http::ENTERPRISE_AUTHORIZATION_EXTENSION_ID;
