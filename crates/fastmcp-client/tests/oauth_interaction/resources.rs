@@ -882,7 +882,9 @@ fn run_resource_watch(case: ResourceWatchCase) {
                                 assert!(!credential.credential().is_revoked());
                             }
                             ResourceWatchCase::Revoke => credential.credential().revoke(),
-                            ResourceWatchCase::Cancel => cancellation.cancel(),
+                            ResourceWatchCase::Cancel => {
+                                let _ = cancellation.cancel();
+                            }
                             _ => unreachable!(),
                         }
                     }
