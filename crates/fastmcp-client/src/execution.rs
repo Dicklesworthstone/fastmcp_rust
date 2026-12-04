@@ -2584,6 +2584,7 @@ where
     ///
     /// Valid acknowledgements and accepted subscription events may restart its
     /// idle timer. Progress and unrelated traffic never extend a subscription.
+    #[cfg(any(feature = "tasks", test))]
     pub(crate) fn execute_subscription_with_timeout_policy(
         &self,
         cx: &Cx,
