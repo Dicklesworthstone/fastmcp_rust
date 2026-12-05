@@ -2061,19 +2061,32 @@ impl MemoryClient {
             }
         } else {
             let mut receiving = pin!(self.receiver.recv_with_source_async(cx));
-            match wait_turn(cx, cancellation, None, receiving.as_mut()).await? {
-                Some(Ok(frame)) => {
+            let mut progress = pin!(poll_fn(|task| {
+                if let Poll::Ready(frame) = receiving.as_mut().poll(task) {
+                    return Poll::Ready(Ok(Some(frame)));
+                }
+                match self.executor.has_external_controls(cx) {
+                    Ok(true) => Poll::Ready(Ok(None)),
+                    Ok(false) => Poll::Pending,
+                    Err(error) => Poll::Ready(Err(error)),
+                }
+            }));
+            match wait_turn(cx, cancellation, None, progress.as_mut()).await? {
+                Some(Ok(Some(Ok(frame)))) => {
                     admit_frame(&self.executor, &mut self.subscriptions, cx, frame)?;
                 }
-                Some(Err(TransportError::Cancelled)) => return Err(McpError::request_cancelled()),
-                Some(Err(error)) => {
+                Some(Ok(Some(Err(TransportError::Cancelled)))) => {
+                    return Err(McpError::request_cancelled());
+                }
+                Some(Ok(Some(Err(error)))) => {
                     return Err(fail_transport(
                         &self.executor,
                         &mut self.subscriptions,
                         error,
                     ));
                 }
-                None => {}
+                Some(Err(error)) => return Err(error),
+                Some(Ok(None)) | None => {}
             }
         }
         Ok(())
