@@ -3403,7 +3403,12 @@ pub(in crate::http_auth) mod tests {
                     .err()
                     .expect("stale SAML authority must fail closed");
                 if defect == "expiry" {
-                    assert_eq!(error, EnterpriseExchangeError::TimedOut);
+                    assert_eq!(
+                        error,
+                        EnterpriseExchangeError::ResponseRejected(
+                            EnterpriseResponseError::InvalidLifetime
+                        )
+                    );
                 }
                 if defect == "profile" {
                     assert_eq!(
