@@ -51,110 +51,113 @@ impl PreparedProxyMemoryTaskRequest {
         ctx: &McpContext,
         on_progress: &mut (dyn FnMut(FinalProgressNotificationParams) + Send),
     ) -> McpResult<ProxyFinalTaskResponse> {
-        ctx.ensure_live()?;
-        let Self { backend, operation } = self;
-        let metadata = backend.task_request_metadata(ctx)?;
-        if let ProxyFinalTaskOperation::CallTool { name, arguments } = operation {
-            let parameters = serde_json::json!({
-                "name": name, "arguments": arguments, "_meta": metadata,
-            });
-            let request =
-                CoreRequest::decode(ProtocolEra::Modern2026, "tools/call", Some(&parameters))
-                    .map_err(|error| {
-                        McpError::invalid_params(format!(
-                            "Invalid native proxy Tasks call: {error}"
-                        ))
-                    })?;
-            let result = Box::new(MemoryCoreRequest {
-                backend,
-                allow_tasks: true,
-            })
-            .execute(ctx, request, on_progress)
-            .await?;
-            return Ok(ProxyFinalTaskResponse::CallTool(match result {
-                CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) => {
-                    FinalToolCallOutcome::Complete(result)
-                }
-                CoreResult::Final(FinalCoreResult::ToolsCallInputRequired { result, .. }) => {
-                    FinalToolCallOutcome::InputRequired(result)
-                }
-                CoreResult::Final(FinalCoreResult::ToolsCallTask { result }) => {
-                    FinalToolCallOutcome::Task(result)
-                }
-                _ => {
-                    return Err(McpError::invalid_request(
-                        "Unexpected native proxy Tasks tool result",
-                    ));
-                }
-            }));
-        }
+        Box::pin(async move {
+            ctx.ensure_live()?;
+            let Self { backend, operation } = self;
+            let metadata = backend.task_request_metadata(ctx)?;
+            if let ProxyFinalTaskOperation::CallTool { name, arguments } = operation {
+                let parameters = serde_json::json!({
+                    "name": name, "arguments": arguments, "_meta": metadata,
+                });
+                let request =
+                    CoreRequest::decode(ProtocolEra::Modern2026, "tools/call", Some(&parameters))
+                        .map_err(|error| {
+                            McpError::invalid_params(format!(
+                                "Invalid native proxy Tasks call: {error}"
+                            ))
+                        })?;
+                let result = Box::new(MemoryCoreRequest {
+                    backend,
+                    allow_tasks: true,
+                })
+                .execute(ctx, request, on_progress)
+                .await?;
+                return Ok(ProxyFinalTaskResponse::CallTool(match result {
+                    CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) => {
+                        FinalToolCallOutcome::Complete(result)
+                    }
+                    CoreResult::Final(FinalCoreResult::ToolsCallInputRequired { result, .. }) => {
+                        FinalToolCallOutcome::InputRequired(result)
+                    }
+                    CoreResult::Final(FinalCoreResult::ToolsCallTask { result }) => {
+                        FinalToolCallOutcome::Task(result)
+                    }
+                    _ => {
+                        return Err(McpError::invalid_request(
+                            "Unexpected native proxy Tasks tool result",
+                        ));
+                    }
+                }));
+            }
 
-        let client = backend.lock_open_client(ctx).await?;
-        ctx.ensure_live()?;
-        let mut turn = MemoryTurn {
-            client,
-            cx: ctx.cx().clone(),
-            retired: false,
-        };
-        let _ = turn.client.take_server_notifications();
-        let cancellation = McpRequestCancellation::new();
-        let mut forward_log = |message| relay_upstream_log_message(ctx, &message);
-        let outcome = drive_native_request(ctx, &cancellation, &backend.stop, async {
-            match operation {
-                ProxyFinalTaskOperation::Get { task_id } => turn
-                    .client
-                    .get_task_final_with_metadata(
-                        ctx.cx(),
-                        &cancellation,
-                        task_id,
-                        metadata,
-                        &mut forward_log,
-                    )
-                    .await
-                    .map(ProxyFinalTaskResponse::Get),
-                ProxyFinalTaskOperation::Update {
-                    task,
-                    input_responses,
-                } => turn
-                    .client
-                    .update_task_final_with_metadata(
-                        ctx.cx(),
-                        &cancellation,
-                        &task,
+            let client = backend.lock_open_client(ctx).await?;
+            ctx.ensure_live()?;
+            let mut turn = MemoryTurn {
+                client,
+                cx: ctx.cx().clone(),
+                retired: false,
+            };
+            let _ = turn.client.take_server_notifications();
+            let cancellation = McpRequestCancellation::new();
+            let mut forward_log = |message| relay_upstream_log_message(ctx, &message);
+            let outcome = drive_native_request(ctx, &cancellation, &backend.stop, async {
+                match operation {
+                    ProxyFinalTaskOperation::Get { task_id } => turn
+                        .client
+                        .get_task_final_with_metadata(
+                            ctx.cx(),
+                            &cancellation,
+                            task_id,
+                            metadata,
+                            &mut forward_log,
+                        )
+                        .await
+                        .map(ProxyFinalTaskResponse::Get),
+                    ProxyFinalTaskOperation::Update {
+                        task,
                         input_responses,
-                        metadata,
-                        &mut forward_log,
-                    )
-                    .await
-                    .map(ProxyFinalTaskResponse::Update),
-                ProxyFinalTaskOperation::Cancel { task_id } => turn
-                    .client
-                    .cancel_task_final_with_metadata(
-                        ctx.cx(),
-                        &cancellation,
-                        task_id,
-                        metadata,
-                        &mut forward_log,
-                    )
-                    .await
-                    .map(ProxyFinalTaskResponse::Cancel),
-                ProxyFinalTaskOperation::CallTool { .. } => unreachable!("handled above"),
+                    } => turn
+                        .client
+                        .update_task_final_with_metadata(
+                            ctx.cx(),
+                            &cancellation,
+                            &task,
+                            input_responses,
+                            metadata,
+                            &mut forward_log,
+                        )
+                        .await
+                        .map(ProxyFinalTaskResponse::Update),
+                    ProxyFinalTaskOperation::Cancel { task_id } => turn
+                        .client
+                        .cancel_task_final_with_metadata(
+                            ctx.cx(),
+                            &cancellation,
+                            task_id,
+                            metadata,
+                            &mut forward_log,
+                        )
+                        .await
+                        .map(ProxyFinalTaskResponse::Cancel),
+                    ProxyFinalTaskOperation::CallTool { .. } => unreachable!("handled above"),
+                }
+            })
+            .await;
+            let _ = turn.client.take_server_notifications();
+            let cleanup = turn.client.flush_deferred_controls(ctx.cx()).await;
+            turn.retired = cleanup.is_ok();
+            match (outcome, cleanup) {
+                (Err(error), Err(cleanup))
+                    if error.code == McpErrorCode::RequestCancelled
+                        && cleanup.code != McpErrorCode::RequestCancelled =>
+                {
+                    Err(cleanup)
+                }
+                (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+                (Ok(result), Ok(())) => Ok(result),
             }
         })
-        .await;
-        let _ = turn.client.take_server_notifications();
-        let cleanup = turn.client.flush_deferred_controls(ctx.cx()).await;
-        turn.retired = cleanup.is_ok();
-        match (outcome, cleanup) {
-            (Err(error), Err(cleanup))
-                if error.code == McpErrorCode::RequestCancelled
-                    && cleanup.code != McpErrorCode::RequestCancelled =>
-            {
-                Err(cleanup)
-            }
-            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
-            (Ok(result), Ok(())) => Ok(result),
-        }
+        .await
     }
 }
 
@@ -177,70 +180,73 @@ impl PreparedProxyMemoryTaskListener {
         self,
         ctx: &McpContext,
     ) -> McpResult<Box<dyn ProxyFinalTaskListener>> {
-        ctx.ensure_live()?;
-        let mut metadata = self.backend.task_request_metadata(ctx)?;
-        metadata.additional_metadata.remove("progressToken");
-        metadata
-            .additional_metadata
-            .remove(FINAL_LOG_LEVEL_META_KEY);
-        admit_task_filter(&self.notifications)?;
-        let connection = Arc::clone(&self.backend.client);
-        let client = self.backend.lock_open_client(ctx).await?;
-        ctx.ensure_live()?;
-        let mut turn = MemoryTurn {
-            client,
-            cx: ctx.cx().clone(),
-            retired: false,
-        };
-        let cancellation = McpRequestCancellation::new();
-        let opening = drive_native_request(
-            ctx,
-            &cancellation,
-            &self.backend.stop,
-            turn.client.subscribe_with_metadata(
-                ctx.cx(),
+        Box::pin(async move {
+            ctx.ensure_live()?;
+            let mut metadata = self.backend.task_request_metadata(ctx)?;
+            metadata.additional_metadata.remove("progressToken");
+            metadata
+                .additional_metadata
+                .remove(FINAL_LOG_LEVEL_META_KEY);
+            admit_task_filter(&self.notifications)?;
+            let connection = Arc::clone(&self.backend.client);
+            let client = self.backend.lock_open_client(ctx).await?;
+            ctx.ensure_live()?;
+            let mut turn = MemoryTurn {
+                client,
+                cx: ctx.cx().clone(),
+                retired: false,
+            };
+            let cancellation = McpRequestCancellation::new();
+            let opening = drive_native_request(
+                ctx,
                 &cancellation,
-                self.notifications,
-                SubscriptionTimeoutPolicy::default(),
-                metadata,
-            ),
-        )
-        .await;
-        let execution = match opening {
-            Ok(execution) => execution,
-            Err(error) => {
-                let cleanup = turn.client.flush_deferred_controls(ctx.cx()).await;
-                turn.retired = cleanup.is_ok();
-                return Err(match cleanup {
-                    Err(cleanup)
-                        if error.code == McpErrorCode::RequestCancelled
-                            && cleanup.code != McpErrorCode::RequestCancelled =>
-                    {
-                        cleanup
-                    }
-                    _ => error,
-                });
+                &self.backend.stop,
+                turn.client.subscribe_with_metadata(
+                    ctx.cx(),
+                    &cancellation,
+                    self.notifications,
+                    SubscriptionTimeoutPolicy::default(),
+                    metadata,
+                ),
+            )
+            .await;
+            let execution = match opening {
+                Ok(execution) => execution,
+                Err(error) => {
+                    let cleanup = turn.client.flush_deferred_controls(ctx.cx()).await;
+                    turn.retired = cleanup.is_ok();
+                    return Err(match cleanup {
+                        Err(cleanup)
+                            if error.code == McpErrorCode::RequestCancelled
+                                && cleanup.code != McpErrorCode::RequestCancelled =>
+                        {
+                            cleanup
+                        }
+                        _ => error,
+                    });
+                }
+            };
+            if let Err(error) = ctx
+                .ensure_live()
+                .map_err(McpError::from)
+                .and_then(|()| self.backend.ensure_open())
+            {
+                drop(execution);
+                turn.retired = turn.client.flush_deferred_controls(ctx.cx()).await.is_ok();
+                return Err(error);
             }
-        };
-        if let Err(error) = ctx
-            .ensure_live()
-            .map_err(McpError::from)
-            .and_then(|()| self.backend.ensure_open())
-        {
-            drop(execution);
-            turn.retired = turn.client.flush_deferred_controls(ctx.cx()).await.is_ok();
-            return Err(error);
-        }
-        turn.retired = true;
-        drop(turn);
-        Ok(Box::new(MemoryTaskListener {
-            client: connection,
-            stop: self.backend.stop.clone(),
-            execution: Some(execution),
-            context: ctx.clone(),
-            finished: false,
-            cleanup: None,
-        }))
+            turn.retired = true;
+            drop(turn);
+            Ok(Box::new(MemoryTaskListener {
+                client: connection,
+                stop: self.backend.stop.clone(),
+                execution: Some(execution),
+                context: ctx.clone(),
+                finished: false,
+                cleanup: None,
+            }) as Box<dyn ProxyFinalTaskListener>)
+        })
+        .await
     }
 }
 

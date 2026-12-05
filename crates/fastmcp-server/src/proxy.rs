@@ -7679,22 +7679,25 @@ impl ProxyFinalTaskRelay {
         retained: &ProxyRelayedFinalTask,
         action: crate::TaskAccessAction,
     ) -> McpResult<FinalGetTaskResult> {
-        ctx.ensure_live()?;
-        if action != crate::TaskAccessAction::Get {
-            self.authorize_mapping(ctx, action, retained)?;
-        }
-        self.check_observed_recovery_ceiling(ctx, crate::TaskAccessAction::Get, retained)?;
-        ctx.ensure_live()?;
-        let response = self
-            .client
-            .get_final_task(ctx, retained.task.base().task_id.clone())
-            .await;
-        ctx.ensure_live()?;
-        if action != crate::TaskAccessAction::Get {
-            self.authorize_mapping(ctx, action, retained)?;
-        }
-        self.check_observed_recovery_ceiling(ctx, crate::TaskAccessAction::Get, retained)?;
-        response
+        Box::pin(async move {
+            ctx.ensure_live()?;
+            if action != crate::TaskAccessAction::Get {
+                self.authorize_mapping(ctx, action, retained)?;
+            }
+            self.check_observed_recovery_ceiling(ctx, crate::TaskAccessAction::Get, retained)?;
+            ctx.ensure_live()?;
+            let response = self
+                .client
+                .get_final_task(ctx, retained.task.base().task_id.clone())
+                .await;
+            ctx.ensure_live()?;
+            if action != crate::TaskAccessAction::Get {
+                self.authorize_mapping(ctx, action, retained)?;
+            }
+            self.check_observed_recovery_ceiling(ctx, crate::TaskAccessAction::Get, retained)?;
+            response
+        })
+        .await
     }
 
     /// Revalidation is bounded to the active caller's request. A failed read
@@ -7706,33 +7709,36 @@ impl ProxyFinalTaskRelay {
         handle: &FinalTaskId,
         action: crate::TaskAccessAction,
     ) -> McpResult<ProxyRelayedFinalTask> {
-        ctx.ensure_live()?;
-        let retained = self.known_locator(owner, handle)?;
-        self.authorize_mapping(ctx, action, &retained)?;
-        if self.task_needs_renewal(&retained)? {
-            let response = self.get_authoritative_task(ctx, &retained, action).await?;
-            self.reconcile_task(
+        Box::pin(async move {
+            ctx.ensure_live()?;
+            let retained = self.known_locator(owner, handle)?;
+            self.authorize_mapping(ctx, action, &retained)?;
+            if self.task_needs_renewal(&retained)? {
+                let response = self.get_authoritative_task(ctx, &retained, action).await?;
+                self.reconcile_task(
+                    ctx,
+                    owner,
+                    handle,
+                    response.task,
+                    Some(retained.snapshot_revision),
+                    action,
+                )
+                .await?;
+            }
+            drop(retained);
+            ctx.ensure_live()?;
+            let retained = self.known_mapping(owner, handle)?;
+            self.authorize_handle(
                 ctx,
+                action,
                 owner,
                 handle,
-                response.task,
-                Some(retained.snapshot_revision),
-                action,
-            )
-            .await?;
-        }
-        drop(retained);
-        ctx.ensure_live()?;
-        let retained = self.known_mapping(owner, handle)?;
-        self.authorize_handle(
-            ctx,
-            action,
-            owner,
-            handle,
-            ProxyFinalTaskLookup::CurrentSnapshot,
-        )?;
-        ctx.ensure_live()?;
-        Ok(retained)
+                ProxyFinalTaskLookup::CurrentSnapshot,
+            )?;
+            ctx.ensure_live()?;
+            Ok(retained)
+        })
+        .await
     }
 
     async fn reconcile_task(
@@ -7744,69 +7750,73 @@ impl ProxyFinalTaskRelay {
         mut expected_revision: Option<u64>,
         action: crate::TaskAccessAction,
     ) -> McpResult<FinalTask> {
-        // A conflicting event gets at most two fresh reads. Further races
-        // remain explicit instead of spinning or overwriting a newer state.
-        for attempt in 0..=2 {
-            ctx.ensure_live()?;
-            if proxy_task_owner(ctx)? != owner {
-                return Err(unknown_proxy_task());
-            }
-            self.authorize_handle(
-                ctx,
-                action,
-                owner,
-                handle,
-                ProxyFinalTaskLookup::RecoveryLocator,
-            )?;
-            // A fenced snapshot came from tasks/get, including a fresh read
-            // required to reconcile an unsolicited Listen event. Recheck that
-            // separate grant before applying the response under another action.
-            if expected_revision.is_some() && action != crate::TaskAccessAction::Get {
+        Box::pin(async move {
+            // A conflicting event gets at most two fresh reads. Further races
+            // remain explicit instead of spinning or overwriting a newer state.
+            for attempt in 0..=2 {
+                ctx.ensure_live()?;
+                if proxy_task_owner(ctx)? != owner {
+                    return Err(unknown_proxy_task());
+                }
                 self.authorize_handle(
                     ctx,
-                    crate::TaskAccessAction::Get,
+                    action,
                     owner,
                     handle,
                     ProxyFinalTaskLookup::RecoveryLocator,
                 )?;
-            }
-            ctx.ensure_live()?;
-            match self.record_task(owner, handle, &task, expected_revision) {
-                Ok(Some(admitted)) => return Ok(admitted),
-                Ok(None) => {}
-                Err(error) => {
-                    let original = self
-                        .tasks
-                        .lock()
-                        .map_err(|_| {
-                            McpError::internal_error("Proxy final Tasks registry lock poisoned")
-                        })?
-                        .orphans
-                        .get(handle)
-                        .filter(|orphan| orphan.owner == owner && orphan.binding == self.binding)
-                        .and_then(|orphan| orphan.original_operation.clone());
-                    if let Some(original) = original
-                        && let Some(cleanup) =
-                            self.prepare_orphan_cleanup_for_handle(ctx, handle, original, action)?
-                    {
-                        return Err(cleanup.run(ctx).await);
-                    }
-                    return Err(error);
+                // A fenced snapshot came from tasks/get, including a fresh read
+                // required to reconcile an unsolicited Listen event. Recheck that
+                // separate grant before applying the response under another action.
+                if expected_revision.is_some() && action != crate::TaskAccessAction::Get {
+                    self.authorize_handle(
+                        ctx,
+                        crate::TaskAccessAction::Get,
+                        owner,
+                        handle,
+                        ProxyFinalTaskLookup::RecoveryLocator,
+                    )?;
                 }
+                ctx.ensure_live()?;
+                match self.record_task(owner, handle, &task, expected_revision) {
+                    Ok(Some(admitted)) => return Ok(admitted),
+                    Ok(None) => {}
+                    Err(error) => {
+                        let original = self
+                            .tasks
+                            .lock()
+                            .map_err(|_| {
+                                McpError::internal_error("Proxy final Tasks registry lock poisoned")
+                            })?
+                            .orphans
+                            .get(handle)
+                            .filter(|orphan| orphan.owner == owner && orphan.binding == self.binding)
+                            .and_then(|orphan| orphan.original_operation.clone());
+                        if let Some(original) = original
+                            && let Some(cleanup) = self.prepare_orphan_cleanup_for_handle(
+                                ctx, handle, original, action,
+                            )?
+                        {
+                            return Err(cleanup.run(ctx).await);
+                        }
+                        return Err(error);
+                    }
+                }
+                if attempt == 2 {
+                    break;
+                }
+                let current = self.known_locator(owner, handle)?;
+                expected_revision = Some(current.snapshot_revision);
+                task = self
+                    .get_authoritative_task(ctx, &current, action)
+                    .await?
+                    .task;
             }
-            if attempt == 2 {
-                break;
-            }
-            let current = self.known_locator(owner, handle)?;
-            expected_revision = Some(current.snapshot_revision);
-            task = self
-                .get_authoritative_task(ctx, &current, action)
-                .await?
-                .task;
-        }
-        Err(McpError::invalid_request(
-            "Proxy upstream Task reconciliation raced newer observations",
-        ))
+            Err(McpError::invalid_request(
+                "Proxy upstream Task reconciliation raced newer observations",
+            ))
+        })
+        .await
     }
 
     fn task_expiry(
@@ -7954,30 +7964,33 @@ impl ProxyFinalTaskRelay {
         ctx: &McpContext,
         parameters: serde_json::Value,
     ) -> McpResult<FinalGetTaskResult> {
-        self.ensure_modern_route()?;
-        let parameters = serde_json::from_value::<FinalGetTaskParams>(parameters)
-            .map_err(|_| McpError::invalid_params("Invalid final tasks/get parameters"))?;
-        let owner = proxy_task_owner(ctx)?;
-        let (route, retained) = self.resolve_task(
-            owner,
-            &parameters.task_id,
-            ProxyFinalTaskLookup::RecoveryLocator,
-        )?;
-        let mut result = route
-            .get_authoritative_task(ctx, &retained, crate::TaskAccessAction::Get)
-            .await?;
-        result.task = route
-            .reconcile_task(
-                ctx,
+        Box::pin(async move {
+            self.ensure_modern_route()?;
+            let parameters = serde_json::from_value::<FinalGetTaskParams>(parameters)
+                .map_err(|_| McpError::invalid_params("Invalid final tasks/get parameters"))?;
+            let owner = proxy_task_owner(ctx)?;
+            let (route, retained) = self.resolve_task(
                 owner,
                 &parameters.task_id,
-                result.task,
-                Some(retained.snapshot_revision),
-                crate::TaskAccessAction::Get,
-            )
-            .await?;
-        set_relayed_task_id(&mut result.task, parameters.task_id);
-        Ok(result)
+                ProxyFinalTaskLookup::RecoveryLocator,
+            )?;
+            let mut result = route
+                .get_authoritative_task(ctx, &retained, crate::TaskAccessAction::Get)
+                .await?;
+            result.task = route
+                .reconcile_task(
+                    ctx,
+                    owner,
+                    &parameters.task_id,
+                    result.task,
+                    Some(retained.snapshot_revision),
+                    crate::TaskAccessAction::Get,
+                )
+                .await?;
+            set_relayed_task_id(&mut result.task, parameters.task_id);
+            Ok(result)
+        })
+        .await
     }
 
     pub(crate) async fn dispatch_update(
@@ -7985,39 +7998,42 @@ impl ProxyFinalTaskRelay {
         ctx: &McpContext,
         parameters: serde_json::Value,
     ) -> McpResult<serde_json::Value> {
-        self.ensure_modern_route()?;
-        let parameters = serde_json::from_value::<UpdateTaskParams>(parameters)
-            .map_err(|_| McpError::invalid_params("Invalid final tasks/update parameters"))?;
-        let owner = proxy_task_owner(ctx)?;
-        let (route, retained) = self.resolve_task(
-            owner,
-            &parameters.task_id,
-            ProxyFinalTaskLookup::RecoveryLocator,
-        )?;
-        route.authorize_mapping(ctx, crate::TaskAccessAction::Update, &retained)?;
-        drop(retained);
-        let retained = route
-            .renew_task_if_needed(
-                ctx,
+        Box::pin(async move {
+            self.ensure_modern_route()?;
+            let parameters = serde_json::from_value::<UpdateTaskParams>(parameters)
+                .map_err(|_| McpError::invalid_params("Invalid final tasks/update parameters"))?;
+            let owner = proxy_task_owner(ctx)?;
+            let (route, retained) = self.resolve_task(
                 owner,
                 &parameters.task_id,
+                ProxyFinalTaskLookup::RecoveryLocator,
+            )?;
+            route.authorize_mapping(ctx, crate::TaskAccessAction::Update, &retained)?;
+            drop(retained);
+            let retained = route
+                .renew_task_if_needed(
+                    ctx,
+                    owner,
+                    &parameters.task_id,
+                    crate::TaskAccessAction::Update,
+                )
+                .await?;
+            let result = route
+                .client
+                .update_final_task(ctx, &retained.task, parameters.input_responses)
+                .await?;
+            route.authorize_handle(
+                ctx,
                 crate::TaskAccessAction::Update,
-            )
-            .await?;
-        let result = route
-            .client
-            .update_final_task(ctx, &retained.task, parameters.input_responses)
-            .await?;
-        route.authorize_handle(
-            ctx,
-            crate::TaskAccessAction::Update,
-            retained.owner,
-            &parameters.task_id,
-            ProxyFinalTaskLookup::CurrentSnapshot,
-        )?;
-        serde_json::to_value(result).map_err(|_| {
-            McpError::internal_error("Proxy final tasks/update response serialization failed")
+                retained.owner,
+                &parameters.task_id,
+                ProxyFinalTaskLookup::CurrentSnapshot,
+            )?;
+            serde_json::to_value(result).map_err(|_| {
+                McpError::internal_error("Proxy final tasks/update response serialization failed")
+            })
         })
+        .await
     }
 
     pub(crate) async fn dispatch_cancel(
@@ -8025,39 +8041,42 @@ impl ProxyFinalTaskRelay {
         ctx: &McpContext,
         parameters: serde_json::Value,
     ) -> McpResult<serde_json::Value> {
-        self.ensure_modern_route()?;
-        let parameters = serde_json::from_value::<FinalCancelTaskParams>(parameters)
-            .map_err(|_| McpError::invalid_params("Invalid final tasks/cancel parameters"))?;
-        let owner = proxy_task_owner(ctx)?;
-        let (route, retained) = self.resolve_task(
-            owner,
-            &parameters.task_id,
-            ProxyFinalTaskLookup::RecoveryLocator,
-        )?;
-        route.authorize_mapping(ctx, crate::TaskAccessAction::Cancel, &retained)?;
-        drop(retained);
-        let retained = route
-            .renew_task_if_needed(
-                ctx,
+        Box::pin(async move {
+            self.ensure_modern_route()?;
+            let parameters = serde_json::from_value::<FinalCancelTaskParams>(parameters)
+                .map_err(|_| McpError::invalid_params("Invalid final tasks/cancel parameters"))?;
+            let owner = proxy_task_owner(ctx)?;
+            let (route, retained) = self.resolve_task(
                 owner,
                 &parameters.task_id,
+                ProxyFinalTaskLookup::RecoveryLocator,
+            )?;
+            route.authorize_mapping(ctx, crate::TaskAccessAction::Cancel, &retained)?;
+            drop(retained);
+            let retained = route
+                .renew_task_if_needed(
+                    ctx,
+                    owner,
+                    &parameters.task_id,
+                    crate::TaskAccessAction::Cancel,
+                )
+                .await?;
+            let result = route
+                .client
+                .cancel_final_task(ctx, retained.task.base().task_id.clone())
+                .await?;
+            route.authorize_handle(
+                ctx,
                 crate::TaskAccessAction::Cancel,
-            )
-            .await?;
-        let result = route
-            .client
-            .cancel_final_task(ctx, retained.task.base().task_id.clone())
-            .await?;
-        route.authorize_handle(
-            ctx,
-            crate::TaskAccessAction::Cancel,
-            retained.owner,
-            &parameters.task_id,
-            ProxyFinalTaskLookup::CurrentSnapshot,
-        )?;
-        serde_json::to_value(result).map_err(|_| {
-            McpError::internal_error("Proxy final tasks/cancel response serialization failed")
+                retained.owner,
+                &parameters.task_id,
+                ProxyFinalTaskLookup::CurrentSnapshot,
+            )?;
+            serde_json::to_value(result).map_err(|_| {
+                McpError::internal_error("Proxy final tasks/cancel response serialization failed")
+            })
         })
+        .await
     }
 
     #[cfg(test)]
@@ -8076,191 +8095,194 @@ impl ProxyFinalTaskRelay {
         notifications: SubscriptionFilter,
         terminal_delivery: Option<&crate::FinalSubscriptionTerminalDelivery>,
     ) -> McpResult<Box<dyn ProxyFinalTaskListener>> {
-        self.ensure_modern_route()?;
-        ctx.ensure_live()?;
-        let task_ids = task_subscription_ids(&notifications)
-            .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?
-            .ok_or_else(|| McpError::invalid_params("Tasks listener requires taskIds"))?;
-        let owner = proxy_task_owner(ctx)?;
-        let mut groups: Vec<(Arc<Self>, Vec<FinalTaskId>)> = Vec::new();
-        // Resolve and authorize the entire selection before any upstream
-        // renewal read or stream open, including expired recovery locators.
-        for handle in task_ids {
-            let (route, retained) =
-                self.resolve_task(owner, &handle, ProxyFinalTaskLookup::RecoveryLocator)?;
-            route.authorize_mapping(ctx, crate::TaskAccessAction::Listen, &retained)?;
-            match groups
-                .iter_mut()
-                .find(|(known, _)| Arc::ptr_eq(known, &route))
-            {
-                Some((_, handles)) => {
-                    if !handles.contains(&handle) {
-                        handles.push(handle);
+        Box::pin(async move {
+            self.ensure_modern_route()?;
+            ctx.ensure_live()?;
+            let task_ids = task_subscription_ids(&notifications)
+                .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?
+                .ok_or_else(|| McpError::invalid_params("Tasks listener requires taskIds"))?;
+            let owner = proxy_task_owner(ctx)?;
+            let mut groups: Vec<(Arc<Self>, Vec<FinalTaskId>)> = Vec::new();
+            // Resolve and authorize the entire selection before any upstream
+            // renewal read or stream open, including expired recovery locators.
+            for handle in task_ids {
+                let (route, retained) =
+                    self.resolve_task(owner, &handle, ProxyFinalTaskLookup::RecoveryLocator)?;
+                route.authorize_mapping(ctx, crate::TaskAccessAction::Listen, &retained)?;
+                match groups
+                    .iter_mut()
+                    .find(|(known, _)| Arc::ptr_eq(known, &route))
+                {
+                    Some((_, handles)) => {
+                        if !handles.contains(&handle) {
+                            handles.push(handle);
+                        }
+                    }
+                    None => groups.push((route, vec![handle])),
+                }
+            }
+            if groups.is_empty() {
+                // An empty selection conveys no Task authority and needs no
+                // upstream request or retained stream.
+                return Ok(Box::new(MultiplexedProxyFinalTaskListener::new(
+                    Vec::new(),
+                    notifications,
+                    ctx.clone(),
+                    Vec::new(),
+                )) as Box<dyn ProxyFinalTaskListener>);
+            }
+            // A Get denial on a later route must not allow an earlier route to be
+            // contacted. Preflight every currently required read independently of
+            // Listen; each actual read rechecks both grants around its await.
+            for (route, handles) in &groups {
+                for handle in handles {
+                    ctx.ensure_live()?;
+                    let retained = route.known_locator(owner, handle)?;
+                    if route.task_needs_renewal(&retained)? {
+                        route.authorize_mapping(ctx, crate::TaskAccessAction::Get, &retained)?;
                     }
                 }
-                None => groups.push((route, vec![handle])),
             }
-        }
-        if groups.is_empty() {
-            // An empty selection conveys no Task authority and needs no
-            // upstream request or retained stream.
-            return Ok(Box::new(MultiplexedProxyFinalTaskListener::new(
-                Vec::new(),
-                notifications,
-                ctx.clone(),
-                Vec::new(),
-            )));
-        }
-        // A Get denial on a later route must not allow an earlier route to be
-        // contacted. Preflight every currently required read independently of
-        // Listen; each actual read rechecks both grants around its await.
-        for (route, handles) in &groups {
-            for handle in handles {
-                ctx.ensure_live()?;
-                let retained = route.known_locator(owner, handle)?;
-                if route.task_needs_renewal(&retained)? {
-                    route.authorize_mapping(ctx, crate::TaskAccessAction::Get, &retained)?;
+            for (route, handles) in &groups {
+                let mut validated = Vec::new();
+                for handle in handles {
+                    let identity = {
+                        let retained = route.known_locator(owner, handle)?;
+                        (
+                            retained.task.base().task_id.clone(),
+                            retained.task.base().created_at.as_str().to_owned(),
+                        )
+                    };
+                    if validated.contains(&identity) {
+                        continue;
+                    }
+                    route
+                        .renew_task_if_needed(ctx, owner, handle, crate::TaskAccessAction::Listen)
+                        .await?;
+                    validated.push(identity);
                 }
             }
-        }
-        for (route, handles) in &groups {
-            let mut validated = Vec::new();
-            for handle in handles {
-                let identity = {
-                    let retained = route.known_locator(owner, handle)?;
-                    (
-                        retained.task.base().task_id.clone(),
-                        retained.task.base().created_at.as_str().to_owned(),
-                    )
-                };
-                if validated.contains(&identity) {
-                    continue;
+            // All renewed aliases must still be live and authorized before the
+            // first stream opens. Route opening below performs no further renewal:
+            // an unchanged fresh snapshot may legitimately remain inside the margin.
+            ctx.ensure_live()?;
+            for (route, handles) in &groups {
+                for handle in handles {
+                    route.authorize_handle(
+                        ctx,
+                        crate::TaskAccessAction::Listen,
+                        owner,
+                        handle,
+                        ProxyFinalTaskLookup::CurrentSnapshot,
+                    )?;
                 }
-                route
-                    .renew_task_if_needed(ctx, owner, handle, crate::TaskAccessAction::Listen)
-                    .await?;
-                validated.push(identity);
             }
-        }
-        // All renewed aliases must still be live and authorized before the
-        // first stream opens. Route opening below performs no further renewal:
-        // an unchanged fresh snapshot may legitimately remain inside the margin.
-        ctx.ensure_live()?;
-        for (route, handles) in &groups {
-            for handle in handles {
-                route.authorize_handle(
-                    ctx,
-                    crate::TaskAccessAction::Listen,
-                    owner,
-                    handle,
-                    ProxyFinalTaskLookup::CurrentSnapshot,
-                )?;
-            }
-        }
-        ctx.ensure_live()?;
-        // Native WebSocket listeners need the retained read-turn owner even
-        // for one route: a server-side revalidation guard can drop an event
-        // wait while the subscription epilogue still owns native cleanup.
-        #[cfg(feature = "websocket")]
-        let retain_single_route = groups.first().is_some_and(|(route, _)| {
-            route.binding.adapter() == ProxyUpstreamAdapter::ModernWebSocket
-        });
-        #[cfg(not(feature = "websocket"))]
-        let retain_single_route = false;
-        if groups.len() == 1 && !retain_single_route {
-            let (route, _) = groups.pop().expect("one admitted route");
-            let listener = route.open_route_listener_async(ctx, notifications).await?;
-            if task_listener_has_native_cleanup(listener.as_ref())
-                && let Some(delivery) = terminal_delivery
-            {
-                delivery
-                    .native_proxy_cleanup
-                    .store(true, std::sync::atomic::Ordering::Release);
-            }
-            return Ok(listener);
-        }
-        let cancellation = ctx.request_cancellation();
-        let mut listeners: Vec<Box<dyn ProxyFinalTaskListener>> =
-            Vec::with_capacity(groups.len());
-        let mut selections = Vec::with_capacity(groups.len());
-        let mut admitted_handles = BTreeSet::new();
-        let opening: McpResult<SubscriptionFilter> = async {
-            for (route, handles) in groups {
-                let filter = relayed_task_filter(notifications.clone(), handles)?;
-                let listener = route.open_route_listener_async(ctx, filter.clone()).await?;
-                // Retain the current owner before awaiting its acknowledgement.
-                // A failure on any later route must also settle earlier owners.
-                listeners.push(listener);
-                let listener = listeners.last_mut().expect("just retained the listener");
-                let native_cleanup = task_listener_has_native_cleanup(listener.as_ref());
-                if native_cleanup && let Some(delivery) = terminal_delivery {
-                    // Only this acquired listener's sealed receipt permits the
-                    // server to finish bounded cleanup after caller cancellation.
+            ctx.ensure_live()?;
+            // Native WebSocket listeners need the retained read-turn owner even
+            // for one route: a server-side revalidation guard can drop an event
+            // wait while the subscription epilogue still owns native cleanup.
+            #[cfg(feature = "websocket")]
+            let retain_single_route = groups.first().is_some_and(|(route, _)| {
+                route.binding.adapter() == ProxyUpstreamAdapter::ModernWebSocket
+            });
+            #[cfg(not(feature = "websocket"))]
+            let retain_single_route = false;
+            if groups.len() == 1 && !retain_single_route {
+                let (route, _) = groups.pop().expect("one admitted route");
+                let listener = route.open_route_listener_async(ctx, notifications).await?;
+                if task_listener_has_native_cleanup(listener.as_ref())
+                    && let Some(delivery) = terminal_delivery
+                {
                     delivery
                         .native_proxy_cleanup
                         .store(true, std::sync::atomic::Ordering::Release);
                 }
-                let acknowledgement = if native_cleanup {
-                    listener.next_async(ctx.cx(), &cancellation).await?
-                } else {
-                    await_proxy_operation_or_cancellation(
-                        ctx.cx(),
-                        &cancellation,
-                        listener.next_async(ctx.cx(), &cancellation),
-                    )
-                    .await?
-                };
-                ctx.ensure_live()?;
-                let admitted = match acknowledgement {
-                    ProxyFinalTaskListenerEvent::Acknowledged(accepted) => {
-                        crate::admitted_task_subscription_ids(&filter, &accepted)?
+                return Ok(listener);
+            }
+            let cancellation = ctx.request_cancellation();
+            let mut listeners: Vec<Box<dyn ProxyFinalTaskListener>> =
+                Vec::with_capacity(groups.len());
+            let mut selections = Vec::with_capacity(groups.len());
+            let mut admitted_handles = BTreeSet::new();
+            let opening: McpResult<SubscriptionFilter> = async {
+                for (route, handles) in groups {
+                    let filter = relayed_task_filter(notifications.clone(), handles)?;
+                    let listener = route.open_route_listener_async(ctx, filter.clone()).await?;
+                    // Retain the current owner before awaiting its acknowledgement.
+                    // A failure on any later route must also settle earlier owners.
+                    listeners.push(listener);
+                    let listener = listeners.last_mut().expect("just retained the listener");
+                    let native_cleanup = task_listener_has_native_cleanup(listener.as_ref());
+                    if native_cleanup && let Some(delivery) = terminal_delivery {
+                        // Only this acquired listener's sealed receipt permits the
+                        // server to finish bounded cleanup after caller cancellation.
+                        delivery
+                            .native_proxy_cleanup
+                            .store(true, std::sync::atomic::Ordering::Release);
                     }
-                    _ => {
-                        return Err(McpError::invalid_request(
-                            "Proxy upstream Tasks listener did not acknowledge before events",
-                        ));
+                    let acknowledgement = if native_cleanup {
+                        listener.next_async(ctx.cx(), &cancellation).await?
+                    } else {
+                        await_proxy_operation_or_cancellation(
+                            ctx.cx(),
+                            &cancellation,
+                            listener.next_async(ctx.cx(), &cancellation),
+                        )
+                        .await?
+                    };
+                    ctx.ensure_live()?;
+                    let admitted = match acknowledgement {
+                        ProxyFinalTaskListenerEvent::Acknowledged(accepted) => {
+                            crate::admitted_task_subscription_ids(&filter, &accepted)?
+                        }
+                        _ => {
+                            return Err(McpError::invalid_request(
+                                "Proxy upstream Tasks listener did not acknowledge before events",
+                            ));
+                        }
+                    };
+                    if admitted.is_empty() {
+                        // An empty route cannot produce Task events. Complete its
+                        // native retirement before admitting another route; its
+                        // terminal outcome cannot end the remaining selection.
+                        let mut listener = listeners.pop().expect("retained the empty route");
+                        finish_proxy_task_listener(listener.as_mut()).await;
+                    } else {
+                        admitted_handles.extend(admitted.iter().cloned());
+                        selections.push((route, admitted));
                     }
-                };
-                if admitted.is_empty() {
-                    // An empty route cannot produce Task events. Complete its
-                    // native retirement before admitting another route; its
-                    // terminal outcome cannot end the remaining selection.
-                    let mut listener = listeners.pop().expect("retained the empty route");
-                    finish_proxy_task_listener(listener.as_mut()).await;
-                } else {
-                    admitted_handles.extend(admitted.iter().cloned());
-                    selections.push((route, admitted));
                 }
-            }
-            ctx.ensure_live()?;
-            let admitted = task_subscription_ids(&notifications)
-                .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|handle| admitted_handles.remove(handle))
-                .collect();
-            relayed_task_filter(notifications, admitted)
-        }
-        .await;
-        let acknowledged = match opening {
-            Ok(acknowledged) => acknowledged,
-            Err(error) => {
-                let mut owners = listeners
+                ctx.ensure_live()?;
+                let admitted = task_subscription_ids(&notifications)
+                    .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?
+                    .unwrap_or_default()
                     .into_iter()
-                    .map(|listener| Some(ProxyFinalTaskListenerOwner::new(listener)))
+                    .filter(|handle| admitted_handles.remove(handle))
                     .collect();
-                let mut cleanup = ProxyCatalogCleanup::default();
-                cleanup.begin_tasks(&mut Vec::new(), &mut owners);
-                cleanup.finish().await;
-                return Err(error);
+                relayed_task_filter(notifications, admitted)
             }
-        };
-        Ok(Box::new(MultiplexedProxyFinalTaskListener::new(
-            listeners,
-            acknowledged,
-            ctx.clone(),
-            selections,
-        )))
+            .await;
+            let acknowledged = match opening {
+                Ok(acknowledged) => acknowledged,
+                Err(error) => {
+                    let mut owners = listeners
+                        .into_iter()
+                        .map(|listener| Some(ProxyFinalTaskListenerOwner::new(listener)))
+                        .collect();
+                    let mut cleanup = ProxyCatalogCleanup::default();
+                    cleanup.begin_tasks(&mut Vec::new(), &mut owners);
+                    cleanup.finish().await;
+                    return Err(error);
+                }
+            };
+            Ok(Box::new(MultiplexedProxyFinalTaskListener::new(
+                listeners,
+                acknowledged,
+                ctx.clone(),
+                selections,
+            )) as Box<dyn ProxyFinalTaskListener>)
+        })
+        .await
     }
 
     async fn open_route_listener_async(
@@ -8268,40 +8290,43 @@ impl ProxyFinalTaskRelay {
         ctx: &McpContext,
         notifications: SubscriptionFilter,
     ) -> McpResult<Box<dyn ProxyFinalTaskListener>> {
-        self.ensure_modern_route()?;
-        let task_ids = task_subscription_ids(&notifications)
-            .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?
-            .ok_or_else(|| McpError::invalid_params("Tasks listener requires taskIds"))?;
-        let owner = proxy_task_owner(ctx)?;
-        let mut mappings = Vec::new();
-        let mut upstream_ids = Vec::new();
-        for task_id in task_ids {
-            let retained = self.known_mapping(owner, &task_id)?;
-            self.authorize_mapping(ctx, crate::TaskAccessAction::Listen, &retained)?;
-            let upstream_id = retained.task.base().task_id.clone();
-            if !upstream_ids.contains(&upstream_id) {
-                upstream_ids.push(upstream_id.clone());
+        Box::pin(async move {
+            self.ensure_modern_route()?;
+            let task_ids = task_subscription_ids(&notifications)
+                .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?
+                .ok_or_else(|| McpError::invalid_params("Tasks listener requires taskIds"))?;
+            let owner = proxy_task_owner(ctx)?;
+            let mut mappings = Vec::new();
+            let mut upstream_ids = Vec::new();
+            for task_id in task_ids {
+                let retained = self.known_mapping(owner, &task_id)?;
+                self.authorize_mapping(ctx, crate::TaskAccessAction::Listen, &retained)?;
+                let upstream_id = retained.task.base().task_id.clone();
+                if !upstream_ids.contains(&upstream_id) {
+                    upstream_ids.push(upstream_id.clone());
+                }
+                if !mappings.iter().any(|(handle, _)| handle == &task_id) {
+                    mappings.push((task_id, upstream_id));
+                }
             }
-            if !mappings.iter().any(|(handle, _)| handle == &task_id) {
-                mappings.push((task_id, upstream_id));
-            }
-        }
-        ctx.ensure_live()?;
-        let upstream_filter = relayed_task_filter(notifications.clone(), upstream_ids)?;
-        self.client
-            .open_final_task_listener_async(ctx, upstream_filter.clone())
-            .await
-            .map(|listener| {
-                Box::new(AdmittedProxyFinalTaskListener::new(
-                    listener,
-                    Arc::clone(self),
-                    owner,
-                    ctx.clone(),
-                    mappings,
-                    upstream_filter,
-                    notifications,
-                )) as Box<dyn ProxyFinalTaskListener>
-            })
+            ctx.ensure_live()?;
+            let upstream_filter = relayed_task_filter(notifications.clone(), upstream_ids)?;
+            self.client
+                .open_final_task_listener_async(ctx, upstream_filter.clone())
+                .await
+                .map(|listener| {
+                    Box::new(AdmittedProxyFinalTaskListener::new(
+                        listener,
+                        Arc::clone(self),
+                        owner,
+                        ctx.clone(),
+                        mappings,
+                        upstream_filter,
+                        notifications,
+                    )) as Box<dyn ProxyFinalTaskListener>
+                })
+        })
+        .await
     }
 }
 
@@ -12734,147 +12759,161 @@ impl ProxyClient {
     /// waiting. All pages must succeed before a catalog is returned; custom
     /// synchronous catalogs are available through [`Self::catalog_typed`].
     pub async fn catalog_typed_with_cx(&self, cx: &Cx) -> McpResult<ProxyTypedCatalog> {
-        let ctx = McpContext::new(cx.clone(), 0);
-        ctx.checkpoint()?;
-        let era = self
-            .upstream_binding
-            .map(|binding| binding.era())
-            .or(self.observed_protocol_era()?)
-            .or(self.with_backend(|backend| Ok(backend.async_protocol_era()))?)
-            .ok_or_else(proxy_async_backend_unavailable)?;
-        let catalog = match era {
-            ProtocolEra::Modern2026 => ProxyTypedCatalog {
-                tools: ProxyToolCatalog::Final(
-                    self.collect_catalog_pages(&ctx, "tools/list", |result| {
-                        let CoreResult::Final(FinalCoreResult::ToolsList { result, .. }) = result
-                        else {
-                            return Err(unexpected_proxy_result("tools/list"));
-                        };
-                        let p = result.payload;
-                        Ok((
-                            p.tools,
-                            p.next_cursor,
-                            Some(ProxyCatalogCacheHint::new(p.ttl_ms, p.cache_scope)),
-                        ))
-                    })
-                    .await?,
-                ),
-                resources: ProxyResourceCatalog::Final(
-                    self.collect_catalog_pages(&ctx, "resources/list", |result| {
-                        let CoreResult::Final(FinalCoreResult::ResourcesList { result, .. }) =
-                            result
-                        else {
-                            return Err(unexpected_proxy_result("resources/list"));
-                        };
-                        let p = result.payload;
-                        Ok((
-                            p.resources,
-                            p.next_cursor,
-                            Some(ProxyCatalogCacheHint::new(p.ttl_ms, p.cache_scope)),
-                        ))
-                    })
-                    .await?,
-                ),
-                resource_templates: ProxyResourceTemplateCatalog::Final(
-                    self.collect_catalog_pages(&ctx, "resources/templates/list", |result| {
-                        let CoreResult::Final(FinalCoreResult::ResourceTemplatesList {
-                            result,
-                            ..
-                        }) = result
-                        else {
-                            return Err(unexpected_proxy_result("resources/templates/list"));
-                        };
-                        let p = result.payload;
-                        Ok((
-                            p.resource_templates,
-                            p.next_cursor,
-                            Some(ProxyCatalogCacheHint::new(p.ttl_ms, p.cache_scope)),
-                        ))
-                    })
-                    .await?,
-                ),
-                prompts: ProxyPromptCatalog::Final(
-                    self.collect_catalog_pages(&ctx, "prompts/list", |result| {
-                        let CoreResult::Final(FinalCoreResult::PromptsList { result, .. }) = result
-                        else {
-                            return Err(unexpected_proxy_result("prompts/list"));
-                        };
-                        let p = result.payload;
-                        Ok((
-                            p.prompts,
-                            p.next_cursor,
-                            Some(ProxyCatalogCacheHint::new(p.ttl_ms, p.cache_scope)),
-                        ))
-                    })
-                    .await?,
-                ),
-            },
-            #[cfg(feature = "legacy-2024-11-05")]
-            ProtocolEra::Legacy2024 => {
-                self.start_legacy_receive_pump()?;
-                ProxyTypedCatalog {
-                    tools: ProxyToolCatalog::Legacy(
+        Box::pin(async move {
+            let ctx = McpContext::new(cx.clone(), 0);
+            ctx.checkpoint()?;
+            let era = self
+                .upstream_binding
+                .map(|binding| binding.era())
+                .or(self.observed_protocol_era()?)
+                .or(self.with_backend(|backend| Ok(backend.async_protocol_era()))?)
+                .ok_or_else(proxy_async_backend_unavailable)?;
+            let catalog = match era {
+                ProtocolEra::Modern2026 => ProxyTypedCatalog {
+                    tools: ProxyToolCatalog::Final(
                         self.collect_catalog_pages(&ctx, "tools/list", |result| {
-                            let CoreResult::Legacy(LegacyCoreResult::ToolsList(p)) = result else {
+                            let CoreResult::Final(FinalCoreResult::ToolsList { result, .. }) =
+                                result
+                            else {
                                 return Err(unexpected_proxy_result("tools/list"));
                             };
-                            Ok((p.tools, p.next_cursor, None))
+                            let p = result.payload;
+                            Ok((
+                                p.tools,
+                                p.next_cursor,
+                                Some(ProxyCatalogCacheHint::new(p.ttl_ms, p.cache_scope)),
+                            ))
                         })
-                        .await?
-                        .entries,
+                        .await?,
                     ),
-                    resources: ProxyResourceCatalog::Legacy(
+                    resources: ProxyResourceCatalog::Final(
                         self.collect_catalog_pages(&ctx, "resources/list", |result| {
-                            let CoreResult::Legacy(LegacyCoreResult::ResourcesList(p)) = result
+                            let CoreResult::Final(FinalCoreResult::ResourcesList {
+                                result, ..
+                            }) = result
                             else {
                                 return Err(unexpected_proxy_result("resources/list"));
                             };
-                            Ok((p.resources, p.next_cursor, None))
+                            let p = result.payload;
+                            Ok((
+                                p.resources,
+                                p.next_cursor,
+                                Some(ProxyCatalogCacheHint::new(p.ttl_ms, p.cache_scope)),
+                            ))
                         })
-                        .await?
-                        .entries,
+                        .await?,
                     ),
-                    resource_templates: ProxyResourceTemplateCatalog::Legacy(
+                    resource_templates: ProxyResourceTemplateCatalog::Final(
                         self.collect_catalog_pages(&ctx, "resources/templates/list", |result| {
-                            let CoreResult::Legacy(LegacyCoreResult::ResourceTemplatesList(p)) =
-                                result
+                            let CoreResult::Final(FinalCoreResult::ResourceTemplatesList {
+                                result,
+                                ..
+                            }) = result
                             else {
                                 return Err(unexpected_proxy_result("resources/templates/list"));
                             };
-                            Ok((p.resource_templates, p.next_cursor, None))
+                            let p = result.payload;
+                            Ok((
+                                p.resource_templates,
+                                p.next_cursor,
+                                Some(ProxyCatalogCacheHint::new(p.ttl_ms, p.cache_scope)),
+                            ))
                         })
-                        .await?
-                        .entries,
+                        .await?,
                     ),
-                    prompts: ProxyPromptCatalog::Legacy(
+                    prompts: ProxyPromptCatalog::Final(
                         self.collect_catalog_pages(&ctx, "prompts/list", |result| {
-                            let CoreResult::Legacy(LegacyCoreResult::PromptsList(p)) = result
+                            let CoreResult::Final(FinalCoreResult::PromptsList { result, .. }) =
+                                result
                             else {
                                 return Err(unexpected_proxy_result("prompts/list"));
                             };
-                            Ok((p.prompts, p.next_cursor, None))
+                            let p = result.payload;
+                            Ok((
+                                p.prompts,
+                                p.next_cursor,
+                                Some(ProxyCatalogCacheHint::new(p.ttl_ms, p.cache_scope)),
+                            ))
                         })
-                        .await?
-                        .entries,
+                        .await?,
                     ),
+                },
+                #[cfg(feature = "legacy-2024-11-05")]
+                ProtocolEra::Legacy2024 => {
+                    self.start_legacy_receive_pump()?;
+                    ProxyTypedCatalog {
+                        tools: ProxyToolCatalog::Legacy(
+                            self.collect_catalog_pages(&ctx, "tools/list", |result| {
+                                let CoreResult::Legacy(LegacyCoreResult::ToolsList(p)) = result
+                                else {
+                                    return Err(unexpected_proxy_result("tools/list"));
+                                };
+                                Ok((p.tools, p.next_cursor, None))
+                            })
+                            .await?
+                            .entries,
+                        ),
+                        resources: ProxyResourceCatalog::Legacy(
+                            self.collect_catalog_pages(&ctx, "resources/list", |result| {
+                                let CoreResult::Legacy(LegacyCoreResult::ResourcesList(p)) = result
+                                else {
+                                    return Err(unexpected_proxy_result("resources/list"));
+                                };
+                                Ok((p.resources, p.next_cursor, None))
+                            })
+                            .await?
+                            .entries,
+                        ),
+                        resource_templates: ProxyResourceTemplateCatalog::Legacy(
+                            self.collect_catalog_pages(
+                                &ctx,
+                                "resources/templates/list",
+                                |result| {
+                                    let CoreResult::Legacy(
+                                        LegacyCoreResult::ResourceTemplatesList(p),
+                                    ) = result
+                                    else {
+                                        return Err(unexpected_proxy_result(
+                                            "resources/templates/list",
+                                        ));
+                                    };
+                                    Ok((p.resource_templates, p.next_cursor, None))
+                                },
+                            )
+                            .await?
+                            .entries,
+                        ),
+                        prompts: ProxyPromptCatalog::Legacy(
+                            self.collect_catalog_pages(&ctx, "prompts/list", |result| {
+                                let CoreResult::Legacy(LegacyCoreResult::PromptsList(p)) = result
+                                else {
+                                    return Err(unexpected_proxy_result("prompts/list"));
+                                };
+                                Ok((p.prompts, p.next_cursor, None))
+                            })
+                            .await?
+                            .entries,
+                        ),
+                    }
                 }
+                #[cfg(not(feature = "legacy-2024-11-05"))]
+                ProtocolEra::Legacy2024 => {
+                    return Err(McpError::invalid_request(
+                        "Exact-2024 catalog requires feature `legacy-2024-11-05`",
+                    ));
+                }
+            };
+            ctx.ensure_live()?;
+            self.admit_observed_era(catalog.era()?, "typed catalog")?;
+            if let ProxyToolCatalog::Final(tools) = &catalog.tools {
+                self.with_backend(|backend| {
+                    backend.admit_final_tool_catalog(&tools.entries);
+                    Ok(())
+                })?;
             }
-            #[cfg(not(feature = "legacy-2024-11-05"))]
-            ProtocolEra::Legacy2024 => {
-                return Err(McpError::invalid_request(
-                    "Exact-2024 catalog requires feature `legacy-2024-11-05`",
-                ));
-            }
-        };
-        ctx.ensure_live()?;
-        self.admit_observed_era(catalog.era()?, "typed catalog")?;
-        if let ProxyToolCatalog::Final(tools) = &catalog.tools {
-            self.with_backend(|backend| {
-                backend.admit_final_tool_catalog(&tools.entries);
-                Ok(())
-            })?;
-        }
-        Ok(catalog)
+            Ok(catalog)
+        })
+        .await
     }
 
     /// Fetches a native catalog asynchronously and projects its admitted era
@@ -12892,57 +12931,60 @@ impl ProxyClient {
         )
             -> McpResult<(Vec<T>, Option<String>, Option<ProxyCatalogCacheHint>)>,
     ) -> McpResult<ProxyFinalCatalog<T>> {
-        let mut catalog = ProxyFinalCatalog::new(Vec::new());
-        if !self.with_backend(|backend| backend.supports_catalog_method(method))? {
-            return Ok(catalog);
-        }
-        let mut cursor = None;
-        let mut admission = ProxyCatalogAdmission::default();
-        let era = if self.upstream_binding.map(|binding| binding.era())
-            == Some(ProtocolEra::Legacy2024)
-        {
-            "legacy"
-        } else {
-            "modern"
-        };
-        for _ in 0..MAX_MODERN_PROXY_CATALOG_PAGES {
-            ctx.checkpoint()?;
-            let parameters = ProxyHttpClient::modern_catalog_parameters(cursor.as_deref());
-            let result = if let Some(result) = self
-                .try_final_mrtr_request(ctx, method, parameters.clone())
-                .await?
-            {
-                result
-            } else {
-                #[cfg(feature = "legacy-2024-11-05")]
-                {
-                    self.request_legacy_yielding_with_context(ctx, method, parameters)
-                        .await?
-                        .ok_or_else(|| {
-                            McpError::invalid_request(
-                                "Backend does not support asynchronous catalog requests",
-                            )
-                        })?
-                }
-                #[cfg(not(feature = "legacy-2024-11-05"))]
-                {
-                    return Err(McpError::invalid_request(
-                        "Backend does not support asynchronous catalog requests",
-                    ));
-                }
-            };
-            let (entries, next_cursor, hint) = decode(result)?;
-            admission.admit_page(method, &entries, next_cursor.as_deref(), hint.as_ref())?;
-            catalog.entries.extend(entries);
-            catalog.cache_hints.extend(hint);
-            let Some(next_cursor) = next_cursor else {
+        Box::pin(async move {
+            let mut catalog = ProxyFinalCatalog::new(Vec::new());
+            if !self.with_backend(|backend| backend.supports_catalog_method(method))? {
                 return Ok(catalog);
+            }
+            let mut cursor = None;
+            let mut admission = ProxyCatalogAdmission::default();
+            let era = if self.upstream_binding.map(|binding| binding.era())
+                == Some(ProtocolEra::Legacy2024)
+            {
+                "legacy"
+            } else {
+                "modern"
             };
-            cursor = Some(next_cursor);
-        }
-        Err(McpError::invalid_request(format!(
-            "Proxy {era} {method} catalog exceeded its {MAX_MODERN_PROXY_CATALOG_PAGES}-page limit"
-        )))
+            for _ in 0..MAX_MODERN_PROXY_CATALOG_PAGES {
+                ctx.checkpoint()?;
+                let parameters = ProxyHttpClient::modern_catalog_parameters(cursor.as_deref());
+                let result = if let Some(result) = self
+                    .try_final_mrtr_request(ctx, method, parameters.clone())
+                    .await?
+                {
+                    result
+                } else {
+                    #[cfg(feature = "legacy-2024-11-05")]
+                    {
+                        self.request_legacy_yielding_with_context(ctx, method, parameters)
+                            .await?
+                            .ok_or_else(|| {
+                                McpError::invalid_request(
+                                    "Backend does not support asynchronous catalog requests",
+                                )
+                            })?
+                    }
+                    #[cfg(not(feature = "legacy-2024-11-05"))]
+                    {
+                        return Err(McpError::invalid_request(
+                            "Backend does not support asynchronous catalog requests",
+                        ));
+                    }
+                };
+                let (entries, next_cursor, hint) = decode(result)?;
+                admission.admit_page(method, &entries, next_cursor.as_deref(), hint.as_ref())?;
+                catalog.entries.extend(entries);
+                catalog.cache_hints.extend(hint);
+                let Some(next_cursor) = next_cursor else {
+                    return Ok(catalog);
+                };
+                cursor = Some(next_cursor);
+            }
+            Err(McpError::invalid_request(format!(
+                "Proxy {era} {method} catalog exceeded its {MAX_MODERN_PROXY_CATALOG_PAGES}-page limit"
+            )))
+        })
+        .await
     }
 
     /// Returns the upstream initialize/discover instructions when the peer
@@ -14156,36 +14198,38 @@ impl ProxyClient {
         ctx: &McpContext,
         task_id: FinalTaskId,
     ) -> McpResult<FinalGetTaskResult> {
-        let operation = ProxyFinalTaskOperation::Get {
-            task_id: task_id.clone(),
-        };
-        match self.with_backend(|backend| backend.start_final_task_request(operation))? {
-            Some(request) => {
-                let mut ignore_progress = |_| {};
-                match request.execute(ctx, &mut ignore_progress).await? {
-                    ProxyFinalTaskResponse::Get(result) => Ok(result),
-                    ProxyFinalTaskResponse::CallTool(_)
-                    | ProxyFinalTaskResponse::Update(_)
-                    | ProxyFinalTaskResponse::Cancel(_) => Err(McpError::internal_error(
-                        "Proxy final Tasks request returned the wrong operation result",
-                    )),
+        Box::pin(async move {
+            let operation = ProxyFinalTaskOperation::Get {
+                task_id: task_id.clone(),
+            };
+            match self.with_backend(|backend| backend.start_final_task_request(operation))? {
+                Some(request) => {
+                    let mut ignore_progress = |_| {};
+                    match request.execute(ctx, &mut ignore_progress).await? {
+                        ProxyFinalTaskResponse::Get(result) => Ok(result),
+                        ProxyFinalTaskResponse::CallTool(_)
+                        | ProxyFinalTaskResponse::Update(_)
+                        | ProxyFinalTaskResponse::Cancel(_) => Err(McpError::internal_error(
+                            "Proxy final Tasks request returned the wrong operation result",
+                        )),
+                    }
                 }
+                None => match self
+                    .try_final_stdio_task_control(
+                        ctx,
+                        ProxyFinalTaskOperation::Get {
+                            task_id: task_id.clone(),
+                        },
+                    )
+                    .await?
+                {
+                    Some(result) => Ok(result),
+                    None => self
+                        .with_backend(|backend| backend.get_final_task_with_context(ctx, task_id)),
+                },
             }
-            None => match self
-                .try_final_stdio_task_control(
-                    ctx,
-                    ProxyFinalTaskOperation::Get {
-                        task_id: task_id.clone(),
-                    },
-                )
-                .await?
-            {
-                Some(result) => Ok(result),
-                None => {
-                    self.with_backend(|backend| backend.get_final_task_with_context(ctx, task_id))
-                }
-            },
-        }
+        })
+        .await
     }
 
     #[cfg(feature = "tasks")]
@@ -14195,38 +14239,41 @@ impl ProxyClient {
         task: &FinalTask,
         input_responses: FinalTaskInputResponses,
     ) -> McpResult<UpdateTaskResult> {
-        let operation = ProxyFinalTaskOperation::Update {
-            task: task.clone(),
-            input_responses: input_responses.clone(),
-        };
-        match self.with_backend(|backend| backend.start_final_task_request(operation))? {
-            Some(request) => {
-                let mut ignore_progress = |_| {};
-                match request.execute(ctx, &mut ignore_progress).await? {
-                    ProxyFinalTaskResponse::Update(result) => Ok(result),
-                    ProxyFinalTaskResponse::CallTool(_)
-                    | ProxyFinalTaskResponse::Get(_)
-                    | ProxyFinalTaskResponse::Cancel(_) => Err(McpError::internal_error(
-                        "Proxy final Tasks request returned the wrong operation result",
-                    )),
+        Box::pin(async move {
+            let operation = ProxyFinalTaskOperation::Update {
+                task: task.clone(),
+                input_responses: input_responses.clone(),
+            };
+            match self.with_backend(|backend| backend.start_final_task_request(operation))? {
+                Some(request) => {
+                    let mut ignore_progress = |_| {};
+                    match request.execute(ctx, &mut ignore_progress).await? {
+                        ProxyFinalTaskResponse::Update(result) => Ok(result),
+                        ProxyFinalTaskResponse::CallTool(_)
+                        | ProxyFinalTaskResponse::Get(_)
+                        | ProxyFinalTaskResponse::Cancel(_) => Err(McpError::internal_error(
+                            "Proxy final Tasks request returned the wrong operation result",
+                        )),
+                    }
                 }
+                None => match self
+                    .try_final_stdio_task_control(
+                        ctx,
+                        ProxyFinalTaskOperation::Update {
+                            task: task.clone(),
+                            input_responses: input_responses.clone(),
+                        },
+                    )
+                    .await?
+                {
+                    Some(result) => Ok(result),
+                    None => self.with_backend(|backend| {
+                        backend.update_final_task_with_context(ctx, task, input_responses)
+                    }),
+                },
             }
-            None => match self
-                .try_final_stdio_task_control(
-                    ctx,
-                    ProxyFinalTaskOperation::Update {
-                        task: task.clone(),
-                        input_responses: input_responses.clone(),
-                    },
-                )
-                .await?
-            {
-                Some(result) => Ok(result),
-                None => self.with_backend(|backend| {
-                    backend.update_final_task_with_context(ctx, task, input_responses)
-                }),
-            },
-        }
+        })
+        .await
     }
 
     #[cfg(feature = "tasks")]
@@ -14235,35 +14282,39 @@ impl ProxyClient {
         ctx: &McpContext,
         task_id: FinalTaskId,
     ) -> McpResult<FinalCancelTaskResult> {
-        let operation = ProxyFinalTaskOperation::Cancel {
-            task_id: task_id.clone(),
-        };
-        match self.with_backend(|backend| backend.start_final_task_request(operation))? {
-            Some(request) => {
-                let mut ignore_progress = |_| {};
-                match request.execute(ctx, &mut ignore_progress).await? {
-                    ProxyFinalTaskResponse::Cancel(result) => Ok(result),
-                    ProxyFinalTaskResponse::CallTool(_)
-                    | ProxyFinalTaskResponse::Get(_)
-                    | ProxyFinalTaskResponse::Update(_) => Err(McpError::internal_error(
-                        "Proxy final Tasks request returned the wrong operation result",
-                    )),
+        Box::pin(async move {
+            let operation = ProxyFinalTaskOperation::Cancel {
+                task_id: task_id.clone(),
+            };
+            match self.with_backend(|backend| backend.start_final_task_request(operation))? {
+                Some(request) => {
+                    let mut ignore_progress = |_| {};
+                    match request.execute(ctx, &mut ignore_progress).await? {
+                        ProxyFinalTaskResponse::Cancel(result) => Ok(result),
+                        ProxyFinalTaskResponse::CallTool(_)
+                        | ProxyFinalTaskResponse::Get(_)
+                        | ProxyFinalTaskResponse::Update(_) => Err(McpError::internal_error(
+                            "Proxy final Tasks request returned the wrong operation result",
+                        )),
+                    }
                 }
+                None => match self
+                    .try_final_stdio_task_control(
+                        ctx,
+                        ProxyFinalTaskOperation::Cancel {
+                            task_id: task_id.clone(),
+                        },
+                    )
+                    .await?
+                {
+                    Some(result) => Ok(result),
+                    None => self.with_backend(|backend| {
+                        backend.cancel_final_task_with_context(ctx, task_id)
+                    }),
+                },
             }
-            None => match self
-                .try_final_stdio_task_control(
-                    ctx,
-                    ProxyFinalTaskOperation::Cancel {
-                        task_id: task_id.clone(),
-                    },
-                )
-                .await?
-            {
-                Some(result) => Ok(result),
-                None => self
-                    .with_backend(|backend| backend.cancel_final_task_with_context(ctx, task_id)),
-            },
-        }
+        })
+        .await
     }
 
     #[cfg(feature = "tasks")]
@@ -14272,31 +14323,34 @@ impl ProxyClient {
         ctx: &McpContext,
         notifications: SubscriptionFilter,
     ) -> McpResult<Box<dyn ProxyFinalTaskListener>> {
-        // Prefer an independent HTTP SSE request so the route mutex stays free
-        // while the gateway listen loop waits. Incremental listen is for
-        // backends that own a sequential ingress loop (stdio).
-        if let Some(request) =
-            self.with_backend(|backend| backend.start_final_task_listener(notifications.clone()))?
-        {
-            return request.open(ctx).await;
-        }
-        if self.with_backend(|backend| backend.supports_incremental_final_task_listener())? {
-            let child_region = open_owned_proxy_listener_region(ctx.cx(), "final Tasks").await?;
-            let cx = child_region.cx().clone();
-            if !self.with_backend(|backend| {
-                backend.start_incremental_final_task_listener(notifications.clone())
-            })? {
-                return Err(McpError::internal_error(
-                    "Proxy final Tasks stdio listener capability changed before installation",
-                ));
+        Box::pin(async move {
+            // Prefer an independent HTTP SSE request so the route mutex stays free
+            // while the gateway listen loop waits. Incremental listen is for
+            // backends that own a sequential ingress loop (stdio).
+            if let Some(request) = self
+                .with_backend(|backend| backend.start_final_task_listener(notifications.clone()))?
+            {
+                return request.open(ctx).await;
             }
-            return Ok(Box::new(ProxyIncrementalStdioFinalTaskListener {
-                client: self.clone(),
-                cx,
-                _child_region: child_region,
-            }));
-        }
-        self.with_backend(|backend| backend.open_final_task_listener(notifications))
+            if self.with_backend(|backend| backend.supports_incremental_final_task_listener())? {
+                let child_region = open_owned_proxy_listener_region(ctx.cx(), "final Tasks").await?;
+                let cx = child_region.cx().clone();
+                if !self.with_backend(|backend| {
+                    backend.start_incremental_final_task_listener(notifications.clone())
+                })? {
+                    return Err(McpError::internal_error(
+                        "Proxy final Tasks stdio listener capability changed before installation",
+                    ));
+                }
+                return Ok(Box::new(ProxyIncrementalStdioFinalTaskListener {
+                    client: self.clone(),
+                    cx,
+                    _child_region: child_region,
+                }) as Box<dyn ProxyFinalTaskListener>);
+            }
+            self.with_backend(|backend| backend.open_final_task_listener(notifications))
+        })
+        .await
     }
 
     async fn open_catalog_listener_async(
@@ -14304,41 +14358,44 @@ impl ProxyClient {
         ctx: &McpContext,
         notifications: SubscriptionFilter,
     ) -> McpResult<Box<dyn ProxyCatalogListener>> {
-        if let Some(request) = self
-            .with_backend(|backend| backend.start_catalog_listener_request(notifications.clone()))?
-        {
-            return request.open(ctx).await;
-        }
-        if let Some(request) = self.with_backend(|backend| {
-            backend.prepare_native_memory_catalog_listener(notifications.clone())
-        })? {
-            return request.open(ctx).await;
-        }
-        #[cfg(feature = "websocket")]
-        if let Some(request) = self.with_backend(|backend| {
-            backend.prepare_native_websocket_catalog_listener(notifications.clone())
-        })? {
-            return request.open(ctx).await;
-        }
-        if self.with_backend(|backend| backend.supports_incremental_catalog_listener())? {
-            let child_region = open_owned_proxy_listener_region(ctx.cx(), "catalog").await?;
-            let cx = child_region.cx().clone();
-            if !self.with_backend(|backend| {
-                backend.start_incremental_catalog_listener(notifications.clone())
+        Box::pin(async move {
+            if let Some(request) = self.with_backend(|backend| {
+                backend.start_catalog_listener_request(notifications.clone())
             })? {
-                return Err(McpError::internal_error(
-                    "Proxy catalog stdio listener capability changed before installation",
-                ));
+                return request.open(ctx).await;
             }
-            return Ok(Box::new(ProxyIncrementalStdioCatalogListener {
-                client: self.clone(),
-                cx,
-                _child_region: child_region,
-            }));
-        }
-        Err(McpError::invalid_request(
-            "Proxy upstream does not provide a live catalog subscription relay",
-        ))
+            if let Some(request) = self.with_backend(|backend| {
+                backend.prepare_native_memory_catalog_listener(notifications.clone())
+            })? {
+                return request.open(ctx).await;
+            }
+            #[cfg(feature = "websocket")]
+            if let Some(request) = self.with_backend(|backend| {
+                backend.prepare_native_websocket_catalog_listener(notifications.clone())
+            })? {
+                return request.open(ctx).await;
+            }
+            if self.with_backend(|backend| backend.supports_incremental_catalog_listener())? {
+                let child_region = open_owned_proxy_listener_region(ctx.cx(), "catalog").await?;
+                let cx = child_region.cx().clone();
+                if !self.with_backend(|backend| {
+                    backend.start_incremental_catalog_listener(notifications.clone())
+                })? {
+                    return Err(McpError::internal_error(
+                        "Proxy catalog stdio listener capability changed before installation",
+                    ));
+                }
+                return Ok(Box::new(ProxyIncrementalStdioCatalogListener {
+                    client: self.clone(),
+                    cx,
+                    _child_region: child_region,
+                }) as Box<dyn ProxyCatalogListener>);
+            }
+            Err(McpError::invalid_request(
+                "Proxy upstream does not provide a live catalog subscription relay",
+            ))
+        })
+        .await
     }
 
     /// Starts an incremental catalog listener on a stdio or HTTP upstream.

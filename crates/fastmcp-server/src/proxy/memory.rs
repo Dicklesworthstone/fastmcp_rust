@@ -145,25 +145,28 @@ impl ProxyMemoryClient {
     }
 
     async fn lock_open_client(&self, ctx: &McpContext) -> McpResult<OwnedMutexGuard<MemoryClient>> {
-        self.ensure_open()?;
-        let client = await_proxy_request_or_cancellation(ctx, async {
-            let mut acquiring =
-                std::pin::pin!(OwnedMutexGuard::lock(Arc::clone(&self.client), ctx.cx(),));
-            let mut stopped = std::pin::pin!(self.stop.cancelled());
-            std::future::poll_fn(|task_cx| {
-                if stopped.as_mut().poll(task_cx).is_ready() {
-                    return Poll::Ready(Err(McpError::request_cancelled()));
-                }
-                acquiring
-                    .as_mut()
-                    .poll(task_cx)
-                    .map(|result| result.map_err(memory_lock_error))
+        Box::pin(async move {
+            self.ensure_open()?;
+            let client = await_proxy_request_or_cancellation(ctx, async {
+                let mut acquiring =
+                    std::pin::pin!(OwnedMutexGuard::lock(Arc::clone(&self.client), ctx.cx(),));
+                let mut stopped = std::pin::pin!(self.stop.cancelled());
+                std::future::poll_fn(|task_cx| {
+                    if stopped.as_mut().poll(task_cx).is_ready() {
+                        return Poll::Ready(Err(McpError::request_cancelled()));
+                    }
+                    acquiring
+                        .as_mut()
+                        .poll(task_cx)
+                        .map(|result| result.map_err(memory_lock_error))
+                })
+                .await
             })
-            .await
+            .await?;
+            self.ensure_open()?;
+            Ok(client)
         })
-        .await?;
-        self.ensure_open()?;
-        Ok(client)
+        .await
     }
 
     fn request_metadata(&self, ctx: &McpContext) -> McpResult<FinalRequestMeta> {

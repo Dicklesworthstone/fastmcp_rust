@@ -264,15 +264,18 @@ where
         &self,
         ctx: &McpContext,
     ) -> McpResult<OwnedMutexGuard<WebSocketClient<IO>>> {
-        self.ensure_open()?;
-        let client = await_native_admission(ctx, &self.stop, async {
-            OwnedMutexGuard::lock(Arc::clone(&self.client), ctx.cx())
-                .await
-                .map_err(websocket_lock_error)
+        Box::pin(async move {
+            self.ensure_open()?;
+            let client = await_native_admission(ctx, &self.stop, async {
+                OwnedMutexGuard::lock(Arc::clone(&self.client), ctx.cx())
+                    .await
+                    .map_err(websocket_lock_error)
+            })
+            .await?;
+            self.ensure_open()?;
+            Ok(client)
         })
-        .await?;
-        self.ensure_open()?;
-        Ok(client)
+        .await
     }
 }
 
