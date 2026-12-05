@@ -2416,15 +2416,26 @@ mod tests {
             }
             assert!(runtime.task_for_request(&ctx, id, TaskAccessAction::Get).is_err());
         }
+        assert_eq!(store.retained_payload_bytes(), before_charge);
         runtime
             .install_access_authorizer(Arc::new(AllowRegisteredTask))
             .unwrap();
         for reviewed in page.snapshots() {
-            runtime
+            let loaded = runtime
                 .task_for_request(&ctx, &reviewed.task().base().task_id, TaskAccessAction::Get)
                 .unwrap();
+            if matches!(reviewed.task(), FinalTask::Working(_)) {
+                assert!(
+                    matches!(loaded.task(), FinalTask::Failed { .. }),
+                    "exhausted Working task must fail on first authorized access"
+                );
+            } else {
+                assert!(
+                    super::super::final_tasks_match_exactly(loaded.task(), reviewed.task())
+                        .unwrap()
+                );
+            }
         }
-        assert_eq!(store.retained_payload_bytes(), before_charge);
         let admitted_page = store.reauthorization_page(None, 8).unwrap();
         assert!(admitted_page.snapshots().is_empty());
         assert!(admitted_page.next_after().is_none());
@@ -2651,14 +2662,18 @@ mod tests {
         {
             let store = FileFinalTaskStore::open(&dir).unwrap();
             let registration = Arc::new(());
-            for id in ["inventory-large-a", "inventory-large-b", "inventory-large-c"] {
+            for (idx, id) in ["inventory-large-a", "inventory-large-b", "inventory-large-c"]
+                .into_iter()
+                .enumerate()
+            {
                 let (task, notification) = make_working_task(id, Some(60_000));
+                let owner = Some(Sha256Digest::from_bytes([u8::try_from(idx + 1).unwrap(); 32]));
                 let created = store
                     .create_task_with_operation(
                         task,
                         notification,
                         FinalTaskWorkDescriptor::new(json!({"job":id})).unwrap(),
-                        None,
+                        owner,
                         FinalTaskOperation::for_tool("long_report", &registration).unwrap(),
                     )
                     .unwrap();
