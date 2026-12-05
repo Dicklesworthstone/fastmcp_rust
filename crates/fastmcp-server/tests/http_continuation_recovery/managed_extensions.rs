@@ -236,7 +236,7 @@ impl Middleware for UpstreamAudit {
         _: &JsonRpcRequest,
     ) -> McpResult<MiddlewareDecision> {
         assert_eq!(
-            context.auth().and_then(|auth| auth.subject.as_deref()),
+            context.auth().and_then(|auth| auth.subject).as_deref(),
             Some("alice")
         );
         Ok(MiddlewareDecision::Continue)
@@ -269,7 +269,7 @@ impl Middleware for DownstreamAudit {
         _: &JsonRpcRequest,
     ) -> McpResult<MiddlewareDecision> {
         assert_eq!(
-            context.auth().and_then(|auth| auth.subject.as_deref()),
+            context.auth().and_then(|auth| auth.subject).as_deref(),
             Some("gateway-caller")
         );
         Ok(MiddlewareDecision::Continue)
