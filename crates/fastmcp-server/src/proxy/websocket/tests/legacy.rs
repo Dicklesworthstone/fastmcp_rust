@@ -282,6 +282,7 @@ fn legacy_proxy_keeps_configured_reverse_callbacks_and_refuses_cross_era_request
                     "file:///workspace"
                 );
                 result(&mut peer, &peer_cx, 2).await;
+                peer
             })
             .unwrap();
         assert!(matches!(
@@ -291,7 +292,7 @@ fn legacy_proxy_keeps_configured_reverse_callbacks_and_refuses_cross_era_request
                 .unwrap(),
             CoreResult::Legacy(LegacyCoreResult::ToolsCall(_))
         ));
-        peer_task.join(&cx).await.unwrap();
+        let _peer = peer_task.join(&cx).await.unwrap();
         assert_eq!(callbacks.load(Ordering::Acquire), 1);
         backend.close(&cx).await.unwrap();
     });
