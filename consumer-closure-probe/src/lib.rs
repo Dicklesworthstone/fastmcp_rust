@@ -860,6 +860,153 @@ pub fn probe_file_final_task_store_facade_closure(
     Ok((builder, store))
 }
 
+/// External facade-only closure for bounded durable Task recovery inventory and
+/// explicit host reauthorization (`e1d58526` + `cfb85517`): proves
+/// `FileFinalTaskStore::reauthorization_page`, `FileTaskReauthorizationPage`,
+/// `modern::Server::reauthorize_file_task`, and `auto::Server::reauthorize_file_task`
+/// are completely reachable through `fastmcp_rust` alone.
+#[cfg(feature = "readme-default")]
+pub fn probe_file_task_reauthorization_facade_closure(
+    store: &fastmcp_rust::FileFinalTaskStore,
+    modern_server: &fastmcp_rust::modern::Server,
+    auto_server: &fastmcp_rust::auto::Server,
+) -> fastmcp_rust::McpResult<(usize, usize, Option<fastmcp_rust::FinalTaskSnapshot>)> {
+    let page: fastmcp_rust::FileTaskReauthorizationPage = store.reauthorization_page(None, 16)?;
+    let inspected = page.inspected_records();
+    let retained = page.retained_payload_bytes();
+    let _next: Option<&fastmcp_rust::FinalTaskId> = page.next_after();
+    let mut last = None;
+    for reviewed in page.snapshots() {
+        if let Some(admitted) = modern_server.reauthorize_file_task(store, reviewed)? {
+            last = Some(admitted);
+        } else {
+            last = auto_server.reauthorize_file_task(store, reviewed)?;
+        }
+    }
+    Ok((inspected, retained, last))
+}
+
+/// External facade-only closure for durable SAML replay reservation, two-stage
+/// reserved SAML-to-ID-JAG-to-access-token exchange, reviewed SAML subject
+/// mapping, and `EnterpriseHttpPolicy` HTTP binding (`3746387d` + `4ac22fdf`).
+#[cfg(feature = "enterprise-auth")]
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_durable_saml_exchange_and_http_policy_facade_closure(
+    cx: &Cx,
+    replay: &fastmcp_rust::http_auth::enterprise::replay::IdentityAssertionReplay,
+    profile: &fastmcp_rust::http_auth::enterprise::policy::EnterpriseProfile,
+    grant: fastmcp_rust::http_auth::enterprise::saml::VerifiedSamlAssertionGrant,
+    flow: fastmcp_rust::http_auth::enterprise::replay::IdentityAssertionFlowEvidence,
+    driver: &fastmcp_rust::http_auth::enterprise::response::EnterpriseExchangeDriver,
+    idp_secret: &fastmcp_rust::http_auth::enterprise::response::EnterpriseClientSecret,
+    ras_secret: &fastmcp_rust::http_auth::enterprise::response::EnterpriseClientSecret,
+    id_jag_keys: &fastmcp_rust::http_auth::enterprise::verification::IdJagVerificationKeys,
+    mappings: &fastmcp_rust::http_auth::enterprise::identity::EnterpriseSamlSubjectMappingTable,
+    policy: &fastmcp_rust::http_auth::enterprise::http::EnterpriseHttpPolicy,
+    now_monotonic: std::time::Instant,
+    wall_now: std::time::SystemTime,
+) -> Result<
+    Option<fastmcp_rust::modern::ClientBuilder>,
+    fastmcp_rust::http_auth::enterprise::response::EnterpriseExchangeError,
+> {
+    use fastmcp_rust::http_auth::enterprise::replay::ReservedSamlAssertionGrant;
+    use fastmcp_rust::http_auth::enterprise::response::{
+        EnterpriseResponseOutcome, EnterpriseSamlBoundAccessToken, ReservedSamlExchangedIdJag,
+    };
+    use fastmcp_rust::http_auth::enterprise::verification::{
+        ResourceTenantExpectation, TenantExpectation,
+    };
+
+    let Ok(reserved): Result<ReservedSamlAssertionGrant, _> = replay
+        .reserve_saml(cx, profile, grant, flow, wall_now, cx.now())
+        .await
+    else {
+        return Ok(None);
+    };
+    let (stage1, _) = driver
+        .exchange_reserved_saml_grant_for_id_jag(
+            cx,
+            reserved,
+            idp_secret,
+            id_jag_keys,
+            TenantExpectation::SingleTenant,
+            ResourceTenantExpectation::SingleTenant,
+            None,
+            wall_now,
+        )
+        .await?;
+    let EnterpriseResponseOutcome::Success {
+        value: exchanged, ..
+    }: EnterpriseResponseOutcome<ReservedSamlExchangedIdJag> = stage1
+    else {
+        return Ok(None);
+    };
+    let (stage2, _) = driver
+        .exchange_reserved_saml_id_jag_for_access_token(
+            cx,
+            exchanged,
+            mappings,
+            mappings.snapshot(),
+            ras_secret,
+            wall_now,
+        )
+        .await?;
+    let EnterpriseResponseOutcome::Success { value: token, .. }: EnterpriseResponseOutcome<
+        EnterpriseSamlBoundAccessToken,
+    > = stage2
+    else {
+        return Ok(None);
+    };
+    let Ok(credential) = token.into_http_credential(policy, now_monotonic, wall_now) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        fastmcp_rust::modern::ClientBuilder::new().http_bearer_credential(credential),
+    ))
+}
+
+/// External facade-only closure for native OIDC authorization-code binding
+/// (`5cac72e6`): proves `OidcProvider::authorize`,
+/// `AuthorizationApprovalRequest::oidc_nonce`, and
+/// `AuthorizationApprovalDecision::with_authentication_time` resolve through
+/// `fastmcp_rust` alone.
+#[cfg(feature = "auth-server")]
+pub fn probe_native_oidc_code_flow_facade_closure(
+    provider: &fastmcp_rust::server::oidc::OidcProvider,
+    request: &fastmcp_rust::server::oauth::AuthorizationRequest,
+    approval_request: &fastmcp_rust::server::oauth::AuthorizationApprovalRequest,
+    decision: fastmcp_rust::server::oauth::AuthorizationApprovalDecision,
+    authenticated_at: i64,
+) -> Result<
+    (
+        (String, String),
+        fastmcp_rust::server::oauth::AuthorizationApprovalDecision,
+    ),
+    fastmcp_rust::server::oauth::OAuthError,
+> {
+    let nonce = approval_request.oidc_nonce();
+    let authorized = provider.authorize(request, nonce)?;
+    let dated = decision.with_authentication_time(authenticated_at)?;
+    Ok((authorized, dated))
+}
+
+/// External facade-only closure for managed OAuth discovery renewal
+/// (`2c7cc590`): proves `ManagedHttpClient::server_discovery_with_cancellation`
+/// and its return/error types resolve through `fastmcp_rust` alone (including
+/// in ModernOnly `--no-default-features`).
+pub async fn probe_managed_oauth_discovery_facade_closure(
+    client: &mut fastmcp_rust::http_auth::managed::client::ManagedHttpClient,
+    cx: &Cx,
+    cancellation: &fastmcp_rust::McpRequestCancellation,
+) -> Result<
+    fastmcp_rust::ServerDiscoverResult,
+    fastmcp_rust::http_auth::managed::client::ManagedHttpClientError,
+> {
+    client
+        .server_discovery_with_cancellation(cx, cancellation)
+        .await
+}
+
 /// NEGATIVE 1 — the EXTERN PRELUDE half. Differs from the positive above in
 /// exactly one dimension: a leading `::`. That is the defect verbatim; the
 /// prompt and resource expansions emitted
