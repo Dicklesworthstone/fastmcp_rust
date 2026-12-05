@@ -211,7 +211,17 @@ fn run_resource(case: ResourceCase) {
                             || panic!("cached read must not allocate an ID"), |_| panic!("cached read must not replay notifications"),
                         )).await.unwrap();
                         assert!(hit.is_cache_hit());
-                        assert_eq!(hit.result().encode().unwrap(), original);
+                        let cached_wire = hit.result().encode().unwrap();
+                        let remaining_ttl = serde_json::from_str::<Value>(&cached_wire).unwrap()["ttlMs"]
+                            .as_u64()
+                            .expect("cached resource retains a nonnegative integer ttlMs");
+                        assert!(remaining_ttl <= 60000);
+                        assert_eq!(original.matches("\"ttlMs\":60000").count(), 1);
+                        assert_eq!(
+                            cached_wire,
+                            original.replace("\"ttlMs\":60000", &format!("\"ttlMs\":{remaining_ttl}")),
+                            "cached resource may only age ttlMs while preserving every exact member",
+                        );
                         assert_eq!(peer.posts.load(Ordering::SeqCst), 1);
                         assert_eq!(client.cache_stats().unwrap().hits, 1);
                         // Even a public hint does not share entries with a new

@@ -280,7 +280,20 @@ fn run_catalog(case: CatalogCase) {
                         let cached = Box::pin(client.clone().collect(&cx, catalog_request(method),
                             || panic!("cache hits must not allocate RPC IDs"), |_| panic!("cached results must not invent notifications"),
                         )).await.unwrap();
-                        for (first, next) in original.pages().iter().zip(cached.pages()) { assert_eq!(first.encode().unwrap(), next.encode().unwrap()); }
+                        for (first, next) in original.pages().iter().zip(cached.pages()) {
+                            let first_wire = first.encode().unwrap();
+                            let next_wire = next.encode().unwrap();
+                            let remaining_ttl = serde_json::from_str::<Value>(&next_wire).unwrap()["ttlMs"]
+                                .as_u64()
+                                .expect("cached page retains a nonnegative integer ttlMs");
+                            assert!(remaining_ttl <= 60000);
+                            assert_eq!(first_wire.matches("\"ttlMs\":60000").count(), 1);
+                            assert_eq!(
+                                next_wire,
+                                first_wire.replace("\"ttlMs\":60000", &format!("\"ttlMs\":{remaining_ttl}")),
+                                "cached page may only age ttlMs while preserving every exact member",
+                            );
+                        }
                         assert_complete(&cached, method);
                         assert_eq!(client.cache_stats().unwrap().hits, 2);
                         assert_eq!(peer.posts.load(Ordering::SeqCst), 2);
