@@ -343,12 +343,12 @@ impl FinalTaskDriver {
         cancellation: &McpRequestCancellation,
     ) -> Result<FinalTaskWaitOutcome, HttpClientError> {
         self.handle.ensure_task_owner(&client.task_owner)?;
-        drive_task(
+        Box::pin(drive_task(
             self,
             cx,
             &mut HttpTaskInputTransport::native(client),
             cancellation,
-        )
+        ))
         .await
     }
 
@@ -366,12 +366,12 @@ impl FinalTaskDriver {
     ) -> Result<FinalTaskWaitOutcome, HttpClientError> {
         self.handle.ensure_task_owner(owner)?;
         self.reconcile_before_input = true;
-        drive_task(
+        Box::pin(drive_task(
             self,
             cx,
             &mut HttpTaskInputTransport::with_reserved_id(client, request_id),
             cancellation,
-        )
+        ))
         .await
     }
 
@@ -393,7 +393,7 @@ impl FinalTaskDriver {
         cancellation: &McpRequestCancellation,
     ) -> McpResult<FinalTaskWaitOutcome> {
         self.handle.ensure_task_owner(&client.task_owner)?;
-        drive_task(self, cx, client, cancellation).await
+        Box::pin(drive_task(self, cx, client, cancellation)).await
     }
 
     /// Drives through the existing Memory dispatcher and installed callbacks.
@@ -405,7 +405,7 @@ impl FinalTaskDriver {
         cancellation: &McpRequestCancellation,
     ) -> McpResult<FinalTaskWaitOutcome> {
         self.handle.ensure_task_owner(&client.owner)?;
-        drive_task(self, cx, client, cancellation).await
+        Box::pin(drive_task(self, cx, client, cancellation)).await
     }
 
     /// Drives with a native HTTP Task subscription and bounded reconciliation.
@@ -433,13 +433,13 @@ impl FinalTaskDriver {
         limits: crate::sse::SseLimits,
     ) -> Result<FinalTaskWaitOutcome, HttpClientError> {
         self.handle.ensure_task_owner(&client.task_owner)?;
-        drive_task_watching(
+        Box::pin(drive_task_watching(
             self,
             cx,
             &mut HttpTaskInputTransport::native(client),
             cancellation,
             limits,
-        )
+        ))
         .await
     }
 
@@ -457,7 +457,7 @@ impl FinalTaskDriver {
         cancellation: &McpRequestCancellation,
     ) -> McpResult<FinalTaskWaitOutcome> {
         self.handle.ensure_task_owner(&client.owner)?;
-        drive_task_watching(self, cx, client, cancellation, ()).await
+        Box::pin(drive_task_watching(self, cx, client, cancellation, ())).await
     }
 
     /// Drives with the existing Unix stdio Task subscription and input handlers.
@@ -522,7 +522,7 @@ impl FinalTaskDriver {
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         self.handle.ensure_task_owner(&client.task_owner)?;
-        drive_task(self, cx, client, cancellation).await
+        Box::pin(drive_task(self, cx, client, cancellation)).await
     }
 }
 
@@ -2450,7 +2450,7 @@ async fn resolve_driver_inputs<T: TaskInputTransport>(
     *input_requests = unanswered;
     let resolution = async {
         let interrupted = &mut driver.input_resolution_interrupted;
-        resolve_snapshot_with_transport(
+        Box::pin(resolve_snapshot_with_transport(
             cx,
             cancellation,
             client,
@@ -2460,7 +2460,7 @@ async fn resolve_driver_inputs<T: TaskInputTransport>(
                 .min(fastmcp_protocol::tasks_extension::MAX_TASK_INPUT_MAP_ENTRIES),
             policy.maximum_payload_bytes,
             || *interrupted = true,
-        )
+        ))
         .await?;
         // Commit known delivery before the observation guard's final fence.
         // An ACK is not a Task snapshot: the next invocation must reconcile

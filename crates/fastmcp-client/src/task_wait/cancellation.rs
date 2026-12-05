@@ -256,14 +256,20 @@ pub(super) async fn drive_task<T: TaskCancellationTransport>(
     let control = driver.remote_cancellation.clone();
     let result = until_requested(
         &control,
-        drive_task_inner(driver, cx, client, cancellation, &mut budget),
+        Box::pin(drive_task_inner(
+            driver,
+            cx,
+            client,
+            cancellation,
+            &mut budget,
+        )),
     )
     .await;
     // until_requested has dropped the entire inner future and its request
     // custody before client and driver are borrowed for remote cancellation.
     match result {
         Some(result) => result,
-        None => cancel_driver(driver, cx, client, cancellation, &budget).await,
+        None => Box::pin(cancel_driver(driver, cx, client, cancellation, &budget)).await,
     }
 }
 
@@ -288,14 +294,21 @@ where
     let control = driver.remote_cancellation.clone();
     let result = until_requested(
         &control,
-        drive_task_watching_inner(driver, cx, client, cancellation, options, &mut budget),
+        Box::pin(drive_task_watching_inner(
+            driver,
+            cx,
+            client,
+            cancellation,
+            options,
+            &mut budget,
+        )),
     )
     .await;
     // In particular, TaskDriveWatch::drop retires only this driver's listener;
     // a cancel RPC cannot run alongside its abandoned subscription ingress.
     match result {
         Some(result) => result,
-        None => cancel_driver(driver, cx, client, cancellation, &budget).await,
+        None => Box::pin(cancel_driver(driver, cx, client, cancellation, &budget)).await,
     }
 }
 
