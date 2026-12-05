@@ -518,7 +518,7 @@ mod subscriptions {
                 assert!(ctx.notify_resource_updated(RESOURCE));
                 while !self.0.load(Ordering::Acquire) {
                     if let Err(error) = ctx.checkpoint() {
-                        return asupersync::Outcome::Err(error);
+                        return asupersync::Outcome::Err(error.into());
                     }
                     asupersync::time::sleep(request_cx.now(), Duration::from_millis(1)).await;
                 }
