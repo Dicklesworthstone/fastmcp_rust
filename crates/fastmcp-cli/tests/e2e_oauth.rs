@@ -72,12 +72,13 @@ if sys.argv[1] == 'terminal':
 
 binary, fixture, mode = sys.argv[1:]
 root = pathlib.Path.cwd()
+(root / 'ca.cnf').write_text('[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=v3_ca\n[dn]\nCN=CLI OAuth test CA\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n')
+(root / 'leaf.ext').write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n')
 for name, args in [
-    ('ca', ['req','-x509','-newkey','rsa:2048','-nodes','-keyout','ca.key','-out','ca.pem','-days','1','-subj','/CN=CLI OAuth test CA']),
+    ('ca', ['req','-x509','-newkey','rsa:2048','-nodes','-keyout','ca.key','-out','ca.pem','-days','1','-config','ca.cnf']),
     ('leaf', ['req','-newkey','rsa:2048','-nodes','-keyout','leaf.key','-out','leaf.csr','-subj','/CN=localhost']),
     ('sign', ['x509','-req','-in','leaf.csr','-CA','ca.pem','-CAkey','ca.key','-CAcreateserial','-out','leaf.pem','-days','1','-extfile','leaf.ext']),
 ]:
-    (root / 'leaf.ext').write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n')
     with (root / ('openssl-' + name + '.stdout')).open('wb') as out, (root / ('openssl-' + name + '.stderr')).open('wb') as err:
         subprocess.run(['openssl'] + args, check=True, stdout=out, stderr=err, timeout=20)
 (root / 'empty-roots').mkdir()
