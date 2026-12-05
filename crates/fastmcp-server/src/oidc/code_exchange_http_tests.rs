@@ -157,7 +157,10 @@ fn live_http_oidc_code_pkce_nonce_signed_id_token_userinfo_and_refresh() {
                 // the code that the immediately following request redeems.
                 let wrong = live_http_exchange(address, token_post(&code_form(&code, &"x".repeat(43)))).await?;
                 if !wrong.starts_with(b"HTTP/1.1 400") || json_body(&wrong)?["error"] != "invalid_grant" {
-                    return Err("wrong PKCE verifier did not fail closed".to_owned());
+                    return Err(format!(
+                        "wrong PKCE verifier did not fail closed: {}",
+                        String::from_utf8_lossy(&wrong)
+                    ));
                 }
                 let form = format!("{}&nonce=untrusted-token-request-nonce", code_form(&code, VERIFIER));
                 let token = live_http_exchange(address, token_post(&form)).await?;
@@ -244,7 +247,7 @@ impl CallbackGate {
         self.entered.store(true, Ordering::Release);
         let open = self.open.lock().unwrap();
         let (open, _) = self.released.wait_timeout_while(
-            open, Duration::from_secs(3), |open| !*open,
+            open, Duration::from_secs(15), |open| !*open,
         ).unwrap();
         let released = *open;
         drop(open);
@@ -342,12 +345,27 @@ impl oidc::OidcSigningActivationStore for CallbackActivationStore {
     }
 }
 
-async fn wait_for_callback(cx: &Cx, gate: &CallbackGate) -> Result<(), String> {
-    asupersync::time::timeout(cx.now(), Duration::from_secs(3), async {
-        while !gate.entered.load(Ordering::Acquire) {
+async fn wait_for_callback(
+    cx: &Cx,
+    control: &CallbackControl,
+    phase: usize,
+) -> Result<(), String> {
+    // Unoptimized debug Argon2id dummy verification on the 2-worker KdfExecutor
+    // takes ~3.5s per token exchange before phase 0 enters claims_fn.
+    asupersync::time::timeout(cx.now(), Duration::from_secs(15), async {
+        while !control.gates[phase].entered.load(Ordering::Acquire) {
             asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
         }
-    }).await.map_err(|_| "native OIDC callback never reached its gate".to_owned())
+    })
+    .await
+    .map_err(|_| {
+        let counts: Vec<usize> = control
+            .calls
+            .iter()
+            .map(|c| c.load(Ordering::Acquire))
+            .collect();
+        format!("native OIDC callback phase {phase} never reached its gate (calls={counts:?})")
+    })
 }
 
 fn exercise_callback_lanes(cancel_at: Option<usize>) {
@@ -403,7 +421,23 @@ fn exercise_callback_lanes(cancel_at: Option<usize>) {
                     live_http_exchange(address, request).await
                 }).map_err(|_| "token exchange spawn failed".to_owned())?;
                 for phase in 0..4 {
-                    wait_for_callback(&client_cx, &client_control.gates[phase]).await?;
+                    if let Err(err) = wait_for_callback(&client_cx, &client_control, phase).await {
+                        let exchange_state = match asupersync::time::timeout(
+                            client_cx.now(),
+                            Duration::from_millis(200),
+                            exchange.join(&client_cx),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Ok(bytes))) => {
+                                format!("finished HTTP: {}", String::from_utf8_lossy(&bytes))
+                            }
+                            Ok(Ok(Err(http_err))) => format!("finished Err({http_err})"),
+                            Ok(Err(join_err)) => format!("join Err({join_err:?})"),
+                            Err(_) => "still pending".to_owned(),
+                        };
+                        return Err(format!("{err}; exchange={exchange_state}"));
+                    }
                     // The blocked callback can finish only after this separate
                     // socket request completes on the same current-thread reactor.
                     let metadata = live_http_exchange(address, get_request(&metadata_path)).await?;

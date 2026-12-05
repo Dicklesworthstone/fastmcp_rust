@@ -14932,7 +14932,15 @@ struct PendingOidcCodeResponse {
 
 #[cfg(feature = "builtin-auth-server")]
 fn native_oidc_exchange_deadline(cx: &Cx) -> asupersync::Time {
-    let limit = cx.now().saturating_add_nanos(5_000_000_000);
+    // Align the default native OIDC token-exchange budget with both
+    // `oauth::client_secret::MAX_WAIT` and `MAX_EXTERNAL_RS256_SIGNING_DEADLINE`
+    // (30s) so queued Argon2id verification, external RS256 signing, and CAS
+    // finalization share one bounded deadline without prematurely expiring
+    // under concurrency or unoptimized debug builds. Tighter caller budgets win.
+    let limit = cx.now().saturating_add_nanos(
+        u64::try_from(fastmcp_protocol::jose::MAX_EXTERNAL_RS256_SIGNING_DEADLINE.as_nanos())
+            .unwrap_or(u64::MAX),
+    );
     cx.budget().deadline.map_or(limit, |caller| caller.min(limit))
 }
 
