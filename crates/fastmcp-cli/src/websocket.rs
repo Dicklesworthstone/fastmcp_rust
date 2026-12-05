@@ -980,14 +980,54 @@ where
 
     let mut latest_task = handle.task().clone();
     if poll {
+        struct WebSocketPollRead<'a, IO>
+        where
+            IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        {
+            cx: &'a Cx,
+            client: &'a mut WebSocketClient<IO>,
+            handle: &'a mut fastmcp_client::FinalTaskHandle,
+            cancellation: &'a McpRequestCancellation,
+        }
+        impl<IO> crate::task_poll::TaskPollRead for WebSocketPollRead<'_, IO>
+        where
+            IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        {
+            fn read<'a>(
+                &'a mut self,
+                _remaining: std::time::Duration,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = McpResult<fastmcp_protocol::tasks_extension::Task>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async move {
+                    self.handle
+                        .poll_with_websocket(self.cx, self.client, self.cancellation)
+                        .await
+                        .cloned()
+                        .map_err(|error| operation_failure(error, "WebSocket Task read failed"))
+                })
+            }
+        }
         let expected = handle.task_id().clone();
-        return task_poll::watch(cx, output, budget, &expected, latest_task, max_events, async |_| {
-            handle
-                .poll_with_websocket(cx, client, cancellation)
-                .await
-                .cloned()
-                .map_err(|error| operation_failure(error, "WebSocket Task read failed"))
-        })
+        return task_poll::watch(
+            cx,
+            output,
+            budget,
+            &expected,
+            latest_task,
+            max_events,
+            WebSocketPollRead {
+                cx,
+                client,
+                handle,
+                cancellation,
+            },
+        )
         .await;
     }
     let mut last_poll = std::time::Instant::now();

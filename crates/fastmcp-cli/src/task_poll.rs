@@ -133,15 +133,25 @@ fn exhausted() -> McpError {
     McpError::internal_error("task watch exhausted its 4096 polls; task completion is unknown")
 }
 
+/// Explicit `Send`-bounded async read seam for retention-aware polling so
+/// callers inside spawned runtime tasks avoid higher-ranked `AsyncFnMut`
+/// lifetime obligations.
+pub(super) trait TaskPollRead: Send {
+    fn read<'a>(
+        &'a mut self,
+        remaining: Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = McpResult<Task>> + Send + 'a>>;
+}
+
 /// Each transport supplies exactly one authoritative get on its current client.
-pub(super) async fn watch(
+pub(super) async fn watch<R: TaskPollRead>(
     cx: &Cx,
     output: &TaskOutput,
     budget: TaskCommandBudget,
     expected: &fastmcp_protocol::FinalTaskId,
     mut latest: Task,
     max_events: u64,
-    mut read: impl AsyncFnMut(Duration) -> McpResult<Task>,
+    mut read: R,
 ) -> McpResult<()> {
     let Some(mut clock) = start(cx, output, budget, expected, &latest)? else {
         return Ok(());
@@ -151,7 +161,7 @@ pub(super) async fn watch(
         let delay = interval(&latest)?.min(clock.remaining(cx, &latest)?);
         wait_for_task_poll_delay(cx, budget, delay).await?;
         let remaining = clock.remaining(cx, &latest)?;
-        let result = asupersync::time::timeout(cx.now(), remaining, Box::pin(read(remaining))).await;
+        let result = asupersync::time::timeout(cx.now(), remaining, read.read(remaining)).await;
         clock.remaining(cx, &latest)?;
         let next = result.map_err(|_| McpError::internal_error("task watch read exceeded its observation deadline"))??;
         clock.accept(cx, &latest, &next)?;

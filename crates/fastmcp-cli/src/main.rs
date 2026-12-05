@@ -10036,13 +10036,54 @@ async fn run_yielding_stdio_task(
         }
         TaskAction::Watch { max_events, poll, .. } => {
             if *poll {
-                return task_poll::watch(cx, output, budget, &task_id, task, *max_events, async |remaining| {
-                    client.set_request_timeout_policy(TaskCommandBudget::request_policy(remaining)?)?;
-                    Ok(client
-                        .get_task_final_with_cx(cx, &cancellation, task_id.clone())
-                        .await?
-                        .task)
-                })
+                struct StdioPollRead<'a> {
+                    cx: &'a Cx,
+                    client: &'a mut Client,
+                    cancellation: &'a fastmcp_core::McpRequestCancellation,
+                    task_id: &'a fastmcp_protocol::tasks_extension::TaskId,
+                }
+                impl task_poll::TaskPollRead for StdioPollRead<'_> {
+                    fn read<'a>(
+                        &'a mut self,
+                        remaining: std::time::Duration,
+                    ) -> std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = McpResult<fastmcp_protocol::tasks_extension::Task>,
+                                > + Send
+                                + 'a,
+                        >,
+                    > {
+                        Box::pin(async move {
+                            self.client.set_request_timeout_policy(
+                                TaskCommandBudget::request_policy(remaining)?,
+                            )?;
+                            Ok(self
+                                .client
+                                .get_task_final_with_cx(
+                                    self.cx,
+                                    self.cancellation,
+                                    self.task_id.clone(),
+                                )
+                                .await?
+                                .task)
+                        })
+                    }
+                }
+                return task_poll::watch(
+                    cx,
+                    output,
+                    budget,
+                    &task_id,
+                    task,
+                    *max_events,
+                    StdioPollRead {
+                        cx,
+                        client,
+                        cancellation: &cancellation,
+                        task_id: &task_id,
+                    },
+                )
                 .await;
             }
             let Some(mut clock) = task_poll::start(cx, output, budget, &task_id, &task)? else {
@@ -10355,11 +10396,49 @@ async fn run_http_task(
         }
         TaskAction::Watch { max_events, poll, .. } => {
             if *poll {
+                struct HttpPollRead<'a> {
+                    cx: &'a Cx,
+                    client: &'a mut fastmcp_client::HttpClient,
+                    handle: &'a mut fastmcp_client::FinalTaskHandle,
+                }
+                impl task_poll::TaskPollRead for HttpPollRead<'_> {
+                    fn read<'a>(
+                        &'a mut self,
+                        _remaining: std::time::Duration,
+                    ) -> std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = McpResult<fastmcp_protocol::tasks_extension::Task>,
+                                > + Send
+                                + 'a,
+                        >,
+                    > {
+                        Box::pin(async move {
+                            self.handle
+                                .poll(self.cx, self.client)
+                                .await
+                                .cloned()
+                                .map_err(|err| {
+                                    fastmcp_core::McpError::internal_error(err.to_string())
+                                })
+                        })
+                    }
+                }
                 let initial = handle.task().clone();
                 let expected = handle.task_id().clone();
-                return task_poll::watch(cx, output, budget, &expected, initial, *max_events, async |_| {
-                    handle.poll(cx, &mut client).await.cloned().map_err(error)
-                })
+                return task_poll::watch(
+                    cx,
+                    output,
+                    budget,
+                    &expected,
+                    initial,
+                    *max_events,
+                    HttpPollRead {
+                        cx,
+                        client: &mut client,
+                        handle: &mut handle,
+                    },
+                )
                 .await;
             }
             let Some(mut clock) = task_poll::start(cx, output, budget, handle.task_id(), handle.task())? else {
