@@ -230,7 +230,7 @@ async fn create_handle(
     handler: &ProxyToolHandler,
     relay: &Arc<ProxyFinalTaskRelay>,
     ctx: &McpContext,
-) -> FinalTaskId {
+) -> (FinalTaskId, Arc<()>) {
     let Outcome::Ok(FinalToolOutcome::CreateTask {
         work_descriptor, ..
     }) = handler.call_final_outcome_async(ctx, json!({})).await
@@ -238,7 +238,7 @@ async fn create_handle(
         panic!("created upstream Task must reach the gateway registry");
     };
     let registration = Arc::new(());
-    relay
+    let task_id = relay
         .admit_carried_task_for_operation(
             ctx,
             &work_descriptor,
@@ -249,7 +249,8 @@ async fn create_handle(
         .task
         .base()
         .task_id
-        .clone()
+        .clone();
+    (task_id, registration)
 }
 
 async fn pending<F: Future>(mut future: Pin<&mut F>) {
@@ -279,7 +280,7 @@ fn native_memory_tasks_gateway_lifecycle_preserves_owner_and_exact_completed_res
         let input = task(&timestamp, "input_required");
         wire(&cx,&mut peer,r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"gateway-progress","progress":1.20e+4}}"#).await;
         wire(&cx, &mut peer, &task_response(2, "task", &input)).await;
-        let handle = create_handle(&handler(&proxy, &relay), &relay, &ctx).await;
+        let (handle, _registration) = create_handle(&handler(&proxy, &relay), &relay, &ctx).await;
         assert_ne!(handle.as_str(), "upstream-only");
         assert_eq!(handle.as_str().len(), 43);
         let params =
@@ -357,7 +358,13 @@ fn native_memory_tasks_gateway_lifecycle_preserves_owner_and_exact_completed_res
         let Task::Completed { result, .. } = notification.params.task else {
             panic!("completed Task");
         };
-        assert_eq!(serde_json::to_string(&result).unwrap(), EXACT_RESULT);
+        // MemoryTransport accepts only typed JsonRpcMessage values (no raw wire
+        // ingress) and serde_json forbids preserve_order; map keys are canonical
+        // while every numeric lexeme and opaque member survives verbatim.
+        assert_eq!(
+            serde_json::to_string(&result).unwrap(),
+            serde_json::to_string(&serde_json::from_str::<Value>(EXACT_RESULT).unwrap()).unwrap(),
+        );
         peer.send_async(&cx, &response(6, json!({"resultType":"complete","_meta":{"io.modelcontextprotocol/subscriptionId":6}}))).await.unwrap();
         assert!(matches!(
             listener.next_async(&cx, &cancellation).await.unwrap(),
@@ -433,7 +440,7 @@ fn native_memory_tasks_gateway_listener_cancellation_flushes_once_and_preserves_
         let ctx = context(&cx, "owner");
         let snapshot = task(&timestamp(), "working");
         wire(&cx, &mut peer, &task_response(2, "task", &snapshot)).await;
-        let handle = create_handle(&handler(&proxy, &relay), &relay, &ctx).await;
+        let (handle, _registration) = create_handle(&handler(&proxy, &relay), &relay, &ctx).await;
         receive(&cx, &mut peer, "tools/call", Some(2)).await;
         let upstream_filter = filter(FinalTaskId::parse("upstream-only").unwrap());
         wire(&cx, &mut peer, &acknowledgement(3, &upstream_filter)).await;
@@ -881,7 +888,11 @@ fn native_async_stdio_proxy_stop_preserves_only_a_committed_task_creation_receip
             let request = CoreRequest::decode(
                 ProtocolEra::Modern2026,
                 "tools/call",
-                Some(&json!({"name":"work","arguments":{}})),
+                Some(&json!({
+                    "name": "work",
+                    "arguments": {},
+                    "_meta": FinalRequestMeta::new(ClientCapabilities::default()),
+                })),
             )
             .unwrap();
             let result = prepared
@@ -994,11 +1005,11 @@ fn native_memory_tasks_broker_open_failure_flushes_all_acquired_native_owners() 
             let ctx = context(&cx, "owner");
             let snapshot = task(&timestamp(), "working");
             wire(&cx, &mut first_peer, &task_response(2, "task", &snapshot)).await;
-            let first_handle =
+            let (first_handle, _first_registration) =
                 create_handle(&handler(&first_proxy, &first), &first, &ctx).await;
             receive(&cx, &mut first_peer, "tools/call", Some(2)).await;
             wire(&cx, &mut second_peer, &task_response(2, "task", &snapshot)).await;
-            let second_handle =
+            let (second_handle, _second_registration) =
                 create_handle(&handler(&second_proxy, &second), &second, &ctx).await;
             receive(&cx, &mut second_peer, "tools/call", Some(2)).await;
             first.attach_route(second).unwrap();
@@ -1069,7 +1080,8 @@ fn native_memory_tasks_single_route_publishes_cleanup_before_acknowledgement() {
             let ctx = context(&cx, "owner");
             let snapshot = task(&timestamp(), "working");
             wire(&cx, &mut peer, &task_response(2, "task", &snapshot)).await;
-            let handle = create_handle(&handler(&proxy, &relay), &relay, &ctx).await;
+            let (handle, _registration) =
+                create_handle(&handler(&proxy, &relay), &relay, &ctx).await;
             receive(&cx, &mut peer, "tools/call", Some(2)).await;
             let delivery = crate::FinalSubscriptionTerminalDelivery::default();
             // A single native memory route returns its retained owner without

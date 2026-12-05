@@ -581,7 +581,11 @@ fn websocket_proxy_close_retires_silent_core_and_queued_work_without_stopping_ot
         let old_request = CoreRequest::decode(
             ProtocolEra::Modern2026,
             "tools/call",
-            Some(&json!({"name":"prepared","arguments":{}})),
+            Some(&json!({
+                "name": "prepared",
+                "arguments": {},
+                "_meta": FinalRequestMeta::new(ClientCapabilities::default()),
+            })),
         )
         .unwrap();
         assert_eq!(
@@ -871,7 +875,10 @@ fn websocket_proxy_stop_preserves_only_a_committed_task_creation_receipt() {
             let request = CoreRequest::decode(
                 ProtocolEra::Modern2026,
                 "tools/call",
-                Some(&json!({"name":"work"})),
+                Some(&json!({
+                    "name": "work",
+                    "_meta": FinalRequestMeta::new(ClientCapabilities::default()),
+                })),
             )
             .unwrap();
             let result = prepared

@@ -1228,7 +1228,11 @@ mod tests {
             let old_request = CoreRequest::decode(
                 ProtocolEra::Modern2026,
                 "tools/call",
-                Some(&json!({"name":"prepared","arguments":{}})),
+                Some(&json!({
+                    "name": "prepared",
+                    "arguments": {},
+                    "_meta": FinalRequestMeta::new(ClientCapabilities::default()),
+                })),
             )
             .unwrap();
             assert_eq!(
