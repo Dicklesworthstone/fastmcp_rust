@@ -6,6 +6,7 @@ use super::*;
 use serde_json::{Value, json};
 
 #[cfg(feature = "legacy-2024-11-05")]
+#[path = "websocket_cli/legacy_watch.rs"]
 mod legacy_watch;
 
 struct Fixture {
