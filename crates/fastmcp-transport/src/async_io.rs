@@ -32,7 +32,7 @@
 
 use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
@@ -70,7 +70,7 @@ fn io_checkpoint(cx: &Cx) -> io::Result<()> {
 /// ```
 #[derive(Debug)]
 pub struct AsyncStdin {
-    inner: BufReader<std::io::Stdin>,
+    inner: std::io::Stdin,
 }
 
 impl AsyncStdin {
@@ -78,7 +78,7 @@ impl AsyncStdin {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            inner: BufReader::new(std::io::stdin()),
+            inner: std::io::stdin(),
         }
     }
 }
@@ -709,6 +709,14 @@ mod tests {
     #[test]
     fn async_stdin_default_creates_instance() {
         let stdin = AsyncStdin::default();
+        assert!(format!("{stdin:?}").contains("AsyncStdin"));
+    }
+
+    #[test]
+    fn async_stdin_preserves_send_sync_unpin_and_async_read_bounds() {
+        fn assert_bounds<T: AsyncRead + Send + Sync + Unpin + std::fmt::Debug>() {}
+        assert_bounds::<AsyncStdin>();
+        let stdin = AsyncStdin::new();
         assert!(format!("{stdin:?}").contains("AsyncStdin"));
     }
 
