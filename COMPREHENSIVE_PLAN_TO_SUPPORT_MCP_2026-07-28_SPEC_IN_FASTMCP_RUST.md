@@ -1,8 +1,8 @@
 # Comprehensive Plan to Support MCP 2026-07-28 in FastMCP Rust
 
 - Status: active implementation campaign; aggregate support remains unverified
-- Latest source/tracker reality check: 2026-11-20, section 7.27 (updating the
-  2026-11-10 anchor in section 7.26 across 104 commits through `117388bc`).
+- Latest source/tracker reality check: 2026-12-05, section 7.28 (updating the
+  2026-11-20 anchor in section 7.27 across 397 commits through `020aea2a`).
   Earlier dated implementation inventories are historical observations.
 - Required protocol eras: MCP `2026-07-28` final and MCP `2024-11-05`
 - Required default product policy: automatic, downgrade-resistant negotiation
@@ -4664,6 +4664,146 @@ Six self-contained beads (with frozen `RH-5` positive + planted-negative proofs 
    - Run full 3-arm `scripts/check_all_targets.sh --arm all`, 43-probe `scripts/check_feature_matrix.sh`, multi-profile `consumer-closure-probe`, strict `clippy -D warnings`, `cargo fmt --check`, and DSR qualification pipeline (`scripts/verify_batch.sh`, `dsr quality`, `dsr build`) before cutting `0.14.0` or claiming aggregate MCP `2026-07-28` conformance.
 
 *Ambition & refinement notes (`2026-11-20`)*: Three ambition passes elevated the bridge from patch-level fixes to (1) packaged single-dependency consumer closure + review-dam draining with git-ancestry receipt verification, (2) zero-dead-dependency and real-readiness conservation across auth/apps/ops/CLI boundaries, and (3) linearizable state-machine/DPOR verification for durable Tasks/EMA replay + statistically rigorous `PERF-01` tail-latency/soak qualification. Five plan-space refinement passes verified zero duplication against all 145 formal work packages, non-blocking `related` edges avoiding the Oct 31 `parent-child` deadlock trap, exact `RH-5` positive/planted-negative contracts on all 6 new beads, `bd-oi73c` incident reopening, and `evidence/fnd-02/authoritative-sources.toml` re-binding verified against live `fnd_02_a`/`b`/`i`.
+
+### 7.28 Reality check and bridge update (2026-12-05)
+
+This section updates the project reality check from the `2026-11-20` anchor
+(`117388bc`, section 7.27) across **397 commits** (`447` files changed,
+`+220,683` / `-30,339` lines) that landed through
+`020aea2ae9a7eebda42635deb61fea3aef4a9296` (`2026-12-05`, tree
+`27da7d11304fff46741aaecab272a1e52cdc0203`). All historical measurements and blob
+anchors in sections 7.23–7.27 are preserved verbatim per PL-6. Shipped release
+reality (`v0.14.0`, tag `ba3fcac1` -> `83e91863`, published `2026-11-22`, now
+**296 commits behind `HEAD`**, with all 9 crates failing `docs.rs` builds and
+missing local DSR publication receipts under
+`bd-reconcile-v014-publication-k3ow1`) is strictly separated from in-tree source
+reality.
+
+Anchor blob identities at `020aea2a`:
+
+| Subject | Git blob |
+|---|---|
+| `Cargo.toml` | `c76878562ec3540cfe77e71fcab7aa5d32b18146` |
+| `Cargo.lock` | `3b171663489c854d134fb768597666300011c1d7` |
+| `rust-toolchain.toml` | `b3534cdf9afa71f52a52df6b879dce35fc432367` |
+| `README.md` | `adf1e94525d00473ed7bc4519db496c9d7a1e73e` |
+| `AGENTS.md` | `10cc6b277afdedf3dd08382fbd693b5b566205da` |
+| `FEATURE_PARITY.md` | `14c19a1ad5b0d63840a83b05f0376f5d5caa19fc` |
+| `CHANGELOG.md` | `31667867199e9f337aef9600f67e68fbeb474bf3` |
+| `evidence/fnd-01/dependency-verification.toml` | `2d39f77fd8a9386b9e62895f53c84060019e2de7` |
+| `tools/xtask/tests/fnd_01_declaration_drift.rs` | `d2b29257c33b6721e8c8e6fd3d9b7ee813edb5c7` |
+| `crates/fastmcp/examples/conformance_server.rs` | `a2d1f906889039b7d5935464b2fa934adc585630` |
+| `crates/fastmcp/examples/conformance_client.rs` | `fcf1296f971c60ce778bfd63dc5cdd7dcd610b22` |
+
+#### 1. What specifically IS working right now (`020aea2a`, 2026-12-05)
+
+1. **Over 1M lines of real, non-stub, `#![forbid(unsafe_code)]` Rust across 10 workspace members (`857` `.rs` files, `1,071,724` `src/` LOC, `353,714` `tests/` LOC, `9,369` `examples/` LOC, `15,849` `#[test]` functions)**:
+   - **Zero** production `todo!()`/`unimplemented!()` (`RH-4`; only 2 test fixture strings in `crates/fastmcp-server/src/providers/mod.rs:266,281`), **zero** production `TODO`/`FIXME`/`HACK`/`XXX` comments, **zero** `unsafe` blocks, and only **4** `#[ignore]` attributes workspace-wide (`srv_65_modern_multi_request.rs:2385,2416,2476` and `macro_expansion.rs:9342`).
+   - All 6 `NO_BEAD` defects filed in section 7.27 (`bd-ifjmx` `examples/bench.rs`, `bd-9q3vz` macOS `inspect --output`, `bd-ajunk` `McpAppsWireHostConfiguration::initialize_result` visibility, `bd-lqcou` live `/ready` + `begin_drain()` + `/metrics`, `bd-s888g` `argon2` + `html5ever` production wiring + `optional_dependency_usage.rs` gate, and `bd-xgosy` Nov 20 docs reconciliation) plus `bd-oi73c` (`fnd_01_declaration_drift`) were implemented in source and submitted to `review` (`batch-pending`).
+2. **Major new capabilities landed across the 397 commits (`117388bc..020aea2a`)**:
+   - **First concrete durable `FinalTaskStore` (`bd-kju2u`, `56853f29..e1d58526`)**: `crates/fastmcp-server/src/tasks/file_store.rs` (`4,090` LOC, `22` unit tests + `1` Unix full-restart E2E) implements `cap-std` directory-relative atomic temp-write + `sync_all` + rename + `sync_directory` snapshots, exclusive `tasks.lock`, SHA-256 verification, post-rename commit-uncertainty quarantine, and bounded explicit restart reauthorization (`FileFinalTaskStore::reauthorization_page` + `Server::reauthorize_file_task`), re-exported on the facade and probed in `consumer-closure-probe`.
+   - **Enterprise SAML 2.0 assertion validation & two-stage exchange (`bd-ya62b`, `2a9371e4..4ac22fdf`)**: `crates/fastmcp-protocol/src/jose/saml.rs` (`3,537` LOC) + `crates/fastmcp-client/src/http_auth/enterprise/saml.rs` (`4,522` LOC) implement zero-XXE bounded XML parsing, W3C Exc-C14N, `ring` RSA-SHA256 XML-DSig with anti-XSW/duplicate-ID defense, `<md:EntityDescriptor>` SHA-256 pinning, branch-isolated replay guards, RFC 8693 SAML→ID-JAG and RFC 7523 ID-JAG→access-token exchanges, and `EnterpriseHttpPolicy` binding.
+   - **Server-side native OIDC code-flow issuance (`5cac72e6`, `bdee9a4b`) & Enterprise resource-server policy (`c21b59aa`)**: `OAuthHttpRoutes::with_oidc` issues externally signed RS256 `id_token`s with Argon2id client-secret verification (`oauth/client_secret.rs`) and a 30s external-signer budget; `fastmcp-server/enterprise-auth` now gates `auth/enterprise.rs` (`1,025` LOC) and `jwt-resource-auth` gates `jwt_resource`, `managed_jwks`, and `introspection` (`7,264` LOC / `72` tests).
+   - **OPS-01 readiness, draining, and Prometheus export**: `/ready` (`fastmcp.http.readiness/v1`), `HttpOperatorHandle::begin_drain()`, and opt-in `/metrics` (Prometheus 0.0.4, 16 KiB ceiling, bearer/public policy, optional Task store series) are live-wired on both raw and secured HTTP/HTTPS listeners.
+   - **Full 12-command CLI with zero stubs (`29,550` LOC)**: `run`, `inspect`, `call`, `read`, `prompt`, `complete`, `watch`, `tasks`, `install`, `list`, `test`, `dev` — including interactive managed HTTPS OAuth (`2c7cc590`), interactive Task input (`ecfc4eac`), interactive same-connection MRTR (`61514861`/`dd22ad48`), HTTP/stdio watch recovery, and macOS portable atomic `--output` / `install`.
+   - **Modernized `DX-TEST-01` `TestClient`, `APP-03`/`APP-04`, & `EXT-DEV-01`**: `TestClient` supports `Legacy2024`, `Modern2026`, and `Auto` + `connect_modern()`; MCP Apps adds `html5ever` UI validation, host sampling (`APP-03`), and authorized Task cancellation (`APP-04`); `extension-authoring` spans `12,848` LOC with 4 proxy gateways (HTTP, Memory, Unix stdio, WebSocket).
+3. **Freshly verified green live checks at `020aea2a` (`nightly-2026-12-02`, `asupersync =0.7.0`)**:
+   - **FIRST-EVER LIVE PASS OF `FND-04-B-10` (`hung-endpoint-and-recovery`) on `asupersync =0.7.0`** (`vmi1227854`, RCH remote): `fnd_04_runtime_conformance` advanced to **20/23 PASS** (`13 of 15` subcases PASS: `B-01..B-11`, `B-14`, `B-15`; `P1` and `P2` SATISFIED).
+   - **`banned_dependency_fence`**: **8/8 PASS** (`vmi1227854`, `0.02s`; zero banned native deps; reviewed double-gated `wasm32`/`emscripten+wasm_bindgen_unstable_tokio` `tokio 1.54.1` exception holds).
+   - **`fastmcp-xtask`**: **213/214 PASS** (`hz4`, `50s`) — `--lib` **153/153**, `fnd_01_declaration_drift` **3/3** (recovered from 1/3 on Nov 20), `fnd_02_a` **9/9**, `fnd_02_b` **13/13**, `fnd_02_i` **6/6**, `optional_dependency_usage` **2/2**, `rel_071` **2/2**, `transfer_excluded_compile_time_reads` **2/2**.
+   - **`scripts/verify_batch.sh --self-test-dsr-contract`**: **21/21 PASS** (up from 17/17 on Nov 20).
+
+#### 2. What is NOT working or not yet implemented (`020aea2a`, 2026-12-05)
+
+1. **Three live build/lint/xtask regressions at `HEAD` (`020aea2a`) — ALL `NO_BEAD` prior to this audit**:
+   - **LIVE `--all-targets --all-features` COMPILE BREAK (`bd-6l28a`, P0)**: `cargo check --locked --workspace --all-targets --all-features` on RCH fails with `error[E0583]: file not found for module legacy_watch` at `crates/fastmcp-cli/tests/support/websocket_cli.rs:9` (because `e2e_cli.rs:40-41` uses `#[path = "support/websocket_cli.rs"]`). `crates/fastmcp-cli/tests/support/websocket_cli/legacy_watch.rs` (`13,336` bytes, landed in `24e02619` on `2026-12-01`) has never compiled.
+   - **LIVE `fastmcp-xtask` FAILURE (`bd-f2i78`, P1)**: `readme_mechanical_claims` fails **23/24** (`every_feature_gated_test_target_declares_required_features`) because commit `2c7cc590` (`2026-12-04`) added `crates/fastmcp-cli/tests/e2e_oauth.rs` with file-scope `#![cfg(all(unix, feature = "e2e-fixture", feature = "native-tls-roots"))]` and zero `[[test]]` stanza in `crates/fastmcp-cli/Cargo.toml`.
+   - **LIVE STRICT CLIPPY FAILURE (`bd-4y2xc`, P1)**: `cargo clippy --locked --workspace --all-targets -- -D warnings` on pinned `nightly-2026-12-02` aborts in `crates/fastmcp-transport/src/async_io.rs:81` on the new `clippy::bufreader_stdin` lint before linting downstream crates (`bd-cbkpc` `large_futures` also remains open).
+2. **`cargo fmt --all -- --check` RE-REGRESSED AFTER `v0.14.0` (`bd-s46tx`)**:
+   - Exited nonzero with **100 unique `.rs` files, 1,423 hunks, 24,416 diff lines** (identical under `nightly-2026-12-02` and `nightly-2026-08-25`: `fastmcp-client` 39/661, `fastmcp-server` 32/443, `fastmcp` 8/138, `fastmcp-cli` 8/119, `fastmcp-transport` 6/36, `fastmcp-protocol` 4/13, `fastmcp-core` 2/10, `fastmcp-macros` 1/3).
+3. **Live `cargo audit` vulnerability + yanked crate (`bd-r8h2c`)**:
+   - `cargo audit --no-fetch`: **1 vulnerability** (`RUSTSEC-2026-0620`, `curve25519-dalek@4.1.3` AVX-512 scalar-multiplication bug via `asupersync 0.7.0 -> nkeys -> ed25519-dalek`) and **1 yanked crate** (`pin-project-lite@0.2.18`), plus 4 allowed unmaintained warnings (`bincode`, `chrono`, `unsafe-libyaml`, `yaml-rust`).
+4. **Foundation & conformance gates still RED**:
+   - **`fnd_04_runtime_conformance` (20/23 FAIL)**: `FND-04-B-12` and `FND-04-B-13` remain genuinely blocked on upstream `asupersync 0.7.0` `P3` (`cancel-aware-cross-platform-process-stdio` still uses blocking `io::stdin()` + private fallback thread) and shipped blocking `StdioTransport::stdio()`.
+   - **`fnd_01_a_evidence_binding` (3/17 on RCH; 4 genuine frozen-snapshot failures)**: `evidence/fnd-01/` still binds `nightly-2026-07-11`, `rust-version = "1.99"`, `asupersync =0.3.9`, `0.3.2`, 13 baselined declaration drifts, **731 unlisted regular files** under closed roots `["crates", ".github"]`, and the `.cargo` normative conflict.
+   - **Official conformance (`65d2247d`, `2026-11-20`) is 384 commits / 278 files / +178,050 LOC stale** (measured on `nightly-2026-08-25` + `asupersync 0.6.2`), `--baseline` remains permanently red on 2 SHOULD warnings, and all 46 client auth failures remain gated on the operator's binary HTTPS/loopback ruling (`bd-conformance-oauth-driver-unconfigured-97rnu`).
+5. **Mandatory Section 0 capabilities & architecture gaps still incomplete**:
+   - **Zero shipped concrete backends for `fastmcp_core::{persistent,replay,restore}`**: all 6 backend traits (`PersistentEnvelopeBackend`, `PersistentBlobBackend`, `PersistentHmacSha256Backend`, `RestoreEpochAuthority`, `IdentityAssertionUseStore`, `RestoreStoreRecovery`) have **0** implementations outside `#[cfg(test)]`.
+   - **`FileFinalTaskStore` gaps (`bd-ofskn`, `TASKP-01`)**: `sync_directory` is a silent no-op on `#[cfg(not(unix))]` (`file_store.rs:2118-2121`); stores plaintext JSON + unkeyed SHA-256 whole-file rewrites under `Mutex` instead of FND-08 encrypted envelopes + `PersistentHmacSha256Backend` + `RestoreEpochAuthority` + `FMCPTSK\0` journal; not wired into `echo_server`/`fastmcp-cli` or `README.md`.
+   - **Zero distributed/Redis Tasks (`TASKR-01`)**: `docket.rs` (`3,405` LOC) stays excluded from compilation/packaging; `redis` is absent from the workspace.
+   - **Zero `AUTHX-03` built-in issuer ID-JAG**: `OAuthServer` / `OidcProvider` reject RFC 8693 `token-exchange` and RFC 7523 `jwt-bearer` grant types.
+   - **SAML 2.0 (`AUTHX-04`) gaps (`bd-043ft`)**: durable reserved SAML methods (`enterprise/response.rs:2084,2806`) accept only plaintext `EnterpriseClientSecret` (no `_with_provider` / `authorize_http_with_provider` parity); `SAML2_BEARER_GRANT` (`saml.rs:91`) is unused; §0.6's SAML→refresh-token→ID-JAG hop and SAML SP `<samlp:AuthnRequest>` / ACS custody are absent.
+   - **Facade & Cargo feature defects (`bd-k6uob`, `bd-fbnoc`)**: `TestServerBuilder::build` (`crates/fastmcp/src/testing/server.rs:6,95`) returns unexported `fastmcp_server::ServerBuilder`; `consumer-closure-probe` omits `testing`, `testing-lab`, `extension-authoring`, `oauth-client-credentials`, `proxy-legacy`, `proxy-tasks`, `native-tls-roots`; `fastmcp-client/Cargo.toml:50-51` unconditionally pulls `jose`/`ring` on non-wasm32 contradicting lines 18–21; `fastmcp-server/oauth-client-credentials` compiles 0 lines without `builtin-auth-server`; `fastmcp-cli/Cargo.toml:89` forwards to inert `fastmcp-server?/websocket-experimental`.
+   - **Zero `PERF-01` benchmarks/soak/receipts**: 0 `benches/`, 0 `[[bench]]`, 0 HDR-histogram/overload/8-hour soak harnesses (`examples/bench.rs` is fixed, but ad-hoc).
+   - **Cross-SDK interop (`INTEROP-01`, `LEG-INTEROP-01`), OTLP telemetry, Windows CLI (`dev`/`watch`/`test`/`call --server`/`--output`/`install`/`--interactive-input`/`--oauth-*` all Unix-only), & `v0.14.0` `docs.rs` / DSR publication reconciliation (`bd-reconcile-v014-publication-k3ow1`, `bd-dsr-release-contract-w8w3k`)** remain open.
+   - **14+ post-`v0.14.0` doc/contract drifts (`bd-0bph1`)** across `README.md`, `AGENTS.md`, `FEATURE_PARITY.md`, and `fastmcp-transport/src/lib.rs:75-76`.
+
+#### 3. What is blocking us from getting there
+
+1. **27-day total closure freeze & 153-bead `review` (`batch-pending`) dam**:
+   - **0 beads closed since `2026-11-08`** (`492` closed unchanged) while **397 commits** landed since Nov 20 and the `review` queue swelled `110 -> 137 -> 153` (`12 P0, 91 P1, 42 P2, 8 P3`; all `145` formal work-package parents stay `open`; only `17/594` `work-package-child` records closed; `899` stale alerts).
+2. **Host & RCH infrastructure constraints**:
+   - Local macOS `/` disk has only **169 MiB free** (`99%` full) with `/Volumes/USBNVME16TB` unmounted, blocking local builds; `/usr/local/bin/cargo` is still stale `1.100.0-nightly` vs `nightly-2026-12-02` (`1.102.0-nightly`).
+   - RCH worker `hz1` is CRITICAL (`3.4/225 GB` free), `hz2` WARNING (`18.8/600 GB`), `wsurf` unreachable; cold `--all-targets --all-features` check on `vmi1153651` hit the 30-minute external deadline (`RCH_SCOPED_COMPLETION_UNCONFIRMED`).
+3. **Operator-gated rulings & DSR release-contract mismatch**:
+   - `bd-dsr-release-contract-w8w3k` (P0): Section 23 `REL-02` still hardcodes an inert `publish-authorized.yml` workflow & `v0.4.0` contrary to `AGENTS.md` RULE 0.5 (DSR-only).
+   - Operator rulings still open on FND-01 re-attestation + atomic `cargo fmt` gate (`bd-s46tx`, `bd-o590u`, `bd-3zzrz`, `bd-zh3kx`), client-auth loopback-HTTP posture (`bd-conformance-oauth-driver-unconfigured-97rnu`), SELinux `install` policy (`bd-z5hx9`), and `v0.14.0` / `0.7.1` provider-side release provenance (`bd-reconcile-v014-publication-k3ow1`, `bd-reconcile-071-release-9t607`).
+4. **Upstream `asupersync` dependency blockers**:
+   - `P3` cross-platform cancel-aware own-process stdio (`FND-04-B-12`, `B-13`) and `RUSTSEC-2026-0620` (`curve25519-dalek` via `asupersync 0.7.0 -> nkeys -> ed25519-dalek`).
+
+#### 4. Would implementing all open and in-progress beads close the gap completely?
+
+**No — for five independent reasons:**
+1. **153 beads sit in `review` (`batch-pending`) outside `open`/`in_progress`** (0 closed in 27 days); several (`bd-s46tx`, `bd-rea8w`, `bd-kju2u`, `bd-ya62b`) have re-regressed or landed partially unexecuted and cannot earn credit until drained through central `batch_verify`.
+2. **Nine concrete defects/gaps at `020aea2a` had `NO_BEAD` coverage** prior to this audit (`bd-6l28a`, `bd-f2i78`, `bd-4y2xc`, `bd-k6uob`, `bd-fbnoc`, `bd-r8h2c`, `bd-ofskn`, `bd-043ft`, `bd-0bph1`, filed below).
+3. **Upstream `asupersync` prerequisites** (`P3` own-process stdio for `FND-04-B-12`/`B-13` and `RUSTSEC-2026-0620` via `nkeys`) cannot be closed solely by in-tree FastMCP edits.
+4. **Formal release contract contradiction (`bd-dsr-release-contract-w8w3k`)**: `REL-PREP-01`/`REL-01`/`REL-02` cannot execute under `AGENTS.md` RULE 0.5 (DSR-only) until reconciled from workflow-bound `publish-authorized.yml` to DSR.
+5. **Binary operator decisions** (FND-01 re-attestation + fmt gate, client-auth loopback-HTTP posture, SELinux `install`, `v0.14.0`/`0.7.1` provenance) require explicit maintainer rulings.
+
+#### 5. New `NO_BEAD` issues filed at `020aea2a` (`2026-12-05`)
+
+Nine self-contained beads (with frozen `RH-5` positive + planted-negative proofs, structured logging, non-blocking `related` edges to formal parents, and hard `blocks` edges from the 3 live build/lint/xtask breaks to `bd-r8h2c`) were created with `--actor RealityCheck-20261205`:
+
+| New Bead | Priority / Type | Uncovered Gap at `020aea2a` (`2026-12-05`) | Related / Blocked Consumers |
+|---|---|---|---|
+| `bd-6l28a` | P0 `bug` | `fastmcp-cli` `e2e_cli` fails `--all-targets --all-features` with `E0583` (`support/websocket_cli.rs:9` `mod legacy_watch;` under `#[path]`); 13 KiB of tests uncompiled since `24e02619`. | blocks `bd-r8h2c`; related `bd-rea8w`, `CLI-01` |
+| `bd-f2i78` | P1 `bug` | `fastmcp-xtask` `readme_mechanical_claims` is **23/24 RED**: `crates/fastmcp-cli/tests/e2e_oauth.rs` (`2c7cc590`) lacks `[[test]] required-features` stanza in `fastmcp-cli/Cargo.toml`. | blocks `bd-r8h2c`; related `bd-hy8mq`, `CLI-01` |
+| `bd-4y2xc` | P1 `bug` | Strict clippy (`-D warnings`) on pinned `nightly-2026-12-02` aborts in `fastmcp-transport/src/async_io.rs:81` (`clippy::bufreader_stdin`) before linting downstream crates. | blocks `bd-r8h2c`; related `bd-cbkpc`, `FND-04` |
+| `bd-k6uob` | P1 `bug` | `TestServerBuilder::build` (`testing/server.rs:6,95`) returns unexported `fastmcp_server::ServerBuilder`; `consumer-closure-probe` omits `testing`, `testing-lab`, `extension-authoring`, `oauth-client-credentials`, `proxy-legacy`, `proxy-tasks`, `native-tls-roots`. | related `DX-TEST-01`, `EXT-DEV-01`, `bd-mcp-dx-test-01-90xf.1` |
+| `bd-fbnoc` | P1 `bug` | Cargo feature contradictions: `fastmcp-client/Cargo.toml:50-51` unconditionally pulls `jose`/`ring` on non-wasm32; `fastmcp-server/oauth-client-credentials` compiles 0 lines alone; CLI forwards inert `fastmcp-server?/websocket-experimental`. | related `FND-06`, `bd-fnd-06-implementation-a-1ldj`, `AUTHX-05` |
+| `bd-r8h2c` | P1 `task` | Qualify `asupersync =0.7.0` + `nightly-2026-12-02` wave: resolve `RUSTSEC-2026-0620` & yanked `pin-project-lite@0.2.18`, execute 296 post-`v0.14.0` commits (incl. `custody_tests.rs:880`), re-anchor 384-commit-stale conformance (`65d2247d`). | blocked by `bd-6l28a`, `bd-f2i78`, `bd-4y2xc`; related `bd-gigqp`, `bd-reconcile-v014-publication-k3ow1`, `FND-01`, `CONF-01` |
+| `bd-ofskn` | P1 `bug` | `FileFinalTaskStore` silently no-ops `sync_directory` on `#[cfg(not(unix))]` (`file_store.rs:2118-2121`), uses ambient-path plaintext JSON rewrites outside `fastmcp_core::{persistent,replay,restore}`, and lacks `echo_server`/CLI wiring. | related `bd-kju2u`, `TASKP-01` |
+| `bd-043ft` | P1 `bug` | Enterprise SAML 2.0 durable reserved exchanges (`response.rs:2084,2806`) lack `_with_provider` (`EnterpriseClientCredentialProvider`) parity, export unused `SAML2_BEARER_GRANT`, and omit §0.6's refresh-token hop. | related `bd-ya62b`, `AUTHX-04` |
+| `bd-0bph1` | P2 `docs` | Reconcile 14+ post-`v0.14.0` drifts across `README.md`, `AGENTS.md` (with `bd-3zzrz`), `FEATURE_PARITY.md`, and `fastmcp-transport/src/lib.rs:75-76`, and extend `readme_mechanical_claims.rs`. | related `bd-xgosy`, `bd-3zzrz`, `bd-r8h2c`, `DOC-01`, `DOC-02` |
+
+#### Updated Bridge Plan (`BP-20261205-1` .. `BP-20261205-8`, refined through 3 ambition rounds and 5 plan-space passes)
+
+1. **`BP-20261205-1` — Clear the 3 live `HEAD` build/xtask/clippy breaks immediately (`bd-6l28a`, `bd-f2i78`, `bd-4y2xc`)**:
+   - Fix `#[path = "websocket_cli/legacy_watch.rs"]` in `crates/fastmcp-cli/tests/support/websocket_cli.rs:9` and execute `legacy_watch` E2Es (`bd-6l28a`).
+   - Add `[[test]] name = "e2e_oauth" required-features = ["e2e-fixture", "native-tls-roots"]` to `crates/fastmcp-cli/Cargo.toml` so `fastmcp-xtask` returns to `214/214` (`bd-f2i78`).
+   - Resolve `clippy::bufreader_stdin` in `crates/fastmcp-transport/src/async_io.rs:81` on `nightly-2026-12-02` and sweep remaining downstream clippy diagnostics (`bd-4y2xc`, `bd-cbkpc`).
+2. **`BP-20261205-2` — Eliminate silent facade, packaging, and Cargo feature lies (`bd-k6uob`, `bd-fbnoc`)**:
+   - Refactor `TestServerBuilder::build*` to return era-pinned facade builders (`modern`/`auto`/`legacy_2024::ServerBuilder`) and expand `consumer-closure-probe` to cover all 15+ facade profiles + planted negatives (`bd-k6uob`).
+   - Fix `fastmcp-client`'s unconditional non-wasm32 `jose`/`ring` vs `builtin-auth-server` contradiction, `fastmcp-server/oauth-client-credentials` 0-line single-feature activation, and `fastmcp-cli`'s inert `fastmcp-server?/websocket-experimental` forwarding, backed by a mechanical xtask detector (`bd-fbnoc`).
+3. **`BP-20261205-3` — Restore host/RCH capacity, drain the 153-bead `review` dam, and enforce `cargo fmt` mechanically (`bd-s46tx`, `bd-r8h2c`, `bd-09nja`, `bd-4calk`, `bd-green-rch-batch-unsatisfiable-qkr6e`)**:
+   - Recover local macOS `/` headroom (currently 169 MiB free) and align `/usr/local/bin/cargo` with `nightly-2026-12-02`; reclaim disk on RCH `hz1`/`hz2`.
+   - Enforce `cargo fmt --all -- --check` inside `scripts/verify_batch.sh` (ending the `bd-s46tx` treadmill now back at 100 files / 1,423 hunks).
+   - Drain all 153 `review` (`batch-pending`) beads in topological strata via central `batch_verify`, verifying commit ancestry against `HEAD` and returning failing beads to `open` + `rework` with exact diagnostics.
+4. **`BP-20261205-4` — Resolve `RUSTSEC-2026-0620`, yanked `pin-project-lite@0.2.18`, `asupersync 0.7.0` / `nightly-2026-12-02` qualification, and 384-commit-stale conformance (`bd-r8h2c`, `bd-conformance-row-unanchored-jw3pb`, `bd-conformance-oauth-driver-unconfigured-97rnu`)**:
+   - Unyank `pin-project-lite@0.2.18`, resolve `RUSTSEC-2026-0620` (`curve25519-dalek` via upstream `asupersync`), execute the complete 296-commit post-`v0.14.0` test matrix (including `custody_tests.rs:880` and `asynchronous_supervisor_tests`), and re-run `scripts/run_official_conformance.sh` in both server and client modes on `nightly-2026-12-02` + `asupersync =0.7.0`.
+   - Record explicit operator rulings on client-auth loopback-HTTP posture (`bd-conformance-oauth-driver-unconfigured-97rnu`) and SELinux `install` policy (`bd-z5hx9`).
+5. **`BP-20261205-5` — Coordinated operator FND-01 re-attestation + DSR release contract alignment (`bd-o590u`, `bd-3zzrz`, `bd-zh3kx`, `bd-dsr-release-contract-w8w3k`, `bd-reconcile-v014-publication-k3ow1`, `bd-0bph1`)**:
+   - Re-attest `evidence/fnd-01/*` once on formatted `nightly-2026-12-02` + `asupersync =0.7.0` (clearing all 13 baselined drifts, 731 unlisted files, and `.cargo` conflict) alongside `AGENTS.md` cleanup (`bd-3zzrz`, `bd-0bph1`).
+   - Reconcile `REL-PREP-01`/`REL-01`/`REL-02` from inert workflow `publish-authorized.yml` to the repository's DSR-only contract (`bd-dsr-release-contract-w8w3k`) and close `v0.14.0` DSR provenance & `docs.rs` failures (`bd-reconcile-v014-publication-k3ow1`).
+6. **`BP-20261205-6` — Close upstream `asupersync` `P3` own-process stdio so `FND-04` reaches 15/15 (`FND-04-B-12`, `B-13`)**:
+   - Now that `FND-04-B-10` passes live on `asupersync 0.7.0`, upstream `asupersync` cancel-aware cross-platform own-process `stdin`/`stdout` (Linux, macOS, Windows) plus retiring blocking `StdioTransport::stdio()` is the **sole** remaining blocker to `fnd_04_runtime_conformance` 23/23 PASS.
+7. **`BP-20261205-7` — Close Section 0 product architecture gaps (`bd-ofskn`, `bd-043ft`, `TASKP-01`, `TASKR-01`, `AUTHX-03`, `AUTHX-04`, `FND-08`)**:
+   - Fail closed on non-Unix `FileFinalTaskStore::sync_directory`, ship the first concrete local `fastmcp_core::{persistent,replay,restore}` backends, bridge `FileFinalTaskStore` to `TASKP-01` encrypted/MACed `FMCPTSK\0` journal custody with `LabRuntime`/DPOR + crash-linearizability & conservation proofs, and wire `--task-store-dir` into `echo_server` (`bd-ofskn`).
+   - Close SAML durable `_with_provider` parity, `SAML2_BEARER_GRANT`, and §0.6 refresh-token hop (`bd-043ft`), implement `AUTHX-03` built-in issuer RFC 8693/7523 ID-JAG issuance, and implement `TASKR-01` Redis/distributed Tasks backend.
+8. **`BP-20261205-8` — `PERF-01` statistical qualification, cross-SDK interop, `DOC-02` matrix, and `GATE-ALL-MCP-READY` (`PERF-01`, `INTEROP-01`, `LEG-INTEROP-01`, `COMP-ALL-01`, `DOC-02`, `CI-ALL-MCP-01`, `REL-01`)**:
+   - Build real `PERF-01` HDR-histogram tail-latency, overload-recovery, and 8-hour Mann-Kendall/Theil-Sen RSS-slope soak harnesses; run differential cross-SDK interoperability (`INTEROP-01`, `LEG-INTEROP-01`) and higher-order authority-conservation composition matrices (`COMP-ALL-01`); reconcile all 14+ doc drifts (`bd-0bph1`) before promoting `GATE-ALL-MCP-READY`.
+
+*Ambition & refinement notes (`2026-12-05`)*: Three ambition passes elevated the bridge from immediate compile patches to (1) eliminating every silent facade/feature/non-Unix durability lie across `TestServerBuilder`, `consumer-closure-probe`, Cargo feature matrices, and `FileFinalTaskStore`, (2) breaking the 27-day zero-closure deadlock by coupling host/RCH disk hygiene, mandatory `verify_batch.sh` fmt enforcement, `RUSTSEC-2026-0620` / `pin-project-lite` remediation, and DSR release-contract alignment (`bd-dsr-release-contract-w8w3k`), and (3) closing the remaining concrete-backend/cryptographic-custody/linearizability gaps across `fastmcp_core::{persistent,replay,restore}`, `TASKP-01`, `TASKR-01`, `AUTHX-03`, `AUTHX-04`, `FND-04` P3, and `PERF-01`. Five plan-space refinement passes added orphan-tmp crash recovery to `bd-ofskn`, multi-profile E2E logging to `bd-k6uob`, `custody_tests.rs:880` triage to `bd-r8h2c`, verified zero cycles in `bv --robot-insights`, preserved all 145 formal work-package prerequisites, and re-bound `evidence/fnd-02/authoritative-sources.toml` verified against live `fnd_02_a`/`b`/`i`.
 
 #### Historical bridge baseline
 
