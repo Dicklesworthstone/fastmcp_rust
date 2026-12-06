@@ -36,6 +36,11 @@ test = false
 bench = false
 doc = false
 
+[[test]]
+name = "e2e_oauth"
+path = "tests/e2e_oauth.rs"
+required-features = ["e2e-fixture", "native-tls-roots"]
+
 [features]
 # Ordinary CLI builds retain the exact legacy adapter so their immutable
 # protocol-policy default is Auto. A --no-default-features build is the
