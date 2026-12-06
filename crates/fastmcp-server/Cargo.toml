@@ -44,7 +44,12 @@ apps = ["fastmcp-protocol/apps", "fastmcp-console?/apps", "dep:html5ever"]
 # activate an extension without explicit installation and per-request negotiation.
 extension-authoring = []
 enterprise-auth = ["jwt-resource-auth"]
-oauth-client-credentials = ["fastmcp-protocol/jose"]
+# Built-in machine-to-machine `client_credentials` grant. Implies
+# `builtin-auth-server` because every `oauth-client-credentials` code path in
+# this crate requires the built-in OAuth/OIDC issuer; enabling this feature
+# alone must never pull `fastmcp-protocol/jose` while activating zero lines of
+# server code.
+oauth-client-credentials = ["builtin-auth-server"]
 builtin-auth-server = ["fastmcp-protocol/jose", "dep:argon2"]
 proxy = ["dep:fastmcp-client"]
 # Opt in to host-provisioned root certificates for native HTTPS egress. Do not

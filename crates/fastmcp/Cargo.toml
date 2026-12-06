@@ -73,10 +73,14 @@ builtin-auth-server = [
     "fastmcp-server/builtin-auth-server",
     "fastmcp-console/builtin-auth-server",
 ]
-# The built-in machine grant also requires builtin-auth-server and an explicit
-# development issuer configuration. External authorization-server clients
-# remain independently available through the ordinary client surface.
+# Built-in machine-to-machine `client_credentials` grant. Implies
+# `builtin-auth-server` so activating `oauth-client-credentials` on the facade
+# enables the server's built-in machine grant and client `private_key_jwt`
+# surface together rather than compiling zero lines of server code. External
+# authorization-server clients remain independently available through the
+# ordinary client surface.
 oauth-client-credentials = [
+    "builtin-auth-server",
     "fastmcp-server/oauth-client-credentials",
     "fastmcp-console/oauth-client-credentials",
 ]

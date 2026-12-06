@@ -15,9 +15,11 @@ categories = ["network-programming"]
 default = ["legacy-2024-11-05"]
 legacy-2024-11-05 = ["fastmcp-protocol/legacy-2024-11-05", "fastmcp-transport/legacy-2024-11-05"]
 tasks = ["fastmcp-protocol/tasks"]
-# Externally signed RFC 7523 client assertions (private_key_jwt). Opt-in
-# because fastmcp-protocol/jose pulls ring and zeroize; keeping it off the
-# default graph preserves FND-01's frozen dependency evidence.
+# Externally signed RFC 7523 client assertions (`private_key_jwt`). On native
+# (`not(wasm32)`) targets `fastmcp-protocol/jose` is already enabled below for
+# `http_auth::dpop`; this feature remains the explicit opt-in API gate for
+# `private_key_jwt` (also implied by `fastmcp-rust/oauth-client-credentials`)
+# and keeps `fastmcp-protocol/jose` enabled on targets outside `not(wasm32)`.
 builtin-auth-server = ["fastmcp-protocol/jose"]
 # Native enterprise metadata and purpose-bound assertion/response admission.
 # The feature does not activate an exchange or install deployment credentials.
@@ -43,10 +45,13 @@ dirs.workspace = true
 html5ever = { version = "=0.40.1", optional = true }
 base64 = { workspace = true, optional = true }
 
-# The native client always compiles its externally signed private_key_jwt
-# adapter. Enable that adapter's protocol primitives on the same target
-# boundary instead of relying on feature unification with an auth-enabled
-# server or an all-features build. Basic and legacy selection remain explicit.
+# Native (`not(wasm32)`) builds unconditionally compile `http_auth::dpop`,
+# whose public API re-exports `fastmcp_protocol::dpop::{DpopError, DpopKey}`
+# behind `fastmcp-protocol/jose`. Enable that protocol feature on the same
+# target boundary instead of relying on feature unification with an
+# auth-enabled server or an all-features build. `private_key_jwt` remains
+# explicitly gated behind `builtin-auth-server`; basic and legacy selection
+# remain explicit.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 fastmcp-protocol = { workspace = true, features = ["jose"] }
 
