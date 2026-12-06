@@ -539,12 +539,10 @@ impl AsyncLineReader {
                 "line reader is terminal after a prior partial-frame failure",
             )));
         }
-        let result = read_line_bytes_bounded_from(
-            &mut self.stdin.inner,
-            &mut self.buffer,
-            cx,
-            max_frame_size,
-        );
+        io_checkpoint(cx)?;
+        let mut locked = self.stdin.inner.lock();
+        let result =
+            read_line_bytes_bounded_from(&mut locked, &mut self.buffer, cx, max_frame_size);
         if let Err(error) = &result
             && bounded_line_failure_is_terminal(error, &self.buffer)
         {
@@ -714,8 +712,10 @@ mod tests {
 
     #[test]
     fn async_stdin_preserves_send_sync_unpin_and_async_read_bounds() {
-        fn assert_bounds<T: AsyncRead + Send + Sync + Unpin + std::fmt::Debug>() {}
-        assert_bounds::<AsyncStdin>();
+        fn assert_stdin_bounds<T: AsyncRead + Send + Sync + Unpin + std::fmt::Debug>() {}
+        fn assert_line_reader_bounds<T: Send + Unpin + std::fmt::Debug>() {}
+        assert_stdin_bounds::<AsyncStdin>();
+        assert_line_reader_bounds::<AsyncLineReader>();
         let stdin = AsyncStdin::new();
         assert!(format!("{stdin:?}").contains("AsyncStdin"));
     }
