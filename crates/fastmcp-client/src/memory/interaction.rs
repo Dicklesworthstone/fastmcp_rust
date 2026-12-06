@@ -1181,9 +1181,15 @@ mod tests {
                 )
                 .await
                 .unwrap();
+                let is_updated = notification_method.ends_with("/updated");
                 let mut serving = cx
                     .spawn(move |peer_cx| async move {
-                        for (id, uri) in [(4, "file:///one"), (5, "file:///two")] {
+                        let expected: &[(i64, &str)] = if is_updated {
+                            &[(4, "file:///one")]
+                        } else {
+                            &[(4, "file:///one"), (5, "file:///two")]
+                        };
+                        for &(id, uri) in expected {
                             assert_eq!(
                                 receive(&peer_cx, &mut peer, "resources/read", id)
                                     .await
@@ -1198,13 +1204,17 @@ mod tests {
                         peer
                     })
                     .unwrap();
-                // The bounded cache uses a shared resource-read generation;
-                // no old URI survives either accepted resource invalidation.
+                // Targeted `notifications/resources/updated` invalidates only
+                // the matching URI (preserving unrelated `file:///two`), while
+                // `notifications/resources/list_changed` invalidates every URI.
                 for uri in ["file:///one", "file:///two"] {
                     Verb::Resource
                         .assert_completed(client.read_resource(&cx, &token, uri).await.unwrap());
                 }
-                assert_eq!(client.final_result_cache_stats().hits, 2);
+                assert_eq!(
+                    client.final_result_cache_stats().hits,
+                    if is_updated { 3 } else { 2 }
+                );
                 assert_eq!(client.take_server_notifications().len(), 1);
                 let _peer = serving.join(&cx).await.unwrap();
                 client.close(&cx).unwrap();
