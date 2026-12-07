@@ -865,7 +865,7 @@ fn disclosure_review_expiry_cannot_cross_initial_or_final_response_admission() {
 // EnterpriseExchangeDriver tests (AUTHX-01..03, positive + RH-5 negatives)
 // ============================================================================
 
-pub(super) trait ExchangePoster: Send + Sync {
+pub(in crate::http_auth::enterprise) trait ExchangePoster: Send + Sync {
     fn post<'a>(
         &'a self,
         cx: &'a Cx,
@@ -987,9 +987,9 @@ pub(in crate::http_auth::enterprise) fn ok_exchange_response(
     }
 }
 
-pub(in crate::http_auth::enterprise) fn driver_with_poster(
+pub(in crate::http_auth::enterprise) fn driver_with_custom_poster(
     selected: EnterpriseProfile,
-    poster: Arc<ScriptedExchangePoster>,
+    poster: Arc<dyn ExchangePoster>,
 ) -> (EnterpriseExchangeDriver, String) {
     let fetcher = test_fetcher();
     let root_id = fetcher.root_identity().to_owned();
@@ -1011,6 +1011,13 @@ pub(in crate::http_auth::enterprise) fn driver_with_poster(
         },
         root_id,
     )
+}
+
+pub(in crate::http_auth::enterprise) fn driver_with_poster(
+    selected: EnterpriseProfile,
+    poster: Arc<ScriptedExchangePoster>,
+) -> (EnterpriseExchangeDriver, String) {
+    driver_with_custom_poster(selected, poster)
 }
 
 pub(in crate::http_auth::enterprise) fn run_exchange_async<T>(f: impl Future<Output = T>) -> T {

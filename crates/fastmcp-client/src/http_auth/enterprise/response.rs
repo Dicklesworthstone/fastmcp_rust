@@ -2010,92 +2010,89 @@ impl EnterpriseExchangeDriver {
             })
             .await;
         };
-        deadline
-            .run_with_credential(
-                &admitted,
-                async {
-                    let reserved = authorization
-                        .replay
-                        .reserve_saml(
-                            &admitted,
-                            profile,
-                            grant,
-                            flow,
-                            clock.wall_now()?,
-                            deadline.runtime,
-                        )
-                        .await
-                        .map_err(EnterpriseExchangeError::ReplayRejected)?;
-                    check_authority()?;
-                    let (outcome, _) = self
-                        .exchange_reserved_saml_grant_using(
-                            &admitted,
-                            reserved,
-                            ExchangeCredentials::ProtectedFlow {
-                                provider: authorization.idp_credentials,
-                                expected_snapshot: snapshot,
-                                original: &idp_provenance,
-                                permit: &permit,
-                                deadline,
-                                authority: &check_authority,
-                            },
-                            authorization.id_jag_keys,
-                            authorization.idp_tenant,
-                            authorization.resource_tenant,
-                            authorization.requested_scopes_override,
-                            clock.wall_now()?,
-                        )
-                        .await?;
-                    check_authority()?;
-                    let exchanged = match authorization_stage_value(
-                        EnterpriseAuthorizationStage::IdJag,
-                        outcome,
-                    ) {
-                        Ok((exchanged, _)) => exchanged,
-                        Err(terminal) => return Ok(*terminal),
-                    };
-                    let (outcome, _) = self
-                        .exchange_reserved_saml_id_jag_using(
-                            &admitted,
-                            exchanged,
-                            authorization.subject_mappings,
-                            snapshot,
-                            ExchangeCredentials::ProtectedFlow {
-                                provider: authorization.resource_as_credentials,
-                                expected_snapshot: snapshot,
-                                original: &resource_as_provenance,
-                                permit: &permit,
-                                deadline,
-                                authority: &check_authority,
-                            },
-                            clock.wall_now()?,
-                        )
-                        .await?;
-                    check_authority()?;
-                    let (access, cache) = match authorization_stage_value(
-                        EnterpriseAuthorizationStage::AccessToken,
-                        outcome,
-                    ) {
-                        Ok(success) => success,
-                        Err(terminal) => return Ok(*terminal),
-                    };
-                    let value = access
-                        .into_http_credential(
-                            authorization.http_policy,
-                            Instant::now(),
-                            clock.wall_now()?,
-                        )
-                        .map_err(EnterpriseExchangeError::AuthorizationPolicyRejected)?;
-                    check_authority()?;
-                    Ok(EnterpriseHttpAuthorizationOutcome {
-                        stage: EnterpriseAuthorizationStage::AccessToken,
-                        outcome: EnterpriseResponseOutcome::Success { value, cache },
-                    })
-                },
-                revoked,
-                &check_authority,
-            )
-            .await
+        Box::pin(deadline.run_with_credential(
+            &admitted,
+            async {
+                let reserved = authorization
+                    .replay
+                    .reserve_saml(
+                        &admitted,
+                        profile,
+                        grant,
+                        flow,
+                        clock.wall_now()?,
+                        deadline.runtime,
+                    )
+                    .await
+                    .map_err(EnterpriseExchangeError::ReplayRejected)?;
+                check_authority()?;
+                let (outcome, _) = Box::pin(self.exchange_reserved_saml_grant_using(
+                    &admitted,
+                    reserved,
+                    ExchangeCredentials::ProtectedFlow {
+                        provider: authorization.idp_credentials,
+                        expected_snapshot: snapshot,
+                        original: &idp_provenance,
+                        permit: &permit,
+                        deadline,
+                        authority: &check_authority,
+                    },
+                    authorization.id_jag_keys,
+                    authorization.idp_tenant,
+                    authorization.resource_tenant,
+                    authorization.requested_scopes_override,
+                    clock.wall_now()?,
+                ))
+                .await?;
+                check_authority()?;
+                let exchanged = match authorization_stage_value(
+                    EnterpriseAuthorizationStage::IdJag,
+                    outcome,
+                ) {
+                    Ok((exchanged, _)) => exchanged,
+                    Err(terminal) => return Ok(*terminal),
+                };
+                let (outcome, _) = Box::pin(self.exchange_reserved_saml_id_jag_using(
+                    &admitted,
+                    exchanged,
+                    authorization.subject_mappings,
+                    snapshot,
+                    ExchangeCredentials::ProtectedFlow {
+                        provider: authorization.resource_as_credentials,
+                        expected_snapshot: snapshot,
+                        original: &resource_as_provenance,
+                        permit: &permit,
+                        deadline,
+                        authority: &check_authority,
+                    },
+                    clock.wall_now()?,
+                ))
+                .await?;
+                check_authority()?;
+                let (access, cache) = match authorization_stage_value(
+                    EnterpriseAuthorizationStage::AccessToken,
+                    outcome,
+                ) {
+                    Ok(success) => success,
+                    Err(terminal) => return Ok(*terminal),
+                };
+                let value = access
+                    .into_http_credential(
+                        authorization.http_policy,
+                        Instant::now(),
+                        clock.wall_now()?,
+                    )
+                    .map_err(EnterpriseExchangeError::AuthorizationPolicyRejected)?;
+                check_authority()?;
+                Ok(EnterpriseHttpAuthorizationOutcome {
+                    stage: EnterpriseAuthorizationStage::AccessToken,
+                    outcome: EnterpriseResponseOutcome::Success { value, cache },
+                })
+            },
+            revoked,
+            &check_authority,
+        ))
+        .await
     }
 
     /// Completes Stage 1b (`COMPREHENSIVE_PLAN` §0.6 `refresh_token -> ID-JAG`
@@ -2211,6 +2208,9 @@ impl EnterpriseExchangeDriver {
             .cap_until(&admitted, resource_as.valid_until())?;
         let permit = Arc::new(ExchangePermit::acquire(Arc::clone(&self.inner.busy))?);
         let check_authority = || {
+            if revocation_handle.is_externally_revoked() {
+                return Err(EnterpriseExchangeError::ReservationRejected);
+            }
             deadline.check(&admitted)?;
             authorization
                 .http_policy
@@ -2232,10 +2232,12 @@ impl EnterpriseExchangeDriver {
             let mut policy = std::pin::pin!(authorization.http_policy.cancellation().cancelled());
             let mut idp = std::pin::pin!(idp.revoked());
             let mut resource_as = std::pin::pin!(resource_as.revoked());
+            let mut family = std::pin::pin!(revocation_handle.externally_revoked());
             poll_fn(|task| {
                 if policy.as_mut().poll(task).is_ready()
                     || idp.as_mut().poll(task).is_ready()
                     || resource_as.as_mut().poll(task).is_ready()
+                    || family.as_mut().poll(task).is_ready()
                 {
                     Poll::Ready(())
                 } else {
@@ -3459,16 +3461,27 @@ impl EnterpriseExchangeDriver {
                 clock.wall_now()?,
             )
             .map_err(|err| map_saml_exchange_error(err, false))?;
-        let response = Box::pin(self.dispatch_post(
-            &admitted,
-            &self.inner.idp_token_url,
-            &request,
-            deadline,
-            &credential,
-            Arc::clone(&permit),
-            check_guards,
-        ))
-        .await?;
+        let response = {
+            let mut dispatch = Box::pin(self.dispatch_post(
+                &admitted,
+                &self.inner.idp_token_url,
+                &request,
+                deadline,
+                &credential,
+                Arc::clone(&permit),
+                check_guards,
+            ));
+            let mut family_revoked = std::pin::pin!(revocation_handle.externally_revoked());
+            poll_fn(|task| {
+                if revocation_handle.is_externally_revoked()
+                    || family_revoked.as_mut().poll(task).is_ready()
+                {
+                    return Poll::Ready(Err(EnterpriseExchangeError::ReservationRejected));
+                }
+                dispatch.as_mut().poll(task)
+            })
+            .await?
+        };
         let observation = EnterpriseExchangeObservation {
             endpoint: profile.idp_token_endpoint().to_owned(),
             provenance: response.provenance().clone(),
@@ -3945,20 +3958,19 @@ impl EnterpriseExchangeDriver {
             credential.as_str()?,
             &mut fields,
         )?;
-        let response = self
-            .dispatch_post(
-                &admitted,
-                &self.inner.resource_as_token_url,
-                &request,
-                deadline,
-                &credential,
-                Arc::clone(&permit),
-                || {
-                    reservation.check().map_err(map_reservation_error)?;
-                    subject_binding.check(clock.wall_now()?)
-                },
-            )
-            .await?;
+        let response = Box::pin(self.dispatch_post(
+            &admitted,
+            &self.inner.resource_as_token_url,
+            &request,
+            deadline,
+            &credential,
+            Arc::clone(&permit),
+            || {
+                reservation.check().map_err(map_reservation_error)?;
+                subject_binding.check(clock.wall_now()?)
+            },
+        ))
+        .await?;
         let observation = EnterpriseExchangeObservation {
             endpoint: profile.resource_as_token_endpoint().to_owned(),
             provenance: response.provenance().clone(),
@@ -4062,7 +4074,7 @@ impl EnterpriseExchangeDriver {
         ),
         EnterpriseExchangeError,
     > {
-        self.exchange_reserved_saml_id_jag_using(
+        Box::pin(self.exchange_reserved_saml_id_jag_using(
             cx,
             exchanged,
             mappings,
@@ -4072,7 +4084,7 @@ impl EnterpriseExchangeDriver {
                 expected_snapshot,
             },
             received_at,
-        )
+        ))
         .await
     }
 
@@ -4180,20 +4192,19 @@ impl EnterpriseExchangeDriver {
             credential.as_str()?,
             &mut fields,
         )?;
-        let response = self
-            .dispatch_post(
-                &admitted,
-                &self.inner.resource_as_token_url,
-                &request,
-                deadline,
-                &credential,
-                Arc::clone(&permit),
-                || {
-                    reservation.check().map_err(map_reservation_error)?;
-                    subject_binding.check(clock.wall_now()?)
-                },
-            )
-            .await?;
+        let response = Box::pin(self.dispatch_post(
+            &admitted,
+            &self.inner.resource_as_token_url,
+            &request,
+            deadline,
+            &credential,
+            Arc::clone(&permit),
+            || {
+                reservation.check().map_err(map_reservation_error)?;
+                subject_binding.check(clock.wall_now()?)
+            },
+        ))
+        .await?;
         let observation = EnterpriseExchangeObservation {
             endpoint: profile.resource_as_token_endpoint().to_owned(),
             provenance: response.provenance().clone(),

@@ -56,7 +56,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use asupersync::security::SecretString;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use fastmcp_core::{CanonicalHttpUrl, Sha256Digest, crypto::sha256_bounded};
+use fastmcp_core::{
+    CanonicalHttpUrl, McpRequestCancellation, Sha256Digest, crypto::sha256_bounded,
+};
 use fastmcp_protocol::jose::enterprise::{
     IdJagVerificationKeys, JwtTimePolicy, ResourceTenantExpectation, TenantExpectation,
     VerifiedIdJag, VerifiedOidcIdToken,
@@ -1137,21 +1139,41 @@ fn validate_opaque_refresh_token(token: &SecretString) -> Result<Sha256Digest, S
 /// Revoking this handle immediately invalidates the active
 /// [`SamlRefreshTokenCustody`] and every rotated descendant in the same family,
 /// refusing dispatch and response admission fail-closed.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SamlRefreshTokenRevocationHandle {
     revoked: Arc<AtomicBool>,
+    external_revocation: McpRequestCancellation,
+}
+
+impl fmt::Debug for SamlRefreshTokenRevocationHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SamlRefreshTokenRevocationHandle")
+            .field("revoked", &self.is_revoked())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SamlRefreshTokenRevocationHandle {
-    /// Irreversibly revokes this SAML refresh-token family.
+    /// Irreversibly revokes this SAML refresh-token family and wakes any
+    /// in-flight Stage 1b or Stage 2 exchange bound to this family.
     pub fn revoke(&self) {
         self.revoked.store(true, Ordering::SeqCst);
+        let _ = self.external_revocation.cancel();
     }
 
     /// Returns whether this refresh-token family has been revoked.
     #[must_use]
     pub fn is_revoked(&self) -> bool {
         self.revoked.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn is_externally_revoked(&self) -> bool {
+        self.external_revocation.is_cancel_requested()
+    }
+
+    pub(super) async fn externally_revoked(&self) {
+        self.external_revocation.cancelled().await;
     }
 }
 
@@ -1173,6 +1195,7 @@ pub struct SamlRefreshTokenCustody {
     generation: u64,
     max_rotations: u32,
     revoked: Arc<AtomicBool>,
+    external_revocation: McpRequestCancellation,
     profile: EnterpriseProfile,
     response_policy: EnterpriseResponsePolicy,
     granted_scopes: RequestedEnterpriseScopeSet,
@@ -1192,12 +1215,15 @@ impl SamlRefreshTokenCustody {
     pub fn revocation_handle(&self) -> SamlRefreshTokenRevocationHandle {
         SamlRefreshTokenRevocationHandle {
             revoked: Arc::clone(&self.revoked),
+            external_revocation: self.external_revocation.clone(),
         }
     }
 
-    /// Irreversibly revokes this refresh-token family.
+    /// Irreversibly revokes this refresh-token family and wakes any in-flight
+    /// Stage 1b or Stage 2 exchange bound to this family.
     pub fn revoke(&self) {
         self.revoked.store(true, Ordering::SeqCst);
+        let _ = self.external_revocation.cancel();
     }
 
     /// Returns whether this refresh-token family has been revoked.
@@ -1358,6 +1384,7 @@ impl PendingSamlRefreshTokenExchange {
                         generation: 1,
                         max_rotations,
                         revoked: Arc::new(AtomicBool::new(false)),
+                        external_revocation: McpRequestCancellation::new(),
                         profile: self.profile,
                         response_policy: self.response_policy,
                         granted_scopes,
@@ -1508,6 +1535,7 @@ pub struct PendingSamlRefreshIdJagExchange {
     generation: u64,
     max_rotations: u32,
     revoked: Arc<AtomicBool>,
+    external_revocation: McpRequestCancellation,
     profile: EnterpriseProfile,
     response_policy: EnterpriseResponsePolicy,
     granted_refresh_scopes: RequestedEnterpriseScopeSet,
@@ -1603,6 +1631,7 @@ impl PendingSamlRefreshIdJagExchange {
                     if !self.consumed_digests.insert(new_digest.into_bytes()) {
                         // Reuse or non-rotation compromise invalidates the entire family.
                         self.revoked.store(true, Ordering::SeqCst);
+                        let _ = self.external_revocation.cancel();
                         return Err(SamlExchangeError::RefreshTokenReuseDetected);
                     }
                     let next_generation = self
@@ -1629,6 +1658,7 @@ impl PendingSamlRefreshIdJagExchange {
                         generation: next_generation,
                         max_rotations: self.max_rotations,
                         revoked: self.revoked,
+                        external_revocation: self.external_revocation,
                         profile: self.profile,
                         response_policy: self.response_policy,
                         granted_scopes: self.granted_refresh_scopes,
@@ -1768,6 +1798,7 @@ pub(super) fn build_saml_refresh_token_to_id_jag_request_with_secret(
         generation: custody.generation,
         max_rotations: custody.max_rotations,
         revoked: custody.revoked,
+        external_revocation: custody.external_revocation,
         profile: custody.profile,
         response_policy: custody.response_policy,
         granted_refresh_scopes: custody.granted_scopes,
@@ -5653,15 +5684,6 @@ pub(in crate::http_auth) mod tests {
                 "saml-s06-idp-secret",
             )
             .await;
-            let (ras_provider, _) = protected_exchange_provider(
-                &cx,
-                &cred_fixture,
-                &profile,
-                saml_mappings.snapshot(),
-                EnterpriseCredentialRole::ResourceAuthorizationServer,
-                "saml-s06-ras-secret",
-            )
-            .await;
             let replay_fixture = ExchangeReplayFixture::new(&cx);
 
             let refresh_body_gen1 = serde_json::to_vec(&json!({
@@ -6173,15 +6195,6 @@ pub(in crate::http_auth) mod tests {
                 "saml-s06-idp-secret",
             )
             .await;
-            let (ras_provider, _) = protected_exchange_provider(
-                &cx,
-                &cred_fixture,
-                &profile,
-                saml_mappings.snapshot(),
-                EnterpriseCredentialRole::ResourceAuthorizationServer,
-                "saml-s06-ras-secret",
-            )
-            .await;
             let replay_fixture = ExchangeReplayFixture::new(&cx);
             let refresh_body_gen1 = serde_json::to_vec(&json!({
                 "access_token": "saml-refresh-gen1-secret-value",
@@ -6326,7 +6339,7 @@ pub(in crate::http_auth) mod tests {
                     wide_mappings.snapshot(),
                     TenantExpectation::SingleTenant,
                     None,
-                    Duration::from_secs(3600),
+                    Duration::from_hours(1),
                     2,
                     now(),
                 )
@@ -6350,7 +6363,7 @@ pub(in crate::http_auth) mod tests {
                     TenantExpectation::SingleTenant,
                     ResourceTenantExpectation::SingleTenant,
                     None,
-                    Duration::from_secs(3600),
+                    Duration::from_hours(1),
                     now() + Duration::from_secs(1),
                 )
                 .await
@@ -6384,7 +6397,7 @@ pub(in crate::http_auth) mod tests {
                     wide_mappings.snapshot(),
                     TenantExpectation::SingleTenant,
                     None,
-                    Duration::from_secs(3600),
+                    Duration::from_hours(1),
                     2,
                     now(),
                 )
@@ -6404,7 +6417,7 @@ pub(in crate::http_auth) mod tests {
                     TenantExpectation::SingleTenant,
                     ResourceTenantExpectation::SingleTenant,
                     None,
-                    Duration::from_secs(3600),
+                    Duration::from_hours(1),
                     now() + Duration::from_secs(1),
                 )
                 .await
@@ -6454,7 +6467,7 @@ pub(in crate::http_auth) mod tests {
                     saml_mappings.snapshot(),
                     TenantExpectation::SingleTenant,
                     None,
-                    Duration::from_secs(3600),
+                    Duration::from_hours(1),
                     0,
                     now(),
                 )
@@ -6476,7 +6489,7 @@ pub(in crate::http_auth) mod tests {
                     TenantExpectation::SingleTenant,
                     ResourceTenantExpectation::SingleTenant,
                     None,
-                    Duration::from_secs(3600),
+                    Duration::from_hours(1),
                     now() + Duration::from_secs(1),
                 )
                 .await
@@ -6529,7 +6542,7 @@ pub(in crate::http_auth) mod tests {
                     saml_mappings.snapshot(),
                     TenantExpectation::SingleTenant,
                     None,
-                    Duration::from_secs(3600),
+                    Duration::from_hours(1),
                     2,
                     now(),
                 )
@@ -6551,7 +6564,7 @@ pub(in crate::http_auth) mod tests {
                     TenantExpectation::SingleTenant,
                     ResourceTenantExpectation::SingleTenant,
                     None,
-                    Duration::from_secs(3600),
+                    Duration::from_hours(1),
                     now() + Duration::from_secs(1),
                 )
                 .await
@@ -6613,7 +6626,7 @@ pub(in crate::http_auth) mod tests {
                     saml_mappings.snapshot(),
                     TenantExpectation::SingleTenant,
                     None,
-                    Duration::from_secs(3600),
+                    Duration::from_hours(1),
                     2,
                     now(),
                 )
@@ -6625,8 +6638,8 @@ pub(in crate::http_auth) mod tests {
             };
             let short_refresh_exp = short_custody.expires_at();
             assert!(
-                short_refresh_exp >= now() + Duration::from_secs(60)
-                    && short_refresh_exp < now() + Duration::from_secs(120),
+                short_refresh_exp >= now() + Duration::from_mins(1)
+                    && short_refresh_exp < now() + Duration::from_mins(2),
                 "short refresh custody expiry must reflect 60s expires_in (+ small elapsed wall drift)"
             );
             let EnterpriseResponseOutcome::Success {
@@ -6642,7 +6655,7 @@ pub(in crate::http_auth) mod tests {
                     TenantExpectation::SingleTenant,
                     ResourceTenantExpectation::SingleTenant,
                     None,
-                    Duration::from_secs(3600),
+                    Duration::from_hours(1),
                     now() + Duration::from_secs(1),
                 )
                 .await
@@ -6658,7 +6671,6 @@ pub(in crate::http_auth) mod tests {
             );
 
             idp_provider.revoke();
-            ras_provider.revoke();
         });
     }
 
@@ -7572,6 +7584,468 @@ pub(in crate::http_auth) mod tests {
                 pol_poster.take_recorded().len(),
                 1,
                 "revoked HTTP policy must abort before dispatching Stage 1b POST"
+            );
+
+            idp_provider.revoke();
+            ras_provider.revoke();
+        });
+    }
+
+    #[test]
+    fn authorize_http_saml_refresh_with_provider_aborts_mid_flight_on_external_family_revocation_and_narrows_scopes()
+    {
+        use std::collections::VecDeque;
+        use std::future::poll_fn;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::task::Poll;
+
+        use fastmcp_transport::{
+            GuardedHttpFetchError, GuardedHttpFetchResponse, GuardedHttpsUrl,
+        };
+
+        use super::super::credentials::EnterpriseCredentialRole;
+        use super::super::credentials::tests::CredentialStoreFixture;
+        use super::super::http::EnterpriseHttpPolicy;
+        use super::super::identity::EnterpriseSamlSubjectMappingTable;
+        use super::super::policy::{EnterpriseClientAuthentication, RequestedEnterpriseScopeSet};
+        use super::super::response::tests::{
+            ExchangePoster, RecordedPost, ScriptedExchangePoster, driver_with_custom_poster,
+            driver_with_poster, ok_exchange_response, profile_for_http_resource,
+            protected_exchange_provider, run_exchange_async,
+        };
+        use super::super::response::{
+            EnterpriseAuthorizationStage, EnterpriseHttpSamlRefreshAuthorization,
+        };
+
+        struct ParkingExchangePoster {
+            responses: Mutex<
+                VecDeque<Option<Result<GuardedHttpFetchResponse, GuardedHttpFetchError>>>,
+            >,
+            recorded: Mutex<Vec<RecordedPost>>,
+            parked_calls: Arc<AtomicUsize>,
+        }
+
+        impl ParkingExchangePoster {
+            fn new(
+                responses: Vec<Option<Result<GuardedHttpFetchResponse, GuardedHttpFetchError>>>,
+                parked_calls: Arc<AtomicUsize>,
+            ) -> Arc<Self> {
+                Arc::new(Self {
+                    responses: Mutex::new(responses.into()),
+                    recorded: Mutex::new(Vec::new()),
+                    parked_calls,
+                })
+            }
+
+            fn take_recorded(&self) -> Vec<RecordedPost> {
+                std::mem::take(&mut *self.recorded.lock().unwrap())
+            }
+        }
+
+        impl ExchangePoster for ParkingExchangePoster {
+            fn post<'a>(
+                &'a self,
+                _cx: &'a asupersync::Cx,
+                url: &'a GuardedHttpsUrl,
+                request: &'a GuardedHttpRequest,
+                _lifetime: Arc<dyn Send + Sync>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<GuardedHttpFetchResponse, GuardedHttpFetchError>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                self.recorded.lock().unwrap().push(RecordedPost {
+                    host: url.host().to_owned(),
+                    content_type: request.content_type().to_owned(),
+                    has_authorization: request.has_authorization(),
+                    body: String::from_utf8(request.body().to_vec()).expect("utf-8 form body"),
+                });
+                let next = self
+                    .responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted parking exchange response");
+                let parked_calls = Arc::clone(&self.parked_calls);
+                Box::pin(async move {
+                    if let Some(result) = next {
+                        result
+                    } else {
+                        parked_calls.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending().await
+                    }
+                })
+            }
+        }
+
+        run_exchange_async(async {
+            let cx = asupersync::Cx::current().unwrap();
+            let resource =
+                CanonicalHttpUrl::parse("https://mcp.example/saml-s06-midflight").unwrap();
+            let profile = profile_for_http_resource(
+                &["read", "write"],
+                EnterpriseClientAuthentication::ClientSecretBasic,
+                EnterpriseClientAuthentication::ClientSecretPost,
+                resource.as_str(),
+                34,
+            );
+            let policy = saml_policy(&saml_metadata_xml());
+            let saml_mappings = EnterpriseSamlSubjectMappingTable::from_trusted_configuration(
+                &profile,
+                &policy,
+                saml_subject_configuration(&profile),
+                vec![saml_subject_row()],
+                now(),
+            )
+            .unwrap();
+            let id_jag_keys = id_jag_keys_for_profile(&profile);
+            let metadata_deadline = Instant::now() + Duration::from_mins(1);
+            let http_policy = EnterpriseHttpPolicy::new(
+                profile.clone(),
+                saml_mappings.snapshot().clone(),
+                metadata_deadline,
+                metadata_deadline,
+            )
+            .unwrap();
+            let cred_fixture = CredentialStoreFixture::new(&cx).await;
+            let (idp_provider, _) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &profile,
+                saml_mappings.snapshot(),
+                EnterpriseCredentialRole::Idp,
+                "saml-s06-midflight-idp-secret",
+            )
+            .await;
+            let (ras_provider, _) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &profile,
+                saml_mappings.snapshot(),
+                EnterpriseCredentialRole::ResourceAuthorizationServer,
+                "saml-s06-midflight-ras-secret",
+            )
+            .await;
+            let replay_fixture = super::super::replay::tests::ExchangeReplayFixture::new(&cx);
+
+            let refresh_body = serde_json::to_vec(&json!({
+                "access_token": "saml-midflight-refresh-gen1",
+                "issued_token_type": REFRESH_TOKEN_TYPE,
+                "token_type": "N_A",
+                "expires_in": 600,
+                "scope": "read write"
+            }))
+            .unwrap();
+            let read_only_jag = sign_rs256_jwt(
+                ID_JAG_PRIVATE_KEY_PKCS8,
+                &json!({"alg":"RS256","typ":"oauth-id-jag+jwt","kid":"id-jag-key-1"}),
+                &json!({
+                    "iss":IDP_ISSUER,"sub":"alice-resource-sub","aud":"https://as.example",
+                    "client_id":"native-resource","jti":"midflight-read-only-jag",
+                    "iat":NOW_SECS-10,"exp":NOW_SECS+180,"resource":resource.as_str(),
+                    "scope":"read"
+                }),
+            );
+            let jag_rot_bytes = serde_json::to_vec(&json!({
+                "access_token": read_only_jag,
+                "issued_token_type": ID_JAG_TOKEN_TYPE,
+                "token_type": "N_A",
+                "expires_in": 180,
+                "scope": "read",
+                "refresh_token": "saml-midflight-refresh-gen2"
+            }))
+            .unwrap();
+
+            // 1. Mid-flight reactive revocation during Stage 2 POST (after Stage 1b already
+            //    produced a rotated refresh token) immediately aborts without waiting for the
+            //    30s deadline and never releases the rotated refresh token.
+            let parked_stage2 = Arc::new(AtomicUsize::new(0));
+            let s2_poster = ParkingExchangePoster::new(
+                vec![
+                    Some(Ok(ok_exchange_response(
+                        "idp.example",
+                        "test-root-rev-1",
+                        refresh_body.clone(),
+                    ))),
+                    Some(Ok(ok_exchange_response(
+                        "idp.example",
+                        "test-root-rev-1",
+                        jag_rot_bytes.clone(),
+                    ))),
+                    None,
+                ],
+                Arc::clone(&parked_stage2),
+            );
+            let (s2_driver, _) =
+                driver_with_custom_poster(profile.clone(), Arc::clone(&s2_poster) as Arc<dyn ExchangePoster>);
+            let res_s2 = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_midflight_s2",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: custody_s2, ..
+            } = s2_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    res_s2,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_hours(1),
+                    2,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected refresh custody for mid-flight Stage 2 revocation");
+            };
+            let family_s2 = custody_s2.revocation_handle();
+            let read_only_override =
+                RequestedEnterpriseScopeSet::new(vec!["read".to_owned()]).unwrap();
+            let start_s2 = Instant::now();
+            let mut fut_s2 = Box::pin(s2_driver.authorize_http_saml_refresh_with_provider(
+                &cx,
+                custody_s2,
+                EnterpriseHttpSamlRefreshAuthorization {
+                    idp_credentials: &idp_provider,
+                    resource_as_credentials: &ras_provider,
+                    id_jag_keys: &id_jag_keys,
+                    subject_mappings: &saml_mappings,
+                    http_policy: &http_policy,
+                    idp_tenant: TenantExpectation::SingleTenant,
+                    resource_tenant: ResourceTenantExpectation::SingleTenant,
+                    requested_scopes_override: Some(&read_only_override),
+                    max_rotated_refresh_lifetime: Duration::from_hours(1),
+                    deadline: cx.now().saturating_add_nanos(30_000_000_000),
+                },
+                now() + Duration::from_secs(1),
+            ));
+            let mut revoked_s2 = false;
+            let err_s2 = poll_fn(|task| {
+                let polled = fut_s2.as_mut().poll(task);
+                if polled.is_ready() {
+                    return polled;
+                }
+                if !revoked_s2 && parked_stage2.load(Ordering::SeqCst) == 1 {
+                    revoked_s2 = true;
+                    family_s2.revoke();
+                }
+                Poll::Pending
+            })
+            .await
+            .err()
+            .expect("mid-flight Stage 2 external revocation must abort fail-closed");
+            assert_eq!(err_s2, EnterpriseExchangeError::ReservationRejected);
+            assert!(
+                start_s2.elapsed() < Duration::from_secs(5),
+                "mid-flight revocation must wake immediately instead of waiting for 30s deadline"
+            );
+            assert!(family_s2.is_revoked());
+            assert_eq!(s2_poster.take_recorded().len(), 3);
+
+            // 2. Mid-flight reactive revocation during standalone Stage 1b POST immediately
+            //    wakes and fails closed with ReservationRejected.
+            let parked_stage1b = Arc::new(AtomicUsize::new(0));
+            let s1b_poster = ParkingExchangePoster::new(
+                vec![
+                    Some(Ok(ok_exchange_response(
+                        "idp.example",
+                        "test-root-rev-1",
+                        refresh_body.clone(),
+                    ))),
+                    None,
+                ],
+                Arc::clone(&parked_stage1b),
+            );
+            let (s1b_driver, _) = driver_with_custom_poster(
+                profile.clone(),
+                Arc::clone(&s1b_poster) as Arc<dyn ExchangePoster>,
+            );
+            let res_s1b = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_midflight_s1b",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: custody_s1b, ..
+            } = s1b_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    res_s1b,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_hours(1),
+                    2,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected refresh custody for mid-flight Stage 1b revocation");
+            };
+            let family_s1b = custody_s1b.revocation_handle();
+            let start_s1b = Instant::now();
+            let mut fut_s1b = Box::pin(
+                s1b_driver.exchange_saml_refresh_token_for_id_jag_with_provider(
+                    &cx,
+                    custody_s1b,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    Some(&read_only_override),
+                    Duration::from_hours(1),
+                    now() + Duration::from_secs(1),
+                ),
+            );
+            let mut revoked_s1b = false;
+            let err_s1b = poll_fn(|task| {
+                let polled = fut_s1b.as_mut().poll(task);
+                if polled.is_ready() {
+                    return polled;
+                }
+                if !revoked_s1b && parked_stage1b.load(Ordering::SeqCst) == 1 {
+                    revoked_s1b = true;
+                    family_s1b.revoke();
+                }
+                Poll::Pending
+            })
+            .await
+            .err()
+            .expect("mid-flight Stage 1b external revocation must abort fail-closed");
+            assert_eq!(err_s1b, EnterpriseExchangeError::ReservationRejected);
+            assert!(
+                start_s1b.elapsed() < Duration::from_secs(5),
+                "standalone Stage 1b revocation must wake immediately"
+            );
+            assert!(family_s1b.is_revoked());
+            assert_eq!(s1b_poster.take_recorded().len(), 2);
+
+            // 3. Composed scope narrowing (`["read", "write"]` -> `Some(["read"])`) binds a
+            //    narrowed bearer credential while preserving the rotated refresh family's
+            //    originally granted scopes (`["read", "write"]`).
+            let mut narrow_access = saml_access_body();
+            narrow_access["resource"] = json!(resource.as_str());
+            narrow_access["scope"] = json!("read");
+            narrow_access["access_token"] = json!("saml-narrowed-composed-bearer");
+            let narrow_poster = ScriptedExchangePoster::new(vec![
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    refresh_body,
+                )),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    jag_rot_bytes,
+                )),
+                Ok(ok_exchange_response(
+                    "as.example",
+                    "test-root-rev-1",
+                    serde_json::to_vec(&narrow_access).unwrap(),
+                )),
+            ]);
+            let (narrow_driver, _) =
+                driver_with_poster(profile.clone(), Arc::clone(&narrow_poster));
+            let res_narrow = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_composed_narrow",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: narrow_custody,
+                ..
+            } = narrow_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    res_narrow,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_hours(1),
+                    2,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected wide refresh custody for scope-narrowing test");
+            };
+            assert_eq!(
+                narrow_custody.granted_scopes(),
+                &["read".to_owned(), "write".to_owned()]
+            );
+            let narrow_outcome = narrow_driver
+                .authorize_http_saml_refresh_with_provider(
+                    &cx,
+                    narrow_custody,
+                    EnterpriseHttpSamlRefreshAuthorization {
+                        idp_credentials: &idp_provider,
+                        resource_as_credentials: &ras_provider,
+                        id_jag_keys: &id_jag_keys,
+                        subject_mappings: &saml_mappings,
+                        http_policy: &http_policy,
+                        idp_tenant: TenantExpectation::SingleTenant,
+                        resource_tenant: ResourceTenantExpectation::SingleTenant,
+                        requested_scopes_override: Some(&read_only_override),
+                        max_rotated_refresh_lifetime: Duration::from_hours(1),
+                        deadline: cx.now().saturating_add_nanos(30_000_000_000),
+                    },
+                    now() + Duration::from_secs(1),
+                )
+                .await
+                .expect("narrowed composed refresh-to-HTTP cycle must succeed");
+            assert_eq!(
+                narrow_outcome.stage,
+                EnterpriseAuthorizationStage::AccessToken
+            );
+            let EnterpriseResponseOutcome::Success { value: bearer, .. } = narrow_outcome.outcome
+            else {
+                panic!("expected narrowed BoundBearerCredential");
+            };
+            assert_eq!(bearer.resource().as_str(), resource.as_str());
+            let rotated = narrow_outcome
+                .rotated_refresh_token
+                .expect("expected rotated refresh custody");
+            assert_eq!(rotated.generation(), 2);
+            assert_eq!(
+                rotated.granted_scopes(),
+                &["read".to_owned(), "write".to_owned()],
+                "rotated refresh family must retain Stage-1a granted scopes after a downscoped Stage-1b call"
+            );
+            let recorded = narrow_poster.take_recorded();
+            assert_eq!(recorded.len(), 3);
+            assert!(
+                recorded[1].body.contains("scope=read")
+                    && !recorded[1].body.contains("write"),
+                "Stage 1b POST must send narrowed scope=read only: {}",
+                recorded[1].body
             );
 
             idp_provider.revoke();
