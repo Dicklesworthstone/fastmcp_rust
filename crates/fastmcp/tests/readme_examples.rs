@@ -4,6 +4,8 @@
 //! `tests/readme/*.rs` hold the README blocks verbatim (the three servers
 //! below a lint header). They are built as this package's `readme_*` binaries.
 
+#![recursion_limit = "256"]
+
 const README: &str = include_str!("../../../README.md");
 
 /// Everything after this line in a README server source is the README block.
