@@ -2047,7 +2047,7 @@ impl OidcProvider {
         let authorization = self.validated_oidc_access_token(access_token)?;
         self.sign_authorized_id_token(cx, &authorization, nonce, None, deadline, || {
             let revalidated = self.validated_oidc_access_token(access_token)?;
-            if !same_id_token_authorization(&authorization, &revalidated) {
+            if !same_oidc_authorization(&authorization, &revalidated) {
                 return Err(OidcError::SigningError(
                     "OIDC access-token authorization changed during external signing".to_string(),
                 ));
@@ -2433,7 +2433,16 @@ impl OidcProvider {
             .as_ref()
             .ok_or_else(|| OidcError::ClaimsNotFound("no subject in access token".to_string()))?;
 
-        self.get_user_claims(subject, &validated.scopes)
+        let claims = self.get_user_claims(subject, &validated.scopes)?;
+        // The external claims provider can block or reenter the OAuth server.
+        // Never expose its result after expiry, revocation or client removal.
+        let revalidated = self.validated_oidc_access_token(access_token)?;
+        if !same_oidc_authorization(&validated, &revalidated) {
+            return Err(OidcError::OAuth(OAuthError::InvalidGrant(
+                "invalid, revoked, or expired OAuth access token".to_string(),
+            )));
+        }
+        Ok(claims)
     }
 
     fn validated_oidc_access_token(&self, access_token: &str) -> Result<OAuthToken, OidcError> {
@@ -2540,8 +2549,7 @@ fn validate_advertised_jwks_uri(
     Ok((canonical_endpoint, endpoint_origin))
 }
 
-#[cfg(feature = "builtin-auth-server")]
-fn same_id_token_authorization(left: &OAuthToken, right: &OAuthToken) -> bool {
+fn same_oidc_authorization(left: &OAuthToken, right: &OAuthToken) -> bool {
     left.client_id == right.client_id
         && left.scopes == right.scopes
         && left.resource == right.resource
@@ -3104,6 +3112,157 @@ mod non_signing_tests {
         assert!(matches!(error, OidcError::ClaimsSubjectMismatch));
         assert!(!error.to_string().contains("authenticated-subject"));
         assert!(!error.to_string().contains("different-subject"));
+    }
+
+    fn userinfo_test_token() -> (Arc<OAuthServer>, crate::oauth::TokenResponse) {
+        use crate::oauth::{
+            AuthorizationRequest, CodeChallengeMethod, OAuthClient, TokenEndpointAuthMethod,
+            TokenRequest,
+        };
+
+        let oauth = Arc::new(OAuthServer::with_defaults());
+        oauth
+            .register_client(
+                OAuthClient::builder("userinfo-client")
+                    .redirect_uri("http://127.0.0.1/userinfo-callback")
+                    .scopes(["openid", "email"])
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+        let (code, _) = oauth
+            .authorize(&AuthorizationRequest {
+                response_type: "code".to_string(),
+                client_id: "userinfo-client".to_string(),
+                redirect_uri: "http://127.0.0.1/userinfo-callback".to_string(),
+                scopes: vec!["openid".to_string(), "email".to_string()],
+                resource: None,
+                state: Some("userinfo-state".to_string()),
+                code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".to_string(),
+                code_challenge_method: CodeChallengeMethod::S256,
+            })
+            .unwrap();
+        let token = oauth
+            .token(&TokenRequest {
+                grant_type: "authorization_code".to_string(),
+                code: Some(code),
+                redirect_uri: Some("http://127.0.0.1/userinfo-callback".to_string()),
+                client_id: "userinfo-client".to_string(),
+                client_secret: None,
+                client_authentication_method: TokenEndpointAuthMethod::None,
+                code_verifier: Some("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_string()),
+                refresh_token: None,
+                scopes: None,
+                resource: None,
+            })
+            .unwrap();
+        (oauth, token)
+    }
+
+    #[test]
+    fn userinfo_rechecks_authority_after_the_external_claims_callback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::oauth::TokenEndpointAuthMethod;
+
+        #[derive(Clone, Copy)]
+        enum CallbackAction {
+            Keep,
+            RevokeAccess,
+            RevokeRefresh,
+            Unregister,
+        }
+
+        for action in [
+            CallbackAction::Keep,
+            CallbackAction::RevokeAccess,
+            CallbackAction::RevokeRefresh,
+            CallbackAction::Unregister,
+        ] {
+            let (oauth, issued) = userinfo_test_token();
+            let provider = OidcProvider::with_defaults(Arc::clone(&oauth)).unwrap();
+            let callback_oauth = Arc::clone(&oauth);
+            let access_token = issued.access_token.clone();
+            let refresh_token = issued.refresh_token.unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let callback_calls = Arc::clone(&calls);
+            provider.set_claims_fn(move |subject| {
+                callback_calls.fetch_add(1, Ordering::SeqCst);
+                match action {
+                    CallbackAction::Keep => {}
+                    CallbackAction::RevokeAccess => callback_oauth
+                        .revoke(
+                            &access_token,
+                            "userinfo-client",
+                            None,
+                            TokenEndpointAuthMethod::None,
+                        )
+                        .unwrap(),
+                    CallbackAction::RevokeRefresh => callback_oauth
+                        .revoke(
+                            &refresh_token,
+                            "userinfo-client",
+                            None,
+                            TokenEndpointAuthMethod::None,
+                        )
+                        .unwrap(),
+                    CallbackAction::Unregister => {
+                        callback_oauth.unregister_client("userinfo-client").unwrap();
+                    }
+                }
+                Some(
+                    UserClaims::new(subject)
+                        .with_name("Unrequested profile name")
+                        .with_email("userinfo-private@example.test"),
+                )
+            });
+
+            let result = provider.userinfo(&issued.access_token);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            if matches!(action, CallbackAction::Keep) {
+                let claims = result.expect("unchanged authorization may expose scoped claims");
+                assert_eq!(
+                    claims.email.as_deref(),
+                    Some("userinfo-private@example.test")
+                );
+                assert!(claims.name.is_none());
+            } else {
+                let error = result.expect_err("callback-retired authority must expose no claims");
+                assert!(matches!(
+                    error,
+                    OidcError::OAuth(OAuthError::InvalidGrant(_))
+                ));
+                assert!(!error.to_string().contains("userinfo-private@example.test"));
+            }
+        }
+    }
+
+    #[test]
+    fn userinfo_rejects_already_revoked_authority_before_claims_dispatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (oauth, issued) = userinfo_test_token();
+        let provider = OidcProvider::with_defaults(Arc::clone(&oauth)).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = Arc::clone(&calls);
+        provider.set_claims_fn(move |subject| {
+            callback_calls.fetch_add(1, Ordering::SeqCst);
+            Some(UserClaims::new(subject))
+        });
+        oauth
+            .revoke(
+                &issued.access_token,
+                "userinfo-client",
+                None,
+                crate::oauth::TokenEndpointAuthMethod::None,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            provider.userinfo(&issued.access_token),
+            Err(OidcError::OAuth(OAuthError::InvalidGrant(_)))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
