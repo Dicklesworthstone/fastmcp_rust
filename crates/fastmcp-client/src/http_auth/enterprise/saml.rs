@@ -1669,7 +1669,7 @@ impl PendingSamlRefreshIdJagExchange {
                 })
             }
             EnterpriseResponseOutcome::Denied { denial, cache } => {
-                if denial.code == super::response::EnterpriseOAuthErrorCode::InvalidGrant {
+                if denial.code() == super::response::EnterpriseOAuthErrorCode::InvalidGrant {
                     // RFC 6749 §5.2: an `invalid_grant` denial on a refresh-token
                     // exchange means the IdP revoked, expired, or flagged the grant;
                     // propagate revocation to every family handle observer.
@@ -6490,8 +6490,8 @@ pub(in crate::http_auth) mod tests {
                 panic!("expected Denied outcome for HTTP 400 invalid_grant");
             };
             assert_eq!(
-                denial.code,
-                super::response::EnterpriseOAuthErrorCode::InvalidGrant
+                denial.code(),
+                super::super::response::EnterpriseOAuthErrorCode::InvalidGrant
             );
             assert!(
                 ig_family.is_revoked(),
