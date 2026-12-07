@@ -880,6 +880,29 @@ pub struct EnterpriseHttpAuthorization<'a> {
     pub deadline: Time,
 }
 
+/// Independently admitted authorities for one protected SAML-to-HTTP flow.
+///
+/// Mirrors [`EnterpriseHttpAuthorization`] for the durably reserved SAML 2.0
+/// branch: both confidential-client credential providers must match their own
+/// issuer/client role and the HTTP policy's current reviewed SAML identity
+/// snapshot, `id_jag_keys` must match the profile's IdP issuer/generation, and
+/// `deadline` is a finite absolute caller-runtime deadline shared without reset
+/// across replay reservation and both token exchanges.
+///
+/// Browser SSO / ACS acquisition remains the embedding's responsibility.
+pub struct EnterpriseHttpSamlAuthorization<'a> {
+    pub idp_credentials: &'a EnterpriseClientCredentialProvider,
+    pub resource_as_credentials: &'a EnterpriseClientCredentialProvider,
+    pub replay: &'a IdentityAssertionReplay,
+    pub id_jag_keys: &'a IdJagVerificationKeys,
+    pub subject_mappings: &'a EnterpriseSamlSubjectMappingTable,
+    pub http_policy: &'a EnterpriseHttpPolicy,
+    pub idp_tenant: TenantExpectation<'a>,
+    pub resource_tenant: ResourceTenantExpectation<'a>,
+    pub requested_scopes_override: Option<&'a RequestedEnterpriseScopeSet>,
+    pub deadline: Time,
+}
+
 /// A usable policy-owned credential or the exact terminal interaction result.
 ///
 /// Successful credentials require the enterprise extension declaration on each
@@ -1624,6 +1647,210 @@ impl EnterpriseExchangeDriver {
         ).await
     }
 
+    /// Completes durable SAML replay reservation, Stage 1 RFC 8693 ID-JAG
+    /// exchange, Stage 2 RFC 7523 Resource-AS redemption, and
+    /// [`EnterpriseHttpPolicy`] binding under one original deadline using
+    /// protected [`EnterpriseClientCredentialProvider`] custody (`bd-043ft`).
+    ///
+    /// Policy, reviewed SAML identity snapshot, assertion/metadata freshness,
+    /// tenancy, both role-bound credential providers, and ID-JAG key generation
+    /// are admitted BEFORE any credential read, replay write, or HTTP dispatch.
+    /// Revocation or rotation of either credential provider or the HTTP policy
+    /// fails closed with zero token release. One single-flight permit covers
+    /// the whole flow; consumed replay tombstones are never rolled back.
+    ///
+    /// Browser SSO / ACS acquisition remains the embedding's responsibility.
+    pub async fn authorize_http_saml_with_provider(
+        &self,
+        cx: &Cx,
+        grant: super::saml::VerifiedSamlAssertionGrant,
+        flow: super::replay::IdentityAssertionFlowEvidence,
+        authorization: EnterpriseHttpSamlAuthorization<'_>,
+        received_at: SystemTime,
+    ) -> Result<EnterpriseHttpAuthorizationOutcome, EnterpriseExchangeError> {
+        let admitted = crate::http_auth::caller::with_caller(cx, admit_exchange_caller)?;
+        let clock = ExchangeClock::new(received_at, admitted.now());
+        let profile = &self.inner.profile;
+        let snapshot = authorization.http_policy.identity_snapshot();
+        if authorization.deadline == Time::MAX {
+            return Err(EnterpriseExchangeError::InvalidConfiguration);
+        }
+        authorization
+            .http_policy
+            .admit(profile, authorization.subject_mappings.snapshot())
+            .map_err(EnterpriseExchangeError::AuthorizationPolicyRejected)?;
+        if grant.profile() != profile
+            || grant.response_policy() != self.inner.response_policy
+            || authorization.id_jag_keys.issuer() != profile.idp_issuer()
+            || authorization.id_jag_keys.generation() != profile.id_jag_key_generation()
+            || !matches_tenant(grant.identity().tenant(), authorization.idp_tenant)
+        {
+            return Err(EnterpriseExchangeError::ResponseRejected(
+                EnterpriseResponseError::PolicyBindingMismatch,
+            ));
+        }
+        if let Some(override_scopes) = authorization.requested_scopes_override {
+            let allowed = profile.requested_scopes().as_slice();
+            if (!allowed.is_empty() && override_scopes.as_slice().is_empty())
+                || !override_scopes
+                    .as_slice()
+                    .iter()
+                    .all(|scope| allowed.contains(scope))
+            {
+                return Err(EnterpriseExchangeError::InvalidPolicy);
+            }
+        }
+        let idp = authorization
+            .idp_credentials
+            .select(profile, snapshot, EnterpriseCredentialRole::Idp)
+            .map_err(EnterpriseExchangeError::CredentialRejected)?;
+        let resource_as = authorization
+            .resource_as_credentials
+            .select(
+                profile,
+                snapshot,
+                EnterpriseCredentialRole::ResourceAuthorizationServer,
+            )
+            .map_err(EnterpriseExchangeError::CredentialRejected)?;
+        let idp_provenance = idp.provenance();
+        let resource_as_provenance = resource_as.provenance();
+        let remaining = authorization
+            .deadline
+            .as_nanos()
+            .checked_sub(clock.runtime.as_nanos())
+            .filter(|remaining| *remaining != 0)
+            .ok_or(EnterpriseExchangeError::TimedOut)?;
+        let timeout = Duration::from_nanos(remaining);
+        let mut input_deadline = clock
+            .monotonic
+            .checked_add(timeout)
+            .ok_or(EnterpriseExchangeError::InvalidPolicy)?
+            .min(authorization.http_policy.metadata_valid_until())
+            .min(authorization.subject_mappings.review_deadline())
+            .min(clock.deadline(grant.effective_expires_at())?);
+        if let Some(md_exp) = grant.metadata_valid_until() {
+            input_deadline = input_deadline.min(clock.deadline(md_exp)?);
+        }
+        let deadline = ExchangeDeadline::new(&admitted, &clock, input_deadline, timeout)?
+            .cap_until(&admitted, idp.valid_until())?
+            .cap_until(&admitted, resource_as.valid_until())?;
+        let permit = Arc::new(ExchangePermit::acquire(Arc::clone(&self.inner.busy))?);
+        let check_authority = || {
+            deadline.check(&admitted)?;
+            authorization
+                .http_policy
+                .admit(profile, authorization.subject_mappings.snapshot())
+                .map_err(EnterpriseExchangeError::AuthorizationPolicyRejected)?;
+            idp.check()
+                .map_err(EnterpriseExchangeError::CredentialRejected)?;
+            resource_as
+                .check()
+                .map_err(EnterpriseExchangeError::CredentialRejected)
+        };
+        let revoked = async {
+            let mut policy = std::pin::pin!(authorization.http_policy.cancellation().cancelled());
+            let mut idp = std::pin::pin!(idp.revoked());
+            let mut resource_as = std::pin::pin!(resource_as.revoked());
+            poll_fn(|task| {
+                if policy.as_mut().poll(task).is_ready()
+                    || idp.as_mut().poll(task).is_ready()
+                    || resource_as.as_mut().poll(task).is_ready()
+                {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        };
+        deadline
+            .run_with_credential(
+                &admitted,
+                async {
+                    let reserved = authorization
+                        .replay
+                        .reserve_saml(
+                            &admitted,
+                            profile,
+                            grant,
+                            flow,
+                            clock.wall_now()?,
+                            deadline.runtime,
+                        )
+                        .await
+                        .map_err(EnterpriseExchangeError::ReplayRejected)?;
+                    check_authority()?;
+                    let (outcome, _) = self
+                        .exchange_reserved_saml_grant_using(
+                            &admitted,
+                            reserved,
+                            ExchangeCredentials::ProtectedFlow {
+                                provider: authorization.idp_credentials,
+                                expected_snapshot: snapshot,
+                                original: &idp_provenance,
+                                permit: &permit,
+                                deadline,
+                                authority: &check_authority,
+                            },
+                            authorization.id_jag_keys,
+                            authorization.idp_tenant,
+                            authorization.resource_tenant,
+                            authorization.requested_scopes_override,
+                            clock.wall_now()?,
+                        )
+                        .await?;
+                    check_authority()?;
+                    let exchanged = match authorization_stage_value(
+                        EnterpriseAuthorizationStage::IdJag,
+                        outcome,
+                    ) {
+                        Ok((exchanged, _)) => exchanged,
+                        Err(terminal) => return Ok(terminal),
+                    };
+                    let (outcome, _) = self
+                        .exchange_reserved_saml_id_jag_using(
+                            &admitted,
+                            exchanged,
+                            authorization.subject_mappings,
+                            snapshot,
+                            ExchangeCredentials::ProtectedFlow {
+                                provider: authorization.resource_as_credentials,
+                                expected_snapshot: snapshot,
+                                original: &resource_as_provenance,
+                                permit: &permit,
+                                deadline,
+                                authority: &check_authority,
+                            },
+                            clock.wall_now()?,
+                        )
+                        .await?;
+                    check_authority()?;
+                    let (access, cache) = match authorization_stage_value(
+                        EnterpriseAuthorizationStage::AccessToken,
+                        outcome,
+                    ) {
+                        Ok(success) => success,
+                        Err(terminal) => return Ok(terminal),
+                    };
+                    let value = access
+                        .into_http_credential(
+                            authorization.http_policy,
+                            Instant::now(),
+                            clock.wall_now()?,
+                        )
+                        .map_err(EnterpriseExchangeError::AuthorizationPolicyRejected)?;
+                    check_authority()?;
+                    Ok(EnterpriseHttpAuthorizationOutcome {
+                        stage: EnterpriseAuthorizationStage::AccessToken,
+                        outcome: EnterpriseResponseOutcome::Success { value, cache },
+                    })
+                },
+                revoked,
+                &check_authority,
+            )
+            .await
+    }
+
     /// Redeems one locally admitted OIDC authorization code at its exact IdP
     /// endpoint without exposing the code, verifier, nonce or temporary token.
     ///
@@ -2098,16 +2325,93 @@ impl EnterpriseExchangeDriver {
         ),
         EnterpriseExchangeError,
     > {
+        self.exchange_reserved_saml_grant_using(
+            cx,
+            reserved,
+            ExchangeCredentials::Local(idp_client_secret),
+            id_jag_keys,
+            idp_tenant,
+            resource_tenant,
+            requested_scopes_override,
+            received_at,
+        )
+        .await
+    }
+
+    /// Stage one for the durably reserved SAML branch using a protected IdP
+    /// [`EnterpriseClientCredentialProvider`] bound to `expected_snapshot`
+    /// (`bd-043ft`).
+    ///
+    /// Every poll retains the original reservation's process/restore guard and
+    /// live credential custody; revocation invalidates the pending exchange
+    /// before response admission. Browser SSO / ACS acquisition remains a
+    /// separate capability.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exchange_reserved_saml_grant_for_id_jag_with_provider(
+        &self,
+        cx: &Cx,
+        reserved: ReservedSamlAssertionGrant,
+        provider: &EnterpriseClientCredentialProvider,
+        expected_snapshot: &EnterpriseIdentitySnapshotKey,
+        id_jag_keys: &IdJagVerificationKeys,
+        idp_tenant: TenantExpectation<'_>,
+        resource_tenant: ResourceTenantExpectation<'_>,
+        requested_scopes_override: Option<&RequestedEnterpriseScopeSet>,
+        received_at: SystemTime,
+    ) -> Result<
+        (
+            EnterpriseResponseOutcome<ReservedSamlExchangedIdJag>,
+            EnterpriseExchangeObservation,
+        ),
+        EnterpriseExchangeError,
+    > {
+        self.exchange_reserved_saml_grant_using(
+            cx,
+            reserved,
+            ExchangeCredentials::Protected {
+                provider,
+                expected_snapshot,
+            },
+            id_jag_keys,
+            idp_tenant,
+            resource_tenant,
+            requested_scopes_override,
+            received_at,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_reserved_saml_grant_using(
+        &self,
+        cx: &Cx,
+        reserved: ReservedSamlAssertionGrant,
+        credentials: ExchangeCredentials<'_>,
+        id_jag_keys: &IdJagVerificationKeys,
+        idp_tenant: TenantExpectation<'_>,
+        resource_tenant: ResourceTenantExpectation<'_>,
+        requested_scopes_override: Option<&RequestedEnterpriseScopeSet>,
+        received_at: SystemTime,
+    ) -> Result<
+        (
+            EnterpriseResponseOutcome<ReservedSamlExchangedIdJag>,
+            EnterpriseExchangeObservation,
+        ),
+        EnterpriseExchangeError,
+    > {
         let admitted = crate::http_auth::caller::with_caller(cx, admit_exchange_caller)?;
         let clock = ExchangeClock::new(received_at, admitted.now());
         let (grant, reservation) = reserved
             .into_exchange(&self.inner.profile)
             .map_err(map_reservation_error)?;
+        reservation
+            .admit_credential_snapshot(None)
+            .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
         let (outcome, observation) = self
             .exchange_saml_grant_using(
                 &admitted,
                 grant,
-                ExchangeCredentials::Local(idp_client_secret),
+                credentials,
                 id_jag_keys,
                 idp_tenant,
                 resource_tenant,
@@ -2818,6 +3122,69 @@ impl EnterpriseExchangeDriver {
         ),
         EnterpriseExchangeError,
     > {
+        self.exchange_reserved_saml_id_jag_using(
+            cx,
+            exchanged,
+            mappings,
+            expected_snapshot,
+            ExchangeCredentials::Local(resource_as_client_secret),
+            received_at,
+        )
+        .await
+    }
+
+    /// Stage two for a durably reserved SAML flow using a protected Resource-AS
+    /// [`EnterpriseClientCredentialProvider`] bound to `expected_snapshot`
+    /// (`bd-043ft`).
+    ///
+    /// Reviewed NameID mapping, assertion/metadata freshness, and durable
+    /// reservation authority are checked before credential acquisition or
+    /// network dispatch; credential revocation invalidates the pending stage
+    /// before response admission.
+    pub async fn exchange_reserved_saml_id_jag_for_access_token_with_provider(
+        &self,
+        cx: &Cx,
+        exchanged: ReservedSamlExchangedIdJag,
+        mappings: &EnterpriseSamlSubjectMappingTable,
+        expected_snapshot: &EnterpriseIdentitySnapshotKey,
+        provider: &EnterpriseClientCredentialProvider,
+        received_at: SystemTime,
+    ) -> Result<
+        (
+            EnterpriseResponseOutcome<EnterpriseSamlBoundAccessToken>,
+            EnterpriseExchangeObservation,
+        ),
+        EnterpriseExchangeError,
+    > {
+        self.exchange_reserved_saml_id_jag_using(
+            cx,
+            exchanged,
+            mappings,
+            expected_snapshot,
+            ExchangeCredentials::Protected {
+                provider,
+                expected_snapshot,
+            },
+            received_at,
+        )
+        .await
+    }
+
+    async fn exchange_reserved_saml_id_jag_using(
+        &self,
+        cx: &Cx,
+        exchanged: ReservedSamlExchangedIdJag,
+        mappings: &EnterpriseSamlSubjectMappingTable,
+        expected_snapshot: &EnterpriseIdentitySnapshotKey,
+        credentials: ExchangeCredentials<'_>,
+        received_at: SystemTime,
+    ) -> Result<
+        (
+            EnterpriseResponseOutcome<EnterpriseSamlBoundAccessToken>,
+            EnterpriseExchangeObservation,
+        ),
+        EnterpriseExchangeError,
+    > {
         let admitted = crate::http_auth::caller::with_caller(cx, admit_exchange_caller)?;
         let clock = ExchangeClock::new(received_at, admitted.now());
         let profile = &self.inner.profile;
@@ -2830,6 +3197,14 @@ impl EnterpriseExchangeDriver {
         reservation
             .admit_credential_snapshot(None)
             .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
+        if credentials
+            .snapshot()
+            .is_some_and(|cred_snapshot| cred_snapshot != expected_snapshot)
+        {
+            return Err(EnterpriseExchangeError::ResponseRejected(
+                EnterpriseResponseError::PolicyBindingMismatch,
+            ));
+        }
         if exchanged.id_jag().profile != *profile
             || exchanged.id_jag().policy != self.inner.response_policy
         {
@@ -2874,7 +3249,6 @@ impl EnterpriseExchangeDriver {
             input_deadline,
             self.inner.fetcher.policy().deadline(),
         )?;
-        let credentials = ExchangeCredentials::Local(resource_as_client_secret);
         let permit = credentials.acquire_permit(&self.inner.busy)?;
         let (credential, deadline) = credentials
             .acquire(

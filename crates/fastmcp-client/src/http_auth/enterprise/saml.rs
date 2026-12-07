@@ -87,8 +87,6 @@ use crate::http_auth::BoundBearerCredential;
 
 /// RFC 8693 §3 token type identifier for SAML 2.0 assertions.
 pub const SAML2_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:saml2";
-/// RFC 7522 OAuth 2.0 SAML 2.0 bearer assertion grant type identifier.
-pub const SAML2_BEARER_GRANT: &str = "urn:ietf:params:oauth:grant-type:saml2-bearer";
 /// Maximum entries retained by one in-process `SamlAssertionReplayGuard`.
 pub const MAX_SAML_REPLAY_ENTRIES: usize = 16_384;
 /// Maximum `application/x-www-form-urlencoded` body size for RFC 8693 SAML
@@ -4517,6 +4515,396 @@ pub(in crate::http_auth) mod tests {
                 EnterpriseExchangeError::CredentialRejected(_)
             ));
             assert!(wrong_role_poster.take_recorded().is_empty());
+        });
+    }
+
+    #[test]
+    fn authorize_http_saml_with_provider_completes_reserved_exchange_and_enforces_planted_negatives()
+    {
+        use super::super::credentials::EnterpriseCredentialRole;
+        use super::super::credentials::tests::CredentialStoreFixture;
+        use super::super::http::EnterpriseHttpPolicy;
+        use super::super::identity::EnterpriseSamlSubjectMappingTable;
+        use super::super::policy::EnterpriseClientAuthentication;
+        use super::super::replay::IdentityAssertionFlowEvidence;
+        use super::super::replay::tests::ExchangeReplayFixture;
+        use super::super::response::{
+            EnterpriseAuthorizationStage, EnterpriseHttpSamlAuthorization,
+        };
+        use super::super::response::tests::{
+            ScriptedExchangePoster, driver_with_poster, ok_exchange_response,
+            profile_for_http_resource, protected_exchange_provider, run_exchange_async,
+            subject_mappings,
+        };
+        use std::sync::Arc;
+
+        run_exchange_async(async {
+            let cx = asupersync::Cx::current().unwrap();
+            let resource = CanonicalHttpUrl::parse("https://mcp.example/mcp").unwrap();
+            let profile = profile_for_http_resource(
+                &["read"],
+                EnterpriseClientAuthentication::ClientSecretBasic,
+                EnterpriseClientAuthentication::ClientSecretPost,
+                resource.as_str(),
+                30,
+            );
+            let policy = saml_policy(&saml_metadata_xml());
+            let saml_mappings = EnterpriseSamlSubjectMappingTable::from_trusted_configuration(
+                &profile,
+                &policy,
+                saml_subject_configuration(&profile),
+                vec![saml_subject_row()],
+                now(),
+            )
+            .unwrap();
+            let id_jag_keys = id_jag_keys_for_profile(&profile);
+            let metadata_deadline = Instant::now() + Duration::from_secs(60);
+            let http_policy = EnterpriseHttpPolicy::new(
+                profile.clone(),
+                saml_mappings.snapshot().clone(),
+                metadata_deadline,
+                metadata_deadline,
+            )
+            .unwrap();
+            let cred_fixture = CredentialStoreFixture::new(&cx).await;
+            let (idp_provider, _idp_rev) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &profile,
+                saml_mappings.snapshot(),
+                EnterpriseCredentialRole::Idp,
+                "reserved-saml-idp-provider-secret",
+            )
+            .await;
+            let (ras_provider, ras_rev) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &profile,
+                saml_mappings.snapshot(),
+                EnterpriseCredentialRole::ResourceAuthorizationServer,
+                "reserved-saml-ras-provider-secret",
+            )
+            .await;
+            let replay_fixture = ExchangeReplayFixture::new(&cx);
+            let mut access_body = saml_access_body();
+            access_body["resource"] = json!(resource.as_str());
+            let id_jag_bytes = saml_id_jag_body_for_resource(resource.as_str());
+            let access_bytes = serde_json::to_vec(&access_body).unwrap();
+
+            // 1. Positive: composed `authorize_http_saml_with_provider` reserves
+            //    the SAML assertion durably, performs both protected exchanges,
+            //    and emits a policy-bound `BoundBearerCredential`.
+            let poster = ScriptedExchangePoster::new(vec![
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    id_jag_bytes.clone(),
+                )),
+                Ok(ok_exchange_response(
+                    "as.example",
+                    "test-root-rev-1",
+                    access_bytes.clone(),
+                )),
+            ]);
+            let (driver, _) = driver_with_poster(profile.clone(), Arc::clone(&poster));
+            let xml_ok = sign_saml_assertion_xml("_saml_auth_http_ok_1", "alice-corp");
+            let grant_ok = policy
+                .admit_assertion_grant(
+                    &profile,
+                    &xml_ok,
+                    Some("_authn_req_1"),
+                    &SamlAssertionReplayGuard::new(64).unwrap(),
+                    now(),
+                )
+                .unwrap();
+            let flow_ok = IdentityAssertionFlowEvidence::new([81; 32], [82; 32]).unwrap();
+            let auth_result = driver
+                .authorize_http_saml_with_provider(
+                    &cx,
+                    grant_ok,
+                    flow_ok,
+                    EnterpriseHttpSamlAuthorization {
+                        idp_credentials: &idp_provider,
+                        resource_as_credentials: &ras_provider,
+                        replay: replay_fixture.owner(),
+                        id_jag_keys: &id_jag_keys,
+                        subject_mappings: &saml_mappings,
+                        http_policy: &http_policy,
+                        idp_tenant: TenantExpectation::SingleTenant,
+                        resource_tenant: ResourceTenantExpectation::SingleTenant,
+                        requested_scopes_override: None,
+                        deadline: cx.now().saturating_add_nanos(30_000_000_000),
+                    },
+                    now(),
+                )
+                .await
+                .expect("composed authorize_http_saml_with_provider must succeed");
+            assert_eq!(auth_result.stage, EnterpriseAuthorizationStage::AccessToken);
+            let EnterpriseResponseOutcome::Success {
+                value: credential, ..
+            } = auth_result.outcome
+            else {
+                panic!("expected Success BoundBearerCredential from authorize_http_saml_with_provider");
+            };
+            assert_eq!(credential.resource().as_str(), resource.as_str());
+            assert!(!credential.is_revoked());
+            assert_eq!(poster.take_recorded().len(), 2);
+            assert_eq!(replay_fixture.reserved_aliases(), 2);
+
+            // 2. Positive: direct two-stage reserved `_with_provider` methods.
+            let two_stage_poster = ScriptedExchangePoster::new(vec![
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    id_jag_bytes.clone(),
+                )),
+                Ok(ok_exchange_response(
+                    "as.example",
+                    "test-root-rev-1",
+                    access_bytes.clone(),
+                )),
+            ]);
+            let (two_stage_driver, _) =
+                driver_with_poster(profile.clone(), Arc::clone(&two_stage_poster));
+            let reserved_2 = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_reserved_prov_2",
+            )
+            .await
+            .unwrap();
+            let (s1_out, _) = two_stage_driver
+                .exchange_reserved_saml_grant_for_id_jag_with_provider(
+                    &cx,
+                    reserved_2,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    now(),
+                )
+                .await
+                .expect("reserved Stage 1 with provider must succeed");
+            let EnterpriseResponseOutcome::Success {
+                value: reserved_jag,
+                ..
+            } = s1_out
+            else {
+                panic!("expected reserved Stage 1 Success");
+            };
+            let (s2_out, _) = two_stage_driver
+                .exchange_reserved_saml_id_jag_for_access_token_with_provider(
+                    &cx,
+                    reserved_jag,
+                    &saml_mappings,
+                    saml_mappings.snapshot(),
+                    &ras_provider,
+                    now() + Duration::from_secs(1),
+                )
+                .await
+                .expect("reserved Stage 2 with provider must succeed");
+            let EnterpriseResponseOutcome::Success { value: bound, .. } = s2_out else {
+                panic!("expected reserved Stage 2 Success");
+            };
+            assert_eq!(bound.response().resource(), resource.as_str());
+            assert_eq!(two_stage_poster.take_recorded().len(), 2);
+            assert_eq!(replay_fixture.reserved_aliases(), 4);
+
+            // 3. Planted negative (RH-5): Replaying the already-reserved SAML
+            //    assertion through `authorize_http_saml_with_provider` fails
+            //    closed at replay with zero HTTP dispatches and unchanged aliases.
+            let replay_poster = ScriptedExchangePoster::new(vec![]);
+            let (replay_driver, _) =
+                driver_with_poster(profile.clone(), Arc::clone(&replay_poster));
+            let grant_replay = policy
+                .admit_assertion_grant(
+                    &profile,
+                    &xml_ok,
+                    Some("_authn_req_1"),
+                    &SamlAssertionReplayGuard::new(64).unwrap(),
+                    now(),
+                )
+                .unwrap();
+            let replay_err = replay_driver
+                .authorize_http_saml_with_provider(
+                    &cx,
+                    grant_replay,
+                    IdentityAssertionFlowEvidence::new([83; 32], [84; 32]).unwrap(),
+                    EnterpriseHttpSamlAuthorization {
+                        idp_credentials: &idp_provider,
+                        resource_as_credentials: &ras_provider,
+                        replay: replay_fixture.owner(),
+                        id_jag_keys: &id_jag_keys,
+                        subject_mappings: &saml_mappings,
+                        http_policy: &http_policy,
+                        idp_tenant: TenantExpectation::SingleTenant,
+                        resource_tenant: ResourceTenantExpectation::SingleTenant,
+                        requested_scopes_override: None,
+                        deadline: cx.now().saturating_add_nanos(30_000_000_000),
+                    },
+                    now(),
+                )
+                .await
+                .err()
+                .expect("replayed SAML assertion must be refused");
+            assert!(matches!(
+                replay_err,
+                EnterpriseExchangeError::ReplayRejected(_)
+            ));
+            assert!(replay_poster.take_recorded().is_empty());
+            assert_eq!(replay_fixture.reserved_aliases(), 4);
+
+            // 4. Planted negative (RH-5): Substituting an OIDC identity snapshot
+            //    into the HTTP policy fails closed BEFORE replay reservation or
+            //    any HTTP dispatch (zero network posts, unchanged replay store).
+            let oidc_mappings = subject_mappings(&profile);
+            let oidc_policy = EnterpriseHttpPolicy::new(
+                profile.clone(),
+                oidc_mappings.snapshot().clone(),
+                metadata_deadline,
+                metadata_deadline,
+            )
+            .unwrap();
+            let cross_poster = ScriptedExchangePoster::new(vec![]);
+            let (cross_driver, _) =
+                driver_with_poster(profile.clone(), Arc::clone(&cross_poster));
+            let xml_cross = sign_saml_assertion_xml("_saml_auth_http_cross_1", "alice-corp");
+            let grant_cross = policy
+                .admit_assertion_grant(
+                    &profile,
+                    &xml_cross,
+                    Some("_authn_req_1"),
+                    &SamlAssertionReplayGuard::new(64).unwrap(),
+                    now(),
+                )
+                .unwrap();
+            let cross_err = cross_driver
+                .authorize_http_saml_with_provider(
+                    &cx,
+                    grant_cross,
+                    IdentityAssertionFlowEvidence::new([85; 32], [86; 32]).unwrap(),
+                    EnterpriseHttpSamlAuthorization {
+                        idp_credentials: &idp_provider,
+                        resource_as_credentials: &ras_provider,
+                        replay: replay_fixture.owner(),
+                        id_jag_keys: &id_jag_keys,
+                        subject_mappings: &saml_mappings,
+                        http_policy: &oidc_policy,
+                        idp_tenant: TenantExpectation::SingleTenant,
+                        resource_tenant: ResourceTenantExpectation::SingleTenant,
+                        requested_scopes_override: None,
+                        deadline: cx.now().saturating_add_nanos(30_000_000_000),
+                    },
+                    now(),
+                )
+                .await
+                .err()
+                .expect("OIDC policy snapshot mismatch must fail closed");
+            assert!(matches!(
+                cross_err,
+                EnterpriseExchangeError::AuthorizationPolicyRejected(_)
+            ));
+            assert!(cross_poster.take_recorded().is_empty());
+            assert_eq!(
+                replay_fixture.reserved_aliases(),
+                4,
+                "failed policy admission must not write replay aliases"
+            );
+
+            // 5. Planted negative (RH-5): Rotating the Resource-AS credential
+            //    provider revokes its previous generation, and revoking either
+            //    provider fails closed BEFORE replay reservation or HTTP dispatch.
+            {
+                use super::super::credentials::EnterpriseCredentialBinding;
+
+                let ras_binding = EnterpriseCredentialBinding::new(
+                    profile.clone(),
+                    saml_mappings.snapshot().clone(),
+                    EnterpriseCredentialRole::ResourceAuthorizationServer,
+                )
+                .unwrap();
+                let next_record = ras_binding
+                    .encode_record(
+                        EnterpriseClientSecret::try_new("rotated-saml-ras-secret-v2").unwrap(),
+                        2,
+                    )
+                    .unwrap();
+                let next_rev = cred_fixture
+                    .store()
+                    .replace(
+                        &cx,
+                        &ras_rev,
+                        next_record,
+                        cx.now().saturating_add_nanos(5_000_000_000),
+                    )
+                    .await
+                    .unwrap();
+                let pre_rotate_selection = ras_provider
+                    .select(
+                        &profile,
+                        saml_mappings.snapshot(),
+                        EnterpriseCredentialRole::ResourceAuthorizationServer,
+                    )
+                    .unwrap();
+                ras_provider
+                    .rotate(&ras_rev, next_rev, 2, Instant::now() + Duration::from_secs(60))
+                    .unwrap();
+                assert!(
+                    pre_rotate_selection.check().is_err(),
+                    "rotating Resource-AS provider must invalidate any in-flight selection"
+                );
+            }
+
+            ras_provider.revoke();
+            let rev_poster = ScriptedExchangePoster::new(vec![]);
+            let (rev_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&rev_poster));
+            let xml_rev = sign_saml_assertion_xml("_saml_auth_http_rev_1", "alice-corp");
+            let grant_rev = policy
+                .admit_assertion_grant(
+                    &profile,
+                    &xml_rev,
+                    Some("_authn_req_1"),
+                    &SamlAssertionReplayGuard::new(64).unwrap(),
+                    now(),
+                )
+                .unwrap();
+            let rev_err = rev_driver
+                .authorize_http_saml_with_provider(
+                    &cx,
+                    grant_rev,
+                    IdentityAssertionFlowEvidence::new([87; 32], [88; 32]).unwrap(),
+                    EnterpriseHttpSamlAuthorization {
+                        idp_credentials: &idp_provider,
+                        resource_as_credentials: &ras_provider,
+                        replay: replay_fixture.owner(),
+                        id_jag_keys: &id_jag_keys,
+                        subject_mappings: &saml_mappings,
+                        http_policy: &http_policy,
+                        idp_tenant: TenantExpectation::SingleTenant,
+                        resource_tenant: ResourceTenantExpectation::SingleTenant,
+                        requested_scopes_override: None,
+                        deadline: cx.now().saturating_add_nanos(30_000_000_000),
+                    },
+                    now(),
+                )
+                .await
+                .err()
+                .expect("revoked Resource-AS credential provider must fail closed");
+            assert!(matches!(
+                rev_err,
+                EnterpriseExchangeError::CredentialRejected(_)
+            ));
+            assert!(rev_poster.take_recorded().is_empty());
+            assert_eq!(
+                replay_fixture.reserved_aliases(),
+                4,
+                "revoked credential pre-check must not burn replay aliases"
+            );
+            idp_provider.revoke();
         });
     }
 }
