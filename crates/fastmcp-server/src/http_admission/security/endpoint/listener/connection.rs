@@ -368,7 +368,7 @@ pub(super) async fn serve(
                 sessions: Arc::clone(&sessions),
                 generation,
             };
-            let _ = sse(
+            let _ = Box::pin(sse(
                 cx,
                 &shutdown,
                 framed.into_inner(),
@@ -385,7 +385,7 @@ pub(super) async fn serve(
                 lease,
                 io,
                 subscription_drain,
-            )
+            ))
             .await;
         }
         Ok(Err(response)) => {
@@ -834,7 +834,10 @@ async fn sse(
         return Err(());
     }
     let mut peer_byte = [0_u8; 1];
-    let result = monitor_response_peer(&cancellation, reader.read(&mut peer_byte), async {
+    let result = Box::pin(monitor_response_peer(
+        &cancellation,
+        reader.read(&mut peer_byte),
+        async {
         let elected = guard_response(
             cx,
             &mut lease,
@@ -949,7 +952,7 @@ async fn sse(
             .map_err(|_| ())?
         })
         .await
-    })
+    }))
     .await;
     if result.is_err() {
         terminal.mark_failed();
@@ -1173,7 +1176,7 @@ mod tests {
             };
             cx.set_cancel_requested(true);
             request.cancel();
-            let mut driving = Box::pin(super::super::liveness::drive_connection(
+            let mut driving = std::pin::pin!(super::super::liveness::drive_connection(
                 &cx,
                 &shutdown,
                 &subscription,
@@ -2271,7 +2274,7 @@ mod tests {
         let cancellation = McpRequestCancellation::new();
         let response = Tracked::new(ready(Ok::<_, ()>(7)));
         let polls = Arc::clone(&response.polls);
-        let mut work = Box::pin(monitor_response_peer(&cancellation, ready(Ok(1)), response));
+        let mut work = std::pin::pin!(monitor_response_peer(&cancellation, ready(Ok(1)), response));
         let mut task = Context::from_waker(Waker::noop());
         assert_eq!(work.as_mut().poll(&mut task), Poll::Ready(Err(())));
         assert_eq!(polls.load(Ordering::SeqCst), 0);
@@ -2355,7 +2358,8 @@ mod tests {
     fn secured_sse_opening_departure_preserves_a_won_finalization() {
         let cancellation = McpRequestCancellation::new();
         assert!(cancellation.begin_finalization());
-        let mut drive = Box::pin(drive_observing_peer(&cancellation, ready(Ok(1)), ready(())));
+        let mut drive =
+            std::pin::pin!(drive_observing_peer(&cancellation, ready(Ok(1)), ready(())));
         let mut task = Context::from_waker(Waker::noop());
         assert_eq!(drive.as_mut().poll(&mut task), Poll::Ready(((), true)));
         assert!(cancellation.is_finalizing());
@@ -2489,7 +2493,7 @@ mod tests {
     fn secured_sse_peer_monitor_does_not_short_circuit_graceful_terminal_drain() {
         let cancellation = McpRequestCancellation::new();
         cancellation.cancel();
-        let mut work = Box::pin(monitor_response_peer(
+        let mut work = std::pin::pin!(monitor_response_peer(
             &cancellation,
             pending::<io::Result<usize>>(),
             ready(Ok::<_, ()>(7)),

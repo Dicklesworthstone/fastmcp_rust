@@ -1220,7 +1220,7 @@ mod startup_readiness {
                 assert!(!fixture.runtime.is_task_service_ready());
                 assert!(service_host.slot.lock().unwrap().is_some());
                 *fixture.store.fail_step.lock().unwrap() = None;
-                let mut replacement = Box::pin(service_host.start_ready(&caller));
+                let mut replacement = std::pin::pin!(service_host.start_ready(&caller));
                 let mut observed = None;
                 for _ in 0..256 {
                     host.advance(1_000_000);
@@ -1678,15 +1678,15 @@ fn task_recovery_cycle_config_enforces_finite_default_and_ceiling() {
     assert_eq!(config.recovery_timeout(), StdDuration::from_secs(300));
     assert_eq!(
         config
-            .with_recovery_timeout(StdDuration::from_secs(1_800))
+            .with_recovery_timeout(StdDuration::from_mins(30))
             .unwrap()
             .recovery_timeout(),
-        StdDuration::from_secs(1_800),
+        StdDuration::from_mins(30),
     );
     assert!(config.with_recovery_timeout(StdDuration::ZERO).is_err());
     assert!(
         config
-            .with_recovery_timeout(StdDuration::from_secs(1_800) + StdDuration::from_nanos(1))
+            .with_recovery_timeout(StdDuration::from_mins(30) + StdDuration::from_nanos(1))
             .is_err()
     );
     assert_eq!(config.ttl_ms(), Some(60_000));

@@ -462,7 +462,7 @@ fn async_creation_retains_bounded_admission_and_recoverable_work_across_pending_
         .expect("creation retains application work for authoritative recovery");
     assert_eq!(claim.work_descriptor, work());
     let cx = Cx::for_testing();
-    let mut wakeup = Box::pin(fixture.receiver.recv(&cx));
+    let mut wakeup = std::pin::pin!(fixture.receiver.recv(&cx));
     assert_eq!(
         ready(poll_once(wakeup.as_mut())).unwrap(),
         created.task.base().task_id
@@ -473,7 +473,7 @@ fn async_creation_retains_bounded_admission_and_recoverable_work_across_pending_
 fn async_creation_prewrite_cancellation_never_creates_a_task() {
     let fixture = Fixture::new();
     fixture.ctx.request_cancellation().cancel();
-    let mut create = Box::pin(fixture.create());
+    let mut create = std::pin::pin!(fixture.create());
     ready(poll_once(create.as_mut())).expect_err("cancelled ingress cannot admit work");
     assert_eq!(fixture.store.create_calls.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.store.inner.task_count(), 0);
@@ -492,7 +492,7 @@ fn async_creation_cancellation_wakes_parked_storage_before_write_admission() {
     let fixture = Fixture::new();
     fixture.store.before_commit.close();
     let receipt = TaskControlReceipt::default();
-    let mut create = Box::pin(fixture.runtime.create_task_for_operation_with_receipt(
+    let mut create = std::pin::pin!(fixture.runtime.create_task_for_operation_with_receipt(
         &fixture.ctx,
         fixture.operation(),
         work(),
@@ -519,7 +519,7 @@ fn async_creation_cancellation_wakes_parked_storage_before_write_admission() {
 fn async_creation_revalidates_original_operation_after_pending_io() {
     let fixture = Fixture::new();
     fixture.store.before_commit.close();
-    let mut create = Box::pin(fixture.create());
+    let mut create = std::pin::pin!(fixture.create());
     assert!(poll_once(create.as_mut()).is_pending());
     assert!(fixture.ctx.disable_tool("async-create"));
     fixture.store.before_commit.release();
@@ -534,7 +534,7 @@ fn async_creation_revalidates_original_operation_after_pending_io() {
 fn async_creation_committed_receipt_survives_cancellation_and_service_exit() {
     let fixture = Fixture::new();
     fixture.store.after_commit.close();
-    let mut create = Box::pin(fixture.create());
+    let mut create = std::pin::pin!(fixture.create());
     assert!(poll_once(create.as_mut()).is_pending());
     assert_eq!(fixture.store.inner.task_count(), 1);
     fixture.ctx.request_cancellation().cancel();
@@ -570,8 +570,12 @@ fn async_creation_wakes_service_before_pending_notification_and_keeps_the_handle
     fixture.store.notification_read.close();
     let runtime = fixture.runtime.clone();
     let operation = fixture.operation();
-    let mut create =
-        Box::pin(runtime.create_task_for_operation_with_cx(&fixture.ctx, operation, work(), None));
+    let mut create = std::pin::pin!(runtime.create_task_for_operation_with_cx(
+        &fixture.ctx,
+        operation,
+        work(),
+        None,
+    ));
     assert!(poll_once(create.as_mut()).is_pending());
     let snapshot = fixture.store.snapshot();
     let cx = Cx::for_testing();
@@ -608,7 +612,7 @@ fn async_creation_rechecks_request_and_service_after_capability_callback() {
                 cancellation.cancel();
             }
         }));
-        let mut create = Box::pin(fixture.create());
+        let mut create = std::pin::pin!(fixture.create());
         ready(poll_once(create.as_mut())).expect_err("reentrant provider cannot bypass admission");
         assert_eq!(fixture.store.create_calls.load(Ordering::SeqCst), 0);
         assert_eq!(fixture.store.inner.task_count(), 0);
@@ -687,7 +691,7 @@ fn async_creation_public_tools_call_uses_async_storage_and_returns_committed_tas
         crate::InboundRequestTransport::Memory,
     );
     let request = wire_request(41);
-    let mut dispatch = Box::pin(server.dispatch_with_protocol_policy(
+    let mut dispatch = std::pin::pin!(server.dispatch_with_protocol_policy(
         crate::ProtocolPolicy::ModernOnly,
         &inbound,
         &request,
@@ -735,7 +739,7 @@ fn async_creation_public_tools_call_never_describes_committed_work_as_clean_canc
         crate::InboundRequestTransport::Memory,
     );
     let request = wire_request(42);
-    let mut dispatch = Box::pin(server.dispatch_with_protocol_policy(
+    let mut dispatch = std::pin::pin!(server.dispatch_with_protocol_policy(
         crate::ProtocolPolicy::ModernOnly,
         &inbound,
         &request,
@@ -768,7 +772,7 @@ fn async_creation_invalid_receipt_cannot_publish_an_unverified_handle() {
         .substitute_receipt
         .store(true, Ordering::SeqCst);
     let receipt = TaskControlReceipt::default();
-    let mut create = Box::pin(fixture.runtime.create_task_for_operation_with_receipt(
+    let mut create = std::pin::pin!(fixture.runtime.create_task_for_operation_with_receipt(
         &fixture.ctx,
         fixture.operation(),
         work(),
@@ -827,7 +831,7 @@ fn async_embedding_creation_retains_admission_and_exact_recoverable_work() {
             .unwrap()
             .expect("accepted embedding work remains recoverable");
         assert_eq!(claim.work_descriptor, work());
-        let mut wakeup = Box::pin(fixture.receiver.recv(&cx));
+        let mut wakeup = std::pin::pin!(fixture.receiver.recv(&cx));
         assert_eq!(
             ready(poll_once(wakeup.as_mut())).unwrap(),
             created.task.base().task_id
@@ -844,9 +848,11 @@ fn async_embedding_creation_rechecks_cancellation_and_service_before_write() {
             if stop == "cancel-before-poll" {
                 cx.cancel_with(asupersync::types::CancelKind::User, None);
             }
-            let mut create = Box::pin(
-                fixture.runtime.create_task_with_work_with_cx(&cx, work(), None),
-            );
+            let mut create = std::pin::pin!(fixture.runtime.create_task_with_work_with_cx(
+                &cx,
+                work(),
+                None
+            ));
             if stop != "cancel-before-poll" {
                 assert!(poll_once(create.as_mut()).is_pending());
                 assert_eq!(fixture.runtime.admission.lock().unwrap().total.permits, 1);
@@ -884,9 +890,11 @@ fn async_embedding_creation_preserves_commit_after_cancellation_and_service_exit
     with_embedding_caller(|cx| {
         let fixture = Fixture::new();
         fixture.store.after_commit.close();
-        let mut create = Box::pin(
-            fixture.runtime.create_task_with_work_with_cx(&cx, work(), None),
-        );
+        let mut create = std::pin::pin!(fixture.runtime.create_task_with_work_with_cx(
+            &cx,
+            work(),
+            None
+        ));
         assert!(poll_once(create.as_mut()).is_pending());
         assert_eq!(fixture.store.inner.task_count(), 1);
         assert_eq!(fixture.runtime.admission.lock().unwrap().total.permits, 1);
@@ -946,9 +954,11 @@ fn async_embedding_creation_rejects_substituted_committed_identity() {
     with_embedding_caller(|cx| {
         let fixture = Fixture::new();
         fixture.store.substitute_receipt.store(true, Ordering::SeqCst);
-        let mut create = Box::pin(
-            fixture.runtime.create_task_with_work_with_cx(&cx, work(), None),
-        );
+        let mut create = std::pin::pin!(fixture.runtime.create_task_with_work_with_cx(
+            &cx,
+            work(),
+            None
+        ));
         ready(poll_once(create.as_mut())).expect_err("a different owner cannot validate the receipt");
         assert_eq!(fixture.store.inner.task_count(), 1);
         assert_eq!(fixture.store.committed_writes.load(Ordering::SeqCst), 1);
@@ -964,7 +974,7 @@ fn async_embedding_creation_wakes_recovery_before_pending_notification() {
         let mut fixture = Fixture::new();
         fixture.store.notification_read.close();
         let runtime = fixture.runtime.clone();
-        let mut create = Box::pin(runtime.create_task_with_work_with_cx(&cx, work(), None));
+        let mut create = std::pin::pin!(runtime.create_task_with_work_with_cx(&cx, work(), None));
         assert!(poll_once(create.as_mut()).is_pending());
         let snapshot = fixture.store.snapshot();
         let mut wakeup = Box::pin(fixture.receiver.recv(&cx));

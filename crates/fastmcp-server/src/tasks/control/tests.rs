@@ -1056,7 +1056,7 @@ fn async_request_control_deadline_releases_silent_prewrite_without_mutation() {
 fn async_control_get_suspends_and_resumes_without_synchronous_store_reads() {
     let fixture = Fixture::new(true);
     fixture.store.metadata_gate.close();
-    let mut request = Box::pin(fixture.runtime.task_for_request_with_cx(
+    let mut request = std::pin::pin!(fixture.runtime.task_for_request_with_cx(
         &fixture.ctx,
         &fixture.task_id,
         TaskAccessAction::Get,
@@ -1077,7 +1077,7 @@ fn async_control_cancelled_metadata_read_never_loads_payload_or_accepts_input() 
     let original_generation = fixture.snapshot().generation();
     fixture.store.metadata_gate.close();
     let responses = roots_response();
-    let mut request = Box::pin(fixture.runtime.update_task_for_request_with_cx(
+    let mut request = std::pin::pin!(fixture.runtime.update_task_for_request_with_cx(
         &fixture.ctx,
         &fixture.task_id,
         &responses,
@@ -1100,7 +1100,7 @@ fn async_control_request_cancellation_wakes_a_parked_read_without_provider_progr
     let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
     let waker = Waker::from(Arc::clone(&wakes));
     let mut poll = Context::from_waker(&waker);
-    let mut request = Box::pin(fixture.runtime.task_for_request_with_cx(
+    let mut request = std::pin::pin!(fixture.runtime.task_for_request_with_cx(
         &fixture.ctx,
         &fixture.task_id,
         TaskAccessAction::Get,
@@ -1132,7 +1132,7 @@ fn async_control_changed_principal_or_operation_after_pending_payload_is_rejecte
         let original_generation = fixture.snapshot().generation();
         fixture.store.payload_gate.close();
         let responses = roots_response();
-        let mut request = Box::pin(fixture.runtime.update_task_for_request_with_cx(
+        let mut request = std::pin::pin!(fixture.runtime.update_task_for_request_with_cx(
             &fixture.ctx,
             &fixture.task_id,
             &responses,
@@ -1156,7 +1156,7 @@ fn async_control_changed_principal_or_operation_after_pending_payload_is_rejecte
 fn async_control_hidden_operation_cannot_resume_a_pending_payload_read() {
     let fixture = Fixture::new(true);
     fixture.store.payload_gate.close();
-    let mut request = Box::pin(fixture.runtime.task_for_request_with_cx(
+    let mut request = std::pin::pin!(fixture.runtime.task_for_request_with_cx(
         &fixture.ctx,
         &fixture.task_id,
         TaskAccessAction::Get,
@@ -1174,7 +1174,7 @@ fn async_control_update_preserves_commit_after_caller_cancels_while_write_is_pen
     let fixture = Fixture::new(true);
     fixture.store.write_gate.close();
     let responses = roots_response();
-    let mut request = Box::pin(fixture.runtime.update_task_for_request_with_cx(
+    let mut request = std::pin::pin!(fixture.runtime.update_task_for_request_with_cx(
         &fixture.ctx,
         &fixture.task_id,
         &responses,
@@ -1200,10 +1200,10 @@ fn async_control_update_preserves_commit_after_caller_cancels_while_write_is_pen
 fn async_control_cancel_preserves_mutation_but_reports_unverifiable_outcome_after_caller_ends() {
     let fixture = Fixture::new(false);
     fixture.store.write_gate.close();
-    let mut request = Box::pin(
+    let mut request = std::pin::pin!(
         fixture
             .runtime
-            .cancel_task_for_request_with_cx(&fixture.ctx, &fixture.task_id),
+            .cancel_task_for_request_with_cx(&fixture.ctx, &fixture.task_id)
     );
     assert!(poll_once(request.as_mut()).is_pending());
     fixture.ctx.request_cancellation().cancel();
@@ -1243,10 +1243,10 @@ fn async_control_fabricated_cancel_receipt_cannot_use_caller_cancellation_to_ski
                 cancellation.cancel();
             }));
         }
-        let mut request = Box::pin(
+        let mut request = std::pin::pin!(
             fixture
                 .runtime
-                .cancel_task_for_request_with_cx(&fixture.ctx, &fixture.task_id),
+                .cancel_task_for_request_with_cx(&fixture.ctx, &fixture.task_id)
         );
         let error = ready(poll_once(request.as_mut())).err().unwrap();
         assert_eq!(error.code, McpError::internal_error("").code);
@@ -1280,7 +1280,7 @@ fn async_control_provider_cancellation_after_write_admission_is_an_unknown_outco
         cancellation.cancel();
     }));
     let responses = roots_response();
-    let mut request = Box::pin(fixture.runtime.update_task_for_request_with_cx(
+    let mut request = std::pin::pin!(fixture.runtime.update_task_for_request_with_cx(
         &fixture.ctx,
         &fixture.task_id,
         &responses,
@@ -1307,7 +1307,7 @@ fn async_control_write_provider_receives_request_cancellation_and_wakes_to_settl
     let waker = Waker::from(Arc::clone(&wakes));
     let mut poll = Context::from_waker(&waker);
     let responses = roots_response();
-    let mut request = Box::pin(fixture.runtime.update_task_for_request_with_cx(
+    let mut request = std::pin::pin!(fixture.runtime.update_task_for_request_with_cx(
         &fixture.ctx,
         &fixture.task_id,
         &responses,
@@ -1333,10 +1333,10 @@ fn async_control_write_provider_receives_request_cancellation_and_wakes_to_settl
 fn async_control_elected_worker_cancellation_retains_and_verifies_intent() {
     let fixture = Fixture::new(false);
     fixture.elect_worker();
-    let mut request = Box::pin(
+    let mut request = std::pin::pin!(
         fixture
             .runtime
-            .cancel_task_for_request_with_cx(&fixture.ctx, &fixture.task_id),
+            .cancel_task_for_request_with_cx(&fixture.ctx, &fixture.task_id)
     );
     ready(poll_once(request.as_mut())).expect("cooperative cancellation is retained");
     assert!(matches!(fixture.snapshot().task(), FinalTask::Working(_)));
@@ -1379,10 +1379,10 @@ fn async_control_worker_consuming_intent_before_readback_keeps_cancellation_acce
             .unwrap()
             .expect("the elected worker consumes intent with its terminal commit");
     }));
-    let mut request = Box::pin(
+    let mut request = std::pin::pin!(
         fixture
             .runtime
-            .cancel_task_for_request_with_cx(&fixture.ctx, &fixture.task_id),
+            .cancel_task_for_request_with_cx(&fixture.ctx, &fixture.task_id)
     );
     ready(poll_once(request.as_mut())).expect("a newer terminal cancellation proves acceptance");
     assert!(matches!(fixture.snapshot().task(), FinalTask::Cancelled(_)));
@@ -1426,7 +1426,7 @@ fn async_control_notification_fence_does_not_retain_a_dropped_observer_while_pen
         .unwrap()
         .push(weak.clone());
     let responses = roots_response();
-    let mut request = Box::pin(runtime.update_task_for_request_with_cx(
+    let mut request = std::pin::pin!(runtime.update_task_for_request_with_cx(
         &fixture.ctx,
         &fixture.task_id,
         &responses,
@@ -1450,17 +1450,17 @@ fn async_control_notification_fence_does_not_retain_a_dropped_observer_while_pen
 fn async_control_update_and_terminal_cancel_publish_through_async_hooks() {
     let fixture = Fixture::new(true);
     let responses = roots_response();
-    let mut update = Box::pin(fixture.runtime.update_task_for_request_with_cx(
+    let mut update = std::pin::pin!(fixture.runtime.update_task_for_request_with_cx(
         &fixture.ctx,
         &fixture.task_id,
         &responses,
     ));
     ready(poll_once(update.as_mut())).unwrap();
     assert_eq!(fixture.notifications.load(Ordering::SeqCst), 1);
-    let mut cancellation = Box::pin(
+    let mut cancellation = std::pin::pin!(
         fixture
             .runtime
-            .cancel_task_for_request_with_cx(&fixture.ctx, &fixture.task_id),
+            .cancel_task_for_request_with_cx(&fixture.ctx, &fixture.task_id)
     );
     ready(poll_once(cancellation.as_mut())).unwrap();
     assert!(matches!(fixture.snapshot().task(), FinalTask::Cancelled(_)));
@@ -1496,7 +1496,7 @@ fn application_async_controls_preserve_protected_task_authority_and_publish() {
     let fixture = Fixture::new(true);
     let before = fixture.snapshot();
     let responses = roots_response();
-    let mut update = Box::pin(fixture.runtime.update_task_with_cx(
+    let mut update = std::pin::pin!(fixture.runtime.update_task_with_cx(
         fixture.ctx.cx(),
         &fixture.task_id,
         &responses,
@@ -1511,10 +1511,10 @@ fn application_async_controls_preserve_protected_task_authority_and_publish() {
     assert_eq!(after.original_operation(), before.original_operation());
     assert_eq!(after.creation_generation(), before.creation_generation());
     assert_eq!(fixture.notifications.load(Ordering::SeqCst), 1);
-    let mut cancel = Box::pin(
+    let mut cancel = std::pin::pin!(
         fixture
             .runtime
-            .cancel_task_with_cx(fixture.ctx.cx(), &fixture.task_id),
+            .cancel_task_with_cx(fixture.ctx.cx(), &fixture.task_id)
     );
     ready(poll_once(cancel.as_mut())).unwrap();
     assert!(matches!(fixture.snapshot().task(), FinalTask::Cancelled(_)));
@@ -1648,7 +1648,7 @@ fn application_async_control_rejects_unmatched_input_before_writing() {
         }
     }))
     .unwrap();
-    let mut operation = Box::pin(fixture.runtime.update_task_with_cx(
+    let mut operation = std::pin::pin!(fixture.runtime.update_task_with_cx(
         fixture.ctx.cx(),
         &fixture.task_id,
         &responses,
@@ -1668,7 +1668,7 @@ fn application_async_control_ignores_unknown_input_keys_without_mutation() {
     let fixture = Fixture::new(true);
     let before = fixture.snapshot();
     let responses = serde_json::from_value(serde_json::json!({"other":{"roots":[]}})).unwrap();
-    let mut operation = Box::pin(fixture.runtime.update_task_with_cx(
+    let mut operation = std::pin::pin!(fixture.runtime.update_task_with_cx(
         fixture.ctx.cx(),
         &fixture.task_id,
         &responses,
@@ -1748,10 +1748,10 @@ fn application_async_cancel_fences_readback_incarnation_before_execution_expiry(
         *now.lock().unwrap() += StdDuration::from_millis(100);
         *store.application_readback.lock().unwrap() = Some(foreign);
     }));
-    let mut operation = Box::pin(
+    let mut operation = std::pin::pin!(
         fixture
             .runtime
-            .cancel_task_with_cx(fixture.ctx.cx(), &fixture.task_id),
+            .cancel_task_with_cx(fixture.ctx.cx(), &fixture.task_id)
     );
     let error = ready(poll_once(operation.as_mut())).unwrap_err();
     assert_eq!(
@@ -1809,10 +1809,10 @@ fn application_async_cancel_requires_retained_intent_and_accepts_worker_consumpt
                     .expect("elected worker records cancellation");
             }));
         }
-        let mut operation = Box::pin(
+        let mut operation = std::pin::pin!(
             fixture
                 .runtime
-                .cancel_task_with_cx(fixture.ctx.cx(), &fixture.task_id),
+                .cancel_task_with_cx(fixture.ctx.cx(), &fixture.task_id)
         );
         let result = ready(poll_once(operation.as_mut()));
         if fabricate {
@@ -1851,10 +1851,10 @@ fn application_async_intent_read_suspends_and_observes_caller_cancellation() {
             .request_cancellation(&fixture.task_id)
             .unwrap();
         fixture.store.application_intent_gate.close();
-        let mut operation = Box::pin(
+        let mut operation = std::pin::pin!(
             fixture
                 .runtime
-                .is_cancellation_requested_with_cx(fixture.ctx.cx(), &fixture.task_id),
+                .is_cancellation_requested_with_cx(fixture.ctx.cx(), &fixture.task_id)
         );
         assert!(poll_once(operation.as_mut()).is_pending());
         if cancel {
@@ -1961,10 +1961,10 @@ fn terminal_retention_fixture_from(fixture: Fixture) -> (Fixture, Arc<RetentionA
 }
 
 fn inspect_retention(fixture: &Fixture) -> TaskRetentionTarget {
-    let mut inspect = Box::pin(
+    let mut inspect = std::pin::pin!(
         fixture
             .runtime
-            .inspect_task_retention_with_context(&fixture.ctx, &fixture.task_id),
+            .inspect_task_retention_with_context(&fixture.ctx, &fixture.task_id)
     );
     ready(poll_once(inspect.as_mut())).expect("authorized terminal inspection")
 }
@@ -1973,13 +1973,13 @@ fn inspect_retention(fixture: &Fixture) -> TaskRetentionTarget {
 fn async_retention_inspection_suspends_without_blocking_sibling_audit() {
     let (fixture, _administrator) = terminal_retention_fixture();
     fixture.store.payload_gate.close();
-    let mut inspect = Box::pin(
+    let mut inspect = std::pin::pin!(
         fixture
             .runtime
-            .inspect_task_retention_with_context(&fixture.ctx, &fixture.task_id),
+            .inspect_task_retention_with_context(&fixture.ctx, &fixture.task_id)
     );
     assert!(poll_once(inspect.as_mut()).is_pending());
-    let mut audit = Box::pin(fixture.runtime.task_retention_audit_with_context(
+    let mut audit = std::pin::pin!(fixture.runtime.task_retention_audit_with_context(
         &fixture.ctx,
         None,
         1,
@@ -2003,13 +2003,13 @@ fn async_retention_inspection_suspends_without_blocking_sibling_audit() {
 fn async_retention_denied_administrator_never_opens_payload_or_audit() {
     let (fixture, administrator) = terminal_retention_fixture();
     administrator.allowed.store(false, Ordering::SeqCst);
-    let mut inspect = Box::pin(
+    let mut inspect = std::pin::pin!(
         fixture
             .runtime
-            .inspect_task_retention_with_context(&fixture.ctx, &fixture.task_id),
+            .inspect_task_retention_with_context(&fixture.ctx, &fixture.task_id)
     );
     assert!(ready(poll_once(inspect.as_mut())).is_err());
-    let mut audit = Box::pin(fixture.runtime.task_retention_audit_with_context(
+    let mut audit = std::pin::pin!(fixture.runtime.task_retention_audit_with_context(
         &fixture.ctx,
         None,
         1,
@@ -2068,10 +2068,10 @@ fn async_retention_cancelled_read_wakes_without_a_store_wakeup() {
     let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
     let waker = Waker::from(Arc::clone(&wakes));
     let mut poll = Context::from_waker(&waker);
-    let mut inspect = Box::pin(
+    let mut inspect = std::pin::pin!(
         fixture
             .runtime
-            .inspect_task_retention_with_context(&fixture.ctx, &fixture.task_id),
+            .inspect_task_retention_with_context(&fixture.ctx, &fixture.task_id)
     );
     assert!(inspect.as_mut().poll(&mut poll).is_pending());
     fixture.ctx.request_cancellation().cancel();
@@ -2092,7 +2092,7 @@ fn async_retention_reclamation_revalidates_before_first_write() {
         let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&wakes));
         let mut poll = Context::from_waker(&waker);
-        let mut reclaim = Box::pin(fixture.runtime.reclaim_task_retention_with_context(
+        let mut reclaim = std::pin::pin!(fixture.runtime.reclaim_task_retention_with_context(
             &fixture.ctx,
             &target,
             TaskRetentionReason::OperatorRequest,
@@ -2148,7 +2148,7 @@ fn async_retention_committed_receipt_survives_cancellation_and_retry_is_idempote
             }));
         }
         fixture.store.retention_receipt_gate.close();
-        let mut reclaim = Box::pin(fixture.runtime.reclaim_task_retention_with_context(
+        let mut reclaim = std::pin::pin!(fixture.runtime.reclaim_task_retention_with_context(
             &fixture.ctx,
             &target,
             TaskRetentionReason::OperatorRequest,
@@ -2168,7 +2168,7 @@ fn async_retention_committed_receipt_survives_cancellation_and_retry_is_idempote
         };
         administrator.allowed.store(true, Ordering::SeqCst);
         let fresh = McpContext::with_state(Cx::for_testing(), 2, fastmcp_core::SessionState::new());
-        let mut retry = Box::pin(fixture.runtime.reclaim_task_retention_with_context(
+        let mut retry = std::pin::pin!(fixture.runtime.reclaim_task_retention_with_context(
             &fresh,
             &target,
             TaskRetentionReason::SubjectRemoved,
@@ -2177,10 +2177,10 @@ fn async_retention_committed_receipt_survives_cancellation_and_retry_is_idempote
             ready(poll_once(retry.as_mut())).unwrap(),
             TaskRetentionReclamation::AlreadyReclaimed(receipt.clone()),
         );
-        let mut audit = Box::pin(
+        let mut audit = std::pin::pin!(
             fixture
                 .runtime
-                .task_retention_audit_with_context(&fresh, None, 1),
+                .task_retention_audit_with_context(&fresh, None, 1)
         );
         assert_eq!(
             ready(poll_once(audit.as_mut())).unwrap().records(),
@@ -2209,7 +2209,7 @@ fn async_retention_nonmutating_receipts_require_authority_after_write_admission(
             let (fixture, administrator) =
                 terminal_retention_fixture_from(Fixture::with_store(false, store));
             let target = inspect_retention(&fixture);
-            let mut first = Box::pin(fixture.runtime.reclaim_task_retention_with_context(
+            let mut first = std::pin::pin!(fixture.runtime.reclaim_task_retention_with_context(
                 &fixture.ctx,
                 &target,
                 TaskRetentionReason::RetentionPolicy,
@@ -2227,7 +2227,7 @@ fn async_retention_nonmutating_receipts_require_authority_after_write_admission(
             // The exact store transaction then returns an old receipt or a
             // failed comparison, without performing another reclamation.
             fixture.store.retention_receipt_gate.close();
-            let mut repeated = Box::pin(fixture.runtime.reclaim_task_retention_with_context(
+            let mut repeated = std::pin::pin!(fixture.runtime.reclaim_task_retention_with_context(
                 &fixture.ctx,
                 &target,
                 TaskRetentionReason::OperatorRequest,
@@ -2287,7 +2287,7 @@ fn async_retention_rejects_foreign_runtime_target_before_backend_mutation() {
             }),
         )
         .unwrap();
-    let mut reclaim = Box::pin(other.reclaim_task_retention_with_context(
+    let mut reclaim = std::pin::pin!(other.reclaim_task_retention_with_context(
         &fixture.ctx,
         &target,
         TaskRetentionReason::OperatorRequest,
@@ -2330,7 +2330,7 @@ fn async_retention_old_target_cannot_reclaim_a_reused_task_identifier() {
         .unwrap();
     let successor = fixture.snapshot();
     assert!(successor.generation() > target.generation());
-    let mut reclaim = Box::pin(fixture.runtime.reclaim_task_retention_with_context(
+    let mut reclaim = std::pin::pin!(fixture.runtime.reclaim_task_retention_with_context(
         &fixture.ctx,
         &target,
         TaskRetentionReason::SubjectRemoved,
@@ -2358,7 +2358,7 @@ fn async_retention_rejects_substituted_receipts_and_ambiguous_write_errors() {
             .store
             .fail_reclamation_after_write
             .store(!substitute, Ordering::SeqCst);
-        let mut reclaim = Box::pin(fixture.runtime.reclaim_task_retention_with_context(
+        let mut reclaim = std::pin::pin!(fixture.runtime.reclaim_task_retention_with_context(
             &fixture.ctx,
             &target,
             TaskRetentionReason::RetentionPolicy,
@@ -2409,7 +2409,7 @@ fn async_retention_audit_rejects_backend_page_and_cursor_widening() {
             _ => after = Some(1),
         }
         *fixture.store.audit_override.lock().unwrap() = Some(page);
-        let mut audit = Box::pin(fixture.runtime.task_retention_audit_with_context(
+        let mut audit = std::pin::pin!(fixture.runtime.task_retention_audit_with_context(
             &fixture.ctx,
             after,
             1,
@@ -2438,7 +2438,7 @@ fn async_control_caller_cancellation_wakes_parked_metadata_and_payload_reads() {
         let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&wakes));
         let mut poll = Context::from_waker(&waker);
-        let mut request = Box::pin(fixture.runtime.task_for_request_with_cx(
+        let mut request = std::pin::pin!(fixture.runtime.task_for_request_with_cx(
             &fixture.ctx,
             &fixture.task_id,
             TaskAccessAction::Get,
@@ -2478,7 +2478,7 @@ fn async_retention_caller_cancellation_wakes_prewrite_without_mutation() {
     let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
     let waker = Waker::from(Arc::clone(&wakes));
     let mut poll = Context::from_waker(&waker);
-    let mut reclaim = Box::pin(fixture.runtime.reclaim_task_retention_with_context(
+    let mut reclaim = std::pin::pin!(fixture.runtime.reclaim_task_retention_with_context(
         &fixture.ctx,
         &target,
         TaskRetentionReason::OperatorRequest,
@@ -2520,7 +2520,7 @@ fn async_retention_committed_receipt_survives_caller_cancellation() {
             }));
         }
         fixture.store.retention_receipt_gate.close();
-        let mut reclaim = Box::pin(fixture.runtime.reclaim_task_retention_with_context(
+        let mut reclaim = std::pin::pin!(fixture.runtime.reclaim_task_retention_with_context(
             &fixture.ctx,
             &target,
             TaskRetentionReason::OperatorRequest,
@@ -2544,7 +2544,7 @@ fn async_retention_committed_receipt_survives_caller_cancellation() {
             panic!("caller cancellation cannot erase an acknowledged reclamation");
         };
         let fresh = McpContext::with_state(Cx::for_testing(), 2, fastmcp_core::SessionState::new());
-        let mut retry = Box::pin(fixture.runtime.reclaim_task_retention_with_context(
+        let mut retry = std::pin::pin!(fixture.runtime.reclaim_task_retention_with_context(
             &fresh,
             &target,
             TaskRetentionReason::SubjectRemoved,
@@ -2553,10 +2553,10 @@ fn async_retention_committed_receipt_survives_caller_cancellation() {
             ready(poll_once(retry.as_mut())).unwrap(),
             TaskRetentionReclamation::AlreadyReclaimed(receipt.clone()),
         );
-        let mut audit = Box::pin(
+        let mut audit = std::pin::pin!(
             fixture
                 .runtime
-                .task_retention_audit_with_context(&fresh, None, 1),
+                .task_retention_audit_with_context(&fresh, None, 1)
         );
         assert_eq!(ready(poll_once(audit.as_mut())).unwrap().records(), &[receipt]);
         assert_eq!(fixture.store.committed_writes.load(Ordering::SeqCst), 1);
@@ -2575,10 +2575,10 @@ fn async_retention_inspection_preserves_zero_cost_and_sibling_authority() {
     );
     let ctx = McpContext::new(cx.clone(), 2);
     let sibling = McpContext::new(cx.clone(), 3);
-    let mut inspect = Box::pin(
+    let mut inspect = std::pin::pin!(
         fixture
             .runtime
-            .inspect_task_retention_with_context(&ctx, &fixture.task_id),
+            .inspect_task_retention_with_context(&ctx, &fixture.task_id)
     );
     let target = ready(poll_once(inspect.as_mut()))
         .expect("inspection spends poll authority without inventing a cost charge");
@@ -2607,10 +2607,10 @@ fn async_retention_exhausted_request_is_refused_before_provider_lookup() {
         .with_budget_ceiling(asupersync::Budget::new().with_poll_quota(0));
     let sibling = McpContext::new(cx.clone(), 3);
     let before = fixture.snapshot();
-    let mut inspect = Box::pin(
+    let mut inspect = std::pin::pin!(
         fixture
             .runtime
-            .inspect_task_retention_with_context(&ctx, &fixture.task_id),
+            .inspect_task_retention_with_context(&ctx, &fixture.task_id)
     );
     let error = ready(poll_once(inspect.as_mut()))
         .expect_err("an exhausted request-local poll ceiling cannot authorize a lookup");
@@ -2632,10 +2632,10 @@ fn async_retention_inspection_observes_clone_shared_quota_after_suspension() {
     let sibling = McpContext::new(cx.clone(), 3);
     let before = fixture.snapshot();
     fixture.store.payload_gate.close();
-    let mut inspect = Box::pin(
+    let mut inspect = std::pin::pin!(
         fixture
             .runtime
-            .inspect_task_retention_with_context(&ctx, &fixture.task_id),
+            .inspect_task_retention_with_context(&ctx, &fixture.task_id)
     );
     assert!(poll_once(inspect.as_mut()).is_pending());
     assert!(
@@ -2981,7 +2981,7 @@ fn async_control_timed_driverless_context_allows_ready_storage_but_refuses_pendi
     assert!(fixture.ctx.cx().timer_driver().is_none());
     let before = fixture.snapshot();
     {
-        let mut immediate = Box::pin(fixture.runtime.task_for_request_with_cx(
+        let mut immediate = std::pin::pin!(fixture.runtime.task_for_request_with_cx(
             &fixture.ctx,
             &fixture.task_id,
             TaskAccessAction::Get,
@@ -2990,7 +2990,7 @@ fn async_control_timed_driverless_context_allows_ready_storage_but_refuses_pendi
         assert_eq!(snapshot.generation(), before.generation());
     }
     fixture.store.metadata_gate.close();
-    let mut pending = Box::pin(fixture.runtime.task_for_request_with_cx(
+    let mut pending = std::pin::pin!(fixture.runtime.task_for_request_with_cx(
         &fixture.ctx,
         &fixture.task_id,
         TaskAccessAction::Get,

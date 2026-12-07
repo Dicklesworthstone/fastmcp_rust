@@ -769,7 +769,7 @@ fn public_async_task_creation_rechecks_service_before_write_and_preserves_commit
         let inbound =
             InboundRequestContext::new(Cx::for_testing(), 81, InboundRequestTransport::Memory);
         let request = final_task_creating_tool_request(true);
-        let mut future = Box::pin(server.dispatch_stateless(&inbound, &request));
+        let mut future = std::pin::pin!(server.dispatch_stateless(&inbound, &request));
         let mut poll = TaskContext::from_waker(Waker::noop());
         assert!(future.as_mut().poll(&mut poll).is_pending());
         assert_eq!(store.creation_calls.load(Ordering::SeqCst), 1);
@@ -1085,7 +1085,7 @@ fn public_task_controls_cancel_prewrite_without_losing_sibling_progress() {
             let inbound =
                 InboundRequestContext::new(cx.clone(), 91, InboundRequestTransport::Memory);
             let request = async_control_request(method, 91);
-            let mut pending = Box::pin(server.dispatch_stateless(&inbound, &request));
+            let mut pending = std::pin::pin!(server.dispatch_stateless(&inbound, &request));
             assert!(
                 pending
                     .as_mut()
@@ -1106,7 +1106,8 @@ fn public_task_controls_cancel_prewrite_without_losing_sibling_progress() {
                 })),
                 92_i64,
             );
-            let mut sibling = Box::pin(server.dispatch_stateless(&sibling_inbound, &discover));
+            let mut sibling =
+                std::pin::pin!(server.dispatch_stateless(&sibling_inbound, &discover));
             let TaskPoll::Ready(sibling) = sibling
                 .as_mut()
                 .poll(&mut TaskContext::from_waker(Waker::noop()))

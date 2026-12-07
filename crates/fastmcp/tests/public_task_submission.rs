@@ -317,8 +317,11 @@ fn public_native_task_timestamps_follow_store_commits_through_inputs_and_cancell
         .unwrap();
     runtime.block_on(async {
         let cx = Cx::current().unwrap();
-        asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
-            // These UTC samples deliberately differ from the runtime's wall
+        Box::pin(asupersync::time::timeout(
+            cx.now(),
+            Duration::from_secs(8),
+            async {
+                // These UTC samples deliberately differ from the runtime's wall
             // clock. Execution and retention still use their monotonic clock.
             let wall = Arc::new(Mutex::new(Some(committed_time(0))));
             let sampled_wall = Arc::clone(&wall);
@@ -486,7 +489,8 @@ fn public_native_task_timestamps_follow_store_commits_through_inputs_and_cancell
             serving.join(&cx).await.unwrap().unwrap();
             assert!(!tasks.is_task_service_ready());
             assert!(cx.checkpoint().is_ok());
-        })
+            },
+        ))
         .await
         .expect("committed Task clocks must remain bounded on the caller runtime");
     });
@@ -581,8 +585,11 @@ fn public_file_final_task_store_survives_full_server_restart() {
     // positive path after the embedding explicitly reviews this exact Task.
     runtime.block_on(async {
         let cx = Cx::current().unwrap();
-        asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
-            let reopened = Arc::new(FileFinalTaskStore::open(&dir).unwrap());
+        Box::pin(asupersync::time::timeout(
+            cx.now(),
+            Duration::from_secs(8),
+            async {
+                let reopened = Arc::new(FileFinalTaskStore::open(&dir).unwrap());
             assert_eq!(
                 reopened
                     .persisted_original_operation_tool_name(&created_task_id)
@@ -653,9 +660,10 @@ fn public_file_final_task_store_survives_full_server_restart() {
                 client.close(&cx).unwrap();
                 serving.join(&cx).await.unwrap().unwrap();
             }
-        })
+            },
+        ))
         .await
-        .expect("server #2 must serve persisted task after restart")
+        .expect("server #2 must serve persisted task after restart");
     });
 
     // Planted negative: tampering with state.v1.json refuses reopening.

@@ -7984,9 +7984,9 @@ pub struct FinalTaskRuntimeConfig {
 
 impl FinalTaskRuntimeConfig {
     /// Default elapsed bound for one recovery scan/refill cycle (five minutes).
-    pub const DEFAULT_RECOVERY_TIMEOUT: StdDuration = StdDuration::from_secs(5 * 60);
+    pub const DEFAULT_RECOVERY_TIMEOUT: StdDuration = StdDuration::from_mins(5);
     /// Hard elapsed ceiling for one recovery scan/refill cycle (thirty minutes).
-    pub const MAX_RECOVERY_TIMEOUT: StdDuration = StdDuration::from_secs(30 * 60);
+    pub const MAX_RECOVERY_TIMEOUT: StdDuration = StdDuration::from_mins(30);
     /// Default total index reads before a Task service publishes readiness.
     /// This admits a full default in-memory store, including wrap/empty probes
     /// and a second visit to every record if it expires during the scan.
@@ -15045,7 +15045,7 @@ mod tests {
                 callback_runtime.is_task_service_ready()
             });
             let cx = Cx::for_testing();
-            let mut receive = Box::pin(receiver.recv(&cx));
+            let mut receive = std::pin::pin!(receiver.recv(&cx));
             let mut context = Context::from_waker(&waker);
             assert!(receive.as_mut().poll(&mut context).is_pending());
             assert_eq!(counts.wakes.load(AtomicOrdering::SeqCst), 0);
@@ -15536,10 +15536,10 @@ mod tests {
     mod recovery_cursor_tests {
         use super::*;
 
-        fn index() -> BTreeMap<FinalTaskId, ()> {
+        fn index() -> BTreeMap<FinalTaskId, u8> {
             ["cursor-a", "cursor-c", "cursor-e"]
                 .into_iter()
-                .map(|id| (FinalTaskId::parse(id).unwrap(), ()))
+                .map(|id| (FinalTaskId::parse(id).unwrap(), 0))
                 .collect()
         }
 
@@ -15572,7 +15572,7 @@ mod tests {
             let cursor = FinalTaskId::parse("cursor-c").unwrap();
             assert!(
                 next_in_memory_final_task_recovery_id(
-                    &BTreeMap::<FinalTaskId, ()>::new(),
+                    &BTreeMap::<FinalTaskId, u8>::new(),
                     Some(&cursor),
                     |_| panic!("an empty index has no candidate"),
                 )
@@ -15602,11 +15602,11 @@ mod tests {
 
         #[test]
         fn task_02_recovery_cursor_large_backlog_stops_at_first_eligible_candidate() {
-            let tasks: BTreeMap<_, _> = (0..4_096)
+            let tasks: BTreeMap<_, usize> = (0..4_096)
                 .map(|number| {
                     (
                         FinalTaskId::parse(format!("cursor-{number:05}")).unwrap(),
-                        (),
+                        number,
                     )
                 })
                 .collect();
@@ -27181,7 +27181,7 @@ mod tests {
                 assert_entry(
                     &store,
                     id,
-                    Some(*clock.lock().unwrap() + StdDuration::from_millis(90_000)),
+                    Some(*clock.lock().unwrap() + StdDuration::from_secs(90)),
                     false,
                 );
                 assert!(restore(&store, &expected, false, OWNER, None));
@@ -27221,7 +27221,7 @@ mod tests {
                 )
                 .unwrap();
             claim(&store, &expiring, false);
-            let old_deadline = *clock.lock().unwrap() + StdDuration::from_millis(90_000);
+            let old_deadline = *clock.lock().unwrap() + StdDuration::from_secs(90);
             *clock.lock().unwrap() += StdDuration::from_millis(1);
             assert!(store.get_task(reused_id).unwrap().is_none());
             assert_entry(&store, reused_id, None, false);
@@ -29238,7 +29238,7 @@ mod tests {
             .expect("install caller-owned queued wakeup service");
         with_task_test_runtime(async {
             let cx = Cx::current().expect("caller runtime supplies service context");
-            let mut service = Box::pin(runner.run_service(&cx));
+            let mut service = std::pin::pin!(runner.run_service(&cx));
             drive_task_test_until(
                 &cx,
                 service.as_mut(),
@@ -34347,7 +34347,7 @@ mod tests {
             .install_task_service(1, Arc::new(PendingFinalTaskSupervisor))
             .expect("a task service is installed before public task creation");
         let (_service_owner, service_cx) = task_service_test_caller();
-        let mut service = Box::pin(runner.run(&service_cx));
+        let mut service = std::pin::pin!(runner.run(&service_cx));
         let mut task_cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(matches!(
             Future::poll(service.as_mut(), &mut task_cx),
@@ -36093,7 +36093,7 @@ mod tests {
                 .install_task_service(1, Arc::new(NoTransitionFinalTaskSupervisor))
                 .expect("the caller-owned service installs");
             let service_cx = Cx::current().unwrap();
-            let mut service = Box::pin(runner.run(&service_cx));
+            let mut service = std::pin::pin!(runner.run(&service_cx));
             drive_task_test_until(
                 &service_cx,
                 service.as_mut(),

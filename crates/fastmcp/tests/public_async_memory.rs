@@ -1693,8 +1693,11 @@ mod interactions {
             .unwrap();
         runtime.block_on(async {
             let cx = Cx::current().unwrap();
-            asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
-                let server = modern::ServerBuilder::new("memory-async-responders", "1")
+            Box::pin(asupersync::time::timeout(
+                cx.now(),
+                Duration::from_secs(8),
+                async {
+                    let server = modern::ServerBuilder::new("memory-async-responders", "1")
                     .tool(MemoryEcho)
                     .tool(MemoryInteractiveTool)
                     .resource(MemoryInteractiveResourceResource)
@@ -1767,7 +1770,8 @@ mod interactions {
                     .unwrap();
                 client.close(&cx).unwrap();
                 serving.join(&cx).await.unwrap().unwrap();
-            })
+                },
+            ))
             .await
             .expect("async responders must complete through the shipped public facade");
         });
