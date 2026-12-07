@@ -6125,6 +6125,76 @@ pub(in crate::http_auth) mod tests {
                 "rejected scope expansion must not dispatch Stage 1b POST"
             );
 
+            idp_provider.revoke();
+            ras_provider.revoke();
+        });
+    }
+
+    #[test]
+    fn saml_section_06_refresh_token_enforces_scope_narrowing_boundary_reuse_invalid_grant_and_expiry_clamping() {
+        use super::super::credentials::EnterpriseCredentialRole;
+        use super::super::credentials::tests::CredentialStoreFixture;
+        use super::super::identity::EnterpriseSamlSubjectMappingTable;
+        use super::super::policy::EnterpriseClientAuthentication;
+        use super::super::replay::tests::ExchangeReplayFixture;
+        use super::super::response::tests::{
+            ScriptedExchangePoster, driver_with_poster, ok_exchange_response,
+            profile_for_http_resource, protected_exchange_provider, run_exchange_async,
+        };
+        use std::sync::Arc;
+
+        run_exchange_async(async {
+            let cx = asupersync::Cx::current().unwrap();
+            let resource = CanonicalHttpUrl::parse("https://mcp.example/mcp").unwrap();
+            let profile = profile_for_http_resource(
+                &["read"],
+                EnterpriseClientAuthentication::ClientSecretBasic,
+                EnterpriseClientAuthentication::ClientSecretPost,
+                resource.as_str(),
+                30,
+            );
+            let policy = saml_policy(&saml_metadata_xml());
+            let saml_mappings = EnterpriseSamlSubjectMappingTable::from_trusted_configuration(
+                &profile,
+                &policy,
+                saml_subject_configuration(&profile),
+                vec![saml_subject_row()],
+                now(),
+            )
+            .unwrap();
+            let id_jag_keys = id_jag_keys_for_profile(&profile);
+            let cred_fixture = CredentialStoreFixture::new(&cx).await;
+            let (idp_provider, _) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &profile,
+                saml_mappings.snapshot(),
+                EnterpriseCredentialRole::Idp,
+                "saml-s06-idp-secret",
+            )
+            .await;
+            let (ras_provider, _) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &profile,
+                saml_mappings.snapshot(),
+                EnterpriseCredentialRole::ResourceAuthorizationServer,
+                "saml-s06-ras-secret",
+            )
+            .await;
+            let replay_fixture = ExchangeReplayFixture::new(&cx);
+            let refresh_body_gen1 = serde_json::to_vec(&json!({
+                "access_token": "saml-refresh-gen1-secret-value",
+                "issued_token_type": REFRESH_TOKEN_TYPE,
+                "token_type": "N_A",
+                "expires_in": 1800,
+                "scope": "read"
+            }))
+            .unwrap();
+            let mut static_replay_jag: serde_json::Value =
+                serde_json::from_slice(&saml_id_jag_body_for_resource(resource.as_str())).unwrap();
+            static_replay_jag["refresh_token"] = json!("saml-refresh-gen1-secret-value");
+
             // 7. Planted negative (RH-5): Sub-second refresh lifetime ceiling is refused
             //    before credential acquisition or dispatch.
             let subsec_poster = ScriptedExchangePoster::new(vec![]);

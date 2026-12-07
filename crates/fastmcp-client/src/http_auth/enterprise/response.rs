@@ -2247,26 +2247,25 @@ impl EnterpriseExchangeDriver {
         Box::pin(deadline.run_with_credential(
             &admitted,
             async {
-                let (outcome, _) = self
-                    .exchange_saml_refresh_token_using(
-                        &admitted,
-                        reserved_refresh,
-                        ExchangeCredentials::ProtectedFlow {
-                            provider: authorization.idp_credentials,
-                            expected_snapshot: snapshot,
-                            original: &idp_provenance,
-                            permit: &permit,
-                            deadline,
-                            authority: &check_authority,
-                        },
-                        authorization.id_jag_keys,
-                        authorization.idp_tenant,
-                        authorization.resource_tenant,
-                        authorization.requested_scopes_override,
-                        authorization.max_rotated_refresh_lifetime,
-                        clock.wall_now()?,
-                    )
-                    .await?;
+                let (outcome, _) = Box::pin(self.exchange_saml_refresh_token_using(
+                    &admitted,
+                    reserved_refresh,
+                    ExchangeCredentials::ProtectedFlow {
+                        provider: authorization.idp_credentials,
+                        expected_snapshot: snapshot,
+                        original: &idp_provenance,
+                        permit: &permit,
+                        deadline,
+                        authority: &check_authority,
+                    },
+                    authorization.id_jag_keys,
+                    authorization.idp_tenant,
+                    authorization.resource_tenant,
+                    authorization.requested_scopes_override,
+                    authorization.max_rotated_refresh_lifetime,
+                    clock.wall_now()?,
+                ))
+                .await?;
                 check_authority()?;
                 let refreshed = match outcome {
                     EnterpriseResponseOutcome::Success { value, .. } => value,
@@ -2290,23 +2289,22 @@ impl EnterpriseExchangeDriver {
                 };
                 check_stage2_authority()?;
                 let (id_jag, rotated_refresh_token) = refreshed.into_parts();
-                let (outcome, _) = self
-                    .exchange_reserved_saml_id_jag_using(
-                        &admitted,
-                        id_jag,
-                        authorization.subject_mappings,
-                        snapshot,
-                        ExchangeCredentials::ProtectedFlow {
-                            provider: authorization.resource_as_credentials,
-                            expected_snapshot: snapshot,
-                            original: &resource_as_provenance,
-                            permit: &permit,
-                            deadline,
-                            authority: &check_stage2_authority,
-                        },
-                        clock.wall_now()?,
-                    )
-                    .await?;
+                let (outcome, _) = Box::pin(self.exchange_reserved_saml_id_jag_using(
+                    &admitted,
+                    id_jag,
+                    authorization.subject_mappings,
+                    snapshot,
+                    ExchangeCredentials::ProtectedFlow {
+                        provider: authorization.resource_as_credentials,
+                        expected_snapshot: snapshot,
+                        original: &resource_as_provenance,
+                        permit: &permit,
+                        deadline,
+                        authority: &check_stage2_authority,
+                    },
+                    clock.wall_now()?,
+                ))
+                .await?;
                 check_stage2_authority()?;
                 let (access, cache) = match outcome {
                     EnterpriseResponseOutcome::Success { value, cache } => (value, cache),
@@ -3251,17 +3249,16 @@ impl EnterpriseExchangeDriver {
                 clock.wall_now()?,
             )
             .map_err(|err| map_saml_exchange_error(err, false))?;
-        let response = self
-            .dispatch_post(
-                &admitted,
-                &self.inner.idp_token_url,
-                &request,
-                deadline,
-                &credential,
-                Arc::clone(&permit),
-                check_reservation,
-            )
-            .await?;
+        let response = Box::pin(self.dispatch_post(
+            &admitted,
+            &self.inner.idp_token_url,
+            &request,
+            deadline,
+            &credential,
+            Arc::clone(&permit),
+            check_reservation,
+        ))
+        .await?;
         let observation = EnterpriseExchangeObservation {
             endpoint: profile.idp_token_endpoint().to_owned(),
             provenance: response.provenance().clone(),
@@ -3344,7 +3341,7 @@ impl EnterpriseExchangeDriver {
         ),
         EnterpriseExchangeError,
     > {
-        self.exchange_saml_refresh_token_using(
+        Box::pin(self.exchange_saml_refresh_token_using(
             cx,
             reserved_refresh,
             ExchangeCredentials::Protected {
@@ -3357,7 +3354,7 @@ impl EnterpriseExchangeDriver {
             requested_scopes_override,
             max_rotated_refresh_lifetime,
             received_at,
-        )
+        ))
         .await
     }
 
@@ -3462,17 +3459,16 @@ impl EnterpriseExchangeDriver {
                 clock.wall_now()?,
             )
             .map_err(|err| map_saml_exchange_error(err, false))?;
-        let response = self
-            .dispatch_post(
-                &admitted,
-                &self.inner.idp_token_url,
-                &request,
-                deadline,
-                &credential,
-                Arc::clone(&permit),
-                check_guards,
-            )
-            .await?;
+        let response = Box::pin(self.dispatch_post(
+            &admitted,
+            &self.inner.idp_token_url,
+            &request,
+            deadline,
+            &credential,
+            Arc::clone(&permit),
+            check_guards,
+        ))
+        .await?;
         let observation = EnterpriseExchangeObservation {
             endpoint: profile.idp_token_endpoint().to_owned(),
             provenance: response.provenance().clone(),
