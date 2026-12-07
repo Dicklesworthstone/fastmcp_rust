@@ -557,7 +557,7 @@ use crate::http_admission::{
 };
 
 use asupersync::bytes::BytesMut;
-#[cfg(any(feature = "legacy-2024-11-05", feature = "websocket"))]
+#[cfg(any(feature = "legacy-2024-11-05", all(test, feature = "websocket")))]
 use asupersync::channel::mpsc as asupersync_mpsc;
 use asupersync::codec::{Decoder, Encoder, Framed};
 #[cfg(feature = "legacy-2024-11-05")]
@@ -11435,7 +11435,7 @@ impl BoundWebSocketServer {
         if let Some(stats) = &self.server.stats {
             stats.connection_opened();
         }
-        let mut lifespan = match self.server.start_native_lifespan(cx).await {
+        let lifespan = match self.server.start_native_lifespan(cx).await {
             Ok(lifespan) => lifespan,
             Err(error) => {
                 self.server.graceful_shutdown_returning();
@@ -11446,7 +11446,7 @@ impl BoundWebSocketServer {
         let mut hosted_task_service = match self.server.start_hosted_task_service(cx).await {
             Ok(hosted) => hosted,
             Err(error) => {
-                if let Some(lifespan) = lifespan.as_mut() {
+                if let Some(mut lifespan) = lifespan {
                     let _ = lifespan.finish().await;
                 }
                 self.server.graceful_shutdown_returning();
