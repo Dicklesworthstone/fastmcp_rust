@@ -59,7 +59,7 @@ jobs:
           cargo test --locked --workspace --doc --all-features
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960
         with:
           tool: cargo-audit@0.22.2
           checksum: true
