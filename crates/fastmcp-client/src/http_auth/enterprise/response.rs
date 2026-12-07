@@ -1034,20 +1034,20 @@ pub struct EnterpriseHttpAuthorizationOutcome {
 fn authorization_stage_value<T>(
     stage: EnterpriseAuthorizationStage,
     outcome: EnterpriseResponseOutcome<T>,
-) -> Result<(T, EnterpriseCacheDiagnostics), EnterpriseHttpAuthorizationOutcome> {
+) -> Result<(T, EnterpriseCacheDiagnostics), Box<EnterpriseHttpAuthorizationOutcome>> {
     match outcome {
         EnterpriseResponseOutcome::Success { value, cache } => Ok((value, cache)),
         EnterpriseResponseOutcome::Denied { denial, cache } => {
-            Err(EnterpriseHttpAuthorizationOutcome {
+            Err(Box::new(EnterpriseHttpAuthorizationOutcome {
                 stage,
                 outcome: EnterpriseResponseOutcome::Denied { denial, cache },
-            })
+            }))
         }
         EnterpriseResponseOutcome::StepUpRequired { requirement, cache } => {
-            Err(EnterpriseHttpAuthorizationOutcome {
+            Err(Box::new(EnterpriseHttpAuthorizationOutcome {
                 stage,
                 outcome: EnterpriseResponseOutcome::StepUpRequired { requirement, cache },
-            })
+            }))
         }
     }
 }
@@ -1796,7 +1796,7 @@ impl EnterpriseExchangeDriver {
                 }
             }).await;
         };
-        deadline.run_with_credential(
+        Box::pin(deadline.run_with_credential(
             &admitted,
             async {
                 let (outcome, _) = self.exchange_oidc_code_using(
@@ -1808,7 +1808,7 @@ impl EnterpriseExchangeDriver {
                     EnterpriseAuthorizationStage::OidcCode, outcome,
                 ) {
                     Ok((assertion, _)) => assertion,
-                    Err(terminal) => return Ok(terminal),
+                    Err(terminal) => return Ok(*terminal),
                 };
                 let flow = assertion.authorization_code_evidence()
                     .ok_or(EnterpriseExchangeError::CodeFlowRejected(
@@ -1827,7 +1827,7 @@ impl EnterpriseExchangeDriver {
                     EnterpriseAuthorizationStage::IdJag, outcome,
                 ) {
                     Ok((exchanged, _)) => exchanged,
-                    Err(terminal) => return Ok(terminal),
+                    Err(terminal) => return Ok(*terminal),
                 };
                 let (outcome, _) = self.exchange_id_jag_using(
                     &admitted, exchanged, authorization.subject_mappings, snapshot,
@@ -1846,7 +1846,7 @@ impl EnterpriseExchangeDriver {
                     EnterpriseAuthorizationStage::AccessToken, outcome,
                 ) {
                     Ok(success) => success,
-                    Err(terminal) => return Ok(terminal),
+                    Err(terminal) => return Ok(*terminal),
                 };
                 let value = access.into_http_credential(
                     authorization.http_policy, Instant::now(), clock.wall_now()?,
@@ -1859,7 +1859,8 @@ impl EnterpriseExchangeDriver {
             },
             revoked,
             &check_authority,
-        ).await
+        ))
+        .await
     }
 
     /// Completes durable SAML replay reservation, Stage 1 RFC 8693 ID-JAG
@@ -2020,7 +2021,7 @@ impl EnterpriseExchangeDriver {
                         outcome,
                     ) {
                         Ok((exchanged, _)) => exchanged,
-                        Err(terminal) => return Ok(terminal),
+                        Err(terminal) => return Ok(*terminal),
                     };
                     let (outcome, _) = self
                         .exchange_reserved_saml_id_jag_using(
@@ -2045,7 +2046,7 @@ impl EnterpriseExchangeDriver {
                         outcome,
                     ) {
                         Ok(success) => success,
-                        Err(terminal) => return Ok(terminal),
+                        Err(terminal) => return Ok(*terminal),
                     };
                     let value = access
                         .into_http_credential(
