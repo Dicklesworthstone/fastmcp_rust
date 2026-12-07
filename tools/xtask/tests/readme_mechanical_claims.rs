@@ -1521,3 +1521,309 @@ fn planted_console_license_and_conformance_version_drifts_are_detected() {
         r#"Server::new("fastmcp-conformance", env!("CARGO_PKG_VERSION"))"#
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Claim 9 (bd-0bph1): OIDC exchange deadline, jwt-resource-auth module list,
+// FEATURE_PARITY.md §12 CLI parity, and AGENTS.md single RULE 0.5 header.
+// ---------------------------------------------------------------------------
+
+fn parse_duration_secs_const(source: &str, const_name: &str) -> Option<u64> {
+    let prefix = format!("pub const {const_name}: Duration = Duration::from_secs(");
+    let line = source.lines().find(|line| line.contains(prefix.as_str()))?;
+    let tail = line.split(prefix.as_str()).nth(1)?;
+    let digits = tail.split(')').next()?.trim();
+    digits.parse::<u64>().ok()
+}
+
+fn readme_oidc_deadline_contradiction(readme: &str, expected_secs: u64) -> Option<String> {
+    const HEADING: &str = "### Built-in OpenID authorization-code flow";
+    let section_start = readme.find(HEADING)?;
+    let rest = &readme[section_start + HEADING.len()..];
+    let section_end = rest.find("\n### ").unwrap_or(rest.len());
+    let section = &rest[..section_end];
+
+    let expected_phrase = format!("{expected_secs}-second ceiling");
+    if section.contains("five-second ceiling") {
+        return Some(format!(
+            "OIDC section still claims stale `five-second ceiling` instead of `{expected_phrase}`"
+        ));
+    }
+    if !section.contains(expected_phrase.as_str()) {
+        return Some(format!(
+            "OIDC section does not cite `{expected_phrase}` matching MAX_EXTERNAL_RS256_SIGNING_DEADLINE"
+        ));
+    }
+    if !section.contains("MAX_EXTERNAL_RS256_SIGNING_DEADLINE") {
+        return Some("OIDC section does not cite `MAX_EXTERNAL_RS256_SIGNING_DEADLINE`".to_owned());
+    }
+    None
+}
+
+fn jwt_resource_auth_provider_modules(providers_mod: &str) -> BTreeSet<String> {
+    let mut modules = BTreeSet::new();
+    let mut pending_jwt_cfg = false;
+    for raw_line in providers_mod.lines() {
+        let line = raw_line.trim();
+        if line == "#[cfg(feature = \"jwt-resource-auth\")]" {
+            pending_jwt_cfg = true;
+            continue;
+        }
+        if pending_jwt_cfg {
+            if let Some(rest) = line.strip_prefix("pub mod ")
+                && let Some(name) = rest.strip_suffix(';')
+                && !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            {
+                modules.insert(name.to_owned());
+            }
+            if !line.is_empty() && !line.starts_with("//") && !line.starts_with("#[") {
+                pending_jwt_cfg = false;
+            }
+        }
+    }
+    modules
+}
+
+fn missing_jwt_resource_auth_modules_in_row(row: &str, modules: &BTreeSet<String>) -> Vec<String> {
+    modules
+        .iter()
+        .filter(|module| !row.contains(&format!("`providers::{module}`")))
+        .cloned()
+        .collect()
+}
+
+fn cli_commands_enum_names(cli_main: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let Some(start) = cli_main.find("enum Commands {") else {
+        return names;
+    };
+    let tail = &cli_main[start..];
+    let Some(open) = tail.find('{') else {
+        return names;
+    };
+    let mut depth = 0i32;
+    let mut body_end = None;
+    for (offset, ch) in tail[open..].char_indices() {
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                body_end = Some(open + offset);
+                break;
+            }
+        }
+    }
+    let Some(end) = body_end else {
+        return names;
+    };
+    let body = &tail[open + 1..end];
+    let mut nested = 0i32;
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if nested == 0
+            && !line.is_empty()
+            && !line.starts_with("//")
+            && !line.starts_with('#')
+            && line.starts_with(|c: char| c.is_ascii_uppercase())
+        {
+            let ident: String = line
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !ident.is_empty() {
+                names.insert(ident.to_ascii_lowercase());
+            }
+        }
+        for ch in line.chars() {
+            if ch == '{' {
+                nested += 1;
+            } else if ch == '}' {
+                nested -= 1;
+            }
+        }
+    }
+    names
+}
+
+fn feature_parity_cli_section_issues(
+    feature_parity: &str,
+    commands: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    const HEADING: &str = "## 12. CLI Tooling";
+    let Some(start) = feature_parity.find(HEADING) else {
+        return vec!["missing `## 12. CLI Tooling` section".to_owned()];
+    };
+    let rest = &feature_parity[start + HEADING.len()..];
+    let end = rest.find("\n## ").unwrap_or(rest.len());
+    let section = &rest[..end];
+
+    for cmd in commands {
+        let needle = format!("`fastmcp {cmd}`");
+        if !section.contains(needle.as_str()) {
+            issues.push(format!("missing CLI subcommand `{cmd}` ({needle})"));
+        }
+    }
+    if section.contains("JSON/text/mcp") {
+        issues.push(
+            "false inspect output format claim `JSON/text/mcp` (`mcp` is rejected by InspectFormat)"
+                .to_owned(),
+        );
+    }
+    issues
+}
+
+fn agents_rule_05_header_count(agents_md: &str) -> usize {
+    agents_md
+        .lines()
+        .filter(|line| line.trim_start().starts_with("## RULE 0.5"))
+        .count()
+}
+
+#[test]
+fn readme_oidc_exchange_deadline_matches_protocol_constant() {
+    let root = repo_root();
+    let jose = read(&root.join("crates/fastmcp-protocol/src/jose.rs"));
+    let expected_secs = parse_duration_secs_const(&jose, "MAX_EXTERNAL_RS256_SIGNING_DEADLINE")
+        .expect("MAX_EXTERNAL_RS256_SIGNING_DEADLINE must be defined in jose.rs");
+    assert!(
+        expected_secs >= 10,
+        "unexpected MAX_EXTERNAL_RS256_SIGNING_DEADLINE={expected_secs}s"
+    );
+
+    let readme = read(&root.join("README.md"));
+    let contradiction = readme_oidc_deadline_contradiction(&readme, expected_secs);
+    assert!(
+        contradiction.is_none(),
+        "README OIDC exchange deadline drifted from MAX_EXTERNAL_RS256_SIGNING_DEADLINE ({expected_secs}s): {contradiction:?}"
+    );
+}
+
+#[test]
+fn planted_readme_oidc_exchange_deadline_drift_is_detected() {
+    let stale = "### Built-in OpenID authorization-code flow (current source tree)\n\
+                 Native token exchanges use one absolute five-second ceiling.\n\
+                 ### Next\n";
+    assert!(
+        readme_oidc_deadline_contradiction(stale, 30).is_some(),
+        "stale five-second ceiling text must be rejected"
+    );
+
+    let matching = "### Built-in OpenID authorization-code flow (current source tree)\n\
+                    Native token exchanges use one absolute 30-second ceiling\n\
+                    (`fastmcp_protocol::jose::MAX_EXTERNAL_RS256_SIGNING_DEADLINE`).\n\
+                    ### Next\n";
+    assert_eq!(readme_oidc_deadline_contradiction(matching, 30), None);
+    assert!(
+        readme_oidc_deadline_contradiction(matching, 15).is_some(),
+        "mismatched protocol constant value must be rejected"
+    );
+}
+
+#[test]
+fn readme_jwt_resource_auth_module_list_matches_providers_mod() {
+    let root = repo_root();
+    let providers_mod = read(&root.join("crates/fastmcp-server/src/providers/mod.rs"));
+    let modules = jwt_resource_auth_provider_modules(&providers_mod);
+    assert!(
+        modules.contains("jwt_resource")
+            && modules.contains("managed_jwks")
+            && modules.contains("introspection"),
+        "expected jwt-resource-auth provider modules in providers/mod.rs; found {modules:?}"
+    );
+
+    let readme = read(&root.join("README.md"));
+    let row = readme_inert_row(&readme);
+    let missing = missing_jwt_resource_auth_modules_in_row(row, &modules);
+    assert!(
+        missing.is_empty(),
+        "README feature-flag census omitted jwt-resource-auth provider module(s): {missing:?}"
+    );
+}
+
+#[test]
+fn planted_readme_jwt_resource_auth_module_omission_is_detected() {
+    let modules = BTreeSet::from([
+        "introspection".to_owned(),
+        "jwt_resource".to_owned(),
+        "managed_jwks".to_owned(),
+    ]);
+    let stale_row = "| **Feature flags that gate nothing** | gates `providers::jwt_resource` and `providers::managed_jwks` |";
+    assert_eq!(
+        missing_jwt_resource_auth_modules_in_row(stale_row, &modules),
+        vec!["introspection".to_owned()],
+        "stale row missing `providers::introspection` must flag exactly introspection"
+    );
+    let updated_row = "| **Feature flags that gate nothing** | gates `providers::jwt_resource`, `providers::managed_jwks`, and `providers::introspection` |";
+    assert!(missing_jwt_resource_auth_modules_in_row(updated_row, &modules).is_empty());
+}
+
+#[test]
+fn feature_parity_cli_section_matches_cli_commands_enum() {
+    let root = repo_root();
+    let cli_main = read(&root.join("crates/fastmcp-cli/src/main.rs"));
+    let commands = cli_commands_enum_names(&cli_main);
+    assert!(
+        commands.len() >= 12 && commands.contains("call") && commands.contains("complete"),
+        "failed to parse CLI Commands enum variants from fastmcp-cli/src/main.rs: {commands:?}"
+    );
+
+    let feature_parity = read(&root.join("FEATURE_PARITY.md"));
+    let issues = feature_parity_cli_section_issues(&feature_parity, &commands);
+    assert!(
+        issues.is_empty(),
+        "FEATURE_PARITY.md §12 CLI Tooling drifted from fastmcp-cli:\n  {}",
+        issues.join("\n  ")
+    );
+}
+
+#[test]
+fn planted_feature_parity_cli_drift_is_detected() {
+    let commands = BTreeSet::from([
+        "run".to_owned(),
+        "inspect".to_owned(),
+        "complete".to_owned(),
+    ]);
+    let stale = "## 12. CLI Tooling\n\
+                 | **`fastmcp run`** | ok |\n\
+                 | **`fastmcp inspect`** | JSON/text/mcp output formats |\n\
+                 ## 13. Advanced\n";
+    let issues = feature_parity_cli_section_issues(stale, &commands);
+    assert_eq!(
+        issues.len(),
+        2,
+        "must detect both missing `complete` subcommand and false `JSON/text/mcp` claim: {issues:?}"
+    );
+    assert!(issues.iter().any(|issue| issue.contains("complete")));
+    assert!(issues.iter().any(|issue| issue.contains("JSON/text/mcp")));
+
+    let clean = "## 12. CLI Tooling\n\
+                 | **`fastmcp run`** | ok |\n\
+                 | **`fastmcp inspect`** | text and json |\n\
+                 | **`fastmcp complete`** | completion |\n\
+                 ## 13. Advanced\n";
+    assert!(feature_parity_cli_section_issues(clean, &commands).is_empty());
+}
+
+#[test]
+fn agents_md_has_no_duplicate_rule_05_header() {
+    let agents = read(&repo_root().join("AGENTS.md"));
+    assert_eq!(
+        agents_rule_05_header_count(&agents),
+        1,
+        "AGENTS.md must contain exactly one `## RULE 0.5` section (neither duplicated nor missing)"
+    );
+}
+
+#[test]
+fn planted_agents_md_duplicate_rule_05_is_detected() {
+    let single = "## RULE 0\n## RULE 0.5: DSR ONLY\n## RULE NUMBER 1\n";
+    let duplicate = "## RULE 0\n## RULE 0.5: DSR ONLY\n---\n## RULE 0.5: DSR ONLY\n";
+    let missing = "## RULE 0\n## RULE NUMBER 1\n";
+    assert_eq!(agents_rule_05_header_count(single), 1);
+    assert_eq!(agents_rule_05_header_count(duplicate), 2);
+    assert_eq!(agents_rule_05_header_count(missing), 0);
+}
