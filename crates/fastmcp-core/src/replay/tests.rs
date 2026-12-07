@@ -75,6 +75,7 @@ enum Mode {
     SuccessDispatch(PersistentMacDispatch),
     Corrupt(u8),
     Pending,
+    YieldGeneration(u64, usize),
     CancelDuringPoll,
     PanicDuringPoll,
 }
@@ -89,6 +90,9 @@ struct Effects {
     stage: &'static str,
     ambient_io: bool,
     explicit_io: bool,
+    ambient_remote: bool,
+    explicit_remote: bool,
+    ambient_entropy: bool,
     task_matches: bool,
 }
 struct FixtureBackend {
@@ -116,6 +120,9 @@ impl FixtureBackend {
             stage,
             ambient_io: ambient.capabilities().io,
             explicit_io: cx.capabilities().io,
+            ambient_remote: ambient.capabilities().remote,
+            explicit_remote: cx.capabilities().remote,
+            ambient_entropy: ambient.capabilities().entropy,
             task_matches: ambient.task_id() == cx.task_id(),
         });
     }
@@ -124,6 +131,7 @@ struct MacProbe<'a> {
     backend: &'a FixtureBackend,
     cx: &'a Cx,
     request: Option<PersistentMacRequest>,
+    pending_polls: usize,
 }
 impl Future for MacProbe<'_> {
     type Output = Result<PersistentMacReply, PersistentMacFailure>;
@@ -132,6 +140,13 @@ impl Future for MacProbe<'_> {
         this.backend.observe("poll", this.cx);
         match this.backend.mode {
             Mode::Pending => return Poll::Pending,
+            Mode::YieldGeneration(generation, polls)
+                if this.request.as_ref().unwrap().generation() == generation
+                    && this.pending_polls < polls =>
+            {
+                this.pending_polls += 1;
+                return Poll::Pending;
+            }
             Mode::PanicDuringPoll => panic!("fixture provider panic"),
             Mode::CancelDuringPoll => this.cx.set_cancel_requested(true),
             _ => {}
@@ -191,6 +206,7 @@ impl PersistentHmacSha256Backend for FixtureBackend {
             backend: self,
             cx,
             request: Some(request),
+            pending_polls: 0,
         })
     }
     fn verify<'a>(
@@ -838,6 +854,118 @@ fn provider_construction_poll_and_drop_preserve_explicit_and_ambient_effect_limi
             assert!(effect.task_matches);
         }
         assert_eq!(lane.snapshot().unwrap(), ReplayMacSnapshot::default());
+    });
+}
+
+#[test]
+fn multi_generation_derivation_retains_effect_limits_after_the_caller_relaxes_them() {
+    crate::runtime::block_on(async {
+        let cx = Cx::current().unwrap();
+        for id_jag in [false, true] {
+            for restrict_effects in [false, true] {
+                let backend = FixtureBackend::new(Mode::YieldGeneration(1, 2));
+                let lane = lane(ReplayDigestLimits::default());
+                let engine = facade(&backend, &lane, 2, &[1]);
+                let compact = hash(1);
+                let mut pending = Box::pin(async {
+                    if id_jag {
+                        engine
+                            .derive_id_jag_jti(&cx, "idp", b"signed-jti", deadline(&cx))
+                            .await
+                    } else {
+                        engine
+                            .derive_identity_assertion(&cx, "idp", &compact, deadline(&cx))
+                            .await
+                    }
+                });
+                let mut task = Context::from_waker(Waker::noop());
+                assert!(pending.as_mut().poll(&mut task).is_pending());
+                {
+                    let mask = if restrict_effects {
+                        CapSet::<true, true, true, false, false>::MASK
+                    } else {
+                        CapSet::<true, true, true, true, true>::MASK
+                    };
+                    let _restriction = Cx::push_restriction(mask);
+                    assert!(pending.as_mut().poll(&mut task).is_pending());
+                }
+                // The first provider finishes after the caller's frame has
+                // relaxed. The next generation must inherit the whole
+                // operation's tighter ceiling, including at construction.
+                let Poll::Ready(result) = pending.as_mut().poll(&mut task) else {
+                    panic!("two-generation derivation did not complete");
+                };
+                let set = result.unwrap();
+                assert_eq!(set.aliases().len(), 2);
+                assert_eq!(backend.calls.load(Ordering::Relaxed), 2);
+                assert_eq!(backend.drops.load(Ordering::Relaxed), 2);
+                assert_eq!(lane.snapshot().unwrap(), ReplayMacSnapshot::default());
+                let effects = backend.effects.lock().unwrap();
+                let second_construction = effects
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, effect)| effect.stage == "construct")
+                    .nth(1)
+                    .map(|(index, _)| index)
+                    .unwrap();
+                for effect in &effects[second_construction..] {
+                    assert_eq!(effect.ambient_io, !restrict_effects);
+                    assert_eq!(effect.explicit_io, !restrict_effects);
+                    assert_eq!(effect.ambient_remote, !restrict_effects);
+                    assert_eq!(effect.explicit_remote, !restrict_effects);
+                    assert!(effect.ambient_entropy);
+                    assert!(effect.task_matches);
+                }
+                // The retained restriction belongs to this operation only.
+                let ambient = Cx::current().unwrap();
+                assert!(ambient.capabilities().io);
+                assert!(ambient.capabilities().remote);
+            }
+        }
+    });
+}
+
+#[test]
+fn entropy_revocation_while_pending_prevents_the_next_generation_dispatch() {
+    crate::runtime::block_on(async {
+        let cx = Cx::current().unwrap();
+        for id_jag in [false, true] {
+            let backend = FixtureBackend::new(Mode::YieldGeneration(1, 2));
+            let lane = lane(ReplayDigestLimits::default());
+            let engine = facade(&backend, &lane, 2, &[1]);
+            let compact = hash(1);
+            let mut pending = Box::pin(async {
+                if id_jag {
+                    engine
+                        .derive_id_jag_jti(&cx, "idp", b"signed-jti", deadline(&cx))
+                        .await
+                } else {
+                    engine
+                        .derive_identity_assertion(&cx, "idp", &compact, deadline(&cx))
+                        .await
+                }
+            });
+            let mut task = Context::from_waker(Waker::noop());
+            assert!(pending.as_mut().poll(&mut task).is_pending());
+            {
+                let _restriction =
+                    Cx::push_restriction(CapSet::<true, true, false, true, true>::MASK);
+                assert!(pending.as_mut().poll(&mut task).is_pending());
+            }
+            let Poll::Ready(result) = pending.as_mut().poll(&mut task) else {
+                panic!("entropy-revoked derivation remained pending");
+            };
+            assert_eq!(rejected(result), ReplayDigestError::CapabilityUnavailable);
+            // No partial alias set escapes and no second operation ID or
+            // provider request is created after entropy was revoked.
+            assert_eq!(backend.calls.load(Ordering::Relaxed), 1);
+            assert_eq!(backend.drops.load(Ordering::Relaxed), 1);
+            assert_eq!(backend.seen.lock().unwrap().len(), 1);
+            assert_eq!(lane.snapshot().unwrap(), ReplayMacSnapshot::default());
+            let effects = backend.effects.lock().unwrap();
+            assert!(effects.iter().skip(2).all(|effect| !effect.ambient_entropy));
+            assert!(Cx::current().unwrap().capabilities().entropy);
+        }
     });
 }
 

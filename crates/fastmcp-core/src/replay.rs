@@ -10,7 +10,9 @@
 use crate::combinator::BoxFuture;
 use crate::crypto::{Sha256Digest, draw_security_identifier, sha256_bounded};
 pub use crate::ingress::ReplayPurpose;
-use crate::runtime::{ProcessBoundToken, ProcessGenerationGuard, ambient_capability_ceiling};
+use crate::runtime::{
+    CallerContextFuture, ProcessBoundToken, ProcessGenerationGuard, ambient_capability_ceiling,
+};
 use asupersync::channel::oneshot;
 use asupersync::cx::cap::CapMask;
 use asupersync::time::Sleep;
@@ -654,6 +656,17 @@ impl PersistentReplayDigest {
         tuple: ReplayTuple<'_>,
         deadline: Time,
     ) -> Result<PersistentReplayAliasSet, ReplayDigestError> {
+        // The operation owns one ceiling across the entire ring. A provider's
+        // narrower resumed poll must also constrain the next generation's
+        // entropy draw, construction, polling and cleanup.
+        CallerContextFuture::new(cx, self.derive_inner(cx, tuple, deadline)).await
+    }
+    async fn derive_inner(
+        &self,
+        cx: &Cx,
+        tuple: ReplayTuple<'_>,
+        deadline: Time,
+    ) -> Result<PersistentReplayAliasSet, ReplayDigestError> {
         let deadline = self.admit_deadline(cx, deadline)?;
         let context_len = tuple.length(self.lane.limits.context_bytes)?;
         let _lease = self.lane.reserve(self.reservation_bytes(context_len)?)?;
@@ -702,6 +715,15 @@ impl PersistentReplayDigest {
         })
     }
     async fn verify(
+        &self,
+        cx: &Cx,
+        tuple: ReplayTuple<'_>,
+        alias: &PersistentReplayAlias,
+        deadline: Time,
+    ) -> Result<(), ReplayDigestError> {
+        CallerContextFuture::new(cx, self.verify_inner(cx, tuple, alias, deadline)).await
+    }
+    async fn verify_inner(
         &self,
         cx: &Cx,
         tuple: ReplayTuple<'_>,
