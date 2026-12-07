@@ -894,6 +894,17 @@ impl IdentityAssertionExchangeGuard {
         self.identity_expires_at_monotonic
     }
 
+    /// Shares the exact same process/restore quarantine fence between an
+    /// active SAML Stage-1b ID-JAG and its rotated refresh-token descendant.
+    pub(super) fn share_for_rotation(&self) -> Self {
+        Self {
+            process: self.process,
+            restore: self.restore.clone(),
+            identity_expires_at_monotonic: self.identity_expires_at_monotonic,
+            authorization_code_evidence: self.authorization_code_evidence.clone(),
+        }
+    }
+
     pub(super) fn check(&self) -> Result<(), IdentityAssertionReplayError> {
         self.process
             .verify()

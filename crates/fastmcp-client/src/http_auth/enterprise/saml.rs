@@ -48,9 +48,10 @@
 //! remain separate deployment responsibilities. The reserved entry points
 //! retain durable replay guards without manufacturing native acquisition proof.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use asupersync::security::SecretString;
@@ -87,8 +88,18 @@ use crate::http_auth::BoundBearerCredential;
 
 /// RFC 8693 §3 token type identifier for SAML 2.0 assertions.
 pub const SAML2_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:saml2";
+/// RFC 8693 §3 token type identifier for OAuth 2.0 refresh tokens (`COMPREHENSIVE_PLAN` §0.6).
+pub const REFRESH_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:refresh_token";
 /// Maximum entries retained by one in-process `SamlAssertionReplayGuard`.
 pub const MAX_SAML_REPLAY_ENTRIES: usize = 16_384;
+/// Maximum encoded size of an opaque SAML-exchanged refresh token held in memory.
+pub const MAX_SAML_REFRESH_TOKEN_BYTES: usize = 4_096;
+/// Default maximum number of refresh-token rotations permitted for one SAML custody chain.
+pub const DEFAULT_MAX_SAML_REFRESH_ROTATIONS: u32 = 16;
+/// Hard ceiling on permitted refresh-token rotations for one SAML custody chain.
+pub const MAX_SAML_REFRESH_ROTATIONS: u32 = 64;
+/// Hard ceiling on lifetime of a SAML-exchanged refresh token held in bounded custody (7 days).
+pub const MAX_SAML_REFRESH_TOKEN_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Maximum `application/x-www-form-urlencoded` body size for RFC 8693 SAML
 /// token exchange (fits a full `MAX_SAML_ASSERTION_BYTES` base64url payload
 /// plus bounded client credentials and exchange parameters).
@@ -120,6 +131,12 @@ pub enum SamlExchangeError {
     ExchangeEncoding(EnterpriseExchangeError),
     /// Signed ID-JAG response admission failed.
     ResponseRejected(EnterpriseResponseError),
+    /// SAML refresh-token custody was explicitly revoked before or during exchange.
+    RefreshTokenRevoked,
+    /// SAML refresh-token rotation budget reached its configured ceiling.
+    RefreshTokenRotationExhausted,
+    /// IdP returned an unchanged or previously consumed refresh token instead of rotating.
+    RefreshTokenReuseDetected,
 }
 
 impl fmt::Display for SamlExchangeError {
@@ -151,6 +168,15 @@ impl fmt::Display for SamlExchangeError {
             }
             Self::ExchangeEncoding(err) => err.fmt(formatter),
             Self::ResponseRejected(err) => err.fmt(formatter),
+            Self::RefreshTokenRevoked => {
+                formatter.write_str("SAML refresh-token custody has been revoked")
+            }
+            Self::RefreshTokenRotationExhausted => {
+                formatter.write_str("SAML refresh-token rotation ceiling reached")
+            }
+            Self::RefreshTokenReuseDetected => {
+                formatter.write_str("SAML refresh-token replay or non-rotation detected")
+            }
         }
     }
 }
@@ -1087,6 +1113,658 @@ pub(super) fn build_saml_to_id_jag_exchange_request_with_secret(
         metadata_valid_until: grant.metadata_valid_until,
         saml_effective_expires_at: grant.effective_expires_at,
         saml_tenant_attribute_name: grant.tenant_attribute_name,
+    };
+    Ok((request, pending))
+}
+
+fn validate_opaque_refresh_token(token: &SecretString) -> Result<Sha256Digest, SamlExchangeError> {
+    let raw = token.as_str();
+    if raw.is_empty()
+        || raw.len() > MAX_SAML_REFRESH_TOKEN_BYTES
+        || raw.bytes().any(|b| !(0x21..=0x7e).contains(&b))
+    {
+        return Err(SamlExchangeError::ResponseRejected(
+            EnterpriseResponseError::InvalidResponse,
+        ));
+    }
+    sha256_bounded(raw.as_bytes(), MAX_SAML_REFRESH_TOKEN_BYTES)
+        .map_err(|_| SamlExchangeError::ResponseRejected(EnterpriseResponseError::InvalidResponse))
+}
+
+/// Cloneable revocation handle shared across an entire SAML refresh-token
+/// rotation family (`COMPREHENSIVE_PLAN` §0.6).
+///
+/// Revoking this handle immediately invalidates the active
+/// [`SamlRefreshTokenCustody`] and every rotated descendant in the same family,
+/// refusing dispatch and response admission fail-closed.
+#[derive(Clone, Debug)]
+pub struct SamlRefreshTokenRevocationHandle {
+    revoked: Arc<AtomicBool>,
+}
+
+impl SamlRefreshTokenRevocationHandle {
+    /// Irreversibly revokes this SAML refresh-token family.
+    pub fn revoke(&self) {
+        self.revoked.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns whether this refresh-token family has been revoked.
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::SeqCst)
+    }
+}
+
+/// Bounded, zeroizing, non-cloneable custody owner for a SAML-exchanged
+/// RFC 8693 refresh token (`COMPREHENSIVE_PLAN` §0.6).
+///
+/// Consuming this owner in [`build_saml_refresh_token_to_id_jag_request`] (or
+/// [`super::response::EnterpriseExchangeDriver::exchange_saml_refresh_token_for_id_jag_with_provider`])
+/// enforces single-use consumption, rotation-cap bounds, family-wide replay /
+/// non-rotation detection, revocation propagation, metadata expiry clamping,
+/// and strict SAML branch provenance preservation.
+///
+/// Never exposes raw refresh-token bytes in `Debug`, `Display`, or getters,
+/// and zeroizes the token buffer on drop.
+pub struct SamlRefreshTokenCustody {
+    token: SecretString,
+    token_digest: Sha256Digest,
+    consumed_digests: BTreeSet<Sha256Digest>,
+    generation: u64,
+    max_rotations: u32,
+    revoked: Arc<AtomicBool>,
+    profile: EnterpriseProfile,
+    response_policy: EnterpriseResponsePolicy,
+    granted_scopes: RequestedEnterpriseScopeSet,
+    saml_identity: NormalizedEnterpriseIdentity,
+    saml_policy_generation: u64,
+    saml_assertion: VerifiedSamlAssertion,
+    saml_metadata_digest: Sha256Digest,
+    metadata_valid_until: Option<SystemTime>,
+    saml_effective_expires_at: SystemTime,
+    saml_tenant_attribute_name: String,
+    expires_at: SystemTime,
+}
+
+impl SamlRefreshTokenCustody {
+    /// Returns a cloneable revocation handle bound to this refresh-token family.
+    #[must_use]
+    pub fn revocation_handle(&self) -> SamlRefreshTokenRevocationHandle {
+        SamlRefreshTokenRevocationHandle {
+            revoked: Arc::clone(&self.revoked),
+        }
+    }
+
+    /// Irreversibly revokes this refresh-token family.
+    pub fn revoke(&self) {
+        self.revoked.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns whether this refresh-token family has been revoked.
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::SeqCst)
+    }
+
+    /// Current rotation generation (1 for the initial SAML-exchanged token).
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Maximum permitted rotations configured for this custody chain.
+    #[must_use]
+    pub const fn max_rotations(&self) -> u32 {
+        self.max_rotations
+    }
+
+    /// Remaining rotations allowed before custody refuses further rotation.
+    #[must_use]
+    pub fn remaining_rotations(&self) -> u32 {
+        let used = u32::try_from(self.generation.saturating_sub(1)).unwrap_or(u32::MAX);
+        self.max_rotations.saturating_sub(used)
+    }
+
+    /// Effective expiry clamped to response lifetime, custody ceiling, and IdP metadata expiry.
+    #[must_use]
+    pub const fn expires_at(&self) -> SystemTime {
+        self.expires_at
+    }
+
+    #[must_use]
+    pub const fn profile(&self) -> &EnterpriseProfile {
+        &self.profile
+    }
+
+    #[must_use]
+    pub const fn response_policy(&self) -> EnterpriseResponsePolicy {
+        self.response_policy
+    }
+
+    #[must_use]
+    pub const fn saml_identity(&self) -> &NormalizedEnterpriseIdentity {
+        &self.saml_identity
+    }
+
+    #[must_use]
+    pub fn granted_scopes(&self) -> &[String] {
+        self.granted_scopes.as_slice()
+    }
+
+    #[must_use]
+    pub const fn metadata_valid_until(&self) -> Option<SystemTime> {
+        self.metadata_valid_until
+    }
+
+    #[must_use]
+    pub const fn token_digest(&self) -> Sha256Digest {
+        self.token_digest
+    }
+}
+
+impl fmt::Debug for SamlRefreshTokenCustody {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SamlRefreshTokenCustody")
+            .field("generation", &self.generation)
+            .field("max_rotations", &self.max_rotations)
+            .field("revoked", &self.is_revoked())
+            .field("saml_identity", &self.saml_identity)
+            .field("granted_scopes", &self.granted_scopes.as_slice())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Pending Stage 1a RFC 8693 SAML-to-refresh-token exchange awaiting bounded
+/// IdP response admission (`COMPREHENSIVE_PLAN` §0.6).
+pub struct PendingSamlRefreshTokenExchange {
+    profile: EnterpriseProfile,
+    response_policy: EnterpriseResponsePolicy,
+    requested_scopes: RequestedEnterpriseScopeSet,
+    saml_identity: NormalizedEnterpriseIdentity,
+    saml_policy_generation: u64,
+    saml_assertion: VerifiedSamlAssertion,
+    saml_metadata_digest: Sha256Digest,
+    metadata_valid_until: Option<SystemTime>,
+    saml_effective_expires_at: SystemTime,
+    saml_tenant_attribute_name: String,
+}
+
+impl PendingSamlRefreshTokenExchange {
+    #[must_use]
+    pub const fn requested_scopes(&self) -> &RequestedEnterpriseScopeSet {
+        &self.requested_scopes
+    }
+
+    /// Consumes this pending exchange, validates the RFC 8693 refresh-token
+    /// response (`issued_token_type=urn:ietf:params:oauth:token-type:refresh_token`,
+    /// `token_type=N_A`, bounded positive `expires_in`, scope subset), and
+    /// places the token under zeroizing [`SamlRefreshTokenCustody`].
+    pub fn admit_refresh_token_response(
+        self,
+        response: EnterpriseTokenResponse<'_>,
+        max_lifetime: Duration,
+        max_rotations: u32,
+        received_at: SystemTime,
+    ) -> Result<EnterpriseResponseOutcome<SamlRefreshTokenCustody>, SamlExchangeError> {
+        if max_lifetime.is_zero()
+            || max_lifetime > MAX_SAML_REFRESH_TOKEN_LIFETIME
+            || max_rotations > MAX_SAML_REFRESH_ROTATIONS
+        {
+            return Err(SamlExchangeError::InvalidConfiguration);
+        }
+        if self
+            .metadata_valid_until
+            .is_some_and(|exp| received_at >= exp)
+        {
+            return Err(SamlExchangeError::Verification(
+                SamlVerificationError::Expired,
+            ));
+        }
+        if received_at >= self.saml_effective_expires_at {
+            return Err(SamlExchangeError::AssertionExpired);
+        }
+        let outcome = self
+            .profile
+            .admit_saml_refresh_token_wire(
+                response,
+                &self.requested_scopes,
+                self.response_policy,
+                max_lifetime,
+                received_at,
+            )
+            .map_err(SamlExchangeError::ResponseRejected)?;
+        match outcome {
+            EnterpriseResponseOutcome::Success {
+                value: (token, granted_scopes, mut expires_at),
+                cache,
+            } => {
+                let token_digest = validate_opaque_refresh_token(&token)?;
+                if let Some(md_exp) = self.metadata_valid_until {
+                    expires_at = expires_at.min(md_exp);
+                }
+                if expires_at <= received_at {
+                    return Err(SamlExchangeError::AssertionExpired);
+                }
+                let mut consumed_digests = BTreeSet::new();
+                consumed_digests.insert(token_digest);
+                Ok(EnterpriseResponseOutcome::Success {
+                    value: SamlRefreshTokenCustody {
+                        token,
+                        token_digest,
+                        consumed_digests,
+                        generation: 1,
+                        max_rotations,
+                        revoked: Arc::new(AtomicBool::new(false)),
+                        profile: self.profile,
+                        response_policy: self.response_policy,
+                        granted_scopes,
+                        saml_identity: self.saml_identity,
+                        saml_policy_generation: self.saml_policy_generation,
+                        saml_assertion: self.saml_assertion,
+                        saml_metadata_digest: self.saml_metadata_digest,
+                        metadata_valid_until: self.metadata_valid_until,
+                        saml_effective_expires_at: self.saml_effective_expires_at,
+                        saml_tenant_attribute_name: self.saml_tenant_attribute_name,
+                        expires_at,
+                    },
+                    cache,
+                })
+            }
+            EnterpriseResponseOutcome::Denied { denial, cache } => {
+                Ok(EnterpriseResponseOutcome::Denied { denial, cache })
+            }
+            EnterpriseResponseOutcome::StepUpRequired { requirement, cache } => {
+                Ok(EnterpriseResponseOutcome::StepUpRequired { requirement, cache })
+            }
+        }
+    }
+}
+
+/// Consumes a one-shot [`VerifiedSamlAssertionGrant`] and builds the Stage 1a
+/// confidential RFC 8693 SAML-to-refresh-token `GuardedHttpRequest`
+/// (`subject_token_type=urn:ietf:params:oauth:token-type:saml2`,
+/// `requested_token_type=urn:ietf:params:oauth:token-type:refresh_token`).
+pub fn build_saml_to_refresh_token_exchange_request(
+    grant: VerifiedSamlAssertionGrant,
+    profile: &EnterpriseProfile,
+    client_secret: &EnterpriseClientSecret,
+    requested_scopes_override: Option<&RequestedEnterpriseScopeSet>,
+    now: SystemTime,
+) -> Result<(GuardedHttpRequest, PendingSamlRefreshTokenExchange), SamlExchangeError> {
+    build_saml_to_refresh_token_exchange_request_with_secret(
+        grant,
+        profile,
+        client_secret.as_str(),
+        requested_scopes_override,
+        now,
+    )
+}
+
+pub(super) fn build_saml_to_refresh_token_exchange_request_with_secret(
+    grant: VerifiedSamlAssertionGrant,
+    profile: &EnterpriseProfile,
+    client_secret: &str,
+    requested_scopes_override: Option<&RequestedEnterpriseScopeSet>,
+    now: SystemTime,
+) -> Result<(GuardedHttpRequest, PendingSamlRefreshTokenExchange), SamlExchangeError> {
+    if grant.profile != *profile {
+        return Err(SamlExchangeError::ProfileMismatch);
+    }
+    if grant.metadata_valid_until.is_some_and(|exp| now >= exp) {
+        return Err(SamlExchangeError::Verification(
+            SamlVerificationError::Expired,
+        ));
+    }
+    if now >= grant.effective_expires_at {
+        return Err(SamlExchangeError::AssertionExpired);
+    }
+
+    let effective_scopes = if let Some(override_scopes) = requested_scopes_override {
+        let allowed = profile.requested_scopes().as_slice();
+        if (!allowed.is_empty() && override_scopes.as_slice().is_empty())
+            || !override_scopes
+                .as_slice()
+                .iter()
+                .all(|s| allowed.contains(s))
+        {
+            return Err(SamlExchangeError::ScopeExpansion);
+        }
+        override_scopes.clone()
+    } else {
+        profile.requested_scopes().clone()
+    };
+
+    let scope_wire = effective_scopes.as_wire_value();
+    let mut fields: Vec<(&str, &str)> = vec![
+        ("grant_type", TOKEN_EXCHANGE_GRANT),
+        ("requested_token_type", REFRESH_TOKEN_TYPE),
+        ("subject_token_type", SAML2_TOKEN_TYPE),
+        ("subject_token", grant.encoded_subject_token.as_str()),
+        ("audience", profile.resource_as_issuer()),
+        ("resource", profile.resource().as_str()),
+    ];
+    if let Some(ref scope) = scope_wire {
+        fields.push(("scope", scope.as_str()));
+    }
+
+    let request = build_confidential_token_request_with_limit(
+        profile.idp_authentication(),
+        profile.idp_client_id(),
+        client_secret,
+        &mut fields,
+        MAX_SAML_EXCHANGE_FORM_BYTES,
+    )
+    .map_err(SamlExchangeError::ExchangeEncoding)?;
+
+    let pending = PendingSamlRefreshTokenExchange {
+        profile: grant.profile,
+        response_policy: grant.response_policy,
+        requested_scopes: effective_scopes,
+        saml_identity: grant.identity,
+        saml_policy_generation: grant.policy_generation,
+        saml_assertion: grant.assertion,
+        saml_metadata_digest: grant.metadata_digest,
+        metadata_valid_until: grant.metadata_valid_until,
+        saml_effective_expires_at: grant.effective_expires_at,
+        saml_tenant_attribute_name: grant.tenant_attribute_name,
+    };
+    Ok((request, pending))
+}
+
+/// Output of Stage 1b (`refresh_token -> ID-JAG`): the signed
+/// [`SamlExchangedIdJag`] paired with an optional rotated
+/// [`SamlRefreshTokenCustody`] belonging to the same revocation family.
+pub struct SamlRefreshedIdJag {
+    id_jag: SamlExchangedIdJag,
+    rotated_refresh_token: Option<SamlRefreshTokenCustody>,
+}
+
+impl SamlRefreshedIdJag {
+    #[must_use]
+    pub const fn id_jag(&self) -> &SamlExchangedIdJag {
+        &self.id_jag
+    }
+
+    #[must_use]
+    pub const fn rotated_refresh_token(&self) -> Option<&SamlRefreshTokenCustody> {
+        self.rotated_refresh_token.as_ref()
+    }
+
+    /// Splits the Stage 1b result into the Stage-2 ID-JAG owner and any
+    /// rotated refresh-token custody owner.
+    #[must_use]
+    pub fn into_parts(self) -> (SamlExchangedIdJag, Option<SamlRefreshTokenCustody>) {
+        (self.id_jag, self.rotated_refresh_token)
+    }
+}
+
+/// Pending Stage 1b RFC 8693 refresh-token-to-ID-JAG exchange awaiting signed
+/// ID-JAG admission and optional refresh-token rotation checks.
+pub struct PendingSamlRefreshIdJagExchange {
+    consumed_digests: BTreeSet<Sha256Digest>,
+    generation: u64,
+    max_rotations: u32,
+    revoked: Arc<AtomicBool>,
+    profile: EnterpriseProfile,
+    response_policy: EnterpriseResponsePolicy,
+    granted_refresh_scopes: RequestedEnterpriseScopeSet,
+    requested_scopes: RequestedEnterpriseScopeSet,
+    saml_identity: NormalizedEnterpriseIdentity,
+    saml_policy_generation: u64,
+    saml_assertion: VerifiedSamlAssertion,
+    saml_metadata_digest: Sha256Digest,
+    metadata_valid_until: Option<SystemTime>,
+    saml_effective_expires_at: SystemTime,
+    saml_tenant_attribute_name: String,
+    refresh_expires_at: SystemTime,
+}
+
+impl PendingSamlRefreshIdJagExchange {
+    #[must_use]
+    pub const fn requested_scopes(&self) -> &RequestedEnterpriseScopeSet {
+        &self.requested_scopes
+    }
+
+    /// Admits the signed ID-JAG response and validates any rotated
+    /// `refresh_token` against the rotation ceiling, family-wide reuse set,
+    /// revocation flag, and metadata/custody expiry bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_id_jag_response(
+        mut self,
+        response: EnterpriseTokenResponse<'_>,
+        id_jag_keys: &IdJagVerificationKeys,
+        idp_tenant: TenantExpectation<'_>,
+        resource_tenant: ResourceTenantExpectation<'_>,
+        max_rotated_refresh_lifetime: Duration,
+        received_at: SystemTime,
+    ) -> Result<EnterpriseResponseOutcome<SamlRefreshedIdJag>, SamlExchangeError> {
+        if max_rotated_refresh_lifetime.is_zero()
+            || max_rotated_refresh_lifetime > MAX_SAML_REFRESH_TOKEN_LIFETIME
+        {
+            return Err(SamlExchangeError::InvalidConfiguration);
+        }
+        if self.revoked.load(Ordering::SeqCst) {
+            return Err(SamlExchangeError::RefreshTokenRevoked);
+        }
+        if self
+            .metadata_valid_until
+            .is_some_and(|exp| received_at >= exp)
+        {
+            return Err(SamlExchangeError::Verification(
+                SamlVerificationError::Expired,
+            ));
+        }
+        if received_at >= self.refresh_expires_at {
+            return Err(SamlExchangeError::AssertionExpired);
+        }
+        let tenant_matches = match (self.saml_identity.tenant(), idp_tenant) {
+            (None, TenantExpectation::SingleTenant) => true,
+            (Some(actual), TenantExpectation::Exact(expected)) => actual == expected,
+            _ => false,
+        };
+        if !tenant_matches {
+            return Err(SamlExchangeError::ProfileMismatch);
+        }
+        let outcome = self
+            .profile
+            .admit_id_jag_response_with_optional_refresh(
+                response,
+                id_jag_keys,
+                idp_tenant,
+                resource_tenant,
+                self.response_policy,
+                received_at,
+            )
+            .map_err(SamlExchangeError::ResponseRejected)?;
+        match outcome {
+            EnterpriseResponseOutcome::Success {
+                value: (id_jag, rotated_token),
+                cache,
+            } => {
+                if self.revoked.load(Ordering::SeqCst) {
+                    return Err(SamlExchangeError::RefreshTokenRevoked);
+                }
+                if !id_jag
+                    .granted_scopes()
+                    .iter()
+                    .all(|s| self.requested_scopes.as_slice().contains(s))
+                {
+                    return Err(SamlExchangeError::ScopeExpansion);
+                }
+                let rotated_refresh_token = if let Some(new_token) = rotated_token {
+                    let next_generation = self
+                        .generation
+                        .checked_add(1)
+                        .ok_or(SamlExchangeError::RefreshTokenRotationExhausted)?;
+                    if next_generation - 1 > u64::from(self.max_rotations) {
+                        return Err(SamlExchangeError::RefreshTokenRotationExhausted);
+                    }
+                    let new_digest = validate_opaque_refresh_token(&new_token)?;
+                    if !self.consumed_digests.insert(new_digest) {
+                        return Err(SamlExchangeError::RefreshTokenReuseDetected);
+                    }
+                    let mut rotated_expiry = received_at
+                        .checked_add(max_rotated_refresh_lifetime)
+                        .ok_or(SamlExchangeError::AssertionExpired)?;
+                    if let Some(md_exp) = self.metadata_valid_until {
+                        rotated_expiry = rotated_expiry.min(md_exp);
+                    }
+                    if rotated_expiry <= received_at {
+                        return Err(SamlExchangeError::AssertionExpired);
+                    }
+                    Some(SamlRefreshTokenCustody {
+                        token: new_token,
+                        token_digest: new_digest,
+                        consumed_digests: self.consumed_digests,
+                        generation: next_generation,
+                        max_rotations: self.max_rotations,
+                        revoked: self.revoked,
+                        profile: self.profile,
+                        response_policy: self.response_policy,
+                        granted_scopes: self.granted_refresh_scopes,
+                        saml_identity: self.saml_identity.clone(),
+                        saml_policy_generation: self.saml_policy_generation,
+                        saml_assertion: self.saml_assertion.clone(),
+                        saml_metadata_digest: self.saml_metadata_digest,
+                        metadata_valid_until: self.metadata_valid_until,
+                        saml_effective_expires_at: self.saml_effective_expires_at,
+                        saml_tenant_attribute_name: self.saml_tenant_attribute_name.clone(),
+                        expires_at: rotated_expiry,
+                    })
+                } else {
+                    None
+                };
+                // Clamp SAML validity to the earliest of the original SAML
+                // assertion bound and the active refresh-token expiry so a
+                // refresh token can never widen the original assertion bound.
+                let effective_saml_bound = self
+                    .saml_effective_expires_at
+                    .min(self.refresh_expires_at);
+                let exchanged = SamlExchangedIdJag {
+                    id_jag,
+                    saml_identity: self.saml_identity,
+                    saml_policy_generation: self.saml_policy_generation,
+                    saml_assertion: self.saml_assertion,
+                    saml_metadata_digest: self.saml_metadata_digest,
+                    metadata_valid_until: self.metadata_valid_until,
+                    saml_effective_expires_at: effective_saml_bound,
+                    saml_tenant_attribute_name: self.saml_tenant_attribute_name,
+                };
+                Ok(EnterpriseResponseOutcome::Success {
+                    value: SamlRefreshedIdJag {
+                        id_jag: exchanged,
+                        rotated_refresh_token,
+                    },
+                    cache,
+                })
+            }
+            EnterpriseResponseOutcome::Denied { denial, cache } => {
+                Ok(EnterpriseResponseOutcome::Denied { denial, cache })
+            }
+            EnterpriseResponseOutcome::StepUpRequired { requirement, cache } => {
+                Ok(EnterpriseResponseOutcome::StepUpRequired { requirement, cache })
+            }
+        }
+    }
+}
+
+/// Consumes a one-use [`SamlRefreshTokenCustody`] owner and builds the Stage 1b
+/// confidential RFC 8693 refresh-token-to-ID-JAG `GuardedHttpRequest`
+/// (`subject_token_type=urn:ietf:params:oauth:token-type:refresh_token`,
+/// `requested_token_type=urn:ietf:params:oauth:token-type:id-jag`).
+pub fn build_saml_refresh_token_to_id_jag_request(
+    custody: SamlRefreshTokenCustody,
+    profile: &EnterpriseProfile,
+    client_secret: &EnterpriseClientSecret,
+    requested_scopes_override: Option<&RequestedEnterpriseScopeSet>,
+    now: SystemTime,
+) -> Result<(GuardedHttpRequest, PendingSamlRefreshIdJagExchange), SamlExchangeError> {
+    build_saml_refresh_token_to_id_jag_request_with_secret(
+        custody,
+        profile,
+        client_secret.as_str(),
+        requested_scopes_override,
+        now,
+    )
+}
+
+pub(super) fn build_saml_refresh_token_to_id_jag_request_with_secret(
+    custody: SamlRefreshTokenCustody,
+    profile: &EnterpriseProfile,
+    client_secret: &str,
+    requested_scopes_override: Option<&RequestedEnterpriseScopeSet>,
+    now: SystemTime,
+) -> Result<(GuardedHttpRequest, PendingSamlRefreshIdJagExchange), SamlExchangeError> {
+    if custody.is_revoked() {
+        return Err(SamlExchangeError::RefreshTokenRevoked);
+    }
+    if custody.profile != *profile {
+        return Err(SamlExchangeError::ProfileMismatch);
+    }
+    if custody.metadata_valid_until.is_some_and(|exp| now >= exp) {
+        return Err(SamlExchangeError::Verification(
+            SamlVerificationError::Expired,
+        ));
+    }
+    if now >= custody.expires_at {
+        return Err(SamlExchangeError::AssertionExpired);
+    }
+
+    let effective_scopes = if let Some(override_scopes) = requested_scopes_override {
+        let allowed = custody.granted_scopes.as_slice();
+        if (!allowed.is_empty() && override_scopes.as_slice().is_empty())
+            || !override_scopes
+                .as_slice()
+                .iter()
+                .all(|s| allowed.contains(s))
+        {
+            return Err(SamlExchangeError::ScopeExpansion);
+        }
+        override_scopes.clone()
+    } else {
+        custody.granted_scopes.clone()
+    };
+
+    let scope_wire = effective_scopes.as_wire_value();
+    let mut fields: Vec<(&str, &str)> = vec![
+        ("grant_type", TOKEN_EXCHANGE_GRANT),
+        ("requested_token_type", ID_JAG_TOKEN_TYPE),
+        ("subject_token_type", REFRESH_TOKEN_TYPE),
+        ("subject_token", custody.token.as_str()),
+        ("audience", profile.resource_as_issuer()),
+        ("resource", profile.resource().as_str()),
+    ];
+    if let Some(ref scope) = scope_wire {
+        fields.push(("scope", scope.as_str()));
+    }
+
+    let request = build_confidential_token_request_with_limit(
+        profile.idp_authentication(),
+        profile.idp_client_id(),
+        client_secret,
+        &mut fields,
+        MAX_SAML_EXCHANGE_FORM_BYTES,
+    )
+    .map_err(SamlExchangeError::ExchangeEncoding)?;
+
+    let pending = PendingSamlRefreshIdJagExchange {
+        consumed_digests: custody.consumed_digests,
+        generation: custody.generation,
+        max_rotations: custody.max_rotations,
+        revoked: custody.revoked,
+        profile: custody.profile,
+        response_policy: custody.response_policy,
+        granted_refresh_scopes: custody.granted_scopes,
+        requested_scopes: effective_scopes,
+        saml_identity: custody.saml_identity,
+        saml_policy_generation: custody.saml_policy_generation,
+        saml_assertion: custody.saml_assertion,
+        saml_metadata_digest: custody.saml_metadata_digest,
+        metadata_valid_until: custody.metadata_valid_until,
+        saml_effective_expires_at: custody.saml_effective_expires_at,
+        saml_tenant_attribute_name: custody.saml_tenant_attribute_name,
+        refresh_expires_at: custody.expires_at,
     };
     Ok((request, pending))
 }
@@ -4905,6 +5583,838 @@ pub(in crate::http_auth) mod tests {
                 "revoked credential pre-check must not burn replay aliases"
             );
             idp_provider.revoke();
+        });
+    }
+
+    #[test]
+    fn saml_section_06_refresh_token_hop_enforces_custody_rotation_revocation_and_negatives() {
+        use super::super::credentials::EnterpriseCredentialRole;
+        use super::super::credentials::tests::CredentialStoreFixture;
+        use super::super::http::EnterpriseHttpPolicy;
+        use super::super::identity::EnterpriseSamlSubjectMappingTable;
+        use super::super::policy::EnterpriseClientAuthentication;
+        use super::super::replay::tests::ExchangeReplayFixture;
+        use super::super::response::tests::{
+            ScriptedExchangePoster, driver_with_poster, ok_exchange_response,
+            profile_for_http_resource, protected_exchange_provider, run_exchange_async,
+        };
+        use std::sync::Arc;
+
+        run_exchange_async(async {
+            let cx = asupersync::Cx::current().unwrap();
+            let resource = CanonicalHttpUrl::parse("https://mcp.example/mcp").unwrap();
+            let profile = profile_for_http_resource(
+                &["read"],
+                EnterpriseClientAuthentication::ClientSecretBasic,
+                EnterpriseClientAuthentication::ClientSecretPost,
+                resource.as_str(),
+                30,
+            );
+            let policy = saml_policy(&saml_metadata_xml());
+            let saml_mappings = EnterpriseSamlSubjectMappingTable::from_trusted_configuration(
+                &profile,
+                &policy,
+                saml_subject_configuration(&profile),
+                vec![saml_subject_row()],
+                now(),
+            )
+            .unwrap();
+            let id_jag_keys = id_jag_keys_for_profile(&profile);
+            let metadata_deadline = Instant::now() + Duration::from_secs(60);
+            let http_policy = EnterpriseHttpPolicy::new(
+                profile.clone(),
+                saml_mappings.snapshot().clone(),
+                metadata_deadline,
+                metadata_deadline,
+            )
+            .unwrap();
+            let cred_fixture = CredentialStoreFixture::new(&cx).await;
+            let (idp_provider, _) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &profile,
+                saml_mappings.snapshot(),
+                EnterpriseCredentialRole::Idp,
+                "saml-s06-idp-secret",
+            )
+            .await;
+            let (ras_provider, _) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &profile,
+                saml_mappings.snapshot(),
+                EnterpriseCredentialRole::ResourceAuthorizationServer,
+                "saml-s06-ras-secret",
+            )
+            .await;
+            let replay_fixture = ExchangeReplayFixture::new(&cx);
+
+            let refresh_body_gen1 = serde_json::to_vec(&json!({
+                "access_token": "saml-refresh-gen1-secret-value",
+                "issued_token_type": REFRESH_TOKEN_TYPE,
+                "token_type": "N_A",
+                "expires_in": 1800,
+                "scope": "read"
+            }))
+            .unwrap();
+            let mut id_jag_val_gen1: serde_json::Value =
+                serde_json::from_slice(&saml_id_jag_body_for_resource(resource.as_str())).unwrap();
+            id_jag_val_gen1["refresh_token"] = json!("saml-refresh-gen2-rotated-value");
+            let id_jag_bytes_with_rot1 = serde_json::to_vec(&id_jag_val_gen1).unwrap();
+
+            let mut id_jag_val_gen2: serde_json::Value =
+                serde_json::from_slice(&saml_id_jag_body_for_resource(resource.as_str())).unwrap();
+            id_jag_val_gen2["refresh_token"] = json!("saml-refresh-gen3-rotated-value");
+            let id_jag_bytes_with_rot2 = serde_json::to_vec(&id_jag_val_gen2).unwrap();
+
+            let mut access_body = saml_access_body();
+            access_body["resource"] = json!(resource.as_str());
+            let access_bytes = serde_json::to_vec(&access_body).unwrap();
+
+            // 1. Positive: full §0.6 chain SAML -> refresh_token (gen1) -> rotated
+            //    refresh_token (gen2) + ID-JAG -> Stage 2 access token -> BoundBearerCredential,
+            //    followed by a second rotation gen2 -> gen3.
+            let poster = ScriptedExchangePoster::new(vec![
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    refresh_body_gen1.clone(),
+                )),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    id_jag_bytes_with_rot1.clone(),
+                )),
+                Ok(ok_exchange_response(
+                    "as.example",
+                    "test-root-rev-1",
+                    access_bytes.clone(),
+                )),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    id_jag_bytes_with_rot2.clone(),
+                )),
+            ]);
+            let (driver, _) = driver_with_poster(profile.clone(), Arc::clone(&poster));
+            let reserved = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_ok_1",
+            )
+            .await
+            .unwrap();
+            let (stage1a, _) = driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    reserved,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    2,
+                    now(),
+                )
+                .await
+                .expect("Stage 1a SAML -> refresh_token must succeed");
+            let EnterpriseResponseOutcome::Success {
+                value: refresh_gen1,
+                ..
+            } = stage1a
+            else {
+                panic!("expected Success refresh token custody from Stage 1a");
+            };
+            assert_eq!(refresh_gen1.generation(), 1);
+            assert_eq!(refresh_gen1.remaining_rotations(), 2);
+            assert_eq!(refresh_gen1.granted_scopes(), &["read".to_owned()]);
+            // Debug redaction: zero raw refresh-token secret bytes exposed.
+            let debug_text = format!("{refresh_gen1:?}");
+            assert!(!debug_text.contains("saml-refresh-gen1-secret-value"));
+            let family_handle = refresh_gen1.revocation_handle();
+            assert!(!family_handle.is_revoked());
+
+            let (stage1b_1, _) = driver
+                .exchange_saml_refresh_token_for_id_jag_with_provider(
+                    &cx,
+                    refresh_gen1,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    now(),
+                )
+                .await
+                .expect("Stage 1b refresh_token -> ID-JAG must succeed");
+            let EnterpriseResponseOutcome::Success {
+                value: refreshed_1, ..
+            } = stage1b_1
+            else {
+                panic!("expected Success ID-JAG + rotated refresh token from Stage 1b");
+            };
+            let (id_jag_1, rotated_gen2) = refreshed_1.into_parts();
+            let refresh_gen2 = rotated_gen2.expect("expected rotated gen-2 refresh token");
+            assert_eq!(refresh_gen2.generation(), 2);
+            assert_eq!(refresh_gen2.remaining_rotations(), 1);
+
+            let (stage2, _) = driver
+                .exchange_reserved_saml_id_jag_for_access_token_with_provider(
+                    &cx,
+                    id_jag_1,
+                    &saml_mappings,
+                    saml_mappings.snapshot(),
+                    &ras_provider,
+                    now(),
+                )
+                .await
+                .expect("Stage 2 ID-JAG -> access token must succeed");
+            let EnterpriseResponseOutcome::Success {
+                value: bound_access,
+                ..
+            } = stage2
+            else {
+                panic!("expected Success bound access token from Stage 2");
+            };
+            let bearer = bound_access
+                .into_http_credential(&http_policy, Instant::now(), now())
+                .expect("§0.6 SAML token must bind to EnterpriseHttpPolicy");
+            assert_eq!(bearer.resource().as_str(), resource.as_str());
+
+            // Second rotation gen2 -> gen3 succeeds while within max_rotations=2.
+            let (stage1b_2, _) = driver
+                .exchange_saml_refresh_token_for_id_jag_with_provider(
+                    &cx,
+                    refresh_gen2,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    now(),
+                )
+                .await
+                .expect("second rotation within max_rotations=2 must succeed");
+            let EnterpriseResponseOutcome::Success {
+                value: refreshed_2, ..
+            } = stage1b_2
+            else {
+                panic!("expected Success on second rotation");
+            };
+            let (_id_jag_2, rotated_gen3) = refreshed_2.into_parts();
+            let refresh_gen3 = rotated_gen3.expect("expected rotated gen-3 refresh token");
+            assert_eq!(refresh_gen3.generation(), 3);
+            assert_eq!(refresh_gen3.remaining_rotations(), 0);
+
+            // Inspect wire forms sent on Stage 1a and Stage 1b.
+            let recorded = poster.take_recorded();
+            assert_eq!(recorded.len(), 4);
+            let form_1a = std::str::from_utf8(&recorded[0].body).unwrap();
+            assert!(form_1a.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange"));
+            assert!(form_1a.contains("subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Asaml2"));
+            assert!(form_1a.contains("requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Arefresh_token"));
+            let form_1b = std::str::from_utf8(&recorded[1].body).unwrap();
+            assert!(form_1b.contains("subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Arefresh_token"));
+            assert!(form_1b.contains("requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aid-jag"));
+            assert!(form_1b.contains("subject_token=saml-refresh-gen1-secret-value"));
+
+            // 2. Planted negative (RH-5): Family revocation handle invalidates rotated
+            //    gen-3 descendant BEFORE HTTP dispatch (zero network traffic).
+            family_handle.revoke();
+            assert!(refresh_gen3.is_revoked());
+            let rev_poster = ScriptedExchangePoster::new(vec![]);
+            let (rev_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&rev_poster));
+            let rev_err = rev_driver
+                .exchange_saml_refresh_token_for_id_jag_with_provider(
+                    &cx,
+                    refresh_gen3,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    now(),
+                )
+                .await
+                .err()
+                .expect("revoked family handle must refuse rotated descendant");
+            assert_eq!(rev_err, EnterpriseExchangeError::ReservationRejected);
+            assert!(rev_poster.take_recorded().is_empty());
+
+            // 3. Planted negative (RH-5): IdP echoing unchanged refresh_token (non-rotation
+            //    replay) MUST fail closed!
+            let mut static_replay_jag: serde_json::Value =
+                serde_json::from_slice(&saml_id_jag_body_for_resource(resource.as_str())).unwrap();
+            static_replay_jag["refresh_token"] = json!("saml-refresh-gen1-secret-value");
+            let replay_poster = ScriptedExchangePoster::new(vec![
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    refresh_body_gen1.clone(),
+                )),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    serde_json::to_vec(&static_replay_jag).unwrap(),
+                )),
+            ]);
+            let (replay_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&replay_poster));
+            let reserved_replay = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_nonrot_1",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: nonrot_custody,
+                ..
+            } = replay_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    reserved_replay,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    4,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected initial refresh token");
+            };
+            let nonrot_err = replay_driver
+                .exchange_saml_refresh_token_for_id_jag_with_provider(
+                    &cx,
+                    nonrot_custody,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    now(),
+                )
+                .await
+                .err()
+                .expect("non-rotating echoed refresh_token must fail closed");
+            assert_eq!(
+                nonrot_err,
+                EnterpriseExchangeError::ResponseRejected(
+                    EnterpriseResponseError::PolicyBindingMismatch
+                )
+            );
+
+            // 4. Planted negative (RH-5): Rotation ceiling exhaustion (`max_rotations=0`
+            //    refuses any rotated refresh_token returned by the IdP).
+            let cap_poster = ScriptedExchangePoster::new(vec![
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    refresh_body_gen1.clone(),
+                )),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    id_jag_bytes_with_rot1.clone(),
+                )),
+            ]);
+            let (cap_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&cap_poster));
+            let reserved_cap = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_rotcap_1",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: zero_rot_custody,
+                ..
+            } = cap_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    reserved_cap,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    0,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected zero-rotation custody");
+            };
+            let cap_err = cap_driver
+                .exchange_saml_refresh_token_for_id_jag_with_provider(
+                    &cx,
+                    zero_rot_custody,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    now(),
+                )
+                .await
+                .err()
+                .expect("rotation past max_rotations=0 must fail closed");
+            assert_eq!(
+                cap_err,
+                EnterpriseExchangeError::ResponseRejected(
+                    EnterpriseResponseError::PolicyBindingMismatch
+                )
+            );
+
+            // 5. Planted negative (RH-5): Wrong issued_token_type / Bearer token_type on
+            //    Stage 1a MUST be rejected by wire admission!
+            let bad_type_body = serde_json::to_vec(&json!({
+                "access_token": "not-a-refresh-token",
+                "issued_token_type": ID_JAG_TOKEN_TYPE,
+                "token_type": "N_A",
+                "expires_in": 600,
+                "scope": "read"
+            }))
+            .unwrap();
+            let bad_poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+                "idp.example",
+                "test-root-rev-1",
+                bad_type_body,
+            ))]);
+            let (bad_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&bad_poster));
+            let reserved_bad = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_badtype_1",
+            )
+            .await
+            .unwrap();
+            let bad_err = bad_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    reserved_bad,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    2,
+                    now(),
+                )
+                .await
+                .err()
+                .expect("wrong issued_token_type on Stage 1a must fail closed");
+            assert_eq!(
+                bad_err,
+                EnterpriseExchangeError::ResponseRejected(EnterpriseResponseError::InvalidResponse)
+            );
+
+            // 6. Planted negative (RH-5): Scope expansion on Stage 1b fails closed before
+            //    credential acquisition or network dispatch.
+            let scope_poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+                "idp.example",
+                "test-root-rev-1",
+                refresh_body_gen1,
+            ))]);
+            let (scope_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&scope_poster));
+            let reserved_scope = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_scope_1",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: scope_custody,
+                ..
+            } = scope_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    reserved_scope,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    2,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected refresh custody");
+            };
+            let expanded = RequestedEnterpriseScopeSet::from_literals(vec![
+                "read".to_owned(),
+                "admin".to_owned(),
+            ])
+            .unwrap();
+            let scope_err = scope_driver
+                .exchange_saml_refresh_token_for_id_jag_with_provider(
+                    &cx,
+                    scope_custody,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    Some(&expanded),
+                    Duration::from_secs(3600),
+                    now(),
+                )
+                .await
+                .err()
+                .expect("scope expansion on Stage 1b must fail closed");
+            assert_eq!(scope_err, EnterpriseExchangeError::InvalidPolicy);
+            assert_eq!(
+                scope_poster.take_recorded().len(),
+                1,
+                "rejected scope expansion must not dispatch Stage 1b POST"
+            );
+
+            idp_provider.revoke();
+            ras_provider.revoke();
+        });
+    }
+
+    #[test]
+    fn authorize_http_saml_with_provider_delivers_live_loopback_https_mcp_requests_and_enforces_revocation()
+    {
+        use super::super::credentials::EnterpriseCredentialRole;
+        use super::super::credentials::tests::CredentialStoreFixture;
+        use super::super::http::EnterpriseHttpPolicy;
+        use super::super::identity::EnterpriseSamlSubjectMappingTable;
+        use super::super::policy::EnterpriseClientAuthentication;
+        use super::super::replay::IdentityAssertionFlowEvidence;
+        use super::super::replay::tests::ExchangeReplayFixture;
+        use super::super::response::{
+            EnterpriseAuthorizationStage, EnterpriseHttpSamlAuthorization,
+        };
+        use super::super::response::tests::{
+            ScriptedExchangePoster, driver_with_poster, ok_exchange_response,
+            profile_for_http_resource, protected_exchange_provider,
+        };
+        use crate::{ClientBuilder, ClientProtocolPlan};
+        use asupersync::io::{AsyncReadExt, AsyncWriteExt};
+        use asupersync::net::TcpListener;
+        use asupersync::runtime::{RuntimeBuilder, reactor::create_reactor};
+        use asupersync::tls::{Certificate, CertificateChain, PrivateKey, TlsAcceptorBuilder};
+        use fastmcp_protocol::protocol_policy::ProtocolPolicy;
+        use fastmcp_protocol::{CoreResult, FINAL_PROTOCOL_VERSION, FinalCoreResult};
+        use std::future::poll_fn;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::task::Poll;
+
+        // TEST ONLY self-signed root + leaf valid for 127.0.0.1 / localhost (2020-2049).
+        const TEST_ROOT_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----\nMIIBgzCCASmgAwIBAgICA+kwCgYIKoZIzj0EAwIwJzElMCMGA1UEAwwcRmFzdE1D\nUCBPQXV0aCBURVNUIE9OTFkgUm9vdDAeFw0yMDAxMDEwMDAwMDBaFw00OTEyMzEw\nMDAwMDBaMCcxJTAjBgNVBAMMHEZhc3RNQ1AgT0F1dGggVEVTVCBPTkxZIFJvb3Qw\nWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS5t2O8JZ0hNjgI38E9Ov6i6mKoDRGo\nApMsykFkvgb6Zm9/5gCZ90eIKw7aWgK6iNs7lbtVY9mysZBIqm6pKQO2o0UwQzAS\nBgNVHRMBAf8ECDAGAQH/AgEAMA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQU6QNI\nrmvMiLoV3jIoCyohXARwI8gwCgYIKoZIzj0EAwIDSAAwRQIgCKOrW3vhzUJ2EyuY\nvQUTdqGFhy0zEHj4ITFLvXPz1X8CIQCLKD4EKCvS/zkBSu/6uee1WV9d97UpK3yW\nX/aCEJ5+hA==\n-----END CERTIFICATE-----\n";
+        const TEST_LEAF_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----\nMIIBjjCCATSgAwIBAgICA+owCgYIKoZIzj0EAwIwJzElMCMGA1UEAwwcRmFzdE1D\nUCBPQXV0aCBURVNUIE9OTFkgUm9vdDAeFw0yMDAxMDEwMDAwMDBaFw00OTEyMzEw\nMDAwMDBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49\nAwEHA0IABPPKylLna9VpWAlpshHBhSsQHNOv3BaEGX4HSBhHiBVel0ce+qfHF15O\n0T63Zlp7TtxlMdEY+rPpgioSFDQVadijYzBhMAwGA1UdEwEB/wQCMAAwLAYDVR0R\nBCUwI4IJbG9jYWxob3N0hwR/AAABhxAAAAAAAAAAAAAAAAAAAAABMBMGA1UdJQQM\nMAoGCCsGAQUFBwMBMA4GA1UdDwEB/wQEAwIHgDAKBggqhkjOPQQDAgNIADBFAiEA\n6qrAr2qp/t6K62T9Et2mUU/zfd4kJb+ekyoAim1yTFcCICb6SdVY2fg15/SXf0vE\nIvYelqtTk8FQInCEcIxvfF3m\n-----END CERTIFICATE-----\n";
+        const TEST_KEY_PEM: &[u8] = b"-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcCe44IBKhbw+D/s7\nBjDHOOV0g+EoxFno7VJGKhJeer2hRANCAATzyspS52vVaVgJabIRwYUrEBzTr9wW\nhBl+B0gYR4gVXpdHHvqnxxdeTtE+t2Zae07cZTHRGPqz6YIqEhQ0FWnY\n-----END PRIVATE KEY-----\n";
+
+        let runtime = RuntimeBuilder::current_thread()
+            .with_reactor(create_reactor().unwrap())
+            .blocking_threads(0, 4)
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let cx = asupersync::Cx::current().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let acceptor = TlsAcceptorBuilder::new(
+                CertificateChain::from_pem(TEST_LEAF_PEM).unwrap(),
+                PrivateKey::from_pem(TEST_KEY_PEM).unwrap(),
+            )
+            .alpn_protocols(vec![b"http/1.1".to_vec()])
+            .build()
+            .unwrap();
+            let root = Certificate::from_pem(TEST_ROOT_PEM).unwrap().remove(0);
+
+            let resource = CanonicalHttpUrl::parse(&format!("https://{addr}/mcp")).unwrap();
+            let profile = profile_for_http_resource(
+                &["read"],
+                EnterpriseClientAuthentication::ClientSecretBasic,
+                EnterpriseClientAuthentication::ClientSecretPost,
+                resource.as_str(),
+                30,
+            );
+            let policy = saml_policy(&saml_metadata_xml());
+            let saml_mappings = EnterpriseSamlSubjectMappingTable::from_trusted_configuration(
+                &profile,
+                &policy,
+                saml_subject_configuration(&profile),
+                vec![saml_subject_row()],
+                now(),
+            )
+            .unwrap();
+            let id_jag_keys = id_jag_keys_for_profile(&profile);
+            let metadata_deadline = Instant::now() + Duration::from_secs(60);
+            let http_policy = EnterpriseHttpPolicy::new(
+                profile.clone(),
+                saml_mappings.snapshot().clone(),
+                metadata_deadline,
+                metadata_deadline,
+            )
+            .unwrap();
+            let cred_fixture = CredentialStoreFixture::new(&cx).await;
+            let (idp_provider, _) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &profile,
+                saml_mappings.snapshot(),
+                EnterpriseCredentialRole::Idp,
+                "saml-live-tls-idp-secret",
+            )
+            .await;
+            let (ras_provider, _) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &profile,
+                saml_mappings.snapshot(),
+                EnterpriseCredentialRole::ResourceAuthorizationServer,
+                "saml-live-tls-ras-secret",
+            )
+            .await;
+            let replay_fixture = ExchangeReplayFixture::new(&cx);
+
+            let mut access_body = saml_access_body();
+            access_body["resource"] = json!(resource.as_str());
+            let id_jag_bytes = saml_id_jag_body_for_resource(resource.as_str());
+            let access_bytes = serde_json::to_vec(&access_body).unwrap();
+            let poster = ScriptedExchangePoster::new(vec![
+                Ok(ok_exchange_response("idp.example", "test-root-rev-1", id_jag_bytes)),
+                Ok(ok_exchange_response("as.example", "test-root-rev-1", access_bytes)),
+            ]);
+            let (driver, _) = driver_with_poster(profile.clone(), Arc::clone(&poster));
+            let xml_ok = sign_saml_assertion_xml("_saml_live_tls_1", "alice-corp");
+            let grant = policy
+                .admit_assertion_grant(
+                    &profile,
+                    &xml_ok,
+                    Some("_authn_req_tls"),
+                    &SamlAssertionReplayGuard::new(64).unwrap(),
+                    now(),
+                )
+                .unwrap();
+            let auth = driver
+                .authorize_http_saml_with_provider(
+                    &cx,
+                    grant,
+                    IdentityAssertionFlowEvidence::new([91; 32], [92; 32]).unwrap(),
+                    EnterpriseHttpSamlAuthorization {
+                        idp_credentials: &idp_provider,
+                        resource_as_credentials: &ras_provider,
+                        replay: replay_fixture.owner(),
+                        id_jag_keys: &id_jag_keys,
+                        subject_mappings: &saml_mappings,
+                        http_policy: &http_policy,
+                        idp_tenant: TenantExpectation::SingleTenant,
+                        resource_tenant: ResourceTenantExpectation::SingleTenant,
+                        requested_scopes_override: None,
+                        deadline: cx.now().saturating_add_nanos(30_000_000_000),
+                    },
+                    now(),
+                )
+                .await
+                .expect("authorize_http_saml_with_provider must succeed");
+            assert_eq!(auth.stage, EnterpriseAuthorizationStage::AccessToken);
+            let EnterpriseResponseOutcome::Success {
+                value: credential, ..
+            } = auth.outcome
+            else {
+                panic!("expected BoundBearerCredential");
+            };
+
+            let mcp_posts = Arc::new(AtomicUsize::new(0));
+            let serve_two_tls_requests = async {
+                for expected_method in ["server/discover", "tools/call"] {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut tls = acceptor.accept(socket).await.unwrap();
+                    let mut bytes = Vec::new();
+                    let mut buf = [0u8; 2048];
+                    let end = loop {
+                        let n = tls.read(&mut buf).await.unwrap();
+                        assert!(n > 0 && bytes.len() + n <= 32 * 1024);
+                        bytes.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = std::str::from_utf8(&bytes[..end]).unwrap().to_owned();
+                    assert!(head.starts_with("POST /mcp HTTP/1.1\r\n"));
+                    let headers: BTreeMap<String, String> = head
+                        .lines()
+                        .skip(1)
+                        .filter_map(|line| {
+                            line.split_once(':').map(|(k, v)| {
+                                (k.to_ascii_lowercase(), v.trim().to_owned())
+                            })
+                        })
+                        .collect();
+                    let content_length: usize = headers["content-length"].parse().unwrap();
+                    while bytes.len() < end + content_length {
+                        let n = tls.read(&mut buf).await.unwrap();
+                        assert!(n > 0 && bytes.len() + n <= 32 * 1024);
+                        bytes.extend_from_slice(&buf[..n]);
+                    }
+                    assert_eq!(
+                        headers.get("authorization").map(String::as_str),
+                        Some("Bearer saml-final-opaque-token"),
+                        "live HTTPS MCP request must carry the SAML-exchanged bearer token"
+                    );
+                    assert_eq!(
+                        headers.get("mcp-protocol-version").map(String::as_str),
+                        Some(FINAL_PROTOCOL_VERSION)
+                    );
+                    let envelope: serde_json::Value =
+                        serde_json::from_slice(&bytes[end..end + content_length]).unwrap();
+                    assert_eq!(envelope["method"].as_str(), Some(expected_method));
+                    assert_eq!(
+                        envelope["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]
+                            ["extensions"]["io.modelcontextprotocol/enterprise-managed-authorization"],
+                        json!({}),
+                        "live HTTPS MCP request must carry exact empty enterprise declaration"
+                    );
+                    mcp_posts.fetch_add(1, Ordering::SeqCst);
+                    let id = envelope["id"].clone();
+                    let result = if expected_method == "server/discover" {
+                        json!({
+                            "resultType": "complete",
+                            "supportedVersions": [FINAL_PROTOCOL_VERSION],
+                            "capabilities": { "tools": {} },
+                            "_meta": { "io.modelcontextprotocol/serverInfo": { "name": "saml-tls-peer", "version": "1" } },
+                            "ttlMs": 60_000,
+                            "cacheScope": "private"
+                        })
+                    } else {
+                        json!({
+                            "resultType": "complete",
+                            "content": [{ "type": "text", "text": "saml-tls-ok" }],
+                            "isError": false
+                        })
+                    };
+                    let body = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result
+                    }))
+                    .unwrap();
+                    let wire = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    tls.write_all(wire.as_bytes()).await.unwrap();
+                    tls.flush().await.unwrap();
+                }
+            };
+
+            let plan = ClientProtocolPlan::http(
+                ProtocolPolicy::ModernOnly,
+                Some(resource.clone()),
+                None,
+                None,
+                "saml-live-tls".to_owned(),
+                "saml-live-tls".to_owned(),
+                "https".to_owned(),
+                1,
+                1,
+                0,
+            )
+            .unwrap();
+            let drive_client = async {
+                let mut client = ClientBuilder::new()
+                    .protocol_plan(plan)
+                    .http_bearer_credential(credential)
+                    .http_resource_root_certificate(resource.clone(), root)
+                    .unwrap()
+                    .connect_http_client_with_cx(&cx)
+                    .await
+                    .expect("live loopback HTTPS connect with SAML credential must succeed");
+                let call_result = client
+                    .call_tool(&cx, "saml_echo", json!({"msg": "tls"}))
+                    .await
+                    .expect("live loopback HTTPS tools/call with SAML credential must succeed");
+                let CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) = call_result
+                else {
+                    panic!("expected Final ToolsCall result over live HTTPS");
+                };
+                assert!(!result.is_error);
+                assert_eq!(result.content.len(), 1);
+                client
+            };
+
+            let mut server_fut = std::pin::pin!(serve_two_tls_requests);
+            let mut client_fut = std::pin::pin!(drive_client);
+            let mut server_done = false;
+            let mut client_out = None;
+            let mut client = poll_fn(|task| {
+                if !server_done && server_fut.as_mut().poll(task).is_ready() {
+                    server_done = true;
+                }
+                if client_out.is_none()
+                    && let Poll::Ready(c) = client_fut.as_mut().poll(task)
+                {
+                    client_out = Some(c);
+                }
+                if server_done && client_out.is_some() {
+                    Poll::Ready(client_out.take().unwrap())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            assert_eq!(mcp_posts.load(Ordering::SeqCst), 2);
+
+            // Planted negative (RH-5): Revoking EnterpriseHttpPolicy immediately blocks
+            // subsequent live HTTPS calls BEFORE touching TLS (zero new server requests).
+            http_policy.revoke();
+            let revoked_call = client
+                .call_tool(&cx, "saml_echo", json!({"msg": "after-revoke"}))
+                .await;
+            assert!(
+                revoked_call.is_err(),
+                "revoked EnterpriseHttpPolicy must refuse subsequent live HTTPS call"
+            );
+            assert_eq!(
+                mcp_posts.load(Ordering::SeqCst),
+                2,
+                "revoked call must fail locally before opening a TLS connection"
+            );
+            let mut noop_cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                listener.poll_accept(&mut noop_cx).is_pending(),
+                "revoked call must not initiate any TCP/TLS accept"
+            );
+
+            idp_provider.revoke();
+            ras_provider.revoke();
         });
     }
 }

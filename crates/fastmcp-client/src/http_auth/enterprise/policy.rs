@@ -562,6 +562,30 @@ impl RequestedEnterpriseScopeSet {
         }
         Ok(IdJagGrantedScopeSet { scopes: granted })
     }
+
+    /// Admits the IdP-granted scope set on an RFC 8693 SAML-to-refresh-token
+    /// exchange. An unchanged grant may omit `scope`; narrowing requires a
+    /// strict nonempty subset; an empty request requires omission.
+    pub(super) fn admit_refresh_grant(
+        &self,
+        response_scope: Option<&str>,
+    ) -> Result<Self, EnterprisePolicyError> {
+        if self.scopes.is_empty() {
+            return if response_scope.is_none() {
+                Ok(Self { scopes: Vec::new() })
+            } else {
+                Err(EnterprisePolicyError::ScopeMismatch)
+            };
+        }
+        match response_scope {
+            None => Ok(self.clone()),
+            Some(scope) => {
+                let granted = scope_string(scope)?;
+                require_scope_subset(&granted, &self.scopes)?;
+                Ok(Self { scopes: granted })
+            }
+        }
+    }
 }
 
 /// The literal IdP grant admitted jointly with the request and signed claim.

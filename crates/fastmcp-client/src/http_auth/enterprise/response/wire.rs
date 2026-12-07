@@ -40,8 +40,8 @@ pub(super) struct Body {
     pub access_token: Option<SecretString>,
     #[serde(default, deserialize_with = "secret")]
     pub id_token: Option<SecretString>,
-    #[serde(default)]
-    refresh_token: Presence,
+    #[serde(default, deserialize_with = "secret")]
+    pub refresh_token: Option<SecretString>,
     #[serde(default, deserialize_with = "present")]
     pub token_type: Option<String>,
     #[serde(default, deserialize_with = "present")]
@@ -87,7 +87,9 @@ pub(super) fn admit(
     admit_security_document(SecurityDocumentKind::TokenResponse, response.body)
         .map_err(|_| Error::InvalidResponse)?;
     let body: Body = serde_json::from_slice(response.body).map_err(|_| Error::InvalidResponse)?;
-    if body.refresh_token.0
+    let disallow_refresh =
+        stage != EnterpriseTokenResponseStage::SamlRefreshToIdJag || body.error.is_some();
+    if (disallow_refresh && body.refresh_token.is_some())
         || body.authorization_details.0
         || body.cnf.0
         || body.act.0
@@ -113,8 +115,12 @@ pub(super) fn admit(
             return Err(Error::InvalidResponse);
         }
         if error == "insufficient_user_authentication" {
-            if stage != EnterpriseTokenResponseStage::IdJag
-                || response.status != 400
+            if !matches!(
+                stage,
+                EnterpriseTokenResponseStage::IdJag
+                    | EnterpriseTokenResponseStage::SamlRefreshToken
+                    | EnterpriseTokenResponseStage::SamlRefreshToIdJag
+            ) || response.status != 400
                 || body
                     .max_age
                     .is_some_and(|age| age > maximum_authentication_age_seconds)
@@ -184,11 +190,25 @@ pub(super) fn admit(
                 return Err(Error::InvalidResponse);
             }
         }
-        EnterpriseTokenResponseStage::IdJag => {
+        EnterpriseTokenResponseStage::IdJag | EnterpriseTokenResponseStage::SamlRefreshToIdJag => {
             if body.id_token.is_some()
                 || body.resource.is_some()
                 || body.issued_token_type.as_deref()
                     != Some("urn:ietf:params:oauth:token-type:id-jag")
+                || !body
+                    .token_type
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("N_A"))
+            {
+                return Err(Error::InvalidResponse);
+            }
+        }
+        EnterpriseTokenResponseStage::SamlRefreshToken => {
+            if body.id_token.is_some()
+                || body.resource.is_some()
+                || body.expires_in.is_none()
+                || body.issued_token_type.as_deref()
+                    != Some("urn:ietf:params:oauth:token-type:refresh_token")
                 || !body
                     .token_type
                     .as_deref()

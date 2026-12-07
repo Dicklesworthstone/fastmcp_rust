@@ -119,6 +119,8 @@ pub struct EnterpriseTokenResponse<'a> {
 enum EnterpriseTokenResponseStage {
     OidcCode,
     IdJag,
+    SamlRefreshToken,
+    SamlRefreshToIdJag,
     AccessToken,
 }
 
@@ -683,6 +685,119 @@ impl EnterpriseProfile {
             cache,
         })
     }
+
+    pub(super) fn admit_saml_refresh_token_wire(
+        &self,
+        response: EnterpriseTokenResponse<'_>,
+        requested_scopes: &RequestedEnterpriseScopeSet,
+        policy: EnterpriseResponsePolicy,
+        max_lifetime: Duration,
+        received_at: SystemTime,
+    ) -> Result<
+        EnterpriseResponseOutcome<(SecretString, RequestedEnterpriseScopeSet, SystemTime)>,
+        EnterpriseResponseError,
+    > {
+        let (body, cache) = wire::admit(
+            &response,
+            EnterpriseTokenResponseStage::SamlRefreshToken,
+            self.idp_authentication() == EnterpriseClientAuthentication::ClientSecretBasic,
+            policy.maximum_step_up_age.as_secs(),
+        )?;
+        let wire::AdmittedBody::Success(body) = body else {
+            return terminal(body, cache);
+        };
+        let token = body
+            .access_token
+            .ok_or(EnterpriseResponseError::InvalidResponse)?;
+        let granted_scopes = requested_scopes
+            .admit_refresh_grant(body.scope.as_deref())
+            .map_err(|_| EnterpriseResponseError::ScopeRejected)?;
+        let max_seconds = max_lifetime.as_secs().max(1);
+        let expires_at = bounded_expiry(
+            received_at,
+            body.expires_in,
+            max_seconds,
+            max_lifetime,
+            None,
+        )?;
+        Ok(EnterpriseResponseOutcome::Success {
+            value: (token, granted_scopes, expires_at),
+            cache,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn admit_id_jag_response_with_optional_refresh(
+        &self,
+        response: EnterpriseTokenResponse<'_>,
+        keys: &IdJagVerificationKeys,
+        idp_tenant: TenantExpectation<'_>,
+        resource_tenant: ResourceTenantExpectation<'_>,
+        policy: EnterpriseResponsePolicy,
+        received_at: SystemTime,
+    ) -> Result<
+        EnterpriseResponseOutcome<(EnterpriseIdJagResponse, Option<SecretString>)>,
+        EnterpriseResponseError,
+    > {
+        if keys.issuer() != self.idp_issuer() || keys.generation() != self.id_jag_key_generation() {
+            return Err(EnterpriseResponseError::PolicyBindingMismatch);
+        }
+        let (body, cache) = wire::admit(
+            &response,
+            EnterpriseTokenResponseStage::SamlRefreshToIdJag,
+            self.idp_authentication() == EnterpriseClientAuthentication::ClientSecretBasic,
+            policy.maximum_step_up_age.as_secs(),
+        )?;
+        let wire::AdmittedBody::Success(body) = body else {
+            return terminal(body, cache);
+        };
+        let compact = body
+            .access_token
+            .ok_or(EnterpriseResponseError::InvalidResponse)?;
+        let rotated_refresh = body.refresh_token;
+        let expected = IdJagExpectations {
+            audience: self.resource_as_issuer(),
+            client_id: self.resource_as_client_id(),
+            resource: self.resource().as_str(),
+            require_resource: true,
+            idp_tenant,
+            resource_tenant,
+            time: JwtTimePolicy::new(policy.id_jag_lifetime, policy.clock_skew)
+                .map_err(|_| EnterpriseResponseError::InvalidPolicy)?,
+        };
+        let assertion = verify_id_jag(compact.as_str(), keys, &expected, received_at)
+            .map_err(|_| EnterpriseResponseError::AssertionRejected)?;
+        let granted_scopes = self
+            .requested_scopes()
+            .admit_id_jag_grant(body.scope.as_deref(), assertion.scope())
+            .map_err(|_| EnterpriseResponseError::ScopeRejected)?;
+        let effective_expires_at = bounded_expiry(
+            received_at,
+            body.expires_in,
+            900,
+            policy.id_jag_lifetime,
+            Some(assertion.expires_at()),
+        )?;
+        Ok(EnterpriseResponseOutcome::Success {
+            value: (
+                EnterpriseIdJagResponse {
+                    compact_assertion: compact,
+                    assertion,
+                    profile: self.clone(),
+                    requested_scopes: self.requested_scopes().as_slice().to_vec(),
+                    granted_scopes,
+                    resource: self.resource().as_str().to_owned(),
+                    received_at,
+                    effective_expires_at,
+                    policy,
+                    used_basic: self.resource_as_authentication()
+                        == EnterpriseClientAuthentication::ClientSecretBasic,
+                },
+                rotated_refresh,
+            ),
+            cache,
+        })
+    }
 }
 
 fn terminal<T>(
@@ -1215,6 +1330,103 @@ impl ReservedSamlExchangedIdJag {
             .id_jag()
             .effective_expires_at()
             .min(self.response.saml_effective_expires_at())
+    }
+}
+
+/// Durably reserved SAML refresh-token custody owner (`COMPREHENSIVE_PLAN` §0.6).
+///
+/// Couples a zeroizing [`super::saml::SamlRefreshTokenCustody`] with the
+/// durable replay/restore [`IdentityAssertionExchangeGuard`] from
+/// [`super::replay::IdentityAssertionReplay::reserve_saml`]. Consumed one-use by
+/// [`EnterpriseExchangeDriver::exchange_saml_refresh_token_for_id_jag_with_provider`].
+pub struct ReservedSamlRefreshTokenCustody {
+    custody: super::saml::SamlRefreshTokenCustody,
+    reservation: IdentityAssertionExchangeGuard,
+    expires_at_monotonic: Instant,
+}
+
+impl ReservedSamlRefreshTokenCustody {
+    #[must_use]
+    pub const fn custody(&self) -> &super::saml::SamlRefreshTokenCustody {
+        &self.custody
+    }
+
+    #[must_use]
+    pub fn revocation_handle(&self) -> super::saml::SamlRefreshTokenRevocationHandle {
+        self.custody.revocation_handle()
+    }
+
+    pub fn revoke(&self) {
+        self.custody.revoke();
+    }
+
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
+        self.custody.is_revoked()
+    }
+
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.custody.generation()
+    }
+
+    #[must_use]
+    pub fn remaining_rotations(&self) -> u32 {
+        self.custody.remaining_rotations()
+    }
+
+    #[must_use]
+    pub const fn expires_at(&self) -> SystemTime {
+        self.custody.expires_at()
+    }
+
+    #[must_use]
+    pub const fn saml_identity(&self) -> &NormalizedEnterpriseIdentity {
+        self.custody.saml_identity()
+    }
+
+    #[must_use]
+    pub fn granted_scopes(&self) -> &[String] {
+        self.custody.granted_scopes()
+    }
+}
+
+impl fmt::Debug for ReservedSamlRefreshTokenCustody {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ReservedSamlRefreshTokenCustody")
+            .field("custody", &self.custody)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Stage 1b result from [`EnterpriseExchangeDriver::exchange_saml_refresh_token_for_id_jag_with_provider`]:
+/// a durably reserved [`ReservedSamlExchangedIdJag`] ready for Stage 2
+/// Resource-AS redemption, paired with any rotated [`ReservedSamlRefreshTokenCustody`].
+pub struct ReservedSamlRefreshedIdJag {
+    id_jag: ReservedSamlExchangedIdJag,
+    rotated_refresh_token: Option<ReservedSamlRefreshTokenCustody>,
+}
+
+impl ReservedSamlRefreshedIdJag {
+    #[must_use]
+    pub const fn id_jag(&self) -> &ReservedSamlExchangedIdJag {
+        &self.id_jag
+    }
+
+    #[must_use]
+    pub const fn rotated_refresh_token(&self) -> Option<&ReservedSamlRefreshTokenCustody> {
+        self.rotated_refresh_token.as_ref()
+    }
+
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        ReservedSamlExchangedIdJag,
+        Option<ReservedSamlRefreshTokenCustody>,
+    ) {
+        (self.id_jag, self.rotated_refresh_token)
     }
 }
 
@@ -2586,7 +2798,10 @@ impl EnterpriseExchangeDriver {
             | super::saml::SamlExchangeError::MetadataDrift
             | super::saml::SamlExchangeError::MetadataKeyPinMismatch
             | super::saml::SamlExchangeError::ReplayDetected
-            | super::saml::SamlExchangeError::ReplayCapacityExhausted => {
+            | super::saml::SamlExchangeError::ReplayCapacityExhausted
+            | super::saml::SamlExchangeError::RefreshTokenRevoked
+            | super::saml::SamlExchangeError::RefreshTokenRotationExhausted
+            | super::saml::SamlExchangeError::RefreshTokenReuseDetected => {
                 EnterpriseExchangeError::ResponseRejected(
                     EnterpriseResponseError::PolicyBindingMismatch,
                 )
@@ -2650,6 +2865,350 @@ impl EnterpriseExchangeDriver {
                 return Err(EnterpriseExchangeError::TimedOut);
             }
         }
+        Ok((outcome, observation))
+    }
+
+    /// Stage 1a (`COMPREHENSIVE_PLAN` §0.6): exchanges a durably reserved SAML
+    /// assertion grant via RFC 8693 for a zeroizing
+    /// [`ReservedSamlRefreshTokenCustody`] using a protected IdP
+    /// [`EnterpriseClientCredentialProvider`] bound to `expected_snapshot`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exchange_reserved_saml_grant_for_refresh_token_with_provider(
+        &self,
+        cx: &Cx,
+        reserved: ReservedSamlAssertionGrant,
+        provider: &EnterpriseClientCredentialProvider,
+        expected_snapshot: &EnterpriseIdentitySnapshotKey,
+        idp_tenant: TenantExpectation<'_>,
+        requested_scopes_override: Option<&RequestedEnterpriseScopeSet>,
+        max_refresh_lifetime: Duration,
+        max_rotations: u32,
+        received_at: SystemTime,
+    ) -> Result<
+        (
+            EnterpriseResponseOutcome<ReservedSamlRefreshTokenCustody>,
+            EnterpriseExchangeObservation,
+        ),
+        EnterpriseExchangeError,
+    > {
+        if max_refresh_lifetime.is_zero()
+            || max_refresh_lifetime > super::saml::MAX_SAML_REFRESH_TOKEN_LIFETIME
+            || max_rotations > super::saml::MAX_SAML_REFRESH_ROTATIONS
+        {
+            return Err(EnterpriseExchangeError::InvalidConfiguration);
+        }
+        let admitted = crate::http_auth::caller::with_caller(cx, admit_exchange_caller)?;
+        let clock = ExchangeClock::new(received_at, admitted.now());
+        let profile = &self.inner.profile;
+        let (grant, reservation) = reserved
+            .into_exchange(profile)
+            .map_err(map_reservation_error)?;
+        reservation
+            .admit_credential_snapshot(None)
+            .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
+        let check_reservation = || reservation.check().map_err(map_reservation_error);
+        check_reservation()?;
+        if grant.profile() != profile
+            || grant.response_policy() != self.inner.response_policy
+            || !matches_tenant(grant.identity().tenant(), idp_tenant)
+        {
+            return Err(EnterpriseExchangeError::ResponseRejected(
+                EnterpriseResponseError::PolicyBindingMismatch,
+            ));
+        }
+        if let Some(override_scopes) = requested_scopes_override {
+            let allowed = profile.requested_scopes().as_slice();
+            if (!allowed.is_empty() && override_scopes.as_slice().is_empty())
+                || !override_scopes
+                    .as_slice()
+                    .iter()
+                    .all(|scope| allowed.contains(scope))
+            {
+                return Err(EnterpriseExchangeError::InvalidPolicy);
+            }
+        }
+        let metadata_valid_until = grant.metadata_valid_until();
+        let mut input_deadline = clock
+            .deadline(grant.effective_expires_at())?
+            .min(reservation.identity_deadline());
+        if let Some(md_exp) = metadata_valid_until {
+            input_deadline = input_deadline.min(clock.deadline(md_exp)?);
+        }
+        let deadline = ExchangeDeadline::new(
+            &admitted,
+            &clock,
+            input_deadline,
+            self.inner.fetcher.policy().deadline(),
+        )?;
+        let credentials = ExchangeCredentials::Protected {
+            provider,
+            expected_snapshot,
+        };
+        let permit = credentials.acquire_permit(&self.inner.busy)?;
+        let (credential, deadline) = credentials
+            .acquire(
+                &admitted,
+                profile,
+                EnterpriseCredentialRole::Idp,
+                deadline,
+                None,
+                check_reservation,
+            )
+            .await?;
+        let (request, pending) =
+            super::saml::build_saml_to_refresh_token_exchange_request_with_secret(
+                grant,
+                profile,
+                credential.as_str()?,
+                requested_scopes_override,
+                clock.wall_now()?,
+            )
+            .map_err(map_saml_exchange_error)?;
+        let response = self
+            .dispatch_post(
+                &admitted,
+                &self.inner.idp_token_url,
+                &request,
+                deadline,
+                &credential,
+                Arc::clone(&permit),
+                check_reservation,
+            )
+            .await?;
+        let observation = EnterpriseExchangeObservation {
+            endpoint: profile.idp_token_endpoint().to_owned(),
+            provenance: response.provenance().clone(),
+        };
+        let outcome = deadline.admit_response(&admitted, || {
+            pending
+                .admit_refresh_token_response(
+                    EnterpriseTokenResponse {
+                        status: response.status(),
+                        headers: response.headers(),
+                        body: response.body(),
+                    },
+                    max_refresh_lifetime,
+                    max_rotations,
+                    clock.wall_now()?,
+                )
+                .map_err(map_saml_exchange_error)
+        })?;
+        credential.check()?;
+        check_reservation()?;
+        let outcome = match outcome {
+            EnterpriseResponseOutcome::Success { value, cache } => {
+                let expires_at_monotonic = clock
+                    .deadline(value.expires_at())?
+                    .min(reservation.identity_deadline());
+                if Instant::now() >= expires_at_monotonic {
+                    return Err(EnterpriseExchangeError::TimedOut);
+                }
+                EnterpriseResponseOutcome::Success {
+                    value: ReservedSamlRefreshTokenCustody {
+                        custody: value,
+                        reservation,
+                        expires_at_monotonic,
+                    },
+                    cache,
+                }
+            }
+            EnterpriseResponseOutcome::Denied { denial, cache } => {
+                EnterpriseResponseOutcome::Denied { denial, cache }
+            }
+            EnterpriseResponseOutcome::StepUpRequired { requirement, cache } => {
+                EnterpriseResponseOutcome::StepUpRequired { requirement, cache }
+            }
+        };
+        Ok((outcome, observation))
+    }
+
+    /// Stage 1b (`COMPREHENSIVE_PLAN` §0.6): consumes a one-use
+    /// [`ReservedSamlRefreshTokenCustody`] via RFC 8693
+    /// (`subject_token_type=urn:ietf:params:oauth:token-type:refresh_token`,
+    /// `requested_token_type=urn:ietf:params:oauth:token-type:id-jag`) using a
+    /// protected IdP [`EnterpriseClientCredentialProvider`] bound to
+    /// `expected_snapshot`, producing a [`ReservedSamlRefreshedIdJag`] (and any
+    /// rotated refresh token bound to the same revocation handle and durable
+    /// reservation).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exchange_saml_refresh_token_for_id_jag_with_provider(
+        &self,
+        cx: &Cx,
+        reserved_refresh: ReservedSamlRefreshTokenCustody,
+        provider: &EnterpriseClientCredentialProvider,
+        expected_snapshot: &EnterpriseIdentitySnapshotKey,
+        id_jag_keys: &IdJagVerificationKeys,
+        idp_tenant: TenantExpectation<'_>,
+        resource_tenant: ResourceTenantExpectation<'_>,
+        requested_scopes_override: Option<&RequestedEnterpriseScopeSet>,
+        max_rotated_refresh_lifetime: Duration,
+        received_at: SystemTime,
+    ) -> Result<
+        (
+            EnterpriseResponseOutcome<ReservedSamlRefreshedIdJag>,
+            EnterpriseExchangeObservation,
+        ),
+        EnterpriseExchangeError,
+    > {
+        if max_rotated_refresh_lifetime.is_zero()
+            || max_rotated_refresh_lifetime > super::saml::MAX_SAML_REFRESH_TOKEN_LIFETIME
+        {
+            return Err(EnterpriseExchangeError::InvalidConfiguration);
+        }
+        let admitted = crate::http_auth::caller::with_caller(cx, admit_exchange_caller)?;
+        let clock = ExchangeClock::new(received_at, admitted.now());
+        let profile = &self.inner.profile;
+        let ReservedSamlRefreshTokenCustody {
+            custody,
+            reservation,
+            expires_at_monotonic,
+        } = reserved_refresh;
+        let revocation_handle = custody.revocation_handle();
+        let check_guards = || {
+            if revocation_handle.is_revoked() {
+                return Err(EnterpriseExchangeError::ReservationRejected);
+            }
+            reservation.check().map_err(map_reservation_error)
+        };
+        check_guards()?;
+        if Instant::now() >= expires_at_monotonic {
+            return Err(EnterpriseExchangeError::TimedOut);
+        }
+        if custody.profile() != profile
+            || custody.response_policy() != self.inner.response_policy
+            || id_jag_keys.issuer() != profile.idp_issuer()
+            || id_jag_keys.generation() != profile.id_jag_key_generation()
+            || !matches_tenant(custody.saml_identity().tenant(), idp_tenant)
+        {
+            return Err(EnterpriseExchangeError::ResponseRejected(
+                EnterpriseResponseError::PolicyBindingMismatch,
+            ));
+        }
+        if let Some(override_scopes) = requested_scopes_override {
+            let allowed = custody.granted_scopes();
+            if (!allowed.is_empty() && override_scopes.as_slice().is_empty())
+                || !override_scopes
+                    .as_slice()
+                    .iter()
+                    .all(|scope| allowed.contains(scope))
+            {
+                return Err(EnterpriseExchangeError::InvalidPolicy);
+            }
+        }
+        let metadata_valid_until = custody.metadata_valid_until();
+        let mut input_deadline = clock
+            .deadline(custody.expires_at())?
+            .min(expires_at_monotonic)
+            .min(reservation.identity_deadline());
+        if let Some(md_exp) = metadata_valid_until {
+            input_deadline = input_deadline.min(clock.deadline(md_exp)?);
+        }
+        let deadline = ExchangeDeadline::new(
+            &admitted,
+            &clock,
+            input_deadline,
+            self.inner.fetcher.policy().deadline(),
+        )?;
+        let credentials = ExchangeCredentials::Protected {
+            provider,
+            expected_snapshot,
+        };
+        let permit = credentials.acquire_permit(&self.inner.busy)?;
+        let (credential, deadline) = credentials
+            .acquire(
+                &admitted,
+                profile,
+                EnterpriseCredentialRole::Idp,
+                deadline,
+                None,
+                check_guards,
+            )
+            .await?;
+        let (request, pending) =
+            super::saml::build_saml_refresh_token_to_id_jag_request_with_secret(
+                custody,
+                profile,
+                credential.as_str()?,
+                requested_scopes_override,
+                clock.wall_now()?,
+            )
+            .map_err(map_saml_exchange_error)?;
+        let response = self
+            .dispatch_post(
+                &admitted,
+                &self.inner.idp_token_url,
+                &request,
+                deadline,
+                &credential,
+                Arc::clone(&permit),
+                check_guards,
+            )
+            .await?;
+        let observation = EnterpriseExchangeObservation {
+            endpoint: profile.idp_token_endpoint().to_owned(),
+            provenance: response.provenance().clone(),
+        };
+        let outcome = deadline.admit_response(&admitted, || {
+            pending
+                .admit_id_jag_response(
+                    EnterpriseTokenResponse {
+                        status: response.status(),
+                        headers: response.headers(),
+                        body: response.body(),
+                    },
+                    id_jag_keys,
+                    idp_tenant,
+                    resource_tenant,
+                    max_rotated_refresh_lifetime,
+                    clock.wall_now()?,
+                )
+                .map_err(map_saml_exchange_error)
+        })?;
+        credential.check()?;
+        check_guards()?;
+        let outcome = match outcome {
+            EnterpriseResponseOutcome::Success { value, cache } => {
+                let (exchanged_id_jag, rotated_refresh) = value.into_parts();
+                let id_jag_deadline = clock
+                    .deadline(exchanged_id_jag.id_jag().effective_expires_at())?
+                    .min(reservation.identity_deadline());
+                if Instant::now() >= id_jag_deadline {
+                    return Err(EnterpriseExchangeError::TimedOut);
+                }
+                let rotated_reserved = if let Some(rotated) = rotated_refresh {
+                    let rotated_deadline = clock
+                        .deadline(rotated.expires_at())?
+                        .min(reservation.identity_deadline());
+                    if Instant::now() >= rotated_deadline {
+                        return Err(EnterpriseExchangeError::TimedOut);
+                    }
+                    Some(ReservedSamlRefreshTokenCustody {
+                        custody: rotated,
+                        reservation: reservation.share_for_rotation(),
+                        expires_at_monotonic: rotated_deadline,
+                    })
+                } else {
+                    None
+                };
+                EnterpriseResponseOutcome::Success {
+                    value: ReservedSamlRefreshedIdJag {
+                        id_jag: ReservedSamlExchangedIdJag {
+                            response: exchanged_id_jag,
+                            reservation,
+                            expires_at_monotonic: id_jag_deadline,
+                        },
+                        rotated_refresh_token: rotated_reserved,
+                    },
+                    cache,
+                }
+            }
+            EnterpriseResponseOutcome::Denied { denial, cache } => {
+                EnterpriseResponseOutcome::Denied { denial, cache }
+            }
+            EnterpriseResponseOutcome::StepUpRequired { requirement, cache } => {
+                EnterpriseResponseOutcome::StepUpRequired { requirement, cache }
+            }
+        };
         Ok((outcome, observation))
     }
 
@@ -3815,6 +4374,36 @@ fn map_reservation_error(error: IdentityAssertionReplayError) -> EnterpriseExcha
             )
         }
         _ => EnterpriseExchangeError::ReservationRejected,
+    }
+}
+
+fn map_saml_exchange_error(error: super::saml::SamlExchangeError) -> EnterpriseExchangeError {
+    match error {
+        super::saml::SamlExchangeError::AssertionExpired
+        | super::saml::SamlExchangeError::Verification(
+            super::saml::SamlVerificationError::Expired,
+        ) => EnterpriseExchangeError::TimedOut,
+        super::saml::SamlExchangeError::ScopeExpansion => EnterpriseExchangeError::InvalidPolicy,
+        super::saml::SamlExchangeError::ExchangeEncoding(enc) => enc,
+        super::saml::SamlExchangeError::ResponseRejected(resp) => {
+            EnterpriseExchangeError::ResponseRejected(resp)
+        }
+        super::saml::SamlExchangeError::RefreshTokenRevoked => {
+            EnterpriseExchangeError::ReservationRejected
+        }
+        super::saml::SamlExchangeError::ProfileMismatch
+        | super::saml::SamlExchangeError::InvalidConfiguration
+        | super::saml::SamlExchangeError::Verification(_)
+        | super::saml::SamlExchangeError::MetadataDrift
+        | super::saml::SamlExchangeError::MetadataKeyPinMismatch
+        | super::saml::SamlExchangeError::ReplayDetected
+        | super::saml::SamlExchangeError::ReplayCapacityExhausted
+        | super::saml::SamlExchangeError::RefreshTokenRotationExhausted
+        | super::saml::SamlExchangeError::RefreshTokenReuseDetected => {
+            EnterpriseExchangeError::ResponseRejected(
+                EnterpriseResponseError::PolicyBindingMismatch,
+            )
+        }
     }
 }
 
