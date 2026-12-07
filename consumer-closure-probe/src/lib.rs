@@ -1109,6 +1109,57 @@ pub async fn probe_durable_saml_with_provider_facade_closure(
     Ok((composed, bound))
 }
 
+/// External facade-only closure proving `modern::ClientBuilder` (and
+/// `auto::ClientBuilder` / `legacy_2024::ClientBuilder` under `readme-default`)
+/// expose private-CA TLS root binding (`http_resource_root_certificate`),
+/// `subscription_timeout_policy`, `application_retry_config`,
+/// `ModernHttpExecutorError`, and curated `fastmcp_rust::tls::*` types
+/// (including `TlsError`, `ClientAuth`, and `RootCertStore`) through
+/// `fastmcp_rust` alone without `testing-lab`.
+pub fn probe_facade_client_builder_tls_and_timeout_closure(
+    resource: fastmcp_rust::CanonicalHttpUrl,
+    certificate_pem: &[u8],
+    sub_policy: fastmcp_rust::modern::SubscriptionTimeoutPolicy,
+) -> Result<
+    Result<fastmcp_rust::modern::ClientBuilder, fastmcp_rust::modern::ModernHttpExecutorError>,
+    fastmcp_rust::tls::TlsError,
+> {
+    let certs = fastmcp_rust::tls::Certificate::from_pem(certificate_pem)?;
+    let certificate = certs
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| fastmcp_rust::tls::Certificate::from_der(Vec::new()));
+    let _: Option<fastmcp_rust::tls::CertificateChain> = None;
+    let _: Option<fastmcp_rust::tls::PrivateKey> = None;
+    let _: Option<fastmcp_rust::tls::TlsAcceptor> = None;
+    let _: Option<fastmcp_rust::tls::TlsAcceptorBuilder> = None;
+    let _roots = fastmcp_rust::tls::RootCertStore::empty();
+    let _auth = fastmcp_rust::tls::ClientAuth::None;
+    #[cfg(feature = "enterprise-auth")]
+    {
+        let _: &str = fastmcp_rust::modern::ENTERPRISE_AUTHORIZATION_EXTENSION_ID;
+        let _: &str = fastmcp_rust::server::ENTERPRISE_AUTHORIZATION_EXTENSION_ID;
+        let _: Option<fastmcp_rust::modern::EnterpriseAuthProvider> = None;
+        let _: Option<fastmcp_rust::modern::EnterpriseResourceConfiguration> = None;
+        let _: Option<fastmcp_rust::modern::EnterpriseResourceError> = None;
+        let _: Option<fastmcp_rust::modern::EnterpriseResourcePolicy> = None;
+        let _: Option<fastmcp_rust::modern::providers::JwtResourceVerifier> = None;
+    }
+    #[cfg(feature = "readme-default")]
+    {
+        let _auto = fastmcp_rust::auto::ClientBuilder::new()
+            .subscription_timeout_policy(sub_policy)
+            .application_retry_config(1, 10)
+            .http_resource_root_certificate(resource.clone(), certificate.clone());
+        let _legacy =
+            fastmcp_rust::legacy_2024::ClientBuilder::new().application_retry_config(1, 10);
+    }
+    Ok(fastmcp_rust::modern::ClientBuilder::new()
+        .subscription_timeout_policy(sub_policy)
+        .application_retry_config(1, 10)
+        .http_resource_root_certificate(resource, certificate))
+}
+
 /// External facade-only closure for native OIDC authorization-code binding
 /// (`5cac72e6`): proves `OidcProvider::authorize`,
 /// `AuthorizationApprovalRequest::oidc_nonce`, and

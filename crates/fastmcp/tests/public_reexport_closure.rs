@@ -991,7 +991,33 @@ fn facade_exposes_enterprise_exchange_driver_types() {
         EnterpriseAuthorizationStage, EnterpriseBoundAccessToken, EnterpriseClientSecret,
         EnterpriseExchangeDriver, EnterpriseExchangeError, EnterpriseExchangeObservation,
         EnterpriseHttpAuthorization, EnterpriseHttpAuthorizationOutcome,
+        EnterpriseHttpSamlAuthorization, EnterpriseHttpSamlRefreshAuthorization,
+        EnterpriseHttpSamlRefreshAuthorizationOutcome, ReservedSamlRefreshTokenCustody,
+        ReservedSamlRefreshedIdJag,
     };
+    use fastmcp_rust::http_auth::enterprise::saml::{
+        SamlRefreshTokenCustody, SamlRefreshTokenRevocationHandle,
+    };
+    use fastmcp_rust::modern::providers::JwtResourceVerifier;
+    use fastmcp_rust::modern::{
+        ENTERPRISE_AUTHORIZATION_EXTENSION_ID, EnterpriseAuthProvider,
+        EnterpriseResourceConfiguration, EnterpriseResourceError, EnterpriseResourcePolicy,
+    };
+
+    assert_eq!(
+        ENTERPRISE_AUTHORIZATION_EXTENSION_ID,
+        fastmcp_rust::ENTERPRISE_AUTHORIZATION_EXTENSION_ID
+    );
+    assert_eq!(
+        ENTERPRISE_AUTHORIZATION_EXTENSION_ID,
+        fastmcp_rust::server::ENTERPRISE_AUTHORIZATION_EXTENSION_ID
+    );
+    let _: Option<EnterpriseAuthProvider> = None;
+    let _: Option<fastmcp_rust::server::EnterpriseAuthProvider> = None;
+    let _: Option<EnterpriseResourceConfiguration> = None;
+    let _: Option<EnterpriseResourceError> = None;
+    let _: Option<EnterpriseResourcePolicy> = None;
+    let _: Option<JwtResourceVerifier> = None;
 
     let secret = EnterpriseClientSecret::try_new("facade-enterprise-secret")
         .expect("non-empty ASCII enterprise secret must succeed");
@@ -1011,6 +1037,13 @@ fn facade_exposes_enterprise_exchange_driver_types() {
     let _: Option<EnterpriseAuthorizationStage> = None;
     let _: Option<EnterpriseHttpAuthorization<'_>> = None;
     let _: Option<EnterpriseHttpAuthorizationOutcome> = None;
+    let _: Option<EnterpriseHttpSamlAuthorization<'_>> = None;
+    let _: Option<EnterpriseHttpSamlRefreshAuthorization<'_>> = None;
+    let _: Option<EnterpriseHttpSamlRefreshAuthorizationOutcome> = None;
+    let _: Option<ReservedSamlRefreshTokenCustody> = None;
+    let _: Option<ReservedSamlRefreshedIdJag> = None;
+    let _: Option<SamlRefreshTokenCustody> = None;
+    let _: Option<SamlRefreshTokenRevocationHandle> = None;
 }
 
 /// Live consumer-position proof that `fastmcp_rust::modern::ServerBuilder`
@@ -1227,4 +1260,262 @@ fn facade_server_builders_expose_middleware_transforms_and_logging_live() {
             .expect("join server task")
             .expect("server settles cleanly");
     });
+}
+
+/// Live consumer-position proof that `fastmcp_rust::modern::ClientBuilder`
+/// (and `auto::ClientBuilder` / `legacy_2024::ClientBuilder` when compiled)
+/// wire `http_resource_root_certificate`, `subscription_timeout_policy`, and
+/// `application_retry_config` through the facade alone: connects over real
+/// private-CA loopback TLS, executes a tool call, and enforces RH-5 negatives
+/// (cleartext target rejected, mismatched target rejected, untrusted CA refused).
+#[test]
+fn facade_modern_client_builder_connects_over_private_ca_tls_and_enforces_planted_negatives() {
+    use asupersync::runtime::{RuntimeBuilder, reactor::create_reactor};
+    use fastmcp_rust::modern::{
+        ClientBuilder, ModernHttpExecutorError, ServerBuilder, SubscriptionTimeoutPolicy,
+        ToolHandler,
+    };
+    use fastmcp_rust::tls::{
+        Certificate, CertificateChain, ClientAuth, PrivateKey, RootCertStore, TlsAcceptorBuilder,
+        TlsError,
+    };
+    use fastmcp_rust::{
+        Content, HttpServerConfig, McpContext, McpRequestCancellation, McpResult,
+        OperatorSnapshotSource, Tool, json,
+    };
+
+    // TEST ONLY. Private 2020-2049 ECDSA test CA + localhost/127.0.0.1 leaf.
+    const ROOT: &[u8] = b"-----BEGIN CERTIFICATE-----\nMIIBgzCCASmgAwIBAgICA+kwCgYIKoZIzj0EAwIwJzElMCMGA1UEAwwcRmFzdE1D\nUCBPQXV0aCBURVNUIE9OTFkgUm9vdDAeFw0yMDAxMDEwMDAwMDBaFw00OTEyMzEw\nMDAwMDBaMCcxJTAjBgNVBAMMHEZhc3RNQ1AgT0F1dGggVEVTVCBPTkxZIFJvb3Qw\nWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS5t2O8JZ0hNjgI38E9Ov6i6mKoDRGo\nApMsykFkvgb6Zm9/5gCZ90eIKw7aWgK6iNs7lbtVY9mysZBIqm6pKQO2o0UwQzAS\nBgNVHRMBAf8ECDAGAQH/AgEAMA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQU6QNI\nrmvMiLoV3jIoCyohXARwI8gwCgYIKoZIzj0EAwIDSAAwRQIgCKOrW3vhzUJ2EyuY\nvQUTdqGFhy0zEHj4ITFLvXPz1X8CIQCLKD4EKCvS/zkBSu/6uee1WV9d97UpK3yW\nX/aCEJ5+hA==\n-----END CERTIFICATE-----\n";
+    const LEAF: &[u8] = b"-----BEGIN CERTIFICATE-----\nMIIBjjCCATSgAwIBAgICA+owCgYIKoZIzj0EAwIwJzElMCMGA1UEAwwcRmFzdE1D\nUCBPQXV0aCBURVNUIE9OTFkgUm9vdDAeFw0yMDAxMDEwMDAwMDBaFw00OTEyMzEw\nMDAwMDBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49\nAwEHA0IABPPKylLna9VpWAlpshHBhSsQHNOv3BaEGX4HSBhHiBVel0ce+qfHF15O\n0T63Zlp7TtxlMdEY+rPpgioSFDQVadijYzBhMAwGA1UdEwEB/wQCMAAwLAYDVR0R\nBCUwI4IJbG9jYWxob3N0hwR/AAABhxAAAAAAAAAAAAAAAAAAAAABMBMGA1UdJQQM\nMAoGCCsGAQUFBwMBMA4GA1UdDwEB/wQEAwIHgDAKBggqhkjOPQQDAgNIADBFAiEA\n6qrAr2qp/t6K62T9Et2mUU/zfd4kJb+ekyoAim1yTFcCICb6SdVY2fg15/SXf0vE\nIvYelqtTk8FQInCEcIxvfF3m\n-----END CERTIFICATE-----\n";
+    const KEY: &[u8] = b"-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcCe44IBKhbw+D/s7\nBjDHOOV0g+EoxFno7VJGKhJeer2hRANCAATzyspS52vVaVgJabIRwYUrEBzTr9wW\nhBl+B0gYR4gVXpdHHvqnxxdeTtE+t2Zae07cZTHRGPqz6YIqEhQ0FWnY\n-----END PRIVATE KEY-----\n";
+
+    struct TlsPingTool;
+    impl ToolHandler for TlsPingTool {
+        fn definition(&self) -> Tool {
+            Tool {
+                name: "tls_ping".to_owned(),
+                description: Some("private-CA TLS ping".to_owned()),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                icon: None,
+                version: None,
+                tags: vec![],
+                annotations: None,
+            }
+        }
+
+        fn call(&self, _ctx: &McpContext, _arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+            Ok(vec![Content::Text {
+                text: "pong-tls".to_owned(),
+            }])
+        }
+    }
+
+    let root = Certificate::from_pem(ROOT)
+        .expect("parse test root PEM")
+        .remove(0);
+    // PLANTED NEGATIVE 0 (RH-5): malformed PEM fails with the re-exported `tls::TlsError`
+    // and mTLS `ClientAuth`/`RootCertStore` resolve through `fastmcp_rust::tls` alone.
+    let malformed_pem_err: TlsError = Certificate::from_pem(b"not-a-valid-pem")
+        .expect_err("malformed PEM must fail closed with TlsError");
+    assert!(!malformed_pem_err.to_string().is_empty());
+    let _empty_roots = RootCertStore::empty();
+    let _client_auth = ClientAuth::None;
+    let sub_policy = SubscriptionTimeoutPolicy::new(Duration::from_secs(15), Duration::from_mins(5))
+        .expect("valid subscription timeout policy");
+
+    // PLANTED NEGATIVE 1 (RH-5): cleartext http:// root-cert binding is rejected.
+    let cleartext = CanonicalHttpUrl::parse("http://127.0.0.1:8080/mcp").unwrap();
+    assert!(
+        matches!(
+            ClientBuilder::new()
+                .http_resource_root_certificate(cleartext.clone(), root.clone()),
+            Err(ModernHttpExecutorError::InvalidResourceTlsTrust)
+        ),
+        "cleartext http:// must be refused for private-CA root binding"
+    );
+
+    // PLANTED NEGATIVE 2 (RH-5): mismatched second HTTPS target is rejected.
+    let first_https = CanonicalHttpUrl::parse("https://127.0.0.1:8443/mcp").unwrap();
+    let other_https = CanonicalHttpUrl::parse("https://127.0.0.1:9443/mcp").unwrap();
+    assert!(
+        matches!(
+            ClientBuilder::new()
+                .http_resource_root_certificate(first_https.clone(), root.clone())
+                .expect("first HTTPS root binds cleanly")
+                .http_resource_root_certificate(other_https.clone(), root.clone()),
+            Err(ModernHttpExecutorError::ResourceTlsTargetMismatch)
+        ),
+        "binding a second mismatched HTTPS target must fail closed"
+    );
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    {
+        assert!(matches!(
+            fastmcp_rust::auto::ClientBuilder::new()
+                .subscription_timeout_policy(sub_policy)
+                .application_retry_config(1, 10)
+                .http_resource_root_certificate(cleartext, root.clone()),
+            Err(ModernHttpExecutorError::InvalidResourceTlsTrust)
+        ));
+        let _auto_ok = fastmcp_rust::auto::ClientBuilder::new()
+            .subscription_timeout_policy(sub_policy)
+            .application_retry_config(1, 10)
+            .http_resource_root_certificate(first_https, root.clone())
+            .expect("auto builder binds private-CA root for modern HTTPS");
+        let _legacy_ok = fastmcp_rust::legacy_2024::ClientBuilder::new()
+            .application_retry_config(1, 10);
+    }
+
+    // Spin up a real modern::Server fronted by a loopback TLS acceptor on an
+    // ephemeral port and exercise real private-CA TLS MCP traffic through the facade.
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let server_thread = std::thread::spawn(move || {
+        let rt = RuntimeBuilder::current_thread()
+            .with_reactor(create_reactor().expect("server reactor"))
+            .blocking_threads(0, 4)
+            .build()
+            .expect("server runtime");
+        rt.block_on(async move {
+            let cx = fastmcp_rust::Cx::current().expect("server runtime Cx");
+            let http_server = ServerBuilder::new("facade-tls-server", "1.0.0")
+                .http_config(HttpServerConfig::new().max_connections(4))
+                .tool(TlsPingTool)
+                .build()
+                .bind_http(&cx, "127.0.0.1:0")
+                .await
+                .expect("bind modern HTTP server");
+            let upstream_addr = http_server.local_addr().expect("HTTP local addr");
+            let operator = http_server.operator_handle();
+            let http_cx = cx.clone();
+            let mut http_task = cx
+                .spawn(move |_| async move { http_server.serve(&http_cx).await })
+                .expect("spawn modern HTTP server");
+
+            let tls_listener = asupersync::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback TLS listener");
+            let tls_addr = tls_listener.local_addr().expect("TLS local addr");
+            let acceptor = TlsAcceptorBuilder::new(
+                CertificateChain::from_pem(LEAF).expect("test leaf"),
+                PrivateKey::from_pem(KEY).expect("test key"),
+            )
+            .alpn_protocols(vec![b"http/1.1".to_vec()])
+            .build()
+            .expect("build TLS acceptor");
+            let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !operator
+                .operator_snapshot()
+                .is_ok_and(|snap| snap.lifecycle() == fastmcp_rust::OperatorLifecycle::Running)
+            {
+                assert!(
+                    std::time::Instant::now() < ready_deadline,
+                    "modern HTTP upstream did not reach Running"
+                );
+                asupersync::time::sleep(cx.now(), Duration::from_millis(5)).await;
+            }
+            let _ = ready_tx.send((tls_addr, cx.clone()));
+
+            while cx.checkpoint().is_ok() {
+                let Ok(Ok((socket, _))) = asupersync::time::timeout(
+                    cx.now(),
+                    Duration::from_millis(20),
+                    tls_listener.accept(),
+                )
+                .await
+                else {
+                    continue;
+                };
+                let acceptor = acceptor.clone();
+                let _ = cx.spawn(move |_| async move {
+                    let Ok(mut tls) = acceptor.accept(socket).await else {
+                        return;
+                    };
+                    let Ok(mut plain) =
+                        asupersync::net::TcpStream::connect(upstream_addr).await
+                    else {
+                        return;
+                    };
+                    let _ = Box::pin(asupersync::io::copy_bidirectional(&mut tls, &mut plain))
+                        .await;
+                });
+            }
+            let _ = operator.begin_drain();
+            let _ = http_task.join(&cx).await;
+        });
+    });
+
+    struct ServerGuard {
+        cx: fastmcp_rust::Cx,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for ServerGuard {
+        fn drop(&mut self) {
+            self.cx.set_cancel_requested(true);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let (tls_addr, server_cx) = ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("TLS server started");
+    let mut server_guard = ServerGuard {
+        cx: server_cx,
+        thread: Some(server_thread),
+    };
+    let endpoint = CanonicalHttpUrl::parse(&format!("https://{tls_addr}/mcp"))
+        .expect("canonical loopback HTTPS endpoint");
+
+    let client_rt = RuntimeBuilder::current_thread()
+        .with_reactor(create_reactor().expect("client reactor"))
+        .blocking_threads(0, 4)
+        .build()
+        .expect("client runtime");
+    client_rt.block_on(async {
+        let cx = fastmcp_rust::Cx::current().expect("client runtime Cx");
+
+        // PLANTED NEGATIVE 3 (RH-5): omitting the private root CA refuses the
+        // untrusted loopback TLS server fail-closed.
+        let untrusted = ClientBuilder::new()
+            .subscription_timeout_policy(sub_policy)
+            .application_retry_config(0, 10)
+            .connect_http_with_cx(&cx, endpoint.clone())
+            .await;
+        assert!(
+            untrusted.is_err(),
+            "client without private-CA root must refuse untrusted loopback TLS server"
+        );
+
+        // POSITIVE: configuring the exact private CA root connects over TLS and
+        // invokes `tls_ping` through `fastmcp_rust::modern::ClientBuilder` alone.
+        let mut client = ClientBuilder::new()
+            .subscription_timeout_policy(sub_policy)
+            .application_retry_config(1, 10)
+            .http_resource_root_certificate(endpoint.clone(), root)
+            .expect("bind private CA root for loopback endpoint")
+            .connect_http_with_cx(&cx, endpoint)
+            .await
+            .expect("modern client with private-CA root must connect over loopback TLS");
+        let cancel = McpRequestCancellation::new();
+        let result = client
+            .call_tool_with_cancellation(&cx, &cancel, "tls_ping", json!({}))
+            .await
+            .expect("tls_ping over private-CA loopback TLS must succeed");
+        assert!(!result.is_error);
+        assert_eq!(
+            serde_json::to_value(result).expect("serialize result")["content"][0]["text"],
+            "pong-tls"
+        );
+    });
+
+    server_guard.cx.set_cancel_requested(true);
+    server_guard
+        .thread
+        .take()
+        .expect("server handle")
+        .join()
+        .expect("TLS server thread settled cleanly");
 }

@@ -266,6 +266,16 @@ pub mod __private {
     }
 }
 
+/// Curated TLS credential, error, and acceptor types demanded by the facade's
+/// native HTTPS server (`bind_secured_https` / `serve_secured_https`) and
+/// private-CA client (`http_resource_root_certificate`) entry points.
+pub mod tls {
+    pub use asupersync::tls::{
+        Certificate, CertificateChain, ClientAuth, PrivateKey, RootCertStore, TlsAcceptor,
+        TlsAcceptorBuilder, TlsError,
+    };
+}
+
 /// Re-export the runtime package used by the facade's deterministic lab
 /// helpers. Production callers receive `Cx` directly from this facade and do
 /// not need a test-internals runtime dependency.
@@ -487,6 +497,11 @@ pub mod server {
     pub use fastmcp_server::http_admission::security::HttpSecurityPolicy;
     pub use fastmcp_server::http_admission::security::endpoint::listener::{
         BoundSecuredHttpServer, SecuredHttpIoLimits,
+    };
+    #[cfg(feature = "enterprise-auth")]
+    pub use fastmcp_server::auth::enterprise::{
+        ENTERPRISE_AUTHORIZATION_EXTENSION_ID, EnterpriseAuthProvider,
+        EnterpriseResourceConfiguration, EnterpriseResourceError, EnterpriseResourcePolicy,
     };
     #[cfg(feature = "legacy-2024-11-05")]
     pub use fastmcp_server::legacy_2024;
@@ -1124,8 +1139,8 @@ pub use fastmcp_server::bidirectional::{
 // Re-export server middleware modules (no Docket/Redis in FND-01 surface).
 #[cfg(feature = "enterprise-auth")]
 pub use fastmcp_server::auth::enterprise::{
-    EnterpriseAuthProvider, EnterpriseResourceConfiguration, EnterpriseResourceError,
-    EnterpriseResourcePolicy,
+    ENTERPRISE_AUTHORIZATION_EXTENSION_ID, EnterpriseAuthProvider, EnterpriseResourceConfiguration,
+    EnterpriseResourceError, EnterpriseResourcePolicy,
 };
 pub use fastmcp_server::caching::ResponseCachingMiddleware;
 pub use fastmcp_server::providers;
@@ -2326,6 +2341,15 @@ pub mod auto {
             Self::from_inner(self.inner.request_timeout_policy(policy))
         }
 
+        /// Sets the modern HTTP `subscriptions/listen` idle and absolute policy.
+        #[must_use]
+        pub fn subscription_timeout_policy(
+            self,
+            policy: crate::SubscriptionTimeoutPolicy,
+        ) -> Self {
+            Self::from_inner(self.inner.subscription_timeout_policy(policy))
+        }
+
         /// Sets the maximum retry count for connection attempts.
         #[must_use]
         pub fn max_retries(self, retries: u32) -> Self {
@@ -2350,6 +2374,15 @@ pub mod auto {
                 .map(Self::from_inner)
         }
 
+        /// Preserves a trusted application's retry count and millisecond delay.
+        #[must_use]
+        pub fn application_retry_config(self, max_retries: u32, retry_delay_ms: u64) -> Self {
+            Self::from_inner(
+                self.inner
+                    .application_retry_config(max_retries, retry_delay_ms),
+            )
+        }
+
         /// Selects the immutable stdio or HTTP protocol plan before connect.
         #[must_use]
         pub fn protocol_plan(self, protocol_plan: ClientProtocolPlan) -> Self {
@@ -2361,6 +2394,19 @@ pub mod auto {
         #[must_use]
         pub fn http_bearer_credential(self, credential: crate::BoundBearerCredential) -> Self {
             Self::from_inner(self.inner.http_bearer_credential(credential))
+        }
+
+        /// Adds a private CA root for the exact modern HTTPS endpoint in the
+        /// protocol plan. Discovery and subsequent MCP POSTs retain this trust;
+        /// legacy fallback and a mismatching endpoint are refused before contact.
+        pub fn http_resource_root_certificate(
+            self,
+            resource: crate::CanonicalHttpUrl,
+            certificate: asupersync::tls::Certificate,
+        ) -> Result<Self, crate::ModernHttpExecutorError> {
+            self.inner
+                .http_resource_root_certificate(resource, certificate)
+                .map(Self::from_inner)
         }
 
         /// Returns the protocol plan that this builder will validate on connect.
@@ -3543,9 +3589,9 @@ pub mod modern {
     pub use fastmcp_client::StdioTaskSubscriptionEvent;
     pub use fastmcp_client::http_executor::{
         MAX_MODERN_HTTP_PROBE_BODY_BYTES, MODERN_MCP_ACCEPT, MODERN_MCP_ACCEPT_ENCODING,
-        MODERN_MCP_CONTENT_TYPE, ModernHttpClientError, ModernHttpExtensionEvent,
-        ModernHttpExtensionExecution, ModernHttpFinalCoreEvent, ModernHttpFinalCoreListenError,
-        ModernHttpRequestControl, ModernHttpRequestExecution,
+        MODERN_MCP_CONTENT_TYPE, ModernHttpClientError, ModernHttpExecutorError,
+        ModernHttpExtensionEvent, ModernHttpExtensionExecution, ModernHttpFinalCoreEvent,
+        ModernHttpFinalCoreListenError, ModernHttpRequestControl, ModernHttpRequestExecution,
         ModernHttpSubscriptionListenCollector, ModernHttpSubscriptionListenError,
         ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionListener,
         ModernHttpSubscriptionTermination,
@@ -3764,7 +3810,13 @@ pub mod modern {
         MrtrInputRequired, MrtrInputResponse, MrtrInputResponses as ServerMrtrInputResponses,
         MrtrRequestState, MrtrRetry,
     };
+    #[cfg(feature = "enterprise-auth")]
+    pub use fastmcp_server::auth::enterprise::{
+        ENTERPRISE_AUTHORIZATION_EXTENSION_ID, EnterpriseAuthProvider,
+        EnterpriseResourceConfiguration, EnterpriseResourceError, EnterpriseResourcePolicy,
+    };
     pub use fastmcp_server::caching::ResponseCachingMiddleware;
+    pub use fastmcp_server::providers;
     pub use fastmcp_server::rate_limiting::{
         RateLimitingMiddleware, SlidingWindowRateLimitingMiddleware,
     };
@@ -4010,6 +4062,14 @@ pub mod modern {
             }
         }
 
+        /// Sets the modern HTTP `subscriptions/listen` idle and absolute policy.
+        #[must_use]
+        pub fn subscription_timeout_policy(self, policy: SubscriptionTimeoutPolicy) -> Self {
+            Self {
+                inner: self.inner.subscription_timeout_policy(policy),
+            }
+        }
+
         /// Sets the bounded connection retry count without changing the
         /// final-only protocol selection.
         #[must_use]
@@ -4038,6 +4098,17 @@ pub mod modern {
             self.inner
                 .connection_retry_policy(max_attempts, retry_delay, total_elapsed)
                 .map(|inner| Self { inner })
+        }
+
+        /// Preserves a trusted application's retry count and millisecond delay
+        /// without changing the final-only protocol selection.
+        #[must_use]
+        pub fn application_retry_config(self, max_retries: u32, retry_delay_ms: u64) -> Self {
+            Self {
+                inner: self
+                    .inner
+                    .application_retry_config(max_retries, retry_delay_ms),
+            }
         }
 
         /// Configures final discovery capabilities.
@@ -4330,6 +4401,19 @@ pub mod modern {
             Self {
                 inner: self.inner.http_bearer_credential(credential),
             }
+        }
+
+        /// Adds a private CA root for the exact modern HTTPS endpoint passed to
+        /// [`Self::connect_http_with_cx`]. Discovery and subsequent MCP POSTs
+        /// retain this trust; a mismatching endpoint is refused before contact.
+        pub fn http_resource_root_certificate(
+            self,
+            resource: CanonicalHttpUrl,
+            certificate: asupersync::tls::Certificate,
+        ) -> Result<Self, ModernHttpExecutorError> {
+            self.inner
+                .http_resource_root_certificate(resource, certificate)
+                .map(|inner| Self { inner })
         }
 
         /// Connects this configured final-only builder over one final HTTP endpoint
@@ -13151,6 +13235,15 @@ pub mod legacy_2024 {
             self.inner
                 .connection_retry_policy(max_attempts, retry_delay, total_elapsed)
                 .map(Self::from_inner)
+        }
+
+        /// Preserves a trusted application's retry count and millisecond delay.
+        #[must_use]
+        pub fn application_retry_config(self, max_retries: u32, retry_delay_ms: u64) -> Self {
+            Self::from_inner(
+                self.inner
+                    .application_retry_config(max_retries, retry_delay_ms),
+            )
         }
 
         /// Sets the subprocess working directory.
