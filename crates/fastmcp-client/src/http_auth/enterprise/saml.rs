@@ -99,7 +99,7 @@ pub const DEFAULT_MAX_SAML_REFRESH_ROTATIONS: u32 = 16;
 /// Hard ceiling on permitted refresh-token rotations for one SAML custody chain.
 pub const MAX_SAML_REFRESH_ROTATIONS: u32 = 64;
 /// Hard ceiling on lifetime of a SAML-exchanged refresh token held in bounded custody (7 days).
-pub const MAX_SAML_REFRESH_TOKEN_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub const MAX_SAML_REFRESH_TOKEN_LIFETIME: Duration = Duration::from_hours(168);
 /// Maximum `application/x-www-form-urlencoded` body size for RFC 8693 SAML
 /// token exchange (fits a full `MAX_SAML_ASSERTION_BYTES` base64url payload
 /// plus bounded client credentials and exchange parameters).
