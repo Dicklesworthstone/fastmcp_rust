@@ -2967,7 +2967,7 @@ impl EnterpriseExchangeDriver {
                 requested_scopes_override,
                 clock.wall_now()?,
             )
-            .map_err(map_saml_exchange_error)?;
+            .map_err(|err| map_saml_exchange_error(err, false))?;
         let response = self
             .dispatch_post(
                 &admitted,
@@ -2995,15 +2995,22 @@ impl EnterpriseExchangeDriver {
                     max_rotations,
                     clock.wall_now()?,
                 )
-                .map_err(map_saml_exchange_error)
+                .map_err(|err| map_saml_exchange_error(err, true))
         })?;
         credential.check()?;
         check_reservation()?;
+        let post_check_now = clock.wall_now()?;
+        if metadata_valid_until.is_some_and(|exp| post_check_now >= exp) {
+            return Err(EnterpriseExchangeError::TimedOut);
+        }
         let outcome = match outcome {
             EnterpriseResponseOutcome::Success { value, cache } => {
-                let expires_at_monotonic = clock
+                let mut expires_at_monotonic = clock
                     .deadline(value.expires_at())?
                     .min(reservation.identity_deadline());
+                if let Some(md_exp) = metadata_valid_until {
+                    expires_at_monotonic = expires_at_monotonic.min(clock.deadline(md_exp)?);
+                }
                 if Instant::now() >= expires_at_monotonic {
                     return Err(EnterpriseExchangeError::TimedOut);
                 }
@@ -3139,7 +3146,7 @@ impl EnterpriseExchangeDriver {
                 requested_scopes_override,
                 clock.wall_now()?,
             )
-            .map_err(map_saml_exchange_error)?;
+            .map_err(|err| map_saml_exchange_error(err, false))?;
         let response = self
             .dispatch_post(
                 &admitted,
@@ -3155,6 +3162,7 @@ impl EnterpriseExchangeDriver {
             endpoint: profile.idp_token_endpoint().to_owned(),
             provenance: response.provenance().clone(),
         };
+        check_guards()?;
         let outcome = deadline.admit_response(&admitted, || {
             pending
                 .admit_id_jag_response(
@@ -3169,23 +3177,44 @@ impl EnterpriseExchangeDriver {
                     max_rotated_refresh_lifetime,
                     clock.wall_now()?,
                 )
-                .map_err(map_saml_exchange_error)
+                .map_err(|err| map_saml_exchange_error(err, true))
         })?;
         credential.check()?;
-        check_guards()?;
+        let idp_revoked_grant = matches!(
+            outcome,
+            EnterpriseResponseOutcome::Denied { ref denial, .. }
+                if denial.code == EnterpriseOAuthErrorCode::InvalidGrant
+        );
+        if idp_revoked_grant {
+            reservation.check().map_err(map_reservation_error)?;
+        } else {
+            check_guards()?;
+        }
+        let post_check_now = clock.wall_now()?;
+        if metadata_valid_until.is_some_and(|exp| post_check_now >= exp) {
+            return Err(EnterpriseExchangeError::TimedOut);
+        }
         let outcome = match outcome {
             EnterpriseResponseOutcome::Success { value, cache } => {
                 let (exchanged_id_jag, rotated_refresh) = value.into_parts();
-                let id_jag_deadline = clock
+                let mut id_jag_deadline = clock
                     .deadline(exchanged_id_jag.id_jag().effective_expires_at())?
+                    .min(clock.deadline(exchanged_id_jag.saml_effective_expires_at())?)
+                    .min(expires_at_monotonic)
                     .min(reservation.identity_deadline());
+                if let Some(md_exp) = metadata_valid_until {
+                    id_jag_deadline = id_jag_deadline.min(clock.deadline(md_exp)?);
+                }
                 if Instant::now() >= id_jag_deadline {
                     return Err(EnterpriseExchangeError::TimedOut);
                 }
                 let rotated_reserved = if let Some(rotated) = rotated_refresh {
-                    let rotated_deadline = clock
+                    let mut rotated_deadline = clock
                         .deadline(rotated.expires_at())?
                         .min(reservation.identity_deadline());
+                    if let Some(md_exp) = metadata_valid_until {
+                        rotated_deadline = rotated_deadline.min(clock.deadline(md_exp)?);
+                    }
                     if Instant::now() >= rotated_deadline {
                         return Err(EnterpriseExchangeError::TimedOut);
                     }
@@ -4384,13 +4413,25 @@ fn map_reservation_error(error: IdentityAssertionReplayError) -> EnterpriseExcha
     }
 }
 
-fn map_saml_exchange_error(error: super::saml::SamlExchangeError) -> EnterpriseExchangeError {
+fn map_saml_exchange_error(
+    error: super::saml::SamlExchangeError,
+    from_response: bool,
+) -> EnterpriseExchangeError {
     match error {
+        super::saml::SamlExchangeError::InvalidConfiguration => {
+            EnterpriseExchangeError::InvalidConfiguration
+        }
         super::saml::SamlExchangeError::AssertionExpired
         | super::saml::SamlExchangeError::Verification(
             super::saml::SamlVerificationError::Expired,
         ) => EnterpriseExchangeError::TimedOut,
-        super::saml::SamlExchangeError::ScopeExpansion => EnterpriseExchangeError::InvalidPolicy,
+        super::saml::SamlExchangeError::ScopeExpansion => {
+            if from_response {
+                EnterpriseExchangeError::ResponseRejected(EnterpriseResponseError::ScopeRejected)
+            } else {
+                EnterpriseExchangeError::InvalidPolicy
+            }
+        }
         super::saml::SamlExchangeError::ExchangeEncoding(enc) => enc,
         super::saml::SamlExchangeError::ResponseRejected(resp) => {
             EnterpriseExchangeError::ResponseRejected(resp)
@@ -4399,7 +4440,6 @@ fn map_saml_exchange_error(error: super::saml::SamlExchangeError) -> EnterpriseE
             EnterpriseExchangeError::ReservationRejected
         }
         super::saml::SamlExchangeError::ProfileMismatch
-        | super::saml::SamlExchangeError::InvalidConfiguration
         | super::saml::SamlExchangeError::Verification(_)
         | super::saml::SamlExchangeError::MetadataDrift
         | super::saml::SamlExchangeError::MetadataKeyPinMismatch

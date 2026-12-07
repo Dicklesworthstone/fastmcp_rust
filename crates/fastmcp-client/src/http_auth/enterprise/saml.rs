@@ -1557,7 +1557,7 @@ impl PendingSamlRefreshIdJagExchange {
                 SamlVerificationError::Expired,
             ));
         }
-        if received_at >= self.refresh_expires_at {
+        if received_at >= self.refresh_expires_at || received_at >= self.saml_effective_expires_at {
             return Err(SamlExchangeError::AssertionExpired);
         }
         let tenant_matches = match (self.saml_identity.tenant(), idp_tenant) {
@@ -1596,18 +1596,21 @@ impl PendingSamlRefreshIdJagExchange {
                     return Err(SamlExchangeError::ScopeExpansion);
                 }
                 let rotated_refresh_token = if let Some(new_token) = rotated_token {
+                    // Validate opaque token format and check family-wide reuse BEFORE
+                    // checking the rotation ceiling so a replayed or non-rotated token
+                    // on the boundary generation still triggers immediate family revocation.
+                    let new_digest = validate_opaque_refresh_token(&new_token)?;
+                    if !self.consumed_digests.insert(new_digest.into_bytes()) {
+                        // Reuse or non-rotation compromise invalidates the entire family.
+                        self.revoked.store(true, Ordering::SeqCst);
+                        return Err(SamlExchangeError::RefreshTokenReuseDetected);
+                    }
                     let next_generation = self
                         .generation
                         .checked_add(1)
                         .ok_or(SamlExchangeError::RefreshTokenRotationExhausted)?;
                     if next_generation - 1 > u64::from(self.max_rotations) {
                         return Err(SamlExchangeError::RefreshTokenRotationExhausted);
-                    }
-                    let new_digest = validate_opaque_refresh_token(&new_token)?;
-                    if !self.consumed_digests.insert(new_digest.into_bytes()) {
-                        // Reuse or non-rotation compromise invalidates the entire family.
-                        self.revoked.store(true, Ordering::SeqCst);
-                        return Err(SamlExchangeError::RefreshTokenReuseDetected);
                     }
                     let mut rotated_expiry = received_at
                         .checked_add(max_rotated_refresh_lifetime)
@@ -1666,6 +1669,12 @@ impl PendingSamlRefreshIdJagExchange {
                 })
             }
             EnterpriseResponseOutcome::Denied { denial, cache } => {
+                if denial.code == super::response::EnterpriseOAuthErrorCode::InvalidGrant {
+                    // RFC 6749 §5.2: an `invalid_grant` denial on a refresh-token
+                    // exchange means the IdP revoked, expired, or flagged the grant;
+                    // propagate revocation to every family handle observer.
+                    self.revoked.store(true, Ordering::SeqCst);
+                }
                 Ok(EnterpriseResponseOutcome::Denied { denial, cache })
             }
             EnterpriseResponseOutcome::StepUpRequired { requirement, cache } => {
@@ -6055,7 +6064,7 @@ pub(in crate::http_auth) mod tests {
             let scope_poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
                 "idp.example",
                 "test-root-rev-1",
-                refresh_body_gen1,
+                refresh_body_gen1.clone(),
             ))]);
             let (scope_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&scope_poster));
             let reserved_scope = reserve_test_saml(
@@ -6336,6 +6345,241 @@ pub(in crate::http_auth) mod tests {
                 EnterpriseExchangeError::ResponseRejected(EnterpriseResponseError::ScopeRejected)
             );
             wide_idp_provider.revoke();
+
+            // 9. Planted negative (RH-5): Boundary-generation refresh-token replay
+            //    (`max_rotations=0` + IdP echoing the same token) still triggers
+            //    reuse detection and irreversible family revocation rather than
+            //    masking compromise behind rotation-cap exhaustion.
+            let boundary_poster = ScriptedExchangePoster::new(vec![
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    refresh_body_gen1.clone(),
+                )),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    serde_json::to_vec(&static_replay_jag).unwrap(),
+                )),
+            ]);
+            let (boundary_driver, _) =
+                driver_with_poster(profile.clone(), Arc::clone(&boundary_poster));
+            let res_boundary = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_boundary_reuse",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: boundary_custody,
+                ..
+            } = boundary_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    res_boundary,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    0,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected zero-rotation custody for boundary reuse test");
+            };
+            let boundary_family = boundary_custody.revocation_handle();
+            assert!(!boundary_family.is_revoked());
+            let boundary_err = boundary_driver
+                .exchange_saml_refresh_token_for_id_jag_with_provider(
+                    &cx,
+                    boundary_custody,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    now() + Duration::from_secs(1),
+                )
+                .await
+                .err()
+                .expect("echoed refresh token at max_rotations=0 must fail closed");
+            assert_eq!(
+                boundary_err,
+                EnterpriseExchangeError::ResponseRejected(
+                    EnterpriseResponseError::PolicyBindingMismatch
+                )
+            );
+            assert!(
+                boundary_family.is_revoked(),
+                "reuse at rotation ceiling must still irreversibly revoke the family handle"
+            );
+
+            // 10. Planted negative (RH-5): HTTP 400 `invalid_grant` denial on Stage 1b
+            //     returns `Denied { InvalidGrant }` AND revokes the family handle.
+            let mut invalid_grant_resp = ok_exchange_response(
+                "idp.example",
+                "test-root-rev-1",
+                serde_json::to_vec(&json!({"error": "invalid_grant"})).unwrap(),
+            );
+            invalid_grant_resp.status = 400;
+            let ig_poster = ScriptedExchangePoster::new(vec![
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    refresh_body_gen1,
+                )),
+                Ok(invalid_grant_resp),
+            ]);
+            let (ig_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&ig_poster));
+            let res_ig = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_invalid_grant",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: ig_custody, ..
+            } = ig_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    res_ig,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    2,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected refresh custody for invalid_grant test");
+            };
+            let ig_family = ig_custody.revocation_handle();
+            assert!(!ig_family.is_revoked());
+            let (ig_outcome, _) = ig_driver
+                .exchange_saml_refresh_token_for_id_jag_with_provider(
+                    &cx,
+                    ig_custody,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    now() + Duration::from_secs(1),
+                )
+                .await
+                .expect("HTTP 400 invalid_grant must return typed Denied outcome");
+            let EnterpriseResponseOutcome::Denied { denial, .. } = ig_outcome else {
+                panic!("expected Denied outcome for HTTP 400 invalid_grant");
+            };
+            assert_eq!(
+                denial.code,
+                super::response::EnterpriseOAuthErrorCode::InvalidGrant
+            );
+            assert!(
+                ig_family.is_revoked(),
+                "invalid_grant denial on Stage 1b must irreversibly revoke the family handle"
+            );
+
+            // 11. Stage-1b ID-JAG expiry clamping: a 60s Stage-1a refresh token strictly
+            //     bounds the downstream ReservedSamlExchangedIdJag effective expiry even
+            //     when the Stage-1b ID-JAG advertises a longer 180s lifetime.
+            let short_refresh_body = serde_json::to_vec(&json!({
+                "access_token": "saml-short-refresh-1",
+                "issued_token_type": REFRESH_TOKEN_TYPE,
+                "token_type": "N_A",
+                "expires_in": 60,
+                "scope": "read"
+            }))
+            .unwrap();
+            let short_poster = ScriptedExchangePoster::new(vec![
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    short_refresh_body,
+                )),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    saml_id_jag_body_for_resource(resource.as_str()),
+                )),
+            ]);
+            let (short_driver, _) =
+                driver_with_poster(profile.clone(), Arc::clone(&short_poster));
+            let res_short = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_short_clamp",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: short_custody,
+                ..
+            } = short_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    res_short,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    2,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected short refresh custody");
+            };
+            assert_eq!(short_custody.expires_at(), now() + Duration::from_secs(60));
+            let EnterpriseResponseOutcome::Success {
+                value: short_refreshed,
+                ..
+            } = short_driver
+                .exchange_saml_refresh_token_for_id_jag_with_provider(
+                    &cx,
+                    short_custody,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    &id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    now() + Duration::from_secs(1),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected short-clamped ID-JAG");
+            };
+            assert!(
+                short_refreshed.id_jag().effective_expires_at() <= now() + Duration::from_secs(60),
+                "Stage-1b ReservedSamlExchangedIdJag expiry must stay clamped to the 60s refresh bound"
+            );
 
             idp_provider.revoke();
             ras_provider.revoke();
