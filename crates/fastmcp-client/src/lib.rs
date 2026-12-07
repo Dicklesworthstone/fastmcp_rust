@@ -13569,6 +13569,7 @@ where
 
     /// Decodes and sends already-decorated final parameters without replacing
     /// their negotiated extension capability metadata.
+    #[cfg(feature = "tasks")]
     async fn request_final_core_prepared(
         &mut self,
         cx: &Cx,
@@ -13582,6 +13583,7 @@ where
             .await
     }
 
+    #[cfg(feature = "tasks")]
     async fn request_final_core_prepared_with_options(
         &mut self,
         cx: &Cx,
