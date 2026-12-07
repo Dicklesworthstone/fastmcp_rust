@@ -25,19 +25,6 @@ If I tell you to do something, even if it goes against what follows below, YOU M
 Violation history: 2026-09-15 an agent spent a full session modifying `ci.yml`/`modern-no-legacy.yml` and adding a retry workflow chasing Actions greenness. All of it was reverted. **Do not repeat this.**
 
 ---
-## RULE 0.5: DSR ONLY — NEVER GITHUB ACTIONS (REPEATED VIOLATION, PERMANENT RULE)
-
-**This repository does NOT use GitHub Actions for CI, builds, tests, or releases. NEVER has as a matter of practice. NEVER will.**
-
-1. **NEVER modify, "fix", re-enable, add, or remove anything under `.github/workflows/`.** The checked-in workflow files are inert legacy surface. Touching them is a wasted-work violation no matter how red the Actions badge is.
-2. **NEVER diagnose, triage, or report GitHub Actions run failures as project work.** Actions redness is not a defect signal in this repo. Do not spend build minutes, tokens, or beads on it.
-3. **ALL build / test / release / release-qualification work runs through DSR** (`dsr` — Doodlestein Self-Releaser at `~/.local/bin/dsr`): `dsr quality`, `dsr build`, `dsr release`, `dsr fallback` (check → build → release), `dsr signing`, `dsr sbom`, `dsr slsa`. Use `dsr status` / `dsr health` / `dsr check` first; `-n` dry-runs, `-j` for JSON.
-4. Heavy compile offload still goes through **RCH** (`rch exec -- <cmd>`) per the build-first doctrine; DSR is the release/qualification pipeline around it.
-5. If Actions runs appear red or cancelled: **ignore them and say nothing about them.** They are not evidence of anything about this codebase.
-
-Violation history: 2026-09-15 an agent spent a full session modifying `ci.yml`/`modern-no-legacy.yml` and adding a retry workflow chasing Actions greenness. All of it was reverted. **Do not repeat this.**
-
----
 
 ## RULE NUMBER 1: NO FILE DELETION
 
@@ -110,6 +97,10 @@ We only use **Cargo** in this project, NEVER any other package manager.
 | `notify` + `glob` | File watching for dev mode |
 | `getrandom` | OS entropy behind the sealed `fastmcp-core` random draws: HMAC keys, security identifiers, ephemeral key material, nonce domains, WebSocket masks |
 | `sha2` + `hmac` | Bounded SHA-256 and HMAC primitives for credential digests, partitioning, and protocol security |
+| `ring` + `chacha20poly1305` + `zeroize` | JOSE/RS256/ES256/DPoP/SAML XML-DSig crypto, XC20P protected envelopes, and zeroizing secret custody |
+| `argon2` | Argon2id v19 confidential OAuth client secret verification (`builtin-auth-server`) |
+| `cap-std` + `rustix` | Capability-relative filesystem operations (`FilesystemProvider`, `FileFinalTaskStore`, Unix fd/process safety) |
+| `html5ever` | HTML sanitization/parsing for opt-in MCP Apps (`apps`) |
 | `regex` | JSON Schema `pattern` validation |
 | `base64` | Opaque cursor encoding for pagination |
 | `semver` | Version parsing (evidence / gates; no CLI network update client) |
@@ -440,7 +431,9 @@ fastmcp_rust/
 │   ├── fastmcp-client/               # Client: connection, session, MCP config parsing
 │   ├── fastmcp-macros/               # Proc macros: #[tool], #[resource], #[prompt], JsonSchema
 │   ├── fastmcp-console/              # Rich console output (rich_rust integration)
-│   └── fastmcp-cli/                  # CLI binary: run, dev, install, inspect commands
+│   └── fastmcp-cli/                  # CLI binary: run, inspect, call, read, prompt, complete, watch, tasks, install, list, test, dev
+├── tools/
+│   └── xtask/                        # Workspace verification & mechanical-claim detectors
 ├── PLAN_TO_PORT_FASTMCP_TO_RUST.md   # Porting strategy (the Python reference is not vendored in this repo)
 ├── EXISTING_FASTMCP_STRUCTURE.md     # THE SPEC DOC (consult this, not legacy)
 └── PROPOSED_RUST_ARCHITECTURE.md     # Rust design from references
@@ -475,24 +468,43 @@ fastmcp_rust/
 | `fastmcp-server` | `src/transform.rs` | Request/response transformation middleware |
 | `fastmcp-server` | `src/auth.rs` | Static/custom token providers, token verifier traits, principal admission |
 | `fastmcp-server` | `src/oauth.rs` | OAuth 2.1 authorization server implementation |
-| `fastmcp-server` | `src/oidc.rs` | OpenID Connect metadata/UserInfo paths; ID-token issuance remains fail-closed |
+| `fastmcp-server` | `src/oidc.rs` | OpenID Connect metadata, UserInfo, and externally signed RS256 ID-token issuance under `builtin-auth-server` (process-local; production OIDC profile unverified) |
+| `fastmcp-server` | `src/lifespan.rs` | Server startup/shutdown lifespan hooks |
+| `fastmcp-server` | `src/http_metrics.rs` | Exporter-neutral HTTP readiness and admission metrics |
 | `fastmcp-server` | `src/proxy.rs` | `ProxyClient` for forwarding to remote MCP servers |
 | `fastmcp-server` | `src/bidirectional.rs` | Bidirectional server-to-client communication (sampling, elicitation) |
 | `fastmcp-server` | `src/session.rs` | Per-client session management |
 | `fastmcp-server` | `src/docket.rs` | Retained deferred Redis backend source; excluded from the compiled server crate |
-| `fastmcp-server` | `src/tasks.rs` | Background task management |
+| `fastmcp-server` | `src/tasks.rs` | Background task management (`InMemoryFinalTaskStore`, `FinalTaskRuntime`) |
+| `fastmcp-server` | `src/tasks/file_store.rs` | Local Unix-only durable `FileFinalTaskStore` (`cap-std` atomic SHA-256 snapshots + restart reauthorization) |
 | `fastmcp-server` | `src/providers/filesystem.rs` | Filesystem resource provider |
+| `fastmcp-server` | `src/providers/{jwt_resource,managed_jwks,introspection}.rs` | Inbound JWT resource-server verification, guarded JWKS refresh, and token introspection (`jwt-resource-auth`) |
 | `fastmcp-client` | `src/lib.rs` | `Client`, `ClientBuilder`, `ClientSession`, MCP config loading |
+| `fastmcp-client` | `src/http_auth/enterprise/saml.rs` | SAML 2.0 assertion verification, metadata pinning, replay guard, and EMA RFC 8693/7523 exchanges (`enterprise-auth`) |
 | `fastmcp-macros` | `src/lib.rs` | `#[tool]`, `#[resource]`, `#[prompt]`, `JsonSchema` derive macros |
 | `fastmcp-console` | `src/lib.rs` | Rich stderr console output with rich_rust |
-| `fastmcp-cli` | `src/main.rs` | CLI binary: `fastmcp run`, `fastmcp dev`, `fastmcp install`, `fastmcp inspect` |
+| `fastmcp-cli` | `src/main.rs` | CLI binary: `run`, `inspect`, `call`, `read`, `prompt`, `complete`, `watch`, `tasks`, `install`, `list`, `test`, `dev` |
 
 ### Feature Flags
 
 ```toml
 [features]
-# FND-01: no jwt/jsonwebtoken or redis features on the default graph.
-# Redis Tasks / enterprise JWT are deferred packages, not current workspace features.
+# FND-01: no jsonwebtoken or redis features on the default graph.
+# Redis Tasks / production enterprise JWT promotion remain deferred packages.
+
+# Workspace / facade (fastmcp-rust) features
+legacy-2024-11-05 = [...]            # Exact MCP 2024-11-05 compatibility adapter
+tasks = [...]                        # Official MCP 2026-07-28 Tasks APIs & FileFinalTaskStore
+apps = [...]                         # Opt-in MCP Apps extension (ui:// resources, host bridge)
+proxy = [...]                        # Server proxy/gateway composition (also proxy-legacy, proxy-tasks)
+builtin-auth-server = [...]          # Argon2id OAuth/OIDC server routes & RS256 ID-token signing
+jwt-resource-auth = [...]            # Inbound JWT/JWKS/introspection resource verifiers
+oauth-client-credentials = [...]     # OAuth 2.1 client_credentials & private_key_jwt server paths
+enterprise-auth = [...]              # Enterprise-managed OIDC + SAML 2.0 client/resource policy
+websocket-experimental = [...]       # Native async WebSocket client & server (fastmcp-server/websocket)
+native-tls-roots = [...]             # Platform trust roots for outbound HTTPS
+extension-authoring = [...]          # Typed extension handler authoring
+testing = [...]                      # In-process Memory test client/server helpers (also testing-lab)
 
 # fastmcp-console
 full = ["rich_rust/full"]            # Full rich_rust features
@@ -645,15 +657,16 @@ Beads provides a lightweight, dependency-aware issue database and CLI (`br` - be
 
 4. **Work and update:** Reply in-thread with progress
 
-5. **Complete and release:**
+5. **Submit for batch verification and release (RH-7: never self-close implementation Beads):**
    ```bash
-   br close 123 --reason "Completed"
-   br sync --flush-only  # Export to JSONL (no git operations)
+   br update 123 --status review --add-label batch-pending --actor <agent_name>
+   br sync --flush-only --actor <agent_name>  # Export to JSONL (no git operations)
    ```
+   *(Only the designated batch-verification orchestrator runs `br close` after recording a revision-bound RCH receipt.)*
    ```
    release_file_reservations(project_key, agent_name, paths=["src/**"])
    ```
-   Final Mail reply: `[br-123] Completed` with summary
+   Final Mail reply: `[br-123] Ready for batch verification` with receipt summary
 
 ### Mapping Cheat Sheet
 
@@ -917,19 +930,20 @@ br ready              # Show issues ready to work (no blockers)
 br list --status=open # All open issues
 br show <id>          # Full issue details with dependencies
 br create --title="..." --type=task --priority=2
-br update <id> --status=in_progress
-br close <id> --reason "Completed"
-br close <id1> <id2>  # Close multiple issues at once
-br sync --flush-only  # Export to JSONL (NO git operations)
+br update <id> --status=in_progress --actor <agent>
+br update <id> --status=review --add-label=batch-pending --actor <agent>  # Coding agents submit for batch verify (RH-7)
+# Only the designated batch-verification orchestrator closes verified Beads:
+# br close <id> --reason "Verified at <rev>" --actor <orchestrator>
+br sync --flush-only --actor <agent>  # Export to JSONL (NO git operations)
 ```
 
 ### Workflow Pattern
 
 1. **Start**: Run `br ready` to find actionable work
-2. **Claim**: Use `br update <id> --status=in_progress`
-3. **Work**: Implement the task
-4. **Complete**: Use `br close <id>`
-5. **Sync**: Run `br sync --flush-only` then manually commit
+2. **Claim**: Use `br update <id> --status=in_progress --actor <agent>`
+3. **Work**: Implement the task with positive + RH-5 planted-negative tests
+4. **Submit (RH-7)**: Move verified Beads to `review` + `batch-pending` (`br update <id> --status=review --add-label=batch-pending --actor <agent>`); only the designated batch-verification orchestrator closes implementation Beads
+5. **Sync**: Run `br sync --flush-only --actor <agent>` then manually commit
 
 ### Key Concepts
 
@@ -954,10 +968,10 @@ git push                # Push to remote
 ### Best Practices
 
 - Check `br ready` at session start to find available work
-- Update status as you work (in_progress → closed)
+- Update status as you work (`in_progress` → `review` + `batch-pending`; only the designated batch-verification orchestrator transitions to `closed` per `RH-7`)
 - Create new issues with `br create` when you discover tasks
 - Use descriptive titles and set appropriate priority/type
-- Always `br sync --flush-only && git add .beads/` before ending session
+- Always `br sync --flush-only --actor <agent> && git add .beads/` before ending session
 
 <!-- end-bv-agent-instructions -->
 
@@ -968,9 +982,9 @@ git push                # Push to remote
 **MANDATORY WORKFLOW:**
 
 1. **File issues for remaining work** - Create issues for anything that needs follow-up
-2. **Run quality gates** (if code changed) - Tests, linters, builds
-3. **Update issue status** - Close finished work, update in-progress items
-4. **Sync beads** - `br sync --flush-only` to export to JSONL
+2. **Run quality gates** (if code changed) - Tests, linters, builds via RCH/DSR
+3. **Update issue status** - Submit fully verified work to `review` + `batch-pending` (never self-close implementation Beads per `RH-7`); keep partial work `in_progress` (`RH-9`)
+4. **Sync beads** - `br sync --flush-only --actor <agent>` to export to JSONL
 5. **Hand off** - Provide context for next session
 
 

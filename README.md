@@ -19,13 +19,15 @@
   <img src="https://img.shields.io/badge/MCP%202026--07--28-under%20implementation-yellow.svg" alt="MCP status">
 </p>
 
-> **Protocol status (2026-11-22):** MCP 2026-07-28 support is under
+> **Protocol status (2026-12-06):** MCP 2026-07-28 support is under
 > implementation and remains unverified. The root compatibility
 > `PROTOCOL_VERSION` is `2024-11-05`; the modern facade's
 > `modern::PROTOCOL_VERSION` is `2026-07-28`. Source presence, examples, and
 > historical parity rows are not conformance or release evidence. Versions
-> through 0.14.0 have been published, but publication and source edits alone do
-> not prove historical workflow identities, queued runs, or credentials inert;
+> through 0.14.0 were published on 2026-11-22 (~300 commits behind `HEAD`),
+> while the `asupersync =0.7.0` + `nightly-2026-12-02` qualification wave
+> (`bd-r8h2c`) remains open. Publication and source edits alone do not prove
+> historical workflow identities, queued runs, or credentials inert;
 > provider-side release-safety evidence is still required.
 
 ### Measured official-conformance standing
@@ -38,7 +40,7 @@ pin and the result tally. Measurements use
 
 | revision | date | scenarios | checks | SUCCESS | FAILURE | WARNING | INFO |
 |---|---|---|---|---|---|---|---|
-| `65d2247d` | 2026-11-20 | 40 | 115 | **112** | **0** | 2 | 1 |
+| `65d2247d` *(historical; invalidated at HEAD)* | 2026-11-20 | 40 | 115 | **112** | **0** | 2 | 1 |
 | `1c2dc896` | 2026-10-12 | 40 | 115 | **112** | **0** | 2 | 1 |
 | `e2a0ac5c` | 2026-10-12 | 40 | 115 | 110 | **0** | 4 | 1 |
 | `99a3b4e8` | 2026-10-05 | 40 | 115 | 110 | **0** | 4 | 1 |
@@ -47,11 +49,15 @@ pin and the result tally. Measurements use
 | `bba5a09f` | 2026-10-01 | 40 | 92 | 54 | 38 | 0 | 0 |
 
 The latest `65d2247d` re-measurement (2026-11-20, arm64 Darwin, pinned
-`nightly-2026-08-25`, `conformance_server` adapter blob
+`nightly-2026-08-25`, `asupersync 0.6.2`, `conformance_server` adapter blob
 `a2d1f906889039b7d5935464b2fa934adc585630`, binary sha256
-`c3b4385de40dc4d0...f2deb37ec`, `suite exit status: 0`) reproduces the
+`c3b4385de40dc4d0...f2deb37ec`, `suite exit status: 0`) reproduced the
 `112 SUCCESS / 0 FAILURE / 2 WARNING / 1 INFO` standing across all 40 scenarios
-and 115 checks.
+and 115 checks. **Standing invalidated at current `HEAD`:** 384+ commits
+(+178k+ LOC), plus the `asupersync =0.7.0` and `nightly-2026-12-02` upgrades,
+landed after `65d2247d`, which invalidates this receipt under this repository's
+own receipt rules below; fresh re-execution on `nightly-2026-12-02` +
+`asupersync =0.7.0` is tracked in `bd-r8h2c`.
 
 The `99a3b4e8` row is bound to identity rather than to a date, which the row
 above it is not: 98 commits and 388 lines across four server-mode source files
@@ -92,7 +98,9 @@ push a percentage *up*. Compare the *sets* of failing check ids, which is what
 
 **Client mode.** The gate is the harness passing in *both* modes.
 32 scenarios / 155 checks: SUCCESS=55, FAILURE=46, SKIPPED=2, WARNING=1,
-INFO=51. Re-measured 2026-11-20 at `65d2247d` (adapter blob
+INFO=51. Last measured 2026-11-20 at `65d2247d` (**historical; invalidated at
+current `HEAD`** by 384+ subsequent commits and the `asupersync =0.7.0` +
+`nightly-2026-12-02` upgrades, pending re-execution in `bd-r8h2c`; adapter blob
 `fcf1296f971c60ce778bfd63dc5cdd7dcd610b22`, binary sha256
 `066a512dc2a2d92d...99170934ca`, arm64 Darwin, pinned `nightly-2026-08-25`),
 reproducing the 2026-10-13 `2b6c519e` baseline (`crates` tree `6a57e7ca`,
@@ -159,11 +167,11 @@ different things:
   `challenge.rs`, `step_up.rs`, `issuer.rs` and `registration.rs` — inherit
   those helpers' refusal rather than repeating it, so they are not separate
   edits.
-  *(This row previously read "32 production HTTPS hard-gates across 19 files"
-  and then named 18. Both figures were wrong when written rather than stale:
-  the same instrument returns 22 across 17 both at the authoring commit
-  `aac6f67c` and at HEAD, so the subject never moved. The corrected figure is
-  smaller, i.e. the earlier row overstated the work.)*
+  *(Historical note: on 2026-10-14 at `aac6f67c`, an earlier prose row
+  claiming "32 production HTTPS hard-gates across 19 files" was corrected to the
+  then-actual 22 across 17. Subsequent OAuth, DPoP, and enterprise-auth modules
+  expanded the measured census to the current **32 across 24**, pinned
+  mechanically by `readme_https_gate_census_matches_the_tree`.)*
   Reaching the suite's ephemeral plain-HTTP loopback authorization
   server therefore means threading a loopback exemption through all of them,
   which is a change to the transport security posture of the whole client
@@ -230,9 +238,11 @@ different things:
   measured 2026-10-16 at `7bd44cd0`, `fastmcp_client::http_auth::dpop` was
   **57 files, 24,095 lines, 151 public items and 311 in-module tests**, plus 515
   lines and 7 tests in `fastmcp_protocol::dpop` behind the `jose` feature —
-  24,610 lines in all; re-measured 2026-11-20, the three DPoP trees
+  24,610 lines in all; re-measured 2026-12-06, the three DPoP `src/` trees
   (`fastmcp-client/src/http_auth/dpop`, `fastmcp-client/src/http_auth/oauth/dpop`,
-  and `fastmcp-protocol/src/dpop.rs`) span **78 files and 36,739 lines**. The trajectory is the point rather than any one reading:
+  and `fastmcp-protocol/src/dpop.rs`) span **77 `src/` files and 45,610 lines**
+  (78 files and 46,596 lines including the 986-line integration test target
+  `crates/fastmcp-client/tests/dpop_task_recovery.rs`). The trajectory is the point rather than any one reading:
   781 lines on 2026-10-12, 6,699 at `a6559ff2`, 10,541 at `acc20148`, and
   24,095 at `7bd44cd0` two days after that — **30.8× in four days**, with the
   in-workspace caller count zero at every reading. That is the module keeping
@@ -271,7 +281,7 @@ different things:
   Across every member `src/` file outside the three
   DPoP module trees, the lowercase path spelling `dpop` occurs **three** times, and
   all three are the `pub mod dpop;` declarations that put the modules in the build
-  (`http_auth.rs:39`, `http_auth/oauth.rs:45`, `fastmcp-protocol/src/lib.rs:44`); outside
+  (`http_auth.rs:42`, `http_auth/oauth.rs:45`, `fastmcp-protocol/src/lib.rs:44`); outside
   `src/`, integration test targets (`crates/fastmcp-client/tests/dpop_task_recovery.rs`
   and `crates/fastmcp/tests/public_reexport_closure.rs`) exercise the public DPoP API
   surface, while shipped library paths in `src/` remain caller-driven rather than
@@ -374,9 +384,14 @@ scenarios, including every input-required one, so a measurement taken without
   qualification remain open.
 - **Legacy Tasks RPC stays dead:** `tasks/list` and `tasks/submit` return
   JSON-RPC `MethodNotFound`. Official MCP 2026-07-28 methods `tasks/get`,
-  `tasks/update`, and `tasks/cancel` are served by default (process-local
-  in-memory store). Call `ServerBuilder::final_tasks` to supply an
-  application-owned store.
+  `tasks/update`, and `tasks/cancel` are served by default on a process-local
+  in-memory store (`InMemoryFinalTaskStore`). Call `ServerBuilder::final_tasks`
+  to supply an application-owned store, or `FinalTaskRuntime::open_file_store`
+  (with `tasks`, Unix-only) for the local single-node `FileFinalTaskStore`
+  (`cap-std` atomic SHA-256 snapshots requiring explicit post-restart review
+  through `FileFinalTaskStore::reauthorization_page` and
+  `Server::reauthorize_file_task`; see
+  [Local durable Task store](#local-durable-task-store-current-source-tree-unix)).
 - **Task creation needs an application supervisor.** Configure
   `ServerBuilder::task_supervisor(Arc::new(supervisor))` to host an
   `ApplicationTaskSupervisor` on the default runtime or the runtime supplied
@@ -1198,6 +1213,30 @@ Interactive mode requires `modern-only` and an attached Unix controlling
 terminal; it cannot be combined with saved resume files, Tasks, completion,
 or legacy negotiation. If no suitable controlling terminal is
 available, this mode fails before spawning a server or opening a connection.
+
+### Interactive managed OAuth for HTTPS CLI commands (current source tree, Unix)
+
+`fastmcp inspect`, `call`, `read`, `prompt`, and `complete` support memory-only
+interactive PKCE OAuth login against an explicit HTTPS MCP server using
+`--oauth-client-id`, `--oauth-issuer`, and repeatable `--oauth-scope`:
+
+```bash
+fastmcp inspect --http-url https://mcp.example/mcp \
+  --oauth-client-id my-public-cli-client \
+  --oauth-issuer https://auth.example \
+  --oauth-scope mcp:read --json
+```
+
+When `--oauth-client-id` is supplied, the CLI defaults to
+`--protocol-policy modern-only` and `--timeout 300`, requires an exact HTTPS
+`--http-url` and exact trusted HTTPS `--oauth-issuer`, and conflicts with
+`--bearer-token-file`, `--server`, `--websocket-url`, and legacy SSE flags.
+It reviews the target issuer on the Unix controlling terminal before handing
+off a browser login URL to an IP-literal loopback `/oauth/callback` listener,
+keeps access and refresh tokens strictly in memory for the lifetime of that
+command, and refuses automatic replay after HTTP 401. This path does not add
+persistent token storage, OAuth Task/MRTR continuation commands, or non-Unix
+terminal custody.
 
 ### Client request deadlines (current source tree)
 
@@ -2389,8 +2428,9 @@ before code issuance. The supported response mode is `query`; controls needing
 additional session evidence, including `max_age`, `prompt`, `claims`,
 `acr_values`, request objects and `request_uri`, are explicitly rejected.
 
-Native token exchanges use one absolute five-second ceiling, shortened by the
-caller's deadline, from credential preparation through finalization. Client
+Native token exchanges use one absolute 30-second ceiling
+(`fastmcp_protocol::jose::MAX_EXTERNAL_RS256_SIGNING_DEADLINE`), shortened by
+the caller's deadline, from credential preparation through finalization. Client
 verification, application claims callbacks and activation-store preparation
 run on an admitted blocking worker. Only the external asynchronous signer runs
 on the listener's asynchronous lane. Prepared access and refresh credentials
@@ -2459,6 +2499,16 @@ response admission and local identity resolution separate:
   Its protected record binds the complete profile, current identity snapshot,
   credential role and generation. Rotation and revocation invalidate pending
   reads and exchanges as well as credentials already acquired by the driver.
+- `saml` implements the client-side SAML 2.0 assertion branch beside OIDC:
+  zero-XXE XML parsing, W3C Exc-C14N, RSA-SHA256 XML-DSig/anti-XSW
+  verification, SHA-256-pinned IdP `<md:EntityDescriptor>` metadata,
+  branch-isolated `EnterpriseAuthBranch` / `SamlSubjectMappingTable`, local
+  `SamlAssertionReplayGuard` plus durable `IdentityAssertionReplay::reserve_saml`,
+  and guarded HTTPS RFC 8693 SAML-to-ID-JAG and RFC 7523 ID-JAG-to-access-token
+  exchanges (including provider-backed
+  `EnterpriseExchangeDriver::authorize_http_saml_with_provider`). SAML SP
+  `<samlp:AuthnRequest>` browser launch, sealed ACS callback custody, and live
+  external IdP field qualification remain separate work.
 
 The native OIDC sequence is
 `OidcCodeFlowConfiguration::prepare` →
@@ -2549,8 +2599,9 @@ Raw HTTP requests must carry the exact current declaration in their encoded
 metadata before the credential can be attached; the target-only credential
 accessor withholds policy-bound enterprise tokens. Raw notifications and replies
 use `ModernHttpRequest::control` to omit request-only routing headers. This is the
-post-exchange MCP HTTP path; browser custody, deployment-provider qualification, SAML, and
-built-in enterprise token issuance retain their separate implementation gates.
+post-exchange MCP HTTP path; browser/ACS custody, deployment-provider
+qualification, SAML SP SSO launch, and built-in enterprise token issuance
+retain their separate implementation gates.
 
 For a complete protected OIDC exchange operation, use
 `EnterpriseExchangeDriver::authorize_http_with_provider`. Its
@@ -2569,8 +2620,12 @@ provider are checked throughout the flow, including after an immediately
 completed credential read. Success returns a `BoundBearerCredential` ready for
 `modern::ClientBuilder::http_bearer_credential`. Typed denial and step-up outcomes
 retain the stage that produced them and stop later exchanges. No failed or
-ambiguous POST is automatically retried. External storage and browser adapter
-qualification, SAML and token issuance remain separate deployment requirements.
+ambiguous POST is automatically retried. For the SAML 2.0 branch,
+`EnterpriseExchangeDriver::authorize_http_saml_with_provider` provides the
+matching provider-backed reserved-assertion exchange into a
+`BoundBearerCredential` without plaintext secret fallback. External storage and
+browser/ACS adapter qualification, SAML SP SSO launch, and built-in token
+issuance remain separate deployment requirements.
 
 #### Protecting a native HTTP resource
 
@@ -2617,8 +2672,9 @@ token issuer. JWT key replacement and revocation independently retire leases
 from the old key generation. Refreshed authorization preserves the same verified
 owner identity, so rotation does not strand an otherwise authorized Task. These
 leases are enforced at request, Task and output checkpoints; already completed
-application effects cannot be recalled. SAML, browser custody, built-in
-enterprise issuance and durable deployment qualification remain separate work.
+application effects cannot be recalled. Browser/ACS custody, SAML SP SSO
+launch, built-in enterprise issuance, and durable deployment qualification
+remain separate work.
 
 The lower-level `OidcCodeGrant::write_token_form` and
 `OidcCodeResponseAdmission::admit_token_response` remain available to embeddings
@@ -2821,11 +2877,14 @@ can use `RegisteredRestoreStore::reconcile_write` to settle its owned fence and
 return a normal conflict. Unknown outcomes remain unresolved. Administrative
 epoch advance and fenced migration remain unfinished.
 
-Durable browser launch/callback custody, confidential credential providers,
-attested mapping authority and qualified deployments of the replay/restore
-providers remain required before activation.
-SAML and durable/distributed server Task stores remain separate incomplete
-extension work.
+Durable browser/ACS launch and callback custody, confidential credential
+providers, attested mapping authority, and qualified deployments of the
+replay/restore providers remain required before activation. While local
+single-node `FileFinalTaskStore` (Unix-only, plaintext SHA-256) and client-side
+SAML 2.0 assertion verification/exchanges are present in the source tree,
+encrypted append-only `TASKP-01` Task custody, distributed Redis Tasks
+(`TASKR-01`), SAML SP SSO launch, and built-in enterprise issuance remain
+separate incomplete extension work.
 
 ### Sender-constrained credentials: DPoP (RFC 9449), caller-driven
 
@@ -3860,8 +3919,35 @@ does not keep a discarded store alive. The HTTP readiness response includes
 the optional Tasks observation when available, while connection readiness
 continues to describe HTTP admission: a full Tasks store does not prevent
 ordinary tool, resource, or catalog requests from using available connections.
-This is process-local operational visibility, not persistent Tasks or an
-application-wide readiness guarantee.
+This is process-local operational visibility, not encrypted persistent Tasks or
+an application-wide readiness guarantee.
+
+### Local durable Task store (current source tree, Unix)
+
+With `tasks` enabled, `FileFinalTaskStore` (`FinalTaskRuntime::open_file_store`,
+`FileFinalTaskStore::open`, or capability-relative
+`FileFinalTaskStore::open_in_dir`) persists official MCP 2026-07-28 Tasks in a
+single-node directory beneath a retained `cap-std` directory handle. Opening
+acquires an exclusive advisory `tasks.lock`, validates magic, version, bounds,
+and SHA-256 integrity of `state.v1.json`, fences crashed active worker leases,
+and cleans bounded stale `state.v1.tmp.<pid>.<seq>` staging orphans without
+mutating committed state on validation failure.
+
+Every mutating commit stages `state.v1.tmp.<pid>.<seq>` (mode `0o600`), calls
+`sync_all()`, atomically renames over `state.v1.json`, and fsyncs the parent
+directory. On non-Unix targets `FileFinalTaskStore` fails closed rather than
+silently dropping directory fsync. After a server restart, persisted tool
+registrations recover as unavailable and refuse wire access until the host
+explicitly reviews retained records with
+`FileFinalTaskStore::reauthorization_page` and reauthorizes each exact Task
+through `Server::reauthorize_file_task`. The `echo_server` example wires this
+opt-in via `--task-store-dir` / `FASTMCP_TASK_STORE_DIR` (and
+`FASTMCP_TASK_STORE_REAUTHORIZE=1` for explicit restart testing).
+
+**No-claim boundary:** `FileFinalTaskStore` provides local single-node
+integrity-checked JSON snapshot persistence on Unix only. It does **not**
+provide at-rest AEAD encryption (`TASKP-01` encrypted journal), preemption of
+hung kernel disk syscalls, cross-host consensus, or Redis Tasks (`TASKR-01`).
 
 ---
 
@@ -4057,9 +4143,9 @@ fn commit_revision(
 | **Bidirectional Response Routing** | On Unix, stdio continuously routes inbound responses while exact-2024 lifecycle work or modern request children are active. Native WebSocket connections preserve this routing for every policy, including exact-2024 reverse sampling, roots, and owner-authenticated cancellation while serialized handler work awaits. Custom split transports retain their synchronous routing pump. Non-Unix stdio, unsplit custom transports, and SSE do not provide the same split routing. Public HTTP has separate dual-era routing, while end-to-end bidirectional lifecycle qualification remains open |
 | **Response Cache Partitioning** | Eligible entries are partitioned by committed authentication facts and opaque session identity/revision; ambiguous admission and state mutation fail closed. This does not promote OAuth/OIDC or establish protocol conformance |
 | **Authentication Admission** | Native HTTP requires `Authorization` for protected requests and rejects recognized body/meta and query credential fields before provider invocation. Other adapters retain a stripped legacy fallback. Complete authorization, lease/revocation, and OAuth challenge qualification remain open |
-| **Tasks RPC** | `tasks/list` and `tasks/submit` stay `MethodNotFound`. Official `tasks/get`, `tasks/update`, and `tasks/cancel` run by default on a process-local in-memory store; `ServerBuilder::final_tasks` replaces that store. `ServerBuilder::task_supervisor(Arc::new(supervisor))` hosts the application's task service during each serve, waits for bounded readiness, and settles the service before returning. Without a ready service, task creation is refused |
+| **Tasks RPC** | `tasks/list` and `tasks/submit` stay `MethodNotFound`. Official `tasks/get`, `tasks/update`, and `tasks/cancel` run by default on a process-local in-memory store; `ServerBuilder::final_tasks` replaces that store (including the Unix-only local single-node `FileFinalTaskStore` via `FinalTaskRuntime::open_file_store`, which requires explicit host restart review via `FileFinalTaskStore::reauthorization_page` and `Server::reauthorize_file_task`). `ServerBuilder::task_supervisor(Arc::new(supervisor))` hosts the application's task service during each serve, waits for bounded readiness, and settles the service before returning. Without a ready service, task creation is refused |
 | **MCP Apps (opt-in `apps` feature)** | Off by default. The facade `apps` feature adds the official MCP Apps extension: server `ServerBuilder::mcp_apps` (bilateral capability negotiation and `server/discover` metadata; Apps owns no client-to-server method), `mcp_apps_ui_resource` for final-only `ui://` HTML documents and `mcp_apps_tool` for tools linked to one; client `ClientBuilder::mcp_apps` and the `mcp_apps` host bridge (`McpAppsHost`, `McpAppsBridgeTransport`). These are unit-tested (for example `builder_mcp_apps_ui_resource_binds_a_final_only_ui_catalog_entry`); Apps media rendering and Apps conformance are not claimed |
-| **Feature flags that gate nothing** | `fastmcp-server`'s `enterprise-auth` now gates `auth::enterprise` and enables `jwt-resource-auth`; the facade enables both the client exchange and resource-server policy. Its `jwt-resource-auth` **does** gate code and this row claimed the opposite until 2026-10-20: since 2026-10-14 it gates `providers::jwt_resource` and `providers::managed_jwks` (3,735 lines and 45 tests as of 2026-11-20) implementing two `TokenVerifier`s that install through the ordinary `TokenAuthProvider` hook, so an inbound-JWT resource-server path does exist for it to reach. A consumer reaches them as `fastmcp_rust::providers::JwtResourceVerifier` once the facade's own `jwt-resource-auth` equation — added 2026-10-20, because until then the published facade declared no such feature and Cargo refused to resolve it — is enabled. `fastmcp-server`'s `websocket-experimental` is also inert: it forwards only to `fastmcp-transport`'s empty feature and is a *different* feature from `fastmcp-server/websocket`, which does gate code. The CLI's `jwt-resource-auth` forwards to the server feature above and carries `dep:fastmcp-server`, linking the server crate into the CLI. `fastmcp-console`'s `enterprise-auth`, `oauth-client-credentials`, `builtin-auth-server`, `jwt-resource-auth`, `proxy` and `websocket-experimental` are empty, so its `proxy-legacy` and `proxy-tasks` reduce to `legacy-2024-11-05` and `tasks`. `fastmcp-transport`'s `websocket-experimental` is empty because `fastmcp_transport::websocket` is compiled unconditionally — but see **Experimental WebSocket framing** below: the always-compiled frame codec is not the one that ships. By contrast `fastmcp-server`'s `oauth-client-credentials` is **not** inert: together with `builtin-auth-server` it gates 34 sites, including the `client_credentials` arm of the token endpoint and the advertised `grant_types_supported` list. The facade and client `websocket-experimental` features gate code: `WebSocketClient`, `ClientBuilder::connect_websocket_with_cx`, and (through `fastmcp-server/websocket`) `bind_websocket`. This list is complete as measured 2026-11-05 over every declared feature in the nine crates that declare any (`fastmcp-core` declares exactly one, `test-runtime`, added 2026-11-02 by `0035bc4d`; it is not inert, carrying eight `cfg(feature = "test-runtime")` sites): the seven user-enableable features with zero `cfg(feature = ...)` sites in their own crate's `src` **and** an empty value list are exactly `fastmcp-console`'s six above plus `fastmcp-transport`'s `websocket-experimental` |
+| **Feature flags that gate nothing** | `fastmcp-server`'s `enterprise-auth` now gates `auth::enterprise` and enables `jwt-resource-auth`; the facade enables both the client exchange and resource-server policy. Its `jwt-resource-auth` **does** gate code and this row claimed the opposite until 2026-10-20: it gates `providers::jwt_resource`, `providers::managed_jwks`, and `providers::introspection` (7,264 lines and 72 tests as of 2026-12-06) implementing resource-server `TokenVerifier`s that install through the ordinary `TokenAuthProvider` hook, so an inbound-JWT resource-server path does exist for it to reach. A consumer reaches them as `fastmcp_rust::providers::JwtResourceVerifier` once the facade's own `jwt-resource-auth` equation — added 2026-10-20, because until then the published facade declared no such feature and Cargo refused to resolve it — is enabled. `fastmcp-server`'s `websocket-experimental` is also inert: it forwards only to `fastmcp-transport`'s empty feature and is a *different* feature from `fastmcp-server/websocket`, which does gate code (and which `fastmcp-cli/websocket-experimental` now forwards to). Six `fastmcp-cli` workspace-equation forwarding features (`apps`, `builtin-auth-server`, `proxy`, `proxy-legacy`, `proxy-tasks`, and `jwt-resource-auth`) have zero `cfg` sites in `fastmcp-cli/src/`; `builtin-auth-server`, `proxy*`, and `jwt-resource-auth` carry `dep:fastmcp-server`, linking the server crate into the CLI. `fastmcp-console`'s `enterprise-auth`, `oauth-client-credentials`, `builtin-auth-server`, `jwt-resource-auth`, `proxy` and `websocket-experimental` are empty, so its `proxy-legacy` and `proxy-tasks` reduce to `legacy-2024-11-05` and `tasks`. `fastmcp-transport`'s `websocket-experimental` is empty because `fastmcp_transport::websocket` is compiled unconditionally — but see **Experimental WebSocket framing** below: the always-compiled frame codec is not the one that ships. By contrast `fastmcp-server`'s `oauth-client-credentials` is **not** inert: it carries 92 `cfg` sites in `fastmcp-server/src/`, directly activates `fastmcp-protocol/jose` and JOSE-backed `private_key_jwt` machine-grant paths under single-feature activation, and together with `builtin-auth-server` gates the `client_credentials` arm of the token endpoint and the advertised `grant_types_supported` list. The facade and client `websocket-experimental` features gate code: `WebSocketClient`, `ClientBuilder::connect_websocket_with_cx`, and (through `fastmcp-server/websocket`) `bind_websocket`. This list is complete as measured 2026-12-06 over every declared feature in the nine crates that declare any (`fastmcp-core` declares exactly one, `test-runtime`, added 2026-11-02 by `0035bc4d`; it is not inert, carrying eight `cfg(feature = "test-runtime")` sites): the seven user-enableable features with zero `cfg(feature = ...)` sites in their own crate's `src` **and** an empty value list are exactly `fastmcp-console`'s six above plus `fastmcp-transport`'s `websocket-experimental` |
 | **HTTP as_proxy auto-follow** | A gateway HTTP `as_proxy` does not auto-follow an upstream server `input_required` task across POSTs; per-request dispatch is stateless and upstream request state cannot resume. Callers resume such upstream tasks through an explicit matching `tasks/update` |
 | **OAuth/OIDC Promotion** | Public source APIs exist, but production security and profile conformance remain unverified; they are quarantined from production-support claims |
 | **Early Development** | API may change before 1.0 |

@@ -1,6 +1,6 @@
 # FastMCP Rust Historical Feature Inventory and Current Gaps
 
-> **Assessment Date:** 2026-01-28 (historical matrix below; status language corrected 2026-08-01). The status snapshot, transport, Tasks, client, CLI and MCP Apps entries were reconciled with the code on 2026-09-24 (bd-31al7).
+> **Assessment Date:** 2026-01-28 (historical matrix below; status language corrected 2026-08-01). The status snapshot, transport, Tasks, OIDC, client, CLI and MCP Apps entries were reconciled with the code on 2026-12-06 (bd-0bph1; prior pass 2026-09-24, bd-31al7).
 > **Assessed by:** VioletFalcon (claude-opus-4-5-20251101)
 > **Prior Assessors:** GoldReef, AzureDeer, DustyReef (claude-opus-4-5-20251101)
 > **Methodology:** Porting-to-Rust Phase 5 Conformance Analysis (comprehensive source comparison)
@@ -21,14 +21,19 @@ The workspace version is `0.14.0`; versions through `0.14.0` have been published
 - On Unix, the primary stdio path keeps a receive pump active while bounded
   modern requests run in independent request-owned children and exact MCP
   2024-11-05 requests serialize through one lifecycle worker, so cancellation
-  can be routed during handler execution. Non-Unix stdio and
-  custom/SSE/WebSocket entry points retain sequential or blocking boundaries;
-  reliable cleanup qualification remains open across the aggregate surface.
-- Unix stdio can route sampling, elicitation, and roots responses while
-  exact-2024 lifecycle work or modern request children are active. Non-Unix stdio and custom/SSE/WebSocket paths
-  reject or lack equivalent split routing. Public turnkey HTTP is live for
-  dual-era request/response; bidirectional lifecycle qualification remains
-  incomplete.
+  can be routed during handler execution. WebSocket connections use native
+  asynchronous I/O (`AsyncWsServerTransport`) for Auto, ModernOnly, and
+  LegacyOnly without a connection-wide blocking worker (exact-2024 handlers
+  serialize while reverse replies and cancellation continue to be received).
+  Non-Unix stdio and unsplit custom/SSE entry points retain sequential or
+  blocking boundaries; reliable cleanup qualification remains open across the
+  aggregate surface.
+- Unix stdio and native async WebSocket connections can route sampling,
+  elicitation, and roots responses while exact-2024 lifecycle work or modern
+  request children are active. Non-Unix stdio, unsplit custom transports, and
+  SSE paths reject or lack equivalent split routing. Public turnkey HTTP is
+  live for dual-era request/response; bidirectional lifecycle qualification
+  remains incomplete.
 - Eligible production cache entries are partitioned by committed authentication
   facts plus opaque session identity and revision. Ambiguous authentication,
   unsafe state views, allocation failure, and state mutation fail closed.
@@ -315,7 +320,7 @@ The following bidirectional building blocks exist in source. This inventory does
 | JWT support | ✅ | 🚧 | No public production JWT verifier is promoted by FND-01; `jsonwebtoken` and the old `jwt` feature are absent from the default graph |
 | Access token handling | ✅ | 🟡 | Native authorization uses strict scheme/token68 grammar; malformed, multiple, or mixed credential locations fail closed and provider error payloads are sanitized. Live `bind_http` challenges missing and wrong bearer credentials with HTTP 401 before dispatch and commits the matching subject into `ctx.auth()`. Live exact-2024 HTTP+SSE uses the same native 401 challenge on GET `/sse` and POST `/messages` and commits the matching subject on the live `tools/call`. JSON-RPC fields remain a stripped legacy fallback, and raw `AccessToken` strings remain a custody promotion gate |
 | **OAuth 2.0/2.1 server code** | ✅ | 🚧 | Public `oauth.rs` building blocks are present for development; production security/profile conformance remains unverified and quarantined from support claims |
-| **OIDC Provider** | ✅ | 🚧 | Public `oidc.rs` building blocks are present, with ID-token issuance fail-closed; the overall production security/profile remains unverified and unpromoted |
+| **OIDC Provider** | ✅ | 🚧 | Public `oidc.rs` building blocks are present, including externally signed RS256 ID-token issuance under `builtin-auth-server` (process-local; requires signer activation store, public-JWKS read-back verification, and `activate_id_token_signing`); overall production OIDC security/profile conformance remains unverified and unpromoted |
 | **Authorization code flow** | ✅ | 🚧 | Authorization-code and PKCE code paths exist; AUTH promotion gates remain |
 | **Token issuance** | ✅ | 🚧 | Access/refresh-token code paths exist; AUTH promotion gates remain |
 | **Token revocation** | ✅ | 🚧 | Revocation code exists; RFC/profile conformance is not currently certified |
@@ -402,7 +407,12 @@ The following bidirectional building blocks exist in source. This inventory does
 | Command | Python | Rust | Notes |
 |---------|--------|------|-------|
 | **`fastmcp run`** | ✅ | ✅ | `fastmcp-cli` crate |
-| **`fastmcp inspect`** | ✅ | ✅ | JSON/text/mcp output formats |
+| **`fastmcp inspect`** | ✅ | ✅ | `text` and `json` output formats (`InspectFormat::{Text, Json}`; `mcp` is rejected); supports interactive managed OAuth (`--oauth-client-id`/`--oauth-issuer`/`--oauth-scope`) on HTTPS |
+| **`fastmcp call`** | ✅ | ✅ | Calls a server tool over stdio, HTTP (`--http-url`), or WebSocket (`--websocket-url` with `websocket-experimental`); supports manual/interactive modern input continuations, `--accept-task` (with `tasks`), and interactive managed OAuth on HTTPS |
+| **`fastmcp read`** | ✅ | ✅ | Reads a server resource over stdio, HTTP, or WebSocket; supports manual/interactive modern input continuations and interactive managed OAuth on HTTPS |
+| **`fastmcp prompt`** | ✅ | ✅ | Fetches a server prompt over stdio, HTTP, or WebSocket; supports manual/interactive modern input continuations and interactive managed OAuth on HTTPS |
+| **`fastmcp complete`** | ✅ | ✅ | Runs `completion/complete` for prompt or RFC 6570 resource-template arguments (with `--context`/`--context-file` under `modern-only`) and supports interactive managed OAuth on HTTPS |
+| **`fastmcp watch`** | ✅ | 🟡 | Subscribes to live modern MCP `subscriptions/listen` catalog/resource change events over stdio, HTTP, or WebSocket (`modern-only`) |
 | **`fastmcp install`** | ✅ | ✅ | Claude Desktop, Cursor, Cline targets |
 | **`fastmcp dev`** | ✅ | 🟡 | Unix file-watching/restart paths use bounded owned-group cleanup plus an in-group watchdog tied to an owner-held control pipe, covering CLI owner death and child-handle drop. Descriptor copies made by a host fork and group/session escape remain outside the boundary; non-Unix fails closed |
 | **`fastmcp list`** | ✅ | ✅ | List available servers |
@@ -474,7 +484,7 @@ The list below is a historical Phase-5 gap-closure inventory. It does **not** ce
 
 Historical Phase-5 snapshots claimed near-complete parity with Python FastMCP v2.14.4. **That is not a current MCP 2026-07-28 support claim.**
 
-**FND-01 stance (recorded 2026-08-02; reconciled with the code 2026-09-24):**
+**FND-01 stance (recorded 2026-08-02; reconciled with the code 2026-12-06):**
 
 - Foundation evidence, dependency freeze, and integration assembly are in progress under beads FND-01
 - JWT/`jsonwebtoken` and Redis are absent from the current workspace dependency graph
@@ -499,10 +509,11 @@ Historical Phase-5 snapshots claimed near-complete parity with Python FastMCP v2
 - Unix stdio keeps a receive pump active while bounded modern requests run in
   independent request-owned children and exact MCP 2024-11-05 requests
   serialize through one lifecycle worker, allowing cancellation routing during
-  handler execution. Non-Unix
-  stdio and custom/SSE/WebSocket loops retain sequential/blocking boundaries,
-  and request-owned interruption plus reliable `awaitCleanup` are not yet
-  qualified
+  handler execution. WebSocket uses native async I/O (`AsyncWsServerTransport`)
+  for Auto, ModernOnly, and LegacyOnly without a connection-wide blocking
+  worker. Non-Unix stdio and unsplit custom/SSE loops retain
+  sequential/blocking boundaries, and request-owned interruption plus reliable
+  `awaitCleanup` are not yet qualified
 - Unix primary-stdio output is serialized and bounded for ordinary pipes and
   sockets; write/notification failure is terminal, and shutdown hooks require
   worker quiescence. Regular files/devices, non-Unix output, and handlers that
@@ -512,10 +523,11 @@ Historical Phase-5 snapshots claimed near-complete parity with Python FastMCP v2
 - `Client::close` is proof-bearing and retryable while the client remains
   owned; Drop is best effort. Anchored group ownership does not contain
   group/session escape, fork-copied descriptors, or hostile/global reapers
-- Unix stdio can route sampling, elicitation, and roots responses while
-  exact-2024 lifecycle work or modern request children are active. Non-Unix stdio and custom/SSE/WebSocket paths lack
-  equivalent split routing. Public turnkey HTTP is live; end-to-end
-  bidirectional lifecycle qualification remains open
+- Unix stdio and native async WebSocket connections can route sampling,
+  elicitation, and roots responses while exact-2024 lifecycle work or modern
+  request children are active. Non-Unix stdio, unsplit custom transports, and
+  SSE paths lack equivalent split routing. Public turnkey HTTP is live;
+  end-to-end bidirectional lifecycle qualification remains open
 - Unix modern stdio requests run in independently owned child contexts, but
   process-exiting shutdown does not wait unboundedly for a non-cooperative
   child, so cancellation is not yet a complete quiescence or `awaitCleanup`

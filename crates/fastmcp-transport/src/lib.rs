@@ -72,8 +72,10 @@ pub use async_io::{AsyncLineReader, AsyncStdin, AsyncStdout};
 ///
 /// These are pipe primitives, not a `Transport`: they admit an owned
 /// descriptor and provide readiness-aware reads and writes against the
-/// caller's reactor. The shipped server stdio path reaches the wire through
-/// `fastmcp_server::async_stdio` and does not use them.
+/// caller's reactor. On Unix, `Server::run_stdio_with_cx` selects them via
+/// `run_native_process_stdio` (`NativePipeReader::from_stdin` /
+/// `NativePipeWriter::from_stdout` into `serve_stdio_io`) when stdin/stdout
+/// qualify as native pipes, falling back to the blocking stdio pump otherwise.
 #[cfg(unix)]
 pub use async_io::{NativePipeReader, NativePipeWriter, create_native_pipe};
 
