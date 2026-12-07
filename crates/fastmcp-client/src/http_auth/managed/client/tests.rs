@@ -1324,11 +1324,12 @@ fn owned_http_dispatch_retains_the_local_credential_terminal_reason() {
                 peer.discovery("access-one"),
             ))
             .await;
-            let client = match connected.unwrap() {
-                ClientHttpConnection::Modern(client) => client,
-                #[cfg(feature = "legacy-2024-11-05")]
-                _ => panic!("the authenticated client must select modern HTTP"),
+            #[cfg(feature = "legacy-2024-11-05")]
+            let ClientHttpConnection::Modern(client) = connected.unwrap() else {
+                panic!("the authenticated client must select modern HTTP");
             };
+            #[cfg(not(feature = "legacy-2024-11-05"))]
+            let ClientHttpConnection::Modern(client) = connected.unwrap();
             let mut execution = client
                 .execute_core(
                     &cx,
