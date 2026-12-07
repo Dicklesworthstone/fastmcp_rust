@@ -5747,7 +5747,7 @@ pub(in crate::http_auth) mod tests {
                     ResourceTenantExpectation::SingleTenant,
                     None,
                     Duration::from_secs(3600),
-                    now(),
+                    now() + Duration::from_secs(1),
                 )
                 .await
                 .expect("Stage 1b refresh_token -> ID-JAG must succeed");
@@ -5769,7 +5769,7 @@ pub(in crate::http_auth) mod tests {
                     &saml_mappings,
                     saml_mappings.snapshot(),
                     &ras_provider,
-                    now(),
+                    now() + Duration::from_secs(2),
                 )
                 .await
                 .expect("Stage 2 ID-JAG -> access token must succeed");
@@ -5781,7 +5781,7 @@ pub(in crate::http_auth) mod tests {
                 panic!("expected Success bound access token from Stage 2");
             };
             let bearer = bound_access
-                .into_http_credential(&http_policy, Instant::now(), now())
+                .into_http_credential(&http_policy, Instant::now(), now() + Duration::from_secs(2))
                 .expect("§0.6 SAML token must bind to EnterpriseHttpPolicy");
             assert_eq!(bearer.resource().as_str(), resource.as_str());
 
@@ -5797,7 +5797,7 @@ pub(in crate::http_auth) mod tests {
                     ResourceTenantExpectation::SingleTenant,
                     None,
                     Duration::from_secs(3600),
-                    now(),
+                    now() + Duration::from_secs(3),
                 )
                 .await
                 .expect("second rotation within max_rotations=2 must succeed");
@@ -5841,7 +5841,7 @@ pub(in crate::http_auth) mod tests {
                     ResourceTenantExpectation::SingleTenant,
                     None,
                     Duration::from_secs(3600),
-                    now(),
+                    now() + Duration::from_secs(4),
                 )
                 .await
                 .err()
@@ -5908,7 +5908,7 @@ pub(in crate::http_auth) mod tests {
                     ResourceTenantExpectation::SingleTenant,
                     None,
                     Duration::from_secs(3600),
-                    now(),
+                    now() + Duration::from_secs(1),
                 )
                 .await
                 .err()
@@ -5976,7 +5976,7 @@ pub(in crate::http_auth) mod tests {
                     ResourceTenantExpectation::SingleTenant,
                     None,
                     Duration::from_secs(3600),
-                    now(),
+                    now() + Duration::from_secs(1),
                 )
                 .await
                 .err()
@@ -6087,7 +6087,7 @@ pub(in crate::http_auth) mod tests {
                     ResourceTenantExpectation::SingleTenant,
                     Some(&expanded),
                     Duration::from_secs(3600),
-                    now(),
+                    now() + Duration::from_secs(1),
                 )
                 .await
                 .err()
@@ -6218,7 +6218,7 @@ pub(in crate::http_auth) mod tests {
                 .admit_assertion_grant(
                     &profile,
                     &xml_ok,
-                    Some("_authn_req_tls"),
+                    Some("_authn_req_1"),
                     &SamlAssertionReplayGuard::new(64).unwrap(),
                     now(),
                 )
@@ -6289,13 +6289,13 @@ pub(in crate::http_auth) mod tests {
                         Some("Bearer saml-final-opaque-token"),
                         "live HTTPS MCP request must carry the SAML-exchanged bearer token"
                     );
-                    assert_eq!(
-                        headers.get("mcp-protocol-version").map(String::as_str),
-                        Some(FINAL_PROTOCOL_VERSION)
-                    );
                     let envelope: serde_json::Value =
                         serde_json::from_slice(&bytes[end..end + content_length]).unwrap();
                     assert_eq!(envelope["method"].as_str(), Some(expected_method));
+                    assert_eq!(
+                        envelope["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
+                        FINAL_PROTOCOL_VERSION
+                    );
                     assert_eq!(
                         envelope["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]
                             ["extensions"]["io.modelcontextprotocol/enterprise-managed-authorization"],
@@ -6332,6 +6332,7 @@ pub(in crate::http_auth) mod tests {
                     );
                     tls.write_all(wire.as_bytes()).await.unwrap();
                     tls.flush().await.unwrap();
+                    tls.shutdown().await.unwrap();
                 }
             };
 
