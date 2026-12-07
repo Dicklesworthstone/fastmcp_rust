@@ -974,12 +974,17 @@ pub async fn probe_durable_saml_exchange_and_http_policy_facade_closure(
     ))
 }
 
-/// External facade-only closure for durable SAML `_with_provider` parity and
-/// composed `authorize_http_saml_with_provider` (`bd-043ft`): proves
+/// External facade-only closure for durable SAML `_with_provider` parity,
+/// composed `authorize_http_saml_with_provider`, and the §0.6 SAML
+/// refresh-token -> ID-JAG hop (`bd-043ft`): proves
 /// `EnterpriseHttpSamlAuthorization`, `authorize_http_saml_with_provider`,
-/// `exchange_reserved_saml_grant_for_id_jag_with_provider`, and
-/// `exchange_reserved_saml_id_jag_for_access_token_with_provider` resolve
-/// cleanly through `fastmcp_rust` alone.
+/// `exchange_reserved_saml_grant_for_id_jag_with_provider`,
+/// `exchange_reserved_saml_grant_for_refresh_token_with_provider`,
+/// `exchange_saml_refresh_token_for_id_jag_with_provider`,
+/// `exchange_reserved_saml_id_jag_for_access_token_with_provider`,
+/// `ReservedSamlRefreshTokenCustody`, `ReservedSamlRefreshedIdJag`, and
+/// `SamlRefreshTokenRevocationHandle` resolve cleanly through `fastmcp_rust`
+/// alone.
 #[cfg(feature = "enterprise-auth")]
 #[allow(clippy::too_many_arguments)]
 pub async fn probe_durable_saml_with_provider_facade_closure(
@@ -989,6 +994,7 @@ pub async fn probe_durable_saml_with_provider_facade_closure(
     flow: fastmcp_rust::http_auth::enterprise::replay::IdentityAssertionFlowEvidence,
     authorization: fastmcp_rust::http_auth::enterprise::response::EnterpriseHttpSamlAuthorization<'_>,
     reserved: fastmcp_rust::http_auth::enterprise::replay::ReservedSamlAssertionGrant,
+    reserved_for_refresh: fastmcp_rust::http_auth::enterprise::replay::ReservedSamlAssertionGrant,
     idp_provider: &fastmcp_rust::http_auth::enterprise::credentials::EnterpriseClientCredentialProvider,
     ras_provider: &fastmcp_rust::http_auth::enterprise::credentials::EnterpriseClientCredentialProvider,
     id_jag_keys: &fastmcp_rust::http_auth::enterprise::verification::IdJagVerificationKeys,
@@ -1001,14 +1007,59 @@ pub async fn probe_durable_saml_with_provider_facade_closure(
     ),
     fastmcp_rust::http_auth::enterprise::response::EnterpriseExchangeError,
 > {
+    use fastmcp_rust::http_auth::enterprise::response::{
+        EnterpriseResponseOutcome, ReservedSamlRefreshTokenCustody, ReservedSamlRefreshedIdJag,
+    };
+    use fastmcp_rust::http_auth::enterprise::saml::SamlRefreshTokenRevocationHandle;
     use fastmcp_rust::http_auth::enterprise::verification::{
         ResourceTenantExpectation, TenantExpectation,
     };
-    use fastmcp_rust::http_auth::enterprise::response::EnterpriseResponseOutcome;
 
     let composed = driver
         .authorize_http_saml_with_provider(cx, grant, flow, authorization, wall_now)
         .await?;
+    let (refresh_stage, _) = driver
+        .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+            cx,
+            reserved_for_refresh,
+            idp_provider,
+            mappings.snapshot(),
+            TenantExpectation::SingleTenant,
+            None,
+            std::time::Duration::from_secs(3600),
+            4,
+            wall_now,
+        )
+        .await?;
+    if let EnterpriseResponseOutcome::Success {
+        value: refresh_custody,
+        ..
+    } = refresh_stage
+    {
+        let _: &ReservedSamlRefreshTokenCustody = &refresh_custody;
+        let _handle: SamlRefreshTokenRevocationHandle = refresh_custody.revocation_handle();
+        let (refreshed_stage, _) = driver
+            .exchange_saml_refresh_token_for_id_jag_with_provider(
+                cx,
+                refresh_custody,
+                idp_provider,
+                mappings.snapshot(),
+                id_jag_keys,
+                TenantExpectation::SingleTenant,
+                ResourceTenantExpectation::SingleTenant,
+                None,
+                std::time::Duration::from_secs(3600),
+                wall_now,
+            )
+            .await?;
+        if let EnterpriseResponseOutcome::Success {
+            value: refreshed, ..
+        } = refreshed_stage
+        {
+            let _: &ReservedSamlRefreshedIdJag = &refreshed;
+            let (_refreshed_jag, _rotated) = refreshed.into_parts();
+        }
+    }
     let (stage1, _) = driver
         .exchange_reserved_saml_grant_for_id_jag_with_provider(
             cx,
