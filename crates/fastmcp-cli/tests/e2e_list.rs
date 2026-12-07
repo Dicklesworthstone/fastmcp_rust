@@ -699,10 +699,10 @@ fn e2e_list_json_enumerates_multiple_sources() {
         .collect();
     names.sort();
 
-    assert!(names.contains(&"claude-srv".to_string()));
-    assert!(names.contains(&"cursor-srv".to_string()));
-    assert!(names.contains(&"cline-srv".to_string()));
-    assert!(names.contains(&"proj-srv".to_string()));
+    assert!(names.iter().any(|name| name == "claude-srv"));
+    assert!(names.iter().any(|name| name == "cursor-srv"));
+    assert!(names.iter().any(|name| name == "cline-srv"));
+    assert!(names.iter().any(|name| name == "proj-srv"));
 }
 
 #[cfg(target_os = "linux")]

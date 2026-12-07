@@ -761,14 +761,15 @@ mod tests {
         dcr["discovery"] = json!({"allow_dynamic_registration":true,"client_name":"Fixture"});
         for config in [configuration(), discovered(), dcr] {
             let raw = config.to_string();
-            let mut operation = Box::pin(configure(&cx, &target, ClientBuilder::new(), Some(&raw)));
+            let mut operation =
+                std::pin::pin!(configure(&cx, &target, ClientBuilder::new(), Some(&raw)));
             let mut task = std::task::Context::from_waker(std::task::Waker::noop());
             match operation.as_mut().poll(&mut task) {
                 std::task::Poll::Ready(Err(error)) => assert_eq!(error, INVALID),
                 _ => panic!("an unbound consumer must be refused before an await or side effect"),
             }
         }
-        let mut ordinary = Box::pin(configure(&cx, &target, ClientBuilder::new(), None));
+        let mut ordinary = std::pin::pin!(configure(&cx, &target, ClientBuilder::new(), None));
         let mut task = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(matches!(
             ordinary.as_mut().poll(&mut task),

@@ -16,6 +16,9 @@ use fastmcp_protocol::protocol_policy::ProtocolPolicy;
 use super::{CallTaskMode, InspectFormat, OperationBudget, OperationConnection};
 
 /// Flattened only into commands that execute through the managed OAuth client.
+// `clap` derives `--oauth-client-id`, `--oauth-issuer`, and `--oauth-scope`
+// directly from these field names.
+#[allow(clippy::struct_field_names)]
 #[derive(clap::Args, Default)]
 pub(super) struct Arguments {
     /// Preregistered public OAuth client ID (S256 PKCE, token authentication

@@ -2178,7 +2178,7 @@ fn facade_final_tool_outcome_creates_task_through_modern_wire() {
             .install_task_service(1, std::sync::Arc::new(NoopFinalTaskSupervisor))
             .expect("the facade installs an application-owned task service");
         let service_cx = Cx::current().expect("the caller runtime owns the Task service");
-        let mut running_service = Box::pin(service_runner.run(&service_cx));
+        let mut running_service = std::pin::pin!(service_runner.run(&service_cx));
         let mut task_cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(matches!(
             Future::poll(running_service.as_mut(), &mut task_cx),
@@ -2251,7 +2251,7 @@ fn facade_final_tool_outcome_rejects_declared_task_without_client_capability() {
             .install_task_service(1, std::sync::Arc::new(NoopFinalTaskSupervisor))
             .expect("the facade installs an application-owned task service");
         let service_cx = Cx::current().expect("the caller runtime owns the Task service");
-        let mut running_service = Box::pin(service_runner.run(&service_cx));
+        let mut running_service = std::pin::pin!(service_runner.run(&service_cx));
         let mut task_cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(matches!(
             Future::poll(running_service.as_mut(), &mut task_cx),
@@ -7377,6 +7377,8 @@ mod missing_value_schema_presence {
         Allowed,
     }
 
+    // Intentionally tests `JsonSchema` derive expansion on nested `Option<Option<T>>`.
+    #[allow(clippy::option_option)]
     #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, JsonSchema)]
     struct ShadowedNames<String: JsonSchemaType, Value: JsonSchemaType, Vec: JsonSchemaType> {
         first: Option<String>,

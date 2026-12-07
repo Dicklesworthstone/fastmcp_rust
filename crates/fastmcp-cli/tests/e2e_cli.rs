@@ -6904,7 +6904,7 @@ mod core_watch {
     // Both transports deliberately stay open after their last notification.
     // The command must stop the actual subscription, rather than wait for EOF,
     // manufacture completion, or reconnect to make progress.
-    const PEER: &str = r#"
+    const PEER: &str = r"
 import http.server, json, os, pathlib, socket, sys, time
 mode, log_path, transport, ready_path, resource_uri = sys.argv[1:]
 subscription_key = 'io.modelcontextprotocol/subscriptionId'
@@ -7143,7 +7143,7 @@ else:
     server.listen_count = 0
     pathlib.Path(ready_path).write_text('http://127.0.0.1:%d/mcp' % server.server_port)
     server.serve_forever()
-"#;
+";
 
     struct Peer {
         root: TestTempDir,
@@ -7152,7 +7152,8 @@ else:
         mode: &'static str,
         uri: String,
         endpoint: Option<String>,
-        _process: Option<ProcessGroupGuard>,
+        #[allow(dead_code)]
+        process: Option<ProcessGroupGuard>,
     }
 
     impl Peer {
@@ -7175,7 +7176,7 @@ else:
                 mode,
                 uri,
                 endpoint: None,
-                _process: None,
+                process: None,
             };
             if http {
                 let mut command = Command::new("python3");
@@ -7190,7 +7191,7 @@ else:
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(std::fs::File::create(peer.root.join("peer.stderr")).unwrap());
-                peer._process = Some(ProcessGroupGuard::spawn(&mut command));
+                peer.process = Some(ProcessGroupGuard::spawn(&mut command));
                 let started = Instant::now();
                 loop {
                     if let Ok(endpoint) = std::fs::read_to_string(&ready)

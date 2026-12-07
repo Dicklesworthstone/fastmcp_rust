@@ -4444,8 +4444,7 @@ mod tests {
         let error = NativeHttpResponse::parse(
             b"HTTP/1.1 private-credential Rejected\r\nContent-Length: 0\r\n\r\n",
         )
-        .err()
-        .expect("malformed status must fail native response parsing");
+        .expect_err("malformed status must fail native response parsing");
         let error = client_upgrade_handshake_error(true, error);
         assert!(error.to_string().contains("authenticated WebSocket Upgrade was rejected"));
         assert!(!error.to_string().contains("private-credential"));

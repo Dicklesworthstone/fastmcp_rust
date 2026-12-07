@@ -25,6 +25,9 @@
 
 #![forbid(unsafe_code)]
 #![recursion_limit = "256"]
+// `clap::Subcommand` derive on `Commands` generates a sibling `impl Subcommand`
+// whose unoptimized debug stack frame exceeds clippy's threshold on nightly.
+#![allow(clippy::large_unopt_stack_frames)]
 
 #[cfg(unix)]
 mod interactive_input;
@@ -1309,7 +1312,7 @@ impl WatchArguments {
             resources_list_changed: self.resources.then_some(true),
             prompts_list_changed: self.prompts.then_some(true),
             resource_subscriptions: (!self.resource.is_empty()).then(|| self.resource.clone()),
-            additional: Default::default(),
+            additional: std::collections::BTreeMap::default(),
         };
         filter.validate_resource_subscriptions().map_err(|_| {
             fastmcp_core::McpError::invalid_params(
@@ -17822,7 +17825,8 @@ mod tests {
                         Poll::Pending
                     }
                 });
-                let mut bounded = Box::pin(bounded_http_inspect(&caller, 120, operation));
+                let mut bounded =
+                    std::pin::pin!(bounded_http_inspect(&caller, 120, operation));
                 let wake_count = Arc::new(WakeCount(AtomicUsize::new(0)));
                 let waker = Waker::from(Arc::clone(&wake_count));
                 let mut task = Context::from_waker(&waker);

@@ -38,7 +38,6 @@ fn limit_01_b_partition(source: &str) -> fastmcp_core::AdmissionPartition {
 
 /// LIMIT-01 B positive: reserve N-1/N, commit/release lifecycle, two-partition fairness.
 #[test]
-
 fn limit_01_b_positive() {
     const N: usize = 4;
     let snapshot = limit_01_b_limits();

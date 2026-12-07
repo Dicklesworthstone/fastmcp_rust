@@ -205,8 +205,8 @@ impl ProcessGroupGuard {
         };
         // Keep the original group leader unreaped until group cleanup is
         // complete. Its live/zombie PID pins the PGID against numeric reuse.
-        let mut group_live = if self.owns_process_group {
-            match linux_process_group_has_live_member(self.process_group_id) {
+        let mut group_live = self.owns_process_group
+            && match linux_process_group_has_live_member(self.process_group_id) {
                 Ok(live) => live,
                 Err(error) => {
                     self.owns_process_group = false;
@@ -215,10 +215,7 @@ impl ProcessGroupGuard {
                         "failed to inspect owned process group; guard disarmed without signaling: {error}"
                     ));
                 }
-            }
-        } else {
-            false
-        };
+            };
 
         if group_live {
             if let Err(error) = self.signal_group("-TERM") {

@@ -1420,7 +1420,7 @@ mod tests {
             let (mut client, mut peer) = connected_tasks(&cx).await;
             let token = McpRequestCancellation::new();
             let mut metadata = FinalRequestMeta::new(ClientCapabilities {
-                roots: Some(Default::default()),
+                roots: Some(fastmcp_protocol::RootsCapability::default()),
                 extensions: Some(BTreeMap::from([(
                     TASKS_EXTENSION_NAME.to_owned(),
                     json!({}),

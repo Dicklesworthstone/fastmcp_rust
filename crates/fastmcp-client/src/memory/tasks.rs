@@ -840,7 +840,7 @@ mod tests {
 
     fn proxy_metadata() -> FinalRequestMeta {
         let mut metadata = FinalRequestMeta::new(ClientCapabilities {
-            roots: Some(Default::default()),
+            roots: Some(fastmcp_protocol::RootsCapability::default()),
             extensions: Some(BTreeMap::from([(TASKS.to_owned(), json!({}))])),
             ..ClientCapabilities::default()
         });
