@@ -1169,7 +1169,7 @@ impl SamlRefreshTokenRevocationHandle {
 pub struct SamlRefreshTokenCustody {
     token: SecretString,
     token_digest: Sha256Digest,
-    consumed_digests: BTreeSet<Sha256Digest>,
+    consumed_digests: BTreeSet<[u8; 32]>,
     generation: u64,
     max_rotations: u32,
     revoked: Arc<AtomicBool>,
@@ -1347,7 +1347,7 @@ impl PendingSamlRefreshTokenExchange {
                     return Err(SamlExchangeError::AssertionExpired);
                 }
                 let mut consumed_digests = BTreeSet::new();
-                consumed_digests.insert(token_digest);
+                consumed_digests.insert(token_digest.into_bytes());
                 Ok(EnterpriseResponseOutcome::Success {
                     value: SamlRefreshTokenCustody {
                         token,
@@ -1502,7 +1502,7 @@ impl SamlRefreshedIdJag {
 /// Pending Stage 1b RFC 8693 refresh-token-to-ID-JAG exchange awaiting signed
 /// ID-JAG admission and optional refresh-token rotation checks.
 pub struct PendingSamlRefreshIdJagExchange {
-    consumed_digests: BTreeSet<Sha256Digest>,
+    consumed_digests: BTreeSet<[u8; 32]>,
     generation: u64,
     max_rotations: u32,
     revoked: Arc<AtomicBool>,
@@ -1601,7 +1601,7 @@ impl PendingSamlRefreshIdJagExchange {
                         return Err(SamlExchangeError::RefreshTokenRotationExhausted);
                     }
                     let new_digest = validate_opaque_refresh_token(&new_token)?;
-                    if !self.consumed_digests.insert(new_digest) {
+                    if !self.consumed_digests.insert(new_digest.into_bytes()) {
                         return Err(SamlExchangeError::RefreshTokenReuseDetected);
                     }
                     let mut rotated_expiry = received_at
@@ -5815,11 +5815,11 @@ pub(in crate::http_auth) mod tests {
             // Inspect wire forms sent on Stage 1a and Stage 1b.
             let recorded = poster.take_recorded();
             assert_eq!(recorded.len(), 4);
-            let form_1a = std::str::from_utf8(&recorded[0].body).unwrap();
+            let form_1a = recorded[0].body.as_str();
             assert!(form_1a.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange"));
             assert!(form_1a.contains("subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Asaml2"));
             assert!(form_1a.contains("requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Arefresh_token"));
-            let form_1b = std::str::from_utf8(&recorded[1].body).unwrap();
+            let form_1b = recorded[1].body.as_str();
             assert!(form_1b.contains("subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Arefresh_token"));
             assert!(form_1b.contains("requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aid-jag"));
             assert!(form_1b.contains("subject_token=saml-refresh-gen1-secret-value"));
@@ -6365,8 +6365,8 @@ pub(in crate::http_auth) mod tests {
                 else {
                     panic!("expected Final ToolsCall result over live HTTPS");
                 };
-                assert!(!result.is_error);
-                assert_eq!(result.content.len(), 1);
+                assert!(!result.payload.is_error);
+                assert_eq!(result.payload.content.len(), 1);
                 client
             };
 
