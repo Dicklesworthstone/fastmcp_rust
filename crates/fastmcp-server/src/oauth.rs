@@ -74,9 +74,11 @@ use std::sync::Mutex;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use fastmcp_core::runtime::{ProcessBoundToken, ProcessGenerationGuard};
 use fastmcp_core::{
-    AccessToken, AuthContext, CanonicalResourceId, McpContext, McpError, McpErrorCode, McpResult,
-    SecurityIdentifier, Sha256Digest, draw_security_identifier, sha256_bounded,
+    AccessToken, AuthContext, CanonicalResourceId, McpContext, McpError, McpErrorCode,
+    McpRequestCancellation, McpResult, SecurityIdentifier, Sha256Digest, draw_security_identifier,
+    sha256_bounded,
 };
 #[cfg(all(feature = "builtin-auth-server", feature = "oauth-client-credentials"))]
 use fastmcp_protocol::jose::{AdmittedRsaJwks, verify_compact_jws_rs256};
@@ -3065,6 +3067,8 @@ pub(crate) struct StoredOAuthToken {
     registration_epoch: OAuthRegistrationEpoch,
     /// Absolute, non-sliding deadline for the complete refresh-token family.
     family_expires_at: Instant,
+    /// Shared by verified facts, without transferring token-store ownership.
+    verification_cancellation: McpRequestCancellation,
     /// Evidence is created only at access-token issuance under the explicit
     /// profile. It cannot be reconstructed from an old token's remaining TTL.
     #[cfg(feature = "builtin-auth-server")]
@@ -3890,9 +3894,10 @@ impl OAuthServerState {
         client_id: &str,
         config: &OAuthServerConfig,
         now: Instant,
-    ) {
+    ) -> Vec<McpRequestCancellation> {
+        let mut retired = Vec::new();
         let Some((access_digest, refresh_digest)) = admitted_token else {
-            return;
+            return retired;
         };
         let access = self.access_tokens.get(&access_digest).cloned();
         let refresh = self.refresh_tokens.get(&refresh_digest).cloned();
@@ -3910,9 +3915,10 @@ impl OAuthServerState {
             // RFC 7009 makes unknown tokens and other clients' tokens
             // indistinguishable. The ownership decision and removal share
             // the authoritative write lock for both authentication methods.
-            return;
+            return retired;
         }
         if let Some(access) = self.access_tokens.remove(&access_digest) {
+            retired.push(access.verification_cancellation.clone());
             self.insert_tombstone_bounded(
                 access_digest,
                 RevocationTombstone {
@@ -3930,8 +3936,9 @@ impl OAuthServerState {
             .map(|entry| entry.grant_id)
             .or_else(|| refresh_tombstone.map(|entry| entry.grant_id));
         if let Some(grant_id) = refresh_grant_id {
-            self.revoke_grant_family(grant_id, client_id, config, now);
+            retired.extend(self.revoke_grant_family(grant_id, client_id, config, now));
         }
+        retired
     }
 
     fn authorization_code_count_for_client(&self, client_id: &str) -> usize {
@@ -4079,12 +4086,18 @@ impl OAuthServerState {
         client_id: &str,
         config: &OAuthServerConfig,
         now: Instant,
-    ) {
+    ) -> Vec<McpRequestCancellation> {
         let access_tokens: Vec<_> = self
             .access_tokens
             .iter()
             .filter(|(_, token)| token.client_id == client_id && token.grant_id == grant_id)
-            .map(|(digest, token)| (*digest, token.expires_at))
+            .map(|(digest, token)| {
+                (
+                    *digest,
+                    token.expires_at,
+                    token.verification_cancellation.clone(),
+                )
+            })
             .collect();
         let refresh_tokens: Vec<_> = self
             .refresh_tokens
@@ -4102,8 +4115,10 @@ impl OAuthServerState {
                 && tombstone.grant_id == grant_id)
         });
 
-        for (digest, expires_at) in access_tokens {
+        let mut retired = Vec::with_capacity(access_tokens.len());
+        for (digest, expires_at, cancellation) in access_tokens {
             self.access_tokens.remove(&digest);
+            retired.push(cancellation);
             self.insert_tombstone_bounded(
                 digest,
                 RevocationTombstone {
@@ -4130,6 +4145,15 @@ impl OAuthServerState {
                 now,
             );
         }
+        retired
+    }
+}
+
+/// Waking retained consumers may run application wakers. Never call this while
+/// holding the token-state lock: a waker may reenter the authorization server.
+fn retire_oauth_verifications(retired: Vec<McpRequestCancellation>) {
+    for cancellation in retired {
+        cancellation.cancel();
     }
 }
 
@@ -4210,6 +4234,8 @@ pub struct OAuthServer {
     approval_backend: Arc<dyn AuthorizationApprovalBackend>,
     approval_generation: AuthorizationApprovalGeneration,
     pub(crate) state: RwLock<OAuthServerState>,
+    verification_cancellation: McpRequestCancellation,
+    verification_process: Option<ProcessBoundToken>,
     #[cfg(feature = "builtin-auth-server")]
     introspection_clock: Mutex<DevelopmentIntrospectionClock>,
 }
@@ -4236,11 +4262,20 @@ impl OAuthServer {
         approval_backend: Arc<dyn AuthorizationApprovalBackend>,
     ) -> Self {
         let approval_generation = approval_backend.generation();
+        let verification_cancellation = McpRequestCancellation::new();
+        let verification_process = ProcessGenerationGuard::install()
+            .ok()
+            .map(|guard| guard.token());
+        if verification_process.is_none() {
+            verification_cancellation.cancel();
+        }
         Self {
             config,
             approval_backend,
             approval_generation,
             state: RwLock::new(OAuthServerState::new()),
+            verification_cancellation,
+            verification_process,
             #[cfg(feature = "builtin-auth-server")]
             introspection_clock: Mutex::new(DevelopmentIntrospectionClock::default()),
         }
@@ -4637,6 +4672,12 @@ impl OAuthServer {
             ));
         }
 
+        let retired = state
+            .access_tokens
+            .values()
+            .filter(|token| token.client_id == client_id)
+            .map(|token| token.verification_cancellation.clone())
+            .collect();
         checkpoint_oauth_operation()?;
         state.clients.remove(client_id);
         state
@@ -4657,6 +4698,8 @@ impl OAuthServer {
             .revoked_tokens
             .retain(|_, tombstone| tombstone.client_id != client_id);
 
+        drop(state);
+        retire_oauth_verifications(retired);
         Ok(())
     }
 
@@ -5458,6 +5501,7 @@ impl OAuthServer {
                 grant_id,
                 registration_epoch,
                 family_expires_at: expires_at,
+                verification_cancellation: McpRequestCancellation::new(),
                 introspection_epoch: clock.introspection_epoch(expires_at)?,
             };
             checkpoint_oauth_operation()?;
@@ -5797,7 +5841,14 @@ impl OAuthServer {
         if let Some(revoked) = state.revoked_tokens.get(&refresh_digest).cloned() {
             if revoked.client_id == request.client_id {
                 checkpoint_oauth_operation()?;
-                state.revoke_grant_family(revoked.grant_id, &request.client_id, &self.config, now);
+                let retired = state.revoke_grant_family(
+                    revoked.grant_id,
+                    &request.client_id,
+                    &self.config,
+                    now,
+                );
+                drop(state);
+                retire_oauth_verifications(retired);
             }
             return Err(invalid_grant_error());
         }
@@ -5975,6 +6026,7 @@ impl OAuthServer {
                 grant_id,
                 registration_epoch,
                 family_expires_at,
+                verification_cancellation: McpRequestCancellation::new(),
                 #[cfg(feature = "builtin-auth-server")]
                 introspection_epoch: clock.introspection_epoch(access_expires_at)?,
             },
@@ -5995,6 +6047,7 @@ impl OAuthServer {
                 grant_id,
                 registration_epoch,
                 family_expires_at,
+                verification_cancellation: McpRequestCancellation::new(),
                 #[cfg(feature = "builtin-auth-server")]
                 introspection_epoch: None,
             },
@@ -6078,7 +6131,9 @@ impl OAuthServer {
             self.state_for_authenticated_mutation(client_id, client_secret, method)?;
 
         checkpoint_oauth_operation()?;
-        state.revoke_presented_token(admitted_token, client_id, &self.config, now);
+        let retired = state.revoke_presented_token(admitted_token, client_id, &self.config, now);
+        drop(state);
+        retire_oauth_verifications(retired);
         Ok(())
     }
 
@@ -6106,7 +6161,10 @@ impl OAuthServer {
         checkpoint_oauth_operation()?;
         state.commit_client_assertion(&verified, now_unix_seconds);
         state.cleanup_expired_at(now);
-        state.revoke_presented_token(admitted_token, &verified.client_id, &self.config, now);
+        let retired =
+            state.revoke_presented_token(admitted_token, &verified.client_id, &self.config, now);
+        drop(state);
+        retire_oauth_verifications(retired);
         Ok(())
     }
 
@@ -6378,6 +6436,19 @@ pub struct OAuthServerStats {
 // Token Verifier Implementation
 // =============================================================================
 
+impl Drop for OAuthServer {
+    fn drop(&mut self) {
+        // AuthContext also rejects an inherited process generation. Avoid
+        // touching inherited runtime wakers when destruction happens after fork.
+        if self
+            .verification_process
+            .is_some_and(|process| process.verify().is_ok())
+        {
+            self.verification_cancellation.cancel();
+        }
+    }
+}
+
 /// OAuth token verifier for MCP integration.
 ///
 /// This implements [`TokenVerifier`] to allow the OAuth server to be used
@@ -6401,6 +6472,16 @@ impl TokenVerifier for OAuthTokenVerifier {
                 "unsupported auth scheme",
             ));
         }
+        if self
+            .server
+            .verification_process
+            .is_none_or(|process| process.verify().is_err())
+        {
+            return Err(McpError::new(
+                McpErrorCode::ResourceForbidden,
+                "OAuth verification authority is unavailable",
+            ));
+        }
 
         // Validate the token
         let stored_token = self
@@ -6416,6 +6497,8 @@ impl TokenVerifier for OAuthTokenVerifier {
             ));
         }
         let registration_epoch = stored_token.registration_epoch;
+        let valid_until = stored_token.expires_at.min(stored_token.family_expires_at);
+        let cancellation = stored_token.verification_cancellation;
         let token_info = stored_token.metadata;
         let OAuthToken {
             client_id,
@@ -6444,7 +6527,18 @@ impl TokenVerifier for OAuthTokenVerifier {
             "resource": resource,
             "iss": self.server.config.issuer,
         }));
-        Ok(auth.with_session_owner(session_owner))
+        let auth = auth
+            .with_session_owner(session_owner)
+            .with_verification_valid_until(valid_until)
+            .with_verification_cancellation(self.server.verification_cancellation.clone())
+            .with_verification_cancellation(cancellation);
+        if !auth.verification_is_current() {
+            return Err(McpError::new(
+                McpErrorCode::ResourceForbidden,
+                "invalid or expired token",
+            ));
+        }
+        Ok(auth)
     }
 }
 
@@ -14265,6 +14359,278 @@ mod tests {
         assert!(server.validate_access_token(&resp.access_token).is_none());
     }
 
+    fn issue_verification_lease_token(server: &OAuthServer, client_id: &str) -> TokenResponse {
+        issue_access_token_via_auth_code(
+            server,
+            client_id,
+            "http://127.0.0.1/callback",
+            &[],
+            "lease-subject",
+        )
+    }
+
+    fn verify_lease_token(server: &Arc<OAuthServer>, token: &TokenResponse) -> AuthContext {
+        server
+            .token_verifier(configured_resource(TEST_MCP_RESOURCE))
+            .verify(
+                &McpContext::new(asupersync::Cx::for_testing(), 1),
+                AuthRequest {
+                    method: "tools/call",
+                    params: None,
+                    transport_authorization: None,
+                    request_id: 1,
+                },
+                &AccessToken {
+                    scheme: "Bearer".to_string(),
+                    token: token.access_token.clone(),
+                },
+            )
+            .expect("current resource-bound token")
+    }
+
+    #[test]
+    fn oauth_verified_facts_preserve_token_and_family_expiry_ceilings() {
+        let server = Arc::new(OAuthServer::with_defaults());
+        server.register_client(bounded_test_client("c1")).unwrap();
+        let issued = issue_verification_lease_token(&server, "c1");
+        let token = server
+            .validate_stored_access_token(&issued.access_token)
+            .unwrap();
+        let original = verify_lease_token(&server, &issued);
+        assert!(original.verification_is_current());
+        assert_eq!(
+            original.verification_valid_until(),
+            Some(token.expires_at.min(token.family_expires_at))
+        );
+        assert_eq!(
+            original.clone().verification_valid_until(),
+            original.verification_valid_until()
+        );
+
+        // Independently shortening the authoritative family ceiling must not
+        // turn the later access-token expiry into a fresh verification lease.
+        let family_deadline = Instant::now() + Duration::from_secs(30);
+        server
+            .state
+            .write()
+            .unwrap()
+            .access_tokens
+            .get_mut(&access_token_digest(&issued.access_token))
+            .unwrap()
+            .family_expires_at = family_deadline;
+        let shortened = verify_lease_token(&server, &issued);
+        assert!(shortened.verification_is_current());
+        assert_eq!(shortened.verification_valid_until(), Some(family_deadline));
+
+        server
+            .state
+            .write()
+            .unwrap()
+            .access_tokens
+            .get_mut(&access_token_digest(&issued.access_token))
+            .unwrap()
+            .family_expires_at = Instant::now();
+        assert!(
+            server
+                .token_verifier(configured_resource(TEST_MCP_RESOURCE))
+                .verify(
+                    &McpContext::new(asupersync::Cx::for_testing(), 1),
+                    AuthRequest {
+                        method: "tools/call",
+                        params: None,
+                        transport_authorization: None,
+                        request_id: 1,
+                    },
+                    &AccessToken {
+                        scheme: "Bearer".to_string(),
+                        token: issued.access_token,
+                    },
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn oauth_access_revocation_retires_retained_facts_without_revoking_siblings() {
+        let server = Arc::new(OAuthServer::with_defaults());
+        for client in ["c1", "c2"] {
+            server.register_client(bounded_test_client(client)).unwrap();
+        }
+        let issued = issue_verification_lease_token(&server, "c1");
+        let sibling = issue_verification_lease_token(&server, "c1");
+        let auth = verify_lease_token(&server, &issued);
+        let retained = auth.clone();
+        let sibling_auth = verify_lease_token(&server, &sibling);
+        drop(auth);
+        assert!(retained.verification_is_current());
+
+        // The RFC 7009 indistinguishable foreign-client success cannot retire
+        // either the credential or facts already issued to its real owner.
+        server
+            .revoke(
+                &issued.access_token,
+                "c2",
+                None,
+                TokenEndpointAuthMethod::None,
+            )
+            .unwrap();
+        assert!(retained.verification_is_current());
+        assert!(sibling_auth.verification_is_current());
+
+        server
+            .revoke(
+                &issued.access_token,
+                "c1",
+                None,
+                TokenEndpointAuthMethod::None,
+            )
+            .unwrap();
+        assert!(!retained.verification_is_current());
+        assert!(retained.verification_is_revoked());
+        assert!(sibling_auth.verification_is_current());
+        assert!(
+            server
+                .validate_access_token(&sibling.access_token)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn oauth_refresh_replay_and_revocation_retire_only_their_retained_family() {
+        for replay in [false, true] {
+            let server = Arc::new(OAuthServer::with_defaults());
+            server.register_client(bounded_test_client("c1")).unwrap();
+            let initial = issue_verification_lease_token(&server, "c1");
+            let sibling = issue_verification_lease_token(&server, "c1");
+            let original_auth = verify_lease_token(&server, &initial);
+            let sibling_auth = verify_lease_token(&server, &sibling);
+            let refresh = initial.refresh_token.as_deref().unwrap();
+            let rotated = server
+                .token(&bounded_refresh_request("c1", refresh))
+                .unwrap();
+            let rotated_auth = verify_lease_token(&server, &rotated);
+            assert!(original_auth.verification_is_current());
+            assert!(rotated_auth.verification_is_current());
+            assert_eq!(original_auth.session_owner(), rotated_auth.session_owner());
+
+            if replay {
+                assert!(matches!(
+                    server.token(&bounded_refresh_request("c1", refresh)),
+                    Err(OAuthError::InvalidGrant(_))
+                ));
+            } else {
+                server
+                    .revoke(
+                        rotated.refresh_token.as_deref().unwrap(),
+                        "c1",
+                        None,
+                        TokenEndpointAuthMethod::None,
+                    )
+                    .unwrap();
+            }
+            assert!(!original_auth.verification_is_current());
+            assert!(!rotated_auth.verification_is_current());
+            assert!(sibling_auth.verification_is_current());
+            assert!(
+                server
+                    .validate_access_token(&sibling.access_token)
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn oauth_client_removal_retires_facts_without_affecting_other_clients() {
+        let server = Arc::new(OAuthServer::with_defaults());
+        for client in ["c1", "c2"] {
+            server.register_client(bounded_test_client(client)).unwrap();
+        }
+        let first = issue_verification_lease_token(&server, "c1");
+        let second = issue_verification_lease_token(&server, "c1");
+        let other = issue_verification_lease_token(&server, "c2");
+        let first_auth = verify_lease_token(&server, &first);
+        let second_auth = verify_lease_token(&server, &second);
+        let other_auth = verify_lease_token(&server, &other);
+        server.unregister_client("c1").unwrap();
+        assert!(!first_auth.verification_is_current());
+        assert!(!second_auth.verification_is_current());
+        assert!(other_auth.verification_is_current());
+
+        server.register_client(bounded_test_client("c1")).unwrap();
+        let replacement = issue_verification_lease_token(&server, "c1");
+        let replacement_auth = verify_lease_token(&server, &replacement);
+        assert!(replacement_auth.verification_is_current());
+        assert!(!first_auth.verification_is_current());
+        assert_ne!(first_auth.session_owner(), replacement_auth.session_owner());
+    }
+
+    #[test]
+    fn oauth_authority_destruction_retires_all_retained_facts() {
+        let server = Arc::new(OAuthServer::with_defaults());
+        server.register_client(bounded_test_client("c1")).unwrap();
+        let issued = issue_verification_lease_token(&server, "c1");
+        let auth = verify_lease_token(&server, &issued);
+        let retained = auth.clone();
+        drop(auth);
+        assert!(retained.verification_is_current());
+        drop(server);
+        assert!(!retained.verification_is_current());
+        assert!(retained.verification_is_revoked());
+    }
+
+    #[test]
+    fn oauth_revocation_notifies_retained_waiters_after_unlocking_state() {
+        use std::future::Future as _;
+        use std::task::{Context, Wake, Waker};
+
+        struct ReenteringWaker {
+            server: Arc<OAuthServer>,
+            unlocked_wakes: AtomicUsize,
+        }
+        impl Wake for ReenteringWaker {
+            fn wake(self: Arc<Self>) {
+                if self.server.state.try_write().is_ok() {
+                    self.unlocked_wakes.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        for remove_client in [false, true] {
+            let server = Arc::new(OAuthServer::with_defaults());
+            server.register_client(bounded_test_client("c1")).unwrap();
+            let issued = issue_verification_lease_token(&server, "c1");
+            let auth = verify_lease_token(&server, &issued);
+            let cancellation = server
+                .validate_stored_access_token(&issued.access_token)
+                .unwrap()
+                .verification_cancellation;
+            let waiter = ReenteringWaker {
+                server: Arc::clone(&server),
+                unlocked_wakes: AtomicUsize::new(0),
+            };
+            let waiter = Arc::new(waiter);
+            let waker = Waker::from(Arc::clone(&waiter));
+            let mut context = Context::from_waker(&waker);
+            let mut cancelled = std::pin::pin!(cancellation.cancelled());
+            assert!(cancelled.as_mut().poll(&mut context).is_pending());
+            if remove_client {
+                server.unregister_client("c1").unwrap();
+            } else {
+                server
+                    .revoke(
+                        &issued.access_token,
+                        "c1",
+                        None,
+                        TokenEndpointAuthMethod::None,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(waiter.unlocked_wakes.load(Ordering::SeqCst), 1);
+            assert!(cancelled.as_mut().poll(&mut context).is_ready());
+            assert!(!auth.verification_is_current());
+        }
+    }
+
     #[test]
     fn token_verifier_claims_contain_client_id_and_issuer_but_no_false_iat() {
         let server = Arc::new(OAuthServer::with_defaults());
@@ -16437,6 +16803,7 @@ mod tests {
                     grant_id: test_grant_id(6),
                     registration_epoch: test_registration_epoch(1),
                     family_expires_at: expired_at,
+                    verification_cancellation: McpRequestCancellation::new(),
                     #[cfg(feature = "builtin-auth-server")]
                     introspection_epoch: None,
                 },
@@ -16458,6 +16825,7 @@ mod tests {
                     grant_id: test_grant_id(6),
                     registration_epoch: test_registration_epoch(1),
                     family_expires_at: expired_at,
+                    verification_cancellation: McpRequestCancellation::new(),
                     #[cfg(feature = "builtin-auth-server")]
                     introspection_epoch: None,
                 },
