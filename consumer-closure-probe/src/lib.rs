@@ -389,21 +389,30 @@ pub fn promote_helpers_resolve_through_the_facade() {
 #[cfg(feature = "jwt-provider-reachable")]
 pub fn jwt_resource_providers_install_through_the_facade() {
     use fastmcp_rust::providers::{
+        GuardedJwksSource, GuardedJwtResourceVerifier, IntrospectionAdmissionPool,
+        IntrospectionError, IntrospectionPolicy, IntrospectionVerifier, JwksFetchAdmissionPool,
         JwksRefreshError, JwksRefreshOutcome, JwksRefreshPolicy, JwtResourceAuthError,
         JwtResourcePolicy, JwtResourceVerifier, ManagedJwtResourceVerifier,
     };
 
-    // All seven names `providers/mod.rs` advertises, so the whole re-exported
-    // surface has to close rather than just the two verifiers.
+    // Every name `providers/mod.rs` advertises under `jwt-resource-auth`, so the
+    // whole re-exported surface has to close rather than just two verifiers.
     let _: Option<JwtResourceAuthError> = None;
     let _: Option<JwtResourcePolicy> = None;
     let _: Option<JwksRefreshPolicy> = None;
     let _: Option<JwksRefreshOutcome> = None;
     let _: Option<JwksRefreshError> = None;
+    let _: Option<JwksFetchAdmissionPool> = None;
+    let _: Option<GuardedJwksSource> = None;
+    let _: Option<IntrospectionPolicy> = None;
+    let _: Option<IntrospectionAdmissionPool> = None;
+    let _: Option<IntrospectionError> = None;
 
     fn installs_as_a_token_verifier<V: fastmcp_rust::TokenVerifier + 'static>() {}
     installs_as_a_token_verifier::<JwtResourceVerifier>();
     installs_as_a_token_verifier::<ManagedJwtResourceVerifier>();
+    installs_as_a_token_verifier::<GuardedJwtResourceVerifier>();
+    installs_as_a_token_verifier::<IntrospectionVerifier>();
 }
 
 // ---------------------------------------------------------------------------
@@ -965,6 +974,74 @@ pub async fn probe_durable_saml_exchange_and_http_policy_facade_closure(
     ))
 }
 
+/// External facade-only closure for durable SAML `_with_provider` parity and
+/// composed `authorize_http_saml_with_provider` (`bd-043ft`): proves
+/// `EnterpriseHttpSamlAuthorization`, `authorize_http_saml_with_provider`,
+/// `exchange_reserved_saml_grant_for_id_jag_with_provider`, and
+/// `exchange_reserved_saml_id_jag_for_access_token_with_provider` resolve
+/// cleanly through `fastmcp_rust` alone.
+#[cfg(feature = "enterprise-auth")]
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_durable_saml_with_provider_facade_closure(
+    cx: &Cx,
+    driver: &fastmcp_rust::http_auth::enterprise::response::EnterpriseExchangeDriver,
+    grant: fastmcp_rust::http_auth::enterprise::saml::VerifiedSamlAssertionGrant,
+    flow: fastmcp_rust::http_auth::enterprise::replay::IdentityAssertionFlowEvidence,
+    authorization: fastmcp_rust::http_auth::enterprise::response::EnterpriseHttpSamlAuthorization<'_>,
+    reserved: fastmcp_rust::http_auth::enterprise::replay::ReservedSamlAssertionGrant,
+    idp_provider: &fastmcp_rust::http_auth::enterprise::credentials::EnterpriseClientCredentialProvider,
+    ras_provider: &fastmcp_rust::http_auth::enterprise::credentials::EnterpriseClientCredentialProvider,
+    id_jag_keys: &fastmcp_rust::http_auth::enterprise::verification::IdJagVerificationKeys,
+    mappings: &fastmcp_rust::http_auth::enterprise::identity::EnterpriseSamlSubjectMappingTable,
+    wall_now: std::time::SystemTime,
+) -> Result<
+    (
+        fastmcp_rust::http_auth::enterprise::response::EnterpriseHttpAuthorizationOutcome,
+        Option<fastmcp_rust::http_auth::enterprise::response::EnterpriseSamlBoundAccessToken>,
+    ),
+    fastmcp_rust::http_auth::enterprise::response::EnterpriseExchangeError,
+> {
+    use fastmcp_rust::http_auth::enterprise::verification::{
+        ResourceTenantExpectation, TenantExpectation,
+    };
+    use fastmcp_rust::http_auth::enterprise::response::EnterpriseResponseOutcome;
+
+    let composed = driver
+        .authorize_http_saml_with_provider(cx, grant, flow, authorization, wall_now)
+        .await?;
+    let (stage1, _) = driver
+        .exchange_reserved_saml_grant_for_id_jag_with_provider(
+            cx,
+            reserved,
+            idp_provider,
+            mappings.snapshot(),
+            id_jag_keys,
+            TenantExpectation::SingleTenant,
+            ResourceTenantExpectation::SingleTenant,
+            None,
+            wall_now,
+        )
+        .await?;
+    let EnterpriseResponseOutcome::Success { value: id_jag, .. } = stage1 else {
+        return Ok((composed, None));
+    };
+    let (stage2, _) = driver
+        .exchange_reserved_saml_id_jag_for_access_token_with_provider(
+            cx,
+            id_jag,
+            mappings,
+            mappings.snapshot(),
+            ras_provider,
+            wall_now,
+        )
+        .await?;
+    let bound = match stage2 {
+        EnterpriseResponseOutcome::Success { value, .. } => Some(value),
+        _ => None,
+    };
+    Ok((composed, bound))
+}
+
 /// External facade-only closure for native OIDC authorization-code binding
 /// (`5cac72e6`): proves `OidcProvider::authorize`,
 /// `AuthorizationApprovalRequest::oidc_nonce`, and
@@ -1007,6 +1084,176 @@ pub async fn probe_managed_oauth_discovery_facade_closure(
         .await
 }
 
+/// POSITIVE (`testing`, `bd-k6uob`) — proves `TestServer::builder()` returns
+/// era-pinned facade builders (`modern::ServerBuilder`, and `auto`/`legacy_2024`
+/// when `readme-default` is active) and pairs cleanly with `TestClient::new_modern`
+/// + `connect_modern` without naming any internal component crate.
+#[cfg(feature = "testing")]
+pub async fn probe_testing_facade_closure(
+    cx: Cx,
+) -> fastmcp_rust::McpResult<(
+    fastmcp_rust::modern::Server,
+    fastmcp_rust::memory::MemoryTransport,
+    fastmcp_rust::MemoryClient,
+)> {
+    use fastmcp_rust::testing::prelude::*;
+
+    let _stopwatch = Stopwatch::new();
+    let _trace = TestTrace::builder("probe").build();
+    let (builder, client_transport, server_transport): (
+        fastmcp_rust::modern::ServerBuilder,
+        fastmcp_rust::memory::MemoryTransport,
+        fastmcp_rust::memory::MemoryTransport,
+    ) = TestServer::builder()
+        .with_name("consumer-probe-modern")
+        .with_version("1.0.0")
+        .with_request_timeout(5)
+        .build_modern();
+    let server = builder.tool(Echo).build();
+    let client = TestClient::new_modern(cx, client_transport)
+        .connect_modern()
+        .await?;
+    Ok((server, server_transport, client))
+}
+
+/// POSITIVE (`testing` + `readme-default`, `bd-k6uob`) — proves `build_auto`,
+/// `build_legacy`, and default `build` return facade builders without leaking
+/// internal server types.
+#[cfg(all(feature = "testing", feature = "readme-default"))]
+pub fn probe_testing_dual_era_facade_closure() -> (
+    fastmcp_rust::auto::ServerBuilder,
+    fastmcp_rust::legacy_2024::ServerBuilder,
+) {
+    use fastmcp_rust::testing::prelude::*;
+
+    let (auto_builder, _c1, _s1): (
+        fastmcp_rust::auto::ServerBuilder,
+        fastmcp_rust::memory::MemoryTransport,
+        fastmcp_rust::memory::MemoryTransport,
+    ) = TestServer::builder().with_name("probe-auto").build_auto();
+    let (legacy_builder, _c2, _s2): (
+        fastmcp_rust::legacy_2024::ServerBuilder,
+        fastmcp_rust::memory::MemoryTransport,
+        fastmcp_rust::memory::MemoryTransport,
+    ) = TestServer::builder().with_name("probe-legacy").build_legacy();
+    let (_default_builder, _c3, _s3): (
+        fastmcp_rust::auto::ServerBuilder,
+        fastmcp_rust::memory::MemoryTransport,
+        fastmcp_rust::memory::MemoryTransport,
+    ) = TestServer::builder().build();
+    (auto_builder, legacy_builder)
+}
+
+/// POSITIVE (`testing-lab`, `bd-k6uob`) — proves deterministic lab test
+/// surfaces resolve through `fastmcp_rust::testing::lab` alone.
+#[cfg(feature = "testing-lab")]
+pub fn probe_testing_lab_facade_closure() {
+    use fastmcp_rust::testing::lab::{LabConfig, LabRuntime, TestContext};
+
+    let _: Option<LabConfig> = None;
+    let _: Option<LabRuntime> = None;
+    let _: Option<TestContext> = None;
+}
+
+/// POSITIVE (`extension-authoring`, `bd-k6uob`) — proves the `#[extension]`
+/// proc macro expands and `ExtensionBuilder` / `ExtensionHandler` / upstream
+/// handles resolve using `fastmcp-rust` as the sole dependency.
+#[cfg(feature = "extension-authoring")]
+#[fastmcp_rust::extension(
+    method = "com.example/probe_ping",
+    params_schema = "probe-ping-params-v1",
+    result_schema = "probe-ping-result-v1"
+)]
+async fn probe_extension_ping(
+    context: fastmcp_rust::extensions::authoring::ExtensionContext<'_, String>,
+    request: String,
+) -> McpResult<String> {
+    context.checkpoint()?;
+    Ok(format!("{}:{request}", context.settings()))
+}
+
+#[cfg(feature = "extension-authoring")]
+pub fn probe_extension_authoring_facade_closure(
+) -> fastmcp_rust::McpResult<fastmcp_rust::extensions::authoring::ExtensionRegistration> {
+    use fastmcp_rust::extensions::authoring::{
+        ExtensionBuilder, ExtensionDescriptor, ExtensionHandler, ExtensionNotification,
+        ExtensionNotificationContext, ExtensionNotificationHandler, ExtensionRequestNotification,
+    };
+
+    let _: Option<ExtensionDescriptor> = None;
+    let _: Option<&dyn ExtensionHandler<String, String, String>> = Some(&ProbeExtensionPingExtension);
+    let _: Option<ExtensionNotification> = None;
+    let _: Option<ExtensionRequestNotification> = None;
+    let _: Option<fn(ExtensionNotificationContext<'_, String>)> = None;
+    let _: Option<&dyn ExtensionNotificationHandler<String, String>> = None;
+
+    #[cfg(feature = "proxy")]
+    {
+        let _: Option<fastmcp_rust::extensions::authoring::ExtensionHttpUpstream> = None;
+        let _: Option<fastmcp_rust::extensions::authoring::ExtensionMemoryUpstream> = None;
+        #[cfg(unix)]
+        let _: Option<fastmcp_rust::extensions::authoring::ExtensionStdioUpstream> = None;
+        #[cfg(feature = "websocket")]
+        let _: Option<
+            fastmcp_rust::extensions::authoring::ExtensionWebSocketUpstream<
+                fastmcp_rust::asupersync::net::TcpStream,
+            >,
+        > = None;
+    }
+
+    let builder = ExtensionBuilder::<String, String, String>::new(
+        "com.example/probe",
+        1,
+        "probe-client-settings-v1",
+        "probe-server-settings-v1",
+        "v1".to_owned(),
+        |_client: String, server: String| Ok(server),
+    )?;
+    ProbeExtensionPingExtension.register(builder)?.build()
+}
+
+/// POSITIVE (`oauth-client-credentials`, `bd-fbnoc` + `bd-k6uob`) — proves
+/// enabling `oauth-client-credentials` alone (under `--no-default-features`)
+/// activates the server OAuth surface AND client `private_key_jwt`
+/// assertion surface through `fastmcp-rust` alone.
+#[cfg(feature = "oauth-client-credentials")]
+pub fn probe_oauth_client_credentials_facade_closure(
+    server: Option<&fastmcp_rust::server::oauth::OAuthServer>,
+) -> Option<&fastmcp_rust::server::oauth::OAuthServer> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _: Option<
+        fastmcp_rust::http_auth::discovery::client_credentials::private_key_jwt::PrivateKeyJwtRegistration,
+    > = None;
+    server
+}
+
+/// POSITIVE (`proxy-legacy`, `bd-k6uob`) — proves `proxy-legacy` activates both
+/// proxy types and dual-era `auto`/`legacy_2024` facade builders.
+#[cfg(feature = "proxy-legacy")]
+pub fn probe_proxy_legacy_facade_closure() {
+    let _: Option<fastmcp_rust::auto::ServerBuilder> = None;
+    let _: Option<fastmcp_rust::legacy_2024::ServerBuilder> = None;
+    let _: Option<&dyn fastmcp_rust::ProxyBackend> = None;
+}
+
+/// POSITIVE (`proxy-tasks`, `bd-k6uob`) — proves `proxy-tasks` activates both
+/// proxy types and official `FinalTaskRuntime` wiring on `modern::ServerBuilder`.
+#[cfg(feature = "proxy-tasks")]
+pub fn probe_proxy_tasks_facade_closure(
+    runtime: fastmcp_rust::FinalTaskRuntime,
+) -> Result<fastmcp_rust::modern::ServerBuilder, fastmcp_rust::ServerExtensionConfigurationError> {
+    let _: Option<&dyn fastmcp_rust::ProxyBackend> = None;
+    fastmcp_rust::modern::ServerBuilder::new("probe-proxy-tasks", "1.0.0").final_tasks(runtime)
+}
+
+/// POSITIVE (`native-tls-roots`, `bd-k6uob`) — proves `native-tls-roots`
+/// compiles cleanly with the facade HTTP/managed OAuth client builders.
+#[cfg(feature = "native-tls-roots")]
+pub fn probe_native_tls_roots_facade_closure() -> fastmcp_rust::modern::ClientBuilder {
+    let _: Option<fastmcp_rust::http_auth::managed::client::ManagedHttpClient> = None;
+    fastmcp_rust::modern::ClientBuilder::new()
+}
+
 /// NEGATIVE 1 — the EXTERN PRELUDE half. Differs from the positive above in
 /// exactly one dimension: a leading `::`. That is the defect verbatim; the
 /// prompt and resource expansions emitted
@@ -1038,7 +1285,12 @@ pub fn negative_withheld_name_is_not_in_the_private_server_list() {
 /// NEGATIVE (ModernOnly, `--no-default-features`) — verifies that disabling
 /// `readme-default` genuinely withholds `auto::ServerBuilder` (`legacy-2024-11-05`)
 /// and `FinalTaskAcceptedInputClaim` (`tasks`) from the consumer surface.
-#[cfg(all(not(feature = "readme-default"), feature = "planted-negative"))]
+#[cfg(all(
+    not(feature = "readme-default"),
+    not(feature = "proxy-legacy"),
+    not(feature = "proxy-tasks"),
+    feature = "planted-negative"
+))]
 pub fn negative_modern_only_withholds_auto_and_tasks() {
     let _: Option<fastmcp_rust::auto::ServerBuilder> = None;
     let _: Option<fastmcp_rust::FinalTaskAcceptedInputClaim> = None;
@@ -1074,6 +1326,49 @@ pub fn negative_websocket_withheld_from_modern_namespace() {
 pub fn negative_auth_server_withheld_internal_routes_and_local_signing_key() {
     let _: Option<fastmcp_rust::server::oauth::OidcHttpRoutes> = None;
     let _: Option<fastmcp_rust::jose::EncodingKey> = None;
+}
+
+/// NEGATIVE (`enterprise-auth`, `bd-k6uob`) — verifies that internal JOSE
+/// signing material and unexported server-side enterprise token issuers remain
+/// withheld under `enterprise-auth`.
+#[cfg(all(feature = "enterprise-auth", feature = "planted-negative"))]
+pub fn negative_enterprise_auth_withholds_unexported_issuer_and_encoding_key() {
+    let _: Option<fastmcp_rust::jose::EncodingKey> = None;
+    let _: Option<fastmcp_rust::http_auth::enterprise::UnexportedIssuer> = None;
+}
+
+/// NEGATIVE (`jwt-provider-reachable`, `bd-k6uob`) — verifies that enabling
+/// `jwt-resource-auth` alone does not expose `fastmcp_rust::jose` or any
+/// local signing key.
+#[cfg(all(feature = "jwt-provider-reachable", feature = "planted-negative"))]
+pub fn negative_jwt_provider_withholds_local_signing_key() {
+    let _: Option<fastmcp_rust::jose::EncodingKey> = None;
+}
+
+/// NEGATIVE (`testing` without `testing-lab`, `bd-k6uob`) — verifies that
+/// enabling production-faithful `testing` alone does NOT leak `testing::lab`
+/// deterministic runtime internals (`LabRuntime`).
+#[cfg(all(
+    feature = "testing",
+    not(feature = "testing-lab"),
+    feature = "planted-negative"
+))]
+pub fn negative_testing_without_lab_withholds_lab_runtime() {
+    let _: Option<fastmcp_rust::testing::lab::LabRuntime> = None;
+}
+
+/// NEGATIVE (without `testing`, `bd-k6uob`) — verifies that `fastmcp_rust::testing`
+/// is genuinely absent when `testing` is not enabled.
+#[cfg(all(not(feature = "testing"), feature = "planted-negative"))]
+pub fn negative_without_testing_withholds_testing_module() {
+    let _: Option<fastmcp_rust::testing::TestServer> = None;
+}
+
+/// NEGATIVE (`extension-authoring`, `bd-k6uob`) — verifies that the sealed
+/// extension authoring module never leaks an unpinned server builder.
+#[cfg(all(feature = "extension-authoring", feature = "planted-negative"))]
+pub fn negative_extension_authoring_withholds_server_builder() {
+    let _: Option<fastmcp_rust::extensions::authoring::ServerBuilder> = None;
 }
 
 // ---------------------------------------------------------------------------

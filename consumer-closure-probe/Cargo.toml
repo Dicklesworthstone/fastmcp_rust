@@ -44,9 +44,16 @@ default = ["readme-default"]
 readme-default = ["fastmcp-rust/legacy-2024-11-05", "fastmcp-rust/tasks"]
 apps = ["fastmcp-rust/apps"]
 proxy = ["fastmcp-rust/proxy"]
+proxy-legacy = ["fastmcp-rust/proxy-legacy"]
+proxy-tasks = ["fastmcp-rust/proxy-tasks"]
 websocket = ["fastmcp-rust/websocket-experimental"]
 auth-server = ["fastmcp-rust/builtin-auth-server"]
+oauth-client-credentials = ["fastmcp-rust/oauth-client-credentials"]
 enterprise-auth = ["fastmcp-rust/enterprise-auth"]
+native-tls-roots = ["fastmcp-rust/native-tls-roots"]
+testing = ["fastmcp-rust/testing"]
+testing-lab = ["fastmcp-rust/testing-lab"]
+extension-authoring = ["fastmcp-rust/extension-authoring"]
 
 # OFF by default, and every positive profile build must stay green. Checking
 # with this feature on MUST FAIL: that failure is the only evidence this crate
