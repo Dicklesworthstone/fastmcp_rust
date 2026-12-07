@@ -21,8 +21,8 @@ use asupersync::cx::cap::{CapMask, CapSet, CapSetRuntimeMask};
 use fastmcp_core::runtime::{ProcessBoundToken, ProcessGenerationGuard};
 use fastmcp_core::{
     AccessToken, AuthContext, HmacSha256Key, MAX_ACCESS_SCHEME_BYTES, MAX_ACCESS_TOKEN_BYTES,
-    McpContext, McpError, McpErrorCode, McpResult, Sha256Digest, draw_hmac_sha256_key,
-    sha256_bounded,
+    McpContext, McpError, McpErrorCode, McpRequestCancellation, McpResult, Sha256Digest,
+    draw_hmac_sha256_key, sha256_bounded,
 };
 
 const ACCESS_TOKEN_FIELDS: [&str; 6] = [
@@ -812,10 +812,13 @@ impl TokenAuthProvider {
 /// listener. Configure allowed schemes before cloning; that policy belongs to
 /// each handle and is not changed by registry updates.
 ///
-/// Mutations are atomic with respect to subsequent verification decisions.
-/// They do not cancel already-admitted work or close connections whose
-/// transport authenticates only at connection establishment. This is an
-/// in-memory registry, not a persistent revocation store or an OAuth issuer.
+/// Returned facts retain their credential's expiry and live policy. Revocation,
+/// rotation, replacement, and shortened deadlines retire earlier facts; guarded
+/// consumers reject them before their next operation or delivery. This does not
+/// preempt already-running application code. Dropping the last registry handle
+/// retires its remaining facts; dropping an ordinary handle or facts clone does
+/// not. This is an in-memory registry, not a persistent revocation store or an
+/// OAuth issuer.
 /// Raw credentials are never retained: only bounded fixed-width digests and
 /// admitted authentication facts enter the registry.
 #[derive(Clone)]
@@ -823,13 +826,51 @@ pub struct StaticTokenVerifier {
     // TokenVerifier is synchronous. These short in-memory critical sections
     // contain no I/O, await, or application callbacks; configuration admission
     // and disposal of replaced maps happen outside the lock.
-    tokens: Arc<RwLock<HashMap<Sha256Digest, StaticTokenEntry>>>,
+    tokens: Arc<StaticTokenRegistry>,
     allowed_schemes: Option<Vec<String>>,
 }
 
 struct StaticTokenEntry {
     context: AuthContext,
     expires_at: Option<Instant>,
+    verification_cancellation: McpRequestCancellation,
+}
+
+struct StaticTokenRegistry {
+    entries: RwLock<HashMap<Sha256Digest, StaticTokenEntry>>,
+    process: ProcessBoundToken,
+}
+
+impl StaticTokenRegistry {
+    fn check_process(&self) -> McpResult<()> {
+        self.process
+            .verify()
+            .map_err(|_| auth_error("Static token registry is unavailable"))
+    }
+}
+
+impl Drop for StaticTokenRegistry {
+    fn drop(&mut self) {
+        // Retained facts also reject inherited process generations. Do not
+        // invoke inherited application wakers after fork.
+        if self.process.verify().is_err() {
+            return;
+        }
+        // The last Arc owns the registry exclusively, so no registry lock is
+        // held while application wakers are notified. Poison does not keep
+        // previously issued facts alive after their authority is destroyed.
+        let entries = match self.entries.get_mut() {
+            Ok(entries) => entries,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        retire_static_token_entries(std::mem::take(entries));
+    }
+}
+
+fn retire_static_token_entries(entries: HashMap<Sha256Digest, StaticTokenEntry>) {
+    for entry in entries.into_values() {
+        entry.verification_cancellation.cancel();
+    }
 }
 
 impl std::fmt::Debug for StaticTokenVerifier {
@@ -837,7 +878,13 @@ impl std::fmt::Debug for StaticTokenVerifier {
         f.debug_struct("StaticTokenVerifier")
             .field(
                 "token_count",
-                &self.tokens.try_read().ok().map(|tokens| tokens.len()),
+                &self.tokens.check_process().ok().and_then(|()| {
+                    self.tokens
+                        .entries
+                        .try_read()
+                        .ok()
+                        .map(|tokens| tokens.len())
+                }),
             )
             .field(
                 "allowed_scheme_count",
@@ -878,8 +925,15 @@ impl StaticTokenVerifier {
         I: IntoIterator<Item = (K, AuthContext, Option<Instant>)>,
         K: Into<String>,
     {
+        let entries = Self::admit_tokens(tokens)?;
+        let process = ProcessGenerationGuard::install()
+            .map_err(|_| auth_error("Static token registry is unavailable"))?
+            .token();
         Ok(Self {
-            tokens: Arc::new(RwLock::new(Self::admit_tokens(tokens)?)),
+            tokens: Arc::new(StaticTokenRegistry {
+                entries: RwLock::new(entries),
+                process,
+            }),
             allowed_schemes: None,
         })
     }
@@ -914,6 +968,7 @@ impl StaticTokenVerifier {
                     StaticTokenEntry {
                         context,
                         expires_at,
+                        verification_cancellation: McpRequestCancellation::new(),
                     },
                 )
                 .is_some()
@@ -955,15 +1010,20 @@ impl StaticTokenVerifier {
     /// introduced entries use the supplied deadline, including immediate
     /// expiry, from their first verification. This is an administrative grant
     /// operation: explicitly adding a previously removed credential grants it
-    /// again according to the newly supplied policy.
+    /// again according to the newly supplied policy. Successful replacement
+    /// retires all facts issued by the previous policy, including facts for
+    /// retained credentials; subsequent verification uses the new policy.
+    /// Supplied contexts retain any independent verification constraints.
     pub fn replace_tokens_with_expiry<I, K>(&self, tokens: I) -> McpResult<()>
     where
         I: IntoIterator<Item = (K, AuthContext, Option<Instant>)>,
         K: Into<String>,
     {
         let mut replacement = Self::admit_tokens(tokens)?;
+        self.tokens.check_process()?;
         let mut active = self
             .tokens
+            .entries
             .write()
             .map_err(|_| auth_error("Static token registry is unavailable"))?;
         for (digest, entry) in &mut replacement {
@@ -977,7 +1037,7 @@ impl StaticTokenVerifier {
         }
         let retired = std::mem::replace(&mut *active, replacement);
         drop(active);
-        drop(retired);
+        retire_static_token_entries(retired);
         Ok(())
     }
 
@@ -985,30 +1045,43 @@ impl StaticTokenVerifier {
     ///
     /// Returns whether the credential was present. Repeated revocation is
     /// harmless. Malformed input or a poisoned registry fails without changing
-    /// the credential set, and errors never include the credential.
+    /// the credential set, and errors never include the credential. Successful
+    /// revocation also retires previously verified facts for this credential.
     pub fn revoke_token(&self, token: &str) -> McpResult<bool> {
         let digest = Self::token_digest(token)?;
+        self.tokens.check_process()?;
         let mut active = self
             .tokens
+            .entries
             .write()
             .map_err(|_| auth_error("Static token registry is unavailable"))?;
         let removed = active.remove(&digest);
         drop(active);
-        Ok(removed.is_some())
+        if let Some(removed) = removed {
+            removed.verification_cancellation.cancel();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Revokes all credentials atomically and returns the number removed.
     ///
     /// Every subsequent verification fails until an administrator explicitly
-    /// installs a new set using [`Self::replace_tokens`].
+    /// installs a new set using [`Self::replace_tokens`]. All previously issued
+    /// facts are retired before this method returns.
     pub fn revoke_all(&self) -> McpResult<usize> {
+        self.tokens.check_process()?;
         let mut active = self
             .tokens
+            .entries
             .write()
             .map_err(|_| auth_error("Static token registry is unavailable"))?;
         let retired = std::mem::take(&mut *active);
         drop(active);
-        Ok(retired.len())
+        let count = retired.len();
+        retire_static_token_entries(retired);
+        Ok(count)
     }
 
     /// Sets or shortens a credential's monotonic expiration deadline.
@@ -1017,17 +1090,32 @@ impl StaticTokenVerifier {
     /// expires it immediately. Repeated calls may shorten, but never extend,
     /// an existing deadline; rotation and replacement preserve that deadline.
     /// Returns `false` for an unknown credential without adding an entry.
+    /// Tightening a deadline retires earlier facts immediately; consumers must
+    /// verify again to obtain facts with the shorter lifetime. A request to
+    /// preserve or extend the current deadline leaves retained facts current.
     /// No wall-clock claims are interpreted implicitly.
     pub fn expire_token_at(&self, token: &str, deadline: Instant) -> McpResult<bool> {
         let digest = Self::token_digest(token)?;
+        self.tokens.check_process()?;
         let mut active = self
             .tokens
+            .entries
             .write()
             .map_err(|_| auth_error("Static token registry is unavailable"))?;
         let Some(entry) = active.get_mut(&digest) else {
             return Ok(false);
         };
-        entry.expires_at = Some(entry.expires_at.map_or(deadline, |old| old.min(deadline)));
+        let deadline = entry.expires_at.map_or(deadline, |old| old.min(deadline));
+        if entry.expires_at == Some(deadline) {
+            return Ok(true);
+        }
+        entry.expires_at = Some(deadline);
+        let retired = std::mem::replace(
+            &mut entry.verification_cancellation,
+            McpRequestCancellation::new(),
+        );
+        drop(active);
+        retired.cancel();
         Ok(true)
     }
 
@@ -1038,15 +1126,18 @@ impl StaticTokenVerifier {
     /// be different and not already registered. Any refusal leaves the active
     /// credentials unchanged. Rotation works at the entry limit because it
     /// does not increase the credential count. Neither secret is returned or
-    /// included in an error message.
+    /// included in an error message. Facts verified with the old secret are
+    /// retired; facts verified with the new secret use an independent lease.
     pub fn rotate_token(&self, old_token: &str, new_token: &str) -> McpResult<()> {
         let old_digest = Self::token_digest(old_token)?;
         let new_digest = Self::token_digest(new_token)?;
         if old_digest == new_digest {
             return Err(auth_error("Static token rotation is invalid"));
         }
+        self.tokens.check_process()?;
         let mut active = self
             .tokens
+            .entries
             .write()
             .map_err(|_| auth_error("Static token registry is unavailable"))?;
         if active.contains_key(&new_digest) || !active.contains_key(&old_digest) {
@@ -1064,10 +1155,16 @@ impl StaticTokenVerifier {
         {
             return Err(auth_error("Static token rotation is invalid"));
         }
-        let Some(entry) = active.remove(&old_digest) else {
+        let Some(mut entry) = active.remove(&old_digest) else {
             return Err(auth_error("Static token rotation is invalid"));
         };
+        let retired = std::mem::replace(
+            &mut entry.verification_cancellation,
+            McpRequestCancellation::new(),
+        );
         active.insert(new_digest, entry);
+        drop(active);
+        retired.cancel();
         Ok(())
     }
 
@@ -1128,8 +1225,10 @@ impl StaticTokenVerifier {
         }
 
         let digest = Self::token_digest(&token.token)?;
+        self.tokens.check_process()?;
         let active = self
             .tokens
+            .entries
             .read()
             .map_err(|_| auth_error("Invalid access token"))?;
         // Sample after acquiring the registry lock, not before a possibly
@@ -1138,10 +1237,22 @@ impl StaticTokenVerifier {
         let Some(entry) = active.get(&digest) else {
             return Err(auth_error("Invalid access token"));
         };
-        if entry.expires_at.is_some_and(|deadline| now >= deadline) {
+        let mut context = entry
+            .context
+            .clone()
+            .with_verification_cancellation(entry.verification_cancellation.clone());
+        if let Some(deadline) = entry.expires_at {
+            context = context.with_verification_valid_until(deadline);
+        }
+        drop(active);
+        if context.verification_is_revoked()
+            || context
+                .verification_valid_until()
+                .is_some_and(|deadline| now >= deadline)
+        {
             return Err(auth_error("Invalid access token"));
         }
-        Ok(entry.context.clone())
+        Ok(context)
     }
 }
 
@@ -2589,6 +2700,7 @@ mod tests {
             StaticTokenVerifier::new(maximum_entries)
                 .expect("the documented entry maximum is admissible")
                 .tokens
+                .entries
                 .read()
                 .expect("registry lock")
                 .len(),
@@ -3379,6 +3491,7 @@ mod tests {
     ) -> HashMap<Sha256Digest, (String, Option<Instant>)> {
         verifier
             .tokens
+            .entries
             .read()
             .expect("registry lock")
             .iter()
@@ -3652,7 +3765,7 @@ mod tests {
         let provider = TokenAuthProvider::new(verifier.clone());
         assert!(authenticate_header(&provider, "Bearer poison-secret").is_ok());
         let planted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = verifier.tokens.write().unwrap();
+            let _guard = verifier.tokens.entries.write().unwrap();
             panic!("planted registry poison");
         }));
         assert!(planted.is_err());
@@ -3762,6 +3875,303 @@ mod tests {
             .replace_tokens([("retained-secret", owner)])
             .unwrap();
         assert!(authenticate_header(&provider, "Bearer retained-secret").is_err());
+    }
+
+    #[test]
+    fn static_token_retained_facts_preserve_expiry_and_independent_policy() {
+        use std::time::Duration;
+
+        let now = Instant::now();
+        let earlier = now + Duration::from_secs(3_600);
+        let later = now + Duration::from_secs(7_200);
+        let independent = McpRequestCancellation::new();
+        let supplied = AuthContext::with_subject("owner")
+            .with_verification_valid_until(later)
+            .with_verification_cancellation(independent.clone());
+        let verifier = StaticTokenVerifier::new_with_expiry([
+            ("configured-limit", supplied.clone(), Some(earlier)),
+            (
+                "supplied-limit",
+                supplied.clone().with_verification_valid_until(earlier),
+                Some(later),
+            ),
+            ("supplied-only", supplied, None),
+            (
+                "expired-facts",
+                AuthContext::with_subject("owner").with_verification_valid_until(now),
+                None,
+            ),
+        ])
+        .unwrap();
+        let mut retained = Vec::new();
+        for (credential, deadline) in [
+            ("configured-limit", earlier),
+            ("supplied-limit", earlier),
+            ("supplied-only", later),
+        ] {
+            let token = AccessToken::parse(&format!("Bearer {credential}")).unwrap();
+            let facts = verifier.verify_with_clock(&token, || now).unwrap();
+            assert!(facts.verification_is_current());
+            assert_eq!(facts.verification_valid_until(), Some(deadline));
+            assert_eq!(facts.clone().verification_valid_until(), Some(deadline));
+            assert!(verifier.verify_with_clock(&token, || deadline).is_err());
+            retained.push((token, facts));
+        }
+        assert!(
+            verifier
+                .verify_with_clock(&AccessToken::parse("Bearer expired-facts").unwrap(), || now)
+                .is_err()
+        );
+        independent.cancel();
+        for (token, facts) in retained {
+            assert!(!facts.verification_is_current());
+            assert!(verifier.verify_with_clock(&token, || now).is_err());
+        }
+    }
+
+    #[test]
+    fn static_token_revoke_and_rotate_retire_only_the_target_facts() {
+        for rotate in [false, true] {
+            let verifier = StaticTokenVerifier::new([
+                ("target-secret", AuthContext::with_subject("target")),
+                ("sibling-secret", AuthContext::with_subject("sibling")),
+            ])
+            .unwrap();
+            let provider = TokenAuthProvider::new(verifier.clone());
+            let facts = authenticate_header(&provider, "Bearer target-secret").unwrap();
+            let retained = facts.clone();
+            let sibling = authenticate_header(&provider, "Bearer sibling-secret").unwrap();
+            drop(facts);
+            assert!(retained.verification_is_current());
+
+            assert!(
+                verifier
+                    .rotate_token("target-secret", "sibling-secret")
+                    .is_err()
+            );
+            assert!(!verifier.revoke_token("unknown-secret").unwrap());
+            assert!(verifier.revoke_token("invalid:secret").is_err());
+            assert!(retained.verification_is_current());
+            assert!(sibling.verification_is_current());
+
+            if rotate {
+                verifier
+                    .rotate_token("target-secret", "fresh-secret")
+                    .unwrap();
+                let fresh = authenticate_header(&provider, "Bearer fresh-secret").unwrap();
+                assert!(fresh.verification_is_current());
+                assert_eq!(fresh.subject.as_deref(), Some("target"));
+            } else {
+                assert!(verifier.revoke_token("target-secret").unwrap());
+            }
+            assert!(retained.verification_is_revoked());
+            assert!(!retained.verification_is_current());
+            assert!(sibling.verification_is_current());
+            assert!(authenticate_header(&provider, "Bearer target-secret").is_err());
+            assert!(authenticate_header(&provider, "Bearer sibling-secret").is_ok());
+        }
+    }
+
+    #[test]
+    fn static_token_replacement_retires_old_policy_without_revoking_fresh_facts() {
+        let verifier = StaticTokenVerifier::new([
+            ("retained-secret", AuthContext::with_subject("owner")),
+            ("removed-secret", AuthContext::with_subject("other")),
+        ])
+        .unwrap();
+        let provider = TokenAuthProvider::new(verifier.clone());
+        let retained = authenticate_header(&provider, "Bearer retained-secret").unwrap();
+        let removed = authenticate_header(&provider, "Bearer removed-secret").unwrap();
+        assert!(
+            verifier
+                .replace_tokens(Vec::<(&str, AuthContext)>::new())
+                .is_err()
+        );
+        assert!(
+            verifier
+                .replace_tokens([
+                    ("duplicate-secret", AuthContext::with_subject("first")),
+                    ("duplicate-secret", AuthContext::with_subject("second")),
+                ])
+                .is_err()
+        );
+        assert!(retained.verification_is_current());
+        assert!(removed.verification_is_current());
+
+        let mut revised = AuthContext::with_subject("owner");
+        revised.scopes = vec!["read".to_owned()];
+        verifier
+            .replace_tokens([
+                ("retained-secret", revised),
+                ("added-secret", AuthContext::with_subject("added")),
+            ])
+            .unwrap();
+        assert!(retained.verification_is_revoked());
+        assert!(removed.verification_is_revoked());
+        let replacement = authenticate_header(&provider, "Bearer retained-secret").unwrap();
+        let added = authenticate_header(&provider, "Bearer added-secret").unwrap();
+        assert!(replacement.verification_is_current());
+        assert!(added.verification_is_current());
+        assert_eq!(replacement.scopes, vec!["read"]);
+        assert_eq!(replacement.session_owner(), retained.session_owner());
+        assert!(authenticate_header(&provider, "Bearer removed-secret").is_err());
+
+        assert_eq!(verifier.revoke_all().unwrap(), 2);
+        assert!(replacement.verification_is_revoked());
+        assert!(added.verification_is_revoked());
+        verifier
+            .replace_tokens([("retained-secret", AuthContext::with_subject("owner"))])
+            .unwrap();
+        assert!(
+            authenticate_header(&provider, "Bearer retained-secret")
+                .unwrap()
+                .verification_is_current()
+        );
+        assert!(retained.verification_is_revoked());
+        assert!(replacement.verification_is_revoked());
+    }
+
+    #[test]
+    fn static_token_deadline_tightening_retires_only_the_previous_target_lease() {
+        use std::time::Duration;
+
+        let verifier = StaticTokenVerifier::new([
+            ("target-secret", AuthContext::with_subject("target")),
+            ("sibling-secret", AuthContext::with_subject("sibling")),
+        ])
+        .unwrap();
+        let provider = TokenAuthProvider::new(verifier.clone());
+        let unbounded = authenticate_header(&provider, "Bearer target-secret").unwrap();
+        let sibling = authenticate_header(&provider, "Bearer sibling-secret").unwrap();
+        assert_eq!(unbounded.verification_valid_until(), None);
+        let deadline = Instant::now() + Duration::from_secs(3_600);
+        assert!(verifier.expire_token_at("target-secret", deadline).unwrap());
+        assert!(unbounded.verification_is_revoked());
+        let bounded = authenticate_header(&provider, "Bearer target-secret").unwrap();
+        assert!(bounded.verification_is_current());
+        assert_eq!(bounded.verification_valid_until(), Some(deadline));
+
+        for unchanged in [deadline, deadline + Duration::from_secs(1)] {
+            assert!(
+                verifier
+                    .expire_token_at("target-secret", unchanged)
+                    .unwrap()
+            );
+            assert!(bounded.verification_is_current());
+        }
+        assert!(
+            !verifier
+                .expire_token_at("unknown-secret", deadline)
+                .unwrap()
+        );
+        assert!(bounded.verification_is_current());
+        let shorter = deadline - Duration::from_secs(1);
+        assert!(verifier.expire_token_at("target-secret", shorter).unwrap());
+        assert!(bounded.verification_is_revoked());
+        let renewed = authenticate_header(&provider, "Bearer target-secret").unwrap();
+        assert!(renewed.verification_is_current());
+        assert_eq!(renewed.verification_valid_until(), Some(shorter));
+        assert!(sibling.verification_is_current());
+    }
+
+    #[test]
+    fn static_token_last_registry_owner_drop_retires_retained_facts_even_after_poison() {
+        for poison in [false, true] {
+            let verifier = StaticTokenVerifier::new([
+                ("first-secret", AuthContext::with_subject("first")),
+                ("second-secret", AuthContext::with_subject("second")),
+            ])
+            .unwrap();
+            let ordinary_clone = verifier.clone();
+            let provider = TokenAuthProvider::new(verifier.clone());
+            let first = authenticate_header(&provider, "Bearer first-secret").unwrap();
+            let second = authenticate_header(&provider, "Bearer second-secret").unwrap();
+            let retained = first.clone();
+            drop(first);
+            drop(ordinary_clone);
+            drop(provider);
+            assert!(retained.verification_is_current());
+            assert!(second.verification_is_current());
+            if poison {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _guard = verifier.tokens.entries.write().unwrap();
+                    panic!("planted registry poison before owner destruction");
+                }));
+                assert!(result.is_err());
+            }
+            drop(verifier);
+            assert!(retained.verification_is_revoked());
+            assert!(second.verification_is_revoked());
+        }
+    }
+
+    #[test]
+    fn static_token_policy_mutations_notify_waiters_after_unlocking_the_registry() {
+        use std::sync::Weak;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Wake, Waker};
+        use std::time::Duration;
+
+        struct ReenteringWaker {
+            registry: Weak<StaticTokenRegistry>,
+            unlocked_wakes: AtomicUsize,
+        }
+        impl Wake for ReenteringWaker {
+            fn wake(self: Arc<Self>) {
+                if self
+                    .registry
+                    .upgrade()
+                    .is_some_and(|registry| registry.entries.try_write().is_ok())
+                {
+                    self.unlocked_wakes.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        for operation in ["revoke", "rotate", "expire", "replace", "revoke-all"] {
+            let verifier =
+                StaticTokenVerifier::new([("target-secret", AuthContext::with_subject("owner"))])
+                    .unwrap();
+            let cancellation = verifier
+                .tokens
+                .entries
+                .read()
+                .unwrap()
+                .get(&StaticTokenVerifier::token_digest("target-secret").unwrap())
+                .unwrap()
+                .verification_cancellation
+                .clone();
+            let waiter = Arc::new(ReenteringWaker {
+                registry: Arc::downgrade(&verifier.tokens),
+                unlocked_wakes: AtomicUsize::new(0),
+            });
+            let waker = Waker::from(Arc::clone(&waiter));
+            let mut context = Context::from_waker(&waker);
+            let mut cancelled = std::pin::pin!(cancellation.cancelled());
+            assert!(cancelled.as_mut().poll(&mut context).is_pending());
+            match operation {
+                "revoke" => assert!(verifier.revoke_token("target-secret").unwrap()),
+                "rotate" => verifier
+                    .rotate_token("target-secret", "fresh-secret")
+                    .unwrap(),
+                "expire" => assert!(
+                    verifier
+                        .expire_token_at("target-secret", Instant::now() + Duration::from_secs(60))
+                        .unwrap()
+                ),
+                "replace" => verifier
+                    .replace_tokens([("target-secret", AuthContext::with_subject("owner"))])
+                    .unwrap(),
+                "revoke-all" => assert_eq!(verifier.revoke_all().unwrap(), 1),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                waiter.unlocked_wakes.load(Ordering::SeqCst),
+                1,
+                "{operation}"
+            );
+            assert!(cancelled.as_mut().poll(&mut context).is_ready());
+        }
     }
 }
 
