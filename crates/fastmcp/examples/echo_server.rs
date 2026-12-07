@@ -25,12 +25,13 @@ use fastmcp_rust::modern::{FinalMethodOutcome, MrtrCompletedInputs};
 use fastmcp_rust::prelude::*;
 use fastmcp_rust::{
     ApplicationTaskSupervisor, CacheScope, CompleteResult, ContentBlock, EmbeddedResourceContents,
-    FinalAbsoluteUri, FinalCallToolResult, FinalCompletionParams, FinalCompletionReference,
-    FinalCompletionValues, FinalElicitationContextExt, FinalEmbeddedRootsListParams,
-    FinalPromptMessage, FinalRootsContextExt, FinalSamplingContextExt, FinalTaskInputRequests,
-    FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSupervisorFuture,
-    FinalTaskSupervisorHandoff, FinalTaskWorkDescriptor, FinalToolOutcome, InputRequiredResult,
-    RawIcon, ResultMeta, StdioTransport, ToolErrorKind, ToolHandler,
+    FileFinalTaskStoreConfig, FinalAbsoluteUri, FinalCallToolResult, FinalCompletionParams,
+    FinalCompletionReference, FinalCompletionValues, FinalElicitationContextExt,
+    FinalEmbeddedRootsListParams, FinalPromptMessage, FinalRootsContextExt,
+    FinalSamplingContextExt, FinalTaskInputRequests, FinalTaskRuntime, FinalTaskRuntimeConfig,
+    FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff, FinalTaskWorkDescriptor,
+    FinalToolOutcome, InputRequiredResult, RawIcon, ResultMeta, StdioTransport, ToolErrorKind,
+    ToolHandler,
 };
 use fastmcp_server::ServerBuilder;
 use fastmcp_server::caching::ResponseCachingMiddleware;
@@ -1185,14 +1186,61 @@ async fn run_stdio(server: fastmcp_server::Server, cx: &Cx) -> McpResult<()> {
 // Main
 // ============================================================================
 
+fn configured_task_store_dir() -> Result<Option<std::path::PathBuf>, &'static str> {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--task-store-dir" {
+            let value = args
+                .next()
+                .filter(|v| !v.is_empty())
+                .ok_or("--task-store-dir requires a non-empty directory path argument")?;
+            return Ok(Some(std::path::PathBuf::from(value)));
+        }
+        if let Some(rest) = arg
+            .to_str()
+            .and_then(|s| s.strip_prefix("--task-store-dir="))
+        {
+            if rest.is_empty() {
+                return Err("--task-store-dir= requires a non-empty directory path");
+            }
+            return Ok(Some(std::path::PathBuf::from(rest)));
+        }
+    }
+    Ok(std::env::var_os("FASTMCP_TASK_STORE_DIR")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from))
+}
+
 fn main() -> ExitCode {
-    let task_runtime = FinalTaskRuntime::in_memory_with_capacity(
-        1,
-        FinalTaskRuntimeConfig::new(TASK_RETENTION_MS, Some(1_000))
-            .expect("the example Task retention policy is finite"),
-        std::sync::Arc::new(|_| {}),
-    )
-    .expect("the example Task store has a positive capacity");
+    let task_store_dir = match configured_task_store_dir() {
+        Ok(dir) => dir,
+        Err(message) => {
+            eprintln!("echo server configuration error: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let task_runtime_config = FinalTaskRuntimeConfig::new(TASK_RETENTION_MS, Some(1_000))
+        .expect("the example Task retention policy is finite");
+    let (task_runtime, durable_task_store) = if let Some(store_dir) = task_store_dir {
+        let Ok((runtime, store)) = FinalTaskRuntime::open_file_store(
+            &store_dir,
+            FileFinalTaskStoreConfig::default(),
+            task_runtime_config,
+            std::sync::Arc::new(|_| {}),
+        ) else {
+            eprintln!("echo server could not open configured durable task store directory");
+            return ExitCode::FAILURE;
+        };
+        (runtime, Some(store))
+    } else {
+        let runtime = FinalTaskRuntime::in_memory_with_capacity(
+            1,
+            task_runtime_config,
+            std::sync::Arc::new(|_| {}),
+        )
+        .expect("the example Task store has a positive capacity");
+        (runtime, None)
+    };
     let builder = ServerBuilder::new("echo-server", "1.0.0")
         // Register tools
         .tool(Echo)
@@ -1379,6 +1427,27 @@ fn main() -> ExitCode {
         .final_tasks(task_runtime)
         .expect("the official Tasks extension installs on the modern-capable example server")
         .build();
+    if let Some(store) = durable_task_store.as_ref()
+        && std::env::var("FASTMCP_TASK_STORE_REAUTHORIZE").as_deref() == Ok("1")
+    {
+        let mut cursor = None;
+        loop {
+            let Ok(page) = store.reauthorization_page(cursor.as_ref(), 64) else {
+                eprintln!("echo server could not read durable task reauthorization inventory");
+                return ExitCode::FAILURE;
+            };
+            for reviewed in page.snapshots() {
+                if server.reauthorize_file_task(store, reviewed).is_err() {
+                    eprintln!("echo server could not reauthorize recovered durable task");
+                    return ExitCode::FAILURE;
+                }
+            }
+            cursor = page.next_after().cloned();
+            if cursor.is_none() {
+                break;
+            }
+        }
+    }
 
     let application_runtime = asupersync::runtime::RuntimeBuilder::current_thread()
         .with_reactor(

@@ -1612,6 +1612,213 @@ fn e2e_cli_inspect_modern_only_refuses_legacy_only_shipped_echo_server() {
     }
 }
 
+/// Proves `bd-ofskn` end-to-end across real subprocess termination:
+/// `echo_server --task-store-dir <dir>` persists a created Task via
+/// `FileFinalTaskStore`, refuses unreauthorized wire access on restart without
+/// mutating disk state (`RH-5`), serves and cancels the recovered Task after
+/// explicit `FASTMCP_TASK_STORE_REAUTHORIZE=1` host review, and fails closed
+/// without deleting stale staging files when `state.v1.json` is tampered.
+#[cfg(all(unix, feature = "e2e-fixture", feature = "tasks"))]
+#[test]
+fn e2e_cli_durable_echo_server_task_survives_process_restart_and_enforces_reauthorization() {
+    let root = TestTempDir::new("durable-echo-restart");
+    let store_dir = root.join("task-store");
+    let store_dir_str = store_dir.to_str().expect("temp store path is UTF-8");
+    let echo_exe = env!("CARGO_BIN_EXE_fastmcp_cli_echo_server");
+
+    let run_against_echo = |args: &[&str], reauthorize: bool| -> Output {
+        let mut command = Command::new(get_binary_path());
+        command
+            .args(args)
+            .args([
+                "--server",
+                echo_exe,
+                "--server-arg",
+                "--task-store-dir",
+                "--server-arg",
+                store_dir_str,
+                "--json",
+                "--timeout",
+                "10",
+            ])
+            .env("FASTMCP_CHECK_FOR_UPDATES", "0")
+            .env("FASTMCP_PROTOCOL_POLICY", "auto")
+            .env("FASTMCP_NO_BANNER", "1");
+        if reauthorize {
+            command.env("FASTMCP_TASK_STORE_REAUTHORIZE", "1");
+        } else {
+            command.env_remove("FASTMCP_TASK_STORE_REAUTHORIZE");
+        }
+        run_command(command)
+    };
+
+    // 1. Process #1: create one durable Task via the shipped CLI + echo_server;
+    //    the stdio echo_server process terminates when the command exits.
+    let created = run_against_echo(
+        &[
+            "call",
+            "durable_task",
+            "--accept-task",
+            "--protocol-policy",
+            "modern-only",
+            "--arguments",
+            "{}",
+        ],
+        false,
+    );
+    assert!(
+        created.status.success(),
+        "durable_task creation via echo_server failed: status={:?}, stdout={}, stderr={}",
+        created.status.code(),
+        stdout_str(&created),
+        stderr_str(&created)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap_or_else(|e| {
+        panic!(
+            "call --accept-task --json must emit valid JSON: {e}; stdout={}",
+            stdout_str(&created)
+        )
+    });
+    let task_id = receipt["taskId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected taskId in durable task receipt: {receipt}"))
+        .to_owned();
+    assert!(!task_id.is_empty(), "taskId must be non-empty: {receipt}");
+
+    let state_path = store_dir.join("state.v1.json");
+    let state_bytes_after_create = std::fs::read(&state_path).unwrap_or_else(|e| {
+        panic!(
+            "echo_server --task-store-dir must persist {}: {e}",
+            state_path.display()
+        )
+    });
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&state_bytes_after_create).expect("valid durable envelope JSON");
+    assert_eq!(envelope["magic"], "FASTMCP_FINAL_TASKS_V1");
+    assert_eq!(envelope["format_version"], 1);
+    assert!(
+        envelope["payload_json"]
+            .as_str()
+            .is_some_and(|payload| payload.contains(&task_id)),
+        "persisted durable envelope must retain created taskId {task_id}"
+    );
+
+    // 2. Process #2 (Planted Negative, RH-5): restart echo_server WITHOUT
+    //    FASTMCP_TASK_STORE_REAUTHORIZE=1 -> wire access MUST fail closed and
+    //    leave committed task state intact (re-checking on a second refused
+    //    restart guarantees byte-identical state.v1.json even if process #1
+    //    exited while a worker lease was active and needed one-time fencing).
+    let unreauthorized_first = run_against_echo(&["tasks", "get", &task_id], false);
+    assert!(
+        !unreauthorized_first.status.success(),
+        "unreauthorized restart must refuse wire tasks/get; stdout={}, stderr={}",
+        stdout_str(&unreauthorized_first),
+        stderr_str(&unreauthorized_first)
+    );
+    let state_bytes_after_unauth =
+        std::fs::read(&state_path).expect("state.v1.json remains readable");
+    let unreauthorized_second = run_against_echo(&["tasks", "get", &task_id], false);
+    assert!(
+        !unreauthorized_second.status.success(),
+        "repeated unreauthorized restart must still refuse wire tasks/get; stdout={}, stderr={}",
+        stdout_str(&unreauthorized_second),
+        stderr_str(&unreauthorized_second)
+    );
+    assert_eq!(
+        std::fs::read(&state_path).expect("state.v1.json remains readable"),
+        state_bytes_after_unauth,
+        "refused unreauthorized wire access must not mutate persisted state.v1.json"
+    );
+
+    // 3. Process #3 (Positive): restart echo_server WITH explicit host
+    //    reauthorization -> recovered Task is served intact across restart.
+    let recovered = run_against_echo(&["tasks", "get", &task_id], true);
+    assert!(
+        recovered.status.success(),
+        "reauthorized echo_server restart must serve recovered task {task_id}: stderr={}",
+        stderr_str(&recovered)
+    );
+    let recovered_doc: serde_json::Value =
+        serde_json::from_slice(&recovered.stdout).unwrap_or_else(|e| {
+            panic!(
+                "tasks get --json must emit valid JSON: {e}; stdout={}",
+                stdout_str(&recovered)
+            )
+        });
+    assert_eq!(recovered_doc["event"], "snapshot", "{recovered_doc}");
+    assert_eq!(
+        recovered_doc["data"]["taskId"], task_id,
+        "recovered snapshot must preserve exact taskId: {recovered_doc}"
+    );
+    let status = recovered_doc["data"]["status"]
+        .as_str()
+        .expect("recovered task status is string");
+    assert!(
+        matches!(status, "working" | "input_required"),
+        "expected live non-terminal status after restart, got {status}: {recovered_doc}"
+    );
+
+    // 4. Process #4 (Positive durable mutation across restart): cancel the
+    //    recovered Task on a fresh process and verify cancellation persists.
+    let cancelled = run_against_echo(&["tasks", "cancel", &task_id], true);
+    assert!(
+        cancelled.status.success(),
+        "reauthorized cancel of recovered task {task_id} failed: stderr={}",
+        stderr_str(&cancelled)
+    );
+    let cancelled_doc: serde_json::Value =
+        serde_json::from_slice(&cancelled.stdout).expect("cancel JSON document");
+    assert_eq!(
+        cancelled_doc["event"], "cancellation-acknowledged",
+        "{cancelled_doc}"
+    );
+
+    let after_cancel = run_against_echo(&["tasks", "get", &task_id], true);
+    assert!(
+        after_cancel.status.success(),
+        "post-cancel restart get failed: stderr={}",
+        stderr_str(&after_cancel)
+    );
+    let after_cancel_doc: serde_json::Value =
+        serde_json::from_slice(&after_cancel.stdout).expect("post-cancel snapshot JSON");
+    assert_eq!(
+        after_cancel_doc["data"]["taskId"], task_id,
+        "{after_cancel_doc}"
+    );
+    assert_eq!(
+        after_cancel_doc["data"]["status"], "cancelled",
+        "cancellation intent must persist across server restart: {after_cancel_doc}"
+    );
+
+    // 5. Process #5 (Planted Negative, RH-5): tamper state.v1.json alongside a
+    //    regular stale staging file -> server startup MUST fail closed cleanly
+    //    without unlinking the stale staging file or modifying state.v1.json.
+    let tamper_orphan = store_dir.join("state.v1.tmp.99999.keep");
+    std::fs::write(&tamper_orphan, b"preserve-on-corrupt-open").unwrap();
+    let mut tampered = std::fs::read(&state_path).unwrap();
+    if let Some(last) = tampered.last_mut() {
+        *last ^= 0xff;
+    }
+    std::fs::write(&state_path, &tampered).unwrap();
+
+    let tampered_run = run_against_echo(&["tasks", "get", &task_id], true);
+    assert!(
+        !tampered_run.status.success(),
+        "tampered state.v1.json must refuse startup and tasks/get; stdout={}",
+        stdout_str(&tampered_run)
+    );
+    assert_eq!(
+        std::fs::read(&tamper_orphan).expect("orphan staging file remains intact"),
+        b"preserve-on-corrupt-open",
+        "failed corrupt recovery must not delete stale staging files"
+    );
+    assert_eq!(
+        std::fs::read(&state_path).expect("tampered state file remains intact"),
+        tampered,
+        "failed corrupt recovery must not modify state.v1.json"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn e2e_cli_inspect_rejects_schema_misleading_mcp_format_alias() {

@@ -47,12 +47,17 @@
 //!
 //! # Explicit No-Claim Boundary
 //!
-//! This adapter uses synchronous host filesystem I/O beneath `cap-std` and
-//! advisory locking. It does **not** claim POSIX-kernel preemption of
-//! uninterruptible disk syscalls (e.g., hung NFS/FUSE mounts), cross-host
-//! distributed consensus, or cryptographic confidentiality of task payloads on
-//! disk (payload integrity is verified with SHA-256; encryption at rest belongs
-//! to an envelope-encryption layer or encrypted volume).
+//! This adapter requires Unix directory-fsync and exclusive descriptor locking
+//! semantics and fails closed on non-Unix targets rather than silently omitting
+//! directory durability flushes. Callers that already hold a capability
+//! [`cap_std::fs::Dir`] should prefer [`FileFinalTaskStore::open_in_dir`] to
+//! avoid ambient path-open TOCTOU windows. It uses synchronous host filesystem
+//! I/O beneath `cap-std` and advisory locking. It does **not** claim
+//! POSIX-kernel preemption of uninterruptible disk syscalls (e.g., hung
+//! NFS/FUSE mounts), cross-host distributed consensus, or cryptographic
+//! confidentiality of task payloads on disk (payload integrity is verified with
+//! SHA-256; encryption at rest belongs to an envelope-encryption layer or
+//! encrypted volume).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File as StdFile;
@@ -89,9 +94,11 @@ use super::{
 };
 
 const STATE_FILE_NAME: &str = "state.v1.json";
+const STATE_TMP_PREFIX: &str = "state.v1.tmp.";
 const LOCK_FILE_NAME: &str = "tasks.lock";
 const ENVELOPE_MAGIC: &str = "FASTMCP_FINAL_TASKS_V1";
 const ENVELOPE_FORMAT_VERSION: u32 = 1;
+const MAX_STALE_TMP_CLEANUP: usize = 1024;
 // Upper bound on the encoded on-disk snapshot file (2x hard payload limit + envelope headroom).
 const HARD_MAX_STATE_FILE_BYTES: usize = 256 * 1024 * 1024;
 const STATE_FILE_OVERHEAD_BYTES: usize = 4 * 1024 * 1024;
@@ -385,6 +392,7 @@ pub struct FileFinalTaskStore {
     unix_ms_clock: Arc<dyn Fn() -> McpResult<u64> + Send + Sync>,
     max_state_file_bytes: usize,
     write_seq: AtomicU64,
+    recovered_stale_tmp_files_cleaned: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     persist_fault: Mutex<Option<SnapshotCommitFault>>,
 }
@@ -419,15 +427,34 @@ impl FileFinalTaskStore {
         )
     }
 
-    /// Opens a durable task store with explicit monotonic, wire-timestamp, and
-    /// wall-clock millisecond authorities (useful for deterministic tests).
-    pub fn open_with_clocks(
-        dir_path: impl AsRef<Path>,
+    /// Opens (or initializes if empty) a durable task store directly beneath a
+    /// caller-owned [`cap_std::fs::Dir`] capability, eliminating the ambient
+    /// path-check-to-open TOCTOU window (`FND-07`).
+    ///
+    /// Fails closed on non-Unix targets where directory `fsync` durability
+    /// semantics are not verified.
+    pub fn open_in_dir(dir: Dir, config: FileFinalTaskStoreConfig) -> McpResult<Self> {
+        Self::open_in_dir_with_clocks(
+            dir,
+            config,
+            Arc::new(Instant::now),
+            Arc::new(final_task_timestamp),
+            Arc::new(system_unix_ms),
+        )
+    }
+
+    /// Opens a durable task store beneath a caller-owned [`cap_std::fs::Dir`]
+    /// capability with explicit monotonic, wire-timestamp, and wall-clock
+    /// millisecond authorities (useful for deterministic tests).
+    pub fn open_in_dir_with_clocks(
+        dir: Dir,
         config: FileFinalTaskStoreConfig,
         clock: Arc<dyn Fn() -> Instant + Send + Sync>,
         wall_clock: Arc<dyn Fn() -> McpResult<FinalTaskTimestamp> + Send + Sync>,
         unix_ms_clock: Arc<dyn Fn() -> McpResult<u64> + Send + Sync>,
     ) -> McpResult<Self> {
+        ensure_supported_durability_platform()?;
+
         let mut inner = InMemoryFinalTaskStore::with_clock_payload_and_execution_limits(
             config.max_tasks,
             config.max_payload_bytes,
@@ -460,12 +487,6 @@ impl FileFinalTaskStore {
             ));
         }
 
-        let path = dir_path.as_ref();
-        ensure_non_symlink_directory(path)?;
-        let dir = Dir::open_ambient_dir(path, ambient_authority()).map_err(|_| {
-            McpError::invalid_request("Could not open durable task store directory")
-        })?;
-
         let lock_file = acquire_exclusive_lock(&dir)?;
         let max_state_file_bytes = config
             .max_payload_bytes
@@ -482,12 +503,43 @@ impl FileFinalTaskStore {
             unix_ms_clock,
             max_state_file_bytes,
             write_seq: AtomicU64::new(0),
+            recovered_stale_tmp_files_cleaned: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             persist_fault: Mutex::new(None),
         };
 
         store.recover_from_disk()?;
         Ok(store)
+    }
+
+    /// Opens a durable task store with explicit monotonic, wire-timestamp, and
+    /// wall-clock millisecond authorities (useful for deterministic tests).
+    ///
+    /// Fails closed on non-Unix targets where directory `fsync` durability
+    /// semantics are not verified.
+    pub fn open_with_clocks(
+        dir_path: impl AsRef<Path>,
+        config: FileFinalTaskStoreConfig,
+        clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+        wall_clock: Arc<dyn Fn() -> McpResult<FinalTaskTimestamp> + Send + Sync>,
+        unix_ms_clock: Arc<dyn Fn() -> McpResult<u64> + Send + Sync>,
+    ) -> McpResult<Self> {
+        ensure_supported_durability_platform()?;
+
+        let path = dir_path.as_ref();
+        ensure_non_symlink_directory(path)?;
+        let dir = Dir::open_ambient_dir(path, ambient_authority()).map_err(|_| {
+            McpError::invalid_request("Could not open durable task store directory")
+        })?;
+
+        Self::open_in_dir_with_clocks(dir, config, clock, wall_clock, unix_ms_clock)
+    }
+
+    /// Number of stale `state.v1.tmp.*` staging files cleaned up during open/recovery.
+    #[must_use]
+    pub fn recovered_stale_tmp_files_cleaned(&self) -> usize {
+        self.recovered_stale_tmp_files_cleaned
+            .load(AtomicOrdering::Acquire)
     }
 
     /// Returns the last-known retained task count without performing maintenance.
@@ -912,7 +964,7 @@ impl FileFinalTaskStore {
         }
 
         let seq = self.write_seq.fetch_add(1, AtomicOrdering::Relaxed);
-        let tmp_name = format!("state.v1.tmp.{}.{seq}", std::process::id());
+        let tmp_name = format!("{STATE_TMP_PREFIX}{}.{seq}", std::process::id());
 
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -975,11 +1027,69 @@ impl FileFinalTaskStore {
         Ok(())
     }
 
+    fn collect_stale_tmp_files(&self) -> McpResult<Vec<String>> {
+        let entries = self.dir.entries().map_err(|_| {
+            McpError::internal_error(
+                "Could not scan durable task store directory for stale staging files",
+            )
+        })?;
+        let mut stale_names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|_| {
+                McpError::internal_error("Could not read durable task store directory entry")
+            })?;
+            let file_name = entry.file_name();
+            let raw_bytes = file_name.as_encoded_bytes();
+            if !raw_bytes.starts_with(STATE_TMP_PREFIX.as_bytes()) {
+                continue;
+            }
+            let Some(name_str) = file_name.to_str() else {
+                return Err(McpError::invalid_request(
+                    "Durable task store contains a non-UTF-8 staging filename",
+                ));
+            };
+            if stale_names.len() >= MAX_STALE_TMP_CLEANUP {
+                return Err(McpError::invalid_request(
+                    "Durable task store contains more stale staging files than the bounded recovery limit",
+                ));
+            }
+            let meta = self.dir.symlink_metadata(name_str).map_err(|_| {
+                McpError::internal_error("Could not inspect durable task store staging entry")
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(McpError::invalid_request(
+                    "Durable task store staging entry must be a regular file, not a symlink or directory",
+                ));
+            }
+            stale_names.push(name_str.to_owned());
+        }
+        stale_names.sort();
+        Ok(stale_names)
+    }
+
+    fn remove_stale_tmp_files(&self, stale_names: &[String]) -> McpResult<usize> {
+        for name in stale_names {
+            self.dir.remove_file(name).map_err(|_| {
+                McpError::internal_error("Could not remove stale durable task store staging file")
+            })?;
+        }
+        if !stale_names.is_empty() {
+            sync_directory(&self.dir)?;
+        }
+        self.recovered_stale_tmp_files_cleaned
+            .store(stale_names.len(), AtomicOrdering::Release);
+        Ok(stale_names.len())
+    }
+
     fn recover_from_disk(&self) -> McpResult<()> {
         let _transaction = self.healthy_transaction()?;
+        let stale_names = self.collect_stale_tmp_files()?;
         let mut file = match self.dir.open(STATE_FILE_NAME) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.remove_stale_tmp_files(&stale_names)?;
+                return Ok(());
+            }
             Err(_) => {
                 return Err(McpError::internal_error(
                     "Could not open durable task store state file",
@@ -1434,6 +1544,7 @@ impl FileFinalTaskStore {
                 .map_err(SnapshotCommitFailure::into_error)?;
         }
 
+        self.remove_stale_tmp_files(&stale_names)?;
         Ok(())
     }
 }
@@ -2105,6 +2216,20 @@ fn acquire_exclusive_lock(dir: &Dir) -> McpResult<StdFile> {
     }
 }
 
+#[cfg_attr(unix, allow(clippy::unnecessary_wraps))]
+fn ensure_supported_durability_platform() -> McpResult<()> {
+    #[cfg(unix)]
+    {
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        Err(McpError::invalid_request(
+            "FileFinalTaskStore requires Unix directory fsync and exclusive descriptor semantics; non-Unix targets are unsupported",
+        ))
+    }
+}
+
 fn sync_directory(dir: &Dir) -> McpResult<()> {
     #[cfg(unix)]
     {
@@ -2114,12 +2239,15 @@ fn sync_directory(dir: &Dir) -> McpResult<()> {
         dir_handle.sync_all().map_err(|_| {
             McpError::internal_error("Could not fsync durable task store directory")
         })?;
+        Ok(())
     }
     #[cfg(not(unix))]
     {
         let _ = dir;
+        Err(McpError::invalid_request(
+            "Durable task store directory fsync is unsupported on non-Unix targets",
+        ))
     }
-    Ok(())
 }
 
 fn system_unix_ms() -> McpResult<u64> {
@@ -3460,7 +3588,7 @@ mod tests {
             // Dead worker with stale fence cannot mutate the task.
             let stale = FinalTaskSnapshot::new(snap.task().clone(), crashed_gen);
             assert!(
-                store
+                !store
                     .finish_handoff_dispatch_for_owner_if_current(
                         &id,
                         crashed_gen,
@@ -3468,7 +3596,6 @@ mod tests {
                         crashed_fence,
                     )
                     .unwrap()
-                    == false
             );
             assert!(
                 store
@@ -4086,5 +4213,108 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&terminal_dir);
+    }
+
+    #[test]
+    fn open_in_dir_persists_recovers_and_cleans_stale_tmp_orphans_fail_closed() {
+        let dir_path = temp_store_dir("open-in-dir-and-stale-tmp");
+        std::fs::create_dir_all(&dir_path).unwrap();
+
+        let created_id = {
+            let cap_dir = Dir::open_ambient_dir(&dir_path, ambient_authority()).unwrap();
+            let store =
+                FileFinalTaskStore::open_in_dir(cap_dir, FileFinalTaskStoreConfig::default())
+                    .unwrap();
+            assert_eq!(store.recovered_stale_tmp_files_cleaned(), 0);
+            let (task, notification) = make_working_task("cap-dir-task", Some(60_000));
+            let id = task.base().task_id.clone();
+            store.create_task(task, notification).unwrap();
+            assert_eq!(store.task_count(), 1);
+            id
+        };
+
+        // Simulate crashes between tmp-write and rename leaving stale staging files.
+        let orphan_a = dir_path.join(format!("{STATE_TMP_PREFIX}99999.0"));
+        let orphan_b = dir_path.join(format!("{STATE_TMP_PREFIX}99999.1"));
+        std::fs::write(&orphan_a, b"partial-write-orphan-a").unwrap();
+        std::fs::write(&orphan_b, b"partial-write-orphan-b").unwrap();
+
+        let state_before = std::fs::read(dir_path.join(STATE_FILE_NAME)).unwrap();
+        {
+            let cap_dir = Dir::open_ambient_dir(&dir_path, ambient_authority()).unwrap();
+            let recovered =
+                FileFinalTaskStore::open_in_dir(cap_dir, FileFinalTaskStoreConfig::default())
+                    .unwrap();
+            assert_eq!(
+                recovered.recovered_stale_tmp_files_cleaned(),
+                2,
+                "both regular stale tmp orphans must be cleaned during recovery"
+            );
+            assert!(!orphan_a.exists(), "orphan_a must be unlinked");
+            assert!(!orphan_b.exists(), "orphan_b must be unlinked");
+            assert_eq!(recovered.task_count(), 1);
+            let snap = recovered.get_task_snapshot(&created_id).unwrap().unwrap();
+            assert_eq!(snap.task().base().task_id, created_id);
+        }
+
+        // Planted negative (RH-5): a symlink disguised as a staging tmp file MUST
+        // fail closed without deleting the symlink target or altering committed state.
+        #[cfg(unix)]
+        {
+            let sentinel_target = dir_path.join("sentinel-do-not-delete.txt");
+            std::fs::write(&sentinel_target, b"untouched").unwrap();
+            let symlink_tmp = dir_path.join(format!("{STATE_TMP_PREFIX}99999.symlink"));
+            std::os::unix::fs::symlink(&sentinel_target, &symlink_tmp).unwrap();
+
+            let cap_dir = Dir::open_ambient_dir(&dir_path, ambient_authority()).unwrap();
+            assert!(
+                FileFinalTaskStore::open_in_dir(cap_dir, FileFinalTaskStoreConfig::default())
+                    .is_err(),
+                "symlink staging path must fail closed during recovery"
+            );
+            assert_eq!(
+                std::fs::read(&sentinel_target).unwrap(),
+                b"untouched",
+                "fail-closed recovery must never touch the symlink target"
+            );
+            assert_eq!(
+                std::fs::read(dir_path.join(STATE_FILE_NAME)).unwrap(),
+                state_before,
+                "fail-closed recovery must leave committed state.v1.json byte-identical"
+            );
+            let _ = std::fs::remove_file(&symlink_tmp);
+            let _ = std::fs::remove_file(&sentinel_target);
+        }
+
+        // Planted negative (RH-5): a tampered state.v1.json MUST fail closed
+        // BEFORE unlinking any stale tmp staging files (zero disk mutation).
+        {
+            let tamper_orphan = dir_path.join(format!("{STATE_TMP_PREFIX}99999.keep"));
+            std::fs::write(&tamper_orphan, b"untouched-orphan").unwrap();
+            let mut tampered = state_before.clone();
+            if let Some(last) = tampered.last_mut() {
+                *last ^= 0xff;
+            }
+            std::fs::write(dir_path.join(STATE_FILE_NAME), &tampered).unwrap();
+
+            let cap_dir = Dir::open_ambient_dir(&dir_path, ambient_authority()).unwrap();
+            assert!(
+                FileFinalTaskStore::open_in_dir(cap_dir, FileFinalTaskStoreConfig::default())
+                    .is_err(),
+                "tampered state.v1.json must fail closed"
+            );
+            assert_eq!(
+                std::fs::read(&tamper_orphan).unwrap(),
+                b"untouched-orphan",
+                "failed state recovery must not unlink stale tmp files on disk"
+            );
+            assert_eq!(
+                std::fs::read(dir_path.join(STATE_FILE_NAME)).unwrap(),
+                tampered,
+                "failed state recovery must leave tampered state file untouched"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir_path);
     }
 }
