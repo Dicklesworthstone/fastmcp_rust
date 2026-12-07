@@ -678,7 +678,7 @@ mod memory {
             .unwrap();
         runtime.block_on(async {
             let cx = Cx::current().unwrap();
-            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+            Box::pin(asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
                 for pending_read in [false, true] {
                     let initial = task("working", Some(if pending_read { 1 } else { 500 }));
                     let (mut client, mut handle, peer) = attached(&cx, initial).await;
@@ -770,7 +770,7 @@ mod memory {
                     assert!(cx.checkpoint().is_ok());
                     client.close(&cx).unwrap();
                 }
-            })
+            }))
             .await
             .expect("caller deadline must release the Memory Task observer");
         });
@@ -1717,14 +1717,16 @@ fn task_driver_recovery_backoff_preserves_cancellation_drop_and_deadline() {
             true
         }
 
-        async fn read(
+        fn read(
             &mut self,
             _: &Cx,
             _: &McpRequestCancellation,
             _: FinalTaskId,
-        ) -> McpResult<FinalTask> {
-            self.0.set(self.0.get() + 1);
-            Err(McpError::internal_error("scripted transient read failure"))
+        ) -> impl Future<Output = McpResult<FinalTask>> {
+            async move {
+                self.0.set(self.0.get() + 1);
+                Err(McpError::internal_error("scripted transient read failure"))
+            }
         }
 
         fn input_context(&self) -> McpResult<(crate::ReverseRequestHandlers, Value)> {
@@ -1816,14 +1818,16 @@ fn cancelling_during_task_recovery_backoff_stops_before_another_read() {
     impl TaskWaitTransport for Disconnected<'_> {
         type Error = McpError;
 
-        async fn read_task(
+        fn read_task(
             &mut self,
             _: &Cx,
             _: &McpRequestCancellation,
             _: FinalTaskId,
-        ) -> McpResult<FinalTask> {
-            self.0.set(self.0.get() + 1);
-            Err(McpError::internal_error("scripted read failed"))
+        ) -> impl Future<Output = McpResult<FinalTask>> {
+            async move {
+                self.0.set(self.0.get() + 1);
+                Err(McpError::internal_error("scripted read failed"))
+            }
         }
     }
 
@@ -3567,15 +3571,15 @@ fn tasks_http_mrtr_peer(
 
 fn tasks_http_mrtr_answers(
     input: &fastmcp_protocol::InputRequiredResult,
-) -> McpResult<crate::MrtrInputResponses> {
+) -> crate::MrtrInputResponses {
     match input.request_state() {
-        Some("first:opaque/state") => Ok(std::collections::BTreeMap::from([(
+        Some("first:opaque/state") => std::collections::BTreeMap::from([(
             "roots".to_owned(),
             json!({"roots": []}),
-        )])),
+        )]),
         Some("second:state-only") => {
             assert!(input.input_requests().is_none());
-            Ok(std::collections::BTreeMap::new())
+            std::collections::BTreeMap::new()
         }
         _ => panic!("the current peer request state must reach the local responder"),
     }
@@ -3668,7 +3672,7 @@ fn public_http_tasks_mrtr_json_and_sse_preserve_outcomes_and_original_metadata()
                                     64 * 1024,
                                     |input| {
                                         calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                        tasks_http_mrtr_answers(input)
+                                        Ok(tasks_http_mrtr_answers(input))
                                     },
                                 )
                                 .await
@@ -3693,7 +3697,7 @@ fn public_http_tasks_mrtr_json_and_sse_preserve_outcomes_and_original_metadata()
                                                     std::sync::atomic::Ordering::SeqCst,
                                                 );
                                                 asupersync::runtime::yield_now().await;
-                                                tasks_http_mrtr_answers(input)
+                                                Ok(tasks_http_mrtr_answers(input))
                                             })
                                         },
                                     )
@@ -3808,7 +3812,7 @@ fn public_http_tasks_mrtr_refusals_do_not_run_callbacks_or_allocate_continuation
                                 match case {
                                     "missing" => Ok(std::collections::BTreeMap::new()),
                                     "extra" => {
-                                        let mut answers = tasks_http_mrtr_answers(input)?;
+                                        let mut answers = tasks_http_mrtr_answers(input);
                                         answers.insert("unrequested".to_owned(), json!({}));
                                         Ok(answers)
                                     }
@@ -3817,7 +3821,7 @@ fn public_http_tasks_mrtr_refusals_do_not_run_callbacks_or_allocate_continuation
                                     }
                                     "cancel" => {
                                         cancellation.cancel();
-                                        tasks_http_mrtr_answers(input)
+                                        Ok(tasks_http_mrtr_answers(input))
                                     }
                                     _ => panic!("unadvertised input must fail before callback"),
                                 }
@@ -3853,7 +3857,7 @@ fn public_http_tasks_mrtr_refusals_do_not_run_callbacks_or_allocate_continuation
                             _ => fastmcp_core::McpErrorCode::InvalidParams,
                         }
                     );
-                    assert_eq!(calls.get(), if case == "unadvertised" { 0 } else { 1 });
+                    assert_eq!(calls.get(), usize::from(case != "unadvertised"));
                 }
                 assert!(cx.checkpoint().is_ok());
                 client.list_tools(&cx, None).await.unwrap();
@@ -4074,7 +4078,7 @@ fn public_http_tasks_mrtr_cancellation_and_drop_close_pending_body_without_repla
                     json!({"value": 7}),
                     tasks_http_mrtr_limits(),
                     64 * 1024,
-                    tasks_http_mrtr_answers,
+                    |input| Ok(tasks_http_mrtr_answers(input)),
                 ));
                 asupersync::time::timeout(
                     cx.now(),
