@@ -1537,7 +1537,9 @@ fn parse_duration_secs_const(source: &str, const_name: &str) -> Option<u64> {
 
 fn readme_oidc_deadline_contradiction(readme: &str, expected_secs: u64) -> Option<String> {
     const HEADING: &str = "### Built-in OpenID authorization-code flow";
-    let section_start = readme.find(HEADING)?;
+    let Some(section_start) = readme.find(HEADING) else {
+        return Some(format!("missing required OIDC heading `{HEADING}`"));
+    };
     let rest = &readme[section_start + HEADING.len()..];
     let section_end = rest.find("\n### ").unwrap_or(rest.len());
     let section = &rest[..section_end];
@@ -1720,6 +1722,11 @@ fn planted_readme_oidc_exchange_deadline_drift_is_detected() {
     assert!(
         readme_oidc_deadline_contradiction(matching, 15).is_some(),
         "mismatched protocol constant value must be rejected"
+    );
+    assert!(
+        readme_oidc_deadline_contradiction("### Unrelated Heading\n30-second ceiling\n", 30)
+            .is_some(),
+        "missing OIDC heading must fail closed rather than silently returning None"
     );
 }
 
