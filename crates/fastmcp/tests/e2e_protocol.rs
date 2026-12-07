@@ -364,7 +364,7 @@ fn spawn_thread(f: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
 /// pump remains blocking work admitted by the caller runtime while the
 /// runtime task drives its result channel to completion.
 fn spawn_test_server_with_runtime(
-    server: fastmcp_server::Server,
+    server: fastmcp_rust::auto::Server,
     server_transport: fastmcp_transport::memory::MemoryTransport,
 ) -> JoinHandle<()> {
     spawn_thread(move || {

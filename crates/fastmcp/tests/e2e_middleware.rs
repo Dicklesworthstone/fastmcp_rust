@@ -281,10 +281,19 @@ fn failing_tool() -> McpResult<String> {
 // Helpers
 // ============================================================================
 
+#[cfg(feature = "legacy-2024-11-05")]
+type E2eServerBuilder = fastmcp_rust::auto::ServerBuilder;
+#[cfg(not(feature = "legacy-2024-11-05"))]
+type E2eServerBuilder = fastmcp_rust::modern::ServerBuilder;
+#[cfg(feature = "legacy-2024-11-05")]
+type E2eServer = fastmcp_rust::auto::Server;
+#[cfg(not(feature = "legacy-2024-11-05"))]
+type E2eServer = fastmcp_rust::modern::Server;
+
 fn spawn_middleware_server(
     name: &str,
     echo_calls: Option<Arc<AtomicUsize>>,
-    build: impl FnOnce(fastmcp_server::ServerBuilder) -> fastmcp_server::Server,
+    build: impl FnOnce(E2eServerBuilder) -> E2eServer,
 ) -> (
     fastmcp_transport::memory::MemoryTransport,
     std::thread::JoinHandle<()>,

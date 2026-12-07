@@ -3213,6 +3213,13 @@ pub mod auto {
         inner: fastmcp_server::Server,
     }
 
+    #[cfg(all(test, feature = "testing"))]
+    impl Server {
+        pub(crate) fn into_inner(self) -> fastmcp_server::Server {
+            self.inner
+        }
+    }
+
     /// A bound Auto HTTP listener that retains the selected era per connection.
     pub struct HttpServer {
         inner: fastmcp_server::BoundHttpServer,
@@ -10439,6 +10446,13 @@ pub mod modern {
     /// Final-only facade over a built server.
     pub struct Server {
         inner: fastmcp_server::Server,
+    }
+
+    #[cfg(all(test, feature = "testing"))]
+    impl Server {
+        pub(crate) fn into_inner(self) -> fastmcp_server::Server {
+            self.inner
+        }
     }
 
     /// A bound final-only HTTP server lifecycle.

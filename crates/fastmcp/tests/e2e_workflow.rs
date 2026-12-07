@@ -33,14 +33,14 @@ use fastmcp_rust::{
     CanonicalHttpUrl, ClientHttpConnectionError, ClientProtocolPlan, CompleteResult, ContentBlock,
     CoreResult, CoreResultDiscriminatorPolicy, Cx, DecodedResult, FinalCallToolResult,
     FinalCoreResult, FinalGetPromptResult, FinalPromptMessage, FinalReadResourceResult,
-    FinalResourceReadCacheHintProvenance, FinalTask, FinalTaskInputRequests,
+    FinalResourceReadCacheHintProvenance, FinalResourceTemplate, FinalTask, FinalTaskInputRequests,
     FinalTaskInputResponses, FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSupervisorFuture,
     FinalTaskSupervisorHandoff, FinalTaskWatchEvent, FinalTaskWorkDescriptor, FinalToolCallOutcome,
     FinalToolOutcome, HttpServerShutdown, Implementation, InMemoryFinalTaskStore,
     InputRequiredResult, McpContext, McpError, McpErrorCode, McpOutcome, McpResult,
     MrtrCompletedInputs, MrtrInputRequest, MrtrInputRequests, Outcome, Prompt, PromptHandler,
     PromptMessage, ProtocolPolicy, RequestId, Resource, ResourceContent, ResourceHandler,
-    ResourceTemplate, ResultMeta, ResultPeerEra, Role, SseLimits, ToolHandler, Transport, auto,
+    ResultMeta, ResultPeerEra, Role, SseLimits, ToolHandler, Transport, auto,
     decode_peer_result, legacy_2024, modern, prompt, resource, tool,
 };
 use fastmcp_server::Server;
@@ -281,8 +281,51 @@ where
     std::thread::spawn(f)
 }
 
-fn spawn_runtime_server<T>(server: Server, transport: T, owner: &'static str) -> JoinHandle<()>
+trait RunnableTestServer: Send + 'static {
+    fn run_test_transport<T>(self, cx: &Cx, transport: T) -> McpResult<()>
+    where
+        T: Transport + Send + 'static;
+}
+
+impl RunnableTestServer for Server {
+    fn run_test_transport<T>(self, cx: &Cx, transport: T) -> McpResult<()>
+    where
+        T: Transport + Send + 'static,
+    {
+        self.run_transport_returning_with_cx(cx, transport)
+    }
+}
+
+impl RunnableTestServer for auto::Server {
+    fn run_test_transport<T>(self, cx: &Cx, transport: T) -> McpResult<()>
+    where
+        T: Transport + Send + 'static,
+    {
+        self.run_transport_returning_with_cx(cx, transport)
+    }
+}
+
+impl RunnableTestServer for modern::Server {
+    fn run_test_transport<T>(self, cx: &Cx, transport: T) -> McpResult<()>
+    where
+        T: Transport + Send + 'static,
+    {
+        self.run_transport_returning_with_cx(cx, transport)
+    }
+}
+
+impl RunnableTestServer for legacy_2024::Server {
+    fn run_test_transport<T>(self, cx: &Cx, transport: T) -> McpResult<()>
+    where
+        T: Transport + Send + 'static,
+    {
+        self.run_transport_returning_with_cx(cx, transport)
+    }
+}
+
+fn spawn_runtime_server<S, T>(server: S, transport: T, owner: &'static str) -> JoinHandle<()>
 where
+    S: RunnableTestServer,
     T: Transport + Send + 'static,
 {
     spawn_thread(move || {
@@ -299,7 +342,7 @@ where
         runtime.block_on(async move {
             let cx = Cx::current().expect("workflow E2E runtime installs an ambient Cx");
             match cx.spawn_blocking(move |pump_cx| {
-                let result = server.run_transport_returning_with_cx(&pump_cx, transport);
+                let result = server.run_test_transport(&pump_cx, transport);
                 let _ = result_tx.send(result);
             }) {
                 Ok(_pump) => {
@@ -591,17 +634,18 @@ fn setup_workflow_server() -> TestHarness {
         .tool(FailOnDemandTool)
         .resource(StatusResource)
         .resource(ReadmeResource)
-        .resource_template(ResourceTemplate {
+        .resource_template(FinalResourceTemplate {
             // A modern exact resource may not be shadowed by a template, and
             // this server registers the exact `file:///README.md`. Namespace
             // the template so it admits without colliding.
             uri_template: "file:///files/{path}".to_string(),
             name: "File Path".to_string(),
+            title: None,
             description: Some("Access files by path".to_string()),
+            icons: None,
             mime_type: None,
-            icon: None,
-            version: None,
-            tags: vec![],
+            annotations: None,
+            meta: None,
         })
         .prompt(HelpPromptPrompt)
         .prompt(SystemPromptHandlerPrompt)
