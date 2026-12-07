@@ -54,13 +54,15 @@ pub(super) enum ClientReceiver {
     Stdio(Option<NativeReader>),
 }
 
+pub(super) struct StdioClientSender {
+    writer: Option<NativeWriter>,
+    staged: Option<JsonRpcMessage>,
+    control: Option<PendingControlWrite>,
+}
+
 pub(super) enum ClientSender {
     Memory(MemorySendHalf),
-    Stdio {
-        writer: Option<NativeWriter>,
-        staged: Option<JsonRpcMessage>,
-        control: Option<PendingControlWrite>,
-    },
+    Stdio(Box<StdioClientSender>),
 }
 
 pub(super) struct PendingControlWrite {
@@ -109,11 +111,11 @@ where
     let (receiver, sender) = AsyncStdioTransport::from_io(reader, writer).into_split();
     (
         ClientReceiver::Stdio(Some(receiver)),
-        ClientSender::Stdio {
+        ClientSender::Stdio(Box::new(StdioClientSender {
             writer: Some(sender),
             staged: None,
             control: None,
-        },
+        })),
     )
 }
 
@@ -145,7 +147,7 @@ impl ClientReceiver {
 
 impl ClientSender {
     pub(super) fn is_stdio(&self) -> bool {
-        matches!(self, Self::Stdio { .. })
+        matches!(self, Self::Stdio(_))
     }
 
     pub(super) async fn reserve_send_async<'a>(
@@ -157,26 +159,24 @@ impl ClientSender {
                 .reserve_send_async(cx)
                 .await
                 .map(ClientSendPermit::Memory),
-            Self::Stdio {
-                writer: Some(writer),
-                staged,
-                control: None,
-            } if !writer.is_closed() && staged.is_none() => Ok(ClientSendPermit::Stdio(staged)),
-            Self::Stdio { .. } => Err(TransportError::Closed),
+            Self::Stdio(stdio) => match &mut **stdio {
+                StdioClientSender {
+                    writer: Some(writer),
+                    staged,
+                    control: None,
+                } if !writer.is_closed() && staged.is_none() => Ok(ClientSendPermit::Stdio(staged)),
+                _ => Err(TransportError::Closed),
+            },
         }
     }
 
     pub(super) fn close(&mut self, cx: &Cx) -> Result<(), TransportError> {
         match self {
             Self::Memory(sender) => sender.close(cx),
-            Self::Stdio {
-                writer,
-                staged,
-                control,
-            } => {
-                staged.take();
-                control.take();
-                writer.take();
+            Self::Stdio(stdio) => {
+                stdio.staged.take();
+                stdio.control.take();
+                stdio.writer.take();
                 Ok(())
             }
         }
@@ -197,10 +197,10 @@ impl ClientSender {
     where
         F: FnMut() -> McpResult<()>,
     {
-        let Self::Stdio { staged, .. } = self else {
+        let Self::Stdio(stdio) = self else {
             return Ok(());
         };
-        let message = staged.take().ok_or_else(|| {
+        let message = stdio.staged.take().ok_or_else(|| {
             McpError::internal_error("Native client publication omitted its staged frame")
         })?;
         self.write_stdio(
@@ -253,14 +253,14 @@ impl ClientSender {
         cancellation: &McpRequestCancellation,
         deadline: Instant,
     ) -> McpResult<bool> {
-        let Self::Stdio {
-            writer, control, ..
-        } = self
-        else {
+        let Self::Stdio(stdio) = self else {
             return Err(McpError::internal_error(
                 "Native control requires native byte I/O",
             ));
         };
+        let StdioClientSender {
+            writer, control, ..
+        } = &mut **stdio;
         if control.is_none() {
             let Some(receipt) = executor.next_external_control()? else {
                 return Ok(true);
@@ -289,7 +289,7 @@ impl ClientSender {
                 let result = async {
                     let mut sending = pin!(guard.writer.send_async(&origin, &message));
                     loop {
-                        match wait_turn(
+                        if let Some(result) = wait_turn(
                             &origin,
                             &original_cancellation,
                             Some(deadline),
@@ -297,8 +297,7 @@ impl ClientSender {
                         )
                         .await?
                         {
-                            Some(result) => return result.map_err(transport_error_to_mcp),
-                            None => {}
+                            return result.map_err(transport_error_to_mcp);
                         }
                     }
                 }
@@ -405,11 +404,14 @@ impl ClientSender {
     where
         F: FnMut() -> McpResult<()>,
     {
-        let Self::Stdio {
-            writer: Some(writer),
-            ..
-        } = self
-        else {
+        let Self::Stdio(stdio) = self else {
+            return Err(fail_transport(
+                executor,
+                subscriptions,
+                TransportError::Closed,
+            ));
+        };
+        let Some(writer) = stdio.writer.as_mut() else {
             return Err(fail_transport(
                 executor,
                 subscriptions,
