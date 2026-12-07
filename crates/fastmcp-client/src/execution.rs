@@ -72,7 +72,7 @@ pub(crate) enum PreparedExternalControl {
     Cancellation {
         request_id: RequestId,
         generation: u64,
-        message: JsonRpcMessage,
+        message: Box<JsonRpcMessage>,
     },
     Rejection(Arc<JsonRpcMessage>),
 }
@@ -80,7 +80,7 @@ pub(crate) enum PreparedExternalControl {
 impl PreparedExternalControl {
     pub(crate) fn message(&self) -> &JsonRpcMessage {
         match self {
-            Self::Cancellation { message, .. } => message,
+            Self::Cancellation { message, .. } => message.as_ref(),
             Self::Rejection(message) => message.as_ref(),
         }
     }
@@ -2166,7 +2166,7 @@ where
             .map(|control| PreparedExternalControl::Cancellation {
                 request_id: control.request_id.clone(),
                 generation: control.generation,
-                message: control.message.clone(),
+                message: Box::new(control.message.clone()),
             })
             .or_else(|| {
                 state
