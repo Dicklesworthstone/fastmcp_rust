@@ -7822,7 +7822,7 @@ pub(in crate::http_auth) mod tests {
             };
             let family_s2 = custody_s2.revocation_handle();
             let read_only_override =
-                RequestedEnterpriseScopeSet::new(vec!["read".to_owned()]).unwrap();
+                RequestedEnterpriseScopeSet::from_literals(["read".to_owned()]).unwrap();
             let start_s2 = Instant::now();
             let mut fut_s2 = Box::pin(s2_driver.authorize_http_saml_refresh_with_provider(
                 &cx,
