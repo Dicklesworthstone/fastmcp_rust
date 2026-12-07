@@ -1642,7 +1642,7 @@ fn e2e_cli_durable_echo_server_task_survives_process_restart_and_enforces_reauth
                 "10",
             ])
             .env("FASTMCP_CHECK_FOR_UPDATES", "0")
-            .env("FASTMCP_PROTOCOL_POLICY", "auto")
+            .env("FASTMCP_PROTOCOL_POLICY", "modern-only")
             .env("FASTMCP_NO_BANNER", "1");
         if reauthorize {
             command.env("FASTMCP_TASK_STORE_REAUTHORIZE", "1");
