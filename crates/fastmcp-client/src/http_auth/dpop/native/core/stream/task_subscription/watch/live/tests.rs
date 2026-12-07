@@ -246,7 +246,7 @@ fn listen(
     .unwrap();
     control.send(ack());
     {
-        let mut next = Box::pin(listen.next(owner));
+        let mut next = std::pin::pin!(listen.next(owner));
         assert!(matches!(
             next.as_mut().poll(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(Ok(LiveStep::Hint))
@@ -300,7 +300,7 @@ fn pending_companion_keeps_listening_and_teardown_drops_it_without_waiting_for_e
             "winning terminal releases the body before EOF"
         );
         {
-            let mut next = Box::pin(listen.next(owner));
+            let mut next = std::pin::pin!(listen.next(owner));
             assert!(matches!(
                 next.as_mut().poll(&mut task),
                 Poll::Ready(Ok(LiveStep::Closed))
@@ -315,7 +315,7 @@ fn ready_terminal_prevents_even_the_first_companion_poll() {
     fixture(|owner, _, _| {
         let (mut listen, control, _, _) = listen(owner, 8);
         control.send(terminal());
-        let mut future = Box::pin(listen.follow(owner, async {
+        let mut future = std::pin::pin!(listen.follow(owner, async {
             panic!("a retired listen cannot start host or HTTP work");
             #[allow(unreachable_code)]
             Ok::<(), DpopTaskWatchError>(())
@@ -378,7 +378,7 @@ fn a_large_unread_frame_suffix_cannot_be_overtaken_by_host_work() {
         wire.extend(terminal());
         control.send(wire);
         let work_polls = Cell::new(0);
-        let mut future = Box::pin(listen.follow(owner, async {
+        let mut future = std::pin::pin!(listen.follow(owner, async {
             work_polls.set(work_polls.get() + 1);
             Ok::<(), DpopTaskWatchError>(())
         }));
@@ -407,7 +407,7 @@ fn completed_subscription_discards_its_tail_before_any_successor_work() {
         control.send(b"data: {\"unfinished\":".to_vec());
         control.finish();
         {
-            let mut follow = Box::pin(listen.follow(
+            let mut follow = std::pin::pin!(listen.follow(
                 owner,
                 std::future::pending::<Result<(), DpopTaskWatchError>>(),
             ));
@@ -420,7 +420,7 @@ fn completed_subscription_discards_its_tail_before_any_successor_work() {
         }
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         let before = polls.load(Ordering::SeqCst);
-        let mut next = Box::pin(listen.next(owner));
+        let mut next = std::pin::pin!(listen.next(owner));
         assert!(matches!(
             next.as_mut().poll(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(Ok(LiveStep::Closed))
@@ -434,7 +434,7 @@ fn an_early_eof_is_an_error_not_a_clean_rollover() {
     fixture(|owner, _, _| {
         let (mut listen, control, _, _) = listen(owner, 8);
         control.finish();
-        let mut future = Box::pin(listen.follow(
+        let mut future = std::pin::pin!(listen.follow(
             owner,
             std::future::pending::<Result<(), DpopTaskWatchError>>(),
         ));
@@ -452,7 +452,7 @@ fn a_completed_companion_is_not_repolled_across_receive_fairness_yields() {
     fixture(|owner, _, _| {
         let (mut listen, control, _, _) = listen(owner, 8);
         let calls = Cell::new(0);
-        let mut future = Box::pin(listen.follow(owner, async {
+        let mut future = std::pin::pin!(listen.follow(owner, async {
             calls.set(calls.get() + 1);
             for _ in 0..100 {
                 control.send(Vec::new());
@@ -532,7 +532,7 @@ fn concurrent_quota_spending_is_checked_before_delivering_a_listen_event() {
         budget.charge((0, 1)).unwrap(); // a companion consumed the last notification slot
         let before = budget.usage().unwrap();
         control.send(status());
-        let mut future = Box::pin(listen.follow(owner, async {
+        let mut future = std::pin::pin!(listen.follow(owner, async {
             panic!("over-budget listen cannot publish a companion result");
             #[allow(unreachable_code)]
             Ok::<(), DpopTaskWatchError>(())
@@ -668,7 +668,7 @@ fn invalidation_cannot_overtake_a_ready_malformed_or_terminal_frame_suffix() {
                 b"data: {invalid}\n\n".to_vec()
             });
             control.send(wire);
-            let mut future = Box::pin(listen.follow_input(owner, async {
+            let mut future = std::pin::pin!(listen.follow_input(owner, async {
                 panic!("unread listen suffix must win before host work");
                 #[allow(unreachable_code)]
                 Ok::<(), DpopTaskWatchError>(())
@@ -691,7 +691,7 @@ fn invalidation_and_restarted_resolution_keep_the_original_idle_deadline() {
         let (mut listen, control, _, _) = listen(owner, 8);
         let mut task = Context::from_waker(Waker::noop());
         {
-            let mut future = Box::pin(listen.follow_input(
+            let mut future = std::pin::pin!(listen.follow_input(
                 owner,
                 std::future::pending::<Result<(), DpopTaskWatchError>>(),
             ));
@@ -732,7 +732,7 @@ fn foreign_task_notifications_cannot_invalidate_or_start_input_resolution() {
             .unwrap()
             .replace("task-one", "task-other");
         control.send(foreign.into_bytes());
-        let mut future = Box::pin(listen.follow_input(owner, async {
+        let mut future = std::pin::pin!(listen.follow_input(owner, async {
             panic!("unselected Task cannot authorize host work or reconciliation");
             #[allow(unreachable_code)]
             Ok::<(), DpopTaskWatchError>(())

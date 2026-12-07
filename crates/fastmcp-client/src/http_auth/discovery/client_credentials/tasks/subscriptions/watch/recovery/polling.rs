@@ -438,7 +438,7 @@ mod tests {
     fn ready_results_and_refusals_win_over_an_elapsed_fallback_timer() {
         let now = Cx::for_testing().now();
         for result in [Ok(7), Err("refused")] {
-            let mut read = Box::pin(until_due(std::future::ready(result), now));
+            let mut read = std::pin::pin!(until_due(std::future::ready(result), now));
             assert_eq!(
                 read.as_mut().poll(&mut Context::from_waker(Waker::noop())),
                 Poll::Ready(Some(result))

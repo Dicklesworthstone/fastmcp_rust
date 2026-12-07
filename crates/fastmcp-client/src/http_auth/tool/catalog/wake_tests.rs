@@ -81,7 +81,7 @@ fn individual_and_unrelated_changes_do_not_wake_sibling_tools() {
     active.install_contracts(flag.clone(), &contracts);
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(wakes.clone());
-    let mut reader = Box::pin(await_validity(
+    let mut reader = std::pin::pin!(await_validity(
         &cx,
         &cancellation,
         &contracts["beta"],
@@ -121,7 +121,7 @@ fn replacement_wakes_old_work_without_retiring_replacement_contracts() {
     active.install_contracts(old_flag.clone(), &old);
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(wakes.clone());
-    let mut reader = Box::pin(await_validity(
+    let mut reader = std::pin::pin!(await_validity(
         &cx,
         &cancellation,
         &old["alpha"],
@@ -158,7 +158,7 @@ fn dropping_the_watch_owner_wakes_current_work_without_a_peer_event() {
     active.install_contracts(flag.clone(), &contracts);
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(wakes.clone());
-    let mut reader = Box::pin(await_validity(
+    let mut reader = std::pin::pin!(await_validity(
         &cx,
         &cancellation,
         &contracts["alpha"],

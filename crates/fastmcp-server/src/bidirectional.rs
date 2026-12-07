@@ -7025,7 +7025,7 @@ mod tests {
         let sender = RequestSender::new(Arc::clone(&pending), send_fn);
         let cx = Cx::for_testing();
         {
-            let mut future = Box::pin(sender.send_request::<serde_json::Value>(
+            let mut future = std::pin::pin!(sender.send_request::<serde_json::Value>(
                 &cx,
                 "test/method",
                 serde_json::json!({}),
@@ -7265,7 +7265,7 @@ mod tests {
         let cx = Cx::for_testing();
 
         {
-            let mut future = Box::pin(sender.send_request::<serde_json::Value>(
+            let mut future = std::pin::pin!(sender.send_request::<serde_json::Value>(
                 &cx,
                 "test/method",
                 serde_json::json!({}),

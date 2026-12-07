@@ -688,7 +688,7 @@ mod tests {
                 .build(),
         );
         let receipt = {
-            let mut admission = Box::pin(server.preauthenticate_http_request_async(
+            let mut admission = std::pin::pin!(server.preauthenticate_http_request_async(
                 cx,
                 &old.request,
                 &old.authorization,
@@ -732,7 +732,7 @@ mod tests {
             assert_eq!(provider.dropped.load(Ordering::SeqCst), 2);
             assert_eq!(lease.checks, 1);
             assert_eq!(lease.check_cached(&cx), Ok(true));
-            let mut cached = Box::pin(lease.check_async(&cx));
+            let mut cached = std::pin::pin!(lease.check_async(&cx));
             assert_eq!(cached.as_mut().poll(&mut task), Poll::Ready(Ok(())));
             assert_eq!(provider.created.load(Ordering::SeqCst), 2);
             assert_eq!(provider.polls.load(Ordering::SeqCst), 5);
@@ -855,7 +855,7 @@ mod tests {
                 Some(deadline)
             );
             let receipt = {
-                let mut opening = Box::pin(lease.server.preauthenticate_http_request_async(
+                let mut opening = std::pin::pin!(lease.server.preauthenticate_http_request_async(
                     &cx,
                     &lease.request,
                     &lease.authorization,
@@ -1006,7 +1006,7 @@ mod tests {
                 polls.set(polls.get() + 1);
                 Poll::Ready(17)
             });
-            let mut guarded = Box::pin(super::super::guard_response(
+            let mut guarded = std::pin::pin!(super::super::guard_response(
                 &cx,
                 &mut authorization,
                 operation,
@@ -1036,7 +1036,7 @@ mod tests {
                 polls.set(polls.get() + 1);
                 Poll::Ready(17)
             });
-            let mut guarded = Box::pin(super::super::guard_response(
+            let mut guarded = std::pin::pin!(super::super::guard_response(
                 &cx,
                 &mut authorization,
                 operation,

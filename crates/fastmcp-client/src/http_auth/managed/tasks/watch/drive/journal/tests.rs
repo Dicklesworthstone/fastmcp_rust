@@ -79,7 +79,7 @@ fn persist(
 ) -> Result<(), TaskInputJournalError> {
     let cx = Cx::for_testing();
     let cancellation = McpRequestCancellation::new();
-    let mut future = Box::pin(journal.persist(
+    let mut future = std::pin::pin!(journal.persist(
         &cx,
         &cancellation,
         cx.now().saturating_add_nanos(1_000_000_000),

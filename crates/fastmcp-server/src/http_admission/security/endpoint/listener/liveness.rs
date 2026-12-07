@@ -316,7 +316,7 @@ mod tests {
                     Poll::Pending
                 }
             });
-            let mut driving = Box::pin(drive_connection(
+            let mut driving = std::pin::pin!(drive_connection(
                 &cx,
                 &shutdown,
                 &subscription,
@@ -378,7 +378,7 @@ mod tests {
             }
             cx.set_cancel_requested(true);
             let polls = AtomicUsize::new(0);
-            let mut driving = Box::pin(drive_connection(
+            let mut driving = std::pin::pin!(drive_connection(
                 &cx,
                 &shutdown,
                 &subscription,
@@ -403,7 +403,7 @@ mod tests {
         let shutdown = HttpListenerShutdown::new(&cx);
         let subscription = SubscriptionDrain::default();
         cx.set_cancel_requested(true);
-        let mut driving = Box::pin(drive_connection(
+        let mut driving = std::pin::pin!(drive_connection(
             &cx,
             &shutdown,
             &subscription,
@@ -723,7 +723,7 @@ mod tests {
             observed.fetch_add(1, Ordering::SeqCst);
             pending::<()>().await;
         };
-        let mut driving = Box::pin(drive(&cx, operation));
+        let mut driving = std::pin::pin!(drive(&cx, operation));
         let counter = Arc::new(WakeCount(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&counter));
         let mut task = Context::from_waker(&waker);
@@ -775,7 +775,7 @@ mod tests {
         let cx = Cx::for_testing();
         let request = McpRequestCancellation::new();
         request.cancel();
-        let mut driving = Box::pin(drive(&cx, async {
+        let mut driving = std::pin::pin!(drive(&cx, async {
             assert!(request.is_cancel_requested());
             // The native response state machine, not request-token liveness,
             // determines whether a graceful terminal still needs delivery.
@@ -790,7 +790,7 @@ mod tests {
     fn cancellation_during_connection_completion_withholds_and_drops_the_result() {
         let cx = Cx::for_testing();
         let dropped = Arc::new(AtomicUsize::new(0));
-        let mut driving = Box::pin(drive(
+        let mut driving = std::pin::pin!(drive(
             &cx,
             poll_fn(|_| {
                 cx.set_cancel_requested(true);

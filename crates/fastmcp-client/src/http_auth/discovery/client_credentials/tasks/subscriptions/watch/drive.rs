@@ -1034,7 +1034,7 @@ mod journal_tests {
     fn persist(journal: &mut TaskInputJournal, change: TaskInputJournalChange) {
         let cx = Cx::for_testing();
         let cancellation = McpRequestCancellation::new();
-        let mut work = Box::pin(journal.persist(
+        let mut work = std::pin::pin!(journal.persist(
             &cx,
             &cancellation,
             cx.now().saturating_add_nanos(1_000_000_000),

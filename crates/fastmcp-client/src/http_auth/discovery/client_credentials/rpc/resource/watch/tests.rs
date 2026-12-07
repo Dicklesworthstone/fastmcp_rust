@@ -127,7 +127,7 @@ fn machine_resource_watch_idle_wait_is_woken_by_change_without_busy_polling() {
     let waker = Waker::from(flag.clone());
     let mut context = Context::from_waker(&waker);
     let signal = ChangeSignal::default();
-    let mut waiting = Box::pin(signal.wait_after(Some(0)));
+    let mut waiting = std::pin::pin!(signal.wait_after(Some(0)));
     assert!(waiting.as_mut().poll(&mut context).is_pending());
     signal.changed().unwrap();
     assert!(flag.0.load(Ordering::Acquire));
@@ -140,7 +140,7 @@ fn machine_resource_watch_idle_wait_is_woken_by_change_without_busy_polling() {
 #[test]
 fn machine_resource_watch_ready_gap_wins_before_a_ready_snapshot() {
     let published = AtomicBool::new(false);
-    let mut race = Box::pin(monitor_first(async { Ok::<_, ()>(1) }, async {
+    let mut race = std::pin::pin!(monitor_first(async { Ok::<_, ()>(1) }, async {
         published.store(true, Ordering::Release);
         Ok(2)
     }));

@@ -219,6 +219,178 @@ impl AccessToken {
     }
 }
 
+/// Verified authentication facts committed to one request context.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct AuthContext {
+    /// Subject identifier (user or client ID).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Authorized scopes for this subject.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// Optional verified, handler-visible claims.
+    ///
+    /// Providers must not place raw credentials, cookies, private token
+    /// material, or unfiltered introspection responses in this value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claims: Option<serde_json::Value>,
+    /// Stable, provider-scoped owner key used for connection/session binding
+    /// and authenticated cache partitioning. It is not a credential and is
+    /// omitted from serialized handler-visible authentication facts; trusted
+    /// in-process consumers may incorporate it into ownership boundaries.
+    #[serde(skip)]
+    session_owner: Option<Sha256Digest>,
+    /// Process-local upper bound on the current provider verdict. This is
+    /// freshness custody, not a serializable grant or an identity component.
+    #[serde(skip)]
+    verification_valid_until: Option<std::time::Instant>,
+    /// Live local policy constraints. These are never serialized or included
+    /// in the authenticated identity/cache partition.
+    #[serde(skip)]
+    verification_cancellations: [Option<McpRequestCancellation>; MAX_VERIFICATION_CANCELLATIONS],
+    #[serde(skip)]
+    verification_retired: bool,
+    #[serde(skip)]
+    verification_process: Option<ProcessBoundToken>,
+}
+
+impl fmt::Debug for AuthContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthContext")
+            .field("has_subject", &self.subject.is_some())
+            .field("scope_count", &self.scopes.len())
+            .field("has_claims", &self.claims.is_some())
+            .field("has_session_owner", &self.session_owner.is_some())
+            .field(
+                "has_verification_deadline",
+                &self.verification_valid_until.is_some(),
+            )
+            .field(
+                "verification_policy_count",
+                &self.verification_cancellations.iter().flatten().count(),
+            )
+            .finish()
+    }
+}
+
+impl AuthContext {
+    /// Creates an anonymous context (no subject, no scopes).
+    #[must_use]
+    pub fn anonymous() -> Self {
+        Self::default()
+    }
+
+    /// Creates a context with a subject identifier.
+    #[must_use]
+    pub fn with_subject(subject: impl Into<String>) -> Self {
+        Self {
+            subject: Some(subject.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Attaches a stable, provider-scoped owner key for session binding.
+    ///
+    /// Providers with more than one identity namespace should derive this key
+    /// with explicit domain separation and unambiguous framing. Scopes, claims,
+    /// and display subjects must not be used as a substitute for that framing.
+    #[must_use]
+    pub fn with_session_owner(mut self, owner: Sha256Digest) -> Self {
+        self.session_owner = Some(owner);
+        self
+    }
+
+    /// Returns the provider-scoped owner key, when one was supplied.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn session_owner(&self) -> Option<Sha256Digest> {
+        self.session_owner
+    }
+
+    /// Bounds how long a consumer may reuse this verified decision.
+    ///
+    /// Providers should derive this monotonic deadline conservatively from
+    /// token expiry or another authoritative freshness limit. Repeated calls
+    /// only tighten it. This does not replace continuous revocation checks.
+    /// Clones preserve the bound; serialization omits it together with the
+    /// process-local owner key and cannot recreate verification custody.
+    #[must_use]
+    pub fn with_verification_valid_until(mut self, deadline: std::time::Instant) -> Self {
+        self.verification_valid_until = Some(
+            self.verification_valid_until
+                .map_or(deadline, |current| current.min(deadline)),
+        );
+        self
+    }
+
+    /// Returns the process-local upper bound on a cached provider decision.
+    #[must_use]
+    pub fn verification_valid_until(&self) -> Option<std::time::Instant> {
+        self.verification_valid_until
+    }
+
+    /// Binds this verified decision to a live, independently owned policy.
+    ///
+    /// Cancelling or finalizing the supplied domain invalidates every clone of
+    /// these facts. Dropping an ordinary facts clone does not revoke siblings.
+    /// The provider must cancel its domain when its policy is revoked, replaced,
+    /// or destroyed. This does not cancel the application's ambient context or
+    /// preempt already-running application code; consumers check before their
+    /// next guarded operation or delivery.
+    ///
+    /// Repeated calls add constraints and can never replace an earlier one.
+    /// At most eight independent domains are retained; attempting to attach a
+    /// ninth permanently retires the verdict without allocating another slot.
+    /// The domain is bound to this process generation; unavailable process
+    /// protection also retires it. Serialization omits this custody and cannot
+    /// restore it. Live-memory clone safety still requires external protection.
+    #[must_use]
+    pub fn with_verification_cancellation(mut self, cancellation: McpRequestCancellation) -> Self {
+        if self.verification_process.is_none() {
+            match ProcessGenerationGuard::install() {
+                Ok(guard) => self.verification_process = Some(guard.token()),
+                Err(_) => self.verification_retired = true,
+            }
+        }
+        if let Some(slot) = self
+            .verification_cancellations
+            .iter_mut()
+            .find(|slot| slot.is_none())
+        {
+            *slot = Some(cancellation);
+        } else {
+            self.verification_retired = true;
+        }
+        self
+    }
+
+    /// Whether a live policy has irreversibly retired this provider verdict.
+    /// A time-only expiry is separate so a transport can still perform its
+    /// explicitly configured periodic revalidation, but revocation is final.
+    #[must_use]
+    pub fn verification_is_revoked(&self) -> bool {
+        self.verification_retired
+            || self
+                .verification_process
+                .is_some_and(|process| process.verify().is_err())
+            || self
+                .verification_cancellations
+                .iter()
+                .flatten()
+                .any(McpRequestCancellation::is_terminal)
+    }
+
+    /// Checks both the original freshness ceiling and every live policy owner.
+    /// This is a bounded, local observation and performs no provider callbacks.
+    #[must_use]
+    pub fn verification_is_current(&self) -> bool {
+        !self.verification_is_revoked()
+            && self
+                .verification_valid_until
+                .is_none_or(|deadline| std::time::Instant::now() < deadline)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{AccessToken, AuthContext, Sha256Digest};
@@ -708,177 +880,5 @@ mod tests {
         for invalid_token in ["", "sec ret", "sec\0ret", "sec\u{1f}ret", "sec\u{7f}ret"] {
             assert!(AccessToken::from_parts("Bearer", invalid_token).is_none());
         }
-    }
-}
-
-/// Verified authentication facts committed to one request context.
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct AuthContext {
-    /// Subject identifier (user or client ID).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subject: Option<String>,
-    /// Authorized scopes for this subject.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scopes: Vec<String>,
-    /// Optional verified, handler-visible claims.
-    ///
-    /// Providers must not place raw credentials, cookies, private token
-    /// material, or unfiltered introspection responses in this value.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub claims: Option<serde_json::Value>,
-    /// Stable, provider-scoped owner key used for connection/session binding
-    /// and authenticated cache partitioning. It is not a credential and is
-    /// omitted from serialized handler-visible authentication facts; trusted
-    /// in-process consumers may incorporate it into ownership boundaries.
-    #[serde(skip)]
-    session_owner: Option<Sha256Digest>,
-    /// Process-local upper bound on the current provider verdict. This is
-    /// freshness custody, not a serializable grant or an identity component.
-    #[serde(skip)]
-    verification_valid_until: Option<std::time::Instant>,
-    /// Live local policy constraints. These are never serialized or included
-    /// in the authenticated identity/cache partition.
-    #[serde(skip)]
-    verification_cancellations: [Option<McpRequestCancellation>; MAX_VERIFICATION_CANCELLATIONS],
-    #[serde(skip)]
-    verification_retired: bool,
-    #[serde(skip)]
-    verification_process: Option<ProcessBoundToken>,
-}
-
-impl fmt::Debug for AuthContext {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AuthContext")
-            .field("has_subject", &self.subject.is_some())
-            .field("scope_count", &self.scopes.len())
-            .field("has_claims", &self.claims.is_some())
-            .field("has_session_owner", &self.session_owner.is_some())
-            .field(
-                "has_verification_deadline",
-                &self.verification_valid_until.is_some(),
-            )
-            .field(
-                "verification_policy_count",
-                &self.verification_cancellations.iter().flatten().count(),
-            )
-            .finish()
-    }
-}
-
-impl AuthContext {
-    /// Creates an anonymous context (no subject, no scopes).
-    #[must_use]
-    pub fn anonymous() -> Self {
-        Self::default()
-    }
-
-    /// Creates a context with a subject identifier.
-    #[must_use]
-    pub fn with_subject(subject: impl Into<String>) -> Self {
-        Self {
-            subject: Some(subject.into()),
-            ..Self::default()
-        }
-    }
-
-    /// Attaches a stable, provider-scoped owner key for session binding.
-    ///
-    /// Providers with more than one identity namespace should derive this key
-    /// with explicit domain separation and unambiguous framing. Scopes, claims,
-    /// and display subjects must not be used as a substitute for that framing.
-    #[must_use]
-    pub fn with_session_owner(mut self, owner: Sha256Digest) -> Self {
-        self.session_owner = Some(owner);
-        self
-    }
-
-    /// Returns the provider-scoped owner key, when one was supplied.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn session_owner(&self) -> Option<Sha256Digest> {
-        self.session_owner
-    }
-
-    /// Bounds how long a consumer may reuse this verified decision.
-    ///
-    /// Providers should derive this monotonic deadline conservatively from
-    /// token expiry or another authoritative freshness limit. Repeated calls
-    /// only tighten it. This does not replace continuous revocation checks.
-    /// Clones preserve the bound; serialization omits it together with the
-    /// process-local owner key and cannot recreate verification custody.
-    #[must_use]
-    pub fn with_verification_valid_until(mut self, deadline: std::time::Instant) -> Self {
-        self.verification_valid_until = Some(
-            self.verification_valid_until
-                .map_or(deadline, |current| current.min(deadline)),
-        );
-        self
-    }
-
-    /// Returns the process-local upper bound on a cached provider decision.
-    #[must_use]
-    pub fn verification_valid_until(&self) -> Option<std::time::Instant> {
-        self.verification_valid_until
-    }
-
-    /// Binds this verified decision to a live, independently owned policy.
-    ///
-    /// Cancelling or finalizing the supplied domain invalidates every clone of
-    /// these facts. Dropping an ordinary facts clone does not revoke siblings.
-    /// The provider must cancel its domain when its policy is revoked, replaced,
-    /// or destroyed. This does not cancel the application's ambient context or
-    /// preempt already-running application code; consumers check before their
-    /// next guarded operation or delivery.
-    ///
-    /// Repeated calls add constraints and can never replace an earlier one.
-    /// At most eight independent domains are retained; attempting to attach a
-    /// ninth permanently retires the verdict without allocating another slot.
-    /// The domain is bound to this process generation; unavailable process
-    /// protection also retires it. Serialization omits this custody and cannot
-    /// restore it. Live-memory clone safety still requires external protection.
-    #[must_use]
-    pub fn with_verification_cancellation(mut self, cancellation: McpRequestCancellation) -> Self {
-        if self.verification_process.is_none() {
-            match ProcessGenerationGuard::install() {
-                Ok(guard) => self.verification_process = Some(guard.token()),
-                Err(_) => self.verification_retired = true,
-            }
-        }
-        if let Some(slot) = self
-            .verification_cancellations
-            .iter_mut()
-            .find(|slot| slot.is_none())
-        {
-            *slot = Some(cancellation);
-        } else {
-            self.verification_retired = true;
-        }
-        self
-    }
-
-    /// Whether a live policy has irreversibly retired this provider verdict.
-    /// A time-only expiry is separate so a transport can still perform its
-    /// explicitly configured periodic revalidation, but revocation is final.
-    #[must_use]
-    pub fn verification_is_revoked(&self) -> bool {
-        self.verification_retired
-            || self
-                .verification_process
-                .is_some_and(|process| process.verify().is_err())
-            || self
-                .verification_cancellations
-                .iter()
-                .flatten()
-                .any(McpRequestCancellation::is_terminal)
-    }
-
-    /// Checks both the original freshness ceiling and every live policy owner.
-    /// This is a bounded, local observation and performs no provider callbacks.
-    #[must_use]
-    pub fn verification_is_current(&self) -> bool {
-        !self.verification_is_revoked()
-            && self
-                .verification_valid_until
-                .is_none_or(|deadline| std::time::Instant::now() < deadline)
     }
 }

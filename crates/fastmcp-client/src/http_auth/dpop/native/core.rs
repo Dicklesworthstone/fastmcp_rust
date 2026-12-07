@@ -521,7 +521,7 @@ mod tests {
             )
             .unwrap();
         let mut client = DpopHttpClient::new(session, DpopHttpPolicy::default()).unwrap();
-        let mut call = Box::pin(client.request_core(
+        let mut call = std::pin::pin!(client.request_core(
             &cx,
             &credential,
             request("tools/list", json!({})),

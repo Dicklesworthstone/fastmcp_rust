@@ -255,7 +255,7 @@ fn public_watch_honors_precancellation_before_runtime_or_prefix_admission() {
             assert!(!client.revocation_handle().is_revoked());
             let fresh = Cx::for_testing();
             let fresh_cancellation = McpRequestCancellation::new();
-            let mut operation = Box::pin(client.watch_task_with_cancellation(
+            let mut operation = std::pin::pin!(client.watch_task_with_cancellation(
                 &fresh,
                 &fresh_cancellation,
                 &credential,

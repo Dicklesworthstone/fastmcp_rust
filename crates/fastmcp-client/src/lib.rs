@@ -34562,7 +34562,7 @@ mod tests {
                 }
                 Ok(42)
             };
-            let mut waiting = Box::pin(wait_for_http_operation(
+            let mut waiting = std::pin::pin!(wait_for_http_operation(
                 &caller,
                 Some(&cancellation),
                 caller.now() + Duration::from_secs(1),
@@ -35267,7 +35267,7 @@ mod tests {
         ) -> McpResult<MrtrInputResponses> {
             let capabilities = serde_json::json!({"roots": {}});
             if asynchronous {
-                let mut operation = Box::pin(handlers.respond_to_input_required_async(
+                let mut operation = std::pin::pin!(handlers.respond_to_input_required_async(
                     cx,
                     &capabilities,
                     input,
@@ -35563,7 +35563,7 @@ mod tests {
                         Ok(())
                     };
                     let result = if asynchronous {
-                        let mut operation = Box::pin(handlers.respond_to_input_required_async(
+                        let mut operation = std::pin::pin!(handlers.respond_to_input_required_async(
                             &cx,
                             &capabilities,
                             &input,

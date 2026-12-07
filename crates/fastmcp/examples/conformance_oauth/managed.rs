@@ -339,7 +339,7 @@ mod tests {
                 "discovery":discovery
             })
             .to_string();
-            let mut future = Box::pin(configure(&cx, &endpoint, ClientBuilder::new(), &raw));
+            let mut future = std::pin::pin!(configure(&cx, &endpoint, ClientBuilder::new(), &raw));
             let mut task = std::task::Context::from_waker(std::task::Waker::noop());
             match future.as_mut().poll(&mut task) {
                 Poll::Ready(Err(error)) => assert_eq!(error, INVALID),

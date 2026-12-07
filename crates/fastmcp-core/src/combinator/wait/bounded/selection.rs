@@ -515,7 +515,7 @@ mod tests {
             [(0, 0, 1), (65, 1, 1), (1, 2, 1), (1, 0, 4097), (1, 1, 1)]
         {
             let (seen, futures) = branches(&vec![(true, false); count]);
-            let mut selection = Box::pin(ctx.quorum_bounded(concurrency, required, futures));
+            let mut selection = std::pin::pin!(ctx.quorum_bounded(concurrency, required, futures));
             assert!(done(poll(selection.as_mut(), Waker::noop())).is_err());
             assert!(counts(&seen).iter().all(|polls| *polls == 0));
             dropped(&seen);
@@ -527,7 +527,7 @@ mod tests {
         );
         drop(empty);
         ctx.request_cancellation().cancel();
-        let mut zero = Box::pin(ctx.quorum_bounded::<usize>(1, 0, Vec::new()));
+        let mut zero = std::pin::pin!(ctx.quorum_bounded::<usize>(1, 0, Vec::new()));
         assert_eq!(
             done(poll(zero.as_mut(), Waker::noop())).unwrap_err().code,
             McpErrorCode::RequestCancelled

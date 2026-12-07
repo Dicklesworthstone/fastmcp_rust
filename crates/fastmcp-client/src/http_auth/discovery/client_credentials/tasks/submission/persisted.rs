@@ -409,7 +409,7 @@ mod tests {
             .unwrap()
     }
     fn ready<F: Future>(future: F) -> F::Output {
-        let mut future = Box::pin(future);
+        let mut future = std::pin::pin!(future);
         match future
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))

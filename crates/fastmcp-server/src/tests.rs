@@ -7434,7 +7434,7 @@ mod handler_direct_tests {
                 Poll::Pending
             }
         });
-        let mut wait = Box::pin(crate::await_final_progress_rate_tick(
+        let mut wait = std::pin::pin!(crate::await_final_progress_rate_tick(
             &cx,
             &cancellation,
             &runtime,

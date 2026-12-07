@@ -1599,7 +1599,7 @@ mod watch_caller_lifetime {
         )
         .unwrap();
         {
-            let mut waiting = Box::pin(next_task_stream_event(&mut watch, &waiter, &live));
+            let mut waiting = std::pin::pin!(next_task_stream_event(&mut watch, &waiter, &live));
             assert!(poll_as(waiting.as_mut(), &waiter).is_pending());
             assert!(owner_timer.pending_count() > 0);
             assert!(waiter_timer.pending_count() > 0);

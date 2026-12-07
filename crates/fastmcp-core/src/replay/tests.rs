@@ -752,7 +752,7 @@ fn cancellation_wakes_a_non_waking_provider_and_discards_its_owner() {
         let waker = Waker::from(wake.clone());
         let mut task = Context::from_waker(&waker);
         let mut pending =
-            Box::pin(engine.derive_identity_assertion(&cx, "idp", &compact, deadline(&cx)));
+            std::pin::pin!(engine.derive_identity_assertion(&cx, "idp", &compact, deadline(&cx)));
         assert!(pending.as_mut().poll(&mut task).is_pending());
         cx.set_cancel_requested(true);
         assert!(wake.0.load(Ordering::Relaxed) > 0);

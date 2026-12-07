@@ -997,7 +997,7 @@ mod tests {
         let mut resolve = |_: DpopInputChallenge| -> std::future::Ready<
             Result<ManagedInputReply, ManagedInteractionError>,
         > { panic!("cancelled operation invoked its resolver") };
-        let mut waiting = Box::pin(resolve_input(
+        let mut waiting = std::pin::pin!(resolve_input(
             &cx,
             &cancellation,
             &session,

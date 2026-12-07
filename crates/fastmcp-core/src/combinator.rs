@@ -1164,7 +1164,7 @@ mod tests {
     fn timeout_combinators_observe_caller_cancellation_after_start() {
         let cx = make_cx();
         let futures: Vec<BoxFuture<'_, i32>> = vec![Box::pin(std::future::pending())];
-        let mut future = Box::pin(race_timeout(&cx, Duration::MAX, futures));
+        let mut future = std::pin::pin!(race_timeout(&cx, Duration::MAX, futures));
         let waker = Waker::noop();
         let mut task_cx = Context::from_waker(waker);
 
@@ -1179,7 +1179,7 @@ mod tests {
         let cx = make_cx();
         let futures: Vec<BoxFuture<'_, McpResult<i32>>> =
             vec![Box::pin(async { Ok(7) }), Box::pin(std::future::pending())];
-        let mut future = Box::pin(quorum_timeout(&cx, 2, Duration::MAX, futures));
+        let mut future = std::pin::pin!(quorum_timeout(&cx, 2, Duration::MAX, futures));
         assert!(future.as_mut().poll(&mut task_cx).is_pending());
         cx.set_cancel_requested(true);
 
@@ -1224,7 +1224,7 @@ mod tests {
 
         {
             let futures: Vec<BoxFuture<'_, i32>> = vec![Box::pin(std::future::pending())];
-            let mut future = Box::pin(race_timeout(&cx, Duration::from_secs(60), futures));
+            let mut future = std::pin::pin!(race_timeout(&cx, Duration::from_secs(60), futures));
             assert!(future.as_mut().poll(&mut task_cx).is_pending());
             assert_eq!(counter.wakes.load(Ordering::Relaxed), 0);
         }
@@ -1232,7 +1232,7 @@ mod tests {
         {
             let futures: Vec<BoxFuture<'_, McpResult<i32>>> =
                 vec![Box::pin(std::future::pending())];
-            let mut future = Box::pin(quorum_timeout(&cx, 1, Duration::from_secs(60), futures));
+            let mut future = std::pin::pin!(quorum_timeout(&cx, 1, Duration::from_secs(60), futures));
             assert!(future.as_mut().poll(&mut task_cx).is_pending());
             assert_eq!(counter.wakes.load(Ordering::Relaxed), 0);
         }

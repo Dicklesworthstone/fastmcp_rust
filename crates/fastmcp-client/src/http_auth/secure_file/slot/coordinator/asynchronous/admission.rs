@@ -871,7 +871,7 @@ mod tests {
             });
             let waker = Waker::from(wake.clone());
             let mut context = std::task::Context::from_waker(&waker);
-            let mut wait = Box::pin(lane.wait_drained(&cx, Duration::from_secs(1)));
+            let mut wait = std::pin::pin!(lane.wait_drained(&cx, Duration::from_secs(1)));
             assert!(wait.as_mut().poll(&mut context).is_pending());
             assert_eq!(wake.count.load(Ordering::SeqCst), 0);
             drop(slot);

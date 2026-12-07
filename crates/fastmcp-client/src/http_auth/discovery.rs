@@ -1191,7 +1191,7 @@ mod tests {
                     let _host = Cx::set_current(Some(host.clone()));
                     let depth = Cx::restriction_depth();
                     let polls = Cell::new(0);
-                    let mut guarded = Box::pin(within(held, Time::from_secs(5), async {
+                    let mut guarded = std::pin::pin!(within(held, Time::from_secs(5), async {
                         polls.set(polls.get() + 1);
                         Ok(())
                     }));
@@ -1202,7 +1202,7 @@ mod tests {
                         Poll::Ready(Err(OAuthDiscoveryError::RuntimeUnavailable))
                     ));
                     assert_eq!(polls.get(), 0);
-                    let mut discover = Box::pin(plan.discover(held));
+                    let mut discover = std::pin::pin!(plan.discover(held));
                     assert!(matches!(
                         discover
                             .as_mut()
@@ -1233,7 +1233,7 @@ mod tests {
                 let deadline = discovery_deadline(&caller, Duration::from_secs(5)).unwrap();
                 assert_eq!(deadline, Time::from_nanos(5_000_000_073));
                 let polls = Cell::new(0);
-                let mut guarded = Box::pin(within(&caller, deadline, async {
+                let mut guarded = std::pin::pin!(within(&caller, deadline, async {
                     polls.set(polls.get() + 1);
                     let active = Cx::current().unwrap();
                     assert_eq!(active.task_id(), caller.task_id());

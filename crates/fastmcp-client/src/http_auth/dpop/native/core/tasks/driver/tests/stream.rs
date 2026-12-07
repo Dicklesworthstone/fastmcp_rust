@@ -126,7 +126,7 @@ fn precancelled_streamed_driver_never_invokes_any_host_callback() {
             cancellation.cancel();
         }
         let (mut client, credential) = client();
-        let mut drive = Box::pin(client.drive_task_with_events(
+        let mut drive = std::pin::pin!(client.drive_task_with_events(
             &cx,
             &cancellation,
             &credential,

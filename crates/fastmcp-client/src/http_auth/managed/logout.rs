@@ -331,7 +331,7 @@ mod tests {
                 assert!(cx.checkpoint().is_ok());
                 drop(held);
                 assert!(session.inner.state.try_lock_owned().unwrap().is_none());
-                let mut retry = Box::pin(session.logout(cx));
+                let mut retry = std::pin::pin!(session.logout(cx));
                 assert!(matches!(
                     retry.as_mut().poll(&mut task),
                     Poll::Ready(Err(OAuthSessionError::Closed))
@@ -345,7 +345,7 @@ mod tests {
         with_runtime(|cx, _, _| {
             let session = session();
             let held = session.inner.state.try_lock_owned().unwrap();
-            let mut logout = Box::pin(session.logout(cx));
+            let mut logout = std::pin::pin!(session.logout(cx));
             let mut task = Context::from_waker(Waker::noop());
             assert!(logout.as_mut().poll(&mut task).is_pending());
             assert!(session.inner.logout_handoff.load(Ordering::Acquire));
@@ -366,7 +366,7 @@ mod tests {
             with_runtime(|cx, clock, timer| {
                 let session = session();
                 let held = session.inner.state.try_lock_owned().unwrap();
-                let mut logout = Box::pin(session.logout(cx));
+                let mut logout = std::pin::pin!(session.logout(cx));
                 let mut task = Context::from_waker(Waker::noop());
                 assert!(logout.as_mut().poll(&mut task).is_pending());
                 if cancel {
@@ -416,7 +416,7 @@ mod tests {
             if cancel {
                 cx.set_cancel_requested(true);
             }
-            let mut logout = Box::pin(session.logout(&cx));
+            let mut logout = std::pin::pin!(session.logout(&cx));
             let mut task = Context::from_waker(Waker::noop());
             let Poll::Ready(Err(error)) = logout.as_mut().poll(&mut task) else {
                 panic!("logout preflight must refuse without waiting");
@@ -475,7 +475,7 @@ mod tests {
                     })
                     .await
                 };
-                let mut waiting = Box::pin(within_logout(
+                let mut waiting = std::pin::pin!(within_logout(
                     cx,
                     Time::from_nanos(1_000_000_000),
                     operation,
@@ -524,7 +524,7 @@ mod tests {
                     }
                     Poll::Ready(Ok(Owner(Arc::clone(&dropped))))
                 });
-                let mut waiting = Box::pin(within_logout(
+                let mut waiting = std::pin::pin!(within_logout(
                     cx,
                     Time::from_nanos(1_000_000_000),
                     operation,
@@ -589,7 +589,7 @@ mod tests {
                 polls.fetch_add(1, Ordering::SeqCst);
                 Ok(17_u8)
             };
-            let mut waiting = Box::pin(within_logout(cx, cx.now(), operation));
+            let mut waiting = std::pin::pin!(within_logout(cx, cx.now(), operation));
             let mut task = Context::from_waker(Waker::noop());
             assert_eq!(
                 waiting.as_mut().poll(&mut task),
@@ -629,7 +629,7 @@ mod tests {
             polls.fetch_add(1, Ordering::SeqCst);
             17_u8
         };
-        let mut guarded = Box::pin(session.run_while_open(operation));
+        let mut guarded = std::pin::pin!(session.run_while_open(operation));
         let mut task = Context::from_waker(Waker::noop());
         assert!(matches!(
             guarded.as_mut().poll(&mut task),
@@ -660,12 +660,12 @@ mod tests {
                 let counter = Arc::new(WakeCount::default());
                 let waker = Waker::from(Arc::clone(&counter));
                 let mut task = Context::from_waker(&waker);
-                let mut guarded = Box::pin(session.run_while_open(operation));
+                let mut guarded = std::pin::pin!(session.run_while_open(operation));
                 assert!(guarded.as_mut().poll(&mut task).is_pending());
                 assert_eq!(polls.load(Ordering::SeqCst), 1);
                 let before = counter.0.load(Ordering::SeqCst);
                 if logout {
-                    let mut closing = Box::pin(closer.logout(cx));
+                    let mut closing = std::pin::pin!(closer.logout(cx));
                     assert!(matches!(
                         closing.as_mut().poll(&mut task),
                         Poll::Ready(Ok(_))
@@ -697,7 +697,7 @@ mod tests {
                 }
                 Owner(Arc::clone(&dropped))
             };
-            let mut guarded = Box::pin(session.run_while_open(operation));
+            let mut guarded = std::pin::pin!(session.run_while_open(operation));
             let mut task = Context::from_waker(Waker::noop());
             match (close, guarded.as_mut().poll(&mut task)) {
                 (false, Poll::Ready(Ok(owner))) => {
@@ -730,7 +730,7 @@ mod tests {
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
         assert!(!session.inner.closed.is_cancel_requested());
         assert_eq!(Arc::strong_count(&counter), 2);
-        let mut ready = Box::pin(session.run_while_open(std::future::ready(17_u8)));
+        let mut ready = std::pin::pin!(session.run_while_open(std::future::ready(17_u8)));
         assert!(matches!(
             ready.as_mut().poll(&mut task),
             Poll::Ready(Ok(17))

@@ -5216,7 +5216,7 @@ mod tests {
         let wake_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
         let waker = std::task::Waker::from(Arc::clone(&wake_flag));
         let mut task_cx = std::task::Context::from_waker(&waker);
-        let mut future = Box::pin(cancellation.cancelled());
+        let mut future = std::pin::pin!(cancellation.cancelled());
 
         assert!(std::future::Future::poll(future.as_mut(), &mut task_cx).is_pending());
         assert!(cancellation.cancel());
@@ -5229,7 +5229,7 @@ mod tests {
         let cancellation = McpRequestCancellation::new();
         assert!(cancellation.cancel());
 
-        let mut future = Box::pin(cancellation.cancelled());
+        let mut future = std::pin::pin!(cancellation.cancelled());
         let waker = std::task::Waker::noop();
         let mut task_cx = std::task::Context::from_waker(waker);
 
@@ -5252,7 +5252,7 @@ mod tests {
         let wake_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
         let waker = std::task::Waker::from(Arc::clone(&wake_flag));
         let mut task_cx = std::task::Context::from_waker(&waker);
-        let mut future = Box::pin(cancellation.terminated());
+        let mut future = std::pin::pin!(cancellation.terminated());
 
         assert!(!cancellation.is_terminal());
         assert!(std::future::Future::poll(future.as_mut(), &mut task_cx).is_pending());

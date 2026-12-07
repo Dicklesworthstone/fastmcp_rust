@@ -499,7 +499,7 @@ fn precancelled_public_task_operation_never_needs_a_network_runtime() {
     let cx = Cx::for_testing();
     cx.set_cancel_requested(true);
     let (mut client, credential) = client();
-    let mut call = Box::pin(client.request_task(
+    let mut call = std::pin::pin!(client.request_task(
         &cx,
         &credential,
         metadata(),

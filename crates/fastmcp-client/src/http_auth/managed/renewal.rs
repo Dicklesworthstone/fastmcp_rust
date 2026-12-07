@@ -130,7 +130,7 @@ mod tests {
         let polls = AtomicUsize::new(0);
         let drops = Arc::new(AtomicUsize::new(0));
         let owned = Owned(Arc::clone(&drops));
-        let mut wait = Box::pin(unless_revoked(&credential.revoked, async {
+        let mut wait = std::pin::pin!(unless_revoked(&credential.revoked, async {
             let _owned = owned;
             polls.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -187,7 +187,7 @@ mod tests {
         for revoke in [false, true] {
             let credential = credential();
             let drops = Arc::new(AtomicUsize::new(0));
-            let mut wait = Box::pin(unless_revoked(&credential.revoked, async {
+            let mut wait = std::pin::pin!(unless_revoked(&credential.revoked, async {
                 if revoke {
                     credential.revoke();
                 }
@@ -271,7 +271,7 @@ mod tests {
         ));
         drop(wait);
         credential.revoke();
-        let mut wait = Box::pin(unless_revoked(
+        let mut wait = std::pin::pin!(unless_revoked(
             &credential.revoked,
             std::future::ready(Ok(42)),
         ));
@@ -286,7 +286,7 @@ mod tests {
         let old = credential();
         let new = credential();
         old.revoke();
-        let mut wait = Box::pin(unless_revoked(
+        let mut wait = std::pin::pin!(unless_revoked(
             &new.revoked,
             std::future::ready(Err::<(), _>(OAuthSessionError::StateUnavailable)),
         ));

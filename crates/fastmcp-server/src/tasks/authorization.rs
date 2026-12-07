@@ -2577,7 +2577,7 @@ mod tests {
             let control = Arc::new(TaskWriteControl::default());
             control.permitted_bytes.store(4, Ordering::Release);
             let mut writer = TaskWriteProbe(Arc::clone(&control));
-            let mut write = Box::pin(crate::guard_subscription_sse_write(
+            let mut write = std::pin::pin!(crate::guard_subscription_sse_write(
                 &outbox.response.terminal_delivery,
                 &event,
                 crate::write_http_response_parts(&mut writer, &parts),
@@ -3394,7 +3394,7 @@ mod tests {
             .build()
             .unwrap();
         let cx = service_owner.request_cx_with_budget(asupersync::Budget::INFINITE);
-        let mut service = Box::pin(runner.run(&cx));
+        let mut service = std::pin::pin!(runner.run(&cx));
         let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(matches!(
             Future::poll(service.as_mut(), &mut poll),

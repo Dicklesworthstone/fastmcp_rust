@@ -902,7 +902,7 @@ fn async_worker_pending_read_keeps_another_task_runnable() {
         let sibling = Fixture::with_store(store.clone(), "runnable-worker", true);
         store.pause_reads_for(&paused.task_id);
         let _async_only = store.asynchronous_only();
-        let mut pending = Box::pin(complete(&paused.handoff, &cx));
+        let mut pending = std::pin::pin!(complete(&paused.handoff, &cx));
         assert!(poll_once(pending.as_mut()).is_pending());
 
         let completed = complete(&sibling.handoff, &cx).await.unwrap();
@@ -929,7 +929,7 @@ fn async_worker_revoked_during_pending_write_cannot_change_the_record() {
             let original = fixture.retained_facts();
             fixture.store.write_gate.close();
             let _async_only = fixture.store.asynchronous_only();
-            let mut pending = Box::pin(complete(&fixture.handoff, &cx));
+            let mut pending = std::pin::pin!(complete(&fixture.handoff, &cx));
             assert!(poll_once(pending.as_mut()).is_pending());
             assert_eq!(
                 fixture.store.transitions.load(TaskServiceOrdering::SeqCst),
@@ -971,7 +971,7 @@ fn async_worker_cancellation_wakes_a_pending_read_or_unadmitted_write() {
             let _async_only = fixture.store.asynchronous_only();
             let wakes = Arc::new(WakeCount::default());
             let waker = Waker::from(wakes.clone());
-            let mut pending = Box::pin(complete(&fixture.handoff, &cx));
+            let mut pending = std::pin::pin!(complete(&fixture.handoff, &cx));
             assert!(
                 pending
                     .as_mut()
@@ -1005,7 +1005,7 @@ fn async_worker_committed_receipt_survives_late_cancellation_and_revocation() {
                 policy.allowed.store(false, TaskServiceOrdering::SeqCst);
             }));
             let _async_only = fixture.store.asynchronous_only();
-            let mut pending = Box::pin(complete(&fixture.handoff, &cx));
+            let mut pending = std::pin::pin!(complete(&fixture.handoff, &cx));
             assert!(poll_once(pending.as_mut()).is_pending());
             assert_eq!(fixture.store.committed.load(TaskServiceOrdering::SeqCst), 1);
             assert!(matches!(
@@ -1345,7 +1345,7 @@ fn async_worker_anonymous_cancellation_rejects_a_successor_after_pending_read() 
         let _async_only = store.asynchronous_only();
         assert!(!cancellation_requested(&fixture.handoff, &cx).await.unwrap());
         store.cancellation_gate.close();
-        let mut pending = Box::pin(cancellation_requested(&fixture.handoff, &cx));
+        let mut pending = std::pin::pin!(cancellation_requested(&fixture.handoff, &cx));
         assert!(poll_once(pending.as_mut()).is_pending());
 
         // This legacy anonymous store has no metadata continuity operation.

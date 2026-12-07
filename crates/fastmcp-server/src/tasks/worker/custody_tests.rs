@@ -585,7 +585,7 @@ fn async_worker_custody_retains_effective_caller_and_requires_time_for_waits() {
                 unreachable!()
             };
             fixture.store.write_gate.close();
-            let mut pending = Box::pin(work.complete_task_with_cx(&cx, result(), None));
+            let mut pending = std::pin::pin!(work.complete_task_with_cx(&cx, result(), None));
             {
                 let _host = Cx::set_current(Some(cx.clone()));
                 let mask = if time_allowed {

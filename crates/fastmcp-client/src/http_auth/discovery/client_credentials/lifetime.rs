@@ -487,7 +487,7 @@ mod tests {
             polls.fetch_add(1, Ordering::SeqCst);
             Ok(7)
         };
-        let mut guarded = Box::pin(unless_revoked(Some(&token.revoked), operation));
+        let mut guarded = std::pin::pin!(unless_revoked(Some(&token.revoked), operation));
         let mut task = Context::from_waker(Waker::noop());
         assert!(matches!(
             guarded.as_mut().poll(&mut task),
@@ -508,7 +508,7 @@ mod tests {
                 }
                 Ok(Owned(drops.clone()))
             };
-            let mut guarded = Box::pin(unless_revoked(Some(&token.revoked), operation));
+            let mut guarded = std::pin::pin!(unless_revoked(Some(&token.revoked), operation));
             let mut task = Context::from_waker(Waker::noop());
             match (revoke, guarded.as_mut().poll(&mut task)) {
                 (false, Poll::Ready(Ok(owned))) => {
@@ -536,8 +536,8 @@ mod tests {
                 Poll::<Result<(), ClientCredentialsError>>::Pending
             })
         };
-        let mut first = Box::pin(unless_revoked(Some(&token.revoked), pending()));
-        let mut second = Box::pin(unless_revoked(Some(&clone.revoked), pending()));
+        let mut first = std::pin::pin!(unless_revoked(Some(&token.revoked), pending()));
+        let mut second = std::pin::pin!(unless_revoked(Some(&clone.revoked), pending()));
         assert!(first.as_mut().poll(&mut task).is_pending());
         assert!(second.as_mut().poll(&mut task).is_pending());
         assert_eq!(polls.load(Ordering::SeqCst), 2);
@@ -586,7 +586,7 @@ mod tests {
         let independent = bearer();
         original.revoke();
         let mut task = Context::from_waker(Waker::noop());
-        let mut guarded = Box::pin(unless_revoked(
+        let mut guarded = std::pin::pin!(unless_revoked(
             Some(&independent.revoked),
             std::future::ready(Ok(17)),
         ));
@@ -605,12 +605,12 @@ mod tests {
     #[test]
     fn initial_acquisition_preserves_output_and_errors_without_a_token_signal() {
         let mut task = Context::from_waker(Waker::noop());
-        let mut success = Box::pin(unless_revoked(None, std::future::ready(Ok(19))));
+        let mut success = std::pin::pin!(unless_revoked(None, std::future::ready(Ok(19))));
         assert!(matches!(
             success.as_mut().poll(&mut task),
             Poll::Ready(Ok(19))
         ));
-        let mut error = Box::pin(unless_revoked(
+        let mut error = std::pin::pin!(unless_revoked(
             None,
             std::future::ready(Err::<(), _>(ClientCredentialsError::Transport)),
         ));
@@ -630,7 +630,7 @@ mod tests {
         .unwrap();
         assert!(token.authorization_for_target(token.resource()).is_none());
         let mut task = Context::from_waker(Waker::noop());
-        let mut replacement = Box::pin(unless_revoked(
+        let mut replacement = std::pin::pin!(unless_revoked(
             Some(&token.revoked),
             std::future::ready(Ok(23)),
         ));
@@ -639,7 +639,7 @@ mod tests {
             Poll::Ready(Ok(23))
         ));
         token.revoke();
-        let mut refused = Box::pin(unless_revoked(
+        let mut refused = std::pin::pin!(unless_revoked(
             Some(&token.revoked),
             std::future::ready(Ok(29)),
         ));

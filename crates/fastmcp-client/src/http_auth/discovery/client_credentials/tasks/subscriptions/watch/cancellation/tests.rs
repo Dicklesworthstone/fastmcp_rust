@@ -65,7 +65,7 @@ fn machine_cancel_only_an_ack_wakes_idle_observation() {
     let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
     let waker = Waker::from(Arc::clone(&wakes));
     let mut cx = Context::from_waker(&waker);
-    let mut read = Box::pin(until_signal(
+    let mut read = std::pin::pin!(until_signal(
         &control.acknowledged,
         std::future::pending::<()>(),
     ));
@@ -119,7 +119,7 @@ fn machine_cancel_abandoned_read_retires_admission_and_wakes_pending_attempt() {
     let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
     let waker = Waker::from(Arc::clone(&wakes));
     let mut cx = Context::from_waker(&waker);
-    let mut attempt = Box::pin(until_signal(&control.closed, std::future::pending::<()>()));
+    let mut attempt = std::pin::pin!(until_signal(&control.closed, std::future::pending::<()>()));
     assert!(attempt.as_mut().poll(&mut cx).is_pending());
     let before = wakes.0.load(Ordering::SeqCst);
     drop(ReadLease {

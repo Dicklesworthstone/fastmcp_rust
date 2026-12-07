@@ -179,7 +179,7 @@ mod context_cancellation_tests {
         let wakes = Arc::new(Wakes::default());
         let waker = Waker::from(wakes.clone());
         let mut task = Context::from_waker(&waker);
-        let mut future = Box::pin(await_validity(
+        let mut future = std::pin::pin!(await_validity(
             &cx,
             &cancellation,
             &contract,
@@ -205,7 +205,7 @@ mod context_cancellation_tests {
         let cancellation = McpRequestCancellation::new();
         let state = Arc::new(State::default());
         cx.cancel_fast(CancelKind::User);
-        let mut future = Box::pin(await_validity(
+        let mut future = std::pin::pin!(await_validity(
             &cx,
             &cancellation,
             &contract,
@@ -238,7 +238,7 @@ mod context_cancellation_tests {
             cx.cancel_fast(CancelKind::User);
             Waiting(state.clone())
         };
-        let mut future = Box::pin(await_validity(&cx, &cancellation, &contract, inner));
+        let mut future = std::pin::pin!(await_validity(&cx, &cancellation, &contract, inner));
         assert!(matches!(
             future
                 .as_mut()
@@ -263,7 +263,7 @@ mod context_cancellation_tests {
             &contract,
             std::future::pending::<()>(),
         ));
-        let mut sibling = Box::pin(await_validity(
+        let mut sibling = std::pin::pin!(await_validity(
             &cx,
             &cancellation,
             &contract,
@@ -303,7 +303,7 @@ mod context_cancellation_tests {
         let sibling_cx = Cx::for_testing();
         let contract = contract();
         let cancellation = McpRequestCancellation::new();
-        let mut cancelled = Box::pin(await_validity(
+        let mut cancelled = std::pin::pin!(await_validity(
             &cx,
             &cancellation,
             &contract,
@@ -322,7 +322,7 @@ mod context_cancellation_tests {
                 .poll(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(Err(ManagedToolError::Core(ManagedCoreError::Cancelled)))
         ));
-        let mut sibling = Box::pin(await_validity(
+        let mut sibling = std::pin::pin!(await_validity(
             &sibling_cx,
             &cancellation,
             &contract,
@@ -367,7 +367,7 @@ mod context_cancellation_tests {
             Cx::current().unwrap().cancel_fast(CancelKind::User);
             42
         };
-        let mut future = Box::pin(await_validity(&cx, &cancellation, &contract, inner));
+        let mut future = std::pin::pin!(await_validity(&cx, &cancellation, &contract, inner));
         assert!(matches!(
             future
                 .as_mut()
@@ -408,7 +408,7 @@ mod context_cancellation_tests {
             *observed.borrow_mut() = Some(current);
             Poll::<()>::Pending
         });
-        let mut future = Box::pin(await_validity(&cx, &cancellation, &contract, inner));
+        let mut future = std::pin::pin!(await_validity(&cx, &cancellation, &contract, inner));
         assert!(
             future
                 .as_mut()
@@ -493,7 +493,7 @@ mod context_cancellation_tests {
         let contract = contract();
         let cancellation = McpRequestCancellation::new();
         let state = Arc::new(State::default());
-        let mut future = Box::pin(await_validity(
+        let mut future = std::pin::pin!(await_validity(
             &cx,
             &cancellation,
             &contract,

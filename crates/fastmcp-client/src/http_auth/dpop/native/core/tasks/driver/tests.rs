@@ -399,7 +399,7 @@ fn precancelled_public_driver_never_needs_network_or_invokes_host_code() {
     let cx = Cx::for_testing();
     cx.set_cancel_requested(true);
     let (mut client, credential) = client();
-    let mut drive = Box::pin(client.drive_task(
+    let mut drive = std::pin::pin!(client.drive_task(
         &cx,
         &credential,
         metadata(),

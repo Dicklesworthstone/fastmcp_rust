@@ -1022,7 +1022,7 @@ mod tests {
         let cx = Cx::for_testing();
         assert!(cx.timer_driver().is_none());
         let mut authorization = None;
-        let mut guarded = Box::pin(guard_response(&cx, &mut authorization, async { 17 }));
+        let mut guarded = std::pin::pin!(guard_response(&cx, &mut authorization, async { 17 }));
         let mut task = std::task::Context::from_waker(std::task::Waker::noop());
         assert_eq!(guarded.as_mut().poll(&mut task), Poll::Ready(Ok(17)));
     }
@@ -1037,7 +1037,7 @@ mod tests {
             polls.set(polls.get() + 1);
             Poll::Ready(17)
         });
-        let mut guarded = Box::pin(guard_response(&cx, &mut authorization, operation));
+        let mut guarded = std::pin::pin!(guard_response(&cx, &mut authorization, operation));
         let mut task = std::task::Context::from_waker(std::task::Waker::noop());
         assert_eq!(
             guarded.as_mut().poll(&mut task),
@@ -1063,7 +1063,7 @@ mod tests {
             polls.set(polls.get() + 1);
             Poll::Ready(17)
         });
-        let mut guarded = Box::pin(guard_response(&cx, &mut authorization, operation));
+        let mut guarded = std::pin::pin!(guard_response(&cx, &mut authorization, operation));
         let mut task = std::task::Context::from_waker(std::task::Waker::noop());
         assert_eq!(
             guarded.as_mut().poll(&mut task),
@@ -1095,7 +1095,7 @@ mod tests {
             cx.set_cancel_requested(true);
             Poll::Ready(ResultOwner(Arc::clone(&dropped)))
         });
-        let mut guarded = Box::pin(guard_response(&cx, &mut authorization, operation));
+        let mut guarded = std::pin::pin!(guard_response(&cx, &mut authorization, operation));
         let mut task = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(matches!(
             guarded.as_mut().poll(&mut task),

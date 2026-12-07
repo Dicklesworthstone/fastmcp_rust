@@ -298,7 +298,7 @@ mod tests {
             probe: Arc::clone(&probe),
             panic_at: PanicAt::Never,
         };
-        let mut future = Box::pin(request(&middleware, &ctx, &rpc));
+        let mut future = std::pin::pin!(request(&middleware, &ctx, &rpc));
         let woken = Arc::new(Woken(AtomicBool::new(false)));
         let waker = Waker::from(Arc::clone(&woken));
         let mut task = Context::from_waker(&waker);
@@ -323,7 +323,7 @@ mod tests {
             probe: Arc::clone(&probe),
             panic_at: PanicAt::Never,
         };
-        let mut future = Box::pin(request(&middleware, &ctx, &rpc));
+        let mut future = std::pin::pin!(request(&middleware, &ctx, &rpc));
         assert!(poll_once(future.as_mut()).is_pending());
         let _tightened = ctx
             .clone()
@@ -420,7 +420,7 @@ mod tests {
         let server = crate::ServerBuilder::new("middleware-cleanup", "1").build();
         let stack: [&dyn Middleware; 2] = [&first, &second];
         let cancellation = ctx.request_cancellation();
-        let mut cleanup = Box::pin(server.finalize_middleware_result(
+        let mut cleanup = std::pin::pin!(server.finalize_middleware_result(
             &cancellation,
             &stack,
             &ctx,

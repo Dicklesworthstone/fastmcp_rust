@@ -936,7 +936,7 @@ mod tests {
             deadline: Time::from_nanos(u64::MAX),
             terminal: DpopHttpError::TimedOut,
         };
-        let mut operation = Box::pin(within(
+        let mut operation = std::pin::pin!(within(
             &cx,
             &cancellation,
             &session,

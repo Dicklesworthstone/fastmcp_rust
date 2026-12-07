@@ -290,7 +290,7 @@ fn bounded_parallel_tools_overlap_and_reassemble_in_model_order() {
         let requests = Arc::clone(&host.requests);
         let cancellation = McpRequestCancellation::new();
         let wakes = scheduled();
-        let mut run = Box::pin(run_sampling_tool_loop(
+        let mut run = std::pin::pin!(run_sampling_tool_loop(
             cx,
             &cancellation,
             request(),
@@ -342,7 +342,7 @@ fn no_parallel_executor_preserves_sequential_admission() {
         let counts = Arc::clone(&host.counts);
         let cancellation = McpRequestCancellation::new();
         let wakes = scheduled();
-        let mut run = Box::pin(run_sampling_tool_loop(
+        let mut run = std::pin::pin!(run_sampling_tool_loop(
             cx,
             &cancellation,
             request(),
@@ -391,7 +391,7 @@ fn complete_batch_admission_and_consent_precede_executor_selection() {
             }
             let counts = Arc::clone(&host.counts);
             let cancellation = McpRequestCancellation::new();
-            let mut run = Box::pin(run_sampling_tool_loop(
+            let mut run = std::pin::pin!(run_sampling_tool_loop(
                 cx,
                 &cancellation,
                 request(),
@@ -430,7 +430,7 @@ fn failed_active_tool_drops_siblings_and_never_starts_queued_work() {
             host.controls[1].release();
             let counts = Arc::clone(&host.counts);
             let cancellation = McpRequestCancellation::new();
-            let mut run = Box::pin(run_sampling_tool_loop(
+            let mut run = std::pin::pin!(run_sampling_tool_loop(
                 cx,
                 &cancellation,
                 request(),
@@ -487,7 +487,7 @@ fn malformed_or_over_budget_results_refuse_before_refilling() {
                 maximum,
             )
             .unwrap();
-            let mut run = Box::pin(run_sampling_tool_loop(
+            let mut run = std::pin::pin!(run_sampling_tool_loop(
                 cx,
                 &cancellation,
                 request(),
@@ -510,7 +510,7 @@ fn cancellation_wakes_all_pending_tools_without_a_child_wakeup() {
             let counts = Arc::clone(&host.counts);
             let cancellation = McpRequestCancellation::new();
             let wakes = scheduled();
-            let mut run = Box::pin(run_sampling_tool_loop(
+            let mut run = std::pin::pin!(run_sampling_tool_loop(
                 cx,
                 &cancellation,
                 request(),
@@ -562,7 +562,7 @@ fn run_and_caller_deadlines_wake_the_pending_batch() {
                 4096,
             )
             .unwrap();
-            let mut run = Box::pin(run_sampling_tool_loop(
+            let mut run = std::pin::pin!(run_sampling_tool_loop(
                 cx,
                 &cancellation,
                 request(),
@@ -629,7 +629,7 @@ fn mid_poll_cancellation_prevents_later_callback_construction() {
             host.controls[0].ready.store(ready, Ordering::SeqCst);
             let counts = Arc::clone(&host.counts);
             let cancellation = McpRequestCancellation::new();
-            let mut run = Box::pin(run_sampling_tool_loop(
+            let mut run = std::pin::pin!(run_sampling_tool_loop(
                 cx,
                 &cancellation,
                 request(),

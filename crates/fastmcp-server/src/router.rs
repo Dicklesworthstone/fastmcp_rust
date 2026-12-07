@@ -24673,7 +24673,7 @@ mod router_tests {
             .build()
             .expect("build current-thread runtime for task service");
         let service_cx = service_runtime.block_on(async { Cx::current().unwrap() });
-        let mut running_service = Box::pin(service_runner.run(&service_cx));
+        let mut running_service = std::pin::pin!(service_runner.run(&service_cx));
         let mut task_cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(matches!(
             Future::poll(running_service.as_mut(), &mut task_cx),
@@ -24810,7 +24810,7 @@ mod router_tests {
             .build()
             .expect("build current-thread runtime for task service");
         let service_cx = service_runtime.block_on(async { Cx::current().unwrap() });
-        let mut service = Box::pin(runner.run(&service_cx));
+        let mut service = std::pin::pin!(runner.run(&service_cx));
         let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(Future::poll(service.as_mut(), &mut poll).is_pending());
         let mut router = Router::new();
@@ -25012,7 +25012,7 @@ mod router_tests {
             .build()
             .expect("build current-thread runtime for task service");
         let service_cx = service_runtime.block_on(async { Cx::current().unwrap() });
-        let mut running_service = Box::pin(service_runner.run(&service_cx));
+        let mut running_service = std::pin::pin!(service_runner.run(&service_cx));
         let mut task_cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(matches!(
             Future::poll(running_service.as_mut(), &mut task_cx),

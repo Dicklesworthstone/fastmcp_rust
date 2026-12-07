@@ -1193,7 +1193,7 @@ mod tests {
         let waker = Waker::from(flag.clone());
         let mut task = std::task::Context::from_waker(&waker);
         let signal = ChangeSignal::default();
-        let mut wait = Box::pin(signal.wait_after(Some(0)));
+        let mut wait = std::pin::pin!(signal.wait_after(Some(0)));
         assert!(wait.as_mut().poll(&mut task).is_pending());
         signal.changed().unwrap();
         assert!(flag.0.load(Ordering::Acquire));

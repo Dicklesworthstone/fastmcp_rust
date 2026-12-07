@@ -70,7 +70,7 @@ fn invalidation_wakes_pending_work_and_prevents_another_inner_poll() {
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(wakes.clone());
     let mut task = Context::from_waker(&waker);
-    let mut future = Box::pin(await_validity(&cx, &cancellation, &contract, inner));
+    let mut future = std::pin::pin!(await_validity(&cx, &cancellation, &contract, inner));
     assert!(future.as_mut().poll(&mut task).is_pending());
     contract.invalidate();
     assert!(wakes.0.load(Ordering::SeqCst) > 0);
@@ -91,7 +91,7 @@ fn invalidation_before_first_poll_drops_work_without_entering_it() {
     let cancellation = McpRequestCancellation::new();
     let (inner, polls, dropped) = waiting();
     contract.invalidate();
-    let mut future = Box::pin(await_validity(&cx, &cancellation, &contract, inner));
+    let mut future = std::pin::pin!(await_validity(&cx, &cancellation, &contract, inner));
     assert!(matches!(
         future
             .as_mut()
@@ -156,7 +156,7 @@ fn invalidation_during_poll_withholds_a_ready_value_and_drops_it() {
         contract.invalidate();
         Value(dropped.clone())
     };
-    let mut future = Box::pin(await_validity(&cx, &cancellation, &contract, inner));
+    let mut future = std::pin::pin!(await_validity(&cx, &cancellation, &contract, inner));
     assert!(matches!(
         future
             .as_mut()
@@ -177,7 +177,7 @@ fn invalidation_during_pending_poll_drops_the_owned_operation() {
         contract.invalidate();
         std::future::pending::<()>().await;
     };
-    let mut future = Box::pin(await_validity(&cx, &cancellation, &contract, inner));
+    let mut future = std::pin::pin!(await_validity(&cx, &cancellation, &contract, inner));
     assert!(matches!(
         future
             .as_mut()
@@ -195,7 +195,7 @@ fn request_cancellation_stays_distinct_and_does_not_invalidate_the_contract() {
     let (inner, polls, dropped) = waiting();
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(wakes.clone());
-    let mut future = Box::pin(await_validity(&cx, &cancellation, &contract, inner));
+    let mut future = std::pin::pin!(await_validity(&cx, &cancellation, &contract, inner));
     assert!(
         future
             .as_mut()
@@ -230,7 +230,7 @@ fn dropping_one_waiter_does_not_cancel_the_contract_or_another_waiter() {
     assert!(dropped.load(Ordering::SeqCst));
     contract.check().unwrap();
     assert!(!cancellation.is_cancel_requested());
-    let mut sibling = Box::pin(await_validity(
+    let mut sibling = std::pin::pin!(await_validity(
         &cx,
         &cancellation,
         &contract,
@@ -251,7 +251,7 @@ fn a_different_contract_and_correctable_inner_errors_are_preserved() {
     let sibling = contract();
     let cancellation = McpRequestCancellation::new();
     first.invalidate();
-    let mut future = Box::pin(await_validity(
+    let mut future = std::pin::pin!(await_validity(
         &cx,
         &cancellation,
         &sibling,

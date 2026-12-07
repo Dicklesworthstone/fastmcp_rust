@@ -839,13 +839,13 @@ mod tests {
         for (concurrency, count) in [(0, 1), (65, 1), (1, 4097), (1, 1)] {
             let ctx = McpContext::new(Cx::for_testing(), 7);
             let (observed, futures) = probes(count, true, None);
-            let mut batch = Box::pin(ctx.try_join_all_bounded(concurrency, futures));
+            let mut batch = std::pin::pin!(ctx.try_join_all_bounded(concurrency, futures));
             assert!(completed(poll(batch.as_mut(), Waker::noop())).is_err());
             assert!(counts(&observed).iter().all(|polls| *polls == 0));
             all_dropped(&observed);
         }
         let ctx = McpContext::new(Cx::for_testing(), 7);
-        let mut empty = Box::pin(ctx.try_join_all_bounded::<usize>(1, Vec::new()));
+        let mut empty = std::pin::pin!(ctx.try_join_all_bounded::<usize>(1, Vec::new()));
         assert!(
             completed(poll(empty.as_mut(), Waker::noop()))
                 .unwrap()
