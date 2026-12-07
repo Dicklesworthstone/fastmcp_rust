@@ -5684,6 +5684,15 @@ pub(in crate::http_auth) mod tests {
                 "saml-s06-idp-secret",
             )
             .await;
+            let (ras_provider, _) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &profile,
+                saml_mappings.snapshot(),
+                EnterpriseCredentialRole::ResourceAuthorizationServer,
+                "saml-s06-ras-secret",
+            )
+            .await;
             let replay_fixture = ExchangeReplayFixture::new(&cx);
 
             let refresh_body_gen1 = serde_json::to_vec(&json!({
