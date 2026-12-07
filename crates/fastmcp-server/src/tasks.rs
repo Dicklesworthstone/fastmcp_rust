@@ -14222,10 +14222,17 @@ mod tests {
                     if primary {
                         let started = Arc::clone(&self.child_started);
                         let dropped = Arc::clone(&self.child_dropped);
-                        child = Some(cx.spawn(move |_| async move {
+                        child = Some(cx.spawn(move |child_cx| async move {
                             let _drop = DropSignal(dropped);
                             started.store(true, AtomicOrdering::SeqCst);
-                            std::future::pending::<()>().await;
+                            std::future::poll_fn(|_| {
+                                if child_cx.checkpoint().is_err() {
+                                    Poll::Ready(())
+                                } else {
+                                    Poll::Pending
+                                }
+                            })
+                            .await;
                         }).map_err(|_| McpError::internal_error("test child admission failed"))?);
                         std::future::poll_fn(|poll| {
                             let previous = self.polls.fetch_add(1, AtomicOrdering::SeqCst);
@@ -14273,9 +14280,10 @@ mod tests {
         }
 
         fn run_case(case: Case) {
-            let ((), report) = asupersync::lab::run_async_under_lab(
-                0x715C_2026 + case as u64,
-                move |cx| async move {
+            // `wait_until`, cancellation grace, and checkpoint polling all
+            // depend on virtual timers, so this lab run must auto-advance
+            // virtual time when tasks park on timers (just like `run_timed_lab`).
+            let ((), report) = run_timed_lab(0x715C_2026 + case as u64, move |cx| async move {
                 let (inner, clock) = in_memory_store_with_test_clock(2);
                 let polls = Arc::new(AtomicUsize::new(0));
                 let gate = Arc::new(ProofGate::default());
