@@ -36739,7 +36739,7 @@ exec sleep 2
         });
     }
 
-    #[cfg(feature = "websocket-experimental")]
+    #[cfg(all(feature = "legacy-2024-11-05", feature = "websocket-experimental"))]
     async fn wait_for_websocket_test_flag(cx: &Cx, flag: &AtomicBool, description: &str) {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !flag.load(Ordering::Acquire) {
