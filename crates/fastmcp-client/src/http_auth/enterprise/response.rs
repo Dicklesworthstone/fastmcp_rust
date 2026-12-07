@@ -712,7 +712,10 @@ impl EnterpriseProfile {
         let granted_scopes = requested_scopes
             .admit_refresh_grant(body.scope.as_deref())
             .map_err(|_| EnterpriseResponseError::ScopeRejected)?;
-        let max_seconds = max_lifetime.as_secs().max(1);
+        if max_lifetime < Duration::from_secs(1) {
+            return Err(EnterpriseResponseError::InvalidPolicy);
+        }
+        let max_seconds = max_lifetime.as_secs();
         let expires_at = bounded_expiry(
             received_at,
             body.expires_in,
@@ -730,6 +733,7 @@ impl EnterpriseProfile {
     pub(super) fn admit_id_jag_response_with_optional_refresh(
         &self,
         response: EnterpriseTokenResponse<'_>,
+        requested_scopes: &RequestedEnterpriseScopeSet,
         keys: &IdJagVerificationKeys,
         idp_tenant: TenantExpectation<'_>,
         resource_tenant: ResourceTenantExpectation<'_>,
@@ -767,8 +771,7 @@ impl EnterpriseProfile {
         };
         let assertion = verify_id_jag(compact.as_str(), keys, &expected, received_at)
             .map_err(|_| EnterpriseResponseError::AssertionRejected)?;
-        let granted_scopes = self
-            .requested_scopes()
+        let granted_scopes = requested_scopes
             .admit_id_jag_grant(body.scope.as_deref(), assertion.scope())
             .map_err(|_| EnterpriseResponseError::ScopeRejected)?;
         let effective_expires_at = bounded_expiry(
@@ -784,7 +787,7 @@ impl EnterpriseProfile {
                     compact_assertion: compact,
                     assertion,
                     profile: self.clone(),
-                    requested_scopes: self.requested_scopes().as_slice().to_vec(),
+                    requested_scopes: requested_scopes.as_slice().to_vec(),
                     granted_scopes,
                     resource: self.resource().as_str().to_owned(),
                     received_at,
@@ -2891,7 +2894,7 @@ impl EnterpriseExchangeDriver {
         ),
         EnterpriseExchangeError,
     > {
-        if max_refresh_lifetime.is_zero()
+        if max_refresh_lifetime < Duration::from_secs(1)
             || max_refresh_lifetime > super::saml::MAX_SAML_REFRESH_TOKEN_LIFETIME
             || max_rotations > super::saml::MAX_SAML_REFRESH_ROTATIONS
         {
@@ -3050,7 +3053,7 @@ impl EnterpriseExchangeDriver {
         ),
         EnterpriseExchangeError,
     > {
-        if max_rotated_refresh_lifetime.is_zero()
+        if max_rotated_refresh_lifetime < Duration::from_secs(1)
             || max_rotated_refresh_lifetime > super::saml::MAX_SAML_REFRESH_TOKEN_LIFETIME
         {
             return Err(EnterpriseExchangeError::InvalidConfiguration);
@@ -3063,6 +3066,9 @@ impl EnterpriseExchangeDriver {
             reservation,
             expires_at_monotonic,
         } = reserved_refresh;
+        reservation
+            .admit_credential_snapshot(None)
+            .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
         let revocation_handle = custody.revocation_handle();
         let check_guards = || {
             if revocation_handle.is_revoked() {

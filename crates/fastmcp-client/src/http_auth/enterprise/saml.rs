@@ -1225,7 +1225,8 @@ impl SamlRefreshTokenCustody {
         self.max_rotations.saturating_sub(used)
     }
 
-    /// Effective expiry clamped to response lifetime, custody ceiling, and IdP metadata expiry.
+    /// Effective expiry clamped to response lifetime, custody ceiling,
+    /// original SAML assertion expiry, and IdP metadata expiry.
     #[must_use]
     pub const fn expires_at(&self) -> SystemTime {
         self.expires_at
@@ -1307,7 +1308,7 @@ impl PendingSamlRefreshTokenExchange {
         max_rotations: u32,
         received_at: SystemTime,
     ) -> Result<EnterpriseResponseOutcome<SamlRefreshTokenCustody>, SamlExchangeError> {
-        if max_lifetime.is_zero()
+        if max_lifetime < Duration::from_secs(1)
             || max_lifetime > MAX_SAML_REFRESH_TOKEN_LIFETIME
             || max_rotations > MAX_SAML_REFRESH_ROTATIONS
         {
@@ -1340,6 +1341,7 @@ impl PendingSamlRefreshTokenExchange {
                 cache,
             } => {
                 let token_digest = validate_opaque_refresh_token(&token)?;
+                expires_at = expires_at.min(self.saml_effective_expires_at);
                 if let Some(md_exp) = self.metadata_valid_until {
                     expires_at = expires_at.min(md_exp);
                 }
@@ -1539,7 +1541,7 @@ impl PendingSamlRefreshIdJagExchange {
         max_rotated_refresh_lifetime: Duration,
         received_at: SystemTime,
     ) -> Result<EnterpriseResponseOutcome<SamlRefreshedIdJag>, SamlExchangeError> {
-        if max_rotated_refresh_lifetime.is_zero()
+        if max_rotated_refresh_lifetime < Duration::from_secs(1)
             || max_rotated_refresh_lifetime > MAX_SAML_REFRESH_TOKEN_LIFETIME
         {
             return Err(SamlExchangeError::InvalidConfiguration);
@@ -1570,6 +1572,7 @@ impl PendingSamlRefreshIdJagExchange {
             .profile
             .admit_id_jag_response_with_optional_refresh(
                 response,
+                &self.requested_scopes,
                 id_jag_keys,
                 idp_tenant,
                 resource_tenant,
@@ -1602,11 +1605,14 @@ impl PendingSamlRefreshIdJagExchange {
                     }
                     let new_digest = validate_opaque_refresh_token(&new_token)?;
                     if !self.consumed_digests.insert(new_digest.into_bytes()) {
+                        // Reuse or non-rotation compromise invalidates the entire family.
+                        self.revoked.store(true, Ordering::SeqCst);
                         return Err(SamlExchangeError::RefreshTokenReuseDetected);
                     }
                     let mut rotated_expiry = received_at
                         .checked_add(max_rotated_refresh_lifetime)
-                        .ok_or(SamlExchangeError::AssertionExpired)?;
+                        .ok_or(SamlExchangeError::AssertionExpired)?
+                        .min(self.saml_effective_expires_at);
                     if let Some(md_exp) = self.metadata_valid_until {
                         rotated_expiry = rotated_expiry.min(md_exp);
                     }
@@ -5730,6 +5736,11 @@ pub(in crate::http_auth) mod tests {
             assert_eq!(refresh_gen1.generation(), 1);
             assert_eq!(refresh_gen1.remaining_rotations(), 2);
             assert_eq!(refresh_gen1.granted_scopes(), &["read".to_owned()]);
+            // A 1800s IdP expires_in must never widen the 300s SAML assertion bound.
+            assert!(
+                refresh_gen1.expires_at() <= now() + Duration::from_secs(300),
+                "refresh token expiry must stay clamped to original SAML assertion bound"
+            );
             // Debug redaction: zero raw refresh-token secret bytes exposed.
             let debug_text = format!("{refresh_gen1:?}");
             assert!(!debug_text.contains("saml-refresh-gen1-secret-value"));
@@ -5897,6 +5908,8 @@ pub(in crate::http_auth) mod tests {
             else {
                 panic!("expected initial refresh token");
             };
+            let nonrot_family = nonrot_custody.revocation_handle();
+            assert!(!nonrot_family.is_revoked());
             let nonrot_err = replay_driver
                 .exchange_saml_refresh_token_for_id_jag_with_provider(
                     &cx,
@@ -5918,6 +5931,10 @@ pub(in crate::http_auth) mod tests {
                 EnterpriseExchangeError::ResponseRejected(
                     EnterpriseResponseError::PolicyBindingMismatch
                 )
+            );
+            assert!(
+                nonrot_family.is_revoked(),
+                "detected refresh-token reuse must irreversibly revoke the family handle"
             );
 
             // 4. Planted negative (RH-5): Rotation ceiling exhaustion (`max_rotations=0`
@@ -6098,6 +6115,227 @@ pub(in crate::http_auth) mod tests {
                 1,
                 "rejected scope expansion must not dispatch Stage 1b POST"
             );
+
+            // 7. Planted negative (RH-5): Sub-second refresh lifetime ceiling is refused
+            //    before credential acquisition or dispatch.
+            let subsec_poster = ScriptedExchangePoster::new(vec![]);
+            let (subsec_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&subsec_poster));
+            let reserved_subsec = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_subsec_1",
+            )
+            .await
+            .unwrap();
+            let subsec_err = subsec_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    reserved_subsec,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_millis(500),
+                    2,
+                    now(),
+                )
+                .await
+                .err()
+                .expect("sub-second refresh lifetime must be rejected");
+            assert_eq!(subsec_err, EnterpriseExchangeError::InvalidConfiguration);
+            assert!(subsec_poster.take_recorded().is_empty());
+
+            // 8. Narrowed Stage-1b scope validation: when profile requests ["read", "write"]
+            //    and Stage 1a narrows to ["read"], a Stage 1b ID-JAG that omits `scope`
+            //    inherits ["read"] cleanly, whereas a Stage 1b ID-JAG attempting to widen
+            //    back to ["read", "write"] fails closed with ScopeRejected.
+            let wide_profile = profile_for_http_resource(
+                &["read", "write"],
+                EnterpriseClientAuthentication::ClientSecretBasic,
+                EnterpriseClientAuthentication::ClientSecretPost,
+                resource.as_str(),
+                31,
+            );
+            let wide_mappings = EnterpriseSamlSubjectMappingTable::from_trusted_configuration(
+                &wide_profile,
+                &policy,
+                saml_subject_configuration(&wide_profile),
+                vec![saml_subject_row()],
+                now(),
+            )
+            .unwrap();
+            let wide_id_jag_keys = id_jag_keys_for_profile(&wide_profile);
+            let (wide_idp_provider, _) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &wide_profile,
+                wide_mappings.snapshot(),
+                EnterpriseCredentialRole::Idp,
+                "saml-s06-wide-idp-secret",
+            )
+            .await;
+            let omitted_scope_assertion = sign_rs256_jwt(
+                ID_JAG_PRIVATE_KEY_PKCS8,
+                &json!({"alg":"RS256","typ":"oauth-id-jag+jwt","kid":"id-jag-key-1"}),
+                &json!({
+                    "iss":IDP_ISSUER,"sub":"alice-resource-sub","aud":"https://as.example",
+                    "client_id":"native-resource","jti":"narrow-omitted-jag",
+                    "iat":NOW_SECS-10,"exp":NOW_SECS+180,"resource":resource.as_str(),
+                    "scope":"read"
+                }),
+            );
+            let omitted_scope_jag_body = serde_json::to_vec(&json!({
+                "access_token": omitted_scope_assertion,
+                "issued_token_type": ID_JAG_TOKEN_TYPE,
+                "token_type": "N_A",
+                "expires_in": 180
+            }))
+            .unwrap();
+            let widened_scope_assertion = sign_rs256_jwt(
+                ID_JAG_PRIVATE_KEY_PKCS8,
+                &json!({"alg":"RS256","typ":"oauth-id-jag+jwt","kid":"id-jag-key-1"}),
+                &json!({
+                    "iss":IDP_ISSUER,"sub":"alice-resource-sub","aud":"https://as.example",
+                    "client_id":"native-resource","jti":"widened-jag",
+                    "iat":NOW_SECS-10,"exp":NOW_SECS+180,"resource":resource.as_str(),
+                    "scope":"read write"
+                }),
+            );
+            let widened_scope_jag_body = serde_json::to_vec(&json!({
+                "access_token": widened_scope_assertion,
+                "issued_token_type": ID_JAG_TOKEN_TYPE,
+                "token_type": "N_A",
+                "expires_in": 180,
+                "scope": "read write"
+            }))
+            .unwrap();
+            let narrowed_refresh_body = serde_json::to_vec(&json!({
+                "access_token": "saml-narrow-refresh-1",
+                "issued_token_type": REFRESH_TOKEN_TYPE,
+                "token_type": "N_A",
+                "expires_in": 300,
+                "scope": "read"
+            }))
+            .unwrap();
+            let narrow_poster = ScriptedExchangePoster::new(vec![
+                Ok(ok_exchange_response("idp.example", "test-root-rev-1", narrowed_refresh_body.clone())),
+                Ok(ok_exchange_response("idp.example", "test-root-rev-1", omitted_scope_jag_body)),
+                Ok(ok_exchange_response("idp.example", "test-root-rev-1", narrowed_refresh_body)),
+                Ok(ok_exchange_response("idp.example", "test-root-rev-1", widened_scope_jag_body)),
+            ]);
+            let (narrow_driver, _) =
+                driver_with_poster(wide_profile.clone(), Arc::clone(&narrow_poster));
+            let res_ok = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &wide_profile,
+                &policy,
+                "_saml_s06_narrow_ok",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: narrow_custody_ok,
+                ..
+            } = narrow_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    res_ok,
+                    &wide_idp_provider,
+                    wide_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    2,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected narrowed refresh custody");
+            };
+            assert_eq!(narrow_custody_ok.granted_scopes(), &["read".to_owned()]);
+            let EnterpriseResponseOutcome::Success {
+                value: narrow_jag_ok,
+                ..
+            } = narrow_driver
+                .exchange_saml_refresh_token_for_id_jag_with_provider(
+                    &cx,
+                    narrow_custody_ok,
+                    &wide_idp_provider,
+                    wide_mappings.snapshot(),
+                    &wide_id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    now() + Duration::from_secs(1),
+                )
+                .await
+                .expect("omitted-scope ID-JAG must inherit narrowed Stage-1a scope")
+                .0
+            else {
+                panic!("expected narrowed ID-JAG success");
+            };
+            assert_eq!(narrow_jag_ok.id_jag().granted_scopes(), &["read".to_owned()]);
+            assert_eq!(
+                narrow_jag_ok.id_jag().response().id_jag().requested_scopes(),
+                &["read".to_owned()]
+            );
+            let res_widen = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &wide_profile,
+                &policy,
+                "_saml_s06_narrow_widen",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: narrow_custody_bad,
+                ..
+            } = narrow_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    res_widen,
+                    &wide_idp_provider,
+                    wide_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    2,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected second narrowed refresh custody");
+            };
+            let widen_err = narrow_driver
+                .exchange_saml_refresh_token_for_id_jag_with_provider(
+                    &cx,
+                    narrow_custody_bad,
+                    &wide_idp_provider,
+                    wide_mappings.snapshot(),
+                    &wide_id_jag_keys,
+                    TenantExpectation::SingleTenant,
+                    ResourceTenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_secs(3600),
+                    now() + Duration::from_secs(1),
+                )
+                .await
+                .err()
+                .expect("Stage-1b ID-JAG widening beyond narrowed refresh grant must fail closed");
+            assert_eq!(
+                widen_err,
+                EnterpriseExchangeError::ResponseRejected(EnterpriseResponseError::ScopeRejected)
+            );
+            wide_idp_provider.revoke();
 
             idp_provider.revoke();
             ras_provider.revoke();
