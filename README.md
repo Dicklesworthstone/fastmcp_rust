@@ -2504,8 +2504,12 @@ response admission and local identity resolution separate:
   verification, SHA-256-pinned IdP `<md:EntityDescriptor>` metadata,
   branch-isolated `EnterpriseAuthBranch` / `SamlSubjectMappingTable`, local
   `SamlAssertionReplayGuard` plus durable `IdentityAssertionReplay::reserve_saml`,
-  and guarded HTTPS RFC 8693 SAML-to-ID-JAG and RFC 7523 ID-JAG-to-access-token
-  exchanges (including provider-backed
+  and guarded HTTPS RFC 8693 SAML-to-ID-JAG, SAML-to-refresh-token to rotated
+  ID-JAG (`COMPREHENSIVE_PLAN` §0.6:
+  `exchange_reserved_saml_grant_for_refresh_token_with_provider` and
+  `exchange_saml_refresh_token_for_id_jag_with_provider` with zeroizing custody,
+  rotation ceiling, reuse detection, and family revocation), and RFC 7523
+  ID-JAG-to-access-token exchanges (including provider-backed
   `EnterpriseExchangeDriver::authorize_http_saml_with_provider`). SAML SP
   `<samlp:AuthnRequest>` browser launch, sealed ACS callback custody, and live
   external IdP field qualification remain separate work.
