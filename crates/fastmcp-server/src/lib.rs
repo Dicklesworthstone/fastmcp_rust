@@ -5616,40 +5616,39 @@ fn subscription_sse_message(event: &SseEvent) -> Option<JsonRpcMessage> {
 /// Native writers consume their existing bounded mailbox on the request's
 /// asynchronous storage path. The synchronous public body adapter keeps its
 /// original contract. Superseded data is discarded before any bytes are sent.
-fn pop_async_guarded_sse_body_event<'a>(
-    response: &'a DualEraHttpSseResponse,
-    delivery: &'a FinalSubscriptionTerminalDelivery,
-) -> impl Future<Output = Result<Option<SseEvent>, DualEraHttpEndpointError>> + Send + 'a {
-    async move {
-        #[cfg(feature = "tasks")]
-        if delivery.asynchronous_task_reads {
-            loop {
-                let Some(event) = pop_sse_body_event(response)? else {
-                    return Ok(None);
-                };
-                if response.is_finished()
-                    && !response
-                        .cancellation()
-                        .request_cancellation()
-                        .is_peer_cancel_requested()
-                    && final_subscription_terminal_event(&event)
-                {
-                    delivery.mark_cancellation_enqueued();
-                    return Ok(Some(event));
-                }
-                let Some(message) = subscription_sse_message(&event) else {
-                    continue;
-                };
-                if delivery
-                    .allows_subscription_message_async(&message, true)
-                    .await
-                {
-                    return Ok(Some(event));
-                }
+#[cfg_attr(not(feature = "tasks"), allow(clippy::unused_async))]
+async fn pop_async_guarded_sse_body_event(
+    response: &DualEraHttpSseResponse,
+    delivery: &FinalSubscriptionTerminalDelivery,
+) -> Result<Option<SseEvent>, DualEraHttpEndpointError> {
+    #[cfg(feature = "tasks")]
+    if delivery.asynchronous_task_reads {
+        loop {
+            let Some(event) = pop_sse_body_event(response)? else {
+                return Ok(None);
+            };
+            if response.is_finished()
+                && !response
+                    .cancellation()
+                    .request_cancellation()
+                    .is_peer_cancel_requested()
+                && final_subscription_terminal_event(&event)
+            {
+                delivery.mark_cancellation_enqueued();
+                return Ok(Some(event));
+            }
+            let Some(message) = subscription_sse_message(&event) else {
+                continue;
+            };
+            if delivery
+                .allows_subscription_message_async(&message, true)
+                .await
+            {
+                return Ok(Some(event));
             }
         }
-        pop_guarded_sse_body_event(response, delivery)
     }
+    pop_guarded_sse_body_event(response, delivery)
 }
 
 /// Keep one storage validation pending until it settles, then poll the same
@@ -8985,8 +8984,8 @@ where
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     dispatch(blocking_cx)
                 }))
-                .map_or_else(
-                    |_| LegacyHttpBlockingDispatchOutcome::Panicked,
+                .map_or(
+                    LegacyHttpBlockingDispatchOutcome::Panicked,
                     LegacyHttpBlockingDispatchOutcome::Response,
                 );
                 let _ = dispatch_sender.send_blocking(outcome);
@@ -10735,6 +10734,9 @@ impl HttpNonquiescentShutdown {
 /// [`Self::Nonquiescent`] and transfers the still-live child handles directly
 /// to the caller, preserving structured ownership without a global registry.
 #[must_use = "a nonquiescent HTTP shutdown transfers child handles that must be settled"]
+// Public enum whose `Nonquiescent(HttpNonquiescentShutdown)` variant is
+// pattern-matched directly by downstream servers and CLI fixtures.
+#[allow(clippy::large_enum_variant)]
 pub enum HttpServerShutdown {
     /// The listener stopped and all connections, hosted Tasks and cleanup settled.
     Quiescent,
@@ -15070,6 +15072,7 @@ fn prepare_oidc_code_h1_dispatch(
     })
 }
 
+#[cfg_attr(not(feature = "builtin-auth-server"), allow(clippy::unused_async))]
 async fn complete_oauth_h1_dispatch(
     cx: &Cx,
     listener_shutdown: &HttpListenerShutdown,
@@ -33560,7 +33563,7 @@ mod lib_unit_tests {
                 let _restriction = host_denied
                     .then(|| Cx::push_restriction(CapSet::<true, true, true, false, true>::MASK));
                 let mut task = Context::from_waker(std::task::Waker::noop());
-                let mut request = Box::pin(session.handle_async(&caller, request));
+                let mut request = std::pin::pin!(session.handle_async(&caller, request));
                 let Poll::Ready(Ok(ServerHttpEndpointResponse::Immediate(response))) =
                     request.as_mut().poll(&mut task)
                 else {
@@ -33901,8 +33904,8 @@ mod lib_unit_tests {
             // The inline path refuses a pending callback without a timer
             // driver. Its destruction still belongs to the narrower caller,
             // even after polling has returned to the unrestricted host.
-            let mut request = Box::pin(
-                session.handle_async(&caller, http_extension_notification_request(41, 0, true)),
+            let mut request = std::pin::pin!(
+                session.handle_async(&caller, http_extension_notification_request(41, 0, true))
             );
             let mut task = Context::from_waker(std::task::Waker::noop());
             let Poll::Ready(Ok(ServerHttpEndpointResponse::Immediate(response))) =
@@ -37715,7 +37718,7 @@ mod lib_unit_tests {
                 )
                 .expect("test task service installs");
             let service_cx = Cx::current().unwrap();
-            let mut service = Box::pin(runner.run(&service_cx));
+            let mut service = std::pin::pin!(runner.run(&service_cx));
 
             assert!(matches!(
                 poll_final_task_service_once(service.as_mut()),
@@ -37773,7 +37776,7 @@ mod lib_unit_tests {
             .build()
             .expect("build current-thread runtime for final Tasks test service");
         let service_cx = service_runtime.block_on(async { Cx::current().unwrap() });
-        let mut service = Box::pin(runner.run(&service_cx));
+        let mut service = std::pin::pin!(runner.run(&service_cx));
 
         assert!(matches!(
             poll_final_task_service_once(service.as_mut()),
@@ -39222,7 +39225,7 @@ mod lib_unit_tests {
             });
             let waker = std::task::Waker::from(Arc::clone(&wake));
             let mut task = std::task::Context::from_waker(&waker);
-            let mut finish = Box::pin(gate.finish_notifications(retain_cancelled));
+            let mut finish = std::pin::pin!(gate.finish_notifications(retain_cancelled));
             assert!(finish.as_mut().poll(&mut task).is_pending());
             gate.publish(notification(3));
             assert_eq!(
@@ -61189,7 +61192,7 @@ mod lib_unit_tests {
                         std::task::Poll::Ready(Ok(()))
                     }
                 });
-                let mut write = Box::pin(guard_http_sse_keepalive(
+                let mut write = std::pin::pin!(guard_http_sse_keepalive(
                     &cx,
                     &shutdown,
                     &cancellation,
@@ -61252,7 +61255,7 @@ mod lib_unit_tests {
                 }
             }
             let polls = AtomicUsize::new(0);
-            let mut write = Box::pin(guard_http_sse_keepalive(
+            let mut write = std::pin::pin!(guard_http_sse_keepalive(
                 &cx, &shutdown, &cancellation, &fixture.delivery,
                 async { polls.fetch_add(1, Ordering::AcqRel); Ok(()) },
             ));
@@ -62140,7 +62143,7 @@ mod lib_unit_tests {
                 cx.cancel_with(CancelKind::User, Some("only this connection was cancelled"));
             }
             let polls = AtomicUsize::new(0);
-            let mut write = Box::pin(bounded_native_http_response_write(
+            let mut write = std::pin::pin!(bounded_native_http_response_write(
                 &cx,
                 &shutdown,
                 Some(&delivery),
