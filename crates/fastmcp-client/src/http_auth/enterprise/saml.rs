@@ -6553,7 +6553,12 @@ pub(in crate::http_auth) mod tests {
             else {
                 panic!("expected short refresh custody");
             };
-            assert_eq!(short_custody.expires_at(), now() + Duration::from_secs(60));
+            let short_refresh_exp = short_custody.expires_at();
+            assert!(
+                short_refresh_exp >= now() + Duration::from_secs(60)
+                    && short_refresh_exp < now() + Duration::from_secs(120),
+                "short refresh custody expiry must reflect 60s expires_in (+ small elapsed wall drift)"
+            );
             let EnterpriseResponseOutcome::Success {
                 value: short_refreshed,
                 ..
@@ -6576,9 +6581,10 @@ pub(in crate::http_auth) mod tests {
             else {
                 panic!("expected short-clamped ID-JAG");
             };
-            assert!(
-                short_refreshed.id_jag().effective_expires_at() <= now() + Duration::from_secs(60),
-                "Stage-1b ReservedSamlExchangedIdJag expiry must stay clamped to the 60s refresh bound"
+            assert_eq!(
+                short_refreshed.id_jag().effective_expires_at(),
+                short_refresh_exp,
+                "Stage-1b ReservedSamlExchangedIdJag expiry must stay clamped to the 60s refresh bound, not the 180s ID-JAG lifetime"
             );
 
             idp_provider.revoke();
