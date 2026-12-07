@@ -1021,6 +1021,37 @@ pub struct EnterpriseHttpSamlAuthorization<'a> {
     pub deadline: Time,
 }
 
+/// Independently admitted authorities for one protected SAML §0.6 refresh-to-HTTP flow.
+///
+/// Couples Stage 1b (`refresh_token -> ID-JAG`, with optional rotation) and Stage 2
+/// (`ID-JAG -> Resource-AS access token`) into a single policy-bound
+/// [`BoundBearerCredential`] under one single-flight permit, one finite caller
+/// deadline, and live revocation checks across both credential providers, the HTTP
+/// policy, and the SAML refresh-token family handle.
+pub struct EnterpriseHttpSamlRefreshAuthorization<'a> {
+    pub idp_credentials: &'a EnterpriseClientCredentialProvider,
+    pub resource_as_credentials: &'a EnterpriseClientCredentialProvider,
+    pub id_jag_keys: &'a IdJagVerificationKeys,
+    pub subject_mappings: &'a EnterpriseSamlSubjectMappingTable,
+    pub http_policy: &'a EnterpriseHttpPolicy,
+    pub idp_tenant: TenantExpectation<'a>,
+    pub resource_tenant: ResourceTenantExpectation<'a>,
+    pub requested_scopes_override: Option<&'a RequestedEnterpriseScopeSet>,
+    pub max_rotated_refresh_lifetime: Duration,
+    pub deadline: Time,
+}
+
+/// Terminal result of [`EnterpriseExchangeDriver::authorize_http_saml_refresh_with_provider`].
+///
+/// `rotated_refresh_token` is populated only when both Stage 1b and Stage 2 succeed
+/// (`EnterpriseResponseOutcome::Success`); any denial, step-up requirement, or
+/// error drops and zeroizes any intermediate rotated token fail-closed.
+pub struct EnterpriseHttpSamlRefreshAuthorizationOutcome {
+    pub stage: EnterpriseAuthorizationStage,
+    pub outcome: EnterpriseResponseOutcome<BoundBearerCredential>,
+    pub rotated_refresh_token: Option<ReservedSamlRefreshTokenCustody>,
+}
+
 /// A usable policy-owned credential or the exact terminal interaction result.
 ///
 /// Successful credentials require the enterprise extension declaration on each
@@ -2067,6 +2098,258 @@ impl EnterpriseExchangeDriver {
             .await
     }
 
+    /// Completes Stage 1b (`COMPREHENSIVE_PLAN` §0.6 `refresh_token -> ID-JAG`
+    /// with optional rotation), Stage 2 (`ID-JAG -> Resource-AS access token`),
+    /// and [`EnterpriseHttpPolicy`] binding under one original deadline and one
+    /// single-flight permit using protected [`EnterpriseClientCredentialProvider`]
+    /// custody.
+    ///
+    /// Policy, refresh-token revocation/expiry/scope bounds, durable reservation
+    /// quarantine, both role-bound credential providers, and ID-JAG key generation
+    /// are admitted BEFORE any credential read or HTTP dispatch. Revocation or
+    /// rotation of either credential provider, the HTTP policy, or the refresh-token
+    /// family fails closed with zero token release. On Stage 1b `invalid_grant`,
+    /// family revocation propagates to `SamlRefreshTokenRevocationHandle` while
+    /// preserving the typed `Denied` outcome. Any non-`Success` outcome drops and
+    /// zeroizes any rotated refresh token.
+    pub async fn authorize_http_saml_refresh_with_provider(
+        &self,
+        cx: &Cx,
+        reserved_refresh: ReservedSamlRefreshTokenCustody,
+        authorization: EnterpriseHttpSamlRefreshAuthorization<'_>,
+        received_at: SystemTime,
+    ) -> Result<EnterpriseHttpSamlRefreshAuthorizationOutcome, EnterpriseExchangeError> {
+        if authorization.max_rotated_refresh_lifetime < Duration::from_secs(1)
+            || authorization.max_rotated_refresh_lifetime
+                > super::saml::MAX_SAML_REFRESH_TOKEN_LIFETIME
+            || authorization.deadline == Time::MAX
+        {
+            return Err(EnterpriseExchangeError::InvalidConfiguration);
+        }
+        let admitted = crate::http_auth::caller::with_caller(cx, admit_exchange_caller)?;
+        let clock = ExchangeClock::new(received_at, admitted.now());
+        let profile = &self.inner.profile;
+        let snapshot = authorization.http_policy.identity_snapshot();
+        authorization
+            .http_policy
+            .admit(profile, authorization.subject_mappings.snapshot())
+            .map_err(EnterpriseExchangeError::AuthorizationPolicyRejected)?;
+        let revocation_handle = reserved_refresh.revocation_handle();
+        if revocation_handle.is_revoked() {
+            return Err(EnterpriseExchangeError::ReservationRejected);
+        }
+        reserved_refresh
+            .reservation
+            .admit_credential_snapshot(None)
+            .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
+        reserved_refresh
+            .reservation
+            .check()
+            .map_err(map_reservation_error)?;
+        if Instant::now() >= reserved_refresh.expires_at_monotonic {
+            return Err(EnterpriseExchangeError::TimedOut);
+        }
+        if reserved_refresh.custody.profile() != profile
+            || reserved_refresh.custody.response_policy() != self.inner.response_policy
+            || authorization.id_jag_keys.issuer() != profile.idp_issuer()
+            || authorization.id_jag_keys.generation() != profile.id_jag_key_generation()
+            || !matches_tenant(
+                reserved_refresh.custody.saml_identity().tenant(),
+                authorization.idp_tenant,
+            )
+        {
+            return Err(EnterpriseExchangeError::ResponseRejected(
+                EnterpriseResponseError::PolicyBindingMismatch,
+            ));
+        }
+        if let Some(override_scopes) = authorization.requested_scopes_override {
+            let allowed = reserved_refresh.custody.granted_scopes();
+            if (!allowed.is_empty() && override_scopes.as_slice().is_empty())
+                || !override_scopes
+                    .as_slice()
+                    .iter()
+                    .all(|scope| allowed.contains(scope))
+            {
+                return Err(EnterpriseExchangeError::InvalidPolicy);
+            }
+        }
+        let idp = authorization
+            .idp_credentials
+            .select(profile, snapshot, EnterpriseCredentialRole::Idp)
+            .map_err(EnterpriseExchangeError::CredentialRejected)?;
+        let resource_as = authorization
+            .resource_as_credentials
+            .select(
+                profile,
+                snapshot,
+                EnterpriseCredentialRole::ResourceAuthorizationServer,
+            )
+            .map_err(EnterpriseExchangeError::CredentialRejected)?;
+        let idp_provenance = idp.provenance();
+        let resource_as_provenance = resource_as.provenance();
+        let remaining = authorization
+            .deadline
+            .as_nanos()
+            .checked_sub(clock.runtime.as_nanos())
+            .filter(|remaining| *remaining != 0)
+            .ok_or(EnterpriseExchangeError::TimedOut)?;
+        let timeout = Duration::from_nanos(remaining);
+        let mut input_deadline = clock
+            .monotonic
+            .checked_add(timeout)
+            .ok_or(EnterpriseExchangeError::InvalidPolicy)?
+            .min(authorization.http_policy.metadata_valid_until())
+            .min(authorization.subject_mappings.review_deadline())
+            .min(clock.deadline(reserved_refresh.custody.expires_at())?)
+            .min(reserved_refresh.expires_at_monotonic)
+            .min(reserved_refresh.reservation.identity_deadline());
+        if let Some(md_exp) = reserved_refresh.custody.metadata_valid_until() {
+            input_deadline = input_deadline.min(clock.deadline(md_exp)?);
+        }
+        let deadline = ExchangeDeadline::new(&admitted, &clock, input_deadline, timeout)?
+            .cap_until(&admitted, idp.valid_until())?
+            .cap_until(&admitted, resource_as.valid_until())?;
+        let permit = Arc::new(ExchangePermit::acquire(Arc::clone(&self.inner.busy))?);
+        let check_authority = || {
+            deadline.check(&admitted)?;
+            authorization
+                .http_policy
+                .admit(profile, authorization.subject_mappings.snapshot())
+                .map_err(EnterpriseExchangeError::AuthorizationPolicyRejected)?;
+            idp.check()
+                .map_err(EnterpriseExchangeError::CredentialRejected)?;
+            resource_as
+                .check()
+                .map_err(EnterpriseExchangeError::CredentialRejected)
+        };
+        let check_stage2_authority = || {
+            if revocation_handle.is_revoked() {
+                return Err(EnterpriseExchangeError::ReservationRejected);
+            }
+            check_authority()
+        };
+        let revoked = async {
+            let mut policy = std::pin::pin!(authorization.http_policy.cancellation().cancelled());
+            let mut idp = std::pin::pin!(idp.revoked());
+            let mut resource_as = std::pin::pin!(resource_as.revoked());
+            poll_fn(|task| {
+                if policy.as_mut().poll(task).is_ready()
+                    || idp.as_mut().poll(task).is_ready()
+                    || resource_as.as_mut().poll(task).is_ready()
+                {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        };
+        Box::pin(deadline.run_with_credential(
+            &admitted,
+            async {
+                let (outcome, _) = self
+                    .exchange_saml_refresh_token_using(
+                        &admitted,
+                        reserved_refresh,
+                        ExchangeCredentials::ProtectedFlow {
+                            provider: authorization.idp_credentials,
+                            expected_snapshot: snapshot,
+                            original: &idp_provenance,
+                            permit: &permit,
+                            deadline,
+                            authority: &check_authority,
+                        },
+                        authorization.id_jag_keys,
+                        authorization.idp_tenant,
+                        authorization.resource_tenant,
+                        authorization.requested_scopes_override,
+                        authorization.max_rotated_refresh_lifetime,
+                        clock.wall_now()?,
+                    )
+                    .await?;
+                check_authority()?;
+                let refreshed = match outcome {
+                    EnterpriseResponseOutcome::Success { value, .. } => value,
+                    EnterpriseResponseOutcome::Denied { denial, cache } => {
+                        return Ok(EnterpriseHttpSamlRefreshAuthorizationOutcome {
+                            stage: EnterpriseAuthorizationStage::IdJag,
+                            outcome: EnterpriseResponseOutcome::Denied { denial, cache },
+                            rotated_refresh_token: None,
+                        });
+                    }
+                    EnterpriseResponseOutcome::StepUpRequired { requirement, cache } => {
+                        return Ok(EnterpriseHttpSamlRefreshAuthorizationOutcome {
+                            stage: EnterpriseAuthorizationStage::IdJag,
+                            outcome: EnterpriseResponseOutcome::StepUpRequired {
+                                requirement,
+                                cache,
+                            },
+                            rotated_refresh_token: None,
+                        });
+                    }
+                };
+                check_stage2_authority()?;
+                let (id_jag, rotated_refresh_token) = refreshed.into_parts();
+                let (outcome, _) = self
+                    .exchange_reserved_saml_id_jag_using(
+                        &admitted,
+                        id_jag,
+                        authorization.subject_mappings,
+                        snapshot,
+                        ExchangeCredentials::ProtectedFlow {
+                            provider: authorization.resource_as_credentials,
+                            expected_snapshot: snapshot,
+                            original: &resource_as_provenance,
+                            permit: &permit,
+                            deadline,
+                            authority: &check_stage2_authority,
+                        },
+                        clock.wall_now()?,
+                    )
+                    .await?;
+                check_stage2_authority()?;
+                let (access, cache) = match outcome {
+                    EnterpriseResponseOutcome::Success { value, cache } => (value, cache),
+                    EnterpriseResponseOutcome::Denied { denial, cache } => {
+                        drop(rotated_refresh_token);
+                        return Ok(EnterpriseHttpSamlRefreshAuthorizationOutcome {
+                            stage: EnterpriseAuthorizationStage::AccessToken,
+                            outcome: EnterpriseResponseOutcome::Denied { denial, cache },
+                            rotated_refresh_token: None,
+                        });
+                    }
+                    EnterpriseResponseOutcome::StepUpRequired { requirement, cache } => {
+                        drop(rotated_refresh_token);
+                        return Ok(EnterpriseHttpSamlRefreshAuthorizationOutcome {
+                            stage: EnterpriseAuthorizationStage::AccessToken,
+                            outcome: EnterpriseResponseOutcome::StepUpRequired {
+                                requirement,
+                                cache,
+                            },
+                            rotated_refresh_token: None,
+                        });
+                    }
+                };
+                let value = access
+                    .into_http_credential(
+                        authorization.http_policy,
+                        Instant::now(),
+                        clock.wall_now()?,
+                    )
+                    .map_err(EnterpriseExchangeError::AuthorizationPolicyRejected)?;
+                check_stage2_authority()?;
+                Ok(EnterpriseHttpSamlRefreshAuthorizationOutcome {
+                    stage: EnterpriseAuthorizationStage::AccessToken,
+                    outcome: EnterpriseResponseOutcome::Success { value, cache },
+                    rotated_refresh_token,
+                })
+            },
+            revoked,
+            &check_authority,
+        ))
+        .await
+    }
+
     /// Redeems one locally admitted OIDC authorization code at its exact IdP
     /// endpoint without exposing the code, verifier, nonce or temporary token.
     ///
@@ -3061,6 +3344,42 @@ impl EnterpriseExchangeDriver {
         ),
         EnterpriseExchangeError,
     > {
+        self.exchange_saml_refresh_token_using(
+            cx,
+            reserved_refresh,
+            ExchangeCredentials::Protected {
+                provider,
+                expected_snapshot,
+            },
+            id_jag_keys,
+            idp_tenant,
+            resource_tenant,
+            requested_scopes_override,
+            max_rotated_refresh_lifetime,
+            received_at,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_saml_refresh_token_using(
+        &self,
+        cx: &Cx,
+        reserved_refresh: ReservedSamlRefreshTokenCustody,
+        credentials: ExchangeCredentials<'_>,
+        id_jag_keys: &IdJagVerificationKeys,
+        idp_tenant: TenantExpectation<'_>,
+        resource_tenant: ResourceTenantExpectation<'_>,
+        requested_scopes_override: Option<&RequestedEnterpriseScopeSet>,
+        max_rotated_refresh_lifetime: Duration,
+        received_at: SystemTime,
+    ) -> Result<
+        (
+            EnterpriseResponseOutcome<ReservedSamlRefreshedIdJag>,
+            EnterpriseExchangeObservation,
+        ),
+        EnterpriseExchangeError,
+    > {
         if max_rotated_refresh_lifetime < Duration::from_secs(1)
             || max_rotated_refresh_lifetime > super::saml::MAX_SAML_REFRESH_TOKEN_LIFETIME
         {
@@ -3123,10 +3442,6 @@ impl EnterpriseExchangeDriver {
             input_deadline,
             self.inner.fetcher.policy().deadline(),
         )?;
-        let credentials = ExchangeCredentials::Protected {
-            provider,
-            expected_snapshot,
-        };
         let permit = credentials.acquire_permit(&self.inner.busy)?;
         let (credential, deadline) = credentials
             .acquire(
@@ -3902,10 +4217,14 @@ impl EnterpriseExchangeDriver {
         })?;
         credential.check()?;
         reservation.check().map_err(map_reservation_error)?;
-        subject_binding.check(clock.wall_now()?)?;
+        let post_check_now = clock.wall_now()?;
+        subject_binding.check(post_check_now)?;
         let outcome = match outcome {
             EnterpriseResponseOutcome::Success { mut value, cache } => {
                 value.expires_at = value.expires_at.min(subject_binding.expires_at);
+                if value.expires_at <= post_check_now {
+                    return Err(EnterpriseExchangeError::TimedOut);
+                }
                 let expires_at_monotonic = clock.deadline(value.expires_at)?.min(input_deadline);
                 if Instant::now() >= expires_at_monotonic {
                     return Err(EnterpriseExchangeError::TimedOut);

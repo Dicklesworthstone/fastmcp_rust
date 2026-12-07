@@ -5251,7 +5251,7 @@ pub(in crate::http_auth) mod tests {
             )
             .unwrap();
             let id_jag_keys = id_jag_keys_for_profile(&profile);
-            let metadata_deadline = Instant::now() + Duration::from_secs(60);
+            let metadata_deadline = Instant::now() + Duration::from_mins(1);
             let http_policy = EnterpriseHttpPolicy::new(
                 profile.clone(),
                 saml_mappings.snapshot().clone(),
@@ -5635,7 +5635,7 @@ pub(in crate::http_auth) mod tests {
             )
             .unwrap();
             let id_jag_keys = id_jag_keys_for_profile(&profile);
-            let metadata_deadline = Instant::now() + Duration::from_secs(60);
+            let metadata_deadline = Instant::now() + Duration::from_mins(1);
             let http_policy = EnterpriseHttpPolicy::new(
                 profile.clone(),
                 saml_mappings.snapshot().clone(),
@@ -6663,7 +6663,7 @@ pub(in crate::http_auth) mod tests {
             )
             .unwrap();
             let id_jag_keys = id_jag_keys_for_profile(&profile);
-            let metadata_deadline = Instant::now() + Duration::from_secs(60);
+            let metadata_deadline = Instant::now() + Duration::from_mins(1);
             let http_policy = EnterpriseHttpPolicy::new(
                 profile.clone(),
                 saml_mappings.snapshot().clone(),
@@ -6900,6 +6900,608 @@ pub(in crate::http_auth) mod tests {
             assert!(
                 listener.poll_accept(&mut noop_cx).is_pending(),
                 "revoked call must not initiate any TCP/TLS accept"
+            );
+
+            idp_provider.revoke();
+            ras_provider.revoke();
+        });
+    }
+
+    #[test]
+    fn authorize_http_saml_refresh_with_provider_rotates_credentials_and_enforces_negatives() {
+        use super::super::credentials::EnterpriseCredentialRole;
+        use super::super::credentials::tests::CredentialStoreFixture;
+        use super::super::http::EnterpriseHttpPolicy;
+        use super::super::identity::EnterpriseSamlSubjectMappingTable;
+        use super::super::policy::EnterpriseClientAuthentication;
+        use super::super::response::{
+            EnterpriseAuthorizationStage, EnterpriseHttpSamlRefreshAuthorization,
+            EnterpriseOAuthErrorCode,
+        };
+        use super::super::response::tests::{
+            ScriptedExchangePoster, driver_with_poster, ok_exchange_response,
+            profile_for_http_resource, protected_exchange_provider, run_exchange_async,
+        };
+        use std::sync::Arc;
+
+        run_exchange_async(async {
+            let cx = asupersync::Cx::current().unwrap();
+            let resource = CanonicalHttpUrl::parse("https://mcp.example/saml-s06-composed").unwrap();
+            let profile = profile_for_http_resource(
+                &["read"],
+                EnterpriseClientAuthentication::ClientSecretBasic,
+                EnterpriseClientAuthentication::ClientSecretPost,
+                resource.as_str(),
+                33,
+            );
+            let policy = saml_policy(&saml_metadata_xml());
+            let saml_mappings = EnterpriseSamlSubjectMappingTable::from_trusted_configuration(
+                &profile,
+                &policy,
+                saml_subject_configuration(&profile),
+                vec![saml_subject_row()],
+                now(),
+            )
+            .unwrap();
+            let id_jag_keys = id_jag_keys_for_profile(&profile);
+            let metadata_deadline = Instant::now() + Duration::from_mins(1);
+            let http_policy = EnterpriseHttpPolicy::new(
+                profile.clone(),
+                saml_mappings.snapshot().clone(),
+                metadata_deadline,
+                metadata_deadline,
+            )
+            .unwrap();
+            let cred_fixture = CredentialStoreFixture::new(&cx).await;
+            let (idp_provider, _) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &profile,
+                saml_mappings.snapshot(),
+                EnterpriseCredentialRole::Idp,
+                "saml-s06-composed-idp-secret",
+            )
+            .await;
+            let (ras_provider, _) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &profile,
+                saml_mappings.snapshot(),
+                EnterpriseCredentialRole::ResourceAuthorizationServer,
+                "saml-s06-composed-ras-secret",
+            )
+            .await;
+            let replay_fixture = super::super::replay::tests::ExchangeReplayFixture::new(&cx);
+
+            let refresh_body_gen1 = serde_json::to_vec(&json!({
+                "access_token": "saml-composed-refresh-gen1",
+                "issued_token_type": REFRESH_TOKEN_TYPE,
+                "token_type": "N_A",
+                "expires_in": 600,
+                "scope": "read"
+            }))
+            .unwrap();
+            let mut jag_rot1: serde_json::Value =
+                serde_json::from_slice(&saml_id_jag_body_for_resource(resource.as_str())).unwrap();
+            jag_rot1["refresh_token"] = json!("saml-composed-refresh-gen2");
+            let jag_rot1_bytes = serde_json::to_vec(&jag_rot1).unwrap();
+            let mut jag_rot2 = jag_rot1.clone();
+            jag_rot2["refresh_token"] = json!("saml-composed-refresh-gen3");
+            let jag_rot2_bytes = serde_json::to_vec(&jag_rot2).unwrap();
+            let mut access_body_1 = saml_access_body();
+            access_body_1["resource"] = json!(resource.as_str());
+            access_body_1["access_token"] = json!("saml-composed-bearer-1");
+            let access_bytes_1 = serde_json::to_vec(&access_body_1).unwrap();
+            let mut access_body_2 = access_body_1.clone();
+            access_body_2["access_token"] = json!("saml-composed-bearer-2");
+            let access_bytes_2 = serde_json::to_vec(&access_body_2).unwrap();
+
+            // 1. Positive: Stage 1a followed by two consecutive composed refresh-to-HTTP
+            //    rotations (gen1 -> bearer1 + gen2, gen2 -> bearer2 + gen3).
+            let poster = ScriptedExchangePoster::new(vec![
+                Ok(ok_exchange_response("idp.example", "test-root-rev-1", refresh_body_gen1.clone())),
+                Ok(ok_exchange_response("idp.example", "test-root-rev-1", jag_rot1_bytes.clone())),
+                Ok(ok_exchange_response("as.example", "test-root-rev-1", access_bytes_1)),
+                Ok(ok_exchange_response("idp.example", "test-root-rev-1", jag_rot2_bytes)),
+                Ok(ok_exchange_response("as.example", "test-root-rev-1", access_bytes_2)),
+            ]);
+            let (driver, _) = driver_with_poster(profile.clone(), Arc::clone(&poster));
+            let reserved_1 = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_composed_pos_1",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: refresh_gen1,
+                ..
+            } = driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    reserved_1,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_hours(1),
+                    2,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected initial refresh custody");
+            };
+            let family_handle = refresh_gen1.revocation_handle();
+            let outcome_1 = driver
+                .authorize_http_saml_refresh_with_provider(
+                    &cx,
+                    refresh_gen1,
+                    EnterpriseHttpSamlRefreshAuthorization {
+                        idp_credentials: &idp_provider,
+                        resource_as_credentials: &ras_provider,
+                        id_jag_keys: &id_jag_keys,
+                        subject_mappings: &saml_mappings,
+                        http_policy: &http_policy,
+                        idp_tenant: TenantExpectation::SingleTenant,
+                        resource_tenant: ResourceTenantExpectation::SingleTenant,
+                        requested_scopes_override: None,
+                        max_rotated_refresh_lifetime: Duration::from_hours(1),
+                        deadline: cx.now().saturating_add_nanos(30_000_000_000),
+                    },
+                    now() + Duration::from_secs(1),
+                )
+                .await
+                .expect("first composed refresh-to-HTTP cycle must succeed");
+            assert_eq!(outcome_1.stage, EnterpriseAuthorizationStage::AccessToken);
+            let EnterpriseResponseOutcome::Success {
+                value: bearer_1, ..
+            } = outcome_1.outcome
+            else {
+                panic!("expected first BoundBearerCredential");
+            };
+            assert_eq!(bearer_1.resource().as_str(), resource.as_str());
+            let refresh_gen2 = outcome_1
+                .rotated_refresh_token
+                .expect("expected rotated gen-2 custody on success");
+            assert_eq!(refresh_gen2.generation(), 2);
+            assert_eq!(refresh_gen2.remaining_rotations(), 1);
+
+            let outcome_2 = driver
+                .authorize_http_saml_refresh_with_provider(
+                    &cx,
+                    refresh_gen2,
+                    EnterpriseHttpSamlRefreshAuthorization {
+                        idp_credentials: &idp_provider,
+                        resource_as_credentials: &ras_provider,
+                        id_jag_keys: &id_jag_keys,
+                        subject_mappings: &saml_mappings,
+                        http_policy: &http_policy,
+                        idp_tenant: TenantExpectation::SingleTenant,
+                        resource_tenant: ResourceTenantExpectation::SingleTenant,
+                        requested_scopes_override: None,
+                        max_rotated_refresh_lifetime: Duration::from_hours(1),
+                        deadline: cx.now().saturating_add_nanos(30_000_000_000),
+                    },
+                    now() + Duration::from_secs(2),
+                )
+                .await
+                .expect("second composed refresh-to-HTTP cycle must succeed");
+            assert_eq!(outcome_2.stage, EnterpriseAuthorizationStage::AccessToken);
+            let EnterpriseResponseOutcome::Success {
+                value: bearer_2, ..
+            } = outcome_2.outcome
+            else {
+                panic!("expected second BoundBearerCredential");
+            };
+            assert_eq!(bearer_2.resource().as_str(), resource.as_str());
+            let refresh_gen3 = outcome_2
+                .rotated_refresh_token
+                .expect("expected rotated gen-3 custody on success");
+            assert_eq!(refresh_gen3.generation(), 3);
+            assert_eq!(refresh_gen3.remaining_rotations(), 0);
+            assert_eq!(poster.take_recorded().len(), 5);
+
+            // 2. Planted negative (RH-5): External family revocation refuses before
+            //    acquiring credentials or dispatching any HTTP request.
+            family_handle.revoke();
+            let rev_poster = ScriptedExchangePoster::new(vec![]);
+            let (rev_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&rev_poster));
+            let rev_err = rev_driver
+                .authorize_http_saml_refresh_with_provider(
+                    &cx,
+                    refresh_gen3,
+                    EnterpriseHttpSamlRefreshAuthorization {
+                        idp_credentials: &idp_provider,
+                        resource_as_credentials: &ras_provider,
+                        id_jag_keys: &id_jag_keys,
+                        subject_mappings: &saml_mappings,
+                        http_policy: &http_policy,
+                        idp_tenant: TenantExpectation::SingleTenant,
+                        resource_tenant: ResourceTenantExpectation::SingleTenant,
+                        requested_scopes_override: None,
+                        max_rotated_refresh_lifetime: Duration::from_hours(1),
+                        deadline: cx.now().saturating_add_nanos(30_000_000_000),
+                    },
+                    now() + Duration::from_secs(3),
+                )
+                .await
+                .err()
+                .expect("revoked refresh family must fail closed");
+            assert_eq!(rev_err, EnterpriseExchangeError::ReservationRejected);
+            assert!(rev_poster.take_recorded().is_empty());
+
+            // 3. Planted negative (RH-5): Stage 2 Resource-AS denial (`access_denied`)
+            //    drops any Stage-1b rotated refresh token fail-closed (`rotated_refresh_token.is_none()`),
+            //    and Stage 1b `insufficient_user_authentication` returns typed IdJag StepUpRequired.
+            let mut stage2_denied_resp = ok_exchange_response(
+                "as.example",
+                "test-root-rev-1",
+                serde_json::to_vec(&json!({
+                    "error": "access_denied"
+                }))
+                .unwrap(),
+            );
+            stage2_denied_resp.status = 400;
+            let mut stage1b_stepup_resp = ok_exchange_response(
+                "idp.example",
+                "test-root-rev-1",
+                serde_json::to_vec(&json!({
+                    "error": "insufficient_user_authentication",
+                    "max_age": 30
+                }))
+                .unwrap(),
+            );
+            stage1b_stepup_resp.status = 400;
+            let stepup_poster = ScriptedExchangePoster::new(vec![
+                Ok(ok_exchange_response("idp.example", "test-root-rev-1", refresh_body_gen1.clone())),
+                Ok(ok_exchange_response("idp.example", "test-root-rev-1", jag_rot1_bytes)),
+                Ok(stage2_denied_resp),
+                Ok(ok_exchange_response("idp.example", "test-root-rev-1", refresh_body_gen1.clone())),
+                Ok(stage1b_stepup_resp),
+            ]);
+            let (stepup_driver, _) =
+                driver_with_poster(profile.clone(), Arc::clone(&stepup_poster));
+            let res_stage2_deny = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_composed_s2_deny",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: s2_deny_custody,
+                ..
+            } = stepup_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    res_stage2_deny,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_hours(1),
+                    2,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected refresh custody for Stage 2 denial test");
+            };
+            let s2_deny_outcome = stepup_driver
+                .authorize_http_saml_refresh_with_provider(
+                    &cx,
+                    s2_deny_custody,
+                    EnterpriseHttpSamlRefreshAuthorization {
+                        idp_credentials: &idp_provider,
+                        resource_as_credentials: &ras_provider,
+                        id_jag_keys: &id_jag_keys,
+                        subject_mappings: &saml_mappings,
+                        http_policy: &http_policy,
+                        idp_tenant: TenantExpectation::SingleTenant,
+                        resource_tenant: ResourceTenantExpectation::SingleTenant,
+                        requested_scopes_override: None,
+                        max_rotated_refresh_lifetime: Duration::from_hours(1),
+                        deadline: cx.now().saturating_add_nanos(30_000_000_000),
+                    },
+                    now() + Duration::from_secs(1),
+                )
+                .await
+                .expect("Stage 2 access_denied must return typed Denied outcome");
+            assert_eq!(s2_deny_outcome.stage, EnterpriseAuthorizationStage::AccessToken);
+            let EnterpriseResponseOutcome::Denied { denial: s2_denial, .. } = s2_deny_outcome.outcome else {
+                panic!("expected AccessToken Denied outcome");
+            };
+            assert_eq!(s2_denial.code(), EnterpriseOAuthErrorCode::AccessDenied);
+            assert!(
+                s2_deny_outcome.rotated_refresh_token.is_none(),
+                "Stage 2 denial must drop and never release the rotated refresh token"
+            );
+
+            let res_stepup = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_composed_stepup",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: stepup_custody,
+                ..
+            } = stepup_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    res_stepup,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_hours(1),
+                    2,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected refresh custody for Stage 1b step-up test");
+            };
+            let stepup_outcome = stepup_driver
+                .authorize_http_saml_refresh_with_provider(
+                    &cx,
+                    stepup_custody,
+                    EnterpriseHttpSamlRefreshAuthorization {
+                        idp_credentials: &idp_provider,
+                        resource_as_credentials: &ras_provider,
+                        id_jag_keys: &id_jag_keys,
+                        subject_mappings: &saml_mappings,
+                        http_policy: &http_policy,
+                        idp_tenant: TenantExpectation::SingleTenant,
+                        resource_tenant: ResourceTenantExpectation::SingleTenant,
+                        requested_scopes_override: None,
+                        max_rotated_refresh_lifetime: Duration::from_hours(1),
+                        deadline: cx.now().saturating_add_nanos(30_000_000_000),
+                    },
+                    now() + Duration::from_secs(1),
+                )
+                .await
+                .expect("Stage 1b step-up must return typed StepUpRequired outcome");
+            assert_eq!(stepup_outcome.stage, EnterpriseAuthorizationStage::IdJag);
+            assert!(matches!(
+                stepup_outcome.outcome,
+                EnterpriseResponseOutcome::StepUpRequired { .. }
+            ));
+            assert!(stepup_outcome.rotated_refresh_token.is_none());
+
+            // 4. Planted negative (RH-5): Stage 1b `invalid_grant` returns typed IdJag
+            //    Denied outcome with zero rotated token AND revokes the family handle.
+            let mut ig_resp = ok_exchange_response(
+                "idp.example",
+                "test-root-rev-1",
+                serde_json::to_vec(&json!({"error": "invalid_grant"})).unwrap(),
+            );
+            ig_resp.status = 400;
+            let ig_poster = ScriptedExchangePoster::new(vec![
+                Ok(ok_exchange_response("idp.example", "test-root-rev-1", refresh_body_gen1.clone())),
+                Ok(ig_resp),
+            ]);
+            let (ig_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&ig_poster));
+            let res_ig = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_composed_ig",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: ig_custody, ..
+            } = ig_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    res_ig,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_hours(1),
+                    2,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected refresh custody for invalid_grant composed test");
+            };
+            let ig_family = ig_custody.revocation_handle();
+            let ig_outcome = ig_driver
+                .authorize_http_saml_refresh_with_provider(
+                    &cx,
+                    ig_custody,
+                    EnterpriseHttpSamlRefreshAuthorization {
+                        idp_credentials: &idp_provider,
+                        resource_as_credentials: &ras_provider,
+                        id_jag_keys: &id_jag_keys,
+                        subject_mappings: &saml_mappings,
+                        http_policy: &http_policy,
+                        idp_tenant: TenantExpectation::SingleTenant,
+                        resource_tenant: ResourceTenantExpectation::SingleTenant,
+                        requested_scopes_override: None,
+                        max_rotated_refresh_lifetime: Duration::from_hours(1),
+                        deadline: cx.now().saturating_add_nanos(30_000_000_000),
+                    },
+                    now() + Duration::from_secs(1),
+                )
+                .await
+                .expect("Stage 1b invalid_grant must return typed Denied outcome");
+            assert_eq!(ig_outcome.stage, EnterpriseAuthorizationStage::IdJag);
+            let EnterpriseResponseOutcome::Denied { denial, .. } = ig_outcome.outcome else {
+                panic!("expected Denied outcome for Stage 1b invalid_grant");
+            };
+            assert_eq!(denial.code(), EnterpriseOAuthErrorCode::InvalidGrant);
+            assert!(ig_outcome.rotated_refresh_token.is_none());
+            assert!(
+                ig_family.is_revoked(),
+                "composed Stage 1b invalid_grant must irreversibly revoke family handle"
+            );
+
+            // 5. Planted negative (RH-5): Revoked Resource-AS provider fails pre-admission
+            //    BEFORE dispatching Stage 1b POST (zero IdP traffic wasted).
+            let (revoked_ras, _) = protected_exchange_provider(
+                &cx,
+                &cred_fixture,
+                &profile,
+                saml_mappings.snapshot(),
+                EnterpriseCredentialRole::ResourceAuthorizationServer,
+                "saml-s06-revoked-ras-secret",
+            )
+            .await;
+            revoked_ras.revoke();
+            let pre_poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+                "idp.example",
+                "test-root-rev-1",
+                refresh_body_gen1.clone(),
+            ))]);
+            let (pre_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&pre_poster));
+            let res_pre = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_composed_rev_ras",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: pre_custody, ..
+            } = pre_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    res_pre,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_hours(1),
+                    2,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected refresh custody for revoked-RAS test");
+            };
+            let pre_err = pre_driver
+                .authorize_http_saml_refresh_with_provider(
+                    &cx,
+                    pre_custody,
+                    EnterpriseHttpSamlRefreshAuthorization {
+                        idp_credentials: &idp_provider,
+                        resource_as_credentials: &revoked_ras,
+                        id_jag_keys: &id_jag_keys,
+                        subject_mappings: &saml_mappings,
+                        http_policy: &http_policy,
+                        idp_tenant: TenantExpectation::SingleTenant,
+                        resource_tenant: ResourceTenantExpectation::SingleTenant,
+                        requested_scopes_override: None,
+                        max_rotated_refresh_lifetime: Duration::from_hours(1),
+                        deadline: cx.now().saturating_add_nanos(30_000_000_000),
+                    },
+                    now() + Duration::from_secs(1),
+                )
+                .await
+                .err()
+                .expect("revoked Resource-AS provider must fail pre-admission");
+            assert!(matches!(
+                pre_err,
+                EnterpriseExchangeError::CredentialRejected(_)
+            ));
+            assert_eq!(
+                pre_poster.take_recorded().len(),
+                1,
+                "revoked Resource-AS provider must abort before dispatching Stage 1b POST"
+            );
+
+            // 6. Planted negative (RH-5): Revoked EnterpriseHttpPolicy fails pre-admission
+            //    with zero Stage 1b network traffic.
+            let pol_poster = ScriptedExchangePoster::new(vec![Ok(ok_exchange_response(
+                "idp.example",
+                "test-root-rev-1",
+                refresh_body_gen1,
+            ))]);
+            let (pol_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&pol_poster));
+            let res_pol = reserve_test_saml(
+                &cx,
+                &replay_fixture,
+                &profile,
+                &policy,
+                "_saml_s06_composed_rev_pol",
+            )
+            .await
+            .unwrap();
+            let EnterpriseResponseOutcome::Success {
+                value: pol_custody, ..
+            } = pol_driver
+                .exchange_reserved_saml_grant_for_refresh_token_with_provider(
+                    &cx,
+                    res_pol,
+                    &idp_provider,
+                    saml_mappings.snapshot(),
+                    TenantExpectation::SingleTenant,
+                    None,
+                    Duration::from_hours(1),
+                    2,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            else {
+                panic!("expected refresh custody for revoked-policy test");
+            };
+            http_policy.revoke();
+            let pol_err = pol_driver
+                .authorize_http_saml_refresh_with_provider(
+                    &cx,
+                    pol_custody,
+                    EnterpriseHttpSamlRefreshAuthorization {
+                        idp_credentials: &idp_provider,
+                        resource_as_credentials: &ras_provider,
+                        id_jag_keys: &id_jag_keys,
+                        subject_mappings: &saml_mappings,
+                        http_policy: &http_policy,
+                        idp_tenant: TenantExpectation::SingleTenant,
+                        resource_tenant: ResourceTenantExpectation::SingleTenant,
+                        requested_scopes_override: None,
+                        max_rotated_refresh_lifetime: Duration::from_hours(1),
+                        deadline: cx.now().saturating_add_nanos(30_000_000_000),
+                    },
+                    now() + Duration::from_secs(1),
+                )
+                .await
+                .err()
+                .expect("revoked EnterpriseHttpPolicy must fail pre-admission");
+            assert!(matches!(
+                pol_err,
+                EnterpriseExchangeError::AuthorizationPolicyRejected(_)
+            ));
+            assert_eq!(
+                pol_poster.take_recorded().len(),
+                1,
+                "revoked HTTP policy must abort before dispatching Stage 1b POST"
             );
 
             idp_provider.revoke();

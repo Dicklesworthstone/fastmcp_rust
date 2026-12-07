@@ -976,8 +976,11 @@ pub async fn probe_durable_saml_exchange_and_http_policy_facade_closure(
 
 /// External facade-only closure for durable SAML `_with_provider` parity,
 /// composed `authorize_http_saml_with_provider`, and the §0.6 SAML
-/// refresh-token -> ID-JAG hop (`bd-043ft`): proves
+/// refresh-token -> ID-JAG -> HTTP hop (`bd-043ft`): proves
 /// `EnterpriseHttpSamlAuthorization`, `authorize_http_saml_with_provider`,
+/// `EnterpriseHttpSamlRefreshAuthorization`,
+/// `EnterpriseHttpSamlRefreshAuthorizationOutcome`,
+/// `authorize_http_saml_refresh_with_provider`,
 /// `exchange_reserved_saml_grant_for_id_jag_with_provider`,
 /// `exchange_reserved_saml_grant_for_refresh_token_with_provider`,
 /// `exchange_saml_refresh_token_for_id_jag_with_provider`,
@@ -993,6 +996,7 @@ pub async fn probe_durable_saml_with_provider_facade_closure(
     grant: fastmcp_rust::http_auth::enterprise::saml::VerifiedSamlAssertionGrant,
     flow: fastmcp_rust::http_auth::enterprise::replay::IdentityAssertionFlowEvidence,
     authorization: fastmcp_rust::http_auth::enterprise::response::EnterpriseHttpSamlAuthorization<'_>,
+    refresh_authorization: fastmcp_rust::http_auth::enterprise::response::EnterpriseHttpSamlRefreshAuthorization<'_>,
     reserved: fastmcp_rust::http_auth::enterprise::replay::ReservedSamlAssertionGrant,
     reserved_for_refresh: fastmcp_rust::http_auth::enterprise::replay::ReservedSamlAssertionGrant,
     idp_provider: &fastmcp_rust::http_auth::enterprise::credentials::EnterpriseClientCredentialProvider,
@@ -1008,7 +1012,8 @@ pub async fn probe_durable_saml_with_provider_facade_closure(
     fastmcp_rust::http_auth::enterprise::response::EnterpriseExchangeError,
 > {
     use fastmcp_rust::http_auth::enterprise::response::{
-        EnterpriseResponseOutcome, ReservedSamlRefreshTokenCustody, ReservedSamlRefreshedIdJag,
+        EnterpriseHttpSamlRefreshAuthorizationOutcome, EnterpriseResponseOutcome,
+        ReservedSamlRefreshTokenCustody, ReservedSamlRefreshedIdJag,
     };
     use fastmcp_rust::http_auth::enterprise::saml::SamlRefreshTokenRevocationHandle;
     use fastmcp_rust::http_auth::enterprise::verification::{
@@ -1026,7 +1031,7 @@ pub async fn probe_durable_saml_with_provider_facade_closure(
             mappings.snapshot(),
             TenantExpectation::SingleTenant,
             None,
-            std::time::Duration::from_secs(3600),
+            std::time::Duration::from_hours(1),
             4,
             wall_now,
         )
@@ -1048,7 +1053,7 @@ pub async fn probe_durable_saml_with_provider_facade_closure(
                 TenantExpectation::SingleTenant,
                 ResourceTenantExpectation::SingleTenant,
                 None,
-                std::time::Duration::from_secs(3600),
+                std::time::Duration::from_hours(1),
                 wall_now,
             )
             .await?;
@@ -1057,7 +1062,18 @@ pub async fn probe_durable_saml_with_provider_facade_closure(
         } = refreshed_stage
         {
             let _: &ReservedSamlRefreshedIdJag = &refreshed;
-            let (_refreshed_jag, _rotated) = refreshed.into_parts();
+            let (_refreshed_jag, rotated) = refreshed.into_parts();
+            if let Some(rotated_refresh) = rotated {
+                let composed_refresh: EnterpriseHttpSamlRefreshAuthorizationOutcome = driver
+                    .authorize_http_saml_refresh_with_provider(
+                        cx,
+                        rotated_refresh,
+                        refresh_authorization,
+                        wall_now,
+                    )
+                    .await?;
+                let _ = (composed_refresh.stage, composed_refresh.rotated_refresh_token);
+            }
         }
     }
     let (stage1, _) = driver
