@@ -5812,7 +5812,7 @@ impl crate::HttpClient {
             driver.before_request()?;
             crate::check_mrtr_operation(cx, Some(cancellation), deadline)?;
             let request_id = self.next_request_id()?;
-            let (outcome, prepared_parameters) = await_tasks_mrtr_until(
+            let (outcome, prepared_parameters) = Box::pin(await_tasks_mrtr_until(
                 cx,
                 cancellation,
                 deadline,
@@ -5825,7 +5825,7 @@ impl crate::HttpClient {
                     sse_limits,
                     maximum_response_bytes,
                 ),
-            )
+            ))
             .await
             .map_err(|error| HttpClientError::Connection(ClientHttpConnectionError::Mrtr(error)))?;
             // The typed receive owner already admitted this durable result.
@@ -12417,9 +12417,7 @@ fn route_legacy_persistent_progress(
         };
         // An owned token cannot become an ordinary notification just because
         // its remaining fields are malformed, repeated or decreasing.
-        let Some(progress) = admitted else {
-            return None;
-        };
+        let progress = admitted?;
         if !state.pending[&key]
             .deadline
             .lock()
@@ -16114,7 +16112,7 @@ mod tests {
             assert!(wakes.0.load(Ordering::SeqCst) > 0);
             let resumed = if drop_wait {
                 drop(wait);
-                let mut resumed = Box::pin(next_payload(&mut body, &mut parse));
+                let mut resumed = std::pin::pin!(next_payload(&mut body, &mut parse));
                 resumed.as_mut().poll(&mut task_cx)
             } else {
                 wait.as_mut().poll(&mut task_cx)
@@ -16140,7 +16138,7 @@ mod tests {
             let mut parser = modern_parser();
             let wakes = Arc::new(CountingWake::default());
             let waker = Waker::from(Arc::clone(&wakes));
-            let mut wait = Box::pin(next_payload(&mut body, |bytes| {
+            let mut wait = std::pin::pin!(next_payload(&mut body, |bytes| {
                 modern_payload(&mut parser, bytes)
             }));
             let Poll::Ready(Ok(Some(payload))) =
@@ -16221,7 +16219,7 @@ mod tests {
             let wakes = Arc::new(CountingWake::default());
             let waker = Waker::from(Arc::clone(&wakes));
             let mut task_cx = Context::from_waker(&waker);
-            let mut wait = Box::pin(next_payload(&mut body, |bytes| {
+            let mut wait = std::pin::pin!(next_payload(&mut body, |bytes| {
                 modern_payload(&mut parser, bytes)
             }));
             assert!(wait.as_mut().poll(&mut task_cx).is_pending());
@@ -16251,7 +16249,7 @@ mod tests {
                 }));
                 let (mut body, reads) = native_body(steps);
                 let mut parser = modern_parser();
-                let mut wait = Box::pin(next_payload(&mut body, |bytes| {
+                let mut wait = std::pin::pin!(next_payload(&mut body, |bytes| {
                     modern_payload(&mut parser, bytes)
                 }));
                 let mut task_cx = Context::from_waker(Waker::noop());

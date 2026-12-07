@@ -330,7 +330,7 @@ impl ManagedTaskWatch {
             deadline,
             expiry,
             async {
-                Ok(async {
+                Ok(Box::pin(async {
                     let (task_id, cause) = match self.state.initial.pop_front() {
                         Some(id) => (id, ManagedTaskSnapshotCause::Initial),
                         None => loop {
@@ -401,7 +401,7 @@ impl ManagedTaskWatch {
                         task: Box::new(result.task),
                         cause,
                     })
-                }
+                })
                 .await)
             },
         ))

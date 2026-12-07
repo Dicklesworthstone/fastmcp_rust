@@ -367,7 +367,7 @@ impl ManagedTaskCancelHandle {
             deadline,
             expiry,
             async {
-                Ok(async {
+                Ok(Box::pin(async {
                     let mut call = match scope.pinned_credential.as_deref() {
                         Some(credential) => {
                             let prepared = prepare(
@@ -412,7 +412,7 @@ impl ManagedTaskCancelHandle {
                     // Only this production boundary can wake high-level observation.
                     scope.control.acknowledge();
                     Ok::<(), ManagedTasksError>(())
-                }
+                })
                 .await)
             },
         ));
@@ -752,7 +752,7 @@ mod tests {
         let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&wakes));
         let mut cx = Context::from_waker(&waker);
-        let mut read = Box::pin(until_signal(
+        let mut read = std::pin::pin!(until_signal(
             &control.acknowledged,
             std::future::pending::<()>(),
         ));
@@ -801,7 +801,7 @@ mod tests {
         drop(guarded);
         assert!(dropped.get());
         let fresh = McpRequestCancellation::new();
-        let mut baseline = Box::pin(until_signal(&fresh, std::future::ready(7)));
+        let mut baseline = std::pin::pin!(until_signal(&fresh, std::future::ready(7)));
         assert!(matches!(
             baseline.as_mut().poll(&mut cx),
             Poll::Ready(Ok(7))

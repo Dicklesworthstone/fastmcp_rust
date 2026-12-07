@@ -1821,13 +1821,14 @@ mod tests {
             "https://app.example/oauth/return#fragment".to_owned(),
             format!("https://app.example/{}", "a".repeat(MAX_CODE_BYTES)),
         ] {
-            let mut flow =
-                Box::pin(
-                    client.authorize_with_redirect_driver(&cx, url(&redirect), |_| {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        std::future::ready(Err(OAuthError::AuthorizationDenied))
-                    }),
-                );
+            let mut flow = std::pin::pin!(client.authorize_with_redirect_driver(
+                &cx,
+                url(&redirect),
+                |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Err(OAuthError::AuthorizationDenied))
+                },
+            ));
             assert!(matches!(
                 flow.as_mut().poll(&mut task),
                 Poll::Ready(Err(OAuthError::InvalidConfiguration))
@@ -1860,7 +1861,7 @@ mod tests {
                     cx.clone()
                 }));
                 let before = Cx::current().unwrap().capabilities();
-                let mut flow = Box::pin(client.authorize_with_redirect_driver(
+                let mut flow = std::pin::pin!(client.authorize_with_redirect_driver(
                     caller,
                     url("https://app.example/oauth/return"),
                     |_| {
@@ -1889,7 +1890,7 @@ mod tests {
                 OAuthError::Cancelled,
             ),
         ] {
-            let mut flow = Box::pin(client.authorize_with_redirect_driver(
+            let mut flow = std::pin::pin!(client.authorize_with_redirect_driver(
                 &caller,
                 url("https://app.example/oauth/return"),
                 |_| {
@@ -1909,7 +1910,7 @@ mod tests {
         {
             let _ambient = Cx::set_current(Some(foreign));
             let _mask = Cx::push_restriction(CapSet::<false, true, true, true, true>::MASK);
-            let mut flow = Box::pin(client.authorize_with_redirect_driver(
+            let mut flow = std::pin::pin!(client.authorize_with_redirect_driver(
                 &cx,
                 url("https://app.example/oauth/return"),
                 |_| async {

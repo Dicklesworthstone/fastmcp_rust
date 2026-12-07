@@ -280,7 +280,7 @@ impl ManagedTaskSubmission {
         let mut interaction = self.interaction.take().ok_or_else(|| self.phase_error())?;
         // A dropped POLLED read loses parser custody and cannot become a retry.
         self.state = TaskSubmissionState::DeliveryUnknown;
-        match interaction.next_event(cx).await {
+        match Box::pin(interaction.next_event(cx)).await {
             Ok(Some(event)) => {
                 self.state = match &event {
                     ManagedTaskInteractionEvent::Notification(_) => {
@@ -586,7 +586,7 @@ mod tests {
         let mut owner = submission();
         let mut context = Context::from_waker(Waker::noop());
         {
-            let mut send = Box::pin(owner.send_with_cancellation(&cx, &cancellation));
+            let mut send = std::pin::pin!(owner.send_with_cancellation(&cx, &cancellation));
             assert!(
                 matches!(send.as_mut().poll(&mut context), Poll::Ready(Err(ManagedTaskSubmissionError::NotDispatched(cause)))
                 if matches!(*cause, ManagedTaskInteractionError::Task(ManagedTasksError::Session(OAuthSessionError::Cancelled))))
@@ -594,7 +594,7 @@ mod tests {
         }
         assert_eq!(owner.state(), TaskSubmissionState::NotDispatched);
         assert!(owner.prepared.is_none());
-        let mut send = Box::pin(owner.send(&cx));
+        let mut send = std::pin::pin!(owner.send(&cx));
         assert!(matches!(
             send.as_mut().poll(&mut context),
             Poll::Ready(Err(ManagedTaskSubmissionError::InvalidState))

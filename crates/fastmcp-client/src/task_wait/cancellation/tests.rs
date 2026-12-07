@@ -1,4 +1,8 @@
 use super::*;
+use crate::task_wait::{
+    FinalTask, FinalTaskDrivePolicy, FinalTaskHandle, FinalTaskInputResponses,
+    FinalTaskWaitPolicy, FinalUpdateTaskResult,
+};
 use asupersync::cx::cap::{CapMask, CapSet, CapSetRuntimeMask};
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::time::{TimerDriverHandle, VirtualClock};
@@ -6,6 +10,7 @@ use serde_json::json;
 use std::pin::Pin;
 use std::sync::atomic::AtomicUsize;
 use std::task::{Context, Wake, Waker};
+use std::time::Duration;
 
 const NO_IO: CapMask = CapSet::<true, true, true, false, true>::MASK;
 const NO_TIME: CapMask = CapSet::<true, false, true, true, true>::MASK;
@@ -149,7 +154,7 @@ fn cancellation_request_wakes_a_parked_operation_without_polling_it_again() {
         seen.fetch_add(1, Ordering::SeqCst);
         Poll::<()>::Pending
     });
-    let mut waiting = Box::pin(until_requested(&control, operation));
+    let mut waiting = std::pin::pin!(until_requested(&control, operation));
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(Arc::clone(&wakes));
     let mut cx = Context::from_waker(&waker);

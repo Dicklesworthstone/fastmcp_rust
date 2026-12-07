@@ -355,7 +355,11 @@ impl MemoryClient {
         let original_parameters = self.parameters_with_tasks(original_parameters, allow_tasks)?;
         let capabilities = original_parameters["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY].clone();
         let mut completed = None;
-        let outcome: McpResult<()> = wait_for_mrtr_operation(cx, Some(cancellation), deadline, async {
+        let outcome: McpResult<()> = Box::pin(wait_for_mrtr_operation(
+            cx,
+            Some(cancellation),
+            deadline,
+            async {
             let mut parameters = original_parameters.clone();
             let mut first_round = true;
             loop {
@@ -421,7 +425,7 @@ impl MemoryClient {
                 parameters =
                     mrtr_retry_parameters(original_parameters.clone(), input_required, responses)?;
             }
-        })
+        }))
         .await;
         // The outer deadline guard is deliberately cancellation-first for
         // callbacks and ordinary results. Its post-poll checkpoint must not

@@ -191,7 +191,8 @@ fn pending_resolver_is_woken_and_dropped_without_polling_it_again() {
         let wakes = Arc::new(Wakes::default());
         let waker = Waker::from(wakes.clone());
         let mut task = Context::from_waker(&waker);
-        let mut future = Box::pin(finish_resolution(&cx, &cancellation, &contract, Ok(inner)));
+        let mut future =
+            std::pin::pin!(finish_resolution(&cx, &cancellation, &contract, Ok(inner)));
         assert!(future.as_mut().poll(&mut task).is_pending());
         if cancel {
             cancellation.cancel();

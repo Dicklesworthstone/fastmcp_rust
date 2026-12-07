@@ -57,7 +57,7 @@ fn memory_task_submission_prepares_without_effects_and_preserves_every_result_fa
             ));
             assert_eq!(submission.state(), FinalTaskSubmissionState::Prepared);
             assert_eq!(other.next_id, 2);
-            pending(Box::pin(other_peer.recv_async(&cx)).as_mut()).await;
+            pending(std::pin::pin!(other_peer.recv_async(&cx))).await;
 
             assert_send(submission.send(&mut client, &cx, &live))
                 .await
@@ -143,7 +143,7 @@ fn memory_task_submission_prepares_without_effects_and_preserves_every_result_fa
             submission.close();
             assert_eq!(submission.state(), FinalTaskSubmissionState::Resolved);
             assert_eq!(client.next_id, 3);
-            pending(Box::pin(peer.recv_async(&cx)).as_mut()).await;
+            pending(std::pin::pin!(peer.recv_async(&cx))).await;
             assert!(cx.checkpoint().is_ok());
         }
     });
@@ -184,7 +184,7 @@ fn memory_task_submission_capacity_cancel_and_drop_prove_no_publication() {
                 submission.send(&mut client, &cx, &live).await,
                 Err(FinalTaskSubmissionError::InvalidState)
             ));
-            pending(Box::pin(peer.recv_async(&cx)).as_mut()).await;
+            pending(std::pin::pin!(peer.recv_async(&cx))).await;
 
             let mut fresh = client.prepare_task_submission("fresh", json!({})).unwrap();
             fresh.send(&mut client, &cx, &live).await.unwrap();
@@ -258,7 +258,7 @@ fn memory_task_submission_distinguishes_local_rejection_from_a_peer_error_after_
             Err(FinalTaskSubmissionError::NotDispatched(_))
         ));
         assert_eq!(client.next_id, 2);
-        pending(Box::pin(peer.recv_async(&cx)).as_mut()).await;
+        pending(std::pin::pin!(peer.recv_async(&cx))).await;
         let mut submission = client.prepare_task_submission("work", json!({})).unwrap();
         submission.send(&mut client, &cx, &live).await.unwrap();
         receive(&cx, &mut peer, "tools/call", Some(2)).await;
@@ -286,6 +286,6 @@ fn memory_task_submission_distinguishes_local_rejection_from_a_peer_error_after_
             FinalTaskSubmissionState::DeliveryUnknown
         );
         assert_eq!(client.next_id, 3);
-        pending(Box::pin(peer.recv_async(&cx)).as_mut()).await;
+        pending(std::pin::pin!(peer.recv_async(&cx))).await;
     });
 }

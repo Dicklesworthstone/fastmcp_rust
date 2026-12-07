@@ -731,7 +731,7 @@ impl ManagedTaskWatchDriver {
                     .await?;
             }
             self.check(cx, credential)?;
-            let observed = async {
+            let observed = Box::pin(async {
                 let call_deadline = deadline.min(deadline_after(cx, client.limits.timeout)?);
                 let mut call = client
                     .execute_round(
@@ -748,7 +748,7 @@ impl ManagedTaskWatchDriver {
                     return Err(ManagedTaskWatchError::UnexpectedEvent);
                 };
                 Ok::<_, ManagedTaskWatchError>(snapshot.task)
-            }
+            })
             .await;
             self.check(cx, credential)?;
             match observed {

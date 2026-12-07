@@ -796,7 +796,7 @@ impl Client {
             max_inputs,
             max_payload_bytes,
         )?;
-        crate::wait_for_mrtr_operation(
+        Box::pin(crate::wait_for_mrtr_operation(
             cx,
             Some(cancellation),
             deadline,
@@ -808,7 +808,7 @@ impl Client {
                 max_inputs,
                 max_payload_bytes,
             ),
-        )
+        ))
         .await
     }
 }
@@ -869,7 +869,7 @@ impl MemoryClient {
             max_inputs,
             max_payload_bytes,
         )?;
-        crate::wait_for_mrtr_operation(
+        Box::pin(crate::wait_for_mrtr_operation(
             cx,
             Some(cancellation),
             deadline,
@@ -881,7 +881,7 @@ impl MemoryClient {
                 max_inputs,
                 max_payload_bytes,
             ),
-        )
+        ))
         .await
     }
 }
@@ -932,7 +932,7 @@ where
             max_inputs,
             max_payload_bytes,
         )?;
-        crate::wait_for_mrtr_operation(
+        Box::pin(crate::wait_for_mrtr_operation(
             cx,
             Some(cancellation),
             deadline,
@@ -944,7 +944,7 @@ where
                 max_inputs,
                 max_payload_bytes,
             ),
-        )
+        ))
         .await
     }
 }
@@ -3282,7 +3282,7 @@ mod tests {
         let request = serde_json::from_value(json!({"method":"roots/list"})).unwrap();
         let snapshot = task(json!({"one":{"method":"roots/list"}}));
         let retention = InputRetention::new(&cx, &snapshot).unwrap();
-        let mut future = Box::pin(resolve_one(
+        let mut future = std::pin::pin!(resolve_one(
             &cx,
             &cancellation,
             &retention,
@@ -3309,7 +3309,7 @@ mod tests {
         let request = serde_json::from_value(json!({"method":"roots/list"})).unwrap();
         let snapshot = task(json!({"one":{"method":"roots/list"}}));
         let retention = InputRetention::new(&cx, &snapshot).unwrap();
-        let mut future = Box::pin(resolve_one(
+        let mut future = std::pin::pin!(resolve_one(
             &cx,
             &cancellation,
             &retention,

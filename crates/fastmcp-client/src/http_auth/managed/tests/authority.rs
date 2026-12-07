@@ -226,7 +226,7 @@ fn foreign_clock_and_cancellation_do_not_replace_the_managed_owner() {
         let _ambient = Cx::set_current(Some(held(&foreign, TIME)));
         let deadline = deadline_after(&cx, Duration::from_secs(10)).unwrap();
         assert_eq!(deadline.as_nanos(), 17_000_000_000);
-        let mut wait = Box::pin(
+        let mut wait = std::pin::pin!(
             session.await_active(&cx, &cancellation, deadline, None, async {
                 let active = Cx::current().unwrap();
                 assert_eq!(row(&active), TIME);
@@ -235,7 +235,7 @@ fn foreign_clock_and_cancellation_do_not_replace_the_managed_owner() {
                 assert_eq!(active.budget().deadline, cx.budget().deadline);
                 assert!(active.checkpoint().is_ok());
                 Ok(42)
-            }),
+            })
         );
         assert!(matches!(
             wait.as_mut().poll(&mut Context::from_waker(Waker::noop())),
@@ -261,7 +261,7 @@ fn unwind_restores_the_ambient_frame_and_disposes_managed_wait_state() {
         let _ambient = Cx::set_current(Some(held(&Cx::for_testing(), TIME)));
         let depth = Cx::restriction_depth();
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let mut wait = Box::pin(session.await_active(
+            let mut wait = std::pin::pin!(session.await_active(
                 &cx,
                 &cancellation,
                 cx.now().saturating_add_nanos(10_000_000_000),

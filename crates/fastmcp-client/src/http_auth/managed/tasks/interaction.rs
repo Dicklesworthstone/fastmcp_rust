@@ -447,8 +447,7 @@ impl ManagedTaskInteraction {
             self.check(cx)?;
             let event = match self.pending_input() {
                 Some(input) => ManagedTaskInteractionEvent::InputRequired(Box::new(input.clone())),
-                None => self
-                    .next_event(cx)
+                None => Box::pin(self.next_event(cx))
                     .await?
                     .ok_or(ManagedTaskInteractionError::Closed)?,
             };
@@ -1158,7 +1157,7 @@ mod tests {
         let (mut operation, bearer) = pending_interaction();
         let mut task = Context::from_waker(Waker::noop());
         {
-            let mut read = Box::pin(operation.next_event(&cx));
+            let mut read = std::pin::pin!(operation.next_event(&cx));
             assert!(matches!(
                 read.as_mut().poll(&mut task),
                 Poll::Ready(Err(ManagedTaskInteractionError::InputPending))
@@ -1167,7 +1166,7 @@ mod tests {
         assert!(operation.pending_input().is_some());
         operation.cancellation.cancel();
         {
-            let mut read = Box::pin(operation.next_event(&cx));
+            let mut read = std::pin::pin!(operation.next_event(&cx));
             assert!(matches!(
                 read.as_mut().poll(&mut task),
                 Poll::Ready(Err(ManagedTaskInteractionError::Task(
@@ -1315,7 +1314,7 @@ mod tests {
                 let counter = Arc::new(Count(AtomicUsize::new(0)));
                 let waker = Waker::from(Arc::clone(&counter));
                 let mut task = Context::from_waker(&waker);
-                let mut driver = Box::pin(operation.drive(
+                let mut driver = std::pin::pin!(operation.drive(
                     &cx,
                     |_| PendingResolver(Arc::clone(&dropped)),
                     |_| Ok(()),
@@ -1380,7 +1379,7 @@ mod tests {
         let (operation, bearer) = pending_interaction();
         operation.cancellation.cancel();
         let calls = Cell::new(0);
-        let mut driver = Box::pin(operation.drive(
+        let mut driver = std::pin::pin!(operation.drive(
             &cx,
             |_| {
                 calls.set(calls.get() + 1);

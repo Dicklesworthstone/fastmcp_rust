@@ -695,7 +695,7 @@ impl FinalTaskHandle {
         policy: FinalTaskWaitPolicy,
     ) -> McpResult<FinalTaskWaitOutcome> {
         self.ensure_task_owner(&client.owner)?;
-        wait_for_task(self, cx, client, cancellation, policy).await
+        Box::pin(wait_for_task(self, cx, client, cancellation, policy)).await
     }
 
     /// Reconciles this handle through one negotiated Memory `tasks/get`.
@@ -940,7 +940,7 @@ impl FinalTaskHandle {
     ) -> McpResult<FinalTaskStreamWatch<'client, 'handle, MemoryClient, MemorySubscriptionExecution>>
     {
         self.ensure_task_owner(&client.owner)?;
-        open_task_stream_watch(self, cx, client, cancellation).await
+        Box::pin(open_task_stream_watch(self, cx, client, cancellation)).await
     }
 
     /// Watches this Task through the existing WebSocket subscription owner.
@@ -1039,7 +1039,7 @@ impl FinalTaskStreamWatch<'_, '_, MemoryClient, MemorySubscriptionExecution> {
         cx: &Cx,
         cancellation: &McpRequestCancellation,
     ) -> McpResult<Option<FinalTaskWatchEvent>> {
-        next_task_stream_event(self, cx, cancellation).await
+        Box::pin(next_task_stream_event(self, cx, cancellation)).await
     }
 }
 
@@ -1057,7 +1057,7 @@ impl FinalTaskStreamWatch<'_, '_, Client> {
         cx: &Cx,
         cancellation: &McpRequestCancellation,
     ) -> McpResult<Option<FinalTaskWatchEvent>> {
-        next_task_stream_event(self, cx, cancellation).await
+        Box::pin(next_task_stream_event(self, cx, cancellation)).await
     }
 }
 

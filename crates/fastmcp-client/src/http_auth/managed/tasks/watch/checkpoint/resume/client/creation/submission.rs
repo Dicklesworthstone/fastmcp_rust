@@ -376,15 +376,13 @@ impl<P> PersistedTaskSubmission<P> {
         if self.submission.state() != TaskSubmissionState::AwaitingResponse {
             // Preserve the existing typed unknown-delivery/input-pending errors
             // and the correctable challenge. This path cannot deliver a result.
-            let _ = self.submission.next_event(cx).await?;
+            let _ = Box::pin(self.submission.next_event(cx)).await?;
             return Err(PersistedTaskSubmissionError::Closed);
         }
         // Retire this read/write opportunity before suspension. If the future
         // is abandoned, neither the read nor the save can be started again.
         self.closed = true;
-        let event = self
-            .submission
-            .next_event(cx)
+        let event = Box::pin(self.submission.next_event(cx))
             .await?
             .ok_or(PersistedTaskSubmissionError::Closed)?;
         match event {
@@ -600,7 +598,7 @@ mod tests {
         pending.insert.take().unwrap()
     }
     fn ready<F: Future>(future: F) -> F::Output {
-        let mut future = Box::pin(future);
+        let mut future = std::pin::pin!(future);
         match future
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))

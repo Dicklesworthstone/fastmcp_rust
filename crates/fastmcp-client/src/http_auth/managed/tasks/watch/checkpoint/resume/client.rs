@@ -135,7 +135,7 @@ impl ManagedTasksClient {
             Box::pin(
                 self.session
                     .await_active(cx, cancellation, deadline, None, async {
-                        Ok(async {
+                        Ok(Box::pin(async {
                             let mut call = self
                                 .request_with_cancellation(
                                     cx,
@@ -150,7 +150,7 @@ impl ManagedTasksClient {
                                 return Err(ManagedTasksError::InvalidResponse);
                             };
                             Ok::<_, ManagedTasksError>(snapshot.task)
-                        }
+                        })
                         .await)
                     }),
             )

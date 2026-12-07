@@ -382,7 +382,7 @@ mod tests {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
         for _ in 0..2 {
-            let mut wait = Box::pin(flight.wait());
+            let mut wait = std::pin::pin!(flight.wait());
             let Poll::Ready(Ok(result)) = wait.as_mut().poll(&mut cx) else {
                 panic!("shared success");
             };
@@ -393,7 +393,7 @@ mod tests {
         }
         token.bearer.revoke();
         assert!(matches!(
-            Box::pin(flight.wait()).as_mut().poll(&mut cx),
+            std::pin::pin!(flight.wait()).poll(&mut cx),
             Poll::Ready(Err(ClientCredentialsError::Expired))
         ));
     }
@@ -410,7 +410,7 @@ mod tests {
         assert!(!flight.finished());
         flight.publish(Some(admitted()));
         assert!(matches!(
-            Box::pin(flight.wait()).as_mut().poll(&mut cx),
+            std::pin::pin!(flight.wait()).poll(&mut cx),
             Poll::Ready(Ok(_))
         ));
         drop(leader);
@@ -424,7 +424,7 @@ mod tests {
         let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
         let waker = Waker::from(wakes.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut wait = Box::pin(flight.wait());
+        let mut wait = std::pin::pin!(flight.wait());
         assert!(wait.as_mut().poll(&mut cx).is_pending());
         revoked.cancel();
         assert!(wakes.0.load(Ordering::SeqCst) > 0);
@@ -446,11 +446,11 @@ mod tests {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
         assert!(matches!(
-            Box::pin(failed.wait()).as_mut().poll(&mut cx),
+            std::pin::pin!(failed.wait()).poll(&mut cx),
             Poll::Ready(Err(ClientCredentialsError::ConcurrentAcquisitionFailed))
         ));
         assert!(matches!(
-            Box::pin(fresh.wait()).as_mut().poll(&mut cx),
+            std::pin::pin!(fresh.wait()).poll(&mut cx),
             Poll::Ready(Ok(_))
         ));
     }
@@ -464,7 +464,7 @@ mod tests {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
         assert!(matches!(
-            Box::pin(flight.wait()).as_mut().poll(&mut cx),
+            std::pin::pin!(flight.wait()).poll(&mut cx),
             Poll::Ready(Err(ClientCredentialsError::Expired))
         ));
     }
@@ -478,7 +478,7 @@ mod tests {
         let expiry = token.expires_at;
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
-        let mut follower = Box::pin(flight.wait());
+        let mut follower = std::pin::pin!(flight.wait());
         assert!(follower.as_mut().poll(&mut cx).is_pending());
         flight.publish(Some(copy_snapshot(&token)));
         old.cancel();
@@ -489,7 +489,7 @@ mod tests {
         assert_eq!(result.expires_at(), expiry);
         token.bearer.revoke();
         assert!(matches!(
-            Box::pin(flight.wait()).as_mut().poll(&mut cx),
+            std::pin::pin!(flight.wait()).poll(&mut cx),
             Poll::Ready(Err(ClientCredentialsError::Expired))
         ));
         drop(leader);

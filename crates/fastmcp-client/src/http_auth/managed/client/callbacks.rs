@@ -269,7 +269,7 @@ mod tests {
             // intact: what it asserts about is the handler/boundary transition,
             // not a caller refusal.
             let admit = || Ok(());
-            let mut answer = Box::pin(handlers.invoke_embedded_input_request_async(
+            let mut answer = std::pin::pin!(handlers.invoke_embedded_input_request_async(
                 &cx,
                 "roots",
                 request(),
@@ -283,7 +283,7 @@ mod tests {
             };
             if close {
                 assert_eq!(result.unwrap_err().code, McpErrorCode::RequestCancelled);
-                let mut again = Box::pin(handlers.invoke_embedded_input_request_async(
+                let mut again = std::pin::pin!(handlers.invoke_embedded_input_request_async(
                     &cx,
                     "roots",
                     request(),
@@ -317,7 +317,7 @@ mod tests {
                 _ => &boundary.revoked,
             };
             let drops = Arc::new(AtomicUsize::new(0));
-            let mut guarded = Box::pin(boundary.run(&cx, async {
+            let mut guarded = std::pin::pin!(boundary.run(&cx, async {
                 cancelled.cancel();
                 Ok(Owned(drops.clone()))
             }));
@@ -350,7 +350,7 @@ mod tests {
             })
             .await
         };
-        let mut guarded = Box::pin(boundary.run(&cx, operation));
+        let mut guarded = std::pin::pin!(boundary.run(&cx, operation));
         let mut task = Context::from_waker(Waker::noop());
         assert!(guarded.as_mut().poll(&mut task).is_pending());
         boundary.closed.cancel();
@@ -366,7 +366,7 @@ mod tests {
     fn live_callback_preserves_its_original_error_without_cancelling_the_owner() {
         let cx = Cx::for_testing();
         let boundary = boundary(&cx);
-        let mut guarded = Box::pin(boundary.run(
+        let mut guarded = std::pin::pin!(boundary.run(
             &cx,
             std::future::ready(Err::<(), _>(McpError::invalid_params("bad answer"))),
         ));
@@ -589,9 +589,12 @@ mod construction_tests {
                 // caller-supplied token, so a never-refusing checkpoint leaves
                 // the subject unchanged.
                 let admit = || Ok(());
-                let mut call = Box::pin(
-                    handlers.invoke_embedded_input_request_async(&cx, "selected", request, &admit),
-                );
+                let mut call = std::pin::pin!(handlers.invoke_embedded_input_request_async(
+                    &cx,
+                    "selected",
+                    request,
+                    &admit,
+                ));
                 let Poll::Ready(Err(error)) =
                     call.as_mut().poll(&mut Context::from_waker(Waker::noop()))
                 else {
@@ -644,7 +647,7 @@ mod construction_tests {
                 _ => boundary.deadline = cx.now(),
             }
             let calls = AtomicUsize::new(0);
-            let mut guarded = Box::pin(boundary.construct_and_run(&cx, || {
+            let mut guarded = std::pin::pin!(boundary.construct_and_run(&cx, || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 std::future::ready(Ok(()))
             }));
@@ -670,7 +673,7 @@ mod construction_tests {
             let cx = Cx::for_testing();
             let boundary = boundary(&cx);
             let counts = Arc::new(Counts::default());
-            let mut guarded = Box::pin(boundary.construct_and_run(&cx, || {
+            let mut guarded = std::pin::pin!(boundary.construct_and_run(&cx, || {
                 counts.constructed.fetch_add(1, Ordering::SeqCst);
                 let owned = Owned(Arc::clone(&counts));
                 poll_fn(move |_| {

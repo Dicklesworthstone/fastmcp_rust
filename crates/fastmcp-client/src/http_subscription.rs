@@ -64,7 +64,7 @@ impl HttpSubscriptionRecoveryPolicy {
     ) -> Result<Self, HttpSubscriptionRecoveryError> {
         if !(1..=MAX_RECONNECTIONS).contains(&maximum_reconnections)
             || timeout < Duration::from_millis(1)
-            || timeout > Duration::from_secs(24 * 60 * 60)
+            || timeout > Duration::from_hours(24)
             || minimum_delay < Duration::from_millis(1)
             || minimum_delay > maximum_delay
             || maximum_delay > Duration::from_secs(60)
@@ -107,6 +107,9 @@ impl HttpSubscriptionRecoveryPolicy {
 }
 
 /// Visible observation boundaries and strictly admitted stream records.
+// Public enum whose `Stream` variant is destructured directly by consumers;
+// boxing `ModernHttpSubscriptionListenEvent` would break public pattern matches.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum HttpSubscriptionWatchEvent {
     /// An ordinary admitted event, including the initial acknowledgement.
