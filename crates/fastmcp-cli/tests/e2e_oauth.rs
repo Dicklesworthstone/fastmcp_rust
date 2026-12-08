@@ -99,6 +99,59 @@ fn cli_oauth_task_wait_preserves_receipt_when_retention_expires_or_interrupted()
     run("task_interrupt");
 }
 
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_task_controls_query_and_cancel_an_accepted_receipt() {
+    run("task_controls_get_cancel");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_task_file_update_resumes_work_and_refuses_unrequested_answers() {
+    run("task_controls_update_file");
+    run("task_controls_wrong_input");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_task_interactive_update_submits_once_or_cancels_without_update() {
+    run("task_controls_update_interactive");
+    run("task_controls_interactive_cancel");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_task_poll_watch_renews_without_recreating_work() {
+    run("task_controls_watch_poll");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_task_live_watch_streams_and_reconciles_clean_reconnect() {
+    run("task_controls_watch_live");
+    run("task_controls_watch_reconnect");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_task_controls_never_retry_unauthorized_mutations() {
+    run("task_controls_update_unauthorized");
+    run("task_controls_cancel_unauthorized");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_task_controls_refuse_input_files_and_missing_terminal_before_login() {
+    run("task_controls_invalid_file");
+    run("task_controls_no_terminal");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_task_live_watch_retains_input_required_until_command_deadline() {
+    run("task_controls_input_watch_timeout");
+}
+
 const HARNESS: &str = r#"
 import base64, errno, fcntl, hashlib, http.client, http.server, json, os, pathlib
 import pty, select, secrets, signal, socket, ssl, subprocess, sys, termios, threading, time
@@ -122,6 +175,7 @@ for name, args in [
         subprocess.run(['openssl'] + args, check=True, stdout=out, stderr=err, timeout=20)
 (root / 'empty-roots').mkdir()
 task_mode = mode.startswith('task_')
+control_mode = mode.startswith('task_controls_')
 backend = subprocess.Popen([fixture, '--http-tasks-ready' if task_mode else '--http-ready', str(root / 'backend.ready')],
     stdout=(root / 'backend.stdout').open('wb'), stderr=(root / 'backend.stderr').open('wb'), start_new_session=True)
 server = None
@@ -213,19 +267,45 @@ class Peer(http.server.BaseHTTPRequestHandler):
                 access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
                 private_values.extend([access, refresh])
                 events.append({'kind':'token', 'grant':grant, 'generation':token_generation})
-                lifetime = 6 if mode in ['positive','task_wait'] and token_generation == 1 else 3600
+                renew_during_watch = mode == 'task_controls_watch_poll' and login_count == 2 and grant == 'authorization_code'
+                lifetime = 6 if (mode in ['positive','task_wait'] and token_generation == 1) or renew_during_watch else 3600
                 value = {'access_token':access, 'refresh_token':refresh, 'token_type':'Bearer', 'expires_in':lifetime, 'scope':'tools:read'}
             return self.respond(200, value)
         assert self.path == '/mcp'
         request = json.loads(body)
         authorized = access is not None and self.headers.get('Authorization') == 'Bearer ' + access
         with lock: events.append({'kind':'mcp', 'method':request['method'], 'authorized':authorized,
-            'generation':token_generation, 'time':time.monotonic()})
+            'generation':token_generation, 'time':time.monotonic(),
+            'task_id':(request.get('params') or {}).get('taskId')})
         assert authorized, 'resource-bound bearer'
         if mode == 'unauthorized' and request['method'] == 'tools/call':
             return self.respond(401, {'error':'invalid_token'})
         if mode == 'task_poll_unauthorized' and request['method'] == 'tasks/get':
             return self.respond(401, {'error':'invalid_token'})
+        if ((mode == 'task_controls_update_unauthorized' and request['method'] == 'tasks/update')
+            or (mode == 'task_controls_cancel_unauthorized' and request['method'] == 'tasks/cancel')):
+            return self.respond(401, {'error':'invalid_token'})
+        if mode == 'task_controls_watch_reconnect' and request['method'] == 'subscriptions/listen':
+            with lock: listens = sum(row.get('method') == 'subscriptions/listen' for row in events)
+            if listens == 1:
+                subscription = 'io.modelcontextprotocol/subscriptionId'
+                # Controlled clean termination at the TLS proxy; later listens
+                # stream the actual framework server's Task notifications.
+                frames = [
+                    {'jsonrpc':'2.0', 'method':'notifications/subscriptions/acknowledged',
+                        'params':{'_meta':{subscription:request['id']},
+                            'notifications':request['params']['notifications']}},
+                    {'jsonrpc':'2.0', 'id':request['id'],
+                        'result':{'resultType':'complete', '_meta':{subscription:request['id']}}},
+                ]
+                payload = ''.join('data: ' + json.dumps(frame) + '\n\n' for frame in frames).encode()
+                self.send_response(200)
+                self.send_header('Content-Type','text/event-stream')
+                self.send_header('Content-Length',str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                self.wfile.flush()
+                return
         if mode == 'positive' and request['method'] == 'tools/list' and not delayed:
             delayed = True
             time.sleep(3.2)
@@ -234,8 +314,38 @@ class Peer(http.server.BaseHTTPRequestHandler):
             headers = {key:value for key,value in self.headers.items() if key.lower() not in ['host','connection','authorization']}
             connection.request('POST', '/mcp', body, headers)
             response = connection.getresponse()
+            if request['method'] == 'subscriptions/listen' and response.status == 200:
+                assert response.getheader('Content-Type').startswith('text/event-stream')
+                self.send_response(response.status)
+                for key,value in response.getheaders():
+                    if key.lower() not in ['connection','content-length','transfer-encoding']:
+                        self.send_header(key,value)
+                self.send_header('Transfer-Encoding','chunked')
+                self.end_headers()
+                try:
+                    while True:
+                        chunk = response.read1(16 * 1024)
+                        if not chunk:
+                            self.wfile.write(b'0\r\n\r\n')
+                            self.wfile.flush()
+                            return
+                        self.wfile.write(('%x\r\n' % len(chunk)).encode() + chunk + b'\r\n')
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
+                    # Observer stop/cancellation closes only its stream.
+                    return
             payload = response.read(8 * 1024 * 1024 + 1)
             assert len(payload) <= 8 * 1024 * 1024
+            if mode == 'task_controls_watch_poll' and request['method'] == 'tasks/get' and not delayed:
+                assert json.loads(payload)['result']['status'] == 'working', 'poll fixture completed before observation'
+                delayed = True
+                # Capture a real Working snapshot, then let its credential
+                # cross the proactive refresh threshold before the next poll.
+                time.sleep(3.2)
+            if mode == 'task_controls_watch_reconnect' and request['method'] == 'tasks/get':
+                document = json.loads(payload)
+                document['result'].pop('pollIntervalMs', None)
+                payload = json.dumps(document).encode()
             if mode == 'task_changed_identity' and request['method'] == 'tasks/get':
                 document = json.loads(payload)
                 document['result']['createdAt'] = '2099-01-01T00:00:00Z'
@@ -258,11 +368,11 @@ class Peer(http.server.BaseHTTPRequestHandler):
                 with lock: events.append({'kind':'task_read_response', 'time':time.monotonic()})
         finally: connection.close()
 
-def run_cli(command, label):
+def run_cli(command, label, timeout=30):
     arguments = [binary] + command + ['--http-url',resource, '--oauth-client-id','cli-native', '--oauth-issuer',issuer,
-        '--oauth-scope','tools:read', '--timeout','30']
+        '--oauth-scope','tools:read', '--timeout',str(timeout)]
     env = dict(os.environ, SSL_CERT_FILE=str(root/'ca.pem'), SSL_CERT_DIR=str(root/'empty-roots'))
-    if mode == 'no_terminal':
+    if mode in ['no_terminal','task_controls_no_terminal']:
         result = subprocess.run(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=env, start_new_session=True, timeout=10)
         assert result.returncode != 0 and b'controlling terminal' in result.stdout + result.stderr
@@ -274,7 +384,7 @@ def run_cli(command, label):
     termios.tcsetattr(slave, termios.TCSANOW, settings)
     child = None
     terminal = bytearray()
-    approved = opened = interrupted = False
+    approved = opened = interrupted = answered = False
     authorization = None
     try:
         child = subprocess.Popen([sys.executable, str(pathlib.Path(__file__).resolve()), 'terminal'] + arguments,
@@ -299,6 +409,11 @@ def run_cli(command, label):
             if not approved and b'oauth-authorize> ' in terminal:
                 approved = True
                 os.write(master, b'no\n' if mode == 'decline' else b'yes\n')
+            if control_mode and not answered and b'inputResponses> ' in terminal:
+                assert command[:2] == ['tasks','update'] and command[2].encode() in terminal
+                answered = True
+                answer = b'/cancel\n' if mode == 'task_controls_interactive_cancel' else b'{"roots":{"roots":[]}}\n'
+                os.write(master, answer)
             if not opened:
                 lines = terminal.decode().splitlines()
                 urls = [line.strip() for line in lines if line.startswith('https://')]
@@ -324,9 +439,33 @@ def run_cli(command, label):
         assert not peer_errors, peer_errors
         documents = ([json.loads(line) for line in stdout.splitlines()]
             if task_mode and mode != 'task_core' else [json.loads(stdout)])
-        assert documents, (stdout, stderr)
-        document = documents[0]
-        if task_mode and mode != 'task_core':
+        if control_mode:
+            failure = label == 'control' and mode in [
+                'task_controls_wrong_input','task_controls_interactive_cancel',
+                'task_controls_update_unauthorized','task_controls_cancel_unauthorized',
+                'task_controls_invalid_file','task_controls_input_watch_timeout',
+            ]
+            assert (child.returncode != 0) == failure, (stdout, stderr)
+            if failure:
+                if mode == 'task_controls_input_watch_timeout':
+                    assert documents and all(row['event'] != 'watch-ended' for row in documents), documents
+                else:
+                    assert documents == [], (stdout, stderr)
+            elif command[0] == 'call':
+                assert len(documents) == 1 and documents[0]['resultType'] == 'task', documents
+                assert documents[0]['taskId'], documents
+            else:
+                assert documents, (stdout, stderr)
+                assert all(row['protocolVersion'] == '2026-07-28' for row in documents), documents
+            if label == 'control' and mode in ['task_controls_update_interactive','task_controls_interactive_cancel']:
+                assert answered, 'Task input was not reviewed on the selected terminal'
+            document = documents[0] if documents else None
+        else:
+            assert documents, (stdout, stderr)
+            document = documents[0]
+        if control_mode:
+            pass
+        elif task_mode and mode != 'task_core':
             assert document['resultType'] == 'task' and document['taskId'], document
             if mode == 'task_receipt':
                 assert child.returncode == 0 and len(documents) == 1, (stdout, stderr)
@@ -365,12 +504,94 @@ def run_cli(command, label):
             else:
                 probe.close()
                 raise AssertionError('callback listener survived command completion')
+        return documents
     finally:
         if child is not None and child.poll() is None:
             os.killpg(child.pid, signal.SIGKILL)
             child.communicate(timeout=2)
         os.close(master)
         if slave is not None: os.close(slave)
+
+def run_task_controls():
+    if mode == 'task_controls_no_terminal':
+        run_cli(['tasks','get','unopened-task','--json'], 'control')
+        return None, 0
+    if mode == 'task_controls_invalid_file':
+        path = root / 'answers.json'
+        path.write_text('{"roots":{"roots":[]},"roots":{"roots":[]}}')
+        run_cli(['tasks','update','unopened-task','--input-file',str(path),'--json'], 'control')
+        assert events == [], 'invalid input file acquired credentials or dispatched MCP'
+        return None, 0
+
+    input_work = mode in [
+        'task_controls_update_file','task_controls_wrong_input',
+        'task_controls_update_interactive','task_controls_interactive_cancel',
+        'task_controls_update_unauthorized','task_controls_input_watch_timeout',
+    ]
+    tool = 'background_with_input' if input_work else 'background'
+    arguments = {'message':'oauth-task-controls'}
+    if not input_work:
+        arguments.update(is_error=False, delay_ms=5000 if 'watch' in mode else 10000)
+    receipt = run_cli(['call',tool,'--arguments',json.dumps(arguments),'--accept-task','--json'], 'create')[0]
+    task_id = receipt['taskId']
+
+    if mode in ['task_controls_get_cancel','task_controls_cancel_unauthorized']:
+        if mode == 'task_controls_get_cancel':
+            before = run_cli(['tasks','get',task_id,'--json'], 'before-cancel')
+            assert len(before) == 1 and before[0]['event'] == 'snapshot'
+            assert before[0]['data']['taskId'] == task_id
+        ack = run_cli(['tasks','cancel',task_id,'--json'], 'control')
+        if mode == 'task_controls_cancel_unauthorized':
+            assert ack == []
+            return task_id, 2
+        assert len(ack) == 1 and ack[0]['event'] == 'cancellation-acknowledged'
+        assert ack[0]['data']['resultType'] == 'complete' and 'status' not in ack[0]['data']
+        after = run_cli(['tasks','get',task_id,'--json'], 'after-cancel')
+        assert len(after) == 1 and after[0]['data']['taskId'] == task_id
+        assert after[0]['data']['status'] in ['working','cancelled']
+        return task_id, 4
+
+    if input_work and mode != 'task_controls_input_watch_timeout':
+        interactive = mode in ['task_controls_update_interactive','task_controls_interactive_cancel']
+        command = ['tasks','update',task_id,'--json']
+        if interactive:
+            command.append('--interactive')
+        else:
+            path = root / 'answers.json'
+            key = 'unrequested' if mode == 'task_controls_wrong_input' else 'roots'
+            path.write_text(json.dumps({key:{'roots':[]}}))
+            command += ['--input-file',str(path)]
+        ack = run_cli(command, 'control')
+        if mode in ['task_controls_wrong_input','task_controls_interactive_cancel','task_controls_update_unauthorized']:
+            assert ack == []
+            return task_id, 2
+        assert len(ack) == 1 and ack[0]['event'] == 'update-acknowledged'
+        assert ack[0]['data']['resultType'] == 'complete' and 'status' not in ack[0]['data']
+        observed = run_cli(['tasks','watch',task_id,'--poll','--json'], 'observe-resumed')
+        snapshots = [row['data'] for row in observed if row['event'] in ['snapshot','task-updated']]
+        assert snapshots[-1]['status'] == 'completed', observed
+        assert json.loads(snapshots[-1]['result']['content'][0]['text']) == {'roots':{'roots':[]}}, observed
+        assert observed[-1]['event'] == 'watch-ended' and observed[-1]['data']['reason'] == 'task-terminal'
+        return task_id, 3
+
+    command = ['tasks','watch',task_id,'--json','--max-events','1']
+    if mode == 'task_controls_watch_poll': command.append('--poll')
+    observed = run_cli(command, 'control', timeout=4 if mode == 'task_controls_input_watch_timeout' else 30)
+    snapshots = [row['data'] for row in observed if row['event'] in ['snapshot','task-updated']]
+    assert snapshots and all(task['taskId'] == task_id for task in snapshots), observed
+    if mode == 'task_controls_input_watch_timeout':
+        assert snapshots[0]['status'] == 'input_required', observed
+        assert any(row['event'] == 'watch-acknowledged' for row in observed), observed
+        assert all(row['event'] != 'watch-ended' for row in observed), observed
+    else:
+        assert snapshots[-1]['status'] == 'completed', observed
+        assert snapshots[-1]['result']['content'][0]['text'] == 'oauth-task-controls', observed
+        assert observed[-1]['event'] == 'watch-ended' and observed[-1]['data']['reason'] == 'task-terminal'
+        if mode != 'task_controls_watch_poll':
+            assert any(row['event'] == 'watch-acknowledged' for row in observed), observed
+        if mode == 'task_controls_watch_reconnect':
+            assert any(row['event'] == 'watch-reconnected' and row['data']['attempt'] == 1 for row in observed), observed
+    return task_id, 2
 
 try:
     deadline = time.monotonic() + 15
@@ -391,7 +612,10 @@ try:
         (['read','test://status','--json'], 'read'),
         (['prompt','greeting','--arguments','{"name":"Ada"}','--json'], 'prompt')]
     if mode != 'positive': commands = [commands[1]]
-    if task_mode:
+    if control_mode:
+        control_task_id, control_logins = run_task_controls()
+        commands = []
+    elif task_mode:
         tool = 'echo' if mode == 'task_core' else 'background_with_input' if mode == 'task_input' else 'background'
         arguments = {'message':'oauth-task'}
         if tool == 'background':
@@ -402,7 +626,28 @@ try:
     with lock: rows = list(events)
     tokens = [row for row in rows if row['kind'] == 'token']
     calls = [row for row in rows if row['kind'] == 'mcp']
-    if task_mode:
+    if control_mode:
+        if control_logins == 0:
+            assert tokens == [] and calls == [], 'pre-contact refusal performed authorization or MCP effects'
+        else:
+            assert sum(row['grant'] == 'authorization_code' for row in tokens) == control_logins
+            assert sum(row['grant'] == 'refresh_token' for row in tokens) == (1 if mode == 'task_controls_watch_poll' else 0)
+            assert sum(row['method'] == 'tools/call' for row in calls) == 1, 'creating action was replayed'
+            assert all(row['task_id'] == control_task_id for row in calls if row['method'].startswith('tasks/'))
+            updates = [row for row in calls if row['method'] == 'tasks/update']
+            cancels = [row for row in calls if row['method'] == 'tasks/cancel']
+            assert len(updates) == (1 if mode in ['task_controls_update_file','task_controls_update_interactive','task_controls_update_unauthorized'] else 0)
+            assert len(cancels) == (1 if mode in ['task_controls_get_cancel','task_controls_cancel_unauthorized'] else 0)
+            listens = [row for row in calls if row['method'] == 'subscriptions/listen']
+            assert len(listens) == (2 if mode == 'task_controls_watch_reconnect' else 1 if mode in ['task_controls_watch_live','task_controls_input_watch_timeout'] else 0)
+            reads = [row for row in calls if row['method'] == 'tasks/get']
+            if mode == 'task_controls_cancel_unauthorized':
+                assert reads == [], 'cancel performed an unrelated read'
+            if mode == 'task_controls_watch_poll':
+                assert any(row['generation'] == 3 for row in reads), 'poll watch did not renew its command grant'
+            if mode == 'task_controls_watch_reconnect':
+                assert len(reads) >= 4 and reads[3]['time'] - reads[2]['time'] >= 0.9, 'omitted pollIntervalMs caused an immediate reconnect read'
+    elif task_mode:
         assert sum(row['grant'] == 'authorization_code' for row in tokens) == 1
         assert sum(row['grant'] == 'refresh_token' for row in tokens) == (1 if mode == 'task_wait' else 0)
         assert sum(row['method'] == 'tools/call' for row in calls) == 1, 'Task creation replayed'

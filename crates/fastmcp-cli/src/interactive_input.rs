@@ -557,6 +557,32 @@ pub(super) async fn task_update(
 
 #[cfg(feature = "tasks")]
 impl Session {
+    /// OAuth login and Task input share this terminal, cancellation domain and
+    /// original command deadline. The SDK owns credential renewal and the one
+    /// explicit update; its acknowledgement never becomes a terminal snapshot.
+    pub(super) async fn task_update_with_managed_http(
+        &mut self,
+        cx: &Cx,
+        client: &mut fastmcp_client::http_auth::managed::client::ManagedHttpClient,
+        cancellation: &McpRequestCancellation,
+        output: &super::TaskOutput,
+        budget: super::TaskCommandBudget,
+        task_id: fastmcp_protocol::FinalTaskId,
+    ) -> McpResult<()> {
+        let reviewer = Arc::clone(&self.reviewer);
+        let operation = async {
+            let task = client.get_task_final_with_cancellation(cx, cancellation, task_id.clone())
+                .await.map_err(super::oauth::managed_error)?.task;
+            let mut clock = super::task_poll::WatchClock::new(budget);
+            let inputs = clock.until(cx, &task, reviewer.respond_task(cx, &task_id, &task)).await??;
+            let result = clock.until(cx, &task, client.update_task_final_with_cancellation(
+                cx, cancellation, &task, inputs,
+            )).await?.map_err(super::oauth::managed_error)?;
+            output.write_event(cx, "update-acknowledged", &result)
+        };
+        self.wait(cx, cancellation, operation).await
+    }
+
     async fn task_update_with_stdio(
         &mut self,
         cx: &Cx,

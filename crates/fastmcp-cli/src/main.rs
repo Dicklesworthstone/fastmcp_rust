@@ -682,11 +682,11 @@ enum Commands {
         oauth: oauth::Arguments,
 
         /// Explicit MCP 2024-11-05 SSE GET endpoint (requires the legacy feature).
-        #[arg(long, value_name = "URL")]
+        #[arg(long, value_name = "URL", conflicts_with = "oauth_client_id")]
         legacy_sse_url: Option<String>,
 
         /// Explicit MCP 2024-11-05 message POST endpoint (requires the legacy feature).
-        #[arg(long, value_name = "URL")]
+        #[arg(long, value_name = "URL", conflicts_with = "oauth_client_id")]
         legacy_message_url: Option<String>,
 
         /// Arguments to pass to the server.
@@ -1079,10 +1079,10 @@ struct OperationConnection {
     #[command(flatten)]
     oauth: oauth::Arguments,
     /// Explicit MCP 2024-11-05 SSE GET endpoint (requires the legacy feature).
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", conflicts_with = "oauth_client_id")]
     legacy_sse_url: Option<String>,
     /// Explicit MCP 2024-11-05 message POST endpoint (requires the legacy feature).
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", conflicts_with = "oauth_client_id")]
     legacy_message_url: Option<String>,
     /// Protocol-policy selection for this connection. Explicit OAuth selects
     /// modern-only by default; an explicit different policy is refused.
@@ -1347,13 +1347,18 @@ struct TaskConnection {
     /// Read a bearer token from a regular file (at most 16 KiB); HTTPS or WSS only.
     #[arg(long, global = true, value_name = "PATH")]
     bearer_token_file: Option<PathBuf>,
+    /// Explicit per-command native OAuth login; credentials stay in memory.
+    #[command(flatten)]
+    oauth: oauth::Arguments,
     /// Emit one JSON document per snapshot, acknowledgement, or watch event.
     #[arg(long, global = true)]
     json: bool,
     /// Request/watch timeout in seconds. Watches reconcile and reconnect after
     /// clean stream termination within a bounded retry budget. Ordinary stdio
     /// and HTTP Task requests also have an idle bound of at most 300 seconds.
+    /// OAuth defaults to 300 seconds, including login and terminal input review.
     #[arg(long, global = true, default_value_t = 30,
+        default_value_if("oauth_client_id", clap::builder::ArgPredicate::IsPresent, "300"),
         value_parser = clap::value_parser!(u64).range(1..=900))]
     timeout: u64,
 }
@@ -9768,6 +9773,10 @@ async fn cmd_tasks(cx: &Cx, connection: &TaskConnection, action: &TaskAction) ->
     if connection.websocket_url.is_some() {
         // Feature admission precedes credential/input reads and socket effects.
         validate_websocket_cli_policy(CliProtocolPolicy::ModernOnly)?;
+    }
+    oauth::tasks::validate(connection, action)?;
+    if connection.oauth.enabled() {
+        return Box::pin(oauth::tasks::run(cx, connection, action, task_id, budget)).await;
     }
     if matches!(
         action,
@@ -18629,7 +18638,7 @@ IFS= read -r end
                     Some(second)
                 }).unwrap();
                 let task_id = TaskId::parse(subject.clone()).unwrap();
-                let connection = TaskConnection { server: Some("sh".to_owned()), server_arg: Vec::new(), http_url: None, websocket_url: None, bearer_token_file: None, json: true, timeout: 5 };
+                let connection = TaskConnection { server: Some("sh".to_owned()), server_arg: Vec::new(), http_url: None, websocket_url: None, bearer_token_file: None, oauth: oauth::Arguments::default(), json: true, timeout: 5 };
                 let budget = TaskCommandBudget::new(&connection).unwrap();
                 let output = TaskOutput::new(&connection, budget);
                 let action = TaskAction::Watch { task_id: subject.clone(), max_events: 1, poll: false };
@@ -18715,6 +18724,7 @@ IFS= read -r end
                 http_url: Some("http://127.0.0.1:8080".to_owned()),
                 websocket_url: None,
                 bearer_token_file: None,
+                oauth: oauth::Arguments::default(),
                 json: true,
                 timeout: 1,
             };
@@ -18746,6 +18756,7 @@ IFS= read -r end
                     http_url: Some("http://127.0.0.1:8080".to_owned()),
                     websocket_url: None,
                     bearer_token_file: None,
+                    oauth: oauth::Arguments::default(),
                     json: true,
                     timeout: 2,
                 };
@@ -18826,6 +18837,7 @@ IFS= read -r end
                 http_url: Some("http://127.0.0.1:8080".to_owned()),
                 websocket_url: None,
                 bearer_token_file: None,
+                oauth: oauth::Arguments::default(),
                 json: true,
                 timeout: 10,
             };

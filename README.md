@@ -1224,7 +1224,7 @@ interactive PKCE OAuth login against an explicit HTTPS MCP server using
 fastmcp inspect --http-url https://mcp.example/mcp \
   --oauth-client-id my-public-cli-client \
   --oauth-issuer https://auth.example \
-  --oauth-scope mcp:read --json
+  --oauth-scope mcp:read --format json
 ```
 
 When `--oauth-client-id` is supplied, the CLI defaults to
@@ -1243,8 +1243,39 @@ renews its credential before a later status read when needed, and respects the
 original command timeout, Task retention and server polling interval. A failed
 read or local interruption preserves the latest admitted snapshot without
 repeating the tool call, submitting Task input, or cancelling remote work.
-This path does not add persistent token storage, saved OAuth/MRTR continuation
-commands, or non-Unix terminal custody.
+
+An accepted Task can be revisited with `fastmcp tasks get`, `watch`, `update`, or
+`cancel` using the same explicit OAuth flags. Each command acquires its own
+memory-only login, always uses modern-only, and defaults to a 300-second budget
+covering login, requests, output, and any terminal input review:
+
+```bash
+fastmcp tasks watch "$TASK_ID" --json \
+  --http-url https://mcp.example/mcp \
+  --oauth-client-id my-public-cli-client \
+  --oauth-issuer https://auth.example \
+  --oauth-scope mcp:read
+```
+
+`tasks update --input-file responses.json` reads a bounded, duplicate-free JSON
+answer map, fetches the current input-required snapshot, validates the answers
+against that snapshot, and submits one update. `--interactive` instead reviews
+the complete input batch on the same controlling terminal used for login.
+Task retention and the original command deadline bound both review and
+submission. `tasks cancel` sends one cancellation request. Update and
+cancellation output acknowledges the request; use `tasks get` or `watch` to
+observe the resulting Task state.
+
+Live `tasks watch` emits the initial snapshot, subscription acknowledgement,
+and changed authoritative snapshots until a terminal Task or `--max-events`.
+An input-required Task remains observable. Up to three clean stream
+terminations can reconnect under the original deadline and retained Task
+lifetime; failed or unauthorized requests are not retried. A live subscription
+retains its original credential while open. Add `--poll` for paced status reads
+that can renew credentials between requests without opening a subscription.
+
+Credentials and core MRTR continuation state are not saved between commands.
+Interactive OAuth requires a Unix controlling terminal.
 
 ### Client request deadlines (current source tree)
 

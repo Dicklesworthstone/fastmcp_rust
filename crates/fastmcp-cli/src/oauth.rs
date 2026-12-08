@@ -15,11 +15,14 @@ use fastmcp_protocol::protocol_policy::ProtocolPolicy;
 
 use super::{CallTaskMode, InspectFormat, OperationBudget, OperationConnection};
 
+#[cfg(feature = "tasks")]
+pub(super) mod tasks;
+
 /// Flattened only into commands that execute through the managed OAuth client.
 // `clap` derives `--oauth-client-id`, `--oauth-issuer`, and `--oauth-scope`
 // directly from these field names.
 #[allow(clippy::struct_field_names)]
-#[derive(clap::Args, Default)]
+#[derive(clap::Args, Clone, Default)]
 pub(super) struct Arguments {
     /// Preregistered public OAuth client ID (S256 PKCE, token authentication
     /// "none"). Selects modern-only HTTPS and needs a Unix controlling terminal.
@@ -27,20 +30,19 @@ pub(super) struct Arguments {
     /// displayed URL in your browser. Login and refresh tokens remain in memory
     /// for this command only. Register /oauth/callback on an IP-literal loopback
     /// redirect with an ephemeral port. OAuth defaults --timeout to 300 seconds.
-    #[arg(long, value_name = "ID", requires_all = ["oauth_issuer", "http_url"],
+    #[arg(long, global = true, value_name = "ID", requires_all = ["oauth_issuer", "http_url"],
         conflicts_with_all = [
             "bearer_token_file", "server", "websocket_url",
-            "legacy_sse_url", "legacy_message_url",
         ])]
     oauth_client_id: Option<String>,
     /// Exact trusted HTTPS authorization-server issuer. Metadata cannot select
     /// another issuer or an endpoint on an unapproved origin.
-    #[arg(long, value_name = "URL", requires = "oauth_client_id")]
+    #[arg(long, global = true, value_name = "URL", requires = "oauth_client_id")]
     oauth_issuer: Option<String>,
     /// Explicit requested scope (repeatable). Discovery validates these against
     /// resource and issuer metadata; omission sends no scope parameter. Peer
     /// challenges cannot widen this selection or trigger automatic relogin.
-    #[arg(long, value_name = "SCOPE", requires = "oauth_client_id")]
+    #[arg(long, global = true, value_name = "SCOPE", requires = "oauth_client_id")]
     oauth_scope: Vec<String>,
 }
 
@@ -157,6 +159,7 @@ impl Connection {
         plan: ClientProtocolPlan,
         budget: OperationBudget,
         mode: CallTaskMode,
+        operation: Option<serde_json::Value>,
     ) -> McpResult<Self> {
         use std::time::Duration;
         use fastmcp_client::http_auth::managed::client::ManagedHttpClient;
@@ -165,12 +168,15 @@ impl Connection {
             .discovery_plan(&plan)?
             .with_timeout(budget.remaining(cx)?.min(Duration::from_secs(120)))
             .map_err(|_| McpError::invalid_params("invalid OAuth discovery deadline"))?;
-        let identity = serde_json::json!({
+        let mut identity = serde_json::json!({
             "resource": plan.modern_post_target(),
             "issuer": arguments.oauth_issuer,
             "clientId": arguments.oauth_client_id,
             "requestedScopes": arguments.oauth_scope,
         });
+        if let Some(operation) = operation {
+            identity["operation"] = operation;
+        }
         let mut terminal = super::interactive_input::Session::open_oauth(cx, identity, budget)
             .map_err(|_| platform_unavailable())?;
         let session = terminal.oauth_login(cx, discovery).await?;
@@ -216,7 +222,7 @@ pub(super) async fn operation(
         let plan = super::http_inspect_protocol_plan(
             connection.http_url.as_deref(), None, None, connection.protocol_policy,
         )?;
-        let mut authorized = Connection::open(cx, &connection.oauth, plan, budget, mode).await?;
+        let mut authorized = Connection::open(cx, &connection.oauth, plan, budget, mode, None).await?;
         let cancellation = McpRequestCancellation::new();
         #[cfg(feature = "tasks")]
         if method == "tools/call" && mode != CallTaskMode::Core {
@@ -351,7 +357,7 @@ pub(super) async fn inspect(
     {
         let budget = OperationBudget::new(timeout)?;
         let acquisition = async {
-            let mut authorized = Connection::open(cx, arguments, plan, budget, CallTaskMode::Core).await?;
+            let mut authorized = Connection::open(cx, arguments, plan, budget, CallTaskMode::Core, None).await?;
             let cancellation = fastmcp_core::McpRequestCancellation::new();
             let client = &mut authorized.client;
             let catalogs = async {
