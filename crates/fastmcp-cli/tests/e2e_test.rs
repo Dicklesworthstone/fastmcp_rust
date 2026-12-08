@@ -3132,6 +3132,7 @@ fn e2e_test_json_report_against_static_protocol_fixture() {
         ("list_tools", "4 tools"),
         ("list_resources", "2 resources"),
         ("list_prompts", "2 prompts"),
+        ("list_resource_templates", "0 resource templates"),
     ] {
         let result = tests
             .iter()
@@ -3374,7 +3375,7 @@ fn e2e_cli_inspect_modern_discovery_planted_negative_rejects_malformed_server_in
 
 #[test]
 fn e2e_cli_test_http_modern_uses_discovery_and_only_advertised_catalogs() {
-    for catalogs in [false, true] {
+    for (catalogs, malformed_templates) in [(false, false), (true, false), (true, true)] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let fixture = spawn_loopback_fixture("HTTP connectivity probes", move |deadline| {
@@ -3406,6 +3407,15 @@ fn e2e_cli_test_http_modern_uses_discovery_and_only_advertised_catalogs() {
                     ("prompts/list", serde_json::json!({
                         "resultType": "complete", "prompts": [{"name": "probe-prompt"}],
                         "ttlMs": 60_000, "cacheScope": "private",
+                    })),
+                    ("resources/templates/list", serde_json::json!({
+                        "resultType": "complete",
+                        "resourceTemplates": if malformed_templates {
+                            serde_json::json!({})
+                        } else {
+                            serde_json::json!([{"name": "file", "uriTemplate": "file:///{path}"}])
+                        },
+                        "nextCursor": "more-templates", "ttlMs": 60_000, "cacheScope": "private",
                     })),
                 ]);
             }
@@ -3439,18 +3449,19 @@ fn e2e_cli_test_http_modern_uses_discovery_and_only_advertised_catalogs() {
             "--json",
         ]);
         wait_for_loopback_fixture(fixture, "HTTP connectivity probes");
-        assert!(output.status.success(), "{}", stderr_str(&output));
+        assert_eq!(output.status.success(), !malformed_templates, "{}", stderr_str(&output));
         let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["schema"], "fastmcp.cli.test/v1");
-        assert_eq!(report["success"], true);
+        assert_eq!(report["success"], !malformed_templates);
         assert_eq!(
             report["tests"][0]["details"],
             "protocol 2026-07-28 over HTTP"
         );
         assert_eq!(report["tests"][1]["name"], "ping");
-        assert_eq!(report["tests"].as_array().unwrap().len(), 5);
-        for index in 2..5 {
-            assert_eq!(report["tests"][index]["success"], true);
+        assert_eq!(report["tests"].as_array().unwrap().len(), 6);
+        assert_eq!(report["tests"][5]["name"], "list_resource_templates");
+        for index in 2..6 {
+            assert_eq!(report["tests"][index]["success"], index != 5 || !malformed_templates);
             assert_eq!(
                 report["tests"][index]["skipped"].as_bool().unwrap_or(false),
                 !catalogs
@@ -3463,6 +3474,12 @@ fn e2e_cli_test_http_modern_uses_discovery_and_only_advertised_catalogs() {
             );
             assert_eq!(report["tests"][3]["details"], "1 resources");
             assert_eq!(report["tests"][4]["details"], "1 prompts");
+            if !malformed_templates {
+                assert_eq!(
+                    report["tests"][5]["details"],
+                    "1 resource templates in the bounded first page; more were omitted"
+                );
+            }
         }
     }
 }
@@ -5276,6 +5293,7 @@ fn e2e_test_modern_only_exercises_every_catalog_of_shipped_echo_server() {
         ("list_tools", "tools"),
         ("list_resources", "resources"),
         ("list_prompts", "prompts"),
+        ("list_resource_templates", "resource templates"),
     ] {
         let details = executed_test_details(&full, name);
         let count = details

@@ -1643,8 +1643,9 @@ portable process-tree containment or a substitute for Windows Job Objects.
 ### Test HTTP connectivity (current source tree)
 
 A CLI built from the current source can test an HTTP server's negotiation,
-liveness, and advertised tools, resources, and prompts without starting a
-subprocess.
+liveness, and advertised catalogs without starting a subprocess. When a server
+advertises resources, `fastmcp test` checks the first page of both
+`resources/list` and `resources/templates/list` and reports each result.
 
 ```bash
 # Modern MCP endpoint

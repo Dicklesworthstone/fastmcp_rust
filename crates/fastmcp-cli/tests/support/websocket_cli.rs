@@ -409,7 +409,7 @@ fn websocket_cli_test_probes_real_catalogs_and_closes() {
     assert_eq!(report["success"], true);
     let tests = report["tests"].as_array().unwrap();
     let names: Vec<_> = tests.iter().map(|test| test["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["initialize", "ping", "list_tools", "list_resources", "list_prompts", "cleanup"]);
+    assert_eq!(names, ["initialize", "ping", "list_tools", "list_resources", "list_prompts", "list_resource_templates", "cleanup"]);
     for test in tests {
         assert_eq!(test["success"], true, "{test}");
         assert_ne!(test["skipped"], true, "{test}");
@@ -417,7 +417,7 @@ fn websocket_cli_test_probes_real_catalogs_and_closes() {
     assert_eq!(tests[0]["details"], "protocol 2026-07-28 over WebSocket");
     assert_eq!(tests[3]["details"], "1 resources");
     assert_eq!(tests[4]["details"], "1 prompts");
-    assert_eq!(tests[5]["details"], "WebSocket connection closed");
+    assert_eq!(tests[6]["details"], "WebSocket connection closed");
     let methods: Vec<_> = fixture
         .requests()
         .iter()
@@ -425,7 +425,7 @@ fn websocket_cli_test_probes_real_catalogs_and_closes() {
         .collect();
     assert_eq!(
         methods,
-        ["server/discover", "server/discover", "tools/list", "resources/list", "prompts/list"]
+        ["server/discover", "server/discover", "tools/list", "resources/list", "prompts/list", "resources/templates/list"]
     );
     fixture.stop();
 }
@@ -508,7 +508,7 @@ fn websocket_cli_default_auto_and_explicit_legacy_use_real_server_verbs() {
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["success"], true);
         let tests = report["tests"].as_array().unwrap();
-        assert_eq!(tests.len(), 6);
+        assert_eq!(tests.len(), 7);
         assert_eq!(
             tests[0]["details"],
             format!("protocol {version} over WebSocket")
@@ -1003,13 +1003,13 @@ fn websocket_cli_test_unadvertised_catalogs_are_skipped() {
     assert!(output.status.success(), "{}", stderr_str(&output));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     let tests = report["tests"].as_array().unwrap();
-    assert_eq!(tests.len(), 6);
-    for test in &tests[2..5] {
+    assert_eq!(tests.len(), 7);
+    for test in &tests[2..6] {
         assert_eq!(test["success"], true);
         assert_eq!(test["skipped"], true);
         assert!(test["details"].as_str().unwrap().starts_with("server did not advertise"));
     }
-    assert_eq!(tests[5]["success"], true);
+    assert_eq!(tests[6]["success"], true);
     assert_eq!(peer.join().unwrap(), ["server/discover", "server/discover", "close"]);
 }
 
@@ -1033,8 +1033,8 @@ fn websocket_cli_test_probe_timeout_retains_cleanup() {
             .as_str()
             .unwrap()
             .ends_with("] WebSocket MCP probe failed"));
-        assert_eq!(tests[5]["name"], "cleanup");
-        assert_eq!(tests[5]["success"], true);
+        assert_eq!(tests[6]["name"], "cleanup");
+        assert_eq!(tests[6]["success"], true);
         assert!(!stdout_str(&output).contains("untrusted-peer-secret"));
         assert!(!stdout_str(&output).contains("subprocess cleanup"));
         assert!(!stdout_str(&output).contains("fastmcpCleanupUnverified"));

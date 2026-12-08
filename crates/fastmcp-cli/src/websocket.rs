@@ -746,11 +746,7 @@ where
         })
         .await,
     ];
-    for (name, capability, method) in [
-        ("list_tools", "tools", "tools/list"),
-        ("list_resources", "resources", "resources/list"),
-        ("list_prompts", "prompts", "prompts/list"),
-    ] {
+    for (name, capability, method) in super::TEST_CATALOGS {
         let result = if capabilities.advertises(capability) {
             run_test(cx, name, async |cx| {
                 client.clear_final_result_cache();
@@ -760,26 +756,7 @@ where
                     client.list_catalog_page(cx, method, serde_json::json!({})),
                 )
                 .await?;
-                let (count, truncated) = match capability {
-                    "tools" => {
-                        let (items, truncated) = inspect_tools_result(response)?;
-                        (items.len(), truncated)
-                    }
-                    "resources" => {
-                        let (items, truncated) = inspect_resources_result(response)?;
-                        (items.len(), truncated)
-                    }
-                    _ => {
-                        let (items, truncated) = inspect_prompts_result(response)?;
-                        (items.len(), truncated)
-                    }
-                };
-                let qualifier = if truncated {
-                    " in the bounded first page; more were omitted"
-                } else {
-                    ""
-                };
-                Ok(format!("{count} {capability}{qualifier}"))
+                super::catalog_probe_details(method, response)
             })
             .await
         } else {

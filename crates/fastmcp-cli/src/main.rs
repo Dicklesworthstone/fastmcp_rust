@@ -5020,7 +5020,6 @@ async fn cmd_test(
     // modern session advertises them in its `server/discover` result, while
     // the legacy `server_capabilities()` model stays empty there.
     let capabilities = stdio_inspect_capabilities(&client)?;
-    let advertised = |member: &str| capabilities.advertises(member).then_some(());
 
     let ping_result = run_test(cx, "ping", async |cx| {
         #[cfg(unix)]
@@ -5045,81 +5044,21 @@ async fn cmd_test(
     }
     results.push(ping_result);
 
-    // Only invoke capability-specific methods the server advertised.
-    let tools_result = if advertised("tools").is_some() {
-        run_test(cx, "list_tools", async |cx| {
-            let (items, truncated) = inspect_tools_result(
-                stdio_inspect_core_request(cx, &mut client, "tools/list").await?,
-            )?;
-            let qualifier = if truncated {
-                " in the bounded first page; more were omitted"
-            } else {
-                ""
-            };
-            Ok(format!("{} tools{qualifier}", items.len()))
-        })
-        .await
-    } else {
-        skipped_test("list_tools", "server did not advertise tools")
-    };
-    if !json_output {
-        finish_test_output(
-            print_test_result(&tools_result, verbose),
-            client.close_with_cx(cx),
-        )
-        .await?;
+    for (name, capability, method) in TEST_CATALOGS {
+        let result = if capabilities.advertises(capability) {
+            run_test(cx, name, async |cx| {
+                let response = stdio_inspect_core_request(cx, &mut client, method).await?;
+                catalog_probe_details(method, response)
+            })
+            .await
+        } else {
+            skipped_test(name, &format!("server did not advertise {capability}"))
+        };
+        if !json_output {
+            finish_test_output(print_test_result(&result, verbose), client.close_with_cx(cx)).await?;
+        }
+        results.push(result);
     }
-    results.push(tools_result);
-
-    let resources_result = if advertised("resources").is_some() {
-        run_test(cx, "list_resources", async |cx| {
-            let (items, truncated) = inspect_resources_result(
-                stdio_inspect_core_request(cx, &mut client, "resources/list").await?,
-            )?;
-            let qualifier = if truncated {
-                " in the bounded first page; more were omitted"
-            } else {
-                ""
-            };
-            Ok(format!("{} resources{qualifier}", items.len()))
-        })
-        .await
-    } else {
-        skipped_test("list_resources", "server did not advertise resources")
-    };
-    if !json_output {
-        finish_test_output(
-            print_test_result(&resources_result, verbose),
-            client.close_with_cx(cx),
-        )
-        .await?;
-    }
-    results.push(resources_result);
-
-    let prompts_result = if advertised("prompts").is_some() {
-        run_test(cx, "list_prompts", async |cx| {
-            let (items, truncated) = inspect_prompts_result(
-                stdio_inspect_core_request(cx, &mut client, "prompts/list").await?,
-            )?;
-            let qualifier = if truncated {
-                " in the bounded first page; more were omitted"
-            } else {
-                ""
-            };
-            Ok(format!("{} prompts{qualifier}", items.len()))
-        })
-        .await
-    } else {
-        skipped_test("list_prompts", "server did not advertise prompts")
-    };
-    if !json_output {
-        finish_test_output(
-            print_test_result(&prompts_result, verbose),
-            client.close_with_cx(cx),
-        )
-        .await?;
-    }
-    results.push(prompts_result);
 
     // Explicit cleanup is part of the test result. A separate live Unix
     // process-group anchor pins group identity while the requested MCP peer
@@ -5170,6 +5109,42 @@ async fn cmd_test(
     } else {
         Err(fastmcp_core::McpError::internal_error("Some tests failed"))
     }
+}
+
+const TEST_CATALOGS: [(&str, &str, &str); 4] = [
+    ("list_tools", "tools", "tools/list"),
+    ("list_resources", "resources", "resources/list"),
+    ("list_prompts", "prompts", "prompts/list"),
+    ("list_resource_templates", "resources", "resources/templates/list"),
+];
+
+fn catalog_probe_details(method: &'static str, response: fastmcp_client::CoreResult) -> McpResult<String> {
+    let (count, truncated, noun) = match method {
+        "tools/list" => {
+            let (items, truncated) = inspect_tools_result(response)?;
+            (items.len(), truncated, "tools")
+        }
+        "resources/list" => {
+            let (items, truncated) = inspect_resources_result(response)?;
+            (items.len(), truncated, "resources")
+        }
+        "prompts/list" => {
+            let (items, truncated) = inspect_prompts_result(response)?;
+            (items.len(), truncated, "prompts")
+        }
+        "resources/templates/list" => {
+            let (items, truncated) =
+                bounded_inspect_page(inspect_resource_templates_page(response)?, method)?;
+            (items.len(), truncated, "resource templates")
+        }
+        _ => return Err(unexpected_inspect_result(method)),
+    };
+    let qualifier = if truncated {
+        " in the bounded first page; more were omitted"
+    } else {
+        ""
+    };
+    Ok(format!("{count} {noun}{qualifier}"))
 }
 
 fn http_test_timeout_error(source: fastmcp_client::RequestTimeoutSource) -> fastmcp_core::McpError {
@@ -5327,11 +5302,7 @@ async fn cmd_test_http(
         })
         .await,
     );
-    for (name, capability, method) in [
-        ("list_tools", "tools", "tools/list"),
-        ("list_resources", "resources", "resources/list"),
-        ("list_prompts", "prompts", "prompts/list"),
-    ] {
+    for (name, capability, method) in TEST_CATALOGS {
         let result = if capabilities.advertises(capability) {
             run_test(cx, name, async |cx| {
                 let response = bounded_http_test(
@@ -5340,26 +5311,7 @@ async fn cmd_test_http(
                     client.request_final_core(cx, method, serde_json::json!({})),
                 )
                 .await?;
-                let (count, truncated) = match capability {
-                    "tools" => {
-                        let (items, truncated) = inspect_tools_result(response)?;
-                        (items.len(), truncated)
-                    }
-                    "resources" => {
-                        let (items, truncated) = inspect_resources_result(response)?;
-                        (items.len(), truncated)
-                    }
-                    _ => {
-                        let (items, truncated) = inspect_prompts_result(response)?;
-                        (items.len(), truncated)
-                    }
-                };
-                let qualifier = if truncated {
-                    " in the bounded first page; more were omitted"
-                } else {
-                    ""
-                };
-                Ok(format!("{count} {capability}{qualifier}"))
+                catalog_probe_details(method, response)
             })
             .await
         } else {
@@ -18323,15 +18275,15 @@ mod tests {
                         None,
                     )
                 };
-                let methods = if inspect {
-                    [
+                let methods: &[&str] = if inspect {
+                    &[
                         "tools/list",
                         "resources/list",
                         "resources/templates/list",
                         "prompts/list",
                     ]
                 } else {
-                    ["ping", "tools/list", "resources/list", "prompts/list"]
+                    &["ping", "tools/list", "resources/list", "prompts/list", "resources/templates/list"]
                 };
                 // Every early exit names itself and what it read on the
                 // inherited stderr, so a failed run shows which step broke.
@@ -18339,7 +18291,8 @@ mod tests {
                     "fail() { printf 'CLI_CORE_SCRIPT exit %s: %s\\n' \"$1\" \"$2\" >&2; exit \"$1\"; }\n",
                 );
                 script.push_str(&handshake);
-                for (index, method) in methods.into_iter().enumerate() {
+                let request_count = methods.len();
+                for (index, &method) in methods.iter().enumerate() {
                     let id = index + 2;
                     // A modern client pings with a stateless `server/discover`
                     // round-trip (115c7252); the peer answers with discovery.
@@ -18417,7 +18370,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":{id},"result":{result}}}'
                         let worker = std::thread::current().id();
                         let mut sibling = sibling_root.spawn(move |_sibling_cx| async move {
                             assert_eq!(std::thread::current().id(), worker);
-                            for id in 2..=5 {
+                            for id in 2..2 + request_count {
                                 let expected = id.to_string();
                                 let started = Instant::now();
                                 let deadline = Instant::now() + SIBLING_OBSERVATION_BOUND;
@@ -18457,7 +18410,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":{id},"result":{result}}}'
                                 }
                                 if cancel { return 1; }
                             }
-                            4
+                            request_count
                         }).unwrap();
                         let args = vec!["-c".to_owned(), script];
                         let outcome = if inspect {
@@ -18510,7 +18463,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":{id},"result":{result}}}'
                         }
                         sibling_root.checkpoint().unwrap();
                         let releases = sibling.join(&sibling_root).await.unwrap();
-                        assert_eq!(releases, if cancel { 1 } else { 4 });
+                        assert_eq!(releases, if cancel { 1 } else { request_count });
                         eprintln!("CLI_CORE_RUNTIME_PROOF {}", serde_json::json!({"inspect": inspect, "modern": modern, "cancel": cancel, "subject": subject, "sameWorker": true, "releasedRequests": releases, "commandCompleted": true, "cleanupVerified": true}));
                         observed_completion.store(true, Ordering::SeqCst);
                     }).unwrap();
