@@ -231,6 +231,53 @@ impl Session {
         }
     }
 
+    /// Human review and every continuation remain inside the managed client's
+    /// original grant, cancellation domain and absolute command deadline.
+    pub(super) async fn managed_operation(
+        &mut self,
+        cx: &Cx,
+        client: &mut fastmcp_client::http_auth::managed::client::ManagedHttpClient,
+        cancellation: &McpRequestCancellation,
+        method: &'static str,
+        parameters: Value,
+    ) -> McpResult<CoreResult> {
+        let respond = self.responder();
+        let deadline = self.reviewer.budget.deadline;
+        let limits = fastmcp_client::sse::SseLimits::with_data_lines(
+            super::CLI_OUTPUT_MAX_BYTES,
+            super::CLI_OUTPUT_MAX_BYTES,
+            4096,
+            4096,
+        )
+        .ok_or_else(|| McpError::internal_error("invalid interactive input SSE limits"))?;
+        let operation = async {
+            let result = match method {
+                "tools/call" => {
+                    client.call_tool_with_async_mrtr_retry_with_cancellation(
+                        cx, cancellation, deadline, target(&parameters, "name")?,
+                        parameters.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                        limits, super::CLI_OUTPUT_MAX_BYTES, respond,
+                    ).await
+                }
+                "resources/read" => {
+                    client.read_resource_with_async_mrtr_retry_with_cancellation(
+                        cx, cancellation, deadline, target(&parameters, "uri")?,
+                        limits, super::CLI_OUTPUT_MAX_BYTES, respond,
+                    ).await
+                }
+                "prompts/get" => {
+                    client.get_prompt_with_async_mrtr_retry_with_cancellation(
+                        cx, cancellation, deadline, target(&parameters, "name")?,
+                        prompt_arguments(&parameters)?, limits, super::CLI_OUTPUT_MAX_BYTES, respond,
+                    ).await
+                }
+                _ => return Err(invalid_operation()),
+            };
+            result.map(CoreResult::Final).map_err(super::oauth::managed_error)
+        };
+        self.wait(cx, cancellation, operation).await
+    }
+
     pub(super) async fn stdio_operation(
         &mut self,
         cx: &Cx,

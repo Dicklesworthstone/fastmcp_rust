@@ -1236,6 +1236,33 @@ off a browser login URL to an IP-literal loopback `/oauth/callback` listener,
 keeps access and refresh tokens strictly in memory for the lifetime of that
 command, and refuses automatic replay after HTTP 401.
 
+OAuth `call`, `read`, and `prompt` also support `--interactive-input` with
+explicit `--input-capability roots`, `sampling`, or `elicitation-form` selections:
+
+```bash
+fastmcp call publish-report --http-url https://mcp.example/mcp \
+  --oauth-client-id my-public-cli-client \
+  --oauth-issuer https://auth.example --oauth-scope mcp:write \
+  --interactive-input --input-capability elicitation-form \
+  --arguments-file arguments.json --timeout 300 --json
+```
+
+The same controlling terminal reviews the issuer, operation, and each complete
+input batch. It accepts one JSON answer map keyed by all request IDs; `/cancel`
+stops without sending another continuation. Each round retains the original
+arguments, advertised capabilities, grant, and command deadline. Login time and
+human review consume that deadline, and credential expiry ends pending review.
+A rejected continuation is not refreshed or replayed. URL elicitation, saved
+continuation files, and interactive Task creation are not admitted on this path.
+
+SDK callers can use the managed client's `call_tool_with_async_mrtr_retry`,
+`read_resource_with_async_mrtr_retry`, and `get_prompt_with_async_mrtr_retry`
+methods, or their `_with_cancellation` variants, with an absolute deadline,
+bounded SSE/response limits, and an asynchronous responder. The native HTTP
+engine validates the whole request batch and exact response keys before each
+continuation. Responder construction and every poll remain guarded by the
+original operation's cancellation and credential lifetime.
+
 With the `tasks` feature, OAuth tool calls also support `--accept-task` to
 return the Task creation receipt immediately and `--wait` to publish that
 receipt before observing completion. Waiting retains the same managed login,

@@ -92,13 +92,23 @@ pub(super) fn validate_operation(
     if connection.server.is_some()
         || connection.websocket_url.is_some()
         || connection.bearer_token_file.is_some()
-        || !connection.input_capability.is_empty()
-        || connection.interactive_input
         || connection.resume_result_file.is_some()
         || connection.input_responses_file.is_some()
     {
         return Err(McpError::invalid_params(
-            "OAuth commands require a single modern-only HTTPS endpoint without bearer files, input capabilities, or saved continuations",
+            "OAuth commands require a single modern-only HTTPS endpoint without bearer files or saved continuations",
+        ));
+    }
+    if connection.interactive_input {
+        super::validate_operation_input_policy(connection)?;
+        if mode != CallTaskMode::Core {
+            return Err(McpError::invalid_params(
+                "interactive OAuth input is available for core call, read and prompt operations, without --accept-task or --wait",
+            ));
+        }
+    } else if !connection.input_capability.is_empty() {
+        return Err(McpError::invalid_params(
+            "OAuth input capabilities require --interactive-input so review and continuation remain on the original login",
         ));
     }
     if mode != CallTaskMode::Core && !cfg!(feature = "tasks") {
@@ -161,6 +171,21 @@ impl Connection {
         mode: CallTaskMode,
         operation: Option<serde_json::Value>,
     ) -> McpResult<Self> {
+        Self::open_with_capabilities(
+            cx, arguments, plan, budget, mode, operation,
+            fastmcp_protocol::ClientCapabilities::default(),
+        ).await
+    }
+
+    async fn open_with_capabilities(
+        cx: &Cx,
+        arguments: &Arguments,
+        plan: ClientProtocolPlan,
+        budget: OperationBudget,
+        mode: CallTaskMode,
+        operation: Option<serde_json::Value>,
+        capabilities: fastmcp_protocol::ClientCapabilities,
+    ) -> McpResult<Self> {
         use std::time::Duration;
         use fastmcp_client::http_auth::managed::client::ManagedHttpClient;
 
@@ -182,6 +207,7 @@ impl Connection {
         let session = terminal.oauth_login(cx, discovery).await?;
         let remaining = budget.remaining(cx)?;
         let builder = super::http_client_builder(plan, None)?
+            .capabilities(capabilities)
             .request_timeout_policy(OperationBudget::request_policy(remaining)?);
         let client = ManagedHttpClient::new(session.clone(), builder, remaining)
             .map_err(managed_error)?;
@@ -222,8 +248,20 @@ pub(super) async fn operation(
         let plan = super::http_inspect_protocol_plan(
             connection.http_url.as_deref(), None, None, connection.protocol_policy,
         )?;
-        let mut authorized = Connection::open(cx, &connection.oauth, plan, budget, mode, None).await?;
+        let identity = json!({
+            "method": method,
+            "target": parameters.get("name").or_else(|| parameters.get("uri")),
+        });
+        let mut authorized = Connection::open_with_capabilities(
+            cx, &connection.oauth, plan, budget, mode, Some(identity),
+            super::operation_input_capabilities(&connection.input_capability),
+        ).await?;
         let cancellation = McpRequestCancellation::new();
+        if connection.interactive_input {
+            return authorized.terminal.managed_operation(
+                cx, &mut authorized.client, &cancellation, method, parameters,
+            ).await.map(Some);
+        }
         #[cfg(feature = "tasks")]
         if method == "tools/call" && mode != CallTaskMode::Core {
             return task_call(cx, &mut authorized, connection, &parameters, budget, mode, &cancellation).await;
@@ -441,6 +479,19 @@ mod tests {
                 assert!(validate_operation(&connection, mode).is_err(), "case {change}");
             }
         }
+    }
+
+    #[test]
+    fn oauth_interactive_input_requires_explicit_safe_capabilities_and_core_mode() {
+        for capability in ["roots", "sampling", "elicitation-form"] {
+            let connection = parse_operation(&["--interactive-input", "--input-capability", capability]);
+            assert_eq!(validate_operation(&connection, CallTaskMode::Core).is_ok(), cfg!(unix));
+            for mode in [CallTaskMode::Receipt, CallTaskMode::Wait] {
+                assert!(validate_operation(&connection, mode).is_err());
+            }
+        }
+        let url = parse_operation(&["--interactive-input", "--input-capability", "elicitation-url"]);
+        assert!(validate_operation(&url, CallTaskMode::Core).is_err());
     }
 
     #[test]

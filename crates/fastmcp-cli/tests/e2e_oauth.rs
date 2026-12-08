@@ -60,6 +60,36 @@ fn cli_oauth_requires_terminal_before_metadata_or_credential_effects() {
     run("no_terminal");
 }
 
+#[test]
+fn cli_oauth_interactive_core_rounds_preserve_identity_answers_and_grant() {
+    run("mrtr_positive");
+}
+
+#[test]
+fn cli_oauth_interactive_cancel_and_unrequested_answer_send_no_continuation() {
+    run("mrtr_cancel");
+    run("mrtr_wrong_input");
+}
+
+#[test]
+fn cli_oauth_interactive_unauthorized_continuation_is_not_refreshed_or_replayed() {
+    run("mrtr_unauthorized");
+}
+
+#[test]
+fn cli_oauth_interactive_review_obeys_original_grant_and_command_deadline() {
+    run("mrtr_expired");
+    run("mrtr_deadline");
+}
+
+#[test]
+fn cli_oauth_interactive_admission_rejects_unsafe_or_detached_continuations() {
+    run("mrtr_url");
+    run("mrtr_manual_only");
+    run("mrtr_saved");
+    run("mrtr_no_terminal");
+}
+
 #[cfg(feature = "tasks")]
 #[test]
 fn cli_oauth_task_receipt_does_not_observe_or_cancel_remote_work() {
@@ -176,10 +206,13 @@ for name, args in [
 (root / 'empty-roots').mkdir()
 task_mode = mode.startswith('task_')
 control_mode = mode.startswith('task_controls_')
+mrtr_mode = mode.startswith('mrtr_')
+MRTR_STATE = 'oauth-mrtr-state-canary-' + secrets.token_urlsafe(18)
+mrtr_requests = []
 backend = subprocess.Popen([fixture, '--http-tasks-ready' if task_mode else '--http-ready', str(root / 'backend.ready')],
     stdout=(root / 'backend.stdout').open('wb'), stderr=(root / 'backend.stderr').open('wb'), start_new_session=True)
 server = None
-events, private_values, codes = [], [], {}
+events, private_values, codes = [], [MRTR_STATE], {}
 lock = threading.RLock()
 access = refresh = None
 token_generation = 0
@@ -191,6 +224,52 @@ def one(fields, key):
     values = fields[key]
     assert len(values) == 1
     return values[0]
+
+def mrtr_answer():
+    return {'form':{'action':'accept','content':{'label':'reviewed'}},
+        'roots':{'roots':[]}, 'sample':{'role':'assistant','model':'operator-supplied',
+            'content':{'type':'text','text':'reviewed sample'}}}
+
+def mrtr_response(request):
+    # An independent live MCP peer checks the CLI's complete continuation
+    # contract through the same real TLS, PKCE and controlling-terminal path.
+    method, params = request['method'], request['params']
+    assert method in ['tools/call','resources/read','prompts/get']
+    previous = [row for row in mrtr_requests if row['method'] == method]
+    capabilities = params['_meta']['io.modelcontextprotocol/clientCapabilities']
+    assert set(capabilities) == {'roots','sampling','elicitation'}, capabilities
+    assert set(capabilities['elicitation']) == {'form'}, capabilities
+    assert params['_meta']['io.modelcontextprotocol/protocolVersion'] == '2026-07-28'
+    assert all(row['id'] != request['id'] for row in previous), 'continuation reused a request ID'
+    semantic = {key:value for key,value in params.items() if key not in ['_meta','requestState','inputResponses']}
+    if previous:
+        original = previous[0]['params']
+        assert semantic == {key:value for key,value in original.items() if key != '_meta'}
+        assert capabilities == original['_meta']['io.modelcontextprotocol/clientCapabilities']
+        assert params['requestState'] == MRTR_STATE + method + str(len(previous))
+        assert params['inputResponses'] == mrtr_answer(), params['inputResponses']
+    else:
+        assert 'requestState' not in params and 'inputResponses' not in params
+    mrtr_requests.append(request)
+    if mode == 'mrtr_unauthorized' and previous:
+        return 401, {'error':'invalid_token'}
+    if len(previous) < 2:
+        return 200, {'jsonrpc':'2.0','id':request['id'],'result':{
+            'resultType':'input_required','requestState':MRTR_STATE + method + str(len(previous) + 1),
+            'ttlMs':-1,'cacheScope':'private','inputRequests':{
+                'form':{'method':'elicitation/create','params':{'message':'Review the label for this operation.',
+                    'requestedSchema':{'type':'object','properties':{'label':{'type':'string','minLength':2}},'required':['label']}}},
+                'roots':{'method':'roots/list'},
+                'sample':{'method':'sampling/createMessage','params':{
+                    'messages':[{'role':'user','content':{'type':'text','text':'Supply a reviewed reply'}}],'maxTokens':16}}}}}
+    result = {'resultType':'complete','ttlMs':0,'cacheScope':'private'}
+    if method == 'tools/call':
+        result.update(content=[{'type':'text','text':'oauth interactive completed'}], isError=False)
+    elif method == 'resources/read':
+        result['contents'] = [{'uri':'test://status','mimeType':'text/plain','text':'oauth interactive completed'}]
+    else:
+        result['messages'] = [{'role':'assistant','content':{'type':'text','text':'oauth interactive completed'}}]
+    return 200, {'jsonrpc':'2.0','id':request['id'],'result':result}
 
 class Peer(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
@@ -268,7 +347,7 @@ class Peer(http.server.BaseHTTPRequestHandler):
                 private_values.extend([access, refresh])
                 events.append({'kind':'token', 'grant':grant, 'generation':token_generation})
                 renew_during_watch = mode == 'task_controls_watch_poll' and login_count == 2 and grant == 'authorization_code'
-                lifetime = 6 if (mode in ['positive','task_wait'] and token_generation == 1) or renew_during_watch else 3600
+                lifetime = 6 if (mode in ['positive','task_wait','mrtr_expired'] and token_generation == 1) or renew_during_watch else 3600
                 value = {'access_token':access, 'refresh_token':refresh, 'token_type':'Bearer', 'expires_in':lifetime, 'scope':'tools:read'}
             return self.respond(200, value)
         assert self.path == '/mcp'
@@ -278,6 +357,9 @@ class Peer(http.server.BaseHTTPRequestHandler):
             'generation':token_generation, 'time':time.monotonic(),
             'task_id':(request.get('params') or {}).get('taskId')})
         assert authorized, 'resource-bound bearer'
+        if mrtr_mode and request['method'] in ['tools/call','resources/read','prompts/get']:
+            status, value = mrtr_response(request)
+            return self.respond(status, value)
         if mode == 'unauthorized' and request['method'] == 'tools/call':
             return self.respond(401, {'error':'invalid_token'})
         if mode == 'task_poll_unauthorized' and request['method'] == 'tasks/get':
@@ -372,7 +454,7 @@ def run_cli(command, label, timeout=30):
     arguments = [binary] + command + ['--http-url',resource, '--oauth-client-id','cli-native', '--oauth-issuer',issuer,
         '--oauth-scope','tools:read', '--timeout',str(timeout)]
     env = dict(os.environ, SSL_CERT_FILE=str(root/'ca.pem'), SSL_CERT_DIR=str(root/'empty-roots'))
-    if mode in ['no_terminal','task_controls_no_terminal']:
+    if mode in ['no_terminal','task_controls_no_terminal','mrtr_no_terminal']:
         result = subprocess.run(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=env, start_new_session=True, timeout=10)
         assert result.returncode != 0 and b'controlling terminal' in result.stdout + result.stderr
@@ -385,6 +467,7 @@ def run_cli(command, label, timeout=30):
     child = None
     terminal = bytearray()
     approved = opened = interrupted = answered = False
+    mrtr_reviewed = 0
     authorization = None
     try:
         child = subprocess.Popen([sys.executable, str(pathlib.Path(__file__).resolve()), 'terminal'] + arguments,
@@ -409,6 +492,20 @@ def run_cli(command, label, timeout=30):
             if not approved and b'oauth-authorize> ' in terminal:
                 approved = True
                 os.write(master, b'no\n' if mode == 'decline' else b'yes\n')
+            if mrtr_mode and terminal.count(b'inputResponses> ') > mrtr_reviewed:
+                mrtr_reviewed += 1
+                assert resource.encode() in terminal and issuer.encode() in terminal
+                method = {'call':'tools/call','read':'resources/read','prompt':'prompts/get'}[command[0]]
+                assert method.encode() in terminal and command[1].encode() in terminal
+                assert MRTR_STATE.encode() not in terminal, 'opaque continuation state was displayed'
+                if mode not in ['mrtr_expired','mrtr_deadline']:
+                    if mode == 'mrtr_cancel' or (mode == 'mrtr_wrong_input' and mrtr_reviewed > 1):
+                        answer = b'/cancel\n'
+                    elif mode == 'mrtr_wrong_input':
+                        answer = b'{"unrequested":{"roots":[]}}\n'
+                    else:
+                        answer = (json.dumps(mrtr_answer()) + '\n').encode()
+                    os.write(master, answer)
             if control_mode and not answered and b'inputResponses> ' in terminal:
                 assert command[:2] == ['tasks','update'] and command[2].encode() in terminal
                 answered = True
@@ -465,6 +562,20 @@ def run_cli(command, label, timeout=30):
             document = documents[0]
         if control_mode:
             pass
+        elif mrtr_mode:
+            if mode == 'mrtr_positive':
+                assert child.returncode == 0 and document['resultType'] == 'complete', (stdout, stderr)
+                assert mrtr_reviewed == 2, 'each round must receive fresh terminal review'
+                if command[0] == 'call':
+                    assert document['content'][0]['text'] == 'oauth interactive completed', document
+                elif command[0] == 'read':
+                    assert document['contents'][0]['text'] == 'oauth interactive completed', document
+                else:
+                    assert document['messages'][0]['content']['text'] == 'oauth interactive completed', document
+            else:
+                assert child.returncode != 0 and document['success'] is False, (stdout, stderr)
+                expected_reviews = 0 if mode in ['mrtr_url','mrtr_manual_only','mrtr_saved'] else 2 if mode == 'mrtr_wrong_input' else 1
+                assert mrtr_reviewed == expected_reviews, (mrtr_reviewed, stdout, stderr)
         elif task_mode and mode != 'task_core':
             assert document['resultType'] == 'task' and document['taskId'], document
             if mode == 'task_receipt':
@@ -611,7 +722,17 @@ try:
         (['call','echo','--arguments','{"message":"oauth-reviewed"}','--json'], 'call'),
         (['read','test://status','--json'], 'read'),
         (['prompt','greeting','--arguments','{"name":"Ada"}','--json'], 'prompt')]
-    if mode != 'positive': commands = [commands[1]]
+    if mode not in ['positive','mrtr_positive']: commands = [commands[1]]
+    if mrtr_mode:
+        commands = commands[1:] if mode == 'mrtr_positive' else [commands[0]]
+        for command, _ in commands:
+            command.extend(['--input-capability','roots','--input-capability','sampling','--input-capability','elicitation-form'])
+            if mode == 'mrtr_saved':
+                command.extend(['--resume-result-file','must-not-be-opened.json','--input-responses-file','must-not-be-opened-answers.json'])
+            elif mode != 'mrtr_manual_only':
+                command.append('--interactive-input')
+            if mode == 'mrtr_url':
+                command.extend(['--input-capability','elicitation-url'])
     if control_mode:
         control_task_id, control_logins = run_task_controls()
         commands = []
@@ -622,7 +743,8 @@ try:
             arguments.update(is_error=mode == 'task_tool_error', delay_ms=3500 if mode == 'task_wait' else 250 if mode == 'task_tool_error' else 10000)
         commands = [(['call',tool,'--arguments',json.dumps(arguments),'--json',
             '--accept-task' if mode == 'task_receipt' else '--wait'], 'task')]
-    for command, label in commands: run_cli(command, label)
+    for command, label in commands:
+        run_cli(command, label, timeout=8 if mode == 'mrtr_deadline' else 30)
     with lock: rows = list(events)
     tokens = [row for row in rows if row['kind'] == 'token']
     calls = [row for row in rows if row['kind'] == 'mcp']
@@ -663,6 +785,19 @@ try:
             assert len(reads) == 1, 'failed Task read was retried'
         if mode == 'task_wait':
             assert any(row['generation'] == 2 for row in reads), 'Task read did not use renewed credential'
+    elif mrtr_mode:
+        precontact = mode in ['mrtr_url','mrtr_manual_only','mrtr_saved','mrtr_no_terminal']
+        if precontact:
+            assert rows == [], 'rejected interactive policy made network or credential effects'
+        else:
+            assert len(tokens) == (3 if mode == 'mrtr_positive' else 1), tokens
+            assert all(row['grant'] == 'authorization_code' for row in tokens), 'MRTR refreshed an active grant'
+            methods = ['tools/call','resources/read','prompts/get'] if mode == 'mrtr_positive' else ['tools/call']
+            for method in methods:
+                observed = [row for row in calls if row['method'] == method]
+                expected = 3 if mode == 'mrtr_positive' else 2 if mode == 'mrtr_unauthorized' else 1
+                assert len(observed) == expected, 'missing continuation, replay or unreviewed submission'
+                assert len({row['generation'] for row in observed}) == 1, 'continuation changed the original grant'
     elif mode == 'positive':
         assert sum(row['grant'] == 'authorization_code' for row in tokens) == 4
         assert sum(row['grant'] == 'refresh_token' for row in tokens) == 1
