@@ -1439,6 +1439,41 @@ first. HTTP negotiation and exact-2024 initialization await that runtime;
 Unix stdio initialization uses the client's yielding receive path. Interrupted
 openings leave the registry cache unchanged, allowing a fresh attempt. Keep
 the caller runtime alive while using a cached legacy HTTP/SSE connection.
+
+Authenticated or private-CA HTTP upstreams use `ProxyHttpUpstreamConfig` with
+`connect_http_with_config`. Supply a gateway-owned `BoundBearerCredential`
+and, when needed, a private root bound to the same exact `CanonicalHttpUrl`
+as the modern upstream POST endpoint:
+
+```rust
+let configuration = ProxyHttpUpstreamConfig::new(plan, client_info, capabilities)
+    .bearer_credential(upstream_credential)
+    .resource_root_certificate(upstream_resource, private_root)?;
+
+let proxy = registry
+    .connect_http_with_config(
+        &cx,
+        "inventory",
+        "inventory-https",
+        configuration_generation,
+        &configuration,
+    )
+    .await?;
+```
+
+Keep the completed configuration and reuse it, or a clone, to share its cached
+connection. Every configuration setter creates a distinct cache identity, so
+changing a credential, private root, or timeout policy cannot return the old
+configuration's client even when the route labels and generation are unchanged.
+Credentials remain bound to their upstream resource and retain the native
+client's expiry and revocation guards during discovery, calls, and subscription
+reads. Credential acquisition and renewal remain gateway responsibilities.
+
+Use `request_timeout_policy` and `subscription_timeout_policy` to bound ordinary
+requests and long-lived observations independently. Continue to apply the
+gateway's explicit proxy consent and route admission; this connection factory
+configures upstream transport security within those existing boundaries.
+
 Use `ProxyClient::catalog_typed_with_cx` or `catalog_with_cx` to fetch HTTP or stdio
 catalogs on that runtime, including every page and its modern cache hints.
 These methods release the route lock while awaiting HTTP I/O or between bounded

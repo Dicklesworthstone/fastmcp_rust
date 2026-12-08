@@ -166,9 +166,10 @@ pub use proxy::ProxyWebSocketClient;
 #[cfg(feature = "proxy")]
 pub use proxy::{
     FinalProgressCallback, ProgressCallback, ProxyAsyncRequest, ProxyBackend, ProxyCatalog,
-    ProxyCatalogCacheHint, ProxyClient, ProxyFinalCatalog, ProxyLegacyPeerNotifications,
-    ProxyMemoryClient, ProxyPromptCatalog, ProxyResourceCatalog, ProxyResourceTemplateCatalog,
-    ProxyToolCatalog, ProxyTypedCatalog, ProxyUpstreamAdapter, ProxyUpstreamBinding,
+    ProxyCatalogCacheHint, ProxyClient, ProxyFinalCatalog, ProxyHttpUpstreamConfig,
+    ProxyLegacyPeerNotifications, ProxyMemoryClient, ProxyPromptCatalog, ProxyResourceCatalog,
+    ProxyResourceTemplateCatalog, ProxyToolCatalog, ProxyTypedCatalog, ProxyUpstreamAdapter,
+    ProxyUpstreamBinding,
     ProxyUpstreamBindingRegistry,
 };
 #[cfg(feature = "proxy")]

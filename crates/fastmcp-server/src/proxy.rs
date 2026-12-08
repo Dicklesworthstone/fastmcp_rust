@@ -8695,6 +8695,124 @@ struct LiveHttpBindingKey {
     bundle: HttpEndpointBundleKey,
     client_info_wire: Vec<u8>,
     client_capabilities_wire: Vec<u8>,
+    configuration_identity: Option<ProxyHttpConfigurationIdentity>,
+}
+
+/// Identity retained by both an immutable configuration and its cached clients.
+/// Keeping the allocation alive in the key prevents reuse after an old
+/// configuration is dropped. Credential or certificate bytes never enter keys.
+#[derive(Clone, Debug)]
+struct ProxyHttpConfigurationIdentity(Arc<()>);
+
+impl ProxyHttpConfigurationIdentity {
+    fn new() -> Self {
+        Self(Arc::new(()))
+    }
+}
+
+impl PartialEq for ProxyHttpConfigurationIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ProxyHttpConfigurationIdentity {}
+
+impl std::hash::Hash for ProxyHttpConfigurationIdentity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&Arc::as_ptr(&self.0), state);
+    }
+}
+
+/// Immutable native HTTP configuration for one trusted proxy upstream.
+///
+/// Credentials and private roots come from the gateway's own deployment
+/// configuration. They are bound to one exact HTTPS resource by the native
+/// client; downstream authentication and forwarding headers never supply them.
+/// This does not acquire or refresh OAuth tokens, or replace the separately
+/// required proxy consent and route admission in a consent-bound deployment.
+///
+/// Clones retain one cache identity. Every setter creates a new identity, even
+/// when route labels and the configuration generation stay the same. Keep and
+/// reuse the completed configuration to share an established upstream. Changing
+/// a credential or trust policy cannot return a client from the old partition.
+/// Diagnostics never include credentials or certificate material.
+#[derive(Clone, Debug)]
+pub struct ProxyHttpUpstreamConfig {
+    builder: ClientBuilder,
+    client_info: ClientInfo,
+    client_capabilities: ClientCapabilities,
+    identity: ProxyHttpConfigurationIdentity,
+}
+
+impl ProxyHttpUpstreamConfig {
+    /// Configures the gateway's upstream protocol plan and client identity.
+    #[must_use]
+    pub fn new(
+        protocol_plan: ClientProtocolPlan,
+        client_info: ClientInfo,
+        client_capabilities: ClientCapabilities,
+    ) -> Self {
+        Self {
+            builder: ClientBuilder::new()
+                .protocol_plan(protocol_plan)
+                .client_info(client_info.name.clone(), client_info.version.clone())
+                .capabilities(client_capabilities.clone()),
+            client_info,
+            client_capabilities,
+            identity: ProxyHttpConfigurationIdentity::new(),
+        }
+    }
+
+    /// Supplies a caller-acquired credential for the exact modern HTTPS POST
+    /// endpoint. The native client refuses a mismatching resource, legacy
+    /// fallback, redirects, and expired or revoked credentials before dispatch.
+    /// Discovery, calls, and subscription readers retain the same live guard.
+    #[must_use]
+    pub fn bearer_credential(
+        mut self,
+        credential: fastmcp_client::http_auth::BoundBearerCredential,
+    ) -> Self {
+        self.builder = self.builder.http_bearer_credential(credential);
+        self.identity = ProxyHttpConfigurationIdentity::new();
+        self
+    }
+
+    /// Adds one private root for the exact modern HTTPS resource. The native
+    /// client's bounded certificate admission applies before any connection;
+    /// trust cannot spill into another endpoint or a legacy fallback route.
+    pub fn resource_root_certificate(
+        mut self,
+        resource: CanonicalHttpUrl,
+        certificate: asupersync::tls::Certificate,
+    ) -> Result<Self, fastmcp_client::http_executor::ModernHttpExecutorError> {
+        self.builder = self
+            .builder
+            .http_resource_root_certificate(resource, certificate)?;
+        self.identity = ProxyHttpConfigurationIdentity::new();
+        Ok(self)
+    }
+
+    /// Sets the native client's validated ordinary-request idle and absolute
+    /// bounds. The same policy covers discovery and subsequent upstream calls.
+    #[must_use]
+    pub fn request_timeout_policy(mut self, policy: fastmcp_client::RequestTimeoutPolicy) -> Self {
+        self.builder = self.builder.request_timeout_policy(policy);
+        self.identity = ProxyHttpConfigurationIdentity::new();
+        self
+    }
+
+    /// Sets the native client's idle and absolute bounds for catalog and task
+    /// subscription streams independently of ordinary request timeouts.
+    #[must_use]
+    pub fn subscription_timeout_policy(
+        mut self,
+        policy: fastmcp_client::SubscriptionTimeoutPolicy,
+    ) -> Self {
+        self.builder = self.builder.subscription_timeout_policy(policy);
+        self.identity = ProxyHttpConfigurationIdentity::new();
+        self
+    }
 }
 
 /// One cached native HTTP upstream selected by an immutable protocol plan.
@@ -11969,6 +12087,60 @@ impl ProxyUpstreamBindingRegistry {
         client_info: ClientInfo,
         client_capabilities: ClientCapabilities,
     ) -> McpResult<ProxyClient> {
+        let configuration =
+            ProxyHttpUpstreamConfig::new(protocol_plan, client_info, client_capabilities);
+        self.connect_http_configured(
+            cx,
+            route_identity,
+            transport_identity,
+            configuration_generation,
+            &configuration,
+            None,
+        )
+        .await
+    }
+
+    /// Opens and caches an upstream with deployment-owned credentials, private
+    /// CA trust, and timeout policies through the shipped native HTTP client.
+    ///
+    /// The exact endpoint, protocol plan, route, generation, and immutable
+    /// configuration identity all partition the cache. Reusing a configuration
+    /// or its clone shares that connection; a changed configuration never
+    /// inherits another credential's client. The native client revalidates the
+    /// resource-bound credential for every call and active response reader.
+    /// Authenticated intent never becomes an anonymous or legacy fallback.
+    ///
+    /// This uses the same route binding, selected-era admission, cancellation,
+    /// and gateway header reconstruction as [`Self::connect_http_with_protocol_plan`].
+    /// No downstream context, bearer string, or raw header map is accepted.
+    pub async fn connect_http_with_config(
+        &mut self,
+        cx: &Cx,
+        route_identity: &str,
+        transport_identity: &str,
+        configuration_generation: u64,
+        configuration: &ProxyHttpUpstreamConfig,
+    ) -> McpResult<ProxyClient> {
+        self.connect_http_configured(
+            cx,
+            route_identity,
+            transport_identity,
+            configuration_generation,
+            configuration,
+            Some(configuration.identity.clone()),
+        )
+        .await
+    }
+
+    async fn connect_http_configured(
+        &mut self,
+        cx: &Cx,
+        route_identity: &str,
+        transport_identity: &str,
+        configuration_generation: u64,
+        configuration: &ProxyHttpUpstreamConfig,
+        configuration_identity: Option<ProxyHttpConfigurationIdentity>,
+    ) -> McpResult<ProxyClient> {
         let context = McpContext::new(cx.clone(), 0);
         context.ensure_live()?;
         if route_identity.is_empty() || transport_identity.is_empty() {
@@ -11976,6 +12148,9 @@ impl ProxyUpstreamBindingRegistry {
                 "Upstream route and transport identities must be non-empty",
             ));
         }
+        let protocol_plan = configuration.builder.selected_protocol_plan();
+        let client_info = &configuration.client_info;
+        let client_capabilities = &configuration.client_capabilities;
         let bundle = protocol_plan.http_endpoints().ok_or_else(|| {
             McpError::invalid_params("An HTTP proxy upstream requires an HTTP client protocol plan")
         })?;
@@ -11984,25 +12159,33 @@ impl ProxyUpstreamBindingRegistry {
             transport_identity: transport_identity.to_owned(),
             configuration_generation,
             bundle: bundle.key(),
-            client_info_wire: serialized_cache_identity(&client_info, "clientInfo")?,
+            client_info_wire: serialized_cache_identity(client_info, "clientInfo")?,
             client_capabilities_wire: serialized_cache_identity(
-                &client_capabilities,
+                client_capabilities,
                 "clientCapabilities",
             )?,
+            configuration_identity: configuration_identity.clone(),
         };
         if let Some(existing) = self.live_http.get(&key) {
             return Ok(existing.clone());
         }
 
         let connection = Box::pin(await_proxy_request_or_cancellation(&context, async {
-            ClientHttpConnection::connect(
-                cx,
-                protocol_plan.clone(),
-                client_info.clone(),
-                client_capabilities.clone(),
-            )
-            .await
-            .map_err(|error| {
+            // The historical anonymous factory retains its existing exact-2024
+            // reverse-capability behavior. Explicit configurations use the
+            // builder's credential/trust/timeout and callback admission.
+            let connection = if configuration_identity.is_some() {
+                configuration.builder.clone().connect_http_with_cx(cx).await
+            } else {
+                ClientHttpConnection::connect(
+                    cx,
+                    protocol_plan.clone(),
+                    client_info.clone(),
+                    client_capabilities.clone(),
+                )
+                .await
+            };
+            connection.map_err(|error| {
                 McpError::internal_error(format!("HTTP proxy upstream connect failed: {error}"))
             })
         }))
@@ -12016,8 +12199,8 @@ impl ProxyUpstreamBindingRegistry {
             binding,
             connection,
             cx.clone(),
-            client_info,
-            client_capabilities,
+            client_info.clone(),
+            client_capabilities.clone(),
         ));
         // Selecting the legacy SSE adapter only authorizes the exact-2024
         // lifecycle. Do not expose or cache an era binding until that

@@ -561,9 +561,9 @@ pub mod server {
     #[cfg(feature = "proxy")]
     pub use fastmcp_server::{
         FinalProgressCallback, ProxyAsyncRequest, ProxyBackend, ProxyCatalog,
-        ProxyCatalogCacheHint, ProxyClient, ProxyFinalCatalog, ProxyMemoryClient,
-        ProxyPromptCatalog, ProxyResourceCatalog, ProxyResourceTemplateCatalog, ProxyToolCatalog,
-        ProxyTypedCatalog, ProxyUpstreamAdapter, ProxyUpstreamBinding,
+        ProxyCatalogCacheHint, ProxyClient, ProxyFinalCatalog, ProxyHttpUpstreamConfig,
+        ProxyMemoryClient, ProxyPromptCatalog, ProxyResourceCatalog, ProxyResourceTemplateCatalog,
+        ProxyToolCatalog, ProxyTypedCatalog, ProxyUpstreamAdapter, ProxyUpstreamBinding,
         ProxyUpstreamBindingRegistry,
     };
     #[cfg(all(feature = "proxy", feature = "tasks"))]
@@ -1094,8 +1094,9 @@ pub use fastmcp_protocol::ProgressParams;
 #[cfg(feature = "proxy")]
 pub use fastmcp_server::{
     FinalProgressCallback, ProxyAsyncRequest, ProxyBackend, ProxyCatalog, ProxyCatalogCacheHint,
-    ProxyClient, ProxyFinalCatalog, ProxyLegacyPeerNotifications, ProxyMemoryClient,
-    ProxyPromptCatalog, ProxyResourceCatalog, ProxyResourceTemplateCatalog, ProxyToolCatalog,
+    ProxyClient, ProxyFinalCatalog, ProxyHttpUpstreamConfig, ProxyLegacyPeerNotifications,
+    ProxyMemoryClient, ProxyPromptCatalog, ProxyResourceCatalog, ProxyResourceTemplateCatalog,
+    ProxyToolCatalog,
     ProxyTypedCatalog, ProxyUpstreamAdapter, ProxyUpstreamBinding, ProxyUpstreamBindingRegistry,
 };
 
@@ -4029,8 +4030,8 @@ pub mod modern {
     pub use fastmcp_server::ProxyWebSocketClient;
     #[cfg(feature = "proxy")]
     pub use fastmcp_server::{
-        FinalProgressCallback, ProxyMemoryClient, ProxyUpstreamAdapter, ProxyUpstreamBinding,
-        ProxyUpstreamBindingRegistry,
+        FinalProgressCallback, ProxyHttpUpstreamConfig, ProxyMemoryClient, ProxyUpstreamAdapter,
+        ProxyUpstreamBinding, ProxyUpstreamBindingRegistry,
     };
     #[cfg(all(feature = "proxy", feature = "tasks"))]
     pub use fastmcp_server::{
@@ -15481,8 +15482,8 @@ pub mod prelude {
     #[cfg(feature = "proxy")]
     pub use crate::{
         FinalProgressCallback, ProxyAsyncRequest, ProxyBackend, ProxyCatalog,
-        ProxyCatalogCacheHint, ProxyClient, ProxyFinalCatalog, ProxyMemoryClient,
-        ProxyProgressCallback, ProxyPromptCatalog, ProxyResourceCatalog,
+        ProxyCatalogCacheHint, ProxyClient, ProxyFinalCatalog, ProxyHttpUpstreamConfig,
+        ProxyMemoryClient, ProxyProgressCallback, ProxyPromptCatalog, ProxyResourceCatalog,
         ProxyResourceTemplateCatalog, ProxyToolCatalog, ProxyTypedCatalog, ProxyUpstreamAdapter,
         ProxyUpstreamBinding, ProxyUpstreamBindingRegistry,
     };

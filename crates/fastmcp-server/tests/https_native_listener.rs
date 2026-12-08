@@ -31,6 +31,10 @@
 // is filed apart.
 #![recursion_limit = "256"]
 
+#[cfg(feature = "proxy")]
+#[path = "https_native_listener/proxy_http_security.rs"]
+mod proxy_http_security;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{
