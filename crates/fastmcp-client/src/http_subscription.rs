@@ -502,6 +502,10 @@ impl WatchState {
         match event {
             Some(ModernHttpSubscriptionListenEvent::Acknowledged { accepted_filter }) => {
                 if let Some(recovery) = self.recovery.take() {
+                    // Callers can fetch and cache results between ObservationGap
+                    // and this acknowledgement. A change during that interval
+                    // could not invalidate those results through this listener.
+                    client.clear_final_result_cache();
                     Ok(Some(HttpSubscriptionWatchEvent::Recovered {
                         previous_request_id: recovery.previous_request_id,
                         request_id,
@@ -1007,17 +1011,22 @@ mod tests {
                     reconnection_attempt: 1
                 }
             ));
-            assert_ne!(
-                stale_generation,
-                client
-                    .final_result_cache
-                    .begin_fetch(&FinalCacheResultSet::Tools)
-            );
+            let gap_generation = client
+                .final_result_cache
+                .begin_fetch(&FinalCacheResultSet::Tools);
+            assert_ne!(stale_generation, gap_generation);
             assert!(
                 matches!(next(&runtime, &cx, &mut client, &mut watch), HttpSubscriptionWatchEvent::Recovered {
                 previous_request_id: RequestId::Number(2), request_id: RequestId::Number(3),
                 reconnection_attempt: 1, accepted_filter
             } if accepted_filter.prompts_list_changed.is_none())
+            );
+            assert_ne!(
+                gap_generation,
+                client
+                    .final_result_cache
+                    .begin_fetch(&FinalCacheResultSet::Tools),
+                "fetches started during the observation gap must expire at recovery"
             );
             assert!(matches!(
                 next(&runtime, &cx, &mut client, &mut watch),
