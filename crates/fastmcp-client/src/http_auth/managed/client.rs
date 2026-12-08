@@ -34,6 +34,7 @@ mod catalog;
 mod core_listen;
 mod cursors;
 mod extensions;
+mod mrtr;
 pub(crate) use catalog::CatalogCollector;
 pub use catalog::{CatalogError, CatalogLimits, Collected as CatalogCollection, ManagedCatalog};
 use cursors::{CatalogKind, CursorLedger};
@@ -582,7 +583,13 @@ impl ManagedHttpClient {
         let deadline = match self
             .session
             .check(cx, cancellation)
-            .and_then(|()| deadline_after(cx, self.operation_timeout))
+            .and_then(|()| {
+                let timeout = match &call {
+                    Call::Mrtr(request) => request.remaining_timeout(self.operation_timeout)?,
+                    _ => self.operation_timeout,
+                };
+                deadline_after(cx, timeout)
+            })
         {
             Ok(deadline) => deadline,
             Err(error) => {
@@ -727,6 +734,7 @@ enum Call<'a> {
         name: &'a str,
         arguments: Value,
     },
+    Mrtr(mrtr::Request<'a>),
     Reviewed {
         arguments: Value,
         reviewed: &'a ReviewedToolHeaders,
@@ -815,6 +823,9 @@ impl<'a> Call<'a> {
                 client
                     .call_tool_with_cancellation(cx, cancellation, name, arguments)
                     .await
+            }
+            Self::Mrtr(request) => {
+                request.dispatch(cx, cancellation, client, boundary).await
             }
             Self::Reviewed {
                 arguments,
