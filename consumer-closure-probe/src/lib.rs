@@ -1177,7 +1177,7 @@ pub fn probe_facade_http_endpoint_stats_and_trace_closure(
     let _: Option<fastmcp_rust::modern::StatsSnapshot> = server.stats();
     let _: Option<&fastmcp_rust::modern::ServerStats> = server.stats_collector();
     let _: usize = server.terminate_subscription_streams();
-    let _ep_from_server: Result<
+    let _: Result<
         fastmcp_rust::modern::ServerHttpEndpoint,
         fastmcp_rust::modern::ServerHttpEndpointError,
     > = server.into_http_endpoint();

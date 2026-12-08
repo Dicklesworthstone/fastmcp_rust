@@ -1593,7 +1593,7 @@ fn facade_server_http_endpoint_stats_subscriptions_and_trace_context_closure() {
     );
 
     // 2. Server::terminate_subscription_streams() lifecycle control.
-    let _sub_handle = stats_server
+    let sub_handle = stats_server
         .open_subscription_listen(
             RequestId::Number(1),
             SubscriptionFilter {
@@ -1608,11 +1608,27 @@ fn facade_server_http_endpoint_stats_subscriptions_and_trace_context_closure() {
         1,
         "terminate_subscription_streams must terminate the live listener"
     );
+    drop(sub_handle);
     assert_eq!(
         stats_server.terminate_subscription_streams(),
         0,
         "second terminate_subscription_streams must observe zero remaining listeners"
     );
+
+    // Unconditional ModernOnly planted negative (RH-5) for build_http_endpoint:
+    // zero subscription keepalive interval must fail closed with InvalidConfiguration.
+    let mut bad_modern_cfg = HttpServerConfig::new();
+    bad_modern_cfg.subscription_keepalive_interval = Some(Duration::ZERO);
+    let bad_modern_ep: ServerHttpEndpointError =
+        ServerBuilder::new("modern-bad-keepalive", "1.0.0")
+            .http_config(bad_modern_cfg)
+            .build_http_endpoint()
+            .err()
+            .expect("zero subscription keepalive interval must fail closed");
+    assert!(matches!(
+        bad_modern_ep,
+        ServerHttpEndpointError::InvalidConfiguration(_)
+    ));
 
     // 3. Dual-era stats + build_http_endpoint / into_http_endpoint + planted negative (RH-5).
     #[cfg(feature = "legacy-2024-11-05")]
@@ -1620,7 +1636,7 @@ fn facade_server_http_endpoint_stats_subscriptions_and_trace_context_closure() {
         let auto_srv = fastmcp_rust::auto::ServerBuilder::new("auto-ep", "1.0.0").build();
         assert!(auto_srv.stats().is_some() && auto_srv.stats_collector().is_some());
         assert_eq!(auto_srv.terminate_subscription_streams(), 0);
-        let _auto_ep: ServerHttpEndpoint = auto_srv
+        let _: ServerHttpEndpoint = auto_srv
             .into_http_endpoint("http://127.0.0.1")
             .expect("auto::Server::into_http_endpoint succeeds for valid plain HTTP origin");
 
@@ -1642,10 +1658,10 @@ fn facade_server_http_endpoint_stats_subscriptions_and_trace_context_closure() {
         let legacy_srv = fastmcp_rust::legacy_2024::ServerBuilder::new("legacy-ep", "1.0.0")
             .build();
         assert!(legacy_srv.stats().is_some() && legacy_srv.stats_collector().is_some());
-        let _legacy_ep: ServerHttpEndpoint = legacy_srv
+        let _: ServerHttpEndpoint = legacy_srv
             .into_http_endpoint("http://127.0.0.1")
             .expect("legacy_2024::Server::into_http_endpoint succeeds");
-        let _legacy_built: ServerHttpEndpoint =
+        let _: ServerHttpEndpoint =
             fastmcp_rust::legacy_2024::ServerBuilder::new("legacy-ep-2", "1.0.0")
                 .build_http_endpoint("http://127.0.0.1")
                 .expect("legacy_2024::ServerBuilder::build_http_endpoint succeeds");
