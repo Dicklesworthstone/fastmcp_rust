@@ -18289,9 +18289,14 @@ mod tests {
             Some(&serde_json::json!({}))
         );
 
+        let client_impl = ClientInfo {
+            name: "client".to_owned(),
+            version: "1.0.0".to_owned(),
+        }
+        .to_implementation();
         let req = super::build_modern_request_with_extensions(
             "/mcp",
-            &ClientInfo::new("client", "1.0.0").to_implementation(),
+            &client_impl,
             &client_capabilities,
             TOOLS_CALL,
             serde_json::json!({"name": "echo", "arguments": {}}),
@@ -18337,7 +18342,7 @@ mod tests {
         let empty = BTreeMap::new();
         let stripped = super::build_modern_request_with_extensions(
             "/mcp",
-            &ClientInfo::new("client", "1.0.0").to_implementation(),
+            &client_impl,
             &client_capabilities,
             "tools/list",
             serde_json::json!({}),
