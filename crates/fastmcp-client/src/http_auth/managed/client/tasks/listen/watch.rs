@@ -10,8 +10,8 @@ use fastmcp_protocol::tasks_extension::task_subscription_ids;
 use fastmcp_protocol::{RequestId, SubscriptionFilter};
 
 use super::super::{
-    MAX_TASK_RESPONSE_BYTES, ManagedHttpClient, ManagedHttpClientError, TaskCall, TaskResult,
-    checkpoint, task_sse_limits,
+    MAX_TASK_RESPONSE_BYTES, ManagedHttpClient, ManagedHttpClientError, ManagedTaskObservation,
+    TaskCall, TaskResult, checkpoint, task_sse_limits,
 };
 use super::{EventBudget, MAX_NOTIFICATIONS, MAX_PAYLOAD_BYTES, refusal};
 use crate::http_executor::ModernHttpSubscriptionListenEvent;
@@ -103,10 +103,10 @@ impl WatchRequest {
         request_id: RequestId,
     ) -> Result<TaskResult, HttpClientError> {
         let first = Box::pin(self.snapshot(cx, cancellation, client, request_id)).await?;
-        if !matches!(&first.task, FinalTask::Working(_)) {
-            return Ok(TaskResult::Get(Box::new(first)));
+        let mut observation = ManagedTaskObservation::new(cx, &self.task_id, first)?;
+        if !matches!(&observation.latest.task, FinalTask::Working(_)) {
+            return Ok(TaskResult::Get(Box::new(observation.latest)));
         }
-        drop(first);
 
         let mut filter = SubscriptionFilter::default();
         super::set_task_subscription_ids(&mut filter, vec![self.task_id.clone()])
@@ -117,10 +117,14 @@ impl WatchRequest {
         // Frame overhead is bounded independently of admitted event payloads.
         let limits = task_sse_limits()?;
         let listen_id = client.next_request_id()?;
-        let mut listener = client
-            .connection
-            .open_subscriptions_listener(cx, listen_id, filter, limits)
-            .await
+        let mut listener = observation
+            .guard(
+                cx,
+                client
+                    .connection
+                    .open_subscriptions_listener(cx, listen_id, filter, limits),
+            )
+            .await?
             .map_err(HttpClientError::Connection)?;
         let mut acknowledged = false;
         loop {
@@ -128,9 +132,9 @@ impl WatchRequest {
             // original managed operation retain their finite idle/deadline bounds.
             asupersync::runtime::yield_now().await;
             checkpoint(cx, cancellation)?;
-            let event = listener
-                .next_event(cx)
-                .await
+            let event = observation
+                .guard(cx, listener.next_event(cx))
+                .await?
                 .map_err(|error| {
                     HttpClientError::Connection(ClientHttpConnectionError::SubscriptionsListen(
                         error,
@@ -154,6 +158,11 @@ impl WatchRequest {
                 ModernHttpSubscriptionListenEvent::TaskNotification(notification)
                     if acknowledged && notification.params.task.base().task_id == self.task_id =>
                 {
+                    crate::task_wait::admit_identity(
+                        &observation.latest.task,
+                        &notification.params.task,
+                    )
+                    .map_err(HttpClientError::CoreResult)?;
                     false
                 }
                 ModernHttpSubscriptionListenEvent::Terminal { .. } if acknowledged => true,
@@ -166,12 +175,17 @@ impl WatchRequest {
             // Reconcile notifications as hints, so a buffered old Working event
             // cannot overwrite a later input-required or terminal snapshot.
             let request_id = client.next_request_id()?;
-            let current = Box::pin(self.snapshot(cx, cancellation, client, request_id)).await?;
-            if !matches!(&current.task, FinalTask::Working(_)) {
+            let current = observation
+                .guard(
+                    cx,
+                    Box::pin(self.snapshot(cx, cancellation, client, request_id)),
+                )
+                .await??;
+            observation.accept(cx, current)?;
+            if !matches!(&observation.latest.task, FinalTask::Working(_)) {
                 listener.cancel();
-                return Ok(TaskResult::Get(Box::new(current)));
+                return Ok(TaskResult::Get(Box::new(observation.latest)));
             }
-            drop(current);
             if ended {
                 // Stream completion is not task completion. The final snapshot
                 // closes that last race without reconnecting or inventing success.
@@ -192,6 +206,10 @@ impl ManagedHttpClient {
     /// no notification is emitted. Subsequent admitted notifications trigger
     /// fresh snapshots; buffered notifications never overwrite newer state.
     /// No periodic polling is performed while the subscription is quiet.
+    /// Every snapshot retains the original Task ID and creation instant. Finite
+    /// Task retention bounds opening, quiet ingress, and reconciliation; an
+    /// authoritative TTL change is accepted only while the prior snapshot is
+    /// still live. Even an actionable first snapshot must have live retention.
     ///
     /// A successful result is never Working, but is not necessarily a successful
     /// task: inspect `result.task` for InputRequired, Completed, Failed or Cancelled.

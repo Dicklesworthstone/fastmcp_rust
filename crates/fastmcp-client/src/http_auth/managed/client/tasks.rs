@@ -186,6 +186,83 @@ fn poll_interval(task: &FinalTask, minimum: Duration) -> Result<Duration, HttpCl
     Ok(minimum.max(Duration::from_millis(millis)))
 }
 
+// Retain one admitted snapshot across both polling and subscription watches.
+// A server may change retention, but may not revive an expired observation or
+// replace the original Task with another creation using the same opaque ID.
+struct ManagedTaskObservation {
+    latest: FinalGetTaskResult,
+    observation: crate::task_wait::HttpTaskWatchObservation,
+    caller: Cx,
+}
+
+impl ManagedTaskObservation {
+    fn new(
+        cx: &Cx,
+        expected: &FinalTaskId,
+        latest: FinalGetTaskResult,
+    ) -> Result<Self, HttpClientError> {
+        if &latest.task.base().task_id != expected {
+            return Err(HttpClientError::CoreResult(McpError::invalid_request(
+                "Managed task observation returned a different task identity",
+            )));
+        }
+        crate::task_wait::admit_identity(&latest.task, &latest.task)
+            .map_err(HttpClientError::CoreResult)?;
+        let observation = crate::task_wait::HttpTaskWatchObservation::new(cx, &latest.task)
+            .map_err(HttpClientError::CoreResult)?;
+        let caller = observation.caller_for(cx);
+        let retained = Self {
+            latest,
+            observation,
+            caller,
+        };
+        retained.ensure_live(cx)?;
+        Ok(retained)
+    }
+
+    fn stopped(reason: FinalTaskWaitOutcome) -> HttpClientError {
+        HttpClientError::CoreResult(match reason {
+            FinalTaskWaitOutcome::ObservationCancelled | FinalTaskWaitOutcome::DeadlineElapsed => {
+                McpError::request_cancelled()
+            }
+            FinalTaskWaitOutcome::TaskExpired => {
+                McpError::invalid_request("Managed task retention expired during observation")
+            }
+            _ => McpError::invalid_request("Managed task observation has no usable timer"),
+        })
+    }
+
+    fn ensure_live(&self, cx: &Cx) -> Result<(), HttpClientError> {
+        self.observation
+            .stop(&self.caller, cx)
+            .map_or(Ok(()), |reason| Err(Self::stopped(reason)))
+    }
+
+    async fn guard<T>(
+        &self,
+        cx: &Cx,
+        operation: impl std::future::Future<Output = T>,
+    ) -> Result<T, HttpClientError> {
+        self.observation
+            .guard(&self.caller, cx, operation)
+            .await
+            .map_err(Self::stopped)
+    }
+
+    fn accept(&mut self, cx: &Cx, next: FinalGetTaskResult) -> Result<(), HttpClientError> {
+        // Recheck the old lifetime before allowing an authoritative TTL change.
+        self.ensure_live(cx)?;
+        crate::task_wait::admit_identity(&self.latest.task, &next.task)
+            .map_err(HttpClientError::CoreResult)?;
+        self.observation
+            .refresh_retention(&self.caller, &next.task)
+            .map_err(HttpClientError::CoreResult)?;
+        self.ensure_live(cx)?;
+        self.latest = next;
+        Ok(())
+    }
+}
+
 impl TaskCall<'_> {
     pub(super) async fn dispatch(
         self,
@@ -259,28 +336,44 @@ impl TaskCall<'_> {
                 minimum_interval,
                 max_polls,
             } => {
-                let mut request_id = id;
+                let first = client
+                    .connection
+                    .get_task_final(cx, id, task_id.clone(), MAX_TASK_RESPONSE_BYTES)
+                    .await
+                    .map_err(HttpClientError::Connection)?;
+                checkpoint(cx, cancellation)?;
+                let mut observation = ManagedTaskObservation::new(cx, &task_id, first)?;
                 for poll in 0..max_polls {
                     checkpoint(cx, cancellation)?;
-                    let result = client
-                        .connection
-                        .get_task_final(cx, request_id, task_id.clone(), MAX_TASK_RESPONSE_BYTES)
-                        .await
-                        .map_err(HttpClientError::Connection)?;
-                    checkpoint(cx, cancellation)?;
-                    if !matches!(&result.task, FinalTask::Working(_)) || poll + 1 == max_polls {
-                        return Ok(TaskResult::Get(Box::new(result)));
+                    observation.ensure_live(cx)?;
+                    if !matches!(&observation.latest.task, FinalTask::Working(_))
+                        || poll + 1 == max_polls
+                    {
+                        return Ok(TaskResult::Get(Box::new(observation.latest)));
                     }
-                    let interval = poll_interval(&result.task, minimum_interval)?;
-                    // Retain no history or response body while idle. Peer delays
+                    let interval = poll_interval(&observation.latest.task, minimum_interval)?;
+                    // Keep only the latest admitted snapshot while idle. Peer delays
                     // outside the clock's range saturate, never wrap into a hot loop.
-                    drop(result);
                     let at = cx.now().saturating_add_nanos(
                         u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX),
                     );
-                    Sleep::new(at).await;
+                    observation.guard(cx, Sleep::new(at)).await?;
                     checkpoint(cx, cancellation)?;
-                    request_id = client.next_request_id()?;
+                    let request_id = client.next_request_id()?;
+                    let result = observation
+                        .guard(
+                            cx,
+                            client.connection.get_task_final(
+                                cx,
+                                request_id,
+                                task_id.clone(),
+                                MAX_TASK_RESPONSE_BYTES,
+                            ),
+                        )
+                        .await?
+                        .map_err(HttpClientError::Connection)?;
+                    checkpoint(cx, cancellation)?;
+                    observation.accept(cx, result)?;
                 }
                 // The public entrypoint admits a nonzero bounded count. Keep an
                 // internal misuse a typed failure rather than an unbounded loop.
@@ -543,6 +636,10 @@ impl ManagedHttpClient {
     /// count returns the last exact `Working` snapshot: callers MUST inspect
     /// `result.task`, not equate a successful wait with successful task completion.
     /// Input-required and failed results likewise retain their original variants.
+    /// Every snapshot must retain the original Task ID and creation instant.
+    /// Finite Task retention bounds delays and reads, including publication of
+    /// the first result. A fresh authoritative snapshot may change its TTL only
+    /// while the previously retained snapshot is still live.
     ///
     /// One operation deadline covers acquisition, discovery, all HTTP responses
     /// and all delays. One credential generation authorizes the entire wait;

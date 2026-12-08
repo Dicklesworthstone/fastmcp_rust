@@ -504,3 +504,175 @@ fn watch_exact_snapshot_payload_budget_excludes_the_transport_envelope() {
         });
     }
 }
+
+#[test]
+fn watch_requires_live_retention_before_publishing_an_actionable_first_snapshot() {
+    for expired in [false, true] {
+        for status in ["input_required", "completed"] {
+            run(async {
+                let cx = Cx::current().unwrap();
+                let peer = Peer::new().await;
+                let session = peer.login(&cx).await;
+                let mut client = peer.client(session).with_tasks();
+                let (result, ()) = Box::pin(pair(
+                    client.watch_task_final(&cx, id(), 1, PAYLOAD_BYTES),
+                    async {
+                        peer.discovery("access-one", true).await;
+                        let mut value = finite_task(status, "complete", Duration::from_secs(60));
+                        if expired {
+                            value["ttlMs"] = json!(1);
+                        }
+                        peer.rpc("tasks/get", "access-one", value, false).await;
+                    },
+                ))
+                .await;
+                if expired {
+                    assert!(matches!(result, Err(ManagedHttpClientError::Request {
+                        code: Some(McpErrorCode::InvalidRequest)
+                    })));
+                } else {
+                    assert_state(result.unwrap(), status);
+                }
+                assert_eq!(client.cached_credential_generation(), (!expired).then_some(1));
+                peer.no_more(&cx).await;
+            });
+        }
+    }
+}
+
+#[test]
+fn watch_reconciliation_requires_the_original_creation_and_live_replacement_retention() {
+    for invalid in 0..3 {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let mut client = peer.client(session).with_tasks();
+            let (result, ()) = Box::pin(pair(
+                client.watch_task_final(&cx, id(), 1, PAYLOAD_BYTES),
+                async {
+                    peer.discovery("access-one", true).await;
+                    peer.rpc(
+                        "tasks/get",
+                        "access-one",
+                        finite_task("working", "complete", Duration::from_secs(60)),
+                        false,
+                    )
+                    .await;
+                    let (mut stream, _) = open(&peer, true).await;
+                    let mut next = task("completed", "complete");
+                    next["createdAt"] = json!(if invalid == 1 {
+                        "1970-01-01T02:00:01+02:00"
+                    } else {
+                        "1970-01-01T02:00:00+02:00"
+                    });
+                    if invalid == 2 {
+                        next["ttlMs"] = json!(1);
+                    }
+                    peer.rpc("tasks/get", "access-one", next, false).await;
+                    released(&mut stream).await;
+                },
+            ))
+            .await;
+            if invalid == 0 {
+                // Equivalent creation instants and authoritative removal of a
+                // still-live TTL are accepted, rather than comparing wire text.
+                assert_state(result.unwrap(), "completed");
+            } else {
+                assert!(matches!(result, Err(ManagedHttpClientError::Request {
+                    code: Some(McpErrorCode::InvalidRequest)
+                })));
+            }
+            assert_eq!(client.cached_credential_generation(), (invalid == 0).then_some(1));
+            peer.no_more(&cx).await;
+        });
+    }
+}
+
+#[test]
+fn watch_rejects_a_notification_from_another_creation_before_reconciliation() {
+    for changed_creation in [false, true] {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let mut client = peer.client(session).with_tasks();
+            let (result, ()) = Box::pin(pair(
+                client.watch_task_final(&cx, id(), 2, PAYLOAD_BYTES),
+                async {
+                    peer.discovery("access-one", true).await;
+                    get(&peer, "working").await;
+                    let (mut stream, listen) = open(&peer, true).await;
+                    get(&peer, "working").await;
+                    let mut params = state("working");
+                    params.as_object_mut().unwrap().remove("resultType");
+                    if changed_creation {
+                        params["createdAt"] = json!("2026-07-28T11:59:59.000Z");
+                    }
+                    params["_meta"] = json!({SUB_ID:listen});
+                    stream
+                        .write_all(frame(&json!({
+                            "jsonrpc":"2.0", "method":"notifications/tasks", "params":params
+                        })).as_bytes())
+                        .await
+                        .unwrap();
+                    if !changed_creation {
+                        get(&peer, "completed").await;
+                    }
+                    released(&mut stream).await;
+                },
+            ))
+            .await;
+            if changed_creation {
+                assert!(matches!(result, Err(ManagedHttpClientError::Request {
+                    code: Some(McpErrorCode::InvalidRequest)
+                })));
+            } else {
+                assert_state(result.unwrap(), "completed");
+            }
+            assert_eq!(client.cached_credential_generation(), (!changed_creation).then_some(1));
+            peer.no_more(&cx).await;
+        });
+    }
+}
+
+#[test]
+fn watch_retention_expiry_releases_quiet_ingress_and_pending_reconciliation() {
+    for during_get in [false, true] {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let mut client = peer.client(session.clone()).with_tasks();
+            let (result, ()) = asupersync::time::timeout(
+                cx.now(),
+                Duration::from_secs(5),
+                Box::pin(pair(
+                    client.watch_task_final(&cx, id(), 8, PAYLOAD_BYTES),
+                    async {
+                        peer.discovery("access-one", true).await;
+                        let value = finite_task("working", "complete", Duration::from_secs(2));
+                        peer.rpc("tasks/get", "access-one", value.clone(), false).await;
+                        let (mut stream, _) = open(&peer, true).await;
+                        if during_get {
+                            let (mut pending, _) = peer.request("tasks/get", "access-one").await;
+                            released(&mut pending).await;
+                        } else {
+                            peer.rpc("tasks/get", "access-one", value, false).await;
+                        }
+                        released(&mut stream).await;
+                    },
+                )),
+            )
+            .await
+            .expect("Task retention must interrupt silent I/O before the managed deadline");
+            assert!(matches!(result, Err(ManagedHttpClientError::Request {
+                code: Some(McpErrorCode::InvalidRequest)
+            })));
+            assert_eq!(client.cached_credential_generation(), None);
+            assert!(session.check(&cx, &McpRequestCancellation::new()).is_ok());
+            assert!(!cx.is_cancel_requested());
+            peer.no_more(&cx).await;
+        });
+    }
+}

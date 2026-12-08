@@ -395,3 +395,111 @@ fn managed_task_wait_abandonment_retires_local_owner_without_remote_cancellation
 mod resolve;
 mod tool_events;
 mod watch;
+
+#[test]
+fn managed_task_wait_requires_live_retention_before_returning_the_first_snapshot() {
+    for expired in [false, true] {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let mut client = peer.client(session).with_tasks();
+            let (result, ()) = pair(
+                client.wait_task_final(&cx, id(), Duration::from_millis(1), 1),
+                async {
+                    peer.discovery("access-one", true).await;
+                    let mut value = finite_task("completed", "complete", Duration::from_secs(60));
+                    if expired {
+                        value["ttlMs"] = json!(1);
+                    }
+                    peer.rpc("tasks/get", "access-one", value, false).await;
+                },
+            )
+            .await;
+            if expired {
+                assert!(matches!(result, Err(ManagedHttpClientError::Request {
+                    code: Some(McpErrorCode::InvalidRequest)
+                })));
+            } else {
+                assert!(matches!(result.unwrap().task, FinalTask::Completed { .. }));
+            }
+            assert_eq!(client.cached_credential_generation(), (!expired).then_some(1));
+            peer.no_more(&cx).await;
+        });
+    }
+}
+
+#[test]
+fn managed_task_wait_preserves_creation_identity_across_authoritative_retention_changes() {
+    for changed_creation in [false, true] {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let mut client = peer.client(session).with_tasks();
+            let (result, ()) = pair(
+                client.wait_task_final(&cx, id(), Duration::from_millis(1), 2),
+                async {
+                    peer.discovery("access-one", true).await;
+                    let first = finite_task("working", "complete", Duration::from_secs(60));
+                    peer.rpc("tasks/get", "access-one", first, false).await;
+                    let mut next = task("completed", "complete");
+                    // The control is the SAME creation instant in another time
+                    // zone, and removes finite retention while the old TTL lives.
+                    next["createdAt"] = json!(if changed_creation {
+                        "1970-01-01T02:00:01+02:00"
+                    } else {
+                        "1970-01-01T02:00:00+02:00"
+                    });
+                    peer.rpc("tasks/get", "access-one", next, false).await;
+                },
+            )
+            .await;
+            if changed_creation {
+                assert!(matches!(result, Err(ManagedHttpClientError::Request {
+                    code: Some(McpErrorCode::InvalidRequest)
+                })));
+            } else {
+                assert!(matches!(result.unwrap().task, FinalTask::Completed { .. }));
+            }
+            assert_eq!(client.cached_credential_generation(), (!changed_creation).then_some(1));
+            peer.no_more(&cx).await;
+        });
+    }
+}
+
+#[test]
+fn managed_task_wait_expires_during_a_long_poll_delay_without_another_read() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let peer = Peer::new().await;
+        let session = peer.login(&cx).await;
+        let mut client = peer.client(session.clone()).with_tasks();
+        let (result, ()) = asupersync::time::timeout(
+            cx.now(),
+            Duration::from_secs(5),
+            Box::pin(pair(
+                client.wait_task_final(&cx, id(), Duration::from_secs(60), 8),
+                async {
+                    peer.discovery("access-one", true).await;
+                    peer.rpc(
+                        "tasks/get",
+                        "access-one",
+                        finite_task("working", "complete", Duration::from_secs(2)),
+                        false,
+                    )
+                    .await;
+                },
+            )),
+        )
+        .await
+        .expect("Task retention must beat the longer managed operation deadline");
+        assert!(matches!(result, Err(ManagedHttpClientError::Request {
+            code: Some(McpErrorCode::InvalidRequest)
+        })));
+        assert_eq!(client.cached_credential_generation(), None);
+        assert!(session.check(&cx, &McpRequestCancellation::new()).is_ok());
+        assert!(!cx.is_cancel_requested());
+        peer.no_more(&cx).await;
+    });
+}
