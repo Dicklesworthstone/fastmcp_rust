@@ -1319,8 +1319,10 @@ fn facade_modern_client_builder_connects_over_private_ca_tls_and_enforces_plante
     let malformed_pem_err: TlsError = Certificate::from_pem(b"not-a-valid-pem")
         .expect_err("malformed PEM must fail closed with TlsError");
     assert!(!malformed_pem_err.to_string().is_empty());
-    let _empty_roots = RootCertStore::empty();
-    let _client_auth = ClientAuth::None;
+    assert!(matches!(
+        ClientAuth::Required(RootCertStore::empty()),
+        ClientAuth::Required(_)
+    ));
     let sub_policy = SubscriptionTimeoutPolicy::new(Duration::from_secs(15), Duration::from_mins(5))
         .expect("valid subscription timeout policy");
 

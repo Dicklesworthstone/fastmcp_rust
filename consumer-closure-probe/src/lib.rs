@@ -1133,8 +1133,7 @@ pub fn probe_facade_client_builder_tls_and_timeout_closure(
     let _: Option<fastmcp_rust::tls::PrivateKey> = None;
     let _: Option<fastmcp_rust::tls::TlsAcceptor> = None;
     let _: Option<fastmcp_rust::tls::TlsAcceptorBuilder> = None;
-    let _roots = fastmcp_rust::tls::RootCertStore::empty();
-    let _auth = fastmcp_rust::tls::ClientAuth::None;
+    let _ = fastmcp_rust::tls::ClientAuth::Required(fastmcp_rust::tls::RootCertStore::empty());
     #[cfg(feature = "enterprise-auth")]
     {
         let _: &str = fastmcp_rust::modern::ENTERPRISE_AUTHORIZATION_EXTENSION_ID;
