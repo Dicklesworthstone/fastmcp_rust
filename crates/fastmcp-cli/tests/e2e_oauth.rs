@@ -90,6 +90,32 @@ fn cli_oauth_interactive_admission_rejects_unsafe_or_detached_continuations() {
     run("mrtr_no_terminal");
 }
 
+#[test]
+fn cli_oauth_core_watch_streams_selected_events_and_correlated_completion() {
+    run("core_watch_positive");
+    run("core_watch_complete");
+}
+
+#[test]
+fn cli_oauth_core_watch_reconnects_only_when_explicitly_requested() {
+    run("core_watch_reconnect");
+    run("core_watch_no_reconnect");
+}
+
+#[test]
+fn cli_oauth_core_watch_does_not_retry_authentication_or_filter_failures() {
+    run("core_watch_unauthorized");
+    run("core_watch_unrequested");
+    run("core_watch_wrong_ack");
+}
+
+#[test]
+fn cli_oauth_core_watch_retains_original_grant_deadline_and_terminal_admission() {
+    run("core_watch_expired");
+    run("core_watch_deadline");
+    run("core_watch_no_terminal");
+}
+
 #[cfg(feature = "tasks")]
 #[test]
 fn cli_oauth_task_receipt_does_not_observe_or_cancel_remote_work() {
@@ -207,6 +233,7 @@ for name, args in [
 task_mode = mode.startswith('task_')
 control_mode = mode.startswith('task_controls_')
 mrtr_mode = mode.startswith('mrtr_')
+core_watch_mode = mode.startswith('core_watch_')
 MRTR_STATE = 'oauth-mrtr-state-canary-' + secrets.token_urlsafe(18)
 mrtr_requests = []
 backend = subprocess.Popen([fixture, '--http-tasks-ready' if task_mode else '--http-ready', str(root / 'backend.ready')],
@@ -271,6 +298,15 @@ def mrtr_response(request):
         result['messages'] = [{'role':'assistant','content':{'type':'text','text':'oauth interactive completed'}}]
     return 200, {'jsonrpc':'2.0','id':request['id'],'result':result}
 
+CORE_FILTER = {'toolsListChanged':True,'resourcesListChanged':True,'promptsListChanged':True,
+    'resourceSubscriptions':['test://status']}
+SUBSCRIPTION_META = 'io.modelcontextprotocol/subscriptionId'
+
+def core_notification(method, request_id, uri=None):
+    params = {'_meta':{SUBSCRIPTION_META:request_id}}
+    if uri is not None: params['uri'] = uri
+    return {'jsonrpc':'2.0','method':method,'params':params}
+
 class Peer(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     def log_message(self, *args): pass
@@ -284,6 +320,53 @@ class Peer(http.server.BaseHTTPRequestHandler):
         for key, value in (headers or {}).items(): self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
+        self.wfile.flush()
+    def core_watch(self, request):
+        selected = request['params']['notifications']
+        assert selected == CORE_FILTER, selected
+        assert self.headers.get('Last-Event-ID') is None, 'modern watch requested replay'
+        with lock:
+            prior = [row for row in events if row['kind'] == 'core_listen']
+            assert all(row['id'] != request['id'] for row in prior), 'reconnect reused the listen ID'
+            events.append({'kind':'core_listen','id':request['id'],'time':time.monotonic()})
+        if mode == 'core_watch_unauthorized':
+            return self.respond(401, {'error':'invalid_token'})
+        accepted = dict(selected)
+        if mode == 'core_watch_wrong_ack':
+            accepted['resourceSubscriptions'] = ['test://unrequested']
+        frames = [{'jsonrpc':'2.0','method':'notifications/subscriptions/acknowledged',
+            'params':{'_meta':{SUBSCRIPTION_META:request['id']},'notifications':accepted}}]
+        if mode == 'core_watch_complete':
+            frames.append({'jsonrpc':'2.0','id':request['id'],
+                'result':{'resultType':'complete','_meta':{SUBSCRIPTION_META:request['id']}}})
+        elif mode == 'core_watch_unrequested':
+            frames.append(core_notification('notifications/resources/updated', request['id'], 'test://unrequested'))
+        elif mode not in ['core_watch_expired','core_watch_deadline','core_watch_wrong_ack']:
+            if not prior:
+                frames.append(core_notification('notifications/resources/updated', request['id'], 'test://status'))
+            if mode not in ['core_watch_reconnect','core_watch_no_reconnect'] or prior:
+                frames.extend(core_notification(method, request['id']) for method in [
+                    'notifications/tools/list_changed','notifications/resources/list_changed','notifications/prompts/list_changed'])
+        payload = ''.join('data: ' + json.dumps(frame) + '\n\n' for frame in frames).encode()
+        self.send_response(200)
+        self.send_header('Content-Type','text/event-stream')
+        if mode in ['core_watch_expired','core_watch_deadline']:
+            self.send_header('Transfer-Encoding','chunked')
+            self.end_headers()
+            self.wfile.write(('%x\r\n' % len(payload)).encode() + payload + b'\r\n')
+            self.wfile.flush()
+            # Keep a real body open while the original grant or command budget
+            # expires. The client must close it without a refresh or replacement.
+            self.connection.settimeout(15)
+            try: closed = self.connection.recv(1) == b''
+            except (ConnectionResetError, ssl.SSLEOFError): closed = True
+            assert closed, 'quiet watch was not closed'
+            self.close_connection = True
+            with lock: events.append({'kind':'core_watch_closed'})
+            return
+        self.send_header('Content-Length',str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
         self.wfile.flush()
     def do_GET(self):
         try: self.get()
@@ -347,7 +430,7 @@ class Peer(http.server.BaseHTTPRequestHandler):
                 private_values.extend([access, refresh])
                 events.append({'kind':'token', 'grant':grant, 'generation':token_generation})
                 renew_during_watch = mode == 'task_controls_watch_poll' and login_count == 2 and grant == 'authorization_code'
-                lifetime = 6 if (mode in ['positive','task_wait','mrtr_expired'] and token_generation == 1) or renew_during_watch else 3600
+                lifetime = 6 if (mode in ['positive','task_wait','mrtr_expired','core_watch_expired'] and token_generation == 1) or renew_during_watch else 3600
                 value = {'access_token':access, 'refresh_token':refresh, 'token_type':'Bearer', 'expires_in':lifetime, 'scope':'tools:read'}
             return self.respond(200, value)
         assert self.path == '/mcp'
@@ -357,6 +440,8 @@ class Peer(http.server.BaseHTTPRequestHandler):
             'generation':token_generation, 'time':time.monotonic(),
             'task_id':(request.get('params') or {}).get('taskId')})
         assert authorized, 'resource-bound bearer'
+        if core_watch_mode and request['method'] == 'subscriptions/listen':
+            return self.core_watch(request)
         if mrtr_mode and request['method'] in ['tools/call','resources/read','prompts/get']:
             status, value = mrtr_response(request)
             return self.respond(status, value)
@@ -454,7 +539,7 @@ def run_cli(command, label, timeout=30):
     arguments = [binary] + command + ['--http-url',resource, '--oauth-client-id','cli-native', '--oauth-issuer',issuer,
         '--oauth-scope','tools:read', '--timeout',str(timeout)]
     env = dict(os.environ, SSL_CERT_FILE=str(root/'ca.pem'), SSL_CERT_DIR=str(root/'empty-roots'))
-    if mode in ['no_terminal','task_controls_no_terminal','mrtr_no_terminal']:
+    if mode in ['no_terminal','task_controls_no_terminal','mrtr_no_terminal','core_watch_no_terminal']:
         result = subprocess.run(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=env, start_new_session=True, timeout=10)
         assert result.returncode != 0 and b'controlling terminal' in result.stdout + result.stderr
@@ -490,6 +575,8 @@ def run_cli(command, label, timeout=30):
                     if error.errno != errno.EIO: raise
                 assert len(terminal) < 128 * 1024
             if not approved and b'oauth-authorize> ' in terminal:
+                if core_watch_mode:
+                    assert b'subscriptions/listen' in terminal and b'test://status' in terminal
                 approved = True
                 os.write(master, b'no\n' if mode == 'decline' else b'yes\n')
             if mrtr_mode and terminal.count(b'inputResponses> ') > mrtr_reviewed:
@@ -535,8 +622,46 @@ def run_cli(command, label, timeout=30):
         assert b'code_challenge=' not in stdout + stderr
         assert not peer_errors, peer_errors
         documents = ([json.loads(line) for line in stdout.splitlines()]
-            if task_mode and mode != 'task_core' else [json.loads(stdout)])
-        if control_mode:
+            if (task_mode and mode != 'task_core') or core_watch_mode else [json.loads(stdout)])
+        if core_watch_mode:
+            success = mode in ['core_watch_positive','core_watch_complete','core_watch_reconnect']
+            assert (child.returncode == 0) == success, (stdout, stderr)
+            assert all(row['schema'] == 'fastmcp.cli.watch/v1' and row['protocolVersion'] == '2026-07-28' for row in documents)
+            ended = [row for row in documents if row['event'] == 'ended']
+            if success:
+                assert len(ended) == 1 and documents[-1] == ended[0], documents
+                assert documents[0]['event'] == 'acknowledged', documents
+                assert documents[0]['data']['notifications'] == CORE_FILTER
+                expected_count = 0 if mode == 'core_watch_complete' else 4
+                assert ended[0]['data'] == {'reason':'complete' if mode == 'core_watch_complete' else 'max_events','events':expected_count}, documents
+                notifications = [row['data'] for row in documents if row['event'] == 'notification']
+                assert len(notifications) == expected_count, documents
+                if expected_count:
+                    assert {row['method'] for row in notifications} == {
+                        'notifications/resources/updated','notifications/tools/list_changed',
+                        'notifications/resources/list_changed','notifications/prompts/list_changed'}
+                    updated = next(row for row in notifications if row['method'] == 'notifications/resources/updated')
+                    assert updated['params']['uri'] == 'test://status'
+            else:
+                assert not ended, 'incomplete watch reported success'
+                assert stderr, 'failed watch lost its diagnostic'
+                if mode in ['core_watch_unauthorized','core_watch_wrong_ack']:
+                    assert documents == [], documents
+                elif mode == 'core_watch_no_reconnect':
+                    assert [row['event'] for row in documents] == ['acknowledged','notification'], documents
+                else:
+                    assert [row['event'] for row in documents] == ['acknowledged'], documents
+            gaps = [row for row in documents if row['event'] == 'observation-gap']
+            recovered = [row for row in documents if row['event'] == 'recovered']
+            assert len(gaps) == len(recovered) == (1 if mode == 'core_watch_reconnect' else 0), documents
+            if gaps:
+                assert gaps[0]['data']['resyncRequired'] is True and recovered[0]['data']['resyncRequired'] is True
+                assert gaps[0]['data']['reconnectionAttempt'] == recovered[0]['data']['reconnectionAttempt'] == 1
+                assert gaps[0]['data']['previousRequestId'] == recovered[0]['data']['previousRequestId']
+                assert recovered[0]['data']['requestId'] != recovered[0]['data']['previousRequestId']
+                assert recovered[0]['data']['notifications'] == CORE_FILTER
+            document = documents[0] if documents else None
+        elif control_mode:
             failure = label == 'control' and mode in [
                 'task_controls_wrong_input','task_controls_interactive_cancel',
                 'task_controls_update_unauthorized','task_controls_cancel_unauthorized',
@@ -560,7 +685,7 @@ def run_cli(command, label, timeout=30):
         else:
             assert documents, (stdout, stderr)
             document = documents[0]
-        if control_mode:
+        if control_mode or core_watch_mode:
             pass
         elif mrtr_mode:
             if mode == 'mrtr_positive':
@@ -723,6 +848,11 @@ try:
         (['read','test://status','--json'], 'read'),
         (['prompt','greeting','--arguments','{"name":"Ada"}','--json'], 'prompt')]
     if mode not in ['positive','mrtr_positive']: commands = [commands[1]]
+    if core_watch_mode:
+        command = ['watch','--tools','--resources','--prompts','--resource','test://status','--max-events','4','--json']
+        if mode not in ['core_watch_positive','core_watch_complete','core_watch_no_reconnect']:
+            command.extend(['--reconnect-attempts','2'])
+        commands = [(command, 'watch')]
     if mrtr_mode:
         commands = commands[1:] if mode == 'mrtr_positive' else [commands[0]]
         for command, _ in commands:
@@ -744,11 +874,33 @@ try:
         commands = [(['call',tool,'--arguments',json.dumps(arguments),'--json',
             '--accept-task' if mode == 'task_receipt' else '--wait'], 'task')]
     for command, label in commands:
-        run_cli(command, label, timeout=8 if mode == 'mrtr_deadline' else 30)
+        run_cli(command, label, timeout=8 if mode in ['mrtr_deadline','core_watch_deadline'] else 30)
+    if mode in ['core_watch_expired','core_watch_deadline']:
+        settled = time.monotonic() + 2
+        while True:
+            with lock: closed = any(row['kind'] == 'core_watch_closed' for row in events)
+            if closed: break
+            assert time.monotonic() < settled, 'quiet watch response did not settle'
+            time.sleep(0.01)
     with lock: rows = list(events)
     tokens = [row for row in rows if row['kind'] == 'token']
     calls = [row for row in rows if row['kind'] == 'mcp']
-    if control_mode:
+    if core_watch_mode:
+        if mode == 'core_watch_no_terminal':
+            assert rows == [], 'missing terminal performed authorization or MCP effects'
+        else:
+            assert len(tokens) == 1 and tokens[0]['grant'] == 'authorization_code', 'watch refreshed or repeated authorization'
+            assert all(row['method'] in ['server/discover','subscriptions/listen'] for row in calls), 'watch fetched resources or sent an unrelated request'
+            listens = [row for row in calls if row['method'] == 'subscriptions/listen']
+            assert len(listens) == (2 if mode == 'core_watch_reconnect' else 1), 'watch retried an unapproved failure'
+            assert all(row['generation'] == 1 for row in listens), 'recovery changed the original grant'
+            if mode == 'core_watch_reconnect':
+                streams = [row for row in rows if row['kind'] == 'core_listen']
+                assert streams[0]['id'] != streams[1]['id']
+                assert streams[1]['time'] - streams[0]['time'] >= 0.09, 'recovery skipped bounded backoff'
+            if mode in ['core_watch_expired','core_watch_deadline']:
+                assert any(row['kind'] == 'core_watch_closed' for row in rows), 'expired watch retained its response'
+    elif control_mode:
         if control_logins == 0:
             assert tokens == [] and calls == [], 'pre-contact refusal performed authorization or MCP effects'
         else:

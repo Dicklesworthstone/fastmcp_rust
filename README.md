@@ -1216,8 +1216,8 @@ available, this mode fails before spawning a server or opening a connection.
 
 ### Interactive managed OAuth for HTTPS CLI commands (current source tree, Unix)
 
-`fastmcp inspect`, `call`, `read`, `prompt`, and `complete` support memory-only
-interactive PKCE OAuth login against an explicit HTTPS MCP server using
+`fastmcp inspect`, `call`, `read`, `prompt`, `complete`, and `watch` support
+memory-only interactive PKCE OAuth login against an explicit HTTPS MCP server using
 `--oauth-client-id`, `--oauth-issuer`, and repeatable `--oauth-scope`:
 
 ```bash
@@ -1808,6 +1808,24 @@ cargo run -p fastmcp-cli -- watch \
   --reconnect-attempts 3 --timeout 120 --max-events 100 --json
 ```
 
+For an OAuth-protected HTTPS endpoint, use the same explicit issuer, client ID,
+and scopes as other managed commands. Login and observation share one command
+budget, which defaults to 300 seconds when OAuth is selected:
+
+```bash
+fastmcp watch --http-url https://mcp.example/mcp \
+  --oauth-client-id my-public-cli-client \
+  --oauth-issuer https://auth.example --oauth-scope mcp:read \
+  --tools --resources --prompts --resource 'file:///workspace/notes.md' \
+  --reconnect-attempts 3 --max-events 100 --json
+```
+
+OAuth observation retains the original credential across all stream replacements.
+Expiry, cancellation, and HTTP authorization failures end the operation without
+refreshing or replaying it. Omitting `--reconnect-attempts` opens one listen only.
+The controlling terminal handles login and interruption; output uses the same
+acknowledgement, notification, gap, recovery, and ended records as other watches.
+
 HTTP reconnection is explicitly enabled by `--reconnect-attempts` (1–8;
 the default is 0). A previously acknowledged stream may be reopened after an
 admitted transport interruption between events. Reconnection preserves the
@@ -1826,6 +1844,19 @@ stream nor an acknowledgement resets `--max-events`. JSON lines use
 `fastmcp.cli.watch/v1`, preserving admitted notification content. Successful
 completion ends with an `ended` record; timeout or failed recovery returns a
 nonzero exit status without claiming complete observation.
+
+SDK callers can use `ManagedHttpClient::listen_core_events_recovering`, or its
+`_with_cancellation` variant, with an explicit `HttpSubscriptionRecoveryPolicy`
+and finite callback/byte allowances. The policy timeout includes credential
+acquisition, discovery, backoff, and observation. Callbacks receive the initial
+ACK, core notifications, and typed `ObservationGap`/`Recovered` events; returning
+`ControlFlow::Break(())` at a gap prevents the replacement request. A correlated
+peer completion or cancellation is returned separately. Connection, discovery,
+and catalog cache state are retired when the operation ends. The SDK accepts up
+to 16,384 callback deliveries and 128 MiB of aggregate encoded payload, with
+independent 8 MiB event framing. Gap and recovery records consume the same
+cumulative allowances; a replacement ACK does not reset them. This core API does
+not require the Tasks feature.
 
 For a stdio server, enable bounded process replacement with
 `--restart-attempts` (1–8; the default is 0):

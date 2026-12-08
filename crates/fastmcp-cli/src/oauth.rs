@@ -17,6 +17,7 @@ use super::{CallTaskMode, InspectFormat, OperationBudget, OperationConnection};
 
 #[cfg(feature = "tasks")]
 pub(super) mod tasks;
+pub(super) mod watch;
 
 /// Flattened only into commands that execute through the managed OAuth client.
 // `clap` derives `--oauth-client-id`, `--oauth-issuer`, and `--oauth-scope`

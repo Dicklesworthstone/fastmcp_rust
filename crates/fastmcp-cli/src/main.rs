@@ -1212,6 +1212,9 @@ struct WatchArguments {
     /// Read a bearer token from a regular file (at most 16 KiB); HTTPS or WSS only.
     #[arg(long, value_name = "PATH")]
     bearer_token_file: Option<PathBuf>,
+    /// Explicit per-command native OAuth login; credentials stay in memory.
+    #[command(flatten)]
+    oauth: oauth::Arguments,
     /// HTTP requires modern-only. Stdio and WebSocket also support Auto and legacy-only.
     #[arg(long, value_enum, default_value_t = CliProtocolPolicy::ModernOnly)]
     protocol_policy: CliProtocolPolicy,
@@ -1246,9 +1249,11 @@ struct WatchArguments {
         value_parser = clap::value_parser!(u32).range(0..=8))]
     restart_attempts: u32,
     /// Total connection and observation budget in seconds; idle bounds may end sooner.
+    /// OAuth defaults to 300 seconds, including browser approval.
     /// Ordinary stdout pipes have a separate write bound of at most 250ms.
     /// Bounded subprocess or socket cleanup may finish after this deadline.
     #[arg(long, default_value_t = 30,
+        default_value_if("oauth_client_id", clap::builder::ArgPredicate::IsPresent, "300"),
         value_parser = clap::value_parser!(u64).range(1..=900))]
     timeout: u64,
     /// Emit acknowledgement/readiness, notification, recovery, and ended JSON lines.
@@ -8741,6 +8746,7 @@ async fn cmd_watch(cx: &Cx, watch: &WatchArguments) -> McpResult<()> {
     // Freeze policy and the bounded exact filter before credential reads,
     // subprocess creation, DNS or any transport connection.
     let filter = watch.filter()?;
+    oauth::watch::validate(watch)?;
     if watch.websocket_url.is_some() {
         validate_websocket_cli_policy(watch.protocol_policy)?;
     }
@@ -8750,6 +8756,9 @@ async fn cmd_watch(cx: &Cx, watch: &WatchArguments) -> McpResult<()> {
         ));
     }
     let budget = OperationBudget::new(watch.timeout)?;
+    if watch.oauth.enabled() {
+        return Box::pin(oauth::watch::run(cx, watch, filter, budget)).await;
+    }
     let mut control = WatchControl::new(budget)?;
     let mut output = WatchOutput::new(watch);
     let end = if let Some(server) = watch.server.as_deref() {
