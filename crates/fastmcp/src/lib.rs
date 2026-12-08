@@ -2275,6 +2275,22 @@ pub mod auto {
         {
             self.inner.next_subscription_event(cx, cancellation).await
         }
+
+        /// Binds an evaluated outbound trace-context policy decision to this
+        /// upgraded WebSocket peer. Discovery never propagates telemetry, and
+        /// nonempty propagation disables final result caching.
+        pub fn set_outbound_trace_context(
+            &mut self,
+            decision: Option<crate::OutboundTraceDecision>,
+        ) -> McpResult<()> {
+            self.inner.set_outbound_trace_context(decision)
+        }
+
+        /// Returns the active outbound trace-context decision for this peer.
+        #[must_use]
+        pub fn outbound_trace_context(&self) -> Option<&crate::OutboundTraceDecision> {
+            self.inner.outbound_trace_context()
+        }
     }
 
     /// Auto-policy facade over the underlying client builder.
@@ -3252,6 +3268,22 @@ pub mod auto {
             }
             Ok(Server { inner })
         }
+
+        /// Builds a live dual-era HTTP endpoint with an exact legacy SSE origin.
+        ///
+        /// `legacy_origin` is used only for the exact MCP 2024-11-05 SSE
+        /// endpoint event; modern Streamable HTTP remains at the configured MCP
+        /// path.
+        pub fn build_http_endpoint(
+            self,
+            legacy_origin: impl Into<String>,
+        ) -> Result<crate::ServerHttpEndpoint, crate::ServerHttpEndpointError> {
+            self.try_build()
+                .map_err(|error| {
+                    crate::ServerHttpEndpointError::InvalidConfiguration(error.to_string())
+                })?
+                .into_http_endpoint(legacy_origin)
+        }
     }
 
     /// A server constructed through the immutable Auto facade policy.
@@ -3361,6 +3393,37 @@ pub mod auto {
             notification: crate::FinalTaskStatusNotification,
         ) -> McpResult<usize> {
             self.inner.publish_task_status_notification(notification)
+        }
+
+        /// Begins graceful termination for all live final subscription streams.
+        #[must_use]
+        pub fn terminate_subscription_streams(&self) -> usize {
+            self.inner.terminate_subscription_streams()
+        }
+
+        /// Returns a point-in-time snapshot of server statistics, or `None`
+        /// when statistics collection was disabled via [`ServerBuilder::without_stats`].
+        #[must_use]
+        pub fn stats(&self) -> Option<crate::StatsSnapshot> {
+            self.inner.stats()
+        }
+
+        /// Returns the raw server statistics collector, or `None` when disabled.
+        #[must_use]
+        pub fn stats_collector(&self) -> Option<&crate::ServerStats> {
+            self.inner.stats_collector()
+        }
+
+        /// Consumes this Auto server into a live dual-era HTTP endpoint.
+        ///
+        /// `legacy_origin` is used only for the exact MCP 2024-11-05 SSE
+        /// endpoint event; modern Streamable HTTP remains at the configured MCP
+        /// path.
+        pub fn into_http_endpoint(
+            self,
+            legacy_origin: impl Into<String>,
+        ) -> Result<crate::ServerHttpEndpoint, crate::ServerHttpEndpointError> {
+            self.inner.into_http_endpoint(legacy_origin)
         }
 
         pub async fn bind_http(self, cx: &Cx, addr: impl Into<String>) -> McpResult<HttpServer> {
@@ -3831,7 +3894,8 @@ pub mod modern {
         HttpNonquiescentShutdown, HttpServerShutdown, HttpShutdownSettlement, LifespanHooks,
         LoggingConfig, Middleware, MiddlewareDecision, MountResult, PendingRequests,
         ProgressNotificationSender, PromptHandler, RequestSender, ResourceHandler,
-        ServerExtensionConfigurationError, ShutdownHook, StartupHook, TagFilters, ToolErrorKind,
+        ServerExtensionConfigurationError, ServerHttpEndpoint, ServerHttpEndpointError,
+        ServerStats, ShutdownHook, StartupHook, StatsSnapshot, TagFilters, ToolErrorKind,
         ToolExecutionMode, ToolHandler, TrafficVerbosity, TransportElicitationSender,
         TransportRootsProvider, TransportSamplingSender, UriParams, create_context_with_progress,
     };
@@ -4550,6 +4614,22 @@ pub mod modern {
         /// Erases this connection's cached results and fences outstanding fills.
         pub fn clear_final_result_cache(&mut self) {
             self.inner.clear_final_result_cache();
+        }
+
+        /// Binds an evaluated outbound trace-context policy decision to this
+        /// upgraded modern WebSocket peer. Discovery never propagates telemetry,
+        /// and nonempty propagation disables final result caching.
+        pub fn set_outbound_trace_context(
+            &mut self,
+            decision: Option<OutboundTraceDecision>,
+        ) -> McpResult<()> {
+            self.inner.set_outbound_trace_context(decision)
+        }
+
+        /// Returns the active outbound trace-context decision for this peer.
+        #[must_use]
+        pub fn outbound_trace_context(&self) -> Option<&OutboundTraceDecision> {
+            self.inner.outbound_trace_context()
         }
 
         /// Structurally closes the connection through the caller Cx.
@@ -6245,6 +6325,22 @@ pub mod modern {
             MODERN_PROTOCOL_VERSION
         }
 
+        /// Binds an evaluated outbound trace-context policy decision to this
+        /// negotiated modern stdio peer. Setting or clearing the decision fences
+        /// old cache fills, and nonempty propagation disables caching.
+        pub fn set_outbound_trace_context(
+            &mut self,
+            decision: Option<OutboundTraceDecision>,
+        ) -> McpResult<()> {
+            self.inner.set_outbound_trace_context(decision)
+        }
+
+        /// Returns the active outbound trace-context decision for this peer.
+        #[must_use]
+        pub fn outbound_trace_context(&self) -> Option<&OutboundTraceDecision> {
+            self.inner.outbound_trace_context()
+        }
+
         /// Completes deferred final discovery on the caller's Unix runtime.
         ///
         /// Dropping the future retains an already published handshake and its
@@ -7935,6 +8031,22 @@ pub mod modern {
             self.inner.server_discovery().expect(
                 "the modern facade only retains an HTTP client admitted by final server/discover",
             )
+        }
+
+        /// Installs an explicit outbound trace-context policy decision for the
+        /// negotiated modern POST origin. Trace-bearing responses bypass this
+        /// client's result cache.
+        pub fn set_outbound_trace_context(
+            &mut self,
+            decision: Option<OutboundTraceDecision>,
+        ) -> McpResult<()> {
+            self.inner.set_outbound_trace_context(decision)
+        }
+
+        /// Returns the active outbound trace-context decision for this origin.
+        #[must_use]
+        pub fn outbound_trace_context(&self) -> Option<&OutboundTraceDecision> {
+            self.inner.outbound_trace_context()
         }
 
         /// Calls one explicitly configured, bilaterally negotiated extension.
@@ -10525,6 +10637,17 @@ pub mod modern {
             }
             Ok(Server { inner })
         }
+
+        /// Builds a live modern Streamable HTTP endpoint pinned to `ModernOnly`.
+        ///
+        /// Supports direct session embedding via
+        /// [`ServerHttpEndpoint::open_session`] and origin/scope-guarded
+        /// embedding via [`ServerHttpEndpoint::handle_secured_async`].
+        pub fn build_http_endpoint(self) -> Result<ServerHttpEndpoint, ServerHttpEndpointError> {
+            self.try_build()
+                .map_err(|error| ServerHttpEndpointError::InvalidConfiguration(error.to_string()))?
+                .into_http_endpoint()
+        }
     }
 
     /// Final-only facade over a built server.
@@ -10691,6 +10814,41 @@ pub mod modern {
             notification: FinalTaskStatusNotification,
         ) -> McpResult<usize> {
             self.inner.publish_task_status_notification(notification)
+        }
+
+        /// Begins graceful termination for all live final subscription streams.
+        #[must_use]
+        pub fn terminate_subscription_streams(&self) -> usize {
+            self.inner.terminate_subscription_streams()
+        }
+
+        /// Returns a point-in-time snapshot of server statistics, or `None`
+        /// when statistics collection was disabled via [`ServerBuilder::without_stats`].
+        #[must_use]
+        pub fn stats(&self) -> Option<StatsSnapshot> {
+            self.inner.stats()
+        }
+
+        /// Returns the raw server statistics collector, or `None` when disabled.
+        #[must_use]
+        pub fn stats_collector(&self) -> Option<&ServerStats> {
+            self.inner.stats_collector()
+        }
+
+        /// Consumes this final-only server into a live Streamable HTTP endpoint.
+        ///
+        /// Because this facade server is permanently pinned to `ModernOnly`,
+        /// legacy MCP 2024-11-05 SSE routes are never admitted even when the
+        /// `legacy-2024-11-05` feature is enabled.
+        pub fn into_http_endpoint(self) -> Result<ServerHttpEndpoint, ServerHttpEndpointError> {
+            #[cfg(feature = "legacy-2024-11-05")]
+            {
+                self.inner.into_http_endpoint("http://127.0.0.1")
+            }
+            #[cfg(not(feature = "legacy-2024-11-05"))]
+            {
+                self.inner.into_http_endpoint()
+            }
         }
 
         /// Binds this facade-pinned server to a caller-owned final HTTP listener.
@@ -11662,6 +11820,18 @@ pub mod legacy_2024 {
             }
             Ok(Server { inner })
         }
+
+        /// Builds a live exact-2024 HTTP+SSE endpoint with an exact legacy SSE origin.
+        pub fn build_http_endpoint(
+            self,
+            legacy_origin: impl Into<String>,
+        ) -> Result<crate::ServerHttpEndpoint, crate::ServerHttpEndpointError> {
+            self.try_build()
+                .map_err(|error| {
+                    crate::ServerHttpEndpointError::InvalidConfiguration(error.to_string())
+                })?
+                .into_http_endpoint(legacy_origin)
+        }
     }
 
     /// A server built by the exact-2024 facade.
@@ -11771,6 +11941,27 @@ pub mod legacy_2024 {
             T: crate::Transport + Send + 'static,
         {
             self.inner.run_transport_returning_with_cx(cx, transport)
+        }
+
+        /// Returns a point-in-time snapshot of server statistics, or `None`
+        /// when statistics collection was disabled via [`ServerBuilder::without_stats`].
+        #[must_use]
+        pub fn stats(&self) -> Option<crate::StatsSnapshot> {
+            self.inner.stats()
+        }
+
+        /// Returns the raw server statistics collector, or `None` when disabled.
+        #[must_use]
+        pub fn stats_collector(&self) -> Option<&crate::ServerStats> {
+            self.inner.stats_collector()
+        }
+
+        /// Consumes this exact-2024 server into a live HTTP+SSE endpoint.
+        pub fn into_http_endpoint(
+            self,
+            legacy_origin: impl Into<String>,
+        ) -> Result<crate::ServerHttpEndpoint, crate::ServerHttpEndpointError> {
+            self.inner.into_http_endpoint(legacy_origin)
         }
 
         /// Binds this `LegacyOnly` server to the exact 2024 HTTP+SSE route

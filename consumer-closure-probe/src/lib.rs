@@ -1159,6 +1159,51 @@ pub fn probe_facade_client_builder_tls_and_timeout_closure(
         .http_resource_root_certificate(resource, certificate))
 }
 
+/// External facade-only closure for `build_http_endpoint`, `into_http_endpoint`,
+/// `Server::stats` / `Server::stats_collector`, `Server::terminate_subscription_streams`,
+/// and client `set_outbound_trace_context` / `outbound_trace_context` across all
+/// compiled era facades.
+pub fn probe_facade_http_endpoint_stats_and_trace_closure(
+    http_client: &mut fastmcp_rust::modern::HttpClient,
+    stdio_client: &mut fastmcp_rust::modern::Client,
+    trace_decision: Option<fastmcp_rust::modern::OutboundTraceDecision>,
+) -> Result<fastmcp_rust::modern::ServerHttpEndpoint, fastmcp_rust::modern::ServerHttpEndpointError> {
+    let _ = http_client.outbound_trace_context();
+    let _ = http_client.set_outbound_trace_context(trace_decision.clone());
+    let _ = stdio_client.outbound_trace_context();
+    let _ = stdio_client.set_outbound_trace_context(trace_decision);
+
+    let server = fastmcp_rust::modern::ServerBuilder::new("probe-ep", "1.0.0").build();
+    let _: Option<fastmcp_rust::modern::StatsSnapshot> = server.stats();
+    let _: Option<&fastmcp_rust::modern::ServerStats> = server.stats_collector();
+    let _: usize = server.terminate_subscription_streams();
+    let _ep_from_server: Result<
+        fastmcp_rust::modern::ServerHttpEndpoint,
+        fastmcp_rust::modern::ServerHttpEndpointError,
+    > = server.into_http_endpoint();
+
+    #[cfg(feature = "readme-default")]
+    {
+        let auto_server = fastmcp_rust::auto::ServerBuilder::new("probe-auto-ep", "1.0.0").build();
+        let _: Option<fastmcp_rust::StatsSnapshot> = auto_server.stats();
+        let _: Option<&fastmcp_rust::ServerStats> = auto_server.stats_collector();
+        let _: usize = auto_server.terminate_subscription_streams();
+        let _ = auto_server.into_http_endpoint("http://127.0.0.1");
+        let _ = fastmcp_rust::auto::ServerBuilder::new("probe-auto-ep-2", "1.0.0")
+            .build_http_endpoint("http://127.0.0.1");
+
+        let legacy_server =
+            fastmcp_rust::legacy_2024::ServerBuilder::new("probe-legacy-ep", "1.0.0").build();
+        let _: Option<fastmcp_rust::StatsSnapshot> = legacy_server.stats();
+        let _: Option<&fastmcp_rust::ServerStats> = legacy_server.stats_collector();
+        let _ = legacy_server.into_http_endpoint("http://127.0.0.1");
+        let _ = fastmcp_rust::legacy_2024::ServerBuilder::new("probe-legacy-ep-2", "1.0.0")
+            .build_http_endpoint("http://127.0.0.1");
+    }
+
+    fastmcp_rust::modern::ServerBuilder::new("probe-ep-2", "1.0.0").build_http_endpoint()
+}
+
 /// External facade-only closure for native OIDC authorization-code binding
 /// (`5cac72e6`): proves `OidcProvider::authorize`,
 /// `AuthorizationApprovalRequest::oidc_nonce`, and

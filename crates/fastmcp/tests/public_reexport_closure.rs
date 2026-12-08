@@ -1521,3 +1521,999 @@ fn facade_modern_client_builder_connects_over_private_ca_tls_and_enforces_plante
         .join()
         .expect("TLS server thread settled cleanly");
 }
+
+/// Live consumer-position proof for the newly wired facade methods:
+/// `ServerBuilder::build_http_endpoint`, `Server::into_http_endpoint`,
+/// `Server::stats` / `Server::stats_collector`, `Server::terminate_subscription_streams`,
+/// and `modern::HttpClient::set_outbound_trace_context` / `outbound_trace_context`,
+/// including `ServerHttpEndpoint::handle_secured_async` and RH-5 planted negatives.
+#[test]
+fn facade_server_http_endpoint_stats_subscriptions_and_trace_context_closure() {
+    use asupersync::runtime::{RuntimeBuilder, reactor::create_reactor};
+    use fastmcp_rust::http_admission::HttpEndpointConfig;
+    use fastmcp_rust::http_admission::security::endpoint::SecuredHttpEndpointError;
+    use fastmcp_rust::modern::{
+        ClientBuilder, OutboundTracePolicy, ServerBuilder, ServerHttpEndpoint,
+        ServerHttpEndpointError, ServerStats, StatsSnapshot, SubscriptionFilter, ToolHandler,
+        TraceContext, TraceEndpoint, TracePropagationRule, TraceTransport,
+    };
+    use fastmcp_rust::{
+        Content, FINAL_PROTOCOL_VERSION, HttpAdmissionLimits, HttpMethod, HttpRequest,
+        HttpSecurityPolicy, HttpServerConfig, HttpStatus, McpContext, McpRequestCancellation,
+        McpResult, OperatorSnapshotSource, RequestId, Tool, json,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct EndpointTraceEchoTool {
+        invocations: Arc<AtomicUsize>,
+    }
+
+    impl ToolHandler for EndpointTraceEchoTool {
+        fn definition(&self) -> Tool {
+            Tool {
+                name: "endpoint_echo".to_owned(),
+                description: Some("echoes payload and inbound traceparent".to_owned()),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                icon: None,
+                version: None,
+                tags: vec![],
+                annotations: None,
+            }
+        }
+
+        fn call(&self, ctx: &McpContext, _arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            let traceparent = ctx.trace_context().traceparent().unwrap_or("none");
+            Ok(vec![Content::Text {
+                text: format!("endpoint-ok:{traceparent}"),
+            }])
+        }
+    }
+
+    // 1. Server::stats() / stats_collector() + without_stats() planted negative (RH-5).
+    let stats_server = ServerBuilder::new("facade-stats", "1.0.0").build();
+    let initial_snapshot: StatsSnapshot = stats_server
+        .stats()
+        .expect("default modern::Server must expose StatsSnapshot");
+    let collector: &ServerStats = stats_server
+        .stats_collector()
+        .expect("default modern::Server must expose ServerStats");
+    assert_eq!(
+        initial_snapshot.total_requests,
+        collector.snapshot().total_requests
+    );
+    let no_stats_server = ServerBuilder::new("facade-no-stats", "1.0.0")
+        .without_stats()
+        .build();
+    assert!(
+        no_stats_server.stats().is_none() && no_stats_server.stats_collector().is_none(),
+        "without_stats() must withhold both stats() and stats_collector()"
+    );
+
+    // 2. Server::terminate_subscription_streams() lifecycle control.
+    let _sub_handle = stats_server
+        .open_subscription_listen(
+            RequestId::Number(1),
+            SubscriptionFilter {
+                tools_list_changed: Some(true),
+                ..SubscriptionFilter::default()
+            },
+            Arc::new(|_| {}),
+        )
+        .expect("open in-process subscription");
+    assert_eq!(
+        stats_server.terminate_subscription_streams(),
+        1,
+        "terminate_subscription_streams must terminate the live listener"
+    );
+    assert_eq!(
+        stats_server.terminate_subscription_streams(),
+        0,
+        "second terminate_subscription_streams must observe zero remaining listeners"
+    );
+
+    // 3. Dual-era stats + build_http_endpoint / into_http_endpoint + planted negative (RH-5).
+    #[cfg(feature = "legacy-2024-11-05")]
+    {
+        let auto_srv = fastmcp_rust::auto::ServerBuilder::new("auto-ep", "1.0.0").build();
+        assert!(auto_srv.stats().is_some() && auto_srv.stats_collector().is_some());
+        assert_eq!(auto_srv.terminate_subscription_streams(), 0);
+        let _auto_ep: ServerHttpEndpoint = auto_srv
+            .into_http_endpoint("http://127.0.0.1")
+            .expect("auto::Server::into_http_endpoint succeeds for valid plain HTTP origin");
+
+        let auto_no_stats = fastmcp_rust::auto::ServerBuilder::new("auto-no-stats", "1.0.0")
+            .without_stats()
+            .build();
+        assert!(auto_no_stats.stats().is_none());
+
+        let bad_auto_origin: ServerHttpEndpointError =
+            fastmcp_rust::auto::ServerBuilder::new("auto-bad", "1.0.0")
+                .build_http_endpoint("https://not-plain-http.example")
+                .err()
+                .expect("non-plain-HTTP legacy_origin must fail closed");
+        assert!(matches!(
+            bad_auto_origin,
+            ServerHttpEndpointError::InvalidConfiguration(_)
+        ));
+
+        let legacy_srv = fastmcp_rust::legacy_2024::ServerBuilder::new("legacy-ep", "1.0.0")
+            .build();
+        assert!(legacy_srv.stats().is_some() && legacy_srv.stats_collector().is_some());
+        let _legacy_ep: ServerHttpEndpoint = legacy_srv
+            .into_http_endpoint("http://127.0.0.1")
+            .expect("legacy_2024::Server::into_http_endpoint succeeds");
+        let _legacy_built: ServerHttpEndpoint =
+            fastmcp_rust::legacy_2024::ServerBuilder::new("legacy-ep-2", "1.0.0")
+                .build_http_endpoint("http://127.0.0.1")
+                .expect("legacy_2024::ServerBuilder::build_http_endpoint succeeds");
+    }
+
+    // 4. modern::ServerBuilder::build_http_endpoint + handle_secured_async + RH-5 negatives.
+    let endpoint_invocations = Arc::new(AtomicUsize::new(0));
+    let mut endpoint_http_cfg = HttpServerConfig::new();
+    endpoint_http_cfg.handler_config.allow_cors = true;
+    endpoint_http_cfg.handler_config.cors_origins = vec!["https://app.example".to_owned()];
+    let endpoint: ServerHttpEndpoint = ServerBuilder::new("facade-http-ep", "1.0.0")
+        .http_config(endpoint_http_cfg)
+        .tool(EndpointTraceEchoTool {
+            invocations: Arc::clone(&endpoint_invocations),
+        })
+        .build_http_endpoint()
+        .expect("modern::ServerBuilder::build_http_endpoint succeeds");
+
+    let admission_limits =
+        HttpAdmissionLimits::new(64, 16 * 1024, 1024 * 1024).expect("valid admission limits");
+    let security_policy = HttpSecurityPolicy::new(
+        HttpEndpointConfig::new("/mcp", admission_limits).expect("valid /mcp path"),
+        "https://127.0.0.1:8443",
+        vec!["https://app.example".to_owned()],
+    )
+    .expect("valid HttpSecurityPolicy");
+    let mismatched_policy = HttpSecurityPolicy::new(
+        HttpEndpointConfig::new("/other", admission_limits).expect("valid /other path"),
+        "https://127.0.0.1:8443",
+        vec![],
+    )
+    .expect("valid mismatched HttpSecurityPolicy");
+
+    let make_post = |host: &str, origin: Option<&str>, method: &str, name: Option<&str>, body: serde_json::Value| {
+        let mut req = HttpRequest::new(HttpMethod::Post, "/mcp")
+            .with_header("host", host)
+            .with_header("content-type", "application/json")
+            .with_header("accept", "application/json")
+            .with_header("mcp-protocol-version", FINAL_PROTOCOL_VERSION)
+            .with_header("mcp-method", method)
+            .with_body(serde_json::to_vec(&body).expect("encode JSON-RPC body"));
+        if let Some(origin) = origin {
+            req = req.with_header("origin", origin);
+        }
+        if let Some(name) = name {
+            req = req.with_header("mcp-name", name);
+        }
+        req
+    };
+
+    let rt = RuntimeBuilder::current_thread()
+        .with_reactor(create_reactor().expect("reactor"))
+        .blocking_threads(0, 4)
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let cx = fastmcp_rust::Cx::current().expect("runtime Cx");
+
+        let discover_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": FINAL_PROTOCOL_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        });
+        let discover_res = endpoint
+            .handle_secured_async(
+                &cx,
+                &security_policy,
+                make_post(
+                    "127.0.0.1:8443",
+                    Some("https://app.example"),
+                    "server/discover",
+                    None,
+                    discover_body,
+                ),
+            )
+            .await
+            .expect("secured server/discover must succeed");
+        assert_eq!(discover_res.response().status, HttpStatus::OK);
+        assert_eq!(
+            discover_res
+                .response()
+                .headers
+                .get("access-control-allow-origin")
+                .map(String::as_str),
+            Some("https://app.example")
+        );
+
+        let call_body = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "endpoint_echo",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": FINAL_PROTOCOL_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        });
+
+        // POSITIVE: authorized Host + Origin dispatches the tool.
+        let ok_call = endpoint
+            .handle_secured_async(
+                &cx,
+                &security_policy,
+                make_post(
+                    "127.0.0.1:8443",
+                    Some("https://app.example"),
+                    "tools/call",
+                    Some("endpoint_echo"),
+                    call_body.clone(),
+                ),
+            )
+            .await
+            .expect("secured tools/call must succeed");
+        assert_eq!(ok_call.response().status, HttpStatus::OK);
+        let ok_json: serde_json::Value =
+            serde_json::from_slice(&ok_call.response().body).expect("JSON-RPC response");
+        assert_eq!(ok_json["result"]["content"][0]["text"], "endpoint-ok:none");
+        assert_eq!(endpoint_invocations.load(Ordering::SeqCst), 1);
+
+        // PLANTED NEGATIVE 1 (RH-5): wrong Host rejected with 403 and zero tool execution.
+        let bad_host = endpoint
+            .handle_secured_async(
+                &cx,
+                &security_policy,
+                make_post(
+                    "evil.example:8443",
+                    Some("https://app.example"),
+                    "tools/call",
+                    Some("endpoint_echo"),
+                    call_body.clone(),
+                ),
+            )
+            .await
+            .expect("wrong Host returns immediate 403 response");
+        assert_eq!(bad_host.response().status, HttpStatus::FORBIDDEN);
+        assert_eq!(endpoint_invocations.load(Ordering::SeqCst), 1);
+
+        // PLANTED NEGATIVE 2 (RH-5): disallowed Origin rejected with 403 and zero tool execution.
+        let bad_origin = endpoint
+            .handle_secured_async(
+                &cx,
+                &security_policy,
+                make_post(
+                    "127.0.0.1:8443",
+                    Some("https://evil.example"),
+                    "tools/call",
+                    Some("endpoint_echo"),
+                    call_body.clone(),
+                ),
+            )
+            .await
+            .expect("disallowed Origin returns immediate 403 response");
+        assert_eq!(bad_origin.response().status, HttpStatus::FORBIDDEN);
+        assert_eq!(endpoint_invocations.load(Ordering::SeqCst), 1);
+
+        // PLANTED NEGATIVE 3 (RH-5): mismatched policy route returns PolicyRouteMismatch.
+        let route_err = endpoint
+            .handle_secured_async(
+                &cx,
+                &mismatched_policy,
+                make_post(
+                    "127.0.0.1:8443",
+                    None,
+                    "tools/call",
+                    Some("endpoint_echo"),
+                    call_body,
+                ),
+            )
+            .await
+            .err()
+            .expect("mismatched route must fail with PolicyRouteMismatch");
+        assert_eq!(route_err, SecuredHttpEndpointError::PolicyRouteMismatch);
+
+        // PLANTED NEGATIVE 4 (RH-5): modern::Server::into_http_endpoint rejects legacy GET /sse
+        // even when `legacy-2024-11-05` is compiled in.
+        #[cfg(feature = "legacy-2024-11-05")]
+        {
+            use fastmcp_rust::ServerHttpEndpointResponse;
+
+            let modern_only_ep = ServerBuilder::new("modern-only-ep", "1.0.0")
+                .build()
+                .into_http_endpoint()
+                .expect("modern::Server::into_http_endpoint succeeds");
+            let mut session = modern_only_ep.open_session(&cx).expect("open session");
+            let legacy_get = HttpRequest::new(HttpMethod::Get, "/sse")
+                .with_header("accept", "text/event-stream");
+            let legacy_resp = session
+                .handle_async(&cx, legacy_get)
+                .await
+                .expect("legacy GET returns immediate rejection");
+            let ServerHttpEndpointResponse::Immediate(resp) = legacy_resp else {
+                panic!("ModernOnly endpoint must never open a LegacySse stream");
+            };
+            assert_ne!(resp.status, HttpStatus::OK);
+            session.close(&cx).await;
+        }
+    });
+
+    // 5. modern::HttpClient::set_outbound_trace_context / outbound_trace_context live HTTP proof
+    //    + wrong-transport planted negative (RH-5).
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let http_invocations = Arc::new(AtomicUsize::new(0));
+    let tool_counter = Arc::clone(&http_invocations);
+    let server_thread = std::thread::spawn(move || {
+        let rt = RuntimeBuilder::current_thread()
+            .with_reactor(create_reactor().expect("http server reactor"))
+            .blocking_threads(0, 4)
+            .build()
+            .expect("http server runtime");
+        rt.block_on(async move {
+            let cx = fastmcp_rust::Cx::current().expect("http server Cx");
+            let bound = ServerBuilder::new("facade-trace-server", "1.0.0")
+                .http_config(HttpServerConfig::new().max_connections(4))
+                .tool(EndpointTraceEchoTool {
+                    invocations: tool_counter,
+                })
+                .build()
+                .bind_http(&cx, "127.0.0.1:0")
+                .await
+                .expect("bind loopback HTTP server");
+            let addr = bound.local_addr().expect("HTTP local addr");
+            let operator = bound.operator_handle();
+            let serve_cx = cx.clone();
+            let mut serve_task = cx
+                .spawn(move |_| async move { bound.serve(&serve_cx).await })
+                .expect("spawn HTTP serve");
+            let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !operator
+                .operator_snapshot()
+                .is_ok_and(|snap| snap.lifecycle() == fastmcp_rust::OperatorLifecycle::Running)
+            {
+                assert!(std::time::Instant::now() < ready_deadline);
+                asupersync::time::sleep(cx.now(), Duration::from_millis(5)).await;
+            }
+            let _ = ready_tx.send((addr, cx.clone()));
+            while cx.checkpoint().is_ok() {
+                asupersync::time::sleep(cx.now(), Duration::from_millis(10)).await;
+            }
+            let _ = operator.begin_drain();
+            let _ = serve_task.join(&cx).await;
+        });
+    });
+
+    struct HttpTraceServerGuard {
+        cx: fastmcp_rust::Cx,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for HttpTraceServerGuard {
+        fn drop(&mut self) {
+            self.cx.set_cancel_requested(true);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let (addr, server_cx) = ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("HTTP server ready");
+    let mut http_guard = HttpTraceServerGuard {
+        cx: server_cx,
+        thread: Some(server_thread),
+    };
+    let endpoint_url = CanonicalHttpUrl::parse(&format!("http://{addr}/mcp")).expect("HTTP URL");
+
+    let client_rt = RuntimeBuilder::current_thread()
+        .with_reactor(create_reactor().expect("client reactor"))
+        .blocking_threads(0, 4)
+        .build()
+        .expect("client runtime");
+    client_rt.block_on(async {
+        let cx = fastmcp_rust::Cx::current().expect("client Cx");
+        let mut client = ClientBuilder::new()
+            .connect_http_with_cx(&cx, endpoint_url.clone())
+            .await
+            .expect("connect modern::HttpClient over loopback HTTP");
+        assert!(client.outbound_trace_context().is_none());
+
+        let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let inbound_trace =
+            TraceContext::try_from_fields(Some(traceparent), None, None).expect("valid trace");
+        let src = TraceEndpoint::local(TraceTransport::Stdio, "cli-agent", "acme", "prod")
+            .expect("source endpoint");
+        let dst = TraceEndpoint::network(
+            TraceTransport::Http,
+            endpoint_url.as_str(),
+            "acme",
+            "prod",
+        )
+        .expect("HTTP destination endpoint");
+        let policy = OutboundTracePolicy::new(7)
+            .expect("trace policy")
+            .with_rule(TracePropagationRule::new(src.clone(), dst.clone()).with_traceparent())
+            .expect("add HTTP trace rule");
+        let http_decision = policy.evaluate(&src, &dst, &inbound_trace, FINAL_PROTOCOL_VERSION);
+
+        // POSITIVE: install HTTP trace decision and prove wire propagation to server ctx.
+        client
+            .set_outbound_trace_context(Some(http_decision))
+            .expect("install HTTP trace decision");
+        assert_eq!(
+            client
+                .outbound_trace_context()
+                .expect("trace context present")
+                .revision(),
+            7
+        );
+        let cancel = McpRequestCancellation::new();
+        let res = client
+            .call_tool_with_cancellation(&cx, &cancel, "endpoint_echo", json!({}))
+            .await
+            .expect("traced tools/call succeeds");
+        assert_eq!(
+            serde_json::to_value(res).expect("serialize")["content"][0]["text"],
+            format!("endpoint-ok:{traceparent}")
+        );
+
+        // PLANTED NEGATIVE 5 (RH-5): Stdio-targeted trace decision is rejected by
+        // modern::HttpClient and leaves the active HTTP decision intact.
+        let wrong_dst =
+            TraceEndpoint::local(TraceTransport::Stdio, "other-stdio", "acme", "prod")
+                .expect("stdio destination");
+        let wrong_policy = OutboundTracePolicy::new(8)
+            .expect("wrong trace policy")
+            .with_rule(TracePropagationRule::new(src.clone(), wrong_dst.clone()).with_traceparent())
+            .expect("add stdio rule");
+        let wrong_decision =
+            wrong_policy.evaluate(&src, &wrong_dst, &inbound_trace, FINAL_PROTOCOL_VERSION);
+        assert!(
+            client.set_outbound_trace_context(Some(wrong_decision)).is_err(),
+            "HTTP client must reject a Stdio-targeted OutboundTraceDecision"
+        );
+        assert_eq!(
+            client
+                .outbound_trace_context()
+                .expect("prior decision must remain intact after rejected update")
+                .revision(),
+            7
+        );
+    });
+
+    http_guard.cx.set_cancel_requested(true);
+    http_guard
+        .thread
+        .take()
+        .expect("HTTP server handle")
+        .join()
+        .expect("HTTP server thread settled");
+}
+
+/// First live end-to-end client-to-server proof of `EnterpriseAuthProvider` +
+/// `JwtResourceVerifier` behind native `modern::Server::bind_secured_https`,
+/// strictly using `fastmcp_rust` public APIs, with four RH-5 planted negatives:
+/// missing enterprise overlay, non-empty enterprise overlay, wrong-audience JWT,
+/// and live server-side `EnterpriseResourcePolicy::revoke()`.
+#[cfg(feature = "enterprise-auth")]
+#[test]
+fn facade_enterprise_auth_provider_end_to_end_over_live_secured_https() {
+    use asupersync::runtime::{RuntimeBuilder, reactor::create_reactor};
+    use fastmcp_rust::http_admission::HttpEndpointConfig;
+    use fastmcp_rust::modern::providers::{JwtResourcePolicy, JwtResourceVerifier};
+    use fastmcp_rust::modern::{
+        ClientBuilder, ClientCapabilities, ENTERPRISE_AUTHORIZATION_EXTENSION_ID,
+        EnterpriseResourceConfiguration, EnterpriseResourcePolicy, OutboundTracePolicy,
+        ServerBuilder, ToolHandler, TraceContext, TraceEndpoint, TracePropagationRule,
+        TraceTransport,
+    };
+    use fastmcp_rust::tls::{
+        Certificate, CertificateChain, PrivateKey, TlsAcceptorBuilder,
+    };
+    use fastmcp_rust::{
+        BoundBearerCredential, CanonicalResourceId, CanonicalResourceIdPolicy, Content,
+        FINAL_PROTOCOL_VERSION, HttpAdmissionLimits, HttpSecurityPolicy, HttpServerConfig,
+        McpContext, McpRequestCancellation, McpResult, OperatorSnapshotSource, Tool, json,
+    };
+    use ring::rand::SystemRandom;
+    use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // TEST ONLY. Private 2020-2049 ECDSA test CA + localhost/127.0.0.1 leaf.
+    const ROOT_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----\nMIIBgzCCASmgAwIBAgICA+kwCgYIKoZIzj0EAwIwJzElMCMGA1UEAwwcRmFzdE1D\nUCBPQXV0aCBURVNUIE9OTFkgUm9vdDAeFw0yMDAxMDEwMDAwMDBaFw00OTEyMzEw\nMDAwMDBaMCcxJTAjBgNVBAMMHEZhc3RNQ1AgT0F1dGggVEVTVCBPTkxZIFJvb3Qw\nWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS5t2O8JZ0hNjgI38E9Ov6i6mKoDRGo\nApMsykFkvgb6Zm9/5gCZ90eIKw7aWgK6iNs7lbtVY9mysZBIqm6pKQO2o0UwQzAS\nBgNVHRMBAf8ECDAGAQH/AgEAMA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQU6QNI\nrmvMiLoV3jIoCyohXARwI8gwCgYIKoZIzj0EAwIDSAAwRQIgCKOrW3vhzUJ2EyuY\nvQUTdqGFhy0zEHj4ITFLvXPz1X8CIQCLKD4EKCvS/zkBSu/6uee1WV9d97UpK3yW\nX/aCEJ5+hA==\n-----END CERTIFICATE-----\n";
+    const LEAF_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----\nMIIBjjCCATSgAwIBAgICA+owCgYIKoZIzj0EAwIwJzElMCMGA1UEAwwcRmFzdE1D\nUCBPQXV0aCBURVNUIE9OTFkgUm9vdDAeFw0yMDAxMDEwMDAwMDBaFw00OTEyMzEw\nMDAwMDBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49\nAwEHA0IABPPKylLna9VpWAlpshHBhSsQHNOv3BaEGX4HSBhHiBVel0ce+qfHF15O\n0T63Zlp7TtxlMdEY+rPpgioSFDQVadijYzBhMAwGA1UdEwEB/wQCMAAwLAYDVR0R\nBCUwI4IJbG9jYWxob3N0hwR/AAABhxAAAAAAAAAAAAAAAAAAAAABMBMGA1UdJQQM\nMAoGCCsGAQUFBwMBMA4GA1UdDwEB/wQEAwIHgDAKBggqhkjOPQQDAgNIADBFAiEA\n6qrAr2qp/t6K62T9Et2mUU/zfd4kJb+ekyoAim1yTFcCICb6SdVY2fg15/SXf0vE\nIvYelqtTk8FQInCEcIxvfF3m\n-----END CERTIFICATE-----\n";
+    const KEY_PEM: &[u8] = b"-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcCe44IBKhbw+D/s7\nBjDHOOV0g+EoxFno7VJGKhJeer2hRANCAATzyspS52vVaVgJabIRwYUrEBzTr9wW\nhBl+B0gYR4gVXpdHHvqnxxdeTtE+t2Zae07cZTHRGPqz6YIqEhQ0FWnY\n-----END PRIVATE KEY-----\n";
+
+    // Public test-only RSA keypair (PKCS#8 DER base64 + modulus). Never issue real tokens.
+    const TEST_RSA_PKCS8_B64: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC3wxLvB3SX9fKLLBY8rXXENHK3d78DfxpG7Uq1q9RbtvOHs2m/iU4p0xqHeD35ZG4FGXdzhQWtfp4ydwdqd098z5JHMWyR5naVmF37sykkkNSyBKA6eRYfurtlep9GVlrjpTbqEvo6777nSL9Ozq6hUzU4fPdmk8U1yZ/prSbiDbUcH8HgrgoOHfBM0vg9bM8EVtpKJtwjc1sAfG96k2TEB5tRSCaolhkpMpXdHF6zCZukHvK1DrLVpUvYlgrPfIfucb/8Ws4WxNMOg7M36actazuged0lVpNpbRNHIg+Wss+wUsRKgXhDCAlmWivcyhoLM+Jj5dnWZpeqNE4J6cXBAgMBAAECgf9ofHL3lrWk8iPHHnpGZhrgRTI1P9FMm6jFS4d/ZQSKYax3LHyke94FyhL7lFMoywIDxEc3WBuyWpx49VUyJET+Ish50pB5JSGoTcqio2xxbiiCUD8LAG6j+/kx6ldGFzP23Koszj2Z5VgXCjY9CSgicr2AMQ47NSqdOtfCdsH1Jf4A2D8U6sLFR1FDKZVie5SiZC41/91897QyySDdxEO2bbxb4ZA47EBF+dfQyEXtXDJ34oBrncVepELv9B5hWu+Z4Uf5DK78Ww8NiU1U+bLVIL5yreK/UaHgVgEJQepTKAzTr4OMT0ZXTAZT5OfoMKmWbq6iQ5mukU8rLUg1xLECgYEA8g2q98V+XvyZQ5kFI/Skj6bxwbRw+mr0SbrWoCSP0VOV4gQ5ED7VnPwGFW8GPR3nqA4Rdx9qul7kttHQnEpbYgk4A2NTRzgqWeu0dfOS2+u+UB44SstamiZfxbNKzLHayJzPMZSZMq2fJhNs8FQtGa3ES3qRJavSOtB34meI4HECgYEAwlmY9AEthueuEaU4ZDHNeYaNwv+TO8QAixl6lj2vztTmVAAFOL7aXNWb+WCQ3SyyDkSty/Kk19e+e5s496keZLxUbyTsboP2LTu0H+45gIUkDAVp/ACXK5dOJT4Vj3jjPUuY9R3CxXvIUEDuzN2hmxTVOq7y53u71sYx5mRn4lECgYEAmNq8vp7/AKjveFqnfl89lGHOhY6XUew8vFq6soKkN4JbQlF8X5/ucaZNiTeFbw71fZD0wo8abPsD39d7r1bdgnlj3+/XZUA4rnREj7/zW+HxWtLapZDpdDMLg+OHNuCR0uIDjcHTRMeTmw3lW5csq+yp6yhJhMqOhgmjy1uqemECgYEAtNeWQYZPDLbL/FNW87R709bmVkpmgDhToRtmPCLOUpE8eXFDapf8rGF/rz6xzXxnemthpOL1jHqOHopDKgBN7cJodrtO3U8hZNmnNAcBrps0/ZKUGg+ams9BwdnRSh1cpY6Ql5THxeb2b+bbzfl1BM8P0nk0QT2bfbASgqVvHOECgYEA2D+89N+YGmI052k8Ow/QBjB/IBhO90syi3TvinbK4B2Y1wQDqt7f50lPvWzoUYFH0cq8RlroCou71gkiBxFnd7BFHVDFuyA24o7sPctQ322KMty/eSHXwQugJRRylNBXFvJXrIhfdiV+OvZ9NVXTESeVT0x5eGAI+1QTdjZCKiQ=";
+    const TEST_RSA_MODULUS: &str = "t8MS7wd0l_XyiywWPK11xDRyt3e_A38aRu1KtavUW7bzh7Npv4lOKdMah3g9-WRuBRl3c4UFrX6eMncHandPfM-SRzFskeZ2lZhd-7MpJJDUsgSgOnkWH7q7ZXqfRlZa46U26hL6Ou--50i_Ts6uoVM1OHz3ZpPFNcmf6a0m4g21HB_B4K4KDh3wTNL4PWzPBFbaSibcI3NbAHxvepNkxAebUUgmqJYZKTKV3RxeswmbpB7ytQ6y1aVL2JYKz3yH7nG__FrOFsTTDoOzN-mnLWs7oHndJVaTaW0TRyIPlrLPsFLESoF4QwgJZlor3MoaCzPiY-XZ1maXqjROCenFwQ";
+
+    fn b64_decode(input: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity((input.len() * 3) / 4);
+        let mut acc: u32 = 0;
+        let mut bits: u8 = 0;
+        for byte in input.bytes() {
+            let val = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => break,
+                _ => continue,
+            };
+            acc = (acc << 6) | u32::from(val);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(u8::try_from((acc >> bits) & 0xff).expect("masked byte"));
+            }
+        }
+        out
+    }
+
+    fn b64url_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+        for chunk in input.chunks(3) {
+            let b0 = usize::from(chunk[0]);
+            let b1 = chunk.get(1).copied().map_or(0, usize::from);
+            let b2 = chunk.get(2).copied().map_or(0, usize::from);
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(char::from(TABLE[(triple >> 18) & 0x3f]));
+            out.push(char::from(TABLE[(triple >> 12) & 0x3f]));
+            if chunk.len() > 1 {
+                out.push(char::from(TABLE[(triple >> 6) & 0x3f]));
+            }
+            if chunk.len() > 2 {
+                out.push(char::from(TABLE[triple & 0x3f]));
+            }
+        }
+        out
+    }
+
+    fn sign_rs256_jwt(issuer: &str, audience: &str, subject: &str, scope: &str, jti: &str) -> String {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs();
+        let header = serde_json::to_vec(&json!({
+            "alg": "RS256",
+            "kid": "ent-key-1",
+            "typ": "at+jwt"
+        }))
+        .expect("encode header");
+        let claims = serde_json::to_vec(&json!({
+            "iss": issuer,
+            "aud": audience,
+            "sub": subject,
+            "client_id": "enterprise-client-1",
+            "iat": now - 10,
+            "exp": now + 120,
+            "jti": jti,
+            "scope": scope
+        }))
+        .expect("encode claims");
+        let signing_input = format!("{}.{}", b64url_encode(&header), b64url_encode(&claims));
+        let key = RsaKeyPair::from_pkcs8(&b64_decode(TEST_RSA_PKCS8_B64))
+            .expect("parse test RSA PKCS#8");
+        let mut signature = vec![0_u8; key.public().modulus_len()];
+        key.sign(
+            &RSA_PKCS1_SHA256,
+            &SystemRandom::new(),
+            signing_input.as_bytes(),
+            &mut signature,
+        )
+        .expect("sign RS256 JWT");
+        format!("{signing_input}.{}", b64url_encode(&signature))
+    }
+
+    struct WhoAmITool {
+        invocations: Arc<AtomicUsize>,
+    }
+
+    impl ToolHandler for WhoAmITool {
+        fn definition(&self) -> Tool {
+            Tool {
+                name: "whoami".to_owned(),
+                description: Some("returns authenticated enterprise principal and trace".to_owned()),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                icon: None,
+                version: None,
+                tags: vec![],
+                annotations: None,
+            }
+        }
+
+        fn call(&self, ctx: &McpContext, _arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            let auth = ctx
+                .auth()
+                .expect("EnterpriseAuthProvider must populate AuthContext");
+            let payload = json!({
+                "subject": auth.subject,
+                "scopes": auth.scopes,
+                "traceparent": ctx.trace_context().traceparent(),
+            });
+            Ok(vec![Content::Text {
+                text: payload.to_string(),
+            }])
+        }
+    }
+
+    const RAS_ISSUER: &str = "https://ras.enterprise.example";
+    const IDP_ISSUER: &str = "https://idp.enterprise.example";
+    let idp_doc = serde_json::to_vec(&json!({
+        "issuer": IDP_ISSUER,
+        "token_endpoint": "https://idp.enterprise.example/token",
+        "grant_types_supported": ["urn:ietf:params:oauth:grant-type:token-exchange"],
+        "identity_chaining_requested_token_types_supported": ["urn:ietf:params:oauth:token-type:id-jag"]
+    }))
+    .expect("idp metadata");
+    let ras_doc = serde_json::to_vec(&json!({
+        "issuer": RAS_ISSUER,
+        "token_endpoint": "https://ras.enterprise.example/token",
+        "authorization_grant_profiles_supported": ["urn:ietf:params:oauth:grant-profile:id-jag"],
+        "grant_types_supported": ["urn:ietf:params:oauth:grant-type:jwt-bearer"]
+    }))
+    .expect("ras metadata");
+    let ras_jwks = serde_json::to_vec(&json!({
+        "keys": [{
+            "kty": "RSA",
+            "alg": "RS256",
+            "use": "sig",
+            "kid": "ent-key-1",
+            "n": TEST_RSA_MODULUS,
+            "e": "AQAB"
+        }]
+    }))
+    .expect("ras jwks");
+
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let tool_invocations = Arc::clone(&invocations);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (revoke_tx, revoke_rx) = std::sync::mpsc::channel::<()>();
+    let (revoked_tx, revoked_rx) = std::sync::mpsc::channel::<()>();
+
+    let server_thread = std::thread::spawn(move || {
+        let rt = RuntimeBuilder::current_thread()
+            .with_reactor(create_reactor().expect("enterprise server reactor"))
+            .blocking_threads(0, 4)
+            .build()
+            .expect("enterprise server runtime");
+        rt.block_on(async move {
+            let cx = fastmcp_rust::Cx::current().expect("enterprise server Cx");
+            let mut bound = None;
+            let mut enterprise_owner = None;
+            let mut bound_endpoint = None;
+            for _ in 0..8 {
+                let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
+                let port = probe.local_addr().expect("probe local_addr").port();
+                drop(probe);
+
+                let origin = format!("https://127.0.0.1:{port}");
+                let resource_url = CanonicalHttpUrl::parse(&format!("{origin}/mcp"))
+                    .expect("canonical loopback HTTPS resource");
+                let resource_id = CanonicalResourceId::parse_for_endpoint(
+                    resource_url.as_str(),
+                    &resource_url,
+                    CanonicalResourceIdPolicy::default(),
+                )
+                .expect("canonical resource id");
+                let deadline = std::time::Instant::now() + Duration::from_mins(2);
+                let owner = EnterpriseResourcePolicy::new(
+                    EnterpriseResourceConfiguration {
+                        idp_issuer: IDP_ISSUER.to_owned(),
+                        idp_token_endpoint: "https://idp.enterprise.example/token".to_owned(),
+                        resource_as_issuer: RAS_ISSUER.to_owned(),
+                        resource_as_token_endpoint: "https://ras.enterprise.example/token"
+                            .to_owned(),
+                        resource: resource_id,
+                        policy_generation: 1,
+                        idp_metadata_generation: 1,
+                        resource_as_metadata_generation: 1,
+                    },
+                    &idp_doc,
+                    &ras_doc,
+                    deadline,
+                    deadline,
+                )
+                .expect("EnterpriseResourcePolicy::new");
+                let jwt_verifier = JwtResourceVerifier::new(
+                    JwtResourcePolicy::new(
+                        RAS_ISSUER,
+                        resource_url.as_str(),
+                        Duration::from_secs(3600),
+                        Duration::ZERO,
+                    )
+                    .expect("JwtResourcePolicy::new"),
+                    &ras_jwks,
+                )
+                .expect("JwtResourceVerifier::new");
+                let auth_provider = owner.provider(jwt_verifier).expect("owner.provider");
+                let admission_limits = HttpAdmissionLimits::new(64, 16 * 1024, 1024 * 1024)
+                    .expect("valid admission limits");
+                let security_policy = HttpSecurityPolicy::new(
+                    HttpEndpointConfig::new("/mcp", admission_limits)
+                        .expect("valid /mcp endpoint"),
+                    &origin,
+                    vec![],
+                )
+                .expect("HttpSecurityPolicy::new");
+                let acceptor = TlsAcceptorBuilder::new(
+                    CertificateChain::from_pem(LEAF_PEM).expect("leaf PEM"),
+                    PrivateKey::from_pem(KEY_PEM).expect("key PEM"),
+                )
+                .alpn_protocols(vec![b"http/1.1".to_vec()])
+                .build()
+                .expect("TlsAcceptorBuilder::build");
+
+                let server = ServerBuilder::new("facade-enterprise-https", "1.0.0")
+                    .http_config(HttpServerConfig::new().max_connections(8))
+                    .auth_provider(auth_provider)
+                    .tool(WhoAmITool {
+                        invocations: Arc::clone(&tool_invocations),
+                    })
+                    .build();
+                if let Ok(secured) = server
+                    .bind_secured_https(&cx, format!("127.0.0.1:{port}"), security_policy, acceptor)
+                    .await
+                {
+                    assert!(secured.is_https());
+                    bound = Some(secured);
+                    enterprise_owner = Some(owner);
+                    bound_endpoint = Some(resource_url);
+                    break;
+                }
+            }
+            let secured = bound.expect("bind_secured_https on ephemeral loopback port");
+            let owner = enterprise_owner.expect("EnterpriseResourcePolicy owner");
+            let resource_url = bound_endpoint.expect("bound HTTPS endpoint");
+            let operator = secured.operator_handle();
+            let serve_cx = cx.clone();
+            let mut serve_task = cx
+                .spawn(move |_| async move { secured.serve(&serve_cx).await })
+                .expect("spawn secured HTTPS server");
+
+            let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !operator
+                .operator_snapshot()
+                .is_ok_and(|snap| snap.lifecycle() == fastmcp_rust::OperatorLifecycle::Running)
+            {
+                assert!(
+                    std::time::Instant::now() < ready_deadline,
+                    "secured HTTPS server did not reach Running"
+                );
+                asupersync::time::sleep(cx.now(), Duration::from_millis(5)).await;
+            }
+            let _ = ready_tx.send((resource_url, cx.clone()));
+
+            while cx.checkpoint().is_ok() {
+                if revoke_rx.try_recv().is_ok() {
+                    owner.revoke();
+                    let _ = revoked_tx.send(());
+                }
+                asupersync::time::sleep(cx.now(), Duration::from_millis(5)).await;
+            }
+            let _ = operator.begin_drain();
+            let _ = serve_task.join(&cx).await;
+        });
+    });
+
+    struct EnterpriseServerGuard {
+        cx: fastmcp_rust::Cx,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for EnterpriseServerGuard {
+        fn drop(&mut self) {
+            self.cx.set_cancel_requested(true);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let (endpoint, server_cx) = ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("enterprise HTTPS server started");
+    let mut server_guard = EnterpriseServerGuard {
+        cx: server_cx,
+        thread: Some(server_thread),
+    };
+    let root = Certificate::from_pem(ROOT_PEM)
+        .expect("parse root PEM")
+        .remove(0);
+
+    let valid_jwt = sign_rs256_jwt(
+        RAS_ISSUER,
+        endpoint.as_str(),
+        "alice-enterprise",
+        "read write",
+        "ent-jti-1",
+    );
+    let wrong_aud_jwt = sign_rs256_jwt(
+        RAS_ISSUER,
+        "https://other-resource.example/mcp",
+        "alice-enterprise",
+        "read write",
+        "ent-jti-wrong-aud",
+    );
+
+    let enterprise_caps = ClientCapabilities {
+        extensions: Some(BTreeMap::from([(
+            ENTERPRISE_AUTHORIZATION_EXTENSION_ID.to_owned(),
+            json!({}),
+        )])),
+        ..ClientCapabilities::default()
+    };
+    let non_empty_enterprise_caps = ClientCapabilities {
+        extensions: Some(BTreeMap::from([(
+            ENTERPRISE_AUTHORIZATION_EXTENSION_ID.to_owned(),
+            json!({"enabled": true}),
+        )])),
+        ..ClientCapabilities::default()
+    };
+
+    let client_rt = RuntimeBuilder::current_thread()
+        .with_reactor(create_reactor().expect("enterprise client reactor"))
+        .blocking_threads(0, 4)
+        .build()
+        .expect("enterprise client runtime");
+    client_rt.block_on(async {
+        let cx = fastmcp_rust::Cx::current().expect("enterprise client Cx");
+
+        // PLANTED NEGATIVE 1 (RH-5): identical valid RS256 JWT without the
+        // enterprise extension declaration must be refused fail-closed.
+        let missing_overlay = ClientBuilder::new()
+            .capabilities(ClientCapabilities::default())
+            .http_bearer_credential(
+                BoundBearerCredential::bind(endpoint.clone(), &valid_jwt).expect("bind JWT"),
+            )
+            .http_resource_root_certificate(endpoint.clone(), root.clone())
+            .expect("bind root CA")
+            .connect_http_with_cx(&cx, endpoint.clone())
+            .await;
+        assert!(
+            missing_overlay.is_err(),
+            "EnterpriseAuthProvider must reject valid JWT when enterprise extension overlay is absent"
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+
+        // PLANTED NEGATIVE 2 (RH-5): identical valid RS256 JWT with non-empty
+        // enterprise extension settings must be refused fail-closed.
+        let non_empty_overlay = ClientBuilder::new()
+            .capabilities(non_empty_enterprise_caps)
+            .http_bearer_credential(
+                BoundBearerCredential::bind(endpoint.clone(), &valid_jwt).expect("bind JWT"),
+            )
+            .http_resource_root_certificate(endpoint.clone(), root.clone())
+            .expect("bind root CA")
+            .connect_http_with_cx(&cx, endpoint.clone())
+            .await;
+        assert!(
+            non_empty_overlay.is_err(),
+            "EnterpriseAuthProvider must reject non-empty enterprise extension settings"
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+
+        // PLANTED NEGATIVE 3 (RH-5): exact enterprise overlay + valid RS256 signature
+        // from the same key but wrong `aud` must be refused by JwtResourceVerifier.
+        let wrong_aud = ClientBuilder::new()
+            .capabilities(enterprise_caps.clone())
+            .http_bearer_credential(
+                BoundBearerCredential::bind(endpoint.clone(), &wrong_aud_jwt)
+                    .expect("bind wrong-aud JWT"),
+            )
+            .http_resource_root_certificate(endpoint.clone(), root.clone())
+            .expect("bind root CA")
+            .connect_http_with_cx(&cx, endpoint.clone())
+            .await;
+        assert!(
+            wrong_aud.is_err(),
+            "EnterpriseAuthProvider must reject a JWT with mismatched audience"
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+
+        // POSITIVE: valid RS256 RFC 9068 JWT + exact empty enterprise overlay connects
+        // over native `bind_secured_https`, propagates W3C traceparent, and delivers
+        // verified subject & scopes into the tool handler's AuthContext.
+        let mut client = ClientBuilder::new()
+            .capabilities(enterprise_caps)
+            .http_bearer_credential(
+                BoundBearerCredential::bind(endpoint.clone(), &valid_jwt).expect("bind JWT"),
+            )
+            .http_resource_root_certificate(endpoint.clone(), root)
+            .expect("bind root CA")
+            .connect_http_with_cx(&cx, endpoint.clone())
+            .await
+            .expect("valid enterprise client must connect over live secured HTTPS");
+
+        let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let trace_src =
+            TraceEndpoint::local(TraceTransport::Stdio, "ent-caller", "acme", "corp")
+                .expect("trace src");
+        let trace_dst =
+            TraceEndpoint::network(TraceTransport::Http, endpoint.as_str(), "acme", "corp")
+                .expect("trace dst");
+        let trace_policy = OutboundTracePolicy::new(11)
+            .expect("trace policy")
+            .with_rule(
+                TracePropagationRule::new(trace_src.clone(), trace_dst.clone()).with_traceparent(),
+            )
+            .expect("trace rule");
+        let trace_decision = trace_policy.evaluate(
+            &trace_src,
+            &trace_dst,
+            &TraceContext::try_from_fields(Some(traceparent), None, None).expect("trace"),
+            FINAL_PROTOCOL_VERSION,
+        );
+        client
+            .set_outbound_trace_context(Some(trace_decision))
+            .expect("install enterprise HTTPS trace context");
+
+        let cancel = McpRequestCancellation::new();
+        let result = client
+            .call_tool_with_cancellation(&cx, &cancel, "whoami", json!({}))
+            .await
+            .expect("authorized enterprise tools/call over live HTTPS must succeed");
+        assert!(!result.is_error);
+        let text = serde_json::to_value(result).expect("serialize")["content"][0]["text"]
+            .as_str()
+            .expect("whoami text")
+            .to_owned();
+        let whoami: serde_json::Value = serde_json::from_str(&text).expect("parse whoami JSON");
+        assert_eq!(whoami["subject"], "alice-enterprise");
+        assert_eq!(whoami["scopes"], json!(["read", "write"]));
+        assert_eq!(whoami["traceparent"], traceparent);
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        // PLANTED NEGATIVE 4 (RH-5): revoking EnterpriseResourcePolicy on the live
+        // server immediately rejects the next HTTPS call from the already-connected client.
+        revoke_tx.send(()).expect("signal server policy revocation");
+        revoked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server confirmed EnterpriseResourcePolicy::revoke()");
+        let after_revoke = client
+            .call_tool_with_cancellation(&cx, &cancel, "whoami", json!({}))
+            .await;
+        assert!(
+            after_revoke.is_err(),
+            "live HTTPS call after EnterpriseResourcePolicy::revoke() must be rejected"
+        );
+        assert_eq!(
+            invocations.load(Ordering::SeqCst),
+            1,
+            "revoked policy must refuse before invoking the tool handler"
+        );
+    });
+
+    server_guard.cx.set_cancel_requested(true);
+    server_guard
+        .thread
+        .take()
+        .expect("enterprise server handle")
+        .join()
+        .expect("enterprise HTTPS server thread settled cleanly");
+}
