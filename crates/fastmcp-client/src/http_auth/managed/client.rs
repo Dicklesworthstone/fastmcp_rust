@@ -586,6 +586,12 @@ impl ManagedHttpClient {
             .and_then(|()| {
                 let timeout = match &call {
                     Call::Mrtr(request) => request.remaining_timeout(self.operation_timeout)?,
+                    Call::CoreListenRecovery(request) => request
+                        .deadline()
+                        .checked_duration_since(std::time::Instant::now())
+                        .filter(|remaining| !remaining.is_zero())
+                        .map(|remaining| remaining.min(self.operation_timeout))
+                        .ok_or(OAuthSessionError::TimedOut)?,
                     _ => self.operation_timeout,
                 };
                 deadline_after(cx, timeout)
@@ -727,6 +733,7 @@ enum Call<'a> {
     Prompts(Option<&'a str>),
     Catalog(CatalogKind, CatalogLimits),
     CoreListen(core_listen::ListenRequest<'a>),
+    CoreListenRecovery(core_listen::RecoveryRequest<'a>),
     Extension(extensions::ExtensionRequest<'a>),
     ExtensionAdmission(&'a fastmcp_protocol::ExtensionId),
     ExtensionNotification(extensions::ExtensionNotification<'a>),
@@ -794,6 +801,11 @@ impl<'a> Call<'a> {
                 ));
             }
             Self::CoreListen(request) => {
+                return Box::pin(request.dispatch(cx, client, boundary))
+                    .await
+                    .map(CallResult::CoreListen);
+            }
+            Self::CoreListenRecovery(request) => {
                 return Box::pin(request.dispatch(cx, client, boundary))
                     .await
                     .map(CallResult::CoreListen);

@@ -2580,6 +2580,7 @@ fn managed_extensions_notifications_use_fresh_proof_and_do_not_allocate_request_
 }
 
 mod mrtr;
+mod core_recovery;
 
 #[cfg(feature = "apps")]
 mod apps;

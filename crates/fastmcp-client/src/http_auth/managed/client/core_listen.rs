@@ -5,6 +5,7 @@
 
 use std::io::{self, Write};
 use std::ops::ControlFlow;
+use std::time::Instant;
 
 use asupersync::Cx;
 use fastmcp_core::{McpError, McpRequestCancellation};
@@ -15,11 +16,14 @@ use super::callbacks::CallbackBoundary;
 use super::{Call, CallResult, ManagedHttpClient, ManagedHttpClientError};
 use crate::http_executor::{ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionTermination};
 use crate::sse::SseLimits;
-use crate::{ClientHttpConnectionError, HttpClient, HttpClientError, catch_client_callback_unwind};
+use crate::{
+    ClientHttpConnectionError, HttpClient, HttpClientError, HttpSubscriptionRecoveryError,
+    HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatchEvent, catch_client_callback_unwind,
+};
 
 const MAX_FILTER_BYTES: usize = 64 * 1024;
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
-const MAX_NOTIFICATIONS: usize = 4_096;
+const MAX_NOTIFICATIONS: usize = 16_384;
 const MAX_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 
 pub(super) type ListenResult = Option<Box<ModernHttpSubscriptionTermination>>;
@@ -30,6 +34,17 @@ pub(super) struct ListenRequest<'a> {
     filter: SubscriptionFilter,
     budget: EventBudget,
     observer: Observer<'a>,
+}
+
+type RecoveryObserver<'a> =
+    &'a mut (dyn FnMut(&HttpSubscriptionWatchEvent) -> ControlFlow<()> + Send);
+
+pub(super) struct RecoveryRequest<'a> {
+    filter: SubscriptionFilter,
+    policy: HttpSubscriptionRecoveryPolicy,
+    deadline: Instant,
+    budget: EventBudget,
+    observer: RecoveryObserver<'a>,
 }
 
 fn refusal(message: &'static str) -> HttpClientError {
@@ -117,6 +132,29 @@ impl EventBudget {
     }
 }
 
+fn admit_budget(
+    filter: &SubscriptionFilter,
+    max_notifications: usize,
+    max_payload_bytes: usize,
+) -> Result<EventBudget, ManagedHttpClientError> {
+    if !(1..=MAX_NOTIFICATIONS).contains(&max_notifications)
+        || !(1..=MAX_PAYLOAD_BYTES).contains(&max_payload_bytes)
+        || !filter.additional.is_empty()
+    {
+        return Err(ManagedHttpClientError::InvalidPolicy);
+    }
+    // Both listening paths admit the complete selection before grant acquisition.
+    filter
+        .validate_resource_subscriptions()
+        .map_err(|_| ManagedHttpClientError::InvalidPolicy)?;
+    serde_json::to_writer(&mut ByteBudget(MAX_FILTER_BYTES), filter)
+        .map_err(|_| ManagedHttpClientError::InvalidPolicy)?;
+    Ok(EventBudget {
+        notifications: max_notifications,
+        bytes: max_payload_bytes,
+    })
+}
+
 impl<'a> ListenRequest<'a> {
     fn new(
         filter: SubscriptionFilter,
@@ -124,24 +162,8 @@ impl<'a> ListenRequest<'a> {
         max_payload_bytes: usize,
         observer: Observer<'a>,
     ) -> Result<Self, ManagedHttpClientError> {
-        if !(1..=MAX_NOTIFICATIONS).contains(&max_notifications)
-            || !(1..=MAX_PAYLOAD_BYTES).contains(&max_payload_bytes)
-            || !filter.additional.is_empty()
-        {
-            return Err(ManagedHttpClientError::InvalidPolicy);
-        }
-        // Bound caller-provided URI selections before token acquisition or I/O.
-        // Native construction still validates the complete request envelope.
-        serde_json::to_writer(&mut ByteBudget(MAX_FILTER_BYTES), &filter)
-            .map_err(|_| ManagedHttpClientError::InvalidPolicy)?;
-        Ok(Self {
-            filter,
-            budget: EventBudget {
-                notifications: max_notifications,
-                bytes: max_payload_bytes,
-            },
-            observer,
-        })
+        let budget = admit_budget(&filter, max_notifications, max_payload_bytes)?;
+        Ok(Self { filter, budget, observer })
     }
 
     pub(super) async fn dispatch(
@@ -207,7 +229,203 @@ impl<'a> ListenRequest<'a> {
     }
 }
 
+fn recovery_error(error: HttpSubscriptionRecoveryError) -> HttpClientError {
+    match error {
+        HttpSubscriptionRecoveryError::Http(error) => error,
+        HttpSubscriptionRecoveryError::Stream(error) => HttpClientError::Connection(
+            ClientHttpConnectionError::SubscriptionsListen(error),
+        ),
+        HttpSubscriptionRecoveryError::CallerCancelled
+        | HttpSubscriptionRecoveryError::DeadlineExpired => {
+            HttpClientError::CoreResult(McpError::request_cancelled())
+        }
+        _ => refusal("Managed core subscription recovery stopped"),
+    }
+}
+
+impl EventBudget {
+    fn admit_recovery(&mut self, event: &HttpSubscriptionWatchEvent) -> Result<(), HttpClientError> {
+        match event {
+            HttpSubscriptionWatchEvent::Stream { event, .. } => self.admit(event),
+            HttpSubscriptionWatchEvent::ObservationGap {
+                previous_request_id,
+                reconnection_attempt,
+            } => self.charge(&(previous_request_id, reconnection_attempt)),
+            HttpSubscriptionWatchEvent::Recovered {
+                previous_request_id,
+                request_id,
+                reconnection_attempt,
+                accepted_filter,
+            } => {
+                if !accepted_filter.additional.is_empty() {
+                    return Err(refusal("Extension filter on a managed core subscription"));
+                }
+                self.charge(&(
+                    previous_request_id,
+                    request_id,
+                    reconnection_attempt,
+                    accepted_filter,
+                ))
+            }
+        }
+    }
+}
+
+impl<'a> RecoveryRequest<'a> {
+    fn new(
+        filter: SubscriptionFilter,
+        policy: HttpSubscriptionRecoveryPolicy,
+        max_notifications: usize,
+        max_payload_bytes: usize,
+        observer: RecoveryObserver<'a>,
+    ) -> Result<Self, ManagedHttpClientError> {
+        let budget = admit_budget(&filter, max_notifications, max_payload_bytes)?;
+        let deadline = Instant::now()
+            .checked_add(policy.timeout())
+            .ok_or(ManagedHttpClientError::InvalidPolicy)?;
+        Ok(Self { filter, policy, deadline, budget, observer })
+    }
+
+    pub(super) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub(super) async fn dispatch(
+        mut self,
+        cx: &Cx,
+        client: &mut HttpClient,
+        boundary: &CallbackBoundary,
+    ) -> Result<ListenResult, HttpClientError> {
+        boundary.check(cx).map_err(HttpClientError::CoreResult)?;
+        let limits = SseLimits::with_data_lines(MAX_FRAME_BYTES + 8, MAX_FRAME_BYTES, 64, 4_096)
+            .ok_or_else(|| refusal("Invalid managed core subscription framing limits"))?;
+        // Native recovery owns ACK admission, immutable filter selection, fresh
+        // IDs, transport-error classification, cumulative backoff and teardown.
+        // The surrounding managed operation keeps one original grant throughout.
+        let mut watch = client
+            .watch_subscriptions_recovering(cx, self.filter, limits, self.policy)
+            .map_err(recovery_error)?;
+        loop {
+            boundary.check(cx).map_err(HttpClientError::CoreResult)?;
+            let event = Box::pin(watch.next_event(cx, client))
+                .await
+                .map_err(recovery_error)?
+                .ok_or_else(|| refusal("Managed core watch ended without a terminal"))?;
+            self.budget.admit_recovery(&event)?;
+            // Give both managed guards a turn even for already-buffered frames.
+            asupersync::runtime::yield_now().await;
+            boundary.check(cx).map_err(HttpClientError::CoreResult)?;
+            match event {
+                HttpSubscriptionWatchEvent::Stream {
+                    event: ModernHttpSubscriptionListenEvent::Terminal { result, .. },
+                    ..
+                } => {
+                    return Ok(Some(Box::new(ModernHttpSubscriptionTermination::Complete(result))));
+                }
+                HttpSubscriptionWatchEvent::Stream {
+                    event: ModernHttpSubscriptionListenEvent::Cancelled { params, .. },
+                    ..
+                } => {
+                    return Ok(Some(Box::new(ModernHttpSubscriptionTermination::Cancelled(params))));
+                }
+                _ => {}
+            }
+            let observed = catch_client_callback_unwind(|| (self.observer)(&event));
+            boundary.check(cx).map_err(HttpClientError::CoreResult)?;
+            let decision = observed.map_err(|_| {
+                HttpClientError::CoreResult(McpError::internal_error(
+                    "Managed core recovery observer failed",
+                ))
+            })?;
+            if decision.is_break() {
+                // In particular, stopping at a gap sends no replacement POST.
+                watch.close();
+                return Ok(None);
+            }
+            asupersync::runtime::yield_now().await;
+        }
+    }
+}
+
 impl ManagedHttpClient {
+    /// Observes core events with explicitly bounded recovery after a stream gap.
+    ///
+    /// The native recovery policy permits a fresh listen only after that stream's
+    /// own ACK and an intact-record EOF, interrupted body read, or idle timeout.
+    /// Opening failures, HTTP authorization failures, malformed records, foreign
+    /// correlation, and peer complete/cancellation signals never cause a retry.
+    /// Each replacement has a fresh request ID and must acknowledge a subset of
+    /// the original filter. An observation gap means notifications may be lost.
+    ///
+    /// One original credential covers discovery, every response, callback and
+    /// backoff. There is no credential renewal during this invocation. The policy
+    /// timeout starts before acquisition and can only shorten the client's
+    /// operation deadline. Logout, revocation, expiry or caller cancellation
+    /// retires the watch; no raw client or stream escapes this boundary.
+    ///
+    /// The observer receives the initial ACK, ordinary notifications, and the
+    /// native ObservationGap/Recovered events. Returning Break stops locally;
+    /// doing so at a gap sends no replacement request. A correlated peer terminal
+    /// is returned separately, as with listen_core_events. Observer panics become
+    /// sanitized errors; already-performed host effects cannot be undone.
+    ///
+    /// Every callback, including each gap and replacement ACK, spends one of
+    /// 1..=16,384 notification slots. The 1..=128 MiB aggregate byte budget charges
+    /// ordinary payloads plus each gap's (previous ID, attempt) tuple and each
+    /// recovery's (previous ID, new ID, attempt, accepted filter) tuple. Terminals
+    /// spend bytes only. Framing and filter ceilings match listen_core_events.
+    /// Completion, local stop, error and abandonment all retire connection/cache
+    /// state. A later explicit call may acquire a current grant and discover anew.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn listen_core_events_recovering(
+        &mut self,
+        cx: &Cx,
+        filter: SubscriptionFilter,
+        policy: HttpSubscriptionRecoveryPolicy,
+        max_notifications: usize,
+        max_payload_bytes: usize,
+        observer: &mut (dyn FnMut(&HttpSubscriptionWatchEvent) -> ControlFlow<()> + Send),
+    ) -> Result<Option<ModernHttpSubscriptionTermination>, ManagedHttpClientError> {
+        self.listen_core_events_recovering_with_cancellation(
+            cx,
+            &McpRequestCancellation::new(),
+            filter,
+            policy,
+            max_notifications,
+            max_payload_bytes,
+            observer,
+        )
+        .await
+    }
+
+    /// Recovering core observation with request-local cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn listen_core_events_recovering_with_cancellation(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        filter: SubscriptionFilter,
+        policy: HttpSubscriptionRecoveryPolicy,
+        max_notifications: usize,
+        max_payload_bytes: usize,
+        observer: &mut (dyn FnMut(&HttpSubscriptionWatchEvent) -> ControlFlow<()> + Send),
+    ) -> Result<Option<ModernHttpSubscriptionTermination>, ManagedHttpClientError> {
+        if self.closed {
+            return Err(ManagedHttpClientError::Closed);
+        }
+        self.session.check(cx, cancellation)?;
+        let request = RecoveryRequest::new(
+            filter, policy, max_notifications, max_payload_bytes, observer,
+        )?;
+        match self
+            .perform_any(cx, cancellation, Call::CoreListenRecovery(request))
+            .await?
+        {
+            CallResult::CoreListen(result) => Ok(result.map(|result| *result)),
+            _ => Err(ManagedHttpClientError::InvalidPolicy),
+        }
+    }
+
     /// Delivers core catalog changes and resource updates over one HTTP listen.
     ///
     /// Uses the same authenticated discovery, explicit resource TLS trust and
@@ -238,7 +456,7 @@ impl ManagedHttpClient {
     /// application caches or sibling clients explicitly. Rejection before
     /// operation admission preserves existing connection and cursor state.
     ///
-    /// `max_notifications` is 1..=4096, including the ACK, excluding the terminal.
+    /// `max_notifications` is 1..=16,384, including the ACK, excluding the terminal.
     /// `max_payload_bytes` is 1..=128 MiB, counting serialized accepted filters,
     /// encoded JSON-RPC notifications and encoded complete terminal results.
     /// It is not a wire or heap-size bound. Independent native framing limits
@@ -323,6 +541,107 @@ mod tests {
             filter.additional.insert(key.to_owned(), json!([]));
             assert!(ListenRequest::new(filter, 1, 4096, &mut observer).is_err());
         }
+    }
+
+    #[test]
+    fn recovery_admits_cli_sized_budgets_and_rejects_invalid_selection_before_start() {
+        let policy = HttpSubscriptionRecoveryPolicy::new(
+            8,
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(10),
+        )
+        .unwrap();
+        let mut observer = |_: &HttpSubscriptionWatchEvent| ControlFlow::Continue(());
+        assert!(
+            RecoveryRequest::new(
+                SubscriptionFilter::default(), policy, 10_017, MAX_PAYLOAD_BYTES, &mut observer,
+            )
+            .is_ok()
+        );
+        for (count, bytes) in [
+            (0, 1),
+            (1, 0),
+            (MAX_NOTIFICATIONS + 1, 1),
+            (1, MAX_PAYLOAD_BYTES + 1),
+        ] {
+            assert!(matches!(
+                RecoveryRequest::new(
+                    SubscriptionFilter::default(), policy, count, bytes, &mut observer,
+                ),
+                Err(ManagedHttpClientError::InvalidPolicy)
+            ));
+        }
+        let invalid = SubscriptionFilter {
+            resource_subscriptions: Some(vec!["relative/resource".to_owned()]),
+            ..SubscriptionFilter::default()
+        };
+        assert!(matches!(
+            RecoveryRequest::new(invalid.clone(), policy, 1, 4096, &mut observer),
+            Err(ManagedHttpClientError::InvalidPolicy)
+        ));
+        let mut single = |_: &ModernHttpSubscriptionListenEvent| ControlFlow::Continue(());
+        assert!(matches!(
+            ListenRequest::new(invalid, 1, 4096, &mut single),
+            Err(ManagedHttpClientError::InvalidPolicy)
+        ));
+    }
+
+    #[test]
+    fn recovery_control_events_share_cumulative_count_and_exact_byte_allowances() {
+        let previous = RequestId::Number(41);
+        let current = RequestId::Number(42);
+        let filter = SubscriptionFilter {
+            tools_list_changed: Some(true),
+            ..SubscriptionFilter::default()
+        };
+        let gap_bytes = serde_json::to_vec(&(&previous, 1usize)).unwrap().len();
+        let recovered_bytes = serde_json::to_vec(&(&previous, &current, 1usize, &filter))
+            .unwrap()
+            .len();
+        let gap = HttpSubscriptionWatchEvent::ObservationGap {
+            previous_request_id: previous.clone(),
+            reconnection_attempt: 1,
+        };
+        let recovered = HttpSubscriptionWatchEvent::Recovered {
+            previous_request_id: previous,
+            request_id: current,
+            reconnection_attempt: 1,
+            accepted_filter: filter,
+        };
+        let mut budget = EventBudget {
+            notifications: 2,
+            bytes: gap_bytes + recovered_bytes - 1,
+        };
+        budget.admit_recovery(&gap).unwrap();
+        assert_eq!(budget.notifications, 1);
+        assert_eq!(budget.bytes, recovered_bytes - 1);
+        assert!(budget.admit_recovery(&recovered).is_err());
+        assert_eq!(budget.notifications, 1);
+        assert_eq!(budget.bytes, recovered_bytes - 1);
+        budget.bytes += 1;
+        budget.admit_recovery(&recovered).unwrap();
+        assert_eq!(budget.notifications, 0);
+        assert_eq!(budget.bytes, 0);
+        budget.bytes = gap_bytes;
+        assert!(budget.admit_recovery(&gap).is_err());
+        assert_eq!(budget.bytes, gap_bytes);
+    }
+
+    #[test]
+    fn recovered_filter_cannot_spend_budget_on_an_extension_injection() {
+        let mut filter = SubscriptionFilter::default();
+        filter.additional.insert("taskIds".to_owned(), json!([]));
+        let event = HttpSubscriptionWatchEvent::Recovered {
+            previous_request_id: RequestId::Number(41),
+            request_id: RequestId::Number(42),
+            reconnection_attempt: 1,
+            accepted_filter: filter,
+        };
+        let mut budget = EventBudget { notifications: 3, bytes: 4096 };
+        assert!(budget.admit_recovery(&event).is_err());
+        assert_eq!(budget.notifications, 3);
+        assert_eq!(budget.bytes, 4096);
     }
 
     #[test]
