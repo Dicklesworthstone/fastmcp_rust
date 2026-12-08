@@ -9606,6 +9606,7 @@ impl ModernHttpClient {
                 .flatten(),
             configured_extensions.as_ref(),
         );
+        preserve_configured_client_extensions(&mut client_extensions, &client_capabilities)?;
         add_enterprise_authorization_extension(
             &mut client_extensions,
             &client_capabilities,
@@ -9935,6 +9936,7 @@ impl ModernHttpClient {
             }
         }
         let mut extensions = (!extensions.is_empty()).then_some(extensions);
+        preserve_configured_client_extensions(&mut extensions, &self.client_capabilities)?;
         add_enterprise_authorization_extension(
             &mut extensions,
             &self.client_capabilities,
@@ -15195,6 +15197,32 @@ fn merge_client_extensions(
     (!merged.is_empty()).then_some(merged)
 }
 
+/// Preserves explicit builder `ClientCapabilities::extensions` declarations
+/// whenever request-level extension maps (such as Tasks, MCP Apps, or
+/// registered extensions) are merged. Conflicting settings for the same
+/// extension ID are refused fail-closed rather than silently overwritten.
+fn preserve_configured_client_extensions(
+    extensions: &mut Option<BTreeMap<String, serde_json::Value>>,
+    client_capabilities: &ClientCapabilities,
+) -> Result<(), ModernHttpClientError> {
+    let Some(configured) = client_capabilities.extensions.as_ref() else {
+        return Ok(());
+    };
+    if configured.is_empty() {
+        return Ok(());
+    }
+    let target = extensions.get_or_insert_with(BTreeMap::new);
+    for (id, settings) in configured {
+        if target.get(id).is_some_and(|current| current != settings) {
+            return Err(ModernHttpClientError::Executor(
+                ModernHttpExecutorError::InvalidRequestMetadata,
+            ));
+        }
+        target.entry(id.clone()).or_insert_with(|| settings.clone());
+    }
+    Ok(())
+}
+
 /// Authorization overlays are current client declarations. They are never
 /// registered as bilateral RPC descriptors or inferred from server discovery.
 #[cfg_attr(
@@ -15221,25 +15249,8 @@ fn add_enterprise_authorization_extension(
                 ModernHttpExecutorError::CredentialUnavailable,
             ));
         }
+        preserve_configured_client_extensions(extensions, client_capabilities)?;
         let extensions = extensions.get_or_insert_with(BTreeMap::new);
-        // Adding this authorization overlay must preserve explicit builder
-        // declarations. Conflicting configuration is refused, never repaired
-        // by replacing one set of settings with another.
-        if let Some(configured) = client_capabilities.extensions.as_ref() {
-            for (id, settings) in configured {
-                if extensions
-                    .get(id)
-                    .is_some_and(|current| current != settings)
-                {
-                    return Err(ModernHttpClientError::Executor(
-                        ModernHttpExecutorError::InvalidRequestMetadata,
-                    ));
-                }
-                extensions
-                    .entry(id.clone())
-                    .or_insert_with(|| settings.clone());
-            }
-        }
         match extensions.get(ENTERPRISE_AUTHORIZATION_EXTENSION_ID) {
             Some(value) if !value.as_object().is_some_and(serde_json::Map::is_empty) => {
                 return Err(ModernHttpClientError::Executor(
@@ -15403,10 +15414,14 @@ fn build_modern_request_after_method_validation(
             .and_then(|metadata| metadata.get_mut("io.modelcontextprotocol/clientCapabilities"))
             .and_then(serde_json::Value::as_object_mut)
             .ok_or(ModernHttpClientError::RequestEncodingFailed)?;
-        capabilities.insert(
-            "extensions".to_owned(),
-            serde_json::Value::Object(client_extensions.clone().into_iter().collect()),
-        );
+        if client_extensions.is_empty() {
+            capabilities.remove("extensions");
+        } else {
+            capabilities.insert(
+                "extensions".to_owned(),
+                serde_json::Value::Object(client_extensions.clone().into_iter().collect()),
+            );
+        }
     }
     let final_metadata = final_metadata
         .as_object()
