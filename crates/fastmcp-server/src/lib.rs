@@ -30913,6 +30913,7 @@ mod lib_unit_tests {
         async fn initialize(
             peer: &mut Peer,
             cx: &Cx,
+            proposal: &str,
             capabilities: serde_json::Value,
         ) -> Result<(), String> {
             let JsonRpcMessage::Request(mut request) =
@@ -30920,6 +30921,7 @@ mod lib_unit_tests {
             else {
                 unreachable!()
             };
+            request.params.as_mut().unwrap()["protocolVersion"] = serde_json::json!(proposal);
             request.params.as_mut().unwrap()["capabilities"] = capabilities;
             send(peer, cx, JsonRpcMessage::Request(request)).await?;
             let initialized = response(peer, cx, 1).await?;
@@ -31171,7 +31173,7 @@ mod lib_unit_tests {
                     let mut peer = connect(&cx, address).await?;
                     if legacy {
                         #[cfg(feature = "legacy-2024-11-05")]
-                        initialize(&mut peer, &cx, serde_json::json!({})).await?;
+                        initialize(&mut peer, &cx, LEGACY_PROTOCOL_VERSION, serde_json::json!({})).await?;
                     } else {
                         send(&mut peer, &cx, modern_discovery_request(1)).await?;
                         if response(&mut peer, &cx, 1).await?.error.is_some() {
@@ -31306,6 +31308,7 @@ mod lib_unit_tests {
                     initialize(
                         &mut peer,
                         &cx,
+                        LEGACY_PROTOCOL_VERSION,
                         serde_json::json!({"sampling": {}, "roots": {}}),
                     )
                     .await?;
@@ -31503,7 +31506,7 @@ mod lib_unit_tests {
 
         #[cfg(feature = "legacy-2024-11-05")]
         #[test]
-        fn native_websocket_refuses_unsupported_and_cross_era_peers_without_poisoning_listener() {
+        fn native_websocket_negotiates_legacy_proposals_and_refuses_malformed_or_cross_era_peers() {
             for policy in [ProtocolPolicy::Auto, ProtocolPolicy::LegacyOnly] {
                 run_live_native_websocket_test(move |cx| async move {
                     let listener = Server::new("native-websocket-era-fence", "1.0.0")
@@ -31529,19 +31532,18 @@ mod lib_unit_tests {
                         .map_err(|error| {
                             format!("native era-fence WebSocket spawn failed: {error}")
                         })?;
-                    for unsupported in ["2025-03-26", "2025-06-18"] {
+                    for malformed in [serde_json::json!(""), serde_json::json!(2025)] {
                         let mut peer = connect(&cx, address).await?;
                         let JsonRpcMessage::Request(mut opening) =
                             exact_legacy_initialize_request(1, serde_json::json!("1.0.0"))
                         else {
                             unreachable!()
                         };
-                        opening.params.as_mut().unwrap()["protocolVersion"] =
-                            serde_json::json!(unsupported);
+                        opening.params.as_mut().unwrap()["protocolVersion"] = malformed.clone();
                         send(&mut peer, &cx, JsonRpcMessage::Request(opening)).await?;
                         if response(&mut peer, &cx, 1).await?.error.is_none() {
                             return Err(format!(
-                                "native WebSocket admitted unsupported era {unsupported}"
+                                "native WebSocket admitted malformed version proposal {malformed}"
                             ));
                         }
                         let deadline = cx.now().saturating_add_nanos(LIVE_HTTP_TEST_TIMEOUT_NANOS);
@@ -31550,14 +31552,14 @@ mod lib_unit_tests {
                             Ok(Err(TransportError::Closed))
                         ) {
                             return Err(
-                                "unsupported WebSocket opening did not close its own connection"
+                                "malformed WebSocket opening did not close its own connection"
                                     .to_owned(),
                             );
                         }
                     }
 
                     let mut peer = connect(&cx, address).await?;
-                    initialize(&mut peer, &cx, serde_json::json!({})).await?;
+                    initialize(&mut peer, &cx, "2025-06-18", serde_json::json!({})).await?;
                     send(
                         &mut peer,
                         &cx,
@@ -31570,7 +31572,7 @@ mod lib_unit_tests {
                     .await?;
                     if response(&mut peer, &cx, 2).await?.error.is_some() {
                         return Err(
-                            "unsupported opening poisoned a later exact-2024 peer".to_owned()
+                            "negotiated WebSocket peer could not list tools".to_owned()
                         );
                     }
                     send(&mut peer, &cx, modern_discovery_request(3)).await?;
@@ -31591,7 +31593,7 @@ mod lib_unit_tests {
                     // An observed peer protocol refusal is not a listener
                     // failure and must not affect a fresh connection.
                     let mut fresh = connect(&cx, address).await?;
-                    initialize(&mut fresh, &cx, serde_json::json!({})).await?;
+                    initialize(&mut fresh, &cx, LEGACY_PROTOCOL_VERSION, serde_json::json!({})).await?;
                     fresh.close(&cx).await.map_err(|error| error.to_string())?;
                     drop(fresh);
                     serving.abort();

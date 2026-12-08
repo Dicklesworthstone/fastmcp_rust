@@ -2446,9 +2446,8 @@ impl NativeProtocol {
                 return Ok(ConnectionAdmission::Close);
             }
             if legacy_initialize {
-                // The shared classifier identifies an initialize envelope;
-                // native Auto additionally requires a complete exact opening
-                // before installing its adapter or binding authentication.
+                // Validate the complete legacy envelope before binding authentication.
+                // The adapter answers a nonempty version proposal with its supported era.
                 if !admit_legacy_envelope(&lifetime.output, request) {
                     return Ok(ConnectionAdmission::Close);
                 }
@@ -2457,7 +2456,7 @@ impl NativeProtocol {
                     .as_ref()
                     .and_then(|params| params.get("protocolVersion"))
                     .and_then(serde_json::Value::as_str)
-                    != Some(LEGACY_PROTOCOL_VERSION)
+                    .is_none_or(str::is_empty)
                 {
                     Self::refuse_opening(lifetime, request, false);
                     return Ok(ConnectionAdmission::Close);
@@ -2906,7 +2905,7 @@ impl Server {
     /// [`ProtocolPolicy::ModernOnly`] fixes the final era before input. With
     /// `legacy-2024-11-05`, the ordinary [`ProtocolPolicy::Auto`] builder selects
     /// the era from one complete opening request, and [`ProtocolPolicy::LegacyOnly`]
-    /// accepts only exact MCP 2024-11-05 initialization. Invalid or ambiguous
+    /// negotiates only MCP 2024-11-05 from a legacy initialize proposal. Invalid or ambiguous
     /// opening traffic closes the connection after any role-correct refusal;
     /// the selected era never changes. A well-formed unsupported modern version
     /// selects modern and retains the ordinary per-request version refusal.
@@ -3060,7 +3059,7 @@ impl Server {
     ///
     /// With `legacy-2024-11-05`, the default [`ProtocolPolicy::Auto`] selects
     /// the era once from the first complete request; [`ProtocolPolicy::LegacyOnly`]
-    /// requires exact MCP 2024-11-05 initialization. Modern requests run in
+    /// negotiates only MCP 2024-11-05 from a legacy initialize proposal. Modern requests run in
     /// independent regions, while legacy lifecycle work stays ordered and
     /// ingress continues routing cancellation and reverse-request responses.
     /// Without that feature, select [`ProtocolPolicy::ModernOnly`].
@@ -7722,7 +7721,12 @@ mod tests {
                     let gate = Arc::new(Gate::default());
                     let io = Arc::new(IoProbe::default());
                     io.allow(usize::MAX);
-                    for message in [initialize(20), initialized(), legacy_call(21, false)] {
+                    let JsonRpcMessage::Request(mut opening) = initialize(20) else {
+                        unreachable!()
+                    };
+                    opening.params.as_mut().unwrap()["protocolVersion"] =
+                        serde_json::json!("2025-06-18");
+                    for message in [JsonRpcMessage::Request(opening), initialized(), legacy_call(21, false)] {
                         io.feed(&encoded(&message));
                     }
                     io.eof();
@@ -7767,11 +7771,10 @@ mod tests {
                 fastmcp_protocol::FINAL_PROTOCOL_VERSION_META_KEY: MODERN_PROTOCOL_VERSION,
                 fastmcp_protocol::FINAL_CLIENT_CAPABILITIES_META_KEY: {},
             });
-            let JsonRpcMessage::Request(mut wrong_version) = initialize(31) else {
+            let JsonRpcMessage::Request(mut empty_version) = initialize(31) else {
                 unreachable!()
             };
-            wrong_version.params.as_mut().unwrap()["protocolVersion"] =
-                serde_json::json!("2025-03-26");
+            empty_version.params.as_mut().unwrap()["protocolVersion"] = serde_json::json!("");
             let JsonRpcMessage::Request(mut malformed_meta) = initialize(32) else {
                 unreachable!()
             };
@@ -7817,8 +7820,8 @@ mod tests {
                     error: None,
                 },
                 BadOpening {
-                    name: "wrong legacy version",
-                    bytes: encoded(&JsonRpcMessage::Request(wrong_version)),
+                    name: "empty legacy version proposal",
+                    bytes: encoded(&JsonRpcMessage::Request(empty_version)),
                     error: Some((Some(31), -32600)),
                 },
                 BadOpening {
@@ -9290,7 +9293,7 @@ mod tests {
             }
 
             #[test]
-            fn memory_wrong_legacy_version_does_not_initialize_or_reclassify() {
+            fn memory_legacy_version_proposal_negotiates_an_operational_2024_session() {
                 run_native(|cx| async move {
                     for policy in [ProtocolPolicy::Auto, ProtocolPolicy::LegacyOnly] {
                         let gate = Arc::new(Gate::default());
@@ -9303,17 +9306,14 @@ mod tests {
                         peer.send_async(&cx, &JsonRpcMessage::Request(opening))
                             .await
                             .unwrap();
-                        assert_eq!(
-                            response(&cx, &mut peer, 40)
-                                .await
-                                .error
-                                .unwrap()
-                                .code
-                                .as_i32(),
-                            Some(-32600)
-                        );
-                        refused_connection(&cx, &mut peer, serving).await;
-                        assert_eq!(gate.entered.load(Ordering::Acquire), 0);
+                        let negotiated = response(&cx, &mut peer, 40).await;
+                        assert!(negotiated.error.is_none(), "{negotiated:?}");
+                        assert_eq!(negotiated.result.unwrap()["protocolVersion"], LEGACY_PROTOCOL_VERSION);
+                        peer.send_async(&cx, &initialized()).await.unwrap();
+                        peer.send_async(&cx, &legacy_call(41, false)).await.unwrap();
+                        assert_legacy_result(response(&cx, &mut peer, 41).await, "executed");
+                        assert_eq!(gate.entered.load(Ordering::Acquire), 1);
+                        stop(&cx, peer, serving).await;
                     }
                 });
             }
