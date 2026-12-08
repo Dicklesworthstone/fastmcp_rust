@@ -29,6 +29,8 @@ use crate::{ClientBuilder, HttpClient, HttpClientError, ProtocolPolicy};
 /// Apps Hosts whose complete lifetime stays inside a managed OAuth grant.
 #[cfg(feature = "apps")]
 pub mod apps;
+#[cfg(feature = "apps")]
+pub use apps::ManagedMcpAppsOptions;
 pub(crate) mod callbacks;
 mod catalog;
 mod core_listen;

@@ -4252,6 +4252,47 @@ fn commit_revision(
 | **OAuth/OIDC Promotion** | Public source APIs exist, but production security and profile conformance remain unverified; they are quarantined from production-support claims |
 | **Early Development** | API may change before 1.0 |
 
+### Managed OAuth Apps catalog browsing
+
+With `apps` enabled, `ManagedHttpClient` can serve a View that browses the
+authenticated server's resources, resource templates, and prompts. Configure
+one invocation with `ManagedMcpAppsOptions`, then call
+`serve_mcp_apps_wire_host_configured` or its `_with_cancellation` counterpart:
+
+```rust
+let options = ManagedMcpAppsOptions::default()
+    .with_sandbox_policy(sandbox_policy)
+    .with_server_catalogs(catalog_binding, true)?;
+
+let outcome = managed_client
+    .serve_mcp_apps_wire_host_configured(
+        &cx, transport, configuration, effects, options,
+    )
+    .await?;
+```
+
+Here `catalog_binding` is an `McpAppsCatalogBinding` supplied by the trusted
+embedder after admitting the View, resource URI, origin, principal, server,
+and catalog revision. The carrier enforces that identity. The boolean grants
+prompt-list permission in addition to the server's discovered capabilities;
+resources and templates also require the Host's resource capability. Catalog
+browsing remains disabled when no binding is supplied.
+
+The three View-to-Host bridges are `resources/list`,
+`resources/templates/list`, and `prompts/list`. Their cursors are opaque,
+bounded, and scoped to the exact View, method, security binding, and revision.
+Upstream cursors and OAuth credentials never enter View responses. A new
+managed session cannot reuse a prior View's cursors, even with identical
+binding labels. The existing Apps direction rules continue to govern app-tool
+listing and invocation.
+
+Catalog browsing and the compiled sandbox policy compose in the same View.
+The original OAuth grant and operation deadline cover discovery, every page,
+Host effects, and the bridge lifetime. Cancel the invocation before changing
+the bound origin, principal, server, authorization, or catalog revision;
+create a new View after that change. This API does not install a renderer,
+authenticate browser messages, or renew credentials inside an existing View.
+
 ### MCP Apps host sampling
 
 With the `apps` feature, a negotiated `McpAppsWireHost` accepts the View's

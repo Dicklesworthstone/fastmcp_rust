@@ -1,11 +1,11 @@
 //! Public managed Apps flows over the parent module's real OAuth/TLS fixture.
 use super::*;
 use crate::http_auth::managed::client::apps::{
-    ManagedMcpAppsError, ManagedMcpAppsLimits, ManagedMcpAppsOutcome,
+    ManagedMcpAppsError, ManagedMcpAppsLimits, ManagedMcpAppsOptions, ManagedMcpAppsOutcome,
 };
 use crate::mcp_apps::{
-    McpAppsHostError, McpAppsInMemoryWireViewTransport, McpAppsWireHostConfiguration,
-    McpAppsWireHostEffects, mcp_apps_in_memory_wire_pair,
+    McpAppsCatalogBinding, McpAppsHostError, McpAppsInMemoryWireViewTransport,
+    McpAppsWireHostConfiguration, McpAppsWireHostEffects, mcp_apps_in_memory_wire_pair,
 };
 use fastmcp_protocol::{
     MCP_APPS_HOST_VIEW_PROTOCOL_VERSION, McpAppsBridgeImplementation,
@@ -39,6 +39,91 @@ fn configuration() -> McpAppsWireHostConfiguration {
         },
         host_context: McpAppsPinnedHostContext::default(),
     }
+}
+
+fn catalog_binding() -> McpAppsCatalogBinding {
+    McpAppsCatalogBinding {
+        view_id: "private-view-identity".into(),
+        resource_uri: "ui://private/catalog-view".into(),
+        origin: "https://private-view.example.test".into(),
+        principal_id: "private-principal-identity".into(),
+        server_id: "private-server-identity".into(),
+        revision: "private-catalog-revision".into(),
+    }
+}
+
+const CATALOG_METHODS: [&str; 3] = [
+    "resources/list",
+    "resources/templates/list",
+    "prompts/list",
+];
+
+fn apps_catalog_page(method: &str, cursor: Option<&str>) -> Value {
+    let (key, mut entry) = match method {
+        "resources/list" => (
+            "resources",
+            json!({"name":"entry","uri":"resource://entry","size":42}),
+        ),
+        "resources/templates/list" => (
+            "resourceTemplates",
+            json!({"name":"entry","uriTemplate":"resource://{entry}"}),
+        ),
+        "prompts/list" => (
+            "prompts",
+            json!({"name":"entry","arguments":[{"name":"subject","required":false}]}),
+        ),
+        _ => panic!("catalog fixture requires a pinned View-to-server list method"),
+    };
+    entry["_meta"] = json!({"example.test/displayHint":"inert"});
+    let mut page = json!({"resultType":"complete","ttlMs":60000,"cacheScope":"private"});
+    page[key] = json!([entry]);
+    if let Some(cursor) = cursor {
+        page["nextCursor"] = json!(cursor);
+    }
+    page
+}
+
+fn apps_catalog_projection(method: &str, cursor: Option<&str>) -> Value {
+    let mut page = apps_catalog_page(method, cursor);
+    page.as_object_mut().unwrap().remove("resultType");
+    page
+}
+
+async fn catalog_request(
+    cx: &Cx,
+    view: &mut McpAppsInMemoryWireViewTransport,
+    method: &str,
+    cursor: Option<&str>,
+) -> Value {
+    let params = cursor.map_or_else(|| json!({}), |cursor| json!({"cursor":cursor}));
+    view.send_to_host(
+        cx,
+        json!({"jsonrpc":"2.0","id":"private-view-catalog","method":method,"params":params})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let raw = view.receive_from_host(cx).await.unwrap();
+    for private in [
+        "access-one",
+        "access-two",
+        "refresh-one",
+        "private-upstream-cursor",
+        "private-view-identity",
+        "private-principal-identity",
+        "private-server-identity",
+        "private-catalog-revision",
+        "private-view.example.test",
+        "ui://private/catalog-view",
+    ] {
+        assert!(
+            !raw.contains(private),
+            "Host-private data crossed the View boundary"
+        );
+    }
+    let response: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(response["id"], "private-view-catalog");
+    response
 }
 
 fn apps_discovery(tasks: bool) -> Value {
@@ -251,6 +336,424 @@ async fn rpc_reply(peer: &Peer, method: &str, result: Value, sse: bool) -> Value
         reply(&mut stream, 200, envelope).await;
     }
     request
+}
+
+#[test]
+fn managed_apps_configured_catalogs_paginate_under_original_grant_and_sandbox() {
+    for sse in [false, true] {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let mut client = ManagedHttpClient::new(
+                session.clone(),
+                apps_builder(&peer),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+            let sandbox = compiled_sandbox(true);
+            let expected = fastmcp_protocol::McpAppsSandboxCapabilities::from_policy(&sandbox);
+            let options = ManagedMcpAppsOptions::new(ManagedMcpAppsLimits::new(17).unwrap())
+                .with_sandbox_policy(sandbox)
+                .with_server_catalogs(catalog_binding(), true)
+                .unwrap();
+            let (transport, mut view) = mcp_apps_in_memory_wire_pair(8);
+            let ((result, ()), ()) = Box::pin(pair(
+                pair(
+                    client.serve_mcp_apps_wire_host_configured(
+                        &cx,
+                        transport,
+                        configuration(),
+                        (),
+                        options,
+                    ),
+                    async {
+                        initialize_sandbox_view(&cx, &mut view, &expected).await;
+                        // Renewal becomes due after this View acquires its
+                        // credential. Every catalog page must keep access-one.
+                        force_renewal(&session);
+                        for method in CATALOG_METHODS {
+                            let first = catalog_request(&cx, &mut view, method, None).await;
+                            let cursor = first["result"]["nextCursor"]
+                                .as_str()
+                                .expect("Host substitutes a private continuation")
+                                .to_owned();
+                            assert_eq!(cursor.len(), 64);
+                            assert_eq!(
+                                first["result"],
+                                apps_catalog_projection(method, Some(&cursor))
+                            );
+                            let tampered = format!("{cursor}x");
+                            assert!(
+                                catalog_request(&cx, &mut view, method, Some(&tampered))
+                                    .await
+                                    .get("error")
+                                    .is_some()
+                            );
+                            let other_method = if method == "prompts/list" {
+                                "resources/list"
+                            } else {
+                                "prompts/list"
+                            };
+                            assert!(
+                                catalog_request(&cx, &mut view, other_method, Some(&cursor))
+                                    .await
+                                    .get("error")
+                                    .is_some()
+                            );
+                            let second =
+                                catalog_request(&cx, &mut view, method, Some(&cursor)).await;
+                            assert_eq!(second["result"], apps_catalog_projection(method, None));
+                            assert!(
+                                catalog_request(&cx, &mut view, method, Some(&cursor))
+                                    .await
+                                    .get("error")
+                                    .is_some()
+                            );
+                        }
+                    },
+                ),
+                async {
+                    peer.mcp("server/discover", "access-one", apps_discovery(false))
+                        .await;
+                    for method in CATALOG_METHODS {
+                        let first = rpc_reply(
+                            &peer,
+                            method,
+                            apps_catalog_page(method, Some("private-upstream-cursor")),
+                            sse,
+                        )
+                        .await;
+                        assert!(first["params"].get("cursor").is_none());
+                        assert_ne!(first["id"], "private-view-catalog");
+                        let second =
+                            rpc_reply(&peer, method, apps_catalog_page(method, None), sse).await;
+                        assert_eq!(second["params"]["cursor"], "private-upstream-cursor");
+                        assert_ne!(first["id"], second["id"]);
+                    }
+                },
+            ))
+            .await;
+            assert_eq!(
+                result.unwrap(),
+                ManagedMcpAppsOutcome::TurnLimit { processed_turns: 17 }
+            );
+            assert_eq!(client.cached_credential_generation(), None);
+            peer.no_more(&cx).await;
+        });
+    }
+}
+
+#[test]
+fn managed_apps_catalog_authorization_intersects_discovery_and_host_capabilities() {
+    for (bound, allow_prompts, discovered_prompts, host_resources) in [
+        (false, false, true, true),
+        (true, false, true, true),
+        (true, true, false, true),
+        (true, true, true, true),
+        (true, true, true, false),
+    ] {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let mut client =
+                ManagedHttpClient::new(session, apps_builder(&peer), Duration::from_secs(30))
+                    .unwrap();
+            let options = ManagedMcpAppsOptions::new(ManagedMcpAppsLimits::new(5).unwrap());
+            let options = if bound {
+                options
+                    .with_server_catalogs(catalog_binding(), allow_prompts)
+                    .unwrap()
+            } else {
+                options
+            };
+            let mut configuration = configuration();
+            if !host_resources {
+                configuration.host_capabilities.server_resources = None;
+            }
+            let mut discovery = apps_discovery(false);
+            if !discovered_prompts {
+                discovery["capabilities"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("prompts");
+            }
+            let admitted = |method: &str| {
+                bound
+                    && if method == "prompts/list" {
+                        allow_prompts && discovered_prompts
+                    } else {
+                        host_resources
+                    }
+            };
+            let (transport, mut view) = mcp_apps_in_memory_wire_pair(8);
+            let ((result, ()), ()) = Box::pin(pair(
+                pair(
+                    client.serve_mcp_apps_wire_host_configured(
+                        &cx,
+                        transport,
+                        configuration,
+                        (),
+                        options,
+                    ),
+                    async {
+                        initialize_view(&cx, &mut view).await;
+                        for method in CATALOG_METHODS {
+                            let response = catalog_request(&cx, &mut view, method, None).await;
+                            if admitted(method) {
+                                assert_eq!(
+                                    response["result"],
+                                    apps_catalog_projection(method, None)
+                                );
+                            } else {
+                                assert!(response.get("error").is_some());
+                                assert!(response.get("result").is_none());
+                            }
+                        }
+                    },
+                ),
+                async {
+                    peer.mcp("server/discover", "access-one", discovery).await;
+                    for method in CATALOG_METHODS {
+                        if admitted(method) {
+                            rpc_reply(&peer, method, apps_catalog_page(method, None), false).await;
+                        }
+                    }
+                },
+            ))
+            .await;
+            assert_eq!(
+                result.unwrap(),
+                ManagedMcpAppsOutcome::TurnLimit { processed_turns: 5 }
+            );
+            assert_eq!(client.cached_credential_generation(), None);
+            peer.no_more(&cx).await;
+        });
+    }
+}
+
+#[test]
+fn managed_apps_catalog_cursors_cannot_enter_a_new_view_with_identical_binding() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let peer = Peer::new().await;
+        let session = peer.login(&cx).await;
+        let mut client =
+            ManagedHttpClient::new(session, apps_builder(&peer), Duration::from_secs(30))
+                .unwrap();
+        let options = |turns| {
+            ManagedMcpAppsOptions::new(ManagedMcpAppsLimits::new(turns).unwrap())
+                .with_server_catalogs(catalog_binding(), true)
+                .unwrap()
+        };
+        let (transport, mut view) = mcp_apps_in_memory_wire_pair(8);
+        let ((first, old_cursor), ()) = Box::pin(pair(
+            pair(
+                client.serve_mcp_apps_wire_host_configured(
+                    &cx,
+                    transport,
+                    configuration(),
+                    (),
+                    options(3),
+                ),
+                async {
+                    initialize_view(&cx, &mut view).await;
+                    let response = catalog_request(&cx, &mut view, "resources/list", None).await;
+                    response["result"]["nextCursor"].as_str().unwrap().to_owned()
+                },
+            ),
+            async {
+                peer.mcp("server/discover", "access-one", apps_discovery(false))
+                    .await;
+                rpc_reply(
+                    &peer,
+                    "resources/list",
+                    apps_catalog_page("resources/list", Some("private-upstream-cursor")),
+                    false,
+                )
+                .await;
+            },
+        ))
+        .await;
+        assert_eq!(
+            first.unwrap(),
+            ManagedMcpAppsOutcome::TurnLimit { processed_turns: 3 }
+        );
+        assert_eq!(client.cached_credential_generation(), None);
+
+        let (transport, mut view) = mcp_apps_in_memory_wire_pair(8);
+        let ((second, ()), ()) = Box::pin(pair(
+            pair(
+                client.serve_mcp_apps_wire_host_configured(
+                    &cx,
+                    transport,
+                    configuration(),
+                    (),
+                    options(4),
+                ),
+                async {
+                    initialize_view(&cx, &mut view).await;
+                    let refused =
+                        catalog_request(&cx, &mut view, "resources/list", Some(&old_cursor)).await;
+                    assert!(refused.get("error").is_some());
+                    let fresh = catalog_request(&cx, &mut view, "resources/list", None).await;
+                    let fresh_cursor = fresh["result"]["nextCursor"].as_str().unwrap();
+                    assert_ne!(fresh_cursor, old_cursor.as_str());
+                    assert_eq!(
+                        fresh["result"],
+                        apps_catalog_projection("resources/list", Some(fresh_cursor))
+                    );
+                },
+            ),
+            async {
+                peer.mcp("server/discover", "access-one", apps_discovery(false))
+                    .await;
+                let fresh = rpc_reply(
+                    &peer,
+                    "resources/list",
+                    apps_catalog_page("resources/list", Some("private-upstream-cursor")),
+                    false,
+                )
+                .await;
+                assert!(
+                    fresh["params"].get("cursor").is_none(),
+                    "old View cursor must not forward"
+                );
+            },
+        ))
+        .await;
+        assert_eq!(
+            second.unwrap(),
+            ManagedMcpAppsOutcome::TurnLimit { processed_turns: 4 }
+        );
+        assert_eq!(client.cached_credential_generation(), None);
+        peer.no_more(&cx).await;
+    });
+}
+
+#[test]
+fn managed_apps_catalog_options_reject_invalid_binding_before_any_session_work() {
+    for invalid in 0..3 {
+        let mut binding = catalog_binding();
+        match invalid {
+            0 => binding.principal_id.clear(),
+            1 => binding.origin = "x".repeat(4 * 1024 + 1),
+            _ => binding.resource_uri = "relative/view".into(),
+        }
+        assert!(matches!(
+            ManagedMcpAppsOptions::default().with_server_catalogs(binding, true),
+            Err(ManagedMcpAppsError::InvalidPolicy)
+        ));
+    }
+    let binding = catalog_binding();
+    let debug = format!(
+        "{:?}",
+        ManagedMcpAppsOptions::default()
+            .with_server_catalogs(binding.clone(), true)
+            .unwrap()
+    );
+    for private in [
+        binding.view_id,
+        binding.resource_uri,
+        binding.origin,
+        binding.principal_id,
+        binding.server_id,
+        binding.revision,
+    ] {
+        assert!(!debug.contains(&private));
+    }
+}
+
+#[test]
+fn managed_apps_pending_catalog_cancellation_and_revocation_withhold_the_page() {
+    for revoke in [false, true] {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let credential = session.credential(&cx).await.unwrap().credential().clone();
+            let cancellation = McpRequestCancellation::new();
+            let mut client = ManagedHttpClient::new(
+                session.clone(),
+                apps_builder(&peer),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+            let options = ManagedMcpAppsOptions::default()
+                .with_server_catalogs(catalog_binding(), true)
+                .unwrap();
+            let (transport, mut view) = mcp_apps_in_memory_wire_pair(8);
+            let ((result, ()), mut held_socket) = Box::pin(pair(
+                pair(
+                    client.serve_mcp_apps_wire_host_configured_with_cancellation(
+                        &cx,
+                        &cancellation,
+                        transport,
+                        configuration(),
+                        (),
+                        options,
+                    ),
+                    async {
+                        initialize_view(&cx, &mut view).await;
+                        view.send_to_host(
+                            &cx,
+                            json!({
+                                "jsonrpc":"2.0","id":"private-view-catalog",
+                                "method":"resources/list","params":{}
+                            })
+                            .to_string(),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(
+                            view.receive_from_host(&cx).await.is_err(),
+                            "retired authority must disclose neither a page nor an error frame"
+                        );
+                    },
+                ),
+                async {
+                    peer.mcp("server/discover", "access-one", apps_discovery(false))
+                        .await;
+                    let (mut stream, _, _) =
+                        peer.mcp_request("resources/list", "access-one").await;
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{",
+                        )
+                        .await
+                        .unwrap();
+                    if revoke {
+                        credential.revoke();
+                    } else {
+                        cancellation.cancel();
+                    }
+                    // Keep the unfinished body live until managed authority
+                    // retires it; EOF cannot accidentally satisfy this test.
+                    stream
+                },
+            ))
+            .await;
+            if revoke {
+                assert!(matches!(
+                    result,
+                    Err(ManagedMcpAppsError::Managed(ManagedHttpClientError::Session(
+                        OAuthSessionError::LoginRequired
+                    )))
+                ));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ManagedMcpAppsError::Managed(ManagedHttpClientError::Session(
+                        OAuthSessionError::Cancelled
+                    )))
+                ));
+            }
+            assert_eq!(client.cached_credential_generation(), None);
+            let _ = held_socket.shutdown().await;
+            peer.no_more(&cx).await;
+        });
+    }
 }
 
 #[test]

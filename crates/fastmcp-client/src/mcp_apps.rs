@@ -68,6 +68,28 @@ pub struct McpAppsCatalogBinding {
     pub revision: String,
 }
 
+impl McpAppsCatalogBinding {
+    /// Shares native Host admission with managed runners before they acquire
+    /// credentials or perform discovery. The labels remain trusted Host input.
+    pub(crate) fn validate(&self) -> Result<(), McpAppsHostError> {
+        if [
+            &self.view_id,
+            &self.resource_uri,
+            &self.origin,
+            &self.principal_id,
+            &self.server_id,
+            &self.revision,
+        ]
+        .iter()
+        .any(|value| value.is_empty() || value.len() > MAX_APPS_CATALOG_CURSOR_BYTES)
+            || fastmcp_protocol::common_types::AbsoluteUri::parse(self.resource_uri.clone()).is_err()
+        {
+            return Err(invalid_view_result());
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Debug for McpAppsCatalogBinding {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("McpAppsCatalogBinding([redacted])")
@@ -2838,21 +2860,7 @@ impl<T: McpAppsWireBridgeTransport, P: McpAppsWireHostPolicy> McpAppsWireHost<T,
                 McpAppsBridgeError::InvalidLifecycle,
             ));
         }
-        if [
-            &binding.view_id,
-            &binding.resource_uri,
-            &binding.origin,
-            &binding.principal_id,
-            &binding.server_id,
-            &binding.revision,
-        ]
-        .iter()
-        .any(|value| value.is_empty() || value.len() > MAX_APPS_CATALOG_CURSOR_BYTES)
-            || fastmcp_protocol::common_types::AbsoluteUri::parse(binding.resource_uri.clone())
-                .is_err()
-        {
-            return Err(invalid_view_result());
-        }
+        binding.validate()?;
         let replacement = WireServerCatalogs {
             binding: Some(binding),
             allow_prompts,

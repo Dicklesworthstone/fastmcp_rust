@@ -7,8 +7,8 @@ use super::callbacks::CallbackBoundary;
 use super::{ManagedHttpClient, ManagedHttpClientError};
 use crate::http_auth::managed::{OAuthSessionError, deadline_after};
 use crate::mcp_apps::{
-    McpAppsHostError, McpAppsViewTool, McpAppsWireBridgeTransport, McpAppsWireHostConfiguration,
-    McpAppsWireHostEffects,
+    McpAppsCatalogBinding, McpAppsHostError, McpAppsViewTool, McpAppsWireBridgeTransport,
+    McpAppsWireHostConfiguration, McpAppsWireHostEffects,
 };
 use asupersync::Cx;
 use fastmcp_core::McpRequestCancellation;
@@ -46,6 +46,72 @@ impl ManagedMcpAppsLimits {
 impl Default for ManagedMcpAppsLimits {
     fn default() -> Self {
         Self { maximum_turns: 256 }
+    }
+}
+
+/// Immutable policies consumed by one credential-bound Apps View.
+///
+/// Defaults preserve the ordinary managed Host: no compiled sandbox policy
+/// and no same-server catalog authorization. Neither a binding nor any cursor
+/// is stored on the managed client or inherited by a later View.
+#[derive(Clone, Debug, Default)]
+pub struct ManagedMcpAppsOptions {
+    limits: ManagedMcpAppsLimits,
+    sandbox_policy: Option<McpAppsSandboxPolicy>,
+    server_catalogs: Option<(McpAppsCatalogBinding, bool)>,
+}
+
+impl ManagedMcpAppsOptions {
+    /// Starts with an explicit work bound and no catalog authorization.
+    #[must_use]
+    pub fn new(limits: ManagedMcpAppsLimits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
+        }
+    }
+
+    /// Binds the View's advertised grants to this compiled renderer policy.
+    ///
+    /// The embedder must install the same policy in its renderer, as described
+    /// by [`ManagedHttpClient::serve_mcp_apps_wire_host_with_sandbox_policy`].
+    #[must_use]
+    pub fn with_sandbox_policy(mut self, policy: McpAppsSandboxPolicy) -> Self {
+        self.sandbox_policy = Some(policy);
+        self
+    }
+
+    /// Authorizes this View's same-server resource and resource-template lists,
+    /// and optionally its prompt list, with private Host-owned continuations.
+    ///
+    /// The six binding values are trusted embedder labels describing an
+    /// already admitted View, resource, origin, principal, server and catalog
+    /// revision. They neither authenticate browser messages nor establish an
+    /// OAuth identity. The carrier must enforce the bound resource/origin;
+    /// never copy these labels from a View request. All labels must be nonempty
+    /// and bounded, and the resource must be an absolute URI. Invalid bindings
+    /// fail here, before credential acquisition or discovery.
+    ///
+    /// `allow_prompts` is explicit local prompt-list authorization. The runner
+    /// also requires the authenticated server discovery to advertise prompts;
+    /// no invented Apps `serverPrompts` capability is emitted. Resource lists
+    /// still require the Host's ordinary `serverResources` capability.
+    ///
+    /// Cancel this session before changing its origin, principal, server,
+    /// authorization or catalog revision. The runner exposes no live rebinding
+    /// surface. A subsequent invocation creates a fresh Host and rejects every
+    /// old cursor, even when all binding labels are identical. These labels are
+    /// retained privately and are redacted by `Debug`.
+    pub fn with_server_catalogs(
+        mut self,
+        binding: McpAppsCatalogBinding,
+        allow_prompts: bool,
+    ) -> Result<Self, ManagedMcpAppsError> {
+        binding
+            .validate()
+            .map_err(|_| ManagedMcpAppsError::InvalidPolicy)?;
+        self.server_catalogs = Some((binding, allow_prompts));
+        Ok(self)
     }
 }
 
@@ -91,8 +157,8 @@ impl ManagedHttpClient {
     /// client. The embedder supplies its isolated carrier and explicit Host
     /// effects/consent policy. No renderer, browser authentication, credentials
     /// or catalog authorization is fabricated. Admitted tool calls and resource
-    /// reads are forwarded; same-server catalog listing remains disabled because
-    /// this runner has no catalog binding.
+    /// reads are forwarded. Same-server catalog listing requires the explicit
+    /// per-View binding accepted by [`Self::serve_mcp_apps_wire_host_configured`].
     ///
     /// The original operation timeout covers acquisition, discovery, View
     /// input, callbacks and continuations. Credential expiry, revocation,
@@ -119,13 +185,12 @@ impl ManagedHttpClient {
         T: McpAppsWireBridgeTransport,
         E: McpAppsWireHostEffects,
     {
-        self.serve_mcp_apps_wire_host_with_cancellation(
+        self.serve_mcp_apps_wire_host_configured(
             cx,
-            &McpRequestCancellation::new(),
             transport,
             configuration,
             effects,
-            limits,
+            ManagedMcpAppsOptions::new(limits),
         )
         .await
     }
@@ -145,14 +210,13 @@ impl ManagedHttpClient {
         T: McpAppsWireBridgeTransport,
         E: McpAppsWireHostEffects,
     {
-        self.serve_mcp_apps_wire_host_inner(
+        self.serve_mcp_apps_wire_host_configured_with_cancellation(
             cx,
             cancellation,
             transport,
             configuration,
-            None,
             effects,
-            limits,
+            ManagedMcpAppsOptions::new(limits),
         )
         .await
     }
@@ -182,14 +246,12 @@ impl ManagedHttpClient {
         T: McpAppsWireBridgeTransport,
         E: McpAppsWireHostEffects,
     {
-        self.serve_mcp_apps_wire_host_with_sandbox_policy_and_cancellation(
+        self.serve_mcp_apps_wire_host_configured(
             cx,
-            &McpRequestCancellation::new(),
             transport,
             configuration,
-            sandbox_policy,
             effects,
-            limits,
+            ManagedMcpAppsOptions::new(limits).with_sandbox_policy(sandbox_policy),
         )
         .await
     }
@@ -211,14 +273,77 @@ impl ManagedHttpClient {
         T: McpAppsWireBridgeTransport,
         E: McpAppsWireHostEffects,
     {
+        self.serve_mcp_apps_wire_host_configured_with_cancellation(
+            cx,
+            cancellation,
+            transport,
+            configuration,
+            effects,
+            ManagedMcpAppsOptions::new(limits).with_sandbox_policy(sandbox_policy),
+        )
+        .await
+    }
+
+    /// Serves one View with composable sandbox and same-server catalog policies.
+    ///
+    /// Catalog bindings, opaque continuations, compiled sandbox grants and Host
+    /// effects all live inside the same original OAuth credential and operation
+    /// deadline. A later token refresh or View never inherits this authority.
+    /// Supported View-to-server catalogs are `resources/list`,
+    /// `resources/templates/list` and explicitly authorized `prompts/list`.
+    /// This does not add a browser renderer or new Apps method descriptors.
+    ///
+    /// The embedder must cancel the session if a bound identity, origin,
+    /// authorization or catalog revision changes; see
+    /// [`ManagedMcpAppsOptions::with_server_catalogs`]. All lifecycle and
+    /// connection-retirement guarantees of [`Self::serve_mcp_apps_wire_host`]
+    /// apply to this entrypoint.
+    pub async fn serve_mcp_apps_wire_host_configured<T, E>(
+        &mut self,
+        cx: &Cx,
+        transport: T,
+        configuration: McpAppsWireHostConfiguration,
+        effects: E,
+        options: ManagedMcpAppsOptions,
+    ) -> Result<ManagedMcpAppsOutcome, ManagedMcpAppsError>
+    where
+        T: McpAppsWireBridgeTransport,
+        E: McpAppsWireHostEffects,
+    {
+        self.serve_mcp_apps_wire_host_configured_with_cancellation(
+            cx,
+            &McpRequestCancellation::new(),
+            transport,
+            configuration,
+            effects,
+            options,
+        )
+        .await
+    }
+
+    /// Explicit-cancellation counterpart of
+    /// [`Self::serve_mcp_apps_wire_host_configured`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn serve_mcp_apps_wire_host_configured_with_cancellation<T, E>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        transport: T,
+        configuration: McpAppsWireHostConfiguration,
+        effects: E,
+        options: ManagedMcpAppsOptions,
+    ) -> Result<ManagedMcpAppsOutcome, ManagedMcpAppsError>
+    where
+        T: McpAppsWireBridgeTransport,
+        E: McpAppsWireHostEffects,
+    {
         self.serve_mcp_apps_wire_host_inner(
             cx,
             cancellation,
             transport,
             configuration,
-            Some(sandbox_policy),
             effects,
-            limits,
+            options,
         )
         .await
     }
@@ -230,14 +355,18 @@ impl ManagedHttpClient {
         cancellation: &McpRequestCancellation,
         transport: T,
         configuration: McpAppsWireHostConfiguration,
-        sandbox_policy: Option<McpAppsSandboxPolicy>,
         effects: E,
-        limits: ManagedMcpAppsLimits,
+        options: ManagedMcpAppsOptions,
     ) -> Result<ManagedMcpAppsOutcome, ManagedMcpAppsError>
     where
         T: McpAppsWireBridgeTransport,
         E: McpAppsWireHostEffects,
     {
+        let ManagedMcpAppsOptions {
+            limits,
+            sandbox_policy,
+            server_catalogs,
+        } = options;
         if self.closed {
             return Err(ManagedMcpAppsError::Managed(ManagedHttpClientError::Closed));
         }
@@ -286,6 +415,17 @@ impl ManagedHttpClient {
                             if !client.mcp_apps_active() {
                                 return Ok(Err(ManagedMcpAppsError::NotNegotiated));
                             }
+                            // Prompt authorization is an intersection: Apps has
+                            // no serverPrompts marker to substitute for actual
+                            // authenticated discovery of the originating server.
+                            let server_catalogs =
+                                server_catalogs.map(|(binding, allow_prompts)| {
+                                    let discovered =
+                                        client.server_discovery().is_some_and(|discovery| {
+                                            discovery.capabilities().entries().contains_key("prompts")
+                                        });
+                                    (binding, allow_prompts && discovered)
+                                });
                             let boundary =
                                 CallbackBoundary::new(&session, cancellation, deadline, &snapshot);
                             if boundary.install(cx, &mut client).is_err() {
@@ -314,6 +454,11 @@ impl ManagedHttpClient {
                                 None => host,
                             };
                             let mut host = host.with_effects(effects);
+                            if let Some((binding, allow_prompts)) = server_catalogs
+                                && host.bind_server_catalogs(binding, allow_prompts).is_err()
+                            {
+                                return Ok(Err(ManagedMcpAppsError::InvalidPolicy));
+                            }
                             for processed_turns in 1..=limits.maximum_turns {
                                 // Includes deferred frames that do not revisit the
                                 // carrier. Boxing avoids retaining the large Host
