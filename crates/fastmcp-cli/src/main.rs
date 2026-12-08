@@ -7433,7 +7433,7 @@ async fn cmd_operation(
     }
     apply_operation_resume(cx, connection, operation.method(), &mut parameters, budget)?;
     let result = if connection.oauth.enabled() {
-        Box::pin(oauth::operation(cx, connection, operation.method(), parameters, budget)).await?
+        Box::pin(oauth::operation(cx, connection, operation.method(), parameters, budget, mode)).await?
     } else if let Some(server) = connection.server.as_deref() {
         if connection.bearer_token_file.is_some() {
             return Err(fastmcp_core::McpError::invalid_params(

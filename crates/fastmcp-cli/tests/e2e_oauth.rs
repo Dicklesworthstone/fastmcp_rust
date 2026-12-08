@@ -60,6 +60,45 @@ fn cli_oauth_requires_terminal_before_metadata_or_credential_effects() {
     run("no_terminal");
 }
 
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_task_receipt_does_not_observe_or_cancel_remote_work() {
+    run("task_receipt");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_task_wait_refreshes_and_completes_without_recreating_work() {
+    run("task_wait");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_task_wait_preserves_core_results() {
+    run("task_core");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_task_wait_reports_tool_errors_and_required_input_without_effects() {
+    run("task_tool_error");
+    run("task_input");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_task_wait_refuses_unauthorized_reads_and_changed_identity() {
+    run("task_poll_unauthorized");
+    run("task_changed_identity");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_task_wait_preserves_receipt_when_retention_expires_or_interrupted() {
+    run("task_expired");
+    run("task_interrupt");
+}
+
 const HARNESS: &str = r#"
 import base64, errno, fcntl, hashlib, http.client, http.server, json, os, pathlib
 import pty, select, secrets, signal, socket, ssl, subprocess, sys, termios, threading, time
@@ -82,7 +121,8 @@ for name, args in [
     with (root / ('openssl-' + name + '.stdout')).open('wb') as out, (root / ('openssl-' + name + '.stderr')).open('wb') as err:
         subprocess.run(['openssl'] + args, check=True, stdout=out, stderr=err, timeout=20)
 (root / 'empty-roots').mkdir()
-backend = subprocess.Popen([fixture, '--http-ready', str(root / 'backend.ready')],
+task_mode = mode.startswith('task_')
+backend = subprocess.Popen([fixture, '--http-tasks-ready' if task_mode else '--http-ready', str(root / 'backend.ready')],
     stdout=(root / 'backend.stdout').open('wb'), stderr=(root / 'backend.stderr').open('wb'), start_new_session=True)
 server = None
 events, private_values, codes = [], [], {}
@@ -173,15 +213,18 @@ class Peer(http.server.BaseHTTPRequestHandler):
                 access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
                 private_values.extend([access, refresh])
                 events.append({'kind':'token', 'grant':grant, 'generation':token_generation})
-                lifetime = 6 if mode == 'positive' and token_generation == 1 else 3600
+                lifetime = 6 if mode in ['positive','task_wait'] and token_generation == 1 else 3600
                 value = {'access_token':access, 'refresh_token':refresh, 'token_type':'Bearer', 'expires_in':lifetime, 'scope':'tools:read'}
             return self.respond(200, value)
         assert self.path == '/mcp'
         request = json.loads(body)
         authorized = access is not None and self.headers.get('Authorization') == 'Bearer ' + access
-        with lock: events.append({'kind':'mcp', 'method':request['method'], 'authorized':authorized, 'generation':token_generation})
+        with lock: events.append({'kind':'mcp', 'method':request['method'], 'authorized':authorized,
+            'generation':token_generation, 'time':time.monotonic()})
         assert authorized, 'resource-bound bearer'
         if mode == 'unauthorized' and request['method'] == 'tools/call':
+            return self.respond(401, {'error':'invalid_token'})
+        if mode == 'task_poll_unauthorized' and request['method'] == 'tasks/get':
             return self.respond(401, {'error':'invalid_token'})
         if mode == 'positive' and request['method'] == 'tools/list' and not delayed:
             delayed = True
@@ -193,6 +236,17 @@ class Peer(http.server.BaseHTTPRequestHandler):
             response = connection.getresponse()
             payload = response.read(8 * 1024 * 1024 + 1)
             assert len(payload) <= 8 * 1024 * 1024
+            if mode == 'task_changed_identity' and request['method'] == 'tasks/get':
+                document = json.loads(payload)
+                document['result']['createdAt'] = '2099-01-01T00:00:00Z'
+                payload = json.dumps(document).encode()
+            if mode == 'task_expired' and request['method'] == 'tools/call':
+                document = json.loads(payload)
+                document['result']['createdAt'] = '2020-01-01T00:00:00Z'
+                document['result']['ttlMs'] = 1
+                payload = json.dumps(document).encode()
+            if task_mode and request['method'] == 'tools/call':
+                with lock: events.append({'kind':'creation_response', 'time':time.monotonic()})
             self.send_response(response.status)
             for key,value in response.getheaders():
                 if key.lower() not in ['connection','content-length','transfer-encoding']: self.send_header(key,value)
@@ -200,6 +254,8 @@ class Peer(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             self.wfile.flush()
+            if task_mode and request['method'] == 'tasks/get':
+                with lock: events.append({'kind':'task_read_response', 'time':time.monotonic()})
         finally: connection.close()
 
 def run_cli(command, label):
@@ -218,7 +274,7 @@ def run_cli(command, label):
     termios.tcsetattr(slave, termios.TCSANOW, settings)
     child = None
     terminal = bytearray()
-    approved = opened = False
+    approved = opened = interrupted = False
     authorization = None
     try:
         child = subprocess.Popen([sys.executable, str(pathlib.Path(__file__).resolve()), 'terminal'] + arguments,
@@ -229,6 +285,11 @@ def run_cli(command, label):
         deadline = time.monotonic() + 40
         while child.poll() is None:
             assert time.monotonic() < deadline, 'CLI did not settle within the harness deadline'
+            if mode == 'task_interrupt' and not interrupted:
+                with lock: observed_read = any(row['kind'] == 'task_read_response' for row in events)
+                if observed_read:
+                    interrupted = True
+                    os.kill(child.pid, signal.SIGINT)
             readable, _, _ = select.select([master], [], [], 0.03)
             if readable:
                 try: terminal.extend(os.read(master, 8192))
@@ -261,8 +322,30 @@ def run_cli(command, label):
             assert private.encode() not in stdout + stderr
         assert b'code_challenge=' not in stdout + stderr
         assert not peer_errors, peer_errors
-        document = json.loads(stdout)
-        if mode == 'positive':
+        documents = ([json.loads(line) for line in stdout.splitlines()]
+            if task_mode and mode != 'task_core' else [json.loads(stdout)])
+        assert documents, (stdout, stderr)
+        document = documents[0]
+        if task_mode and mode != 'task_core':
+            assert document['resultType'] == 'task' and document['taskId'], document
+            if mode == 'task_receipt':
+                assert child.returncode == 0 and len(documents) == 1, (stdout, stderr)
+            else:
+                assert len(documents) == 2, (stdout, stderr)
+                latest = documents[1]
+                assert latest['taskId'] == document['taskId']
+                assert latest['createdAt'] == document['createdAt']
+                if mode in ['task_wait','task_tool_error']:
+                    assert latest['status'] == 'completed', latest
+                    assert latest['result'].get('isError', False) == (mode == 'task_tool_error'), latest
+                    assert latest['result']['content'][0]['text'] == 'oauth-task', latest
+                elif mode == 'task_input':
+                    assert latest['status'] == 'input_required' and latest['inputRequests'], latest
+                else:
+                    assert latest['status'] == 'working', latest
+                assert (child.returncode == 0) == (mode == 'task_wait'), (stdout, stderr)
+        elif mode in ['positive','task_core']:
+            assert len(documents) == 1, (stdout, stderr)
             assert child.returncode == 0, (stdout, stderr)
             if command[0] == 'inspect':
                 assert any(tool['name'] == 'echo' for tool in document['tools'])
@@ -270,6 +353,8 @@ def run_cli(command, label):
                 assert any(prompt['name'] == 'greeting' for prompt in document['prompts'])
             else:
                 assert document['resultType'] == 'complete', document
+                if mode == 'task_core':
+                    assert document['content'][0]['text'] == 'oauth-task', document
         else:
             assert child.returncode != 0 and document['success'] is False, (stdout, stderr)
         if authorization:
@@ -306,11 +391,34 @@ try:
         (['read','test://status','--json'], 'read'),
         (['prompt','greeting','--arguments','{"name":"Ada"}','--json'], 'prompt')]
     if mode != 'positive': commands = [commands[1]]
+    if task_mode:
+        tool = 'echo' if mode == 'task_core' else 'background_with_input' if mode == 'task_input' else 'background'
+        arguments = {'message':'oauth-task'}
+        if tool == 'background':
+            arguments.update(is_error=mode == 'task_tool_error', delay_ms=3500 if mode == 'task_wait' else 250 if mode == 'task_tool_error' else 10000)
+        commands = [(['call',tool,'--arguments',json.dumps(arguments),'--json',
+            '--accept-task' if mode == 'task_receipt' else '--wait'], 'task')]
     for command, label in commands: run_cli(command, label)
     with lock: rows = list(events)
     tokens = [row for row in rows if row['kind'] == 'token']
     calls = [row for row in rows if row['kind'] == 'mcp']
-    if mode == 'positive':
+    if task_mode:
+        assert sum(row['grant'] == 'authorization_code' for row in tokens) == 1
+        assert sum(row['grant'] == 'refresh_token' for row in tokens) == (1 if mode == 'task_wait' else 0)
+        assert sum(row['method'] == 'tools/call' for row in calls) == 1, 'Task creation replayed'
+        assert all(row['method'] not in ['tasks/update','tasks/cancel'] for row in calls), 'observation changed remote work'
+        reads = [row for row in calls if row['method'] == 'tasks/get']
+        if mode in ['task_receipt','task_core','task_expired']:
+            assert reads == [], 'receipt/core/expired result caused an unauthorized read'
+        else:
+            assert reads, 'Task wait did not observe authoritative state'
+            creating = next(row for row in rows if row['kind'] == 'creation_response')
+            assert reads[0]['time'] - creating['time'] >= 0.09, 'creation pollIntervalMs was ignored'
+        if mode in ['task_poll_unauthorized','task_changed_identity']:
+            assert len(reads) == 1, 'failed Task read was retried'
+        if mode == 'task_wait':
+            assert any(row['generation'] == 2 for row in reads), 'Task read did not use renewed credential'
+    elif mode == 'positive':
         assert sum(row['grant'] == 'authorization_code' for row in tokens) == 4
         assert sum(row['grant'] == 'refresh_token' for row in tokens) == 1
         for method in ['tools/call','resources/read','prompts/get']:

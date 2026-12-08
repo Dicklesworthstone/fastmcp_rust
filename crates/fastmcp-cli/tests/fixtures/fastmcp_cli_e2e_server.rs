@@ -39,7 +39,9 @@ fn main() {
             .nth(2)
             .expect("--websocket-ready requires an output path")
     });
-    let http_ready = (std::env::args().nth(1).as_deref() == Some("--http-ready")).then(|| {
+    #[cfg(feature = "tasks")]
+    let http_tasks_ready = std::env::args().nth(1).as_deref() == Some("--http-tasks-ready");
+    let http_ready = matches!(std::env::args().nth(1).as_deref(), Some("--http-ready" | "--http-tasks-ready")).then(|| {
         std::env::args()
             .nth(2)
             .expect("--http-ready requires an output path")
@@ -60,7 +62,9 @@ fn main() {
         builder
     };
     #[cfg(feature = "tasks")]
-    let (builder, runner) = if http_ready.is_some() {
+    let (builder, runner) = if http_tasks_ready {
+        install_websocket_task_fixture(builder)
+    } else if http_ready.is_some() {
         (builder, None)
     } else if websocket_ready.is_some() {
         #[cfg(feature = "websocket-experimental")]
@@ -130,6 +134,16 @@ fn main() {
             return;
         }
         if let Some(ready_file) = http_ready {
+            #[cfg(feature = "tasks")]
+            if http_tasks_ready {
+                let task_runtime = server.final_task_runtime().expect("HTTP fixture Task runtime");
+                asupersync::time::timeout(cx.now(), std::time::Duration::from_secs(5), async {
+                    while !task_runtime.is_task_service_ready() {
+                        cx.checkpoint().expect("Task fixture startup was cancelled");
+                        asupersync::time::sleep(cx.now(), std::time::Duration::from_millis(10)).await;
+                    }
+                }).await.expect("HTTP Task service must enter its region before readiness");
+            }
             let bound = server
                 .bind_http(&cx, "127.0.0.1:0")
                 .await
@@ -190,7 +204,7 @@ impl fastmcp_rust::Middleware for WebSocketObservations {
     }
 }
 
-#[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+#[cfg(feature = "tasks")]
 #[tool(tasks)]
 fn background(message: String, is_error: bool, delay_ms: u64) -> McpResult<fastmcp_rust::FinalToolOutcome> {
     Ok(fastmcp_rust::FinalToolOutcome::CreateTask {
@@ -201,7 +215,7 @@ fn background(message: String, is_error: bool, delay_ms: u64) -> McpResult<fastm
     })
 }
 
-#[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+#[cfg(feature = "tasks")]
 #[tool(tasks)]
 fn background_with_input(message: String) -> McpResult<fastmcp_rust::FinalToolOutcome> {
     Ok(fastmcp_rust::FinalToolOutcome::CreateTask {
@@ -212,10 +226,10 @@ fn background_with_input(message: String) -> McpResult<fastmcp_rust::FinalToolOu
     })
 }
 
-#[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+#[cfg(feature = "tasks")]
 struct WebSocketTaskSupervisor;
 
-#[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+#[cfg(feature = "tasks")]
 impl fastmcp_rust::ApplicationTaskSupervisor for WebSocketTaskSupervisor {
     fn resume<'a>(
         &'a self,
@@ -270,7 +284,7 @@ impl fastmcp_rust::ApplicationTaskSupervisor for WebSocketTaskSupervisor {
     }
 }
 
-#[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+#[cfg(feature = "tasks")]
 fn install_websocket_task_fixture(
     builder: ServerBuilder,
 ) -> (

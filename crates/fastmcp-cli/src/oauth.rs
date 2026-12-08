@@ -94,10 +94,14 @@ pub(super) fn validate_operation(
         || connection.interactive_input
         || connection.resume_result_file.is_some()
         || connection.input_responses_file.is_some()
-        || mode != CallTaskMode::Core
     {
         return Err(McpError::invalid_params(
-            "OAuth commands require a single modern-only HTTPS endpoint without bearer files, Task creation/watch, input capabilities, or saved continuations",
+            "OAuth commands require a single modern-only HTTPS endpoint without bearer files, input capabilities, or saved continuations",
+        ));
+    }
+    if mode != CallTaskMode::Core && !cfg!(feature = "tasks") {
+        return Err(McpError::invalid_params(
+            "OAuth Task creation and observation require Tasks support",
         ));
     }
     let plan = super::http_inspect_protocol_plan(
@@ -152,6 +156,7 @@ impl Connection {
         arguments: &Arguments,
         plan: ClientProtocolPlan,
         budget: OperationBudget,
+        mode: CallTaskMode,
     ) -> McpResult<Self> {
         use std::time::Duration;
         use fastmcp_client::http_auth::managed::client::ManagedHttpClient;
@@ -174,6 +179,10 @@ impl Connection {
             .request_timeout_policy(OperationBudget::request_policy(remaining)?);
         let client = ManagedHttpClient::new(session.clone(), builder, remaining)
             .map_err(managed_error)?;
+        #[cfg(feature = "tasks")]
+        let client = if mode == CallTaskMode::Core { client } else { client.with_tasks() };
+        #[cfg(not(feature = "tasks"))]
+        let _ = mode;
         Ok(Self { terminal, client, session })
     }
 }
@@ -192,10 +201,11 @@ pub(super) async fn operation(
     method: &'static str,
     parameters: serde_json::Value,
     budget: OperationBudget,
+    mode: CallTaskMode,
 ) -> McpResult<Option<fastmcp_protocol::CoreResult>> {
     #[cfg(not(unix))]
     {
-        let _ = (cx, connection, method, parameters, budget);
+        let _ = (cx, connection, method, parameters, budget, mode);
         Err(platform_unavailable())
     }
     #[cfg(unix)]
@@ -206,8 +216,12 @@ pub(super) async fn operation(
         let plan = super::http_inspect_protocol_plan(
             connection.http_url.as_deref(), None, None, connection.protocol_policy,
         )?;
-        let mut authorized = Connection::open(cx, &connection.oauth, plan, budget).await?;
+        let mut authorized = Connection::open(cx, &connection.oauth, plan, budget, mode).await?;
         let cancellation = McpRequestCancellation::new();
+        #[cfg(feature = "tasks")]
+        if method == "tools/call" && mode != CallTaskMode::Core {
+            return task_call(cx, &mut authorized, connection, &parameters, budget, mode, &cancellation).await;
+        }
         let client = &mut authorized.client;
         let action = async {
             budget.remaining(cx)?;
@@ -240,6 +254,83 @@ pub(super) async fn operation(
     }
 }
 
+#[cfg(all(unix, feature = "tasks"))]
+async fn task_call(
+    cx: &Cx,
+    authorized: &mut Connection,
+    connection: &OperationConnection,
+    parameters: &serde_json::Value,
+    budget: OperationBudget,
+    mode: CallTaskMode,
+    cancellation: &fastmcp_core::McpRequestCancellation,
+) -> McpResult<Option<fastmcp_protocol::CoreResult>> {
+    let name = parameters.get("name").and_then(serde_json::Value::as_str)
+        .ok_or_else(|| McpError::invalid_params("task observation requires a tool name"))?;
+    let arguments = parameters.get("arguments").cloned().unwrap_or_else(|| serde_json::json!({}));
+    let client = &mut authorized.client;
+    let created = authorized.terminal.wait(cx, cancellation, async {
+        budget.remaining(cx)?;
+        client.call_tool_final_outcome_with_cancellation(
+            cx, cancellation, name, arguments,
+        ).await.map_err(managed_error)
+    }).await?;
+    let task = match super::prepare_task_call_result(connection, created, mode)? {
+        super::TaskCallResult::Core(result) => return Ok(Some(result)),
+        super::TaskCallResult::Published => return Ok(None),
+        super::TaskCallResult::Observe(task) => task,
+    };
+    if !matches!(task.task(), fastmcp_protocol::tasks_extension::Task::Working(_)) {
+        return super::emitted_operation_task_outcome(task.task()).map(|()| None);
+    }
+    // Keep the snapshot outside the cancellable future so a timeout, signal,
+    // expired credential or failed read still publishes the latest receipt.
+    let mut latest = task.task().clone();
+    let outcome = authorized.terminal.wait(cx, cancellation, wait_task(
+        cx, &mut authorized.client, &mut latest, budget, cancellation,
+    )).await;
+    super::finish_operation_task_wait(connection, &latest, outcome)?;
+    Ok(None)
+}
+
+#[cfg(all(unix, feature = "tasks"))]
+async fn wait_task(
+    cx: &Cx,
+    client: &mut fastmcp_client::http_auth::managed::client::ManagedHttpClient,
+    latest: &mut fastmcp_protocol::tasks_extension::Task,
+    budget: OperationBudget,
+    cancellation: &fastmcp_core::McpRequestCancellation,
+) -> McpResult<fastmcp_client::FinalTaskWaitOutcome> {
+    use fastmcp_client::FinalTaskWaitOutcome;
+    use fastmcp_protocol::tasks_extension::Task;
+
+    let command = super::TaskCommandBudget { deadline: budget.deadline };
+    let mut clock = super::task_poll::WatchClock::new(command);
+    for _ in 0..4096 {
+        let delay = super::task_poll::interval(latest)?;
+        clock.until(cx, latest, super::wait_for_task_poll_delay(cx, command, delay)).await??;
+        // Each read reuses this session and may renew its credential before
+        // dispatch. A failure never retries the creating call or the read.
+        let remaining = clock.remaining(cx, latest)?;
+        let read = asupersync::time::timeout(cx.now(), remaining, Box::pin(
+            client.get_task_final_with_cancellation(cx, cancellation, latest.base().task_id.clone()),
+        )).await;
+        clock.remaining(cx, latest)?;
+        let next = read.map_err(|_| OperationBudget::timeout_error())?
+            .map_err(managed_error)?.task;
+        clock.accept(cx, latest, &next)?;
+        *latest = next;
+        let outcome = match latest {
+            Task::Working(_) => continue,
+            Task::Completed { .. } => FinalTaskWaitOutcome::Completed,
+            Task::Failed { .. } => FinalTaskWaitOutcome::Failed,
+            Task::Cancelled(_) => FinalTaskWaitOutcome::Cancelled,
+            Task::InputRequired { .. } => FinalTaskWaitOutcome::InputRequired,
+        };
+        return Ok(outcome);
+    }
+    Ok(FinalTaskWaitOutcome::PollLimitReached)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn inspect(
     cx: &Cx,
@@ -260,7 +351,7 @@ pub(super) async fn inspect(
     {
         let budget = OperationBudget::new(timeout)?;
         let acquisition = async {
-            let mut authorized = Connection::open(cx, arguments, plan, budget).await?;
+            let mut authorized = Connection::open(cx, arguments, plan, budget, CallTaskMode::Core).await?;
             let cancellation = fastmcp_core::McpRequestCancellation::new();
             let client = &mut authorized.client;
             let catalogs = async {
@@ -325,7 +416,7 @@ mod tests {
 
     #[test]
     fn oauth_selection_refuses_one_changed_authority_or_operation_before_effects() {
-        for change in 0..7 {
+        for change in 0..10 {
             let mut connection = parse_operation(&["--oauth-scope", "tools:read"]);
             match change {
                 0 => connection.http_url = Some("http://mcp.example/mcp".to_owned()),
@@ -335,13 +426,23 @@ mod tests {
                 4 => connection.interactive_input = true,
                 5 => connection.server = Some("server-must-not-be-started".to_owned()),
                 6 => connection.protocol_policy = super::super::CliProtocolPolicy::Auto,
+                7 => connection.input_capability.push(super::super::OperationInputCapability::Roots),
+                8 => connection.resume_result_file = Some("continuation-must-not-be-opened".into()),
+                9 => connection.input_responses_file = Some("answers-must-not-be-opened".into()),
                 _ => unreachable!(),
             }
-            assert!(validate_operation(&connection, CallTaskMode::Core).is_err(), "case {change}");
+            for mode in [CallTaskMode::Core, CallTaskMode::Receipt, CallTaskMode::Wait] {
+                assert!(validate_operation(&connection, mode).is_err(), "case {change}");
+            }
         }
+    }
+
+    #[test]
+    fn oauth_task_modes_require_tasks_and_keep_exact_authority_admission() {
         let connection = parse_operation(&[]);
-        assert!(validate_operation(&connection, CallTaskMode::Receipt).is_err());
-        assert!(validate_operation(&connection, CallTaskMode::Wait).is_err());
+        for mode in [CallTaskMode::Receipt, CallTaskMode::Wait] {
+            assert_eq!(validate_operation(&connection, mode).is_ok(), cfg!(all(unix, feature = "tasks")));
+        }
     }
 
     #[test]

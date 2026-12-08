@@ -22,7 +22,7 @@ fn created(task: &Task) -> McpResult<i128> {
         .map_err(|_| McpError::invalid_request("invalid Task creation instant"))
 }
 
-fn interval(task: &Task) -> McpResult<Duration> {
+pub(super) fn interval(task: &Task) -> McpResult<Duration> {
     task.base().poll_interval_ms.as_ref().map_or(Ok(DEFAULT_INTERVAL), |value| {
         value.try_as_millis().map(Duration::from_millis)
             .map_err(|_| McpError::invalid_request("invalid Task polling interval"))

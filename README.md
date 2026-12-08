@@ -1234,9 +1234,17 @@ When `--oauth-client-id` is supplied, the CLI defaults to
 It reviews the target issuer on the Unix controlling terminal before handing
 off a browser login URL to an IP-literal loopback `/oauth/callback` listener,
 keeps access and refresh tokens strictly in memory for the lifetime of that
-command, and refuses automatic replay after HTTP 401. This path does not add
-persistent token storage, OAuth Task/MRTR continuation commands, or non-Unix
-terminal custody.
+command, and refuses automatic replay after HTTP 401.
+
+With the `tasks` feature, OAuth tool calls also support `--accept-task` to
+return the Task creation receipt immediately and `--wait` to publish that
+receipt before observing completion. Waiting retains the same managed login,
+renews its credential before a later status read when needed, and respects the
+original command timeout, Task retention and server polling interval. A failed
+read or local interruption preserves the latest admitted snapshot without
+repeating the tool call, submitting Task input, or cancelling remote work.
+This path does not add persistent token storage, saved OAuth/MRTR continuation
+commands, or non-Unix terminal custody.
 
 ### Client request deadlines (current source tree)
 
