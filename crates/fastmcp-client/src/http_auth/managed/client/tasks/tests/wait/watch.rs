@@ -2,6 +2,7 @@
 //! Only the peer's timing/state or one admitted limit changes in each pair.
 
 use super::super::*;
+use std::ops::ControlFlow;
 
 const PAYLOAD_BYTES: usize = 64 * 1024;
 const SUB_ID: &str = "io.modelcontextprotocol/subscriptionId";
@@ -672,6 +673,321 @@ fn watch_retention_expiry_releases_quiet_ingress_and_pending_reconciliation() {
             assert_eq!(client.cached_credential_generation(), None);
             assert!(session.check(&cx, &McpRequestCancellation::new()).is_ok());
             assert!(!cx.is_cancel_requested());
+            peer.no_more(&cx).await;
+        });
+    }
+}
+
+fn observed_status(task: &FinalTask) -> &'static str {
+    match task {
+        FinalTask::Working(_) => "working",
+        FinalTask::InputRequired { .. } => "input_required",
+        FinalTask::Completed { .. } => "completed",
+        FinalTask::Failed { .. } => "failed",
+        FinalTask::Cancelled(_) => "cancelled",
+    }
+}
+
+#[test]
+fn observation_streams_authoritative_states_through_input_required_to_terminal() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let peer = Peer::new().await;
+        let session = peer.login(&cx).await;
+        let mut client = peer.client(session).with_tasks();
+        let mut observed = Vec::new();
+        let mut observer = |event: ManagedTaskWatchEvent<'_>| {
+            observed.push(match event {
+                ManagedTaskWatchEvent::Snapshot(task) => observed_status(task),
+                ManagedTaskWatchEvent::Acknowledged(filter) => {
+                    assert_eq!(serde_json::to_value(filter).unwrap(), json!({"taskIds":["task-1"]}));
+                    "ack"
+                }
+            });
+            ControlFlow::Continue(())
+        };
+        let (result, ()) = Box::pin(pair(
+            client.observe_task_final(&cx, id(), 4, PAYLOAD_BYTES, &mut observer),
+            async {
+                peer.discovery("access-one", true).await;
+                get(&peer, "working").await;
+                let (mut stream, listen) = open(&peer, true).await;
+                get(&peer, "working").await;
+                event(&mut stream, &listen, "working").await;
+                get(&peer, "input_required").await;
+                // Input-required is observable but does not invoke a Host
+                // callback, update the Task, or terminate this API's watch.
+                event(&mut stream, &listen, "input_required").await;
+                get(&peer, "working").await;
+                event(&mut stream, &listen, "working").await;
+                event(&mut stream, &listen, "working").await;
+                get(&peer, "completed").await;
+                // The buffered trailing hint must never regress terminal state
+                // or cause another authoritative read after its publication.
+                released(&mut stream).await;
+            },
+        ))
+        .await;
+        let ManagedTaskWatchOutcome::Terminal(result) = result.unwrap() else {
+            panic!("only a terminal Task may complete the observation");
+        };
+        assert_state(result, "completed");
+        assert_eq!(observed, ["working", "ack", "working", "input_required", "working", "completed"]);
+        assert_eq!(client.cached_credential_generation(), Some(1));
+        peer.no_more(&cx).await;
+    });
+}
+
+#[test]
+fn observation_first_terminal_and_local_stop_require_live_retention_before_callbacks() {
+    for disposition in 0..3 {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let mut client = peer.client(session).with_tasks();
+            let mut callbacks = 0;
+            let mut observer = |event: ManagedTaskWatchEvent<'_>| {
+                assert!(matches!(event, ManagedTaskWatchEvent::Snapshot(FinalTask::Completed { .. })));
+                callbacks += 1;
+                if disposition == 1 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            };
+            let (result, ()) = Box::pin(pair(
+                client.observe_task_final(&cx, id(), 1, PAYLOAD_BYTES, &mut observer),
+                async {
+                    peer.discovery("access-one", true).await;
+                    let mut value = finite_task("completed", "complete", Duration::from_secs(60));
+                    if disposition == 2 {
+                        value["ttlMs"] = json!(1);
+                    }
+                    peer.rpc("tasks/get", "access-one", value, false).await;
+                },
+            ))
+            .await;
+            match (disposition, result) {
+                (0, Ok(ManagedTaskWatchOutcome::Terminal(snapshot)))
+                | (1, Ok(ManagedTaskWatchOutcome::ObserverStopped(snapshot))) => {
+                    assert_state(snapshot, "completed");
+                    assert_eq!(callbacks, 1);
+                }
+                (2, Err(ManagedHttpClientError::Request { code: Some(McpErrorCode::InvalidRequest) })) => {
+                    assert_eq!(callbacks, 0);
+                }
+                _ => panic!("wrong initial observation disposition"),
+            }
+            assert_eq!(client.cached_credential_generation(), (disposition != 2).then_some(1));
+            peer.no_more(&cx).await;
+        });
+    }
+}
+
+#[test]
+fn observation_stop_at_initial_snapshot_or_ack_sends_no_later_request() {
+    for stop_at_ack in [false, true] {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let mut client = peer.client(session.clone()).with_tasks();
+            let mut callbacks = 0;
+            let mut observer = |event: ManagedTaskWatchEvent<'_>| {
+                callbacks += 1;
+                if !stop_at_ack || matches!(event, ManagedTaskWatchEvent::Acknowledged(_)) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            };
+            let (result, ()) = Box::pin(pair(
+                client.observe_task_final(&cx, id(), 1, PAYLOAD_BYTES, &mut observer),
+                async {
+                    peer.discovery("access-one", true).await;
+                    get(&peer, "working").await;
+                    if stop_at_ack {
+                        let (mut stream, _) = open(&peer, true).await;
+                        released(&mut stream).await;
+                    }
+                },
+            ))
+            .await;
+            let ManagedTaskWatchOutcome::ObserverStopped(snapshot) = result.unwrap() else {
+                panic!("observer stop is not remote Task completion");
+            };
+            assert!(matches!(snapshot.task, FinalTask::Working(_)));
+            assert_eq!(callbacks, if stop_at_ack { 2 } else { 1 });
+            assert_eq!(client.cached_credential_generation(), Some(1));
+            assert!(session.check(&cx, &McpRequestCancellation::new()).is_ok());
+            peer.no_more(&cx).await;
+        });
+    }
+}
+
+#[test]
+fn observation_only_exposes_admitted_reconciliation_not_identity_expiry_or_http_errors() {
+    for invalid in 0..4 {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let mut client = peer.client(session).with_tasks();
+            let mut observed = Vec::new();
+            let mut observer = |event: ManagedTaskWatchEvent<'_>| {
+                observed.push(match event {
+                    ManagedTaskWatchEvent::Snapshot(task) => observed_status(task),
+                    ManagedTaskWatchEvent::Acknowledged(_) => "ack",
+                });
+                ControlFlow::Continue(())
+            };
+            let (result, ()) = Box::pin(pair(
+                client.observe_task_final(&cx, id(), 1, PAYLOAD_BYTES, &mut observer),
+                async {
+                    peer.discovery("access-one", true).await;
+                    peer.rpc(
+                        "tasks/get", "access-one",
+                        finite_task("working", "complete", Duration::from_secs(60)), false,
+                    ).await;
+                    let (mut stream, _) = open(&peer, true).await;
+                    if invalid == 3 {
+                        let (mut pending, _) = peer.request("tasks/get", "access-one").await;
+                        pending.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                        let _ = pending.shutdown().await;
+                    } else {
+                        let mut next = finite_task("completed", "complete", Duration::from_secs(60));
+                        if invalid == 1 {
+                            next["createdAt"] = json!("1970-01-01T00:00:01Z");
+                        } else if invalid == 2 {
+                            next["ttlMs"] = json!(1);
+                        }
+                        peer.rpc("tasks/get", "access-one", next, false).await;
+                    }
+                    released(&mut stream).await;
+                },
+            ))
+            .await;
+            if invalid == 0 {
+                assert!(matches!(result, Ok(ManagedTaskWatchOutcome::Terminal(_))));
+                assert_eq!(observed, ["working", "ack", "completed"]);
+            } else {
+                assert!(result.is_err(), "a failed read is never a clean reconnect disposition");
+                assert_eq!(observed, ["working", "ack"]);
+            }
+            assert_eq!(client.cached_credential_generation(), (invalid == 0).then_some(1));
+            peer.no_more(&cx).await;
+        });
+    }
+}
+
+#[test]
+fn observation_clean_stream_end_is_distinct_from_peer_cancellation_or_truncated_body() {
+    for ending in 0..3 {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let mut client = peer.client(session).with_tasks();
+            let mut snapshots = 0;
+            let mut observer = |event: ManagedTaskWatchEvent<'_>| {
+                if let ManagedTaskWatchEvent::Snapshot(task) = event {
+                    assert!(matches!(task, FinalTask::InputRequired { .. }));
+                    snapshots += 1;
+                }
+                ControlFlow::Continue(())
+            };
+            let (result, ()) = Box::pin(pair(
+                client.observe_task_final(&cx, id(), 1, PAYLOAD_BYTES, &mut observer),
+                async {
+                    peer.discovery("access-one", true).await;
+                    get(&peer, "input_required").await;
+                    let (mut stream, listen) = open(&peer, true).await;
+                    get(&peer, "input_required").await;
+                    match ending {
+                        0 => {
+                            end(&mut stream, &listen).await;
+                            get(&peer, "input_required").await;
+                            released(&mut stream).await;
+                        }
+                        1 => {
+                            let cancelled = frame(&json!({
+                                "jsonrpc":"2.0", "method":"notifications/cancelled",
+                                "params":{"requestId":listen.clone(), "_meta":{SUB_ID:listen}}
+                            }));
+                            stream.write_all(cancelled.as_bytes()).await.unwrap();
+                            released(&mut stream).await;
+                        }
+                        _ => { let _ = stream.shutdown().await; }
+                    }
+                },
+            ))
+            .await;
+            if ending == 0 {
+                let ManagedTaskWatchOutcome::StreamEnded(snapshot) = result.unwrap() else {
+                    panic!("a clean stream end with a nonterminal Task is explicit");
+                };
+                assert_state(snapshot, "input_required");
+                assert_eq!(snapshots, 3);
+            } else {
+                assert!(result.is_err());
+                assert_eq!(snapshots, 2);
+            }
+            assert_eq!(client.cached_credential_generation(), (ending == 0).then_some(1));
+            peer.no_more(&cx).await;
+        });
+    }
+}
+
+#[test]
+fn observation_ack_callback_cannot_turn_revocation_or_panic_into_a_successful_stop() {
+    for cause in 0..5 {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let token = session.credential(&cx).await.unwrap();
+            let mut client = peer.client(session.clone()).with_tasks();
+            let cancellation = McpRequestCancellation::new();
+            let mut callbacks = 0;
+            let mut observer = |event: ManagedTaskWatchEvent<'_>| {
+                callbacks += 1;
+                if matches!(event, ManagedTaskWatchEvent::Acknowledged(_)) {
+                    match cause {
+                        0 => {}
+                        1 => { cancellation.cancel(); }
+                        2 => session.close(),
+                        3 => token.credential().revoke(),
+                        _ => panic!("private observer panic payload"),
+                    }
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            };
+            let (result, ()) = Box::pin(pair(
+                client.observe_task_final_with_cancellation(
+                    &cx, &cancellation, id(), 1, PAYLOAD_BYTES, &mut observer,
+                ),
+                async {
+                    peer.discovery("access-one", true).await;
+                    get(&peer, "working").await;
+                    let (mut stream, _) = open(&peer, true).await;
+                    released(&mut stream).await;
+                },
+            ))
+            .await;
+            assert_eq!(callbacks, 2);
+            assert!(!format!("{result:?}").contains("private observer panic payload"));
+            match (cause, result) {
+                (0, Ok(ManagedTaskWatchOutcome::ObserverStopped(_)))
+                | (1, Err(ManagedHttpClientError::Session(OAuthSessionError::Cancelled)))
+                | (2, Err(ManagedHttpClientError::Session(OAuthSessionError::Closed)))
+                | (3, Err(ManagedHttpClientError::Session(OAuthSessionError::LoginRequired)))
+                | (4, Err(ManagedHttpClientError::Request { code: Some(McpErrorCode::InternalError) })) => {}
+                _ => panic!("wrong callback authority disposition"),
+            }
+            assert_eq!(client.cached_credential_generation(), (cause == 0).then_some(1));
+            assert!(!cx.is_cancel_requested());
+            if cause == 0 || cause == 4 {
+                assert!(session.check(&cx, &McpRequestCancellation::new()).is_ok());
+            }
             peer.no_more(&cx).await;
         });
     }

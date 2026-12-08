@@ -12,6 +12,7 @@ use fastmcp_core::{McpError, McpRequestCancellation};
 use fastmcp_protocol::FinalCoreResult;
 use serde_json::Value;
 
+use super::callbacks::CallbackBoundary;
 use super::{Call, CallResult, ManagedHttpClient, ManagedHttpClientError};
 use crate::{
     ClientHttpConnectionError, FinalCancelTaskResult, FinalGetTaskResult, FinalTask,
@@ -21,6 +22,7 @@ use crate::{
 };
 
 mod listen;
+pub use listen::watch::{ManagedTaskWatchEvent, ManagedTaskWatchOutcome};
 mod resolve;
 pub(crate) use resolve::{
     HttpTaskInputTransport, TaskInputTransport, resolve_snapshot_with_transport,
@@ -67,7 +69,7 @@ pub(super) enum TaskCall<'a> {
         max_polls: usize,
     },
     Listen(listen::ListenRequest<'a>),
-    Watch(listen::watch::WatchRequest),
+    Watch(listen::watch::WatchRequest<'a>),
     Resolve {
         task_id: FinalTaskId,
         max_inputs: usize,
@@ -85,6 +87,7 @@ pub(super) enum TaskResult {
     Update(FinalUpdateTaskResult),
     Cancel(FinalCancelTaskResult),
     Listen(Option<Box<ModernHttpSubscriptionTermination>>),
+    ObservedWatch(Box<ManagedTaskWatchOutcome>),
     Drive(FinalTaskWaitOutcome),
 }
 
@@ -269,6 +272,7 @@ impl TaskCall<'_> {
         cx: &Cx,
         cancellation: &McpRequestCancellation,
         client: &mut HttpClient,
+        boundary: &CallbackBoundary,
     ) -> Result<TaskResult, HttpClientError> {
         checkpoint(cx, cancellation)?;
         // Supplied snapshots were admitted before credential acquisition. A
@@ -381,8 +385,10 @@ impl TaskCall<'_> {
                     "Task wait requires a nonzero poll count",
                 )))
             }
-            Self::Listen(request) => request.dispatch(cx, cancellation, client, id).await,
-            Self::Watch(request) => Box::pin(request.dispatch(cx, cancellation, client, id)).await,
+            Self::Listen(request) => request.dispatch(cx, cancellation, client, id, boundary).await,
+            Self::Watch(request) => {
+                Box::pin(request.dispatch(cx, cancellation, client, id, boundary)).await
+            }
             Self::Resolve {
                 task_id,
                 max_inputs,

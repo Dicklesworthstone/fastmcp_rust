@@ -45,7 +45,7 @@ pub(crate) use tasks::{
     HttpTaskInputTransport, TaskInputTransport, resolve_snapshot_with_transport,
 };
 #[cfg(feature = "tasks")]
-pub use tasks::ManagedFinalTaskDriver;
+pub use tasks::{ManagedFinalTaskDriver, ManagedTaskWatchEvent, ManagedTaskWatchOutcome};
 
 /// Sanitized high-level failures. The original session error remains available
 /// for typed handling, but formatting never includes transport or peer data.
@@ -837,7 +837,7 @@ impl<'a> Call<'a> {
             #[cfg(feature = "tasks")]
             Self::Task(call) => {
                 return call
-                    .dispatch(cx, cancellation, client)
+                    .dispatch(cx, cancellation, client, boundary)
                     .await
                     .map(|result| CallResult::Task(Box::new(result)));
             }

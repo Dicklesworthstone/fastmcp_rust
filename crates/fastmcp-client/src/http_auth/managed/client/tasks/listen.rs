@@ -12,11 +12,15 @@ use fastmcp_protocol::{
 };
 use serde::Serialize;
 
+use super::super::callbacks::CallbackBoundary;
 use super::{
     ManagedHttpClient, ManagedHttpClientError, TaskCall, TaskResult, checkpoint, task_sse_limits,
 };
 use crate::http_executor::{ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionTermination};
-use crate::{ClientHttpConnectionError, FinalTaskId, HttpClient, HttpClientError};
+use crate::{
+    ClientHttpConnectionError, FinalTaskId, HttpClient, HttpClientError,
+    catch_client_callback_unwind,
+};
 
 pub(super) mod watch;
 
@@ -161,7 +165,9 @@ impl<'a> ListenRequest<'a> {
         cancellation: &McpRequestCancellation,
         client: &mut HttpClient,
         request_id: RequestId,
+        boundary: &CallbackBoundary,
     ) -> Result<TaskResult, HttpClientError> {
+        boundary.check(cx).map_err(HttpClientError::CoreResult)?;
         // JSON-RPC correlation fields and SSE framing are not application
         // payload. Keep their native ceiling independent so an exact-fitting
         // accepted filter or terminal can reach the typed budget below.
@@ -192,6 +198,7 @@ impl<'a> ListenRequest<'a> {
             // This also bounds application callbacks to one per executor turn.
             asupersync::runtime::yield_now().await;
             checkpoint(cx, cancellation)?;
+            boundary.check(cx).map_err(HttpClientError::CoreResult)?;
             match event {
                 ModernHttpSubscriptionListenEvent::Terminal { result, .. } => {
                     return Ok(TaskResult::Listen(Some(Box::new(
@@ -205,8 +212,17 @@ impl<'a> ListenRequest<'a> {
                 }
                 _ => {}
             }
-            let decision = (self.observer)(&event);
+            let observed = catch_client_callback_unwind(|| (self.observer)(&event));
+            // A callback can revoke its credential or close its login in this
+            // same poll. Check even a panic or local stop before restoring any
+            // reusable connection or accepting the observer's decision.
+            boundary.check(cx).map_err(HttpClientError::CoreResult)?;
             checkpoint(cx, cancellation)?;
+            let decision = observed.map_err(|_| {
+                HttpClientError::CoreResult(McpError::internal_error(
+                    "Managed Tasks subscription observer failed",
+                ))
+            })?;
             if decision.is_break() {
                 // Local stop is NOT a peer complete result and never cancels a
                 // remote task. The outer guards still check this ready return.
@@ -247,6 +263,8 @@ impl ManagedHttpClient {
     /// raw client escapes the guard. A failed/abandoned listen retires the local
     /// connection. A normal local stop may retain it for a later explicit call.
     /// Independently constructed clients can share the same managed login.
+    /// Observer panics are contained and returned as a redacted request error;
+    /// their already-performed effects cannot be undone or automatically retried.
     ///
     /// Accepts 1..=128 task IDs and 1..=1024 notifications (including the ack).
     /// `max_payload_bytes` is 1..=128 MiB of aggregate serialized accepted-filter,

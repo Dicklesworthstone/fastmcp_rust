@@ -4,25 +4,67 @@
 //! initial tasks/get and listener admission. Events trigger reconciliation;
 //! they are not used to roll a newer snapshot back to an older task state.
 
+use std::ops::ControlFlow;
+
 use asupersync::Cx;
 use fastmcp_core::{McpError, McpRequestCancellation};
 use fastmcp_protocol::tasks_extension::task_subscription_ids;
 use fastmcp_protocol::{RequestId, SubscriptionFilter};
 
 use super::super::{
-    MAX_TASK_RESPONSE_BYTES, ManagedHttpClient, ManagedHttpClientError, ManagedTaskObservation,
-    TaskCall, TaskResult, checkpoint, task_sse_limits,
+    CallbackBoundary, MAX_TASK_RESPONSE_BYTES, ManagedHttpClient, ManagedHttpClientError,
+    ManagedTaskObservation, TaskCall, TaskResult, checkpoint, task_sse_limits,
 };
 use super::{EventBudget, MAX_NOTIFICATIONS, MAX_PAYLOAD_BYTES, refusal};
 use crate::http_executor::ModernHttpSubscriptionListenEvent;
 use crate::{
     ClientHttpConnectionError, FinalGetTaskResult, FinalTask, FinalTaskId, HttpClient,
-    HttpClientError,
+    HttpClientError, catch_client_callback_unwind,
 };
 
-pub(in super::super::super) struct WatchRequest {
+// An incremental consumer may observe more updates than the final-only wait,
+// while retaining the same aggregate payload and original-operation ceilings.
+const MAX_OBSERVED_NOTIFICATIONS: usize = 16_384;
+
+/// One admitted event from a managed, reconciled Task observation.
+///
+/// Snapshots come from authoritative `tasks/get` responses. Subscription
+/// notifications are hints that trigger those reads, never published state.
+#[derive(Clone, Copy, Debug)]
+pub enum ManagedTaskWatchEvent<'a> {
+    /// The initial snapshot or a later authoritative reconciliation. Repeated
+    /// snapshots are delivered too; consumers may deduplicate their output.
+    Snapshot(&'a FinalTask),
+    /// The accepted Task filter, before the mandatory post-acknowledgement read.
+    Acknowledged(&'a SubscriptionFilter),
+}
+
+/// Why one managed Task observation ended, with its latest admitted snapshot.
+///
+/// Only `Terminal` signals an automatic stop based on terminal Task state.
+/// Neither local observer stop nor clean subscription completion cancels remote
+/// work or establishes a new Task state.
+#[derive(Debug)]
+pub enum ManagedTaskWatchOutcome {
+    /// The Task is completed, failed, or cancelled. Inspect its exact variant.
+    Terminal(FinalGetTaskResult),
+    /// The observer returned `ControlFlow::Break(())`; no further read was sent.
+    /// This takes precedence even when the delivered snapshot is terminal.
+    ObserverStopped(FinalGetTaskResult),
+    /// The subscription completed normally and one final authoritative read
+    /// still found a nonterminal Task. A caller may explicitly start another
+    /// bounded observation; this invocation performs no reconnect or retry.
+    StreamEnded(FinalGetTaskResult),
+}
+
+type Observer<'a> = &'a mut (
+    dyn for<'event> FnMut(ManagedTaskWatchEvent<'event>) -> ControlFlow<()> + Send
+);
+
+pub(in super::super::super) struct WatchRequest<'a> {
     task_id: FinalTaskId,
     budget: EventBudget,
+    observer: Option<Observer<'a>>,
 }
 
 fn require_watched_task(
@@ -40,13 +82,27 @@ fn require_watched_task(
     }
 }
 
-impl WatchRequest {
+impl<'a> WatchRequest<'a> {
     fn new(
         task_id: FinalTaskId,
         max_notifications: usize,
         max_payload_bytes: usize,
     ) -> Result<Self, ManagedHttpClientError> {
-        if !(1..=MAX_NOTIFICATIONS).contains(&max_notifications)
+        Self::with_observer(task_id, max_notifications, max_payload_bytes, None)
+    }
+
+    fn with_observer(
+        task_id: FinalTaskId,
+        max_notifications: usize,
+        max_payload_bytes: usize,
+        observer: Option<Observer<'a>>,
+    ) -> Result<Self, ManagedHttpClientError> {
+        let notification_limit = if observer.is_some() {
+            MAX_OBSERVED_NOTIFICATIONS
+        } else {
+            MAX_NOTIFICATIONS
+        };
+        if !(1..=notification_limit).contains(&max_notifications)
             || !(1..=MAX_PAYLOAD_BYTES).contains(&max_payload_bytes)
         {
             return Err(ManagedHttpClientError::InvalidPolicy);
@@ -57,7 +113,59 @@ impl WatchRequest {
                 notifications: max_notifications,
                 remaining_bytes: max_payload_bytes,
             },
+            observer,
         })
+    }
+
+    fn finishes_on(&self, task: &FinalTask) -> bool {
+        match task {
+            FinalTask::Working(_) => false,
+            FinalTask::InputRequired { .. } => self.observer.is_none(),
+            FinalTask::Completed { .. } | FinalTask::Failed { .. } | FinalTask::Cancelled(_) => true,
+        }
+    }
+
+    fn completed(&self, latest: FinalGetTaskResult) -> TaskResult {
+        if self.observer.is_some() {
+            TaskResult::ObservedWatch(Box::new(ManagedTaskWatchOutcome::Terminal(latest)))
+        } else {
+            TaskResult::Get(Box::new(latest))
+        }
+    }
+
+    async fn publish(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        boundary: &CallbackBoundary,
+        observation: &ManagedTaskObservation,
+        event: ManagedTaskWatchEvent<'_>,
+    ) -> Result<bool, HttpClientError> {
+        let Some(observer) = self.observer.as_deref_mut() else {
+            return Ok(false);
+        };
+        // Even a buffered ACK or ready GET must give both managed guards a
+        // turn before host code. Retention and sealed credential authority are
+        // checked again immediately around the synchronous callback itself.
+        asupersync::runtime::yield_now().await;
+        checkpoint(cx, cancellation)?;
+        boundary.check(cx).map_err(HttpClientError::CoreResult)?;
+        observation.ensure_live(cx)?;
+        let observed = catch_client_callback_unwind(|| observer(event));
+        boundary.check(cx).map_err(HttpClientError::CoreResult)?;
+        observation.ensure_live(cx)?;
+        let decision = observed.map_err(|_| {
+            HttpClientError::CoreResult(McpError::internal_error(
+                "Managed task observation callback failed",
+            ))
+        })?;
+        // A callback may synchronously close its session, cancel this request,
+        // or revoke its credential. Admit no following read in that same poll.
+        asupersync::runtime::yield_now().await;
+        checkpoint(cx, cancellation)?;
+        boundary.check(cx).map_err(HttpClientError::CoreResult)?;
+        observation.ensure_live(cx)?;
+        Ok(decision.is_break())
     }
 
     async fn snapshot(
@@ -101,11 +209,20 @@ impl WatchRequest {
         cancellation: &McpRequestCancellation,
         client: &mut HttpClient,
         request_id: RequestId,
+        boundary: &CallbackBoundary,
     ) -> Result<TaskResult, HttpClientError> {
         let first = Box::pin(self.snapshot(cx, cancellation, client, request_id)).await?;
         let mut observation = ManagedTaskObservation::new(cx, &self.task_id, first)?;
-        if !matches!(&observation.latest.task, FinalTask::Working(_)) {
-            return Ok(TaskResult::Get(Box::new(observation.latest)));
+        if self.publish(
+            cx, cancellation, boundary, &observation,
+            ManagedTaskWatchEvent::Snapshot(&observation.latest.task),
+        ).await? {
+            return Ok(TaskResult::ObservedWatch(Box::new(
+                ManagedTaskWatchOutcome::ObserverStopped(observation.latest),
+            )));
+        }
+        if self.finishes_on(&observation.latest.task) {
+            return Ok(self.completed(observation.latest));
         }
 
         let mut filter = SubscriptionFilter::default();
@@ -153,6 +270,15 @@ impl WatchRequest {
                 {
                     require_watched_task(accepted_filter, &self.task_id)?;
                     acknowledged = true;
+                    if self.publish(
+                        cx, cancellation, boundary, &observation,
+                        ManagedTaskWatchEvent::Acknowledged(accepted_filter),
+                    ).await? {
+                        listener.cancel();
+                        return Ok(TaskResult::ObservedWatch(Box::new(
+                            ManagedTaskWatchOutcome::ObserverStopped(observation.latest),
+                        )));
+                    }
                     false
                 }
                 ModernHttpSubscriptionListenEvent::TaskNotification(notification)
@@ -182,11 +308,25 @@ impl WatchRequest {
                 )
                 .await??;
             observation.accept(cx, current)?;
-            if !matches!(&observation.latest.task, FinalTask::Working(_)) {
+            if self.publish(
+                cx, cancellation, boundary, &observation,
+                ManagedTaskWatchEvent::Snapshot(&observation.latest.task),
+            ).await? {
                 listener.cancel();
-                return Ok(TaskResult::Get(Box::new(observation.latest)));
+                return Ok(TaskResult::ObservedWatch(Box::new(
+                    ManagedTaskWatchOutcome::ObserverStopped(observation.latest),
+                )));
+            }
+            if self.finishes_on(&observation.latest.task) {
+                listener.cancel();
+                return Ok(self.completed(observation.latest));
             }
             if ended {
+                if self.observer.is_some() {
+                    return Ok(TaskResult::ObservedWatch(Box::new(
+                        ManagedTaskWatchOutcome::StreamEnded(observation.latest),
+                    )));
+                }
                 // Stream completion is not task completion. The final snapshot
                 // closes that last race without reconnecting or inventing success.
                 return Err(refusal(
@@ -198,6 +338,91 @@ impl WatchRequest {
 }
 
 impl ManagedHttpClient {
+    /// Observes authoritative snapshots of one Task through one live subscription.
+    ///
+    /// The observer receives the initial `Snapshot`, then `Acknowledged`, then
+    /// a fresh `Snapshot` fetched after acknowledgement. Each later admitted
+    /// notification triggers another authoritative read; its untrusted state is
+    /// never presented as a snapshot. Repeated snapshots are delivered so the
+    /// consumer can choose its own output deduplication. Input-required state
+    /// continues observation without invoking input handlers or sending updates.
+    /// A terminal Task is delivered once and ends the invocation.
+    ///
+    /// Return `ControlFlow::Break(())` to stop locally. Stopping at the initial
+    /// snapshot opens no subscription; stopping at acknowledgement sends no
+    /// reconciliation request. The result distinguishes this stop, an actual
+    /// terminal Task, and a clean subscription completion whose final snapshot
+    /// remains nonterminal. Only the last case is `StreamEnded`; failed reads,
+    /// malformed events, premature EOF and peer cancellation remain errors.
+    /// Reconnecting requires a separate explicit invocation. No failed request,
+    /// tool creation, input update, or remote cancellation is ever retried here.
+    ///
+    /// One original credential and operation deadline cover the complete call.
+    /// Every published snapshot retains the original Task ID and creation
+    /// instant, and current retention bounds reads, quiet ingress and callbacks.
+    /// Authoritative TTL changes are accepted only while the old snapshot lives.
+    /// Session, credential, request cancellation and retention are checked before
+    /// and after each callback. A callback panic becomes a sanitized error.
+    /// Callbacks must not block; their already-performed effects cannot be undone
+    /// when a later event, callback or enclosing operation fails. No live response
+    /// owner or credential escapes to application code.
+    ///
+    /// Requires `with_tasks`, 1..=16,384 admitted notifications INCLUDING the
+    /// acknowledgement, and 1..=128 MiB of aggregate encoded snapshot and event
+    /// payloads. Snapshot callbacks and the clean terminal spend bytes but no
+    /// notification slots; every native response also retains its 8 MiB ceiling.
+    /// These are independent per-invocation ceilings, not a promised count of
+    /// changed snapshots. Invalid limits refuse before credential acquisition.
+    pub async fn observe_task_final(
+        &mut self,
+        cx: &Cx,
+        task_id: FinalTaskId,
+        max_notifications: usize,
+        max_payload_bytes: usize,
+        observer: &mut (
+            dyn for<'event> FnMut(ManagedTaskWatchEvent<'event>) -> ControlFlow<()> + Send
+        ),
+    ) -> Result<ManagedTaskWatchOutcome, ManagedHttpClientError> {
+        self.observe_task_final_with_cancellation(
+            cx,
+            &McpRequestCancellation::new(),
+            task_id,
+            max_notifications,
+            max_payload_bytes,
+            observer,
+        )
+        .await
+    }
+
+    /// Observes with request-local cancellation, leaving sibling login users live.
+    /// See [`Self::observe_task_final`] for callback ordering and all bounds.
+    pub async fn observe_task_final_with_cancellation(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        task_id: FinalTaskId,
+        max_notifications: usize,
+        max_payload_bytes: usize,
+        observer: &mut (
+            dyn for<'event> FnMut(ManagedTaskWatchEvent<'event>) -> ControlFlow<()> + Send
+        ),
+    ) -> Result<ManagedTaskWatchOutcome, ManagedHttpClientError> {
+        self.admit_tasks(cx, cancellation)?;
+        let request = WatchRequest::with_observer(
+            task_id,
+            max_notifications,
+            max_payload_bytes,
+            Some(observer),
+        )?;
+        match self
+            .perform_task(cx, cancellation, TaskCall::Watch(request))
+            .await?
+        {
+            TaskResult::ObservedWatch(result) => Ok(*result),
+            _ => Err(ManagedHttpClientError::InvalidPolicy),
+        }
+    }
+
     /// Watches one task until it needs input, completes, fails or is cancelled.
     ///
     /// Fetches a snapshot first. If it is Working, opens one Tasks subscription
@@ -292,6 +517,26 @@ mod tests {
                 Err(ManagedHttpClientError::InvalidPolicy)
             ));
         }
+    }
+
+    #[test]
+    fn incremental_observation_has_an_explicit_larger_notification_ceiling() {
+        let mut observer = |_: ManagedTaskWatchEvent<'_>| ControlFlow::Continue(());
+        assert!(WatchRequest::with_observer(
+            id(), MAX_OBSERVED_NOTIFICATIONS, MAX_PAYLOAD_BYTES, Some(&mut observer),
+        ).is_ok());
+        for (count, bytes) in [
+            (0, 1),
+            (1, 0),
+            (MAX_OBSERVED_NOTIFICATIONS + 1, 1),
+            (1, MAX_PAYLOAD_BYTES + 1),
+        ] {
+            assert!(matches!(
+                WatchRequest::with_observer(id(), count, bytes, Some(&mut observer)),
+                Err(ManagedHttpClientError::InvalidPolicy),
+            ));
+        }
+        assert!(WatchRequest::new(id(), MAX_OBSERVED_NOTIFICATIONS, MAX_PAYLOAD_BYTES).is_err());
     }
 
     #[test]

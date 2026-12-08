@@ -356,6 +356,74 @@ fn managed_task_listen_host_stop_is_not_a_peer_terminal_or_remote_task_cancel() 
 }
 
 #[test]
+fn managed_task_listen_contains_observer_panics_without_replay_or_login_closure() {
+    for panics in [false, true] {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let mut client = peer.client(session.clone()).with_tasks();
+            let mut observations = 0;
+            let mut observer = |event: &Event| {
+                assert!(matches!(event, Event::Acknowledged { .. }));
+                observations += 1;
+                assert!(!panics, "private-observer-panic-payload");
+                ControlFlow::Break(())
+            };
+            let (result, ()) = pair(
+                client.listen_task_events(&cx, vec![id()], 8, PAYLOAD_BYTES, &mut observer),
+                async {
+                    peer.discovery("access-one", true).await;
+                    let (mut stream, request) =
+                        peer.request("subscriptions/listen", "access-one").await;
+                    finite_stream(
+                        &mut stream,
+                        &[
+                            acknowledgement(&request["id"], json!(["task-1"])),
+                            status_event(&request["id"], "working"),
+                            terminal(&request["id"]),
+                        ],
+                    )
+                    .await;
+                    assert_released(&mut stream).await;
+                },
+            )
+            .await;
+            if panics {
+                let error = result.unwrap_err();
+                assert!(matches!(
+                    &error,
+                    ManagedHttpClientError::Request {
+                        code: Some(McpErrorCode::InternalError)
+                    }
+                ));
+                assert!(!error.to_string().contains("private-observer-panic-payload"));
+            } else {
+                assert!(result.unwrap().is_none());
+            }
+            assert_eq!(observations, 1, "a stopped observer sees no buffered event");
+            assert_eq!(client.cached_credential_generation(), (!panics).then_some(1));
+            assert!(session.check(&cx, &McpRequestCancellation::new()).is_ok());
+            assert!(!cx.is_cancel_requested());
+            peer.no_more(&cx).await;
+
+            // Failure retires the connection, not the login. A later explicit
+            // operation discovers again and neither renews nor replays the listen.
+            let (next, ()) = pair(client.get_task_final(&cx, id()), async {
+                if panics {
+                    peer.discovery("access-one", true).await;
+                }
+                peer.rpc("tasks/get", "access-one", task("working", "complete"), false)
+                    .await;
+            })
+            .await;
+            assert!(next.is_ok());
+            peer.no_more(&cx).await;
+        });
+    }
+}
+
+#[test]
 fn managed_task_listen_callback_cancellation_or_logout_stops_coalesced_later_events() {
     for logout in [false, true] {
         run(async {
