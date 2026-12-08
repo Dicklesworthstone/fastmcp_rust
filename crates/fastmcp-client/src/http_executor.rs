@@ -18249,6 +18249,113 @@ mod tests {
         );
     }
 
+    #[test]
+    fn modern_http_preserves_client_capability_extensions_and_enforces_conflicts_and_empty_removal()
+    {
+        let client_capabilities = ClientCapabilities {
+            extensions: Some(BTreeMap::from([
+                (
+                    "io.modelcontextprotocol/enterprise-managed-authorization".to_owned(),
+                    serde_json::json!({}),
+                ),
+                (
+                    "com.example/custom".to_owned(),
+                    serde_json::json!({"mode": "strict"}),
+                ),
+            ])),
+            ..ClientCapabilities::default()
+        };
+
+        // POSITIVE: merging per-call Tasks extensions preserves every caller-configured
+        // `ClientCapabilities::extensions` entry on the encoded HTTP wire request.
+        let mut extensions = Some(BTreeMap::from([(
+            "io.modelcontextprotocol/tasks".to_owned(),
+            serde_json::json!({}),
+        )]));
+        super::preserve_configured_client_extensions(&mut extensions, &client_capabilities)
+            .expect("disjoint configured extensions must merge cleanly");
+        let merged = extensions.as_ref().expect("merged extensions present");
+        assert_eq!(merged.len(), 3);
+        assert_eq!(
+            merged.get("io.modelcontextprotocol/enterprise-managed-authorization"),
+            Some(&serde_json::json!({}))
+        );
+        assert_eq!(
+            merged.get("com.example/custom"),
+            Some(&serde_json::json!({"mode": "strict"}))
+        );
+        assert_eq!(
+            merged.get("io.modelcontextprotocol/tasks"),
+            Some(&serde_json::json!({}))
+        );
+
+        let req = super::build_modern_request_with_extensions(
+            "/mcp",
+            &ClientInfo::new("client", "1.0.0").to_implementation(),
+            &client_capabilities,
+            TOOLS_CALL,
+            serde_json::json!({"name": "echo", "arguments": {}}),
+            Some(RequestId::Number(1)),
+            extensions.as_ref(),
+            None,
+        )
+        .expect("encode request with merged extensions");
+        let wire: serde_json::Value =
+            serde_json::from_slice(&req.body).expect("decode encoded JSON-RPC request");
+        assert_eq!(
+            wire["params"]["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"]
+                ["io.modelcontextprotocol/enterprise-managed-authorization"],
+            serde_json::json!({})
+        );
+        assert_eq!(
+            wire["params"]["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"]
+                ["io.modelcontextprotocol/tasks"],
+            serde_json::json!({})
+        );
+        assert_eq!(
+            wire["params"]["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"]
+                ["com.example/custom"],
+            serde_json::json!({"mode": "strict"})
+        );
+
+        // PLANTED NEGATIVE 1 (RH-5): conflicting value for the same extension ID fails closed.
+        let mut conflicting = Some(BTreeMap::from([(
+            "com.example/custom".to_owned(),
+            serde_json::json!({"mode": "relaxed"}),
+        )]));
+        let conflict_err =
+            super::preserve_configured_client_extensions(&mut conflicting, &client_capabilities)
+                .expect_err("conflicting extension settings must fail closed");
+        assert!(matches!(
+            conflict_err,
+            ModernHttpClientError::Executor(ModernHttpExecutorError::InvalidRequestMetadata)
+        ));
+
+        // PLANTED NEGATIVE 2 (RH-5): an explicitly emptied extension map (e.g. after
+        // `omit_tasks` removes `io.modelcontextprotocol/tasks`) removes `"extensions"`
+        // from `_meta.clientCapabilities` instead of leaking stale capability entries.
+        let empty = BTreeMap::new();
+        let stripped = super::build_modern_request_with_extensions(
+            "/mcp",
+            &ClientInfo::new("client", "1.0.0").to_implementation(),
+            &client_capabilities,
+            "tools/list",
+            serde_json::json!({}),
+            Some(RequestId::Number(2)),
+            Some(&empty),
+            None,
+        )
+        .expect("encode request with emptied extension map");
+        let stripped_wire: serde_json::Value =
+            serde_json::from_slice(&stripped.body).expect("decode stripped request");
+        assert!(
+            stripped_wire["params"]["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]
+                .get("extensions")
+                .is_none(),
+            "empty client_extensions override must remove stale extensions key"
+        );
+    }
+
     #[cfg(feature = "apps")]
     fn generic_mcp_apps_runtime(mime_type: &str) -> Arc<ClientExtensionRuntime> {
         let mut registry = ExtensionDescriptorRegistry::new();
