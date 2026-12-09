@@ -250,6 +250,7 @@ impl Fixture {
             client,
         )
         .unwrap();
+        awaiting("open.wait");
         task.wait(cx).await.unwrap().unwrap().0
     }
     async fn seed(
@@ -262,6 +263,7 @@ impl Fixture {
         // Stale access lifetime is intentionally irrelevant to persistent
         // recovery: only a fresh issuer exchange may return usable access.
         credentials.expires_at = Instant::now();
+        awaiting("seed.store_refresh.wait");
         let (store, (credentials, result)) = store
             .store_refresh(cx, self.auth, None, credentials)
             .unwrap()
@@ -271,7 +273,9 @@ impl Fixture {
             .into_parts();
         assert_eq!(result.unwrap().generation(), 1);
         assert!(!credentials.has_refresh_token());
+        awaiting("seed.close.wait");
         store.close(cx).unwrap().wait(cx).await.unwrap();
+        awaiting("seed.reopen");
         self.open(cx, client).await
     }
     fn bytes(&self) -> Vec<u8> {
@@ -301,7 +305,26 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir(&self.directory);
     }
 }
+thread_local! {
+    /// The awaited step a scenario last entered. Set before an await, never
+    /// after it, because an assertion placed after an awaited call cannot
+    /// observe a call that never returns.
+    static AWAITING: std::cell::Cell<&'static str> = const { std::cell::Cell::new("start") };
+}
+
+/// Records the awaited step about to be entered.
+fn awaiting(step: &'static str) {
+    AWAITING.with(|step_cell| step_cell.set(step));
+}
+
+/// Every wait in this module's path is a `CredentialSlotTask::wait` or a
+/// network exchange, and `CredentialSlotTask::wait` is unbounded unless the
+/// caller's `Cx` carries a budget deadline, which this harness does not set:
+/// its cap is an outer `timeout_at`, not a budget. So a stalled step waits here
+/// until this cap fires, and the cap alone cannot say which step stalled.
+/// Naming it turns a bare `Elapsed` into a located one.
 fn run<F: Future<Output = ()>>(scenario: impl FnOnce(Cx) -> F) {
+    awaiting("start");
     asupersync::runtime::RuntimeBuilder::current_thread()
         .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
         .blocking_threads(1, 4)
@@ -309,12 +332,16 @@ fn run<F: Future<Output = ()>>(scenario: impl FnOnce(Cx) -> F) {
         .unwrap()
         .block_on(async {
             let cx = Cx::current().unwrap();
-            asupersync::time::timeout_at(
+            let capped = asupersync::time::timeout_at(
                 cx.now().saturating_add_nanos(45_000_000_000),
                 Box::pin(scenario(cx)),
             )
-            .await
-            .unwrap();
+            .await;
+            assert!(
+                capped.is_ok(),
+                "scenario exceeded the 45s harness cap while awaiting {}: {capped:?}",
+                AWAITING.with(std::cell::Cell::get),
+            );
         });
 }
 async fn peer() -> (asupersync::net::TcpListener, OAuthClient) {
@@ -467,9 +494,25 @@ fn renewal_lost_or_invalid_token_reply_never_retries_or_restores_consumed_grant(
             let fixture = Fixture::new();
             let store = fixture.seed(&cx, &client).await;
             let mut renewal = fixture.begin(&cx, &client, store);
-            let ((), result) = native::pair(token_reply(&listener, body), renewal.run(&cx)).await;
+            // pair resolves only when BOTH halves are Ready, so each half
+            // reports its own completion. A stall then names which half is
+            // outstanding: the peer's accept, the renewal, or both.
+            awaiting("pair.both_outstanding");
+            let ((), result) = native::pair(
+                async {
+                    token_reply(&listener, body).await;
+                    awaiting("pair.renewal_outstanding");
+                },
+                async {
+                    let renewed = renewal.run(&cx).await;
+                    awaiting("pair.peer_accept_outstanding");
+                    renewed
+                },
+            )
+            .await;
             assert!(matches!(result, Err(OAuthRefreshRenewalError::Context(_))));
             assert_eq!(renewal.stage(), OAuthRefreshRenewalStage::Stopped);
+            awaiting("rerun");
             assert!(matches!(
                 renewal.run(&cx).await,
                 Err(OAuthRefreshRenewalError::Stopped)
@@ -483,6 +526,7 @@ fn renewal_lost_or_invalid_token_reply_never_retries_or_restores_consumed_grant(
                 panic!("exchange cannot retain its old token");
             };
             assert_eq!(store.revision().unwrap().generation(), 2);
+            awaiting("take_refresh.wait");
             let (store, grant) = store
                 .take_refresh(&cx, fixture.auth)
                 .unwrap()
