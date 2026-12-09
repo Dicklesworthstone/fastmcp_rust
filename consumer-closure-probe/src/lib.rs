@@ -1461,6 +1461,59 @@ pub fn probe_proxy_tasks_facade_closure(
     fastmcp_rust::modern::ServerBuilder::new("probe-proxy-tasks", "1.0.0").final_tasks(runtime)
 }
 
+/// POSITIVE (`proxy`) — proves `ProxyHttpUpstreamConfig` (885b9d86) and its
+/// complete configuration/connect signature are name-closed through the facade
+/// alone without naming internal component crates.
+#[cfg(feature = "proxy")]
+pub async fn probe_proxy_http_upstream_config_facade_closure(
+    cx: &fastmcp_rust::Cx,
+    registry: &mut fastmcp_rust::ProxyUpstreamBindingRegistry,
+    plan: fastmcp_rust::ClientProtocolPlan,
+    info: fastmcp_rust::ClientInfo,
+    caps: fastmcp_rust::ClientCapabilities,
+    credential: fastmcp_rust::BoundBearerCredential,
+    resource: fastmcp_rust::CanonicalHttpUrl,
+    cert: fastmcp_rust::asupersync::tls::Certificate,
+    request_policy: fastmcp_rust::RequestTimeoutPolicy,
+    subscription_policy: fastmcp_rust::SubscriptionTimeoutPolicy,
+) -> Result<fastmcp_rust::ProxyClient, fastmcp_rust::McpError> {
+    let config: fastmcp_rust::ProxyHttpUpstreamConfig =
+        fastmcp_rust::ProxyHttpUpstreamConfig::new(plan, info, caps)
+            .bearer_credential(credential)
+            .resource_root_certificate(resource, cert)
+            .map_err(|_: fastmcp_rust::ModernHttpExecutorError| {
+                fastmcp_rust::McpError::invalid_params("probe trust error")
+            })?
+            .request_timeout_policy(request_policy)
+            .subscription_timeout_policy(subscription_policy);
+    let _: &fastmcp_rust::modern::ProxyHttpUpstreamConfig = &config;
+    let _: &fastmcp_rust::server::ProxyHttpUpstreamConfig = &config;
+    let _: &fastmcp_rust::prelude::ProxyHttpUpstreamConfig = &config;
+    registry
+        .connect_http_with_config(cx, "probe-route", "native-https", 1, &config)
+        .await
+}
+
+/// POSITIVE (`readme-default` / `tasks`) — proves the newly added managed OAuth
+/// Task observation and core subscription recovery types are name-closed
+/// through the facade alone.
+#[cfg(feature = "readme-default")]
+pub fn probe_managed_oauth_task_watch_facade_closure() {
+    use fastmcp_rust::http_auth::managed::client::{
+        ManagedHttpClient, ManagedTaskWatchEvent, ManagedTaskWatchOutcome,
+    };
+    let _: Option<ManagedHttpClient> = None;
+    let _: Option<ManagedTaskWatchOutcome> = None;
+    let _: Option<fn(ManagedTaskWatchEvent<'_>)> = None;
+}
+
+/// POSITIVE (`apps`) — proves `ManagedMcpAppsOptions` (a6b0c4b8) is name-closed
+/// through the facade alone.
+#[cfg(feature = "apps")]
+pub fn probe_managed_oauth_apps_options_facade_closure() {
+    let _: Option<fastmcp_rust::http_auth::managed::client::ManagedMcpAppsOptions> = None;
+}
+
 /// POSITIVE (`native-tls-roots`, `bd-k6uob`) — proves `native-tls-roots`
 /// compiles cleanly with the facade HTTP/managed OAuth client builders.
 #[cfg(feature = "native-tls-roots")]
