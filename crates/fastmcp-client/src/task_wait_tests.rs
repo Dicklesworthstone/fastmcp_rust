@@ -289,9 +289,9 @@ mod memory {
                     receive(&peer_cx, &mut peer, "tasks/get", Some(7)).await;
                     let mut complete = task("completed", None);
                     complete["result"]["exact"] = Value::Number(
-                        <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
-                            "7.30e-2".to_owned(),
-                        ),
+                        "7.30e-2"
+                            .parse::<serde_json::Number>()
+                            .expect("valid JSON number"),
                     );
                     complete["result"]["resultTypeLookalike"] = json!("input_required");
                     reply_task(&peer_cx, &mut peer, 7, complete).await;

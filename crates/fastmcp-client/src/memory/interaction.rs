@@ -597,9 +597,9 @@ mod tests {
             };
             result["com.example/receipt"] = json!({"value":"résumé 東京"});
             result["com.example/receipt"]["exact"] = Value::Number(
-                <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
-                    "7.30e-2".to_owned(),
-                ),
+                "7.30e-2"
+                    .parse::<serde_json::Number>()
+                    .expect("valid JSON number"),
             );
             result
         }

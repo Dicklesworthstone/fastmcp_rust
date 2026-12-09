@@ -1448,9 +1448,9 @@ mod tests {
             "com.example/receipt": {},
         });
         input["com.example/receipt"]["exact"] = serde_json::Value::Number(
-            <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
-                "7.30e-2".to_owned(),
-            ),
+            "7.30e-2"
+                .parse::<serde_json::Number>()
+                .expect("valid JSON number"),
         );
         for id in [2, 3] {
             peer.send(

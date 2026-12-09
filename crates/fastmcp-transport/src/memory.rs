@@ -907,9 +907,9 @@ mod tests {
         let (mut client, mut server) = create_memory_transport_pair();
         let cx = Cx::for_testing();
         let exact = serde_json::Value::Number(
-            <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
-                "7.30e-2".to_owned(),
-            ),
+            "7.30e-2"
+                .parse::<serde_json::Number>()
+                .expect("valid JSON number"),
         );
         let response = JsonRpcResponse::success(
             RequestId::Number(7),

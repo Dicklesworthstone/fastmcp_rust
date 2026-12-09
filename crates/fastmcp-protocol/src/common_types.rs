@@ -456,30 +456,41 @@ impl OpaqueCursor {
 /// Rust's fixed-width integer types. The workspace enables serde_json's
 /// arbitrary-precision feature, so retaining the original [`serde_json::Number`]
 /// preserves both large positive and negative integer spellings on re-encode.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct JsonInteger(serde_json::Number);
+#[derive(Clone, Debug)]
+pub struct JsonInteger(Box<RawValue>);
+
+impl PartialEq for JsonInteger {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.get() == other.0.get()
+    }
+}
+
+impl Eq for JsonInteger {}
 
 impl JsonInteger {
     /// Admits one JSON number only when it is a mathematical integer.
     pub fn try_from_number(value: serde_json::Number) -> Result<Self, CommonTypeError> {
-        validate_json_integer(value.as_str())?;
-        Ok(Self(value))
+        value.as_str().parse()
     }
 
     /// Returns the exact retained JSON integer spelling.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        self.0.as_str()
+        self.0.get()
     }
 
     /// Returns the retained number for direct `Value::Number` construction.
     ///
     /// Embedding a `JsonInteger` through `json!`/`to_value` re-parses the
     /// number and canonicalizes its spelling; building the `Value` from this
-    /// accessor keeps the retained lexeme.
+    /// accessor keeps the retained arbitrary-precision digits within
+    /// `serde_json::Number`'s public parser contract.
     #[must_use]
     pub fn to_number(&self) -> serde_json::Number {
-        self.0.clone()
+        self.0
+            .get()
+            .parse()
+            .expect("validated JSON integer must parse as serde_json::Number")
     }
 
     /// Returns the mathematical value when it fits the legacy signed 32-bit
@@ -502,14 +513,12 @@ impl std::str::FromStr for JsonInteger {
         validate_json_integer(value)?;
 
         // `validate_json_integer` verifies JSON-number grammar, bounds, and mathematical
-        // integrality before retaining the caller's exact token. serde_json's
-        // parser inserts `+` into a positive exponent, so parsing first would
-        // lose a valid lexeme such as `-326e2`.
-        Ok(Self(
-            <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
-                value.to_owned(),
-            ),
-        ))
+        // integrality before retaining the caller's exact token via `RawValue`,
+        // avoiding `serde_json::Number`'s positive-exponent `+` normalization
+        // for valid lexemes such as `-326e2`.
+        RawValue::from_string(value.to_owned())
+            .map(Self)
+            .map_err(|_| CommonTypeError::Invalid("JSON integer"))
     }
 }
 
@@ -529,7 +538,10 @@ impl fmt::Display for JsonInteger {
 
 impl From<i32> for JsonInteger {
     fn from(value: i32) -> Self {
-        Self(serde_json::Number::from(value))
+        Self(
+            RawValue::from_string(value.to_string())
+                .expect("formatted i32 must be valid JSON"),
+        )
     }
 }
 
@@ -541,13 +553,19 @@ impl From<fastmcp_core::McpErrorCode> for JsonInteger {
 
 impl From<i64> for JsonInteger {
     fn from(value: i64) -> Self {
-        Self(serde_json::Number::from(value))
+        Self(
+            RawValue::from_string(value.to_string())
+                .expect("formatted i64 must be valid JSON"),
+        )
     }
 }
 
 impl From<u64> for JsonInteger {
     fn from(value: u64) -> Self {
-        Self(serde_json::Number::from(value))
+        Self(
+            RawValue::from_string(value.to_string())
+                .expect("formatted u64 must be valid JSON"),
+        )
     }
 }
 

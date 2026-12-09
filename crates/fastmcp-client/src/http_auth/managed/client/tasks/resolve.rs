@@ -1285,14 +1285,14 @@ mod native_tests {
                 receive(&cx, &mut peer, "tools/list", Some(3)).await;
                 let mut terminal = completed();
                 terminal["result"]["lexeme"] = Value::Number(
-                    <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
-                        "1.20e+4".to_owned(),
-                    ),
+                    "1.20e+4"
+                        .parse::<serde_json::Number>()
+                        .expect("valid JSON number"),
                 );
                 terminal["result"]["zero"] = Value::Number(
-                    <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
-                        "-0".to_owned(),
-                    ),
+                    "-0"
+                        .parse::<serde_json::Number>()
+                        .expect("valid JSON number"),
                 );
                 let exact_result = serde_json::to_string(&terminal["result"]).unwrap();
                 let mut server = cx
@@ -2323,9 +2323,9 @@ mod native_tests {
                         terminal.as_object_mut().unwrap().remove("resultType");
                         terminal["lastUpdatedAt"] = json!("2026-07-28T12:00:04Z");
                         terminal["result"]["exact"] = Value::Number(
-                            <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
-                                "1.20e+4".to_owned(),
-                            ),
+                            "1.20e+4"
+                                .parse::<serde_json::Number>()
+                                .expect("valid JSON number"),
                         );
                         watch_event(&mut events, "notifications/tasks", terminal);
                         7

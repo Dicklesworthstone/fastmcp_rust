@@ -22951,9 +22951,9 @@ IFS= read -r end
 
             let lexeme = || {
                 Value::Number(
-                    <Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
-                        "1e2".to_owned(),
-                    ),
+                    "1.20e+4"
+                        .parse::<Number>()
+                        .expect("valid JSON number"),
                 )
             };
             let fixture = modern_inspect_fixture();
@@ -22969,7 +22969,7 @@ IFS= read -r end
                 .insert("iconLexeme".to_owned(), lexeme());
             let mut resource: fastmcp_protocol::FinalResource =
                 serde_json::from_value(fixture["resources"][0].clone()).unwrap();
-            resource.size = Some("1e2".parse::<JsonInteger>().unwrap());
+            resource.size = Some("1.20e+4".parse::<JsonInteger>().unwrap());
             resource
                 .annotations
                 .as_mut()
@@ -23014,7 +23014,7 @@ IFS= read -r end
                 "size",
             ] {
                 assert!(
-                    output.contains(&format!("\"{key}\": 1e2")),
+                    output.contains(&format!("\"{key}\": 1.20e+4")),
                     "retained {key} lexeme was reparsed: {output}"
                 );
             }

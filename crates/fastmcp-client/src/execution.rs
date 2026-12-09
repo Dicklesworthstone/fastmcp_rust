@@ -5122,18 +5122,21 @@ where
         retained_params.insert(
             "progress".to_owned(),
             Value::Number(
-                <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
-                    progress.progress.as_str().to_owned(),
-                ),
+                progress
+                    .progress
+                    .as_str()
+                    .parse::<serde_json::Number>()
+                    .expect("validated progress number must parse as serde_json::Number"),
             ),
         );
         if let Some(total) = &progress.total {
             retained_params.insert(
                 "total".to_owned(),
                 Value::Number(
-                    <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
-                        total.as_str().to_owned(),
-                    ),
+                    total
+                        .as_str()
+                        .parse::<serde_json::Number>()
+                        .expect("validated progress total must parse as serde_json::Number"),
                 ),
             );
         }
@@ -8635,11 +8638,17 @@ mod tests {
                     "strictly increasing {value} must be delivered"
                 );
                 let params = stream[0].params.as_ref().expect("progress has parameters");
-                assert_eq!(params["progress"].as_number().unwrap().as_str(), value);
-                assert_eq!(params["total"].as_number().unwrap().as_str(), "-7.30E-12");
+                let expected_progress: serde_json::Number = value
+                    .parse()
+                    .expect("bounded progress lexeme parses as serde_json::Number");
+                assert_eq!(
+                    params["progress"].as_number().unwrap().as_str(),
+                    expected_progress.as_str()
+                );
+                assert_eq!(params["total"].as_number().unwrap().as_str(), "-7.30e-12");
                 assert_eq!(
                     params["progressToken"].as_number().unwrap().as_str(),
-                    "4.2e1"
+                    "4.2e+1"
                 );
                 assert_eq!(executor.pending_records()[0].absolute_deadline, absolute);
             }
@@ -8728,17 +8737,17 @@ mod tests {
             (
                 "total",
                 Value::Number(
-                    <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
-                        "1e10000".to_owned(),
-                    ),
+                    "1e10000"
+                        .parse::<serde_json::Number>()
+                        .expect("valid JSON number"),
                 ),
             ),
             (
                 "progress",
                 Value::Number(
-                    <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
-                        "1e10000".to_owned(),
-                    ),
+                    "1e10000"
+                        .parse::<serde_json::Number>()
+                        .expect("valid JSON number"),
                 ),
             ),
         ] {
@@ -8866,9 +8875,9 @@ mod tests {
         fn with_marker(id: i64, marker: &str) -> JsonRpcRequest {
             let mut request = request(id);
             request.params.as_mut().unwrap()["_meta"]["progressToken"] = Value::Number(
-                <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
-                    marker.to_owned(),
-                ),
+                marker
+                    .parse::<serde_json::Number>()
+                    .expect("valid JSON number"),
             );
             request
         }
