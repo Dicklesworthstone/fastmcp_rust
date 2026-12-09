@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
 SCRIPT = Path(sys.argv[1]).resolve()
@@ -27,6 +28,8 @@ ALIASES = ("fastmcp", "fastmcp_rust")
 LIB_KINDS = {"lib", "rlib", "proc-macro", "dylib", "cdylib", "staticlib"}
 FND01_POLICY_TARGET = "fastmcp-rust::--test::fnd_01_a_evidence_binding"
 SDK_BATCH_EXAMPLE = "fnd_01_sdk_batch"
+CHECKOUT_CARGO_MODE = "--_capture-checkout-cargo"
+CARGO_LOCK_WAIT_EXIT = 75
 COMPILE_PROFILES = {
     "default": [],
     "modern-only": ["--no-default-features"],
@@ -214,6 +217,12 @@ class Gates:
                 item.get("exit_code") != 0 or item.get("passed") is not True for item in observed
             ):
                 reasons.append("DSR retained a failed check")
+            if any(
+                item.get("exit_code") == CARGO_LOCK_WAIT_EXIT
+                and CHECKOUT_CARGO_MODE in shlex.split(item["command"])
+                for item in observed
+            ):
+                reasons.append("checkout Cargo hit a startup file lock (see the retained command log)")
         except (ValueError, KeyError, TypeError) as error:
             reasons.append(f"invalid DSR result: {error}")
         if process.returncode:
@@ -234,6 +243,46 @@ def redirected(argv, output, stderr=None):
     if stderr is None:
         return command + " > " + shlex.quote(str(output)) + " 2>&1"
     return command + " > " + shlex.quote(str(output)) + " 2> " + shlex.quote(str(stderr))
+
+
+def checkout_cargo_command(argv, stdout, stderr):
+    return "CARGO_TERM_COLOR=never " + redirected([SCRIPT, CHECKOUT_CARGO_MODE, *argv], stdout, stderr)
+
+
+def capture_checkout_cargo(argv):
+    """Pass Cargo output through, failing fast if checkout startup blocks on a lock."""
+    try:
+        process = subprocess.Popen(argv, stderr=subprocess.PIPE)
+    except OSError as error:
+        print(f"Cannot start checkout Cargo: {error}", file=sys.stderr, flush=True)
+        return 127
+    startup = True
+    with process.stderr as cargo_log:
+        for line in cargo_log:
+            sys.stderr.buffer.write(line)
+            sys.stderr.buffer.flush()
+            if not startup:
+                continue
+            message = line.strip()
+            if message.startswith((b"Checking ", b"Compiling ", b"Finished ", b"Running ")):
+                startup = False
+            elif message.startswith(b"Blocking waiting for file lock on "):
+                # Cargo has not started compiling or running tests. Stop the
+                # child we started and leave the process holding the lock alone.
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        print("Checkout Cargo did not settle after termination.", file=sys.stderr, flush=True)
+                        return CARGO_LOCK_WAIT_EXIT
+                print("Checkout Cargo stopped at a startup lock wait.", file=sys.stderr, flush=True)
+                return CARGO_LOCK_WAIT_EXIT
+    status = process.wait()
+    return status if status >= 0 else 128 - status
 
 
 def self_test(gates):
@@ -320,6 +369,49 @@ def self_test(gates):
     source_admission_self_test(gates.output)
     sdk_batch_handoff_self_test(gates.output)
     compile_profiles_self_test(gates)
+    compiler_evidence_self_test(gates)
+    checkout_cargo_lock_self_test(gates)
+
+
+def checkout_cargo_lock_self_test(gates):
+    message = "Blocking waiting for file lock on build directory"
+    stdout = gates.output / "checkout-cargo-positive.out"
+    stderr = gates.output / "checkout-cargo-positive.log"
+    code = (
+        "import sys; print(sys.argv[1]); "
+        "print('    Running unit tests', file=sys.stderr); print(sys.argv[1], file=sys.stderr)"
+    )
+    command = checkout_cargo_command([sys.executable, "-c", code, message], stdout, stderr)
+    gates.run("checkout-cargo-positive", [("checkout-cargo-positive", command)])
+    if stdout.read_text().strip() != message or stderr.read_text().splitlines() != [
+        "    Running unit tests", message
+    ]:
+        raise Rejected("checkout Cargo wrapper changed ordinary output")
+    print("PASS checkout_cargo_preserves_streams_positive")
+
+    stdout = gates.output / "checkout-cargo-lock.out"
+    stderr = gates.output / "checkout-cargo-lock.log"
+    code = (
+        "import sys, time; print('    ' + sys.argv[1], file=sys.stderr, flush=True); "
+        "time.sleep(12); print('unexpected continuation')"
+    )
+    label = "checkout-cargo-lock"
+    command = checkout_cargo_command([sys.executable, "-c", code, message], stdout, stderr)
+    start = time.monotonic()
+    try:
+        gates.run(label, [(label, command)])
+    except Rejected as error:
+        directory = Path(gates.runs[-1]["directory"])
+        checks = json.loads((directory / "dsr.json").read_text())["details"]["checks"]
+        log = stderr.read_text()
+        if ([check["exit_code"] for check in checks] != [CARGO_LOCK_WAIT_EXIT]
+                or "checkout Cargo hit a startup file lock" not in str(error)
+                or message not in log or "Checkout Cargo stopped at a startup lock wait." not in log
+                or stdout.read_bytes() or time.monotonic() - start >= 8):
+            raise Rejected("checkout Cargo lock control did not stop promptly with the retained diagnostic")
+    else:
+        raise Rejected("DSR accepted a checkout Cargo startup lock wait")
+    print("PASS checkout_cargo_startup_lock_negative")
 
 
 def compile_profiles_self_test(gates):
@@ -355,6 +447,69 @@ def compile_profiles_self_test(gates):
     else:
         raise Rejected("compile matrix accepted a failed profile")
     print("PASS compile_profiles_failed_arm_negative")
+
+
+def compiler_evidence_self_test(gates):
+    cli_id = "fastmcp-cli::--bin::fastmcp"
+    suite_id = "fastmcp-cli::--test::smoke"
+    targets = [
+        {"name": "fastmcp", "flag": "--bin", "id": cli_id, "test": True, "bench": False,
+         "manifest": "crates/fastmcp-cli/Cargo.toml", "package_id_fragment": "0.14.0"},
+        {"name": "smoke", "flag": "--test", "id": suite_id, "test": True, "bench": False,
+         "manifest": "crates/fastmcp-cli/Cargo.toml", "package_id_fragment": "0.14.0"},
+    ]
+    manifest = "/data/projects/probe/crates/fastmcp-cli/Cargo.toml"
+    package = "path+file:///data/projects/probe/crates/fastmcp-cli#0.14.0"
+
+    def artifact(name, kind, test_mode, fresh):
+        return {"reason": "compiler-artifact", "target": {"name": name, "kind": [kind]},
+                "manifest_path": manifest, "package_id": package, "profile": {"test": test_mode},
+                "features": ["probe"], "fresh": fresh}
+
+    cli = artifact("fastmcp", "bin", False, False)
+    cli_test = artifact("fastmcp", "bin", True, True)
+    integration = artifact("smoke", "test", True, False)
+    complete = {"reason": "build-finished", "success": True}
+    error = {"reason": "compiler-message", "package_id": package, "manifest_path": manifest,
+             "target": cli["target"], "message": {"level": "error"}}
+
+    def read_case(label, events, exit_code=0):
+        fixture = gates.output / f"{label}.fixture"
+        stream = gates.output / f"{label}.log"
+        fixture.write_text("Cargo is checking the probe\n" + "".join(json.dumps(row) + "\n" for row in events))
+        command = redirected(["cat", fixture], stream) + f" && exit {exit_code}"
+        try:
+            gates.run(label, [(label, command)], [cli_id, suite_id])
+        except Rejected as failure:
+            if exit_code == 0 or "DSR retained a failed check" not in str(failure):
+                raise
+        else:
+            if exit_code:
+                raise Rejected("DSR accepted the partial compiler failure")
+        with stream.open() as log:
+            observed = observe_compile(targets, log)
+        write_json(gates.output / f"{label}-targets.json", observed)
+        return observed
+
+    label = "compile_target_evidence_positive"
+    positive = read_case(label, [cli, cli_test, integration, complete])
+    if positive["reasons"] or [row["cached"] for row in positive["targets"][cli_id]["artifacts"]] != [False, True]:
+        raise Rejected("did not retain both fresh and cached target evidence")
+    print(f"PASS {label}")
+
+    label = "compile_target_evidence_wrong_member_negative"
+    wrong_member = dict(cli_test, manifest_path=manifest.replace("/fastmcp-cli/", "/unrelated/"))
+    negative = read_case(label, [cli, wrong_member, integration, complete])
+    if not negative["reasons"] or negative["targets"][cli_id]["missing_modes"] != ["test"]:
+        raise Rejected("a green exit without the CLI test-mode artifact satisfied the matrix")
+    print(f"PASS {label}")
+
+    label = "compile_target_evidence_partial_failure_negative"
+    failed = read_case(label, [cli, error, dict(complete, success=False)], exit_code=101)
+    if (not failed["reasons"] or failed["targets"][cli_id]["outcome"] != "compiler-error"
+            or failed["targets"][suite_id]["outcome"] != "not-observed"):
+        raise Rejected("partial compile did not distinguish failures from unobserved targets")
+    print(f"PASS {label}")
 
 
 def sdk_batch_handoff_self_test(output):
@@ -469,20 +624,24 @@ def parse_scope(text):
     return packages, workspace, selectors, features
 
 
-def uses_libtest(manifest, target):
-    # Cargo metadata exposes `test` but not the manifest's `harness` flag.
+def manifest_target_entry(manifest, target):
     if LIB_KINDS.intersection(target["kind"]):
-        return manifest.get("lib", {}).get("harness", True)
+        return manifest.get("lib", {})
     for kind in ("bin", "test", "example", "bench"):
         if kind in target["kind"]:
             for entry in manifest.get(kind, []):
                 if entry.get("name") == target["name"]:
-                    return entry.get("harness", True)
+                    return entry
                 if "name" not in entry and entry.get("harness") is False:
-                    # An inferred target name cannot justify assuming libtest.
-                    # Require an explicit name before this runner credits it.
-                    return False
-    return True
+                    # Require an explicit name before crediting libtest when a
+                    # custom harness could belong to the inferred target.
+                    return {"harness": False}
+    return {}
+
+
+def uses_libtest(manifest, target):
+    # Cargo metadata exposes `test` but not the manifest's `harness` flag.
+    return manifest_target_entry(manifest, target).get("harness", True)
 
 
 def target_inventory(metadata):
@@ -497,12 +656,18 @@ def target_inventory(metadata):
                 raise Rejected("external path dependency is outside the clean-revision source proof") from error
         if package["id"] not in members:
             continue
-        manifest = tomllib.loads(Path(package["manifest_path"]).read_text())
+        manifest_path = Path(package["manifest_path"]).resolve()
+        manifest = tomllib.loads(manifest_path.read_text())
         for target in package["targets"]:
             required = target.get("required-features", [])
+            flag = target_flag(target["kind"])
+            entry = manifest_target_entry(manifest, target)
             inventory.append({"package": package["name"], "name": target["name"], "kind": target["kind"],
+                              "manifest": manifest_path.relative_to(ROOT).as_posix(),
+                              "package_id_fragment": package["id"].split("#", 1)[-1],
                               "test": target["test"], "required_features": required,
-                              "harness": uses_libtest(manifest, target),
+                              "bench": entry.get("bench", flag in ("--lib", "--bin", "--bench")),
+                              "harness": entry.get("harness", True),
                               "enabled_features": sorted(enabled[package["id"]]),
                               "eligible": set(required) <= enabled[package["id"]]})
     return inventory
@@ -564,6 +729,9 @@ def select_targets(inventory, packages, workspace, selectors, compile_only=False
                         # selectors. The full inventory retains them as ineligible.
                         continue
                     raise Rejected(f"selected target {target['package']}::{target['name']} requires {target['required_features']}; enable its features")
+                if (compile_only and selector == "--all-targets" and flag in ("--test", "--bench")
+                        and not (target["test"] or target.get("bench"))):
+                    continue
                 item = dict(target, flag=flag, id=target_id(target["package"], flag, target["name"]))
                 if item not in selected:
                     selected.append(item)
@@ -615,6 +783,95 @@ def run_compile_profiles(profiles, run):
         raise Rejected("compile matrix failed:\n" + "\n".join(failures))
 
 
+def observe_compile(targets, log):
+    # Cargo artifact events distinguish an ordinary target from its test-mode
+    # compilation. A library artifact alone cannot prove its unit-test build.
+    required = {}
+    by_name = collections.defaultdict(list)
+    for target in targets:
+        modes = []
+        if target["flag"] in ("--lib", "--bin", "--example"):
+            modes.append("normal")
+        if target["test"] or target["bench"]:
+            modes.append("test")
+        required[target["id"]] = {"required_modes": modes, "artifacts": [], "compiler_error_lines": []}
+        by_name[(target["name"], target["flag"], target["package_id_fragment"])].append(target)
+    finished = []
+    malformed = []
+    for line_number, line in enumerate(log, 1):
+        # RCH keeps its envelope on stdout and interleaves worker Cargo stdout
+        # and diagnostics on stderr. Only newline-framed Cargo objects count.
+        if not line.startswith("{"):
+            continue
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        reason = message.get("reason")
+        if reason == "build-finished":
+            finished.append(message.get("success"))
+            continue
+        if reason not in ("compiler-artifact", "compiler-message"):
+            continue
+        package_id = message.get("package_id", "")
+        manifest = message.get("manifest_path", "")
+        # Match the workspace member independently of the worker's root path.
+        if not isinstance(package_id, str) or not isinstance(manifest, str):
+            malformed.append(line_number)
+            continue
+        if not package_id.startswith(("path+file://", "file://")) or not manifest.startswith("/"):
+            continue
+        cargo_target = message.get("target")
+        if (not isinstance(cargo_target, dict) or not isinstance(cargo_target.get("name"), str)
+                or not isinstance(cargo_target.get("kind"), list)
+                or not all(isinstance(kind, str) for kind in cargo_target["kind"])):
+            malformed.append(line_number)
+            continue
+        key = (cargo_target["name"], target_flag(cargo_target["kind"]), package_id.rpartition("#")[2])
+        matches = [target for target in by_name.get(key, ()) if manifest.endswith("/" + target["manifest"])]
+        if len(matches) != 1:
+            continue
+        record = required[matches[0]["id"]]
+        if reason == "compiler-artifact":
+            profile = message.get("profile")
+            fresh = message.get("fresh")
+            features = message.get("features")
+            test_mode = profile.get("test") if isinstance(profile, dict) else None
+            if (type(test_mode) is bool and type(fresh) is bool and isinstance(features, list)
+                    and all(isinstance(feature, str) for feature in features)):
+                record["artifacts"].append({"mode": "test" if test_mode else "normal",
+                                            "cached": fresh, "line": line_number,
+                                            "features": features})
+            else:
+                malformed.append(line_number)
+        else:
+            diagnostic = message.get("message")
+            if not isinstance(diagnostic, dict):
+                malformed.append(line_number)
+            elif diagnostic.get("level") in ("error", "fatal", "ice"):
+                record["compiler_error_lines"].append(line_number)
+
+    for record in required.values():
+        observed = {artifact["mode"] for artifact in record["artifacts"]}
+        record["missing_modes"] = sorted(set(record["required_modes"]) - observed)
+        if record["compiler_error_lines"]:
+            record["outcome"] = "compiler-error"
+        elif not record["missing_modes"]:
+            record["outcome"] = "checked"
+        else:
+            record["outcome"] = "incomplete" if observed else "not-observed"
+
+    reasons = []
+    if len(finished) != 1 or finished[0] is not True:
+        reasons.append("Cargo did not report one successful completion")
+    if malformed:
+        reasons.append(f"invalid Cargo compiler records at log lines {malformed}")
+    incomplete = [name for name, record in required.items() if record["outcome"] != "checked"]
+    if incomplete:
+        reasons.append(f"missing or failed compile evidence for {len(incomplete)} target(s)")
+    return {"build_finished": finished, "targets": required, "reasons": reasons}
+
+
 def qualify(args, gates, receipt):
     packages, workspace, selectors, scope_features = parse_scope(args.scope)
     feature_args = scope_features + (["--features", args.features] if args.features else [])
@@ -624,6 +881,8 @@ def qualify(args, gates, receipt):
         feature_args.append("--no-default-features")
     if args.all_profiles and (not args.check_only or args.clippy or feature_args):
         raise Rejected("--all-profiles requires --check-only without explicit feature flags")
+    if args.all_profiles and (not workspace or selectors != [("--all-targets", None)]):
+        raise Rejected("--all-profiles requires --scope '--workspace --all-targets'")
     head = git("rev-parse", "HEAD")
     source_paths = workspace_source_paths(tomllib.loads(git("show", f"{head}:Cargo.toml")))
     admit_source_inputs(ROOT, source_paths)
@@ -653,7 +912,7 @@ def qualify(args, gates, receipt):
                         {**COMPILE_PROFILES, "selected": feature_args}).items():
         path = gates.output / f"metadata-{name}.json"
         argv = ["cargo", f"+{pin}", "metadata", "--locked", "--format-version", "1", *flags]
-        metadata_checks.append((name, redirected(argv, path, gates.output / f"metadata-{name}.log")))
+        metadata_checks.append((name, checkout_cargo_command(argv, path, gates.output / f"metadata-{name}.log")))
         metadata[name] = path
     gates.run("cargo-metadata", metadata_checks)
     for name, path in metadata.items():
@@ -691,16 +950,43 @@ def qualify(args, gates, receipt):
     if args.target:
         common += ["--target", args.target]
 
-    def remote(label, argv, target_ids):
+    def remote(label, argv, target_ids, compile_targets=None):
         stdout = gates.output / f"{label}.rch.json"
         stderr = gates.output / f"{label}.log"
-        command = "RCH_REQUIRE_REMOTE=1 RCH_VISIBILITY=summary CARGO_TERM_COLOR=never " + redirected(prefix + argv, stdout, stderr)
-        gates.run(label, [(label, command)], target_ids)
-        envelopes = [item for item in json_objects(stdout.read_text()) if "outcome" in item]
+        # A source receipt limits a compile stream to one worker and one
+        # attempt, so artifacts from a partial retry cannot fill a green arm.
+        remote_prefix = prefix if compile_targets is None else [*prefix[:-1], "--source-content-receipt", "--"]
+        command = "RCH_REQUIRE_REMOTE=1 RCH_VISIBILITY=summary CARGO_TERM_COLOR=never " + redirected(remote_prefix + argv, stdout, stderr)
+        gate_error = None
+        try:
+            gates.run(label, [(label, command)], target_ids)
+        except Rejected as error:
+            if compile_targets is None:
+                raise
+            gate_error = error
+        envelopes = [item for item in json_objects(stdout.read_text()) if "outcome" in item] if stdout.is_file() else []
+        if compile_targets is not None:
+            if stderr.is_file():
+                with stderr.open(errors="replace") as log:
+                    observed = observe_compile(compile_targets, log)
+                with stderr.open("rb") as log:
+                    observed["log_sha256"] = hashlib.file_digest(log, "sha256").hexdigest()
+                observed["log"] = str(stderr)
+            else:
+                observed = observe_compile(compile_targets, [])
+            observed["rch_envelopes"] = envelopes
+            receipt.setdefault("compile_checks", {})[label] = observed
+            write_json(gates.output / f"{label}-targets.json", observed)
+        if gate_error is not None:
+            raise gate_error
         if len(envelopes) != 1 or any(item.get("location") != "remote" or item.get("outcome") != "completed"
                                      or item.get("remote_exit_code") != 0 for item in envelopes):
             raise Rejected(f"{label}: RCH did not confirm completed remote execution")
         receipt.setdefault("remote_runs", []).append(envelopes[0])
+        if compile_targets is not None:
+            if observed["reasons"]:
+                raise Rejected(f"{label}: " + "; ".join(observed["reasons"]))
+            return
         return stderr.read_text(errors="replace")
 
     def local(label, argv, target_ids):
@@ -739,7 +1025,10 @@ def qualify(args, gates, receipt):
         # is enabled.
         stdout = gates.output / f"{label}.out"
         stderr = gates.output / f"{label}.log"
-        command = "RCH_SHIM_LOCAL_IDE=1 CARGO_TERM_COLOR=never " + redirected(argv, stdout, stderr)
+        if argv[0] == "cargo":
+            command = "RCH_SHIM_LOCAL_IDE=1 " + checkout_cargo_command(argv, stdout, stderr)
+        else:
+            command = "RCH_SHIM_LOCAL_IDE=1 CARGO_TERM_COLOR=never " + redirected(argv, stdout, stderr)
         gates.run(label, [(label, command)], target_ids)
         # REFUSE A LANE THAT SILENTLY WENT REMOTE. Without this the receipt would
         # claim "lane": "local-policy" with this host's name even if the shim
@@ -792,8 +1081,9 @@ def qualify(args, gates, receipt):
 
             def check_profile(profile):
                 remote(f"check-{profile}", cargo_base + [command, *common, "--keep-going",
+                                                        "--message-format=json",
                                                         *COMPILE_PROFILES[profile], *scope],
-                       required_by_profile[profile])
+                       required_by_profile[profile], compile_targets=selected_profiles[profile])
 
             run_compile_profiles(COMPILE_PROFILES, check_profile)
             return
@@ -890,7 +1180,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--all-profiles", action="store_true",
-                        help="run --check-only with default, no default, and all features")
+                        help="check the whole workspace with default, no default, and all features")
     parser.add_argument("--clippy", action="store_true")
     parser.add_argument("--beads", default="")
     parser.add_argument("--out", help="parent directory for a fresh retained run directory")
@@ -935,5 +1225,7 @@ def main():
     return 0 if receipt["verdict"] == "GREEN" else 1
 
 
+if sys.argv[2:3] == [CHECKOUT_CARGO_MODE] and len(sys.argv) > 3:
+    raise SystemExit(capture_checkout_cargo(sys.argv[3:]))
 raise SystemExit(main())
 PY
