@@ -2300,6 +2300,65 @@ fn e2e_cli_list_json_format() {
 }
 
 #[test]
+fn e2e_cli_list_validates_remote_credentials_with_url_userinfo() {
+    const SECRET: &str = "CLI_LIST_REMOTE_CREDENTIAL_CANARY";
+    let environment = IsolatedCliEnvironment::new("list-remote-userinfo");
+    let config_path = environment.project.join("remote.json");
+    let accepted = serde_json::json!({
+        "type": "http",
+        "url": format!("https://user:{SECRET}@remote.example.test/mcp"),
+        "headers": {"X-Test": SECRET},
+        "auth": {"token": SECRET},
+        "oauth": {"accessToken": SECRET},
+    });
+    let list = |entry: &serde_json::Value| {
+        let config = serde_json::json!({"mcpServers": {"remote": entry}});
+        std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        environment.run(&[
+            "list",
+            "--config",
+            config_path.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+    };
+
+    let output = list(&accepted);
+    assert!(output.status.success(), "{}", stderr_str(&output));
+    assert!(!stdout_str(&output).contains(SECRET));
+    assert!(output.stderr.is_empty());
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let servers = document["servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0]["name"], "remote");
+    assert_eq!(servers[0]["transport"], "streamable-http");
+    assert_eq!(
+        servers[0]["endpoint"],
+        "https://remote.example.test/<redacted-route>"
+    );
+    assert_eq!(servers[0]["credentials_configured"], true);
+    assert_eq!(document["redacted"], true);
+
+    for (field, malformed) in [
+        ("headers", serde_json::json!({"X-Test": [SECRET]})),
+        ("auth", serde_json::json!([SECRET])),
+        ("oauth", serde_json::json!(SECRET)),
+    ] {
+        let mut rejected = accepted.clone();
+        rejected[field] = malformed;
+        let output = list(&rejected);
+        assert!(!output.status.success(), "accepted malformed {field}");
+        assert!(output.stdout.is_empty(), "emitted partial list for {field}");
+        let diagnostics = stderr_str(&output);
+        assert!(
+            diagnostics.contains("schema validation failed"),
+            "{diagnostics}"
+        );
+        assert!(!diagnostics.contains(SECRET));
+    }
+}
+
+#[test]
 fn e2e_cli_list_machine_formats_preserve_exact_strings_and_redact_secrets() {
     const NAME: &str = "名前 \\n\n\t\u{1b}\u{202e}";
     const COMMAND: &str = "実行\\literal\n\t";

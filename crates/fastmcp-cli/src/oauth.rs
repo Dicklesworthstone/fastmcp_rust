@@ -54,6 +54,10 @@ impl Arguments {
             || !self.oauth_scope.is_empty()
     }
 
+    pub(super) const fn has_client_id(&self) -> bool {
+        self.oauth_client_id.is_some()
+    }
+
     /// Complete side-effect-free admission precedes terminal and network I/O.
     fn discovery_plan(&self, plan: &ClientProtocolPlan) -> McpResult<OAuthDiscoveryPlan> {
         let invalid = || {

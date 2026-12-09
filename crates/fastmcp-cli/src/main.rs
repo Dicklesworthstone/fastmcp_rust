@@ -1361,14 +1361,36 @@ struct TaskConnection {
     /// Emit one JSON document per snapshot, acknowledgement, or watch event.
     #[arg(long, global = true)]
     json: bool,
-    /// Request/watch timeout in seconds. Watches reconcile and reconnect after
-    /// clean stream termination within a bounded retry budget. Ordinary stdio
-    /// and HTTP Task requests also have an idle bound of at most 300 seconds.
-    /// OAuth defaults to 300 seconds, including login and terminal input review.
-    #[arg(long, global = true, default_value_t = 30,
-        default_value_if("oauth_client_id", clap::builder::ArgPredicate::IsPresent, "300"),
-        value_parser = clap::value_parser!(u64).range(1..=900))]
-    timeout: u64,
+    /// Request/watch timeout in seconds (default: 30; 300 when using OAuth).
+    /// Watches reconcile and reconnect after clean stream termination within a
+    /// bounded retry budget. Ordinary stdio and HTTP Task requests also have an
+    /// idle bound of at most 300 seconds. OAuth defaults to 300 seconds,
+    /// including login and terminal input review.
+    #[arg(
+        long,
+        global = true,
+        value_parser = clap::value_parser!(u64).range(1..=900)
+    )]
+    timeout: Option<u64>,
+}
+
+#[cfg(feature = "tasks")]
+impl TaskConnection {
+    /// Effective command budget in seconds: explicit `--timeout` wins;
+    /// otherwise OAuth defaults to 300 seconds (covering login, requests,
+    /// output, and terminal review) and non-OAuth defaults to 30 seconds.
+    ///
+    /// Resolved here rather than via Clap's `default_value_if` because `tasks`
+    /// has subcommands (`get`/`watch`/`update`/`cancel`) where global
+    /// `--oauth-client-id` supplied after the subcommand does not trigger
+    /// parent-level `default_value_if` before `default_value_t`.
+    const fn timeout_secs(&self) -> u64 {
+        match self.timeout {
+            Some(secs) => secs,
+            None if self.oauth.has_client_id() => 300,
+            None => 30,
+        }
+    }
 }
 
 #[cfg(feature = "tasks")]
@@ -4189,7 +4211,8 @@ fn normalize_flat_remote_entry(
         .filter(|url| !url.trim().is_empty())
         .ok_or("schema validation failed")?;
     let (endpoint, userinfo_configured) = remote_endpoint_identity(endpoint)?;
-    let credentials_configured = userinfo_configured || remote_credentials_configured(fields)?;
+    let fields_configured = remote_credentials_configured(fields)?;
+    let credentials_configured = userinfo_configured || fields_configured;
     let enabled = match fields.get("disabled") {
         Some(value) => !value.as_bool().ok_or("schema validation failed")?,
         None => true,
@@ -9431,7 +9454,7 @@ impl TaskCommandBudget {
 
     fn new(connection: &TaskConnection) -> McpResult<Self> {
         let started = std::time::Instant::now();
-        let timeout = std::time::Duration::from_secs(connection.timeout);
+        let timeout = std::time::Duration::from_secs(connection.timeout_secs());
         let deadline = started.checked_add(timeout).ok_or_else(|| {
             fastmcp_core::McpError::invalid_params("task command timeout is out of range")
         })?;
@@ -18693,7 +18716,7 @@ IFS= read -r end
                     Some(second)
                 }).unwrap();
                 let task_id = TaskId::parse(subject.clone()).unwrap();
-                let connection = TaskConnection { server: Some("sh".to_owned()), server_arg: Vec::new(), http_url: None, websocket_url: None, bearer_token_file: None, oauth: oauth::Arguments::default(), json: true, timeout: 5 };
+                let connection = TaskConnection { server: Some("sh".to_owned()), server_arg: Vec::new(), http_url: None, websocket_url: None, bearer_token_file: None, oauth: oauth::Arguments::default(), json: true, timeout: Some(5) };
                 let budget = TaskCommandBudget::new(&connection).unwrap();
                 let output = TaskOutput::new(&connection, budget);
                 let action = TaskAction::Watch { task_id: subject.clone(), max_events: 1, poll: false };
@@ -18781,7 +18804,7 @@ IFS= read -r end
                 bearer_token_file: None,
                 oauth: oauth::Arguments::default(),
                 json: true,
-                timeout: 1,
+                timeout: Some(1),
             };
             let mut budget = TaskCommandBudget::new(&connection).unwrap();
             budget.deadline = budget
@@ -18813,7 +18836,7 @@ IFS= read -r end
                     bearer_token_file: None,
                     oauth: oauth::Arguments::default(),
                     json: true,
-                    timeout: 2,
+                    timeout: Some(2),
                 };
                 let budget = TaskCommandBudget::new(&connection).unwrap();
                 let delay = std::time::Duration::from_millis(500);
@@ -18894,7 +18917,7 @@ IFS= read -r end
                 bearer_token_file: None,
                 oauth: oauth::Arguments::default(),
                 json: true,
-                timeout: 10,
+                timeout: Some(10),
             };
             let budget = TaskCommandBudget::new(&connection).unwrap();
             cx.set_cancel_requested(true);
@@ -20889,7 +20912,7 @@ IFS= read -r end
             let path = Path::new("config.json");
             let accepted = serde_json::json!({
                 "type": "sse",
-                "url": "https://remote.example.test/sse",
+                "url": "https://user@remote.example.test/sse",
                 "headers": {"X-Test": "safe"},
             });
             parse_json_server_entry(
@@ -20952,7 +20975,7 @@ IFS= read -r end
                 .collect::<serde_json::Map<_, _>>();
             let oversized = serde_json::json!({
                 "type": "sse",
-                "url": "https://remote.example.test/sse",
+                "url": accepted["url"],
                 "headers": oversized_headers,
             });
             parse_json_server_entry(

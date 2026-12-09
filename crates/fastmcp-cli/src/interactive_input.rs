@@ -818,7 +818,7 @@ impl Session {
             return super::emitted_operation_task_outcome(task.task()).map(|()| None);
         }
         let policy = super::operation_task_drive_policy(self.reviewer.budget.remaining(cx)?)?
-            .with_http_poll_recovery(super::MAX_HTTP_TASK_POLL_RETRIES)?;
+            .with_http_poll_recovery(super::MAX_HTTP_TASK_POLL_RETRIES);
         let mut driver = task.into_driver(policy);
         let outcome = self
             .wait(cx, cancellation, async {

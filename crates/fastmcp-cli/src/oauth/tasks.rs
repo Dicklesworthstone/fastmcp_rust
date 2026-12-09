@@ -341,10 +341,21 @@ mod tests {
             for global_first in [false, true] {
                 let (connection, action) = parse(&arguments, global_first);
                 assert!(connection.oauth.enabled());
-                assert_eq!(connection.timeout, 300);
+                assert_eq!(connection.timeout_secs(), 300);
                 assert_eq!(validate(&connection, &action).is_ok(), cfg!(unix));
             }
         }
+        // Non-OAuth task commands retain the 30-second default.
+        let crate::Commands::Tasks { connection: plain, .. } = crate::Cli::try_parse_from([
+            "fastmcp", "tasks", "get", "task-1", "--http-url", "https://mcp.example/mcp",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("Tasks command");
+        };
+        assert!(!plain.oauth.enabled());
+        assert_eq!(plain.timeout_secs(), 30);
     }
 
     #[test]
@@ -377,8 +388,11 @@ mod tests {
     #[test]
     fn oauth_task_cli_refuses_mixed_credentials_and_respects_explicit_deadline() {
         let (connection, action) = parse(&["get", "task-1", "--timeout", "7"], false);
-        assert_eq!(connection.timeout, 7);
+        assert_eq!(connection.timeout_secs(), 7);
         assert_eq!(validate(&connection, &action).is_ok(), cfg!(unix));
+        // Explicit --timeout equal to the non-OAuth default overrides the 300s OAuth default.
+        let (explicit_30, _) = parse(&["get", "task-1", "--timeout", "30"], false);
+        assert_eq!(explicit_30.timeout_secs(), 30);
         for extra in [
             vec!["--bearer-token-file", "unopened-credential"],
             vec!["--server", "unstarted-server"],
