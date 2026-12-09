@@ -61,6 +61,17 @@ Violation history: 2026-09-15 an agent spent a full session modifying `ci.yml`/`
 
 ---
 
+## Git Worktrees: ABSOLUTELY FORBIDDEN — NEVER USE WORKTREES
+
+**NEVER create, use, or recommend `git worktree` in this repository for ANY reason.**
+
+- **Single canonical checkout only:** All development, testing, verification, bug investigation, and release work happens directly on `main` in the single canonical repository checkout (`/Users/jemanuel/projects/fastmcp_rust`).
+- **No `git worktree add` — ever:** Do NOT create scratch worktrees, per-bead worktrees, per-agent worktrees, diagnostic worktrees, or temporary checkouts in `/tmp`, `/private/tmp`, sibling directories, or anywhere else.
+- **No side branches for routine work:** Work directly on `main`, commit cleanly, push to `origin main`, and mirror to `origin master` (`git push origin main:master`).
+- **Concurrent agents coordinate in place:** Use MCP Agent Mail advisory file reservations and treat concurrent edits on `main` as normal (see the concurrent-agent note at the bottom of this file) instead of spawning worktrees or side branches.
+
+---
+
 ## Toolchain: Rust & Cargo
 
 We only use **Cargo** in this project, NEVER any other package manager.
