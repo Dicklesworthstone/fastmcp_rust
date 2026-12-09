@@ -41,6 +41,8 @@ struct Reviewer {
     terminal: File,
     identity: Value,
     budget: OperationBudget,
+    #[cfg(feature = "tasks")]
+    task_review: Arc<asupersync::sync::Mutex<()>>,
 }
 
 impl Session {
@@ -161,6 +163,8 @@ impl Session {
                     terminal,
                     identity,
                     budget,
+                    #[cfg(feature = "tasks")]
+                    task_review: Arc::new(asupersync::sync::Mutex::new(())),
                 }),
                 interrupt: asupersync::signal::signal(asupersync::signal::SignalKind::interrupt())
                     .map_err(unavailable)?,
@@ -229,6 +233,109 @@ impl Session {
             let reviewer = Arc::clone(&reviewer);
             Box::pin(async move { reviewer.respond(cx, input).await })
         }
+    }
+
+    /// Install only the explicitly selected modern input kinds. The SDK admits
+    /// the whole Task batch and keeps each callback under its original owner,
+    /// cancellation, retention and credential guard. Its parallel callbacks
+    /// share one terminal lock, so reviews cannot interleave or consume another
+    /// request's answer. Core MRTR continues to review its whole batch at once.
+    #[cfg(feature = "tasks")]
+    pub(super) fn task_input_handlers(
+        &self,
+        capabilities: &fastmcp_protocol::ClientCapabilities,
+    ) -> fastmcp_client::ReverseRequestHandlers {
+        let mut handlers = fastmcp_client::ReverseRequestHandlers::new();
+        if capabilities.sampling.is_some() {
+            let reviewer = Arc::clone(&self.reviewer);
+            handlers = handlers.with_modern_sampling_create_message(move |cx, cancellation, params| {
+                let reviewer = Arc::clone(&reviewer);
+                Box::pin(async move {
+                    reviewer
+                        .respond_task_input(
+                            cx,
+                            &cancellation,
+                            "sampling/createMessage",
+                            task_sampling_parameters(params)?,
+                        )
+                        .await
+                })
+            });
+        }
+        if capabilities.roots.is_some() {
+            let reviewer = Arc::clone(&self.reviewer);
+            handlers = handlers.with_modern_roots_list(move |cx, cancellation, params| {
+                let reviewer = Arc::clone(&reviewer);
+                Box::pin(async move {
+                    reviewer
+                        .respond_task_input(
+                            cx,
+                            &cancellation,
+                            "roots/list",
+                            serde_json::to_value(params).map_err(|_| invalid_response())?,
+                        )
+                        .await
+                })
+            });
+        }
+        if capabilities
+            .elicitation
+            .as_ref()
+            .is_some_and(|elicitation| elicitation.form.is_some())
+        {
+            let reviewer = Arc::clone(&self.reviewer);
+            handlers = handlers.with_modern_elicitation_create(move |cx, cancellation, params| {
+                let reviewer = Arc::clone(&reviewer);
+                Box::pin(async move {
+                    reviewer
+                        .respond_task_input(
+                            cx,
+                            &cancellation,
+                            "elicitation/create",
+                            serde_json::to_value(params).map_err(|_| invalid_response())?,
+                        )
+                        .await
+                })
+            });
+        }
+        handlers
+    }
+
+    /// Resolve initial MRTR rounds without losing a subsequent accepted Task.
+    /// The caller publishes that receipt before adopting or observing a driver.
+    #[cfg(feature = "tasks")]
+    pub(super) async fn managed_task_call(
+        &mut self,
+        cx: &Cx,
+        client: &mut fastmcp_client::http_auth::managed::client::ManagedHttpClient,
+        cancellation: &McpRequestCancellation,
+        parameters: &Value,
+    ) -> McpResult<fastmcp_client::FinalToolCallOutcome> {
+        let respond = self.responder();
+        let deadline = self.reviewer.budget.deadline;
+        let limits = fastmcp_client::sse::SseLimits::with_data_lines(
+            super::CLI_OUTPUT_MAX_BYTES,
+            super::CLI_OUTPUT_MAX_BYTES,
+            4096,
+            4096,
+        )
+        .ok_or_else(|| McpError::internal_error("invalid interactive input SSE limits"))?;
+        let operation = async {
+            client
+                .call_tool_final_outcome_with_async_mrtr_retry_with_cancellation(
+                    cx,
+                    cancellation,
+                    deadline,
+                    target(parameters, "name")?,
+                    parameters.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                    limits,
+                    super::CLI_OUTPUT_MAX_BYTES,
+                    respond,
+                )
+                .await
+                .map_err(super::oauth::managed_error)
+        };
+        self.wait(cx, cancellation, operation).await
     }
 
     /// Human review and every continuation remain inside the managed client's
@@ -604,6 +711,189 @@ pub(super) async fn task_update(
 
 #[cfg(feature = "tasks")]
 impl Session {
+    /// Creation and input driving retain one process, request allocator and
+    /// absolute command budget. An admitted receipt is published before any
+    /// later cancellation, retention or handle-validation failure.
+    pub(super) async fn stdio_task_operation(
+        &mut self,
+        cx: &Cx,
+        client: &mut Client,
+        cancellation: &McpRequestCancellation,
+        connection: &OperationConnection,
+        parameters: Value,
+        mode: super::CallTaskMode,
+    ) -> McpResult<Option<CoreResult>> {
+        let respond = self.responder();
+        let deadline = self.reviewer.budget.deadline;
+        let creation = async {
+            Box::pin(client.call_tool_final_outcome_with_async_mrtr_retry_with_cx(
+                cx,
+                cancellation,
+                deadline,
+                target(&parameters, "name")?,
+                parameters.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                respond,
+            ))
+            .await
+            .map_err(|error| {
+                super::operation_failure(error, "interactive Task creation failed; no action was retried")
+            })
+        };
+        let created = self.wait(cx, cancellation, creation).await?;
+        let task = match super::prepare_task_call_result(connection, created, mode)? {
+            super::TaskCallResult::Core(result) => return Ok(Some(result)),
+            super::TaskCallResult::Published => return Ok(None),
+            super::TaskCallResult::Observe(task) => task,
+        };
+        if !matches!(
+            task.task(),
+            fastmcp_protocol::tasks_extension::Task::Working(_)
+                | fastmcp_protocol::tasks_extension::Task::InputRequired { .. }
+        ) {
+            return super::emitted_operation_task_outcome(task.task()).map(|()| None);
+        }
+        let remaining = self.reviewer.budget.remaining(cx)?;
+        client.set_request_timeout_policy(OperationBudget::request_policy(remaining)?)?;
+        let mut driver = task.into_driver(super::operation_task_drive_policy(remaining)?);
+        let outcome = self
+            .wait(cx, cancellation, async {
+                driver
+                    .drive_with_stdio(cx, client, cancellation)
+                    .await
+                    .map_err(|error| {
+                        super::operation_failure(
+                            error,
+                            "interactive Task observation stopped; no action was retried",
+                        )
+                    })
+            })
+            .await;
+        super::finish_operation_task_wait(connection, driver.task(), outcome)?;
+        Ok(None)
+    }
+
+    pub(super) async fn http_task_operation(
+        &mut self,
+        cx: &Cx,
+        client: &mut HttpClient,
+        cancellation: &McpRequestCancellation,
+        connection: &OperationConnection,
+        parameters: Value,
+        mode: super::CallTaskMode,
+    ) -> McpResult<Option<CoreResult>> {
+        let respond = self.responder();
+        let deadline = self.reviewer.budget.deadline;
+        let limits = fastmcp_client::sse::SseLimits::with_data_lines(
+            super::CLI_OUTPUT_MAX_BYTES,
+            super::CLI_OUTPUT_MAX_BYTES,
+            4096,
+            4096,
+        )
+        .ok_or_else(|| McpError::internal_error("invalid interactive input SSE limits"))?;
+        let creation = async {
+            Box::pin(client.call_tool_final_outcome_with_async_mrtr_retry(
+                cx,
+                cancellation,
+                deadline,
+                target(&parameters, "name")?,
+                parameters.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                limits,
+                super::CLI_OUTPUT_MAX_BYTES,
+                respond,
+            ))
+            .await
+            .map_err(super::http_task_observation_failure)
+        };
+        let created = self.wait(cx, cancellation, creation).await?;
+        let task = match super::prepare_task_call_result(connection, created, mode)? {
+            super::TaskCallResult::Core(result) => return Ok(Some(result)),
+            super::TaskCallResult::Published => return Ok(None),
+            super::TaskCallResult::Observe(task) => task,
+        };
+        if !matches!(
+            task.task(),
+            fastmcp_protocol::tasks_extension::Task::Working(_)
+                | fastmcp_protocol::tasks_extension::Task::InputRequired { .. }
+        ) {
+            return super::emitted_operation_task_outcome(task.task()).map(|()| None);
+        }
+        let policy = super::operation_task_drive_policy(self.reviewer.budget.remaining(cx)?)?
+            .with_http_poll_recovery(super::MAX_HTTP_TASK_POLL_RETRIES)?;
+        let mut driver = task.into_driver(policy);
+        let outcome = self
+            .wait(cx, cancellation, async {
+                driver
+                    .drive(cx, client, cancellation)
+                    .await
+                    .map_err(super::http_task_observation_failure)
+            })
+            .await;
+        super::finish_operation_task_wait(connection, driver.task(), outcome)?;
+        Ok(None)
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    pub(super) async fn websocket_task_operation<IO>(
+        &mut self,
+        cx: &Cx,
+        client: &mut fastmcp_client::WebSocketClient<IO>,
+        cancellation: &McpRequestCancellation,
+        connection: &OperationConnection,
+        parameters: Value,
+        mode: super::CallTaskMode,
+    ) -> McpResult<Option<CoreResult>>
+    where
+        IO: asupersync::io::AsyncRead + asupersync::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let respond = self.responder();
+        let deadline = self.reviewer.budget.deadline;
+        let creation = async {
+            Box::pin(client.call_tool_final_outcome_with_async_mrtr_retry(
+                cx,
+                cancellation,
+                deadline,
+                target(&parameters, "name")?,
+                parameters.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                respond,
+            ))
+            .await
+            .map_err(|error| {
+                super::operation_failure(error, "interactive Task creation failed; no action was retried")
+            })
+        };
+        let created = self.wait(cx, cancellation, creation).await?;
+        let task = match super::prepare_task_call_result(connection, created, mode)? {
+            super::TaskCallResult::Core(result) => return Ok(Some(result)),
+            super::TaskCallResult::Published => return Ok(None),
+            super::TaskCallResult::Observe(task) => task,
+        };
+        if !matches!(
+            task.task(),
+            fastmcp_protocol::tasks_extension::Task::Working(_)
+                | fastmcp_protocol::tasks_extension::Task::InputRequired { .. }
+        ) {
+            return super::emitted_operation_task_outcome(task.task()).map(|()| None);
+        }
+        let mut driver = task.into_driver(super::operation_task_drive_policy(
+            self.reviewer.budget.remaining(cx)?,
+        )?);
+        let outcome = self
+            .wait(cx, cancellation, async {
+                driver
+                    .drive_with_websocket(cx, client, cancellation)
+                    .await
+                    .map_err(|error| {
+                        super::operation_failure(
+                            error,
+                            "interactive Task observation stopped; no action was retried",
+                        )
+                    })
+            })
+            .await;
+        super::finish_operation_task_wait(connection, driver.task(), outcome)?;
+        Ok(None)
+    }
+
     /// OAuth login and Task input share this terminal, cancellation domain and
     /// original command deadline. The SDK owns credential renewal and the one
     /// explicit update; its acknowledgement never becomes a terminal snapshot.
@@ -847,6 +1137,46 @@ impl Reviewer {
         self.write(cx, "\nWaiting for the local browser callback. Ctrl-C cancels this command.\n").await
     }
 
+    /// The synthetic key is only the local terminal answer field. The SDK
+    /// retains the actual Task input key, exact descriptor and one-shot update
+    /// authority; this review never reconstructs a Task or its input ledger.
+    #[cfg(feature = "tasks")]
+    async fn respond_task_input<T: serde::de::DeserializeOwned>(
+        &self,
+        cx: &Cx,
+        cancellation: &fastmcp_client::ReverseRequestCancellation,
+        method: &'static str,
+        parameters: Value,
+    ) -> McpResult<T> {
+        cancellation.checkpoint()?;
+        admit_terminal_effects(cx, self.budget)?;
+        // An owned guard is Send and is released if the SDK drops this pending
+        // callback. Waiting for the same terminal never creates a new budget.
+        let _review = asupersync::sync::OwnedMutexGuard::lock(Arc::clone(&self.task_review), cx)
+            .await
+            .map_err(|error| match error {
+                asupersync::sync::LockError::Cancelled => McpError::request_cancelled(),
+                _ => McpError::internal_error("interactive Task review lock became unavailable"),
+            })?;
+        cancellation.checkpoint()?;
+        admit_terminal_effects(cx, self.budget)?;
+        let values = json!({"input": {"method": method, "params": parameters}});
+        let encoded = serde_json::to_string(&values).map_err(|_| invalid_response())?;
+        let fastmcp_protocol::ExactJsonValue::Object(requests) =
+            fastmcp_protocol::parse_exact_json(&encoded).map_err(|_| invalid_response())?
+        else {
+            return Err(invalid_response());
+        };
+        let input =
+            InputRequiredResult::new(Some(requests), None, fastmcp_protocol::ResultMeta::empty())
+                .map_err(|_| invalid_response())?;
+        let mut responses = self.respond(cx, &input).await?;
+        cancellation.checkpoint()?;
+        admit_terminal_effects(cx, self.budget)?;
+        serde_json::from_value(responses.remove("input").ok_or_else(invalid_response)?)
+            .map_err(|_| invalid_response())
+    }
+
     #[cfg(feature = "tasks")]
     async fn respond_task(
         &self,
@@ -1027,6 +1357,28 @@ impl Reviewer {
             }
         }
     }
+}
+
+/// The SDK adds request-only metadata when adapting embedded sampling into
+/// its Host callback type. Reconstruct the embedded shape for local review;
+/// the authoritative Task descriptor and key remain untouched in the driver.
+#[cfg(feature = "tasks")]
+fn task_sampling_parameters(
+    params: fastmcp_protocol::FinalCreateMessageParams,
+) -> McpResult<Value> {
+    serde_json::to_value(fastmcp_protocol::FinalEmbeddedCreateMessageParams {
+        messages: params.messages,
+        max_tokens: params.max_tokens,
+        system_prompt: params.system_prompt,
+        temperature: params.temperature,
+        stop_sequences: params.stop_sequences,
+        model_preferences: params.model_preferences,
+        include_context: params.include_context,
+        metadata: params.metadata,
+        tools: params.tools,
+        tool_choice: params.tool_choice,
+    })
+    .map_err(|_| invalid_response())
 }
 
 fn admit_requests(values: &Value) -> McpResult<BTreeMap<String, FinalEmbeddedInputRequest>> {
@@ -1268,6 +1620,33 @@ mod tests {
                 "type": "object", "properties": {"label": {"type": "string", "minLength": 2}}, "required": ["label"]
             }
         }}})
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
+    fn task_sampling_review_uses_the_embedded_shape_and_preserves_requested_values() {
+        let embedded = json!({
+            "messages": [{"role": "user", "content": {"type": "text", "text": "Review this reply"}}],
+            "maxTokens": 16,
+            "systemPrompt": "Keep the reviewed response brief",
+            "temperature": 0.25,
+            "stopSequences": ["END"],
+            "metadata": {"purpose": "review"}
+        });
+        let mut callback = embedded.clone();
+        callback["_meta"] = json!({});
+        let parameters = task_sampling_parameters(serde_json::from_value(callback).unwrap()).unwrap();
+        assert_eq!(parameters, embedded);
+        let requests = json!({"input": {"method": "sampling/createMessage", "params": parameters}});
+        assert!(admit_requests(&requests).is_ok());
+        let input = input(requests.clone());
+        let typed = admit_requests(&requests).unwrap();
+        assert!(admit_responses(
+            &input,
+            &typed,
+            br#"{"input":{"role":"assistant","model":"operator-supplied","content":{"type":"text","text":"reviewed"}}}"#,
+        )
+        .is_ok());
     }
 
     #[test]

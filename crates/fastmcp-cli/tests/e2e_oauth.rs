@@ -208,6 +208,52 @@ fn cli_oauth_task_live_watch_retains_input_required_until_command_deadline() {
     run("task_controls_input_watch_timeout");
 }
 
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_interactive_task_wait_completes_and_deduplicates_accepted_input() {
+    run("task_interactive_positive");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_interactive_mrtr_can_create_and_complete_a_task_on_one_login() {
+    run("task_interactive_mrtr");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_interactive_creation_receipts_and_terminal_tasks_stop_without_observation() {
+    run("task_interactive_receipt");
+    run("task_interactive_terminal");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_interactive_task_cancel_preserves_receipt_without_remote_mutation() {
+    run("task_interactive_cancel");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_interactive_task_admits_original_identity_and_retention_before_review() {
+    run("task_interactive_changed_identity");
+    run("task_interactive_expired_task");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_interactive_task_update_refusal_or_lost_ack_is_never_replayed() {
+    run("task_interactive_update_unauthorized");
+    run("task_interactive_lost_ack");
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn cli_oauth_interactive_task_review_retains_credential_and_command_deadlines() {
+    run("task_interactive_expired_grant");
+    run("task_interactive_deadline");
+}
+
 const HARNESS: &str = r#"
 import base64, errno, fcntl, hashlib, http.client, http.server, json, os, pathlib
 import pty, select, secrets, signal, socket, ssl, subprocess, sys, termios, threading, time
@@ -232,6 +278,11 @@ for name, args in [
 (root / 'empty-roots').mkdir()
 task_mode = mode.startswith('task_')
 control_mode = mode.startswith('task_controls_')
+interactive_task_mode = mode.startswith('task_interactive_')
+task_creation_mrtr = mode in ['task_interactive_mrtr','task_interactive_receipt']
+interactive_task_input = None
+interactive_task_stale_sent = False
+interactive_task_initial = []
 mrtr_mode = mode.startswith('mrtr_')
 core_watch_mode = mode.startswith('core_watch_')
 MRTR_STATE = 'oauth-mrtr-state-canary-' + secrets.token_urlsafe(18)
@@ -406,6 +457,7 @@ class Peer(http.server.BaseHTTPRequestHandler):
             raise
     def post(self):
         global access, refresh, token_generation, login_count, delayed
+        global interactive_task_input, interactive_task_stale_sent
         length = int(self.headers['Content-Length'])
         assert 0 < length <= 1048576
         body = self.rfile.read(length)
@@ -430,7 +482,7 @@ class Peer(http.server.BaseHTTPRequestHandler):
                 private_values.extend([access, refresh])
                 events.append({'kind':'token', 'grant':grant, 'generation':token_generation})
                 renew_during_watch = mode == 'task_controls_watch_poll' and login_count == 2 and grant == 'authorization_code'
-                lifetime = 6 if (mode in ['positive','task_wait','mrtr_expired','core_watch_expired'] and token_generation == 1) or renew_during_watch else 3600
+                lifetime = 6 if (mode in ['positive','task_wait','mrtr_expired','core_watch_expired','task_interactive_expired_grant'] and token_generation == 1) or renew_during_watch else 3600
                 value = {'access_token':access, 'refresh_token':refresh, 'token_type':'Bearer', 'expires_in':lifetime, 'scope':'tools:read'}
             return self.respond(200, value)
         assert self.path == '/mcp'
@@ -445,11 +497,36 @@ class Peer(http.server.BaseHTTPRequestHandler):
         if mrtr_mode and request['method'] in ['tools/call','resources/read','prompts/get']:
             status, value = mrtr_response(request)
             return self.respond(status, value)
+        if task_creation_mrtr and request['method'] == 'tools/call':
+            params = request['params']
+            capabilities = params['_meta']['io.modelcontextprotocol/clientCapabilities']
+            assert 'roots' in capabilities
+            assert 'io.modelcontextprotocol/tasks' in capabilities.get('extensions', {}), 'MRTR lost Tasks negotiation'
+            if not interactive_task_initial:
+                assert 'inputResponses' not in params and 'requestState' not in params
+                interactive_task_initial.append(request)
+                return self.respond(200, {'jsonrpc':'2.0','id':request['id'],'result':{
+                    'resultType':'input_required','requestState':MRTR_STATE,
+                    'ttlMs':-1,'cacheScope':'private',
+                    'inputRequests':{'initial':{'method':'roots/list'}}}})
+            assert len(interactive_task_initial) == 1, 'creating action was replayed'
+            first = interactive_task_initial[0]
+            assert request['id'] != first['id']
+            assert params['requestState'] == MRTR_STATE
+            assert params['inputResponses'] == {'initial':{'roots':[]}}
+            assert {key:value for key,value in params.items() if key not in ['requestState','inputResponses']} == first['params']
+            interactive_task_initial.append(request)
+            # The independent TLS peer owns the MRTR round; the framework
+            # backend then executes the original tool once to create real work.
+            forwarded = json.loads(json.dumps(request))
+            forwarded['params'].pop('requestState')
+            forwarded['params'].pop('inputResponses')
+            body = json.dumps(forwarded).encode()
         if mode == 'unauthorized' and request['method'] == 'tools/call':
             return self.respond(401, {'error':'invalid_token'})
         if mode == 'task_poll_unauthorized' and request['method'] == 'tasks/get':
             return self.respond(401, {'error':'invalid_token'})
-        if ((mode == 'task_controls_update_unauthorized' and request['method'] == 'tasks/update')
+        if ((mode in ['task_controls_update_unauthorized','task_interactive_update_unauthorized'] and request['method'] == 'tasks/update')
             or (mode == 'task_controls_cancel_unauthorized' and request['method'] == 'tasks/cancel')):
             return self.respond(401, {'error':'invalid_token'})
         if mode == 'task_controls_watch_reconnect' and request['method'] == 'subscriptions/listen':
@@ -479,6 +556,9 @@ class Peer(http.server.BaseHTTPRequestHandler):
         connection = http.client.HTTPConnection(backend_url.hostname, backend_url.port, timeout=15)
         try:
             headers = {key:value for key,value in self.headers.items() if key.lower() not in ['host','connection','authorization']}
+            if task_creation_mrtr and request['method'] == 'tools/call':
+                headers = {key:value for key,value in headers.items() if key.lower() != 'content-length'}
+                headers['Content-Length'] = str(len(body))
             connection.request('POST', '/mcp', body, headers)
             response = connection.getresponse()
             if request['method'] == 'subscriptions/listen' and response.status == 200:
@@ -513,14 +593,47 @@ class Peer(http.server.BaseHTTPRequestHandler):
                 document = json.loads(payload)
                 document['result'].pop('pollIntervalMs', None)
                 payload = json.dumps(document).encode()
-            if mode == 'task_changed_identity' and request['method'] == 'tasks/get':
+            if interactive_task_mode and request['method'] == 'tasks/update':
+                assert response.status == 200, payload
+                assert request['params']['inputResponses'] == {'roots':{'roots':[]}}
+                with lock: events.append({'kind':'interactive_update_committed'})
+                if mode == 'task_interactive_lost_ack':
+                    # The real supervisor accepted the update, but the client
+                    # receives no acknowledgement and must not submit it again.
+                    self.close_connection = True
+                    try: self.connection.shutdown(socket.SHUT_RDWR)
+                    except OSError: pass
+                    self.connection.close()
+                    return
+            if interactive_task_mode and request['method'] == 'tasks/get':
+                document = json.loads(payload)
+                if document['result']['status'] == 'input_required' and interactive_task_input is None:
+                    interactive_task_input = json.loads(json.dumps(document['result']))
+                with lock:
+                    updated = any(row['kind'] == 'interactive_update_committed' for row in events)
+                if mode in ['task_interactive_positive','task_interactive_mrtr'] and updated and not interactive_task_stale_sent:
+                    assert interactive_task_input is not None
+                    document['result'] = json.loads(json.dumps(interactive_task_input))
+                    interactive_task_stale_sent = True
+                    payload = json.dumps(document).encode()
+            if mode in ['task_changed_identity','task_interactive_changed_identity'] and request['method'] == 'tasks/get':
                 document = json.loads(payload)
                 document['result']['createdAt'] = '2099-01-01T00:00:00Z'
                 payload = json.dumps(document).encode()
-            if mode == 'task_expired' and request['method'] == 'tools/call':
+            if mode in ['task_expired','task_interactive_expired_task'] and request['method'] == 'tools/call':
                 document = json.loads(payload)
                 document['result']['createdAt'] = '2020-01-01T00:00:00Z'
                 document['result']['ttlMs'] = 1
+                payload = json.dumps(document).encode()
+            if mode == 'task_interactive_terminal' and request['method'] == 'tools/call':
+                # This independent TLS peer returns an already settled Task.
+                # Its expired retention must not start another observation.
+                document = json.loads(payload)
+                settled = document['result']
+                settled.update(status='completed', createdAt='2020-01-01T00:00:00Z',
+                    lastUpdatedAt='2020-01-01T00:00:00Z', ttlMs=1,
+                    result={'content':[{'type':'text','text':'completed at creation'}],'isError':False})
+                settled.pop('inputRequests', None)
                 payload = json.dumps(document).encode()
             if task_mode and request['method'] == 'tools/call':
                 with lock: events.append({'kind':'creation_response', 'time':time.monotonic()})
@@ -553,6 +666,7 @@ def run_cli(command, label, timeout=30):
     terminal = bytearray()
     approved = opened = interrupted = answered = False
     mrtr_reviewed = 0
+    task_reviewed = 0
     authorization = None
     try:
         child = subprocess.Popen([sys.executable, str(pathlib.Path(__file__).resolve()), 'terminal'] + arguments,
@@ -592,6 +706,18 @@ def run_cli(command, label, timeout=30):
                         answer = b'{"unrequested":{"roots":[]}}\n'
                     else:
                         answer = (json.dumps(mrtr_answer()) + '\n').encode()
+                    os.write(master, answer)
+            if interactive_task_mode and terminal.count(b'inputResponses> ') > task_reviewed:
+                task_reviewed += 1
+                assert resource.encode() in terminal and issuer.encode() in terminal
+                assert b'tools/call' in terminal and b'background_with_input' in terminal
+                assert MRTR_STATE.encode() not in terminal, 'opaque initial state crossed the review boundary'
+                if mode not in ['task_interactive_expired_grant','task_interactive_deadline']:
+                    if mode == 'task_interactive_cancel':
+                        answer = b'/cancel\n'
+                    else:
+                        key = 'initial' if task_creation_mrtr and task_reviewed == 1 else 'input'
+                        answer = (json.dumps({key:{'roots':[]}}) + '\n').encode()
                     os.write(master, answer)
             if control_mode and not answered and b'inputResponses> ' in terminal:
                 assert command[:2] == ['tasks','update'] and command[2].encode() in terminal
@@ -701,6 +827,35 @@ def run_cli(command, label, timeout=30):
                 assert child.returncode != 0 and document['success'] is False, (stdout, stderr)
                 expected_reviews = 0 if mode in ['mrtr_url','mrtr_manual_only','mrtr_saved'] else 2 if mode == 'mrtr_wrong_input' else 1
                 assert mrtr_reviewed == expected_reviews, (mrtr_reviewed, stdout, stderr)
+        elif mode in ['task_interactive_receipt','task_interactive_terminal']:
+            assert child.returncode == 0 and len(documents) == 1, (stdout, stderr)
+            assert document['resultType'] == 'task' and document['taskId']
+            if mode == 'task_interactive_receipt':
+                assert document['status'] in ['working','input_required']
+                assert task_reviewed == 1, 'receipt mode did not resolve only the initial MRTR'
+            else:
+                assert document['status'] == 'completed'
+                assert document['result']['content'][0]['text'] == 'completed at creation'
+                assert task_reviewed == 0, 'terminal creation requested input'
+        elif interactive_task_mode:
+            success = mode in ['task_interactive_positive','task_interactive_mrtr']
+            assert (child.returncode == 0) == success, (stdout, stderr)
+            assert len(documents) == 2, (stdout, stderr)
+            created, latest = documents
+            assert created['resultType'] == 'task' and created['taskId']
+            assert latest['taskId'] == created['taskId']
+            assert latest['createdAt'] == created['createdAt'], 'replacement identity escaped managed custody'
+            if success:
+                assert latest['status'] == 'completed', latest
+                assert not latest['result'].get('isError', False)
+                assert json.loads(latest['result']['content'][0]['text']) == {'roots':{'roots':[]}}
+                assert interactive_task_stale_sent, 'fixture did not exercise stale answered input'
+            else:
+                assert latest['status'] in ['working','input_required'], latest
+                assert stderr, 'interrupted interactive Task lost its diagnostic'
+            expected_reviews = (0 if mode in ['task_interactive_changed_identity','task_interactive_expired_task']
+                else 2 if mode == 'task_interactive_mrtr' else 1)
+            assert task_reviewed == expected_reviews, 'Task input was omitted or reviewed again after acknowledgement'
         elif task_mode and mode != 'task_core':
             assert document['resultType'] == 'task' and document['taskId'], document
             if mode == 'task_receipt':
@@ -866,6 +1021,10 @@ try:
     if control_mode:
         control_task_id, control_logins = run_task_controls()
         commands = []
+    elif interactive_task_mode:
+        commands = [(['call','background_with_input','--arguments','{"message":"oauth-task"}','--json',
+            '--accept-task' if mode == 'task_interactive_receipt' else '--wait',
+            '--interactive-input','--input-capability','roots'], 'interactive-task')]
     elif task_mode:
         tool = 'echo' if mode == 'task_core' else 'background_with_input' if mode == 'task_input' else 'background'
         arguments = {'message':'oauth-task'}
@@ -874,7 +1033,7 @@ try:
         commands = [(['call',tool,'--arguments',json.dumps(arguments),'--json',
             '--accept-task' if mode == 'task_receipt' else '--wait'], 'task')]
     for command, label in commands:
-        run_cli(command, label, timeout=8 if mode in ['mrtr_deadline','core_watch_deadline'] else 30)
+        run_cli(command, label, timeout=8 if mode in ['mrtr_deadline','core_watch_deadline','task_interactive_deadline'] else 30)
     if mode in ['core_watch_expired','core_watch_deadline']:
         settled = time.monotonic() + 2
         while True:
@@ -921,6 +1080,30 @@ try:
                 assert any(row['generation'] == 3 for row in reads), 'poll watch did not renew its command grant'
             if mode == 'task_controls_watch_reconnect':
                 assert len(reads) >= 4 and reads[3]['time'] - reads[2]['time'] >= 0.9, 'omitted pollIntervalMs caused an immediate reconnect read'
+    elif interactive_task_mode:
+        assert len(tokens) == 1 and tokens[0]['grant'] == 'authorization_code', 'interactive Task changed its login or active grant'
+        creating = [row for row in calls if row['method'] == 'tools/call']
+        assert len(creating) == (2 if task_creation_mrtr else 1), 'creating action was replayed'
+        assert all(row['generation'] == 1 for row in calls)
+        assert all(row['method'] != 'tasks/cancel' for row in calls), 'local observation cancellation changed remote work'
+        updates = [row for row in calls if row['method'] == 'tasks/update']
+        expect_update = mode in [
+            'task_interactive_positive','task_interactive_mrtr',
+            'task_interactive_update_unauthorized','task_interactive_lost_ack',
+        ]
+        assert len(updates) == int(expect_update), 'input update was duplicated or sent without review'
+        reads = [row for row in calls if row['method'] == 'tasks/get']
+        if mode in ['task_interactive_expired_task','task_interactive_receipt','task_interactive_terminal']:
+            assert reads == [], 'receipt, terminal or expired creation authorized another read'
+        else:
+            assert reads, 'interactive Task never reconciled its original receipt'
+            published = next(row for row in rows if row['kind'] == 'creation_response')
+            assert reads[0]['time'] - published['time'] >= 0.09, 'creation poll minimum was bypassed'
+            assert len({row['task_id'] for row in calls if row['method'].startswith('tasks/')}) == 1
+        if mode == 'task_interactive_changed_identity':
+            assert len(reads) == 1
+        if mode == 'task_interactive_lost_ack':
+            assert sum(row['kind'] == 'interactive_update_committed' for row in rows) == 1
     elif task_mode:
         assert sum(row['grant'] == 'authorization_code' for row in tokens) == 1
         assert sum(row['grant'] == 'refresh_token' for row in tokens) == (1 if mode == 'task_wait' else 0)

@@ -48,6 +48,11 @@ class Peer:
         self.semantic = None
         self.capabilities = None
         self.task_get_id = None
+        self.drive_ids = set()
+        self.drive_updates = 0
+        self.drive_repeated = False
+        self.drive_snapshot = None
+        self.drive_last_snapshot_at = None
 
     def respond(self, request):
         try:
@@ -64,7 +69,7 @@ class Peer:
             return None
         if request["method"] == "server/discover":
             capabilities = {"tools": {}, "resources": {}, "prompts": {}}
-            if self.method == "tasks/update":
+            if self.method == "tasks/update" or self.mode.startswith("drive_"):
                 capabilities["extensions"] = {"io.modelcontextprotocol/tasks": {}}
             return {"resultType": "complete", "supportedVersions": ["2026-07-28"],
                     "capabilities": capabilities,
@@ -72,6 +77,8 @@ class Peer:
                     "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "terminal-review-peer", "version": "1"}}}
         if self.method == "tasks/update":
             return self.task_response(request)
+        if self.mode.startswith("drive_"):
+            return self.drive_response(request)
         assert request["method"] == self.method, request
         params = request["params"]
         semantic = {key: value for key, value in params.items()
@@ -122,6 +129,104 @@ class Peer:
         else:
             result["messages"] = [{"role": "assistant", "content": {"type": "text", "text": "review completed"}}]
         return result
+
+    def drive_response(self, request):
+        from datetime import datetime, timezone
+        params = request["params"]
+        assert request["id"] not in self.drive_ids, "a wire request ID was reused"
+        self.drive_ids.add(request["id"])
+        assert params["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+        capabilities = params["_meta"]["io.modelcontextprotocol/clientCapabilities"]
+        assert capabilities["extensions"]["io.modelcontextprotocol/tasks"] == {}
+        assert "roots" in capabilities
+        if self.mode == "drive_unselected":
+            assert "sampling" not in capabilities and "elicitation" not in capabilities
+        else:
+            assert "sampling" in capabilities
+            assert "form" in capabilities["elicitation"] and "url" not in capabilities["elicitation"]
+        if request["method"] == "tools/call":
+            assert self.drive_snapshot is None, "accepted Task creation was repeated"
+            assert params["name"] == "review" and params["arguments"] == {"message": "unchanged"}
+            self.calls.append(request)
+            if len(self.calls) == 1:
+                assert "requestState" not in params and "inputResponses" not in params
+                return {"resultType": "input_required", "requestState": STATE + "initial",
+                        "ttlMs": -1, "cacheScope": "private",
+                        "inputRequests": {"initial": {"method": "roots/list"}}}
+            assert len(self.calls) == 2, "initial MRTR repeated more than its one admitted continuation"
+            assert params["requestState"] == STATE + "initial"
+            assert params["inputResponses"] == {"initial": {"roots": []}}
+            if self.mode == "drive_core_complete":
+                return {"resultType": "complete", "content": [{"type": "text", "text": "review completed"}],
+                        "isError": False, "ttlMs": 0, "cacheScope": "private"}
+            created = datetime.now(timezone.utc).isoformat()
+            self.drive_snapshot = {
+                "taskId": "task-reviewed", "createdAt": created, "lastUpdatedAt": created,
+                "status": "input_required", "ttlMs": 900 if self.mode == "drive_ttl" else None,
+                "pollIntervalMs": 80,
+                "inputRequests": {
+                    "form": {"method": "elicitation/create", "params": {
+                        "message": "Review this label; inert URL https://untrusted.example/ and bidi \u202e.",
+                        "requestedSchema": {"type": "object", "properties": {
+                            "label": {"type": "string", "minLength": 2}}, "required": ["label"]}}},
+                    "roots": {"method": "roots/list"},
+                    "sample": {"method": "sampling/createMessage", "params": {
+                        "messages": [{"role": "user", "content": {"type": "text", "text": "Supply a reviewed reply"}}],
+                        "maxTokens": 16}}}}
+            receipt = json.loads(json.dumps(self.drive_snapshot))
+            if self.mode == "drive_created_complete":
+                receipt["status"] = "completed"
+                del receipt["inputRequests"]
+                receipt["result"] = {"content": [{"type": "text", "text": "already completed"}],
+                                     "isError": False, "com.example/result": {"preserved": True}}
+            elif self.mode not in ("drive_receipt", "drive_created_input"):
+                receipt["status"] = "working"
+                del receipt["inputRequests"]
+            receipt.update(resultType="task")
+            receipt["_meta"] = {"com.example/receipt": "preserved"}
+            receipt["com.example/creation"] = {"preserved": True}
+            self.drive_last_snapshot_at = time.monotonic()
+            return receipt
+        assert self.drive_snapshot is not None, "Task operation preceded creation"
+        assert params["taskId"] == "task-reviewed" and "requestState" not in params
+        if request["method"] == "tasks/get":
+            # The first and every later authoritative read respect the current
+            # server minimum, including the first read after creation/update.
+            now = time.monotonic()
+            assert now - self.drive_last_snapshot_at >= 0.075, "Task polling minimum was shortened"
+            self.drive_last_snapshot_at = now
+            snapshot = json.loads(json.dumps(self.drive_snapshot))
+            snapshot["resultType"] = "complete"
+            if self.mode == "drive_changed_identity":
+                snapshot["createdAt"] = "2000-01-01T00:00:00Z"
+                return snapshot
+            if self.drive_updates == 0:
+                return snapshot
+            if self.drive_updates == 1 and not self.drive_repeated:
+                self.drive_repeated = True
+                if self.mode == "drive_changed_key":
+                    snapshot["inputRequests"]["form"]["params"]["message"] = "Changed descriptor under an answered key"
+                return snapshot
+            if self.drive_updates == 1:
+                snapshot["inputRequests"] = {"followup": {"method": "roots/list"}}
+                snapshot["lastUpdatedAt"] = datetime.now(timezone.utc).isoformat()
+                return snapshot
+            assert self.drive_updates == 2, "Task input update was repeated"
+            del snapshot["inputRequests"]
+            snapshot["status"] = "completed"
+            snapshot["lastUpdatedAt"] = datetime.now(timezone.utc).isoformat()
+            snapshot["result"] = {"content": [{"type": "text", "text": "review completed"}],
+                                  "isError": False, "com.example/result": {"preserved": True}}
+            return snapshot
+        assert request["method"] == "tasks/update", "unexpected automatic Task cancellation or other action"
+        assert set(params) == {"_meta", "taskId", "inputResponses"}, params
+        expected = answer() if self.drive_updates == 0 else {"followup": {"roots": []}}
+        assert params["inputResponses"] == expected, params
+        assert self.drive_updates < 2, "Task update was replayed"
+        self.drive_updates += 1
+        if self.mode == "drive_lost_update":
+            return None
+        return {"resultType": "complete"}
 
     def task_response(self, request):
         from datetime import datetime, timezone
@@ -384,7 +489,8 @@ def run(binary, directory, transport, method, mode):
         endpoint = ["--server", sys.executable]
         for argument in [str(pathlib.Path(__file__).resolve()), "peer", mode, method, str(log)]:
             endpoint += ["--server-arg=" + argument]
-    timeout = "2" if mode in ("timeout", "deadline", "task_deadline", "lost_update") else "8"
+    timeout = "2" if mode in ("timeout", "deadline", "task_deadline", "lost_update",
+                             "drive_timeout", "drive_lost_update") else "8"
     if method == "tasks/update":
         command = [binary, "tasks", "update", "task-reviewed", "--interactive"] + endpoint
         command += ["--timeout", timeout, "--json"]
@@ -393,8 +499,11 @@ def run(binary, directory, transport, method, mode):
                    "resources/read": ["read", "test://review"],
                    "prompts/get": ["prompt", "review", "--arguments", '{"name":"Ada"}']}[method]
         command = [binary] + command + endpoint + ["--protocol-policy", "modern-only", "--interactive-input",
-            "--input-capability", "roots", "--input-capability", "elicitation-form", "--input-capability", "sampling",
-            "--timeout", timeout, "--json"]
+            "--input-capability", "roots", "--timeout", timeout, "--json"]
+        if mode != "drive_unselected":
+            command += ["--input-capability", "elicitation-form", "--input-capability", "sampling"]
+        if mode.startswith("drive_"):
+            command += ["--accept-task" if mode == "drive_receipt" else "--wait"]
     if mode == "url_capability":
         command += ["--input-capability", "elicitation-url"]
     child = None
@@ -444,7 +553,30 @@ def run(binary, directory, transport, method, mode):
                 assert len(terminal) <= 512 * 1024
             while terminal.count(PROMPT) > prompts:
                 prompts += 1
-                if mode == "cancel":
+                if mode.startswith("drive_"):
+                    # Every Task callback reviews exactly one typed descriptor.
+                    # Parse the inert local review instead of assuming callback
+                    # scheduling order; the SDK may poll all three concurrently.
+                    displayed = bytes(terminal).rsplit(b"MCP input review. Peer text below is inert JSON.", 1)[1]
+                    document, _ = json.JSONDecoder().raw_decode(displayed.decode().lstrip())
+                    batch = document["inputRequests"]
+                    if "initial" in batch:
+                        assert prompts == 1 and set(batch) == {"initial"}
+                        os.write(master, b'{"initial":{"roots":[]}}\n')
+                    elif mode == "drive_cancel":
+                        os.write(master, b"/cancel\n")
+                    elif mode == "drive_signal":
+                        child.send_signal(signal.SIGINT)
+                    elif mode in ("drive_timeout", "drive_ttl"):
+                        pass
+                    else:
+                        assert set(batch) == {"input"}, "Task terminal reviews overlapped"
+                        kind = batch["input"]["method"]
+                        chosen = {"roots/list": answer()["roots"],
+                                  "elicitation/create": answer()["form"],
+                                  "sampling/createMessage": answer()["sample"]}[kind]
+                        os.write(master, json.dumps({"input": chosen}).encode() + b"\n")
+                elif mode == "cancel":
                     os.write(master, b"/cancel\n")
                 elif mode in ("signal", "terminate"):
                     child.send_signal(signal.SIGINT if mode == "signal" else signal.SIGTERM)
@@ -528,7 +660,55 @@ def run(binary, directory, transport, method, mode):
             assert json.dumps(websocket.endpoint).encode().replace(b"/", b"\\/") in terminal
         observed = requests(log, "tasks/get" if method == "tasks/update" else method)
         assert observed, "the selected operation never reached its peer"
-        if method == "tasks/update":
+        if mode.startswith("drive_"):
+            reads = requests(log, "tasks/get")
+            updates = requests(log, "tasks/update")
+            assert len(observed) == 2, "Task creation escaped its one initial MRTR continuation"
+            assert not requests(log, "tasks/cancel"), "local stopping cancelled remote work"
+            assert b"reviewed sample" not in stdout + stderr, "Task answers leaked into command output"
+            documents = [json.loads(line) for line in stdout.splitlines()]
+            assert documents, (stdout, stderr)
+            if mode == "drive_core_complete":
+                assert child.returncode == 0 and len(documents) == 1, (stdout, stderr)
+                assert documents[0]["resultType"] == "complete"
+                assert not reads and not updates and prompts == 1
+            else:
+                receipt = documents[0]
+                assert receipt["resultType"] == "task" and receipt["taskId"] == "task-reviewed"
+                assert receipt["_meta"]["com.example/receipt"] == "preserved"
+                assert receipt["com.example/creation"] == {"preserved": True}
+                if mode in ("drive_receipt", "drive_created_complete"):
+                    assert child.returncode == 0 and len(documents) == 1, (stdout, stderr)
+                    assert receipt["status"] == ("completed" if mode == "drive_created_complete" else "input_required")
+                    assert not reads and not updates and prompts == 1, "receipt/terminal creation unexpectedly drove Task inputs"
+                    if mode == "drive_created_complete":
+                        assert receipt["result"]["com.example/result"] == {"preserved": True}
+                else:
+                    assert len(documents) == 2, (stdout, stderr)
+                    latest = documents[-1]
+                    assert latest["taskId"] == receipt["taskId"]
+                    assert latest["createdAt"] == receipt["createdAt"], "replaced Task snapshot gained custody"
+                    assert "resultType" not in latest and "_meta" not in latest
+                    if mode in ("drive_happy", "drive_created_input"):
+                        assert child.returncode == 0, (stdout, stderr, terminal)
+                        assert latest["status"] == "completed"
+                        assert latest["result"]["com.example/result"] == {"preserved": True}
+                        assert len(updates) == 2 and prompts == 5, "repeated acknowledged inputs were reviewed or submitted twice"
+                        assert len(reads) == (3 if mode == "drive_created_input" else 4)
+                    else:
+                        assert child.returncode != 0 and b"Error:" in stderr, (stdout, stderr)
+                        assert len(updates) == (1 if mode in ("drive_lost_update", "drive_changed_key") else 0)
+                        if mode in ("drive_changed_identity", "drive_unselected"):
+                            assert prompts == 1, "invalid owner/capability reached a Task Host callback"
+                        elif mode in ("drive_changed_key", "drive_lost_update"):
+                            assert prompts == 4, "answered or uncertain input was repeated"
+                        else:
+                            assert prompts == 2, "cancellation failed to drop queued terminal callbacks"
+                        if mode in ("drive_cancel", "drive_signal"):
+                            assert b"[-32004]" in stderr, stderr
+                        if mode in ("drive_timeout", "drive_ttl", "drive_lost_update"):
+                            assert elapsed < 4, "Task review extended its original command or retention bound"
+        elif method == "tasks/update":
             updates = requests(log, "tasks/update")
             assert len(observed) == 1, "Task input snapshot was polled or replayed"
             assert b"reviewed sample" not in stdout + stderr, "Task answers leaked into command output"
@@ -662,6 +842,66 @@ fn interactive_cli_completes_tools_resources_and_prompts_on_the_original_connect
         for method in ["tools/call", "resources/read", "prompts/get"] {
             run(transport, method, "happy");
         }
+    }
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn interactive_task_calls_continue_initial_mrtr_then_drive_all_input_kinds_once() {
+    let mut transports = vec!["stdio", "http"];
+    if cfg!(feature = "websocket-experimental") {
+        transports.push("websocket");
+    }
+    for transport in transports {
+        for mode in [
+            "drive_happy",
+            "drive_created_input",
+            "drive_created_complete",
+            "drive_core_complete",
+            "drive_receipt",
+        ] {
+            run(transport, "tools/call", mode);
+        }
+    }
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn interactive_task_calls_preserve_receipts_when_review_is_cancelled_or_expires() {
+    let mut transports = vec!["stdio", "http"];
+    if cfg!(feature = "websocket-experimental") {
+        transports.push("websocket");
+    }
+    for transport in transports {
+        for mode in ["drive_cancel", "drive_signal", "drive_timeout", "drive_ttl"] {
+            run(transport, "tools/call", mode);
+        }
+    }
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn interactive_task_calls_refuse_replaced_identity_changed_keys_and_unselected_inputs() {
+    let mut transports = vec!["stdio", "http"];
+    if cfg!(feature = "websocket-experimental") {
+        transports.push("websocket");
+    }
+    for transport in transports {
+        for mode in ["drive_changed_identity", "drive_changed_key", "drive_unselected"] {
+            run(transport, "tools/call", mode);
+        }
+    }
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn interactive_task_calls_never_repeat_a_lost_input_update() {
+    let mut transports = vec!["stdio", "http"];
+    if cfg!(feature = "websocket-experimental") {
+        transports.push("websocket");
+    }
+    for transport in transports {
+        run(transport, "tools/call", "drive_lost_update");
     }
 }
 

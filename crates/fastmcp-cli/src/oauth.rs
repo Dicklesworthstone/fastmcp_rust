@@ -102,11 +102,6 @@ pub(super) fn validate_operation(
     }
     if connection.interactive_input {
         super::validate_operation_input_policy(connection)?;
-        if mode != CallTaskMode::Core {
-            return Err(McpError::invalid_params(
-                "interactive OAuth input is available for core call, read and prompt operations, without --accept-task or --wait",
-            ));
-        }
     } else if !connection.input_capability.is_empty() {
         return Err(McpError::invalid_params(
             "OAuth input capabilities require --interactive-input so review and continuation remain on the original login",
@@ -208,8 +203,14 @@ impl Connection {
         let session = terminal.oauth_login(cx, discovery).await?;
         let remaining = budget.remaining(cx)?;
         let builder = super::http_client_builder(plan, None)?
-            .capabilities(capabilities)
+            .capabilities(capabilities.clone())
             .request_timeout_policy(OperationBudget::request_policy(remaining)?);
+        #[cfg(feature = "tasks")]
+        let builder = if mode == CallTaskMode::Wait {
+            builder.reverse_request_handlers(terminal.task_input_handlers(&capabilities))
+        } else {
+            builder
+        };
         let client = ManagedHttpClient::new(session.clone(), builder, remaining)
             .map_err(managed_error)?;
         #[cfg(feature = "tasks")]
@@ -258,14 +259,14 @@ pub(super) async fn operation(
             super::operation_input_capabilities(&connection.input_capability),
         ).await?;
         let cancellation = McpRequestCancellation::new();
+        #[cfg(feature = "tasks")]
+        if method == "tools/call" && mode != CallTaskMode::Core {
+            return task_call(cx, &mut authorized, connection, &parameters, budget, mode, &cancellation).await;
+        }
         if connection.interactive_input {
             return authorized.terminal.managed_operation(
                 cx, &mut authorized.client, &cancellation, method, parameters,
             ).await.map(Some);
-        }
-        #[cfg(feature = "tasks")]
-        if method == "tools/call" && mode != CallTaskMode::Core {
-            return task_call(cx, &mut authorized, connection, &parameters, budget, mode, &cancellation).await;
         }
         let client = &mut authorized.client;
         let action = async {
@@ -312,18 +313,65 @@ async fn task_call(
     let name = parameters.get("name").and_then(serde_json::Value::as_str)
         .ok_or_else(|| McpError::invalid_params("task observation requires a tool name"))?;
     let arguments = parameters.get("arguments").cloned().unwrap_or_else(|| serde_json::json!({}));
-    let client = &mut authorized.client;
-    let created = authorized.terminal.wait(cx, cancellation, async {
-        budget.remaining(cx)?;
-        client.call_tool_final_outcome_with_cancellation(
-            cx, cancellation, name, arguments,
-        ).await.map_err(managed_error)
-    }).await?;
+    let created = if connection.interactive_input {
+        authorized.terminal.managed_task_call(
+            cx, &mut authorized.client, cancellation, parameters,
+        ).await?
+    } else {
+        let client = &mut authorized.client;
+        authorized.terminal.wait(cx, cancellation, async {
+            budget.remaining(cx)?;
+            client.call_tool_final_outcome_with_cancellation(
+                cx, cancellation, name, arguments,
+            ).await.map_err(managed_error)
+        }).await?
+    };
+    // Retain the exact admitted creation before publication consumes its
+    // envelope. A later authoritative read cannot substitute another identity
+    // or reset the original retention and first-poll bounds.
+    let accepted = match &created {
+        fastmcp_client::FinalToolCallOutcome::Task(result) if connection.interactive_input => {
+            Some(result.clone())
+        }
+        _ => None,
+    };
     let task = match super::prepare_task_call_result(connection, created, mode)? {
         super::TaskCallResult::Core(result) => return Ok(Some(result)),
         super::TaskCallResult::Published => return Ok(None),
         super::TaskCallResult::Observe(task) => task,
     };
+    // A terminal creation is already settled. Publish its outcome without
+    // consulting a later command budget or acquiring another credential.
+    if !matches!(task.task(),
+        fastmcp_protocol::tasks_extension::Task::Working(_)
+            | fastmcp_protocol::tasks_extension::Task::InputRequired { .. }
+    ) {
+        return super::emitted_operation_task_outcome(task.task()).map(|()| None);
+    }
+    if let Some(created) = accepted {
+        let driver = budget.remaining(cx)
+            .and_then(super::operation_task_drive_policy)
+            .and_then(|policy| authorized.client.task_driver_from_created(
+                cx, &created, policy,
+            ).map_err(managed_error));
+        let mut driver = match driver {
+            Ok(driver) => driver,
+            Err(error) => {
+                super::finish_operation_task_wait(connection, task.task(), Err(error))?;
+                return Ok(None);
+            }
+        };
+        // The driver owns the lifetime input ledger outside the cancellable
+        // wait. Managed HTTP guards terminal callbacks with the same credential
+        // as their update and reconciles the creation before new Host effects.
+        let outcome = authorized.terminal.wait(cx, cancellation, async {
+            authorized.client.drive_task_final_with_cancellation(
+                cx, cancellation, &mut driver,
+            ).await.map_err(managed_error)
+        }).await;
+        super::finish_operation_task_wait(connection, driver.task(), outcome)?;
+        return Ok(None);
+    }
     if !matches!(task.task(), fastmcp_protocol::tasks_extension::Task::Working(_)) {
         return super::emitted_operation_task_outcome(task.task()).map(|()| None);
     }
@@ -483,12 +531,15 @@ mod tests {
     }
 
     #[test]
-    fn oauth_interactive_input_requires_explicit_safe_capabilities_and_core_mode() {
+    fn oauth_interactive_input_requires_explicit_safe_capabilities_and_tasks_selection() {
         for capability in ["roots", "sampling", "elicitation-form"] {
             let connection = parse_operation(&["--interactive-input", "--input-capability", capability]);
             assert_eq!(validate_operation(&connection, CallTaskMode::Core).is_ok(), cfg!(unix));
             for mode in [CallTaskMode::Receipt, CallTaskMode::Wait] {
-                assert!(validate_operation(&connection, mode).is_err());
+                assert_eq!(
+                    validate_operation(&connection, mode).is_ok(),
+                    cfg!(all(unix, feature = "tasks")),
+                );
             }
         }
         let url = parse_operation(&["--interactive-input", "--input-capability", "elicitation-url"]);

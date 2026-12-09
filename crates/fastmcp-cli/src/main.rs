@@ -738,9 +738,11 @@ enum Commands {
         name: String,
         /// Observe an accepted Task on the same connection (Unix, modern-only).
         /// Emits acceptance, then the latest Task snapshot when observation ends;
-        /// --json emits one or two JSON lines. No callbacks, task cancellation,
-        /// or tool-call retries are performed. Transient HTTP failures allow up to
-        /// three extra read-only polls within the original timeout. Requires Tasks support.
+        /// --json emits one or two JSON lines. With --interactive-input, review
+        /// initial embedded inputs and accepted Task inputs on the same connection.
+        /// Otherwise observation stops when input is required. Task cancellation
+        /// and uncertain action retries are never automatic. Transient HTTP failures
+        /// allow three extra read-only polls within the original timeout. Requires Tasks support.
         /// Snapshot output to ordinary Unix pipes/sockets has a separate 250ms
         /// settlement bound; regular files/devices follow OS blocking behavior.
         #[arg(long, hide = !cfg!(feature = "tasks"))]
@@ -750,8 +752,9 @@ enum Commands {
         /// The server chooses whether to return a normal tool result or a Task.
         /// --json emits one document. For a Task, keep its taskId for tasks get
         /// or tasks watch against the same server and identity. Requires
-        /// modern-only and a peer advertising Tasks. A stdio server
-        /// is stopped on exit and must persist Tasks for a later process.
+        /// modern-only and a peer advertising Tasks. --interactive-input can
+        /// resolve initial embedded inputs; accepted Task inputs are left pending.
+        /// A stdio server is stopped on exit and must persist Tasks for a later process.
         #[arg(long, hide = !cfg!(feature = "tasks"), conflicts_with = "wait")]
         accept_task: bool,
         #[command(flatten)]
@@ -7418,14 +7421,13 @@ async fn cmd_operation(
         && (!cfg!(feature = "tasks")
             || !matches!(operation, CoreOperation::Call(_))
             || connection.protocol_policy != CliProtocolPolicy::ModernOnly
-            || !connection.input_capability.is_empty()
-            || connection.interactive_input
+            || (!connection.input_capability.is_empty() && !connection.interactive_input)
             || connection.resume_result_file.is_some()
             || connection.input_responses_file.is_some())
     {
         let flag = if mode == CallTaskMode::Wait { "--wait" } else { "--accept-task" };
         return Err(fastmcp_core::McpError::invalid_params(format!(
-            "call {flag} requires Tasks support and --protocol-policy modern-only, without manual input capabilities or resume files",
+            "call {flag} requires Tasks support and --protocol-policy modern-only; input capabilities require --interactive-input and saved resume files are unavailable",
         )));
     }
     let mut parameters = operation.parameters(arguments)?;
@@ -7562,6 +7564,13 @@ async fn stdio_operation(
             remaining.min(std::time::Duration::from_secs(120)),
         )?
         .request_timeout_policy(OperationBudget::request_policy(remaining)?);
+    #[cfg(feature = "tasks")]
+    let builder = match interaction.as_ref().filter(|_| mode == CallTaskMode::Wait) {
+        Some(interaction) => builder.reverse_request_handlers(interaction.task_input_handlers(
+            &operation_input_capabilities(&connection.input_capability),
+        )),
+        None => builder,
+    };
     let connect = async {
         builder
             .connect_stdio_with_cx(cx, server, &args)
@@ -7578,6 +7587,13 @@ async fn stdio_operation(
         let remaining = budget.remaining(cx)?;
         client.set_request_timeout_policy(OperationBudget::request_policy(remaining)?)?;
         if let Some(interaction) = interaction.as_mut() {
+            #[cfg(feature = "tasks")]
+            if mode != CallTaskMode::Core {
+                return Box::pin(interaction.stdio_task_operation(
+                    cx, &mut client, &cancellation, connection, parameters, mode,
+                ))
+                .await;
+            }
             return interaction
                 .stdio_operation(cx, &mut client, &cancellation, method, parameters)
                 .await
@@ -7648,6 +7664,13 @@ async fn http_operation(
     )?;
     let builder = http_client_builder(plan, connection.bearer_token_file.as_deref())?
         .capabilities(operation_input_capabilities(&connection.input_capability));
+    #[cfg(all(unix, feature = "tasks"))]
+    let builder = match interaction.as_ref().filter(|_| mode == CallTaskMode::Wait) {
+        Some(interaction) => builder.reverse_request_handlers(interaction.task_input_handlers(
+            &operation_input_capabilities(&connection.input_capability),
+        )),
+        None => builder,
+    };
     let remaining = budget.remaining(cx)?;
     let connect = asupersync::time::timeout(
         cx.now(),
@@ -7678,6 +7701,13 @@ async fn http_operation(
     let remaining = budget.remaining(cx)?;
     #[cfg(unix)]
     if let Some(interaction) = interaction.as_mut() {
+        #[cfg(feature = "tasks")]
+        if mode != CallTaskMode::Core {
+            return Box::pin(interaction.http_task_operation(
+                cx, &mut client, &cancellation, connection, parameters, mode,
+            ))
+            .await;
+        }
         return interaction
             .http_operation(cx, &mut client, &cancellation, method, parameters)
             .await
@@ -7899,6 +7929,22 @@ fn operation_task_wait_policy(
     remaining: std::time::Duration,
 ) -> McpResult<fastmcp_client::FinalTaskWaitPolicy> {
     fastmcp_client::FinalTaskWaitPolicy::new(remaining, 4096, std::time::Duration::from_secs(1))
+}
+
+/// Interactive Task driving adds finite update and lifetime input-ledger
+/// bounds to the original observation budget. The SDK owns deduplication,
+/// descriptor identity, retention and uncertain-update custody.
+#[cfg(all(unix, feature = "tasks"))]
+fn operation_task_drive_policy(
+    remaining: std::time::Duration,
+) -> McpResult<fastmcp_client::FinalTaskDrivePolicy> {
+    fastmcp_client::FinalTaskDrivePolicy::new(
+        operation_task_wait_policy(remaining)?,
+        32,
+        256,
+        1024 * 1024,
+        CLI_OUTPUT_MAX_BYTES,
+    )
 }
 
 #[cfg(feature = "tasks")]

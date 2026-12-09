@@ -1210,8 +1210,12 @@ uses the original connection. Terminal admission also precedes reading a
 WebSocket bearer-token file, and the retained connection receives bounded
 close handling after success, refusal, cancellation, or timeout.
 Interactive mode requires `modern-only` and an attached Unix controlling
-terminal; it cannot be combined with saved resume files, Tasks, completion,
-or legacy negotiation. If no suitable controlling terminal is
+terminal; it cannot be combined with saved resume files, completion, or legacy
+negotiation. With the `tasks` feature, `call --wait --interactive-input` also
+reviews input requested after Task creation and observes completion on that
+same connection. `call --accept-task --interactive-input` resolves initial
+input rounds, publishes the accepted Task receipt, and exits without observing
+or answering the Task. If no suitable controlling terminal is
 available, this mode fails before spawning a server or opening a connection.
 
 ### Interactive managed OAuth for HTTPS CLI commands (current source tree, Unix)
@@ -1252,8 +1256,8 @@ input batch. It accepts one JSON answer map keyed by all request IDs; `/cancel`
 stops without sending another continuation. Each round retains the original
 arguments, advertised capabilities, grant, and command deadline. Login time and
 human review consume that deadline, and credential expiry ends pending review.
-A rejected continuation is not refreshed or replayed. URL elicitation, saved
-continuation files, and interactive Task creation are not admitted on this path.
+A rejected continuation is not refreshed or replayed. URL elicitation and saved
+continuation files are not admitted on this path.
 
 SDK callers can use the managed client's `call_tool_with_async_mrtr_retry`,
 `read_resource_with_async_mrtr_retry`, and `get_prompt_with_async_mrtr_retry`
@@ -1265,11 +1269,24 @@ original operation's cancellation and credential lifetime.
 
 With the `tasks` feature, OAuth tool calls also support `--accept-task` to
 return the Task creation receipt immediately and `--wait` to publish that
-receipt before observing completion. Waiting retains the same managed login,
-renews its credential before a later status read when needed, and respects the
-original command timeout, Task retention and server polling interval. A failed
-read or local interruption preserves the latest admitted snapshot without
-repeating the tool call, submitting Task input, or cancelling remote work.
+receipt before observing completion. Ordinary waiting retains the same managed
+login and renews its credential before a later status read when needed.
+
+Add `--interactive-input` and explicit input capabilities to resolve initial
+input rounds on that login. With `--wait`, the command also reviews subsequent
+Task input, submits validated answers and waits for completion. Each Task input
+review uses the displayed local key `input`; the Task driver retains the
+server's actual input keys and assembles the update. Concurrent descriptors
+are reviewed one at a time, and an unchanged acknowledged input is not answered
+again. With `--accept-task`, input review ends when the creating call returns;
+the Task is neither observed nor updated.
+
+Interactive Task driving obtains the current credential before observation,
+then retains that grant across reads, human review and updates. Credential
+expiry ends the active drive. The original command timeout, Task identity,
+retention and server polling interval remain in force. A failed read or local
+interruption preserves the latest admitted snapshot; an uncertain update is
+not repeated, and local cancellation does not send `tasks/cancel`.
 
 An accepted Task can be revisited with `fastmcp tasks get`, `watch`, `update`, or
 `cancel` using the same explicit OAuth flags. Each command acquires its own
@@ -2157,9 +2174,10 @@ pipe writes retain their synchronous limits.
 ### Calling a tool and waiting for its Task (current source tree, optional)
 
 On Unix, build the CLI with `--features tasks` and use `call --wait` to keep
-the originating stdio process or HTTP client alive while an accepted Task
-finishes. The peer must support the Tasks extension, and the protocol policy
-must be explicitly `modern-only`:
+the originating stdio process, HTTP client, or WebSocket connection alive while
+an accepted Task finishes. WebSocket also requires `websocket-experimental`.
+The peer must support the Tasks extension, and the protocol policy must be
+explicitly `modern-only`:
 
 ```bash
 fastmcp call generate-report --wait --protocol-policy modern-only \
@@ -2180,11 +2198,37 @@ or copied creation-envelope metadata; completed result source is preserved.
 Treat this output as newline-delimited JSON, including on a failed command.
 
 Successful completion exits zero. Failed or cancelled Tasks, completed results
-with `isError: true`, input-required pauses, expired retention, and local
-observation failures exit nonzero. The accepted receipt remains available even
-when observation fails. Waiting submits no input, repeats no tool call, and
-does not send `tasks/cancel`. Manual input capabilities and continuation files
-cannot be combined with `--wait`.
+with `isError: true`, expired retention, and local observation failures exit
+nonzero. Without `--interactive-input`, an input-required pause also exits
+nonzero without submitting an answer. The accepted receipt remains available
+when observation fails. Waiting never repeats the creating call or sends
+`tasks/cancel`.
+
+Add `--interactive-input` and select the input capabilities the operator will
+answer to continue through initial input rounds and later Task inputs:
+
+```bash
+fastmcp call generate-report --wait --interactive-input \
+  --input-capability elicitation-form --protocol-policy modern-only \
+  --http-url http://127.0.0.1:8000/mcp \
+  --arguments '{"format":"pdf"}' --timeout 120 --json
+```
+
+Initial input rounds review the complete batch. After Task creation, the driver
+admits the whole batch before invoking any reviewer, then the terminal shows
+one descriptor at a time under the local key `input`. For example, answer a
+roots request with `{"input":{"roots":[]}}`; the driver maps that typed answer
+back to the original Task input key. It submits a complete validated update
+and performs an authoritative read before considering more input. Already
+acknowledged keys are retained for the lifetime of the driver, so repeated
+snapshots cannot prompt or submit the same input again. A changed descriptor
+under an existing key or an uncertain update stops automatic driving.
+
+The interactive driver permits up to 32 updates and 256 lifetime input keys
+with a 1 MiB input ledger. Human review shares the original command deadline
+and Task retention. `/cancel` or an interrupt stops local observation and
+preserves the receipt. Manual input capabilities without interactive review
+and saved continuation files remain incompatible with `--wait`.
 
 One `--timeout` covers connection setup, the creating call, and observation.
 Each admitted Task output has a separate settlement of up to 250 ms for
@@ -2448,6 +2492,21 @@ install the Host input callbacks, and attach a Task ID with a finite
 returns a `ManagedFinalTaskDriver`; driving resolves new roots, sampling, and
 elicitation inputs through those callbacks, submits their responses, and polls
 for completion. Both methods also have `_with_cancellation` variants.
+
+For a new tool call that may request input before creating its Task, use
+`call_tool_final_outcome_with_async_mrtr_retry` or its `_with_cancellation`
+variant. Select `with_tasks()` and the responder's input capabilities before
+the call. The existing native MRTR engine preserves the Tasks advertisement,
+original parameters, credential and absolute deadline across continuations,
+and returns the complete result or accepted Task without polling it.
+
+Publish the accepted receipt, then use
+`task_driver_from_created(cx, &created, policy)` on that same managed client.
+This local handoff performs no I/O and preserves the creation's identity,
+retention and initial polling floor. The subsequent guarded drive obtains
+the current credential and reads an authoritative matching snapshot before
+any input callback. A creation that is already terminal can be returned
+directly without another operation.
 
 Keep the same driver and managed client when continuing the Task. Its answered
 input ledger and cancellation state survive later invocations and credential

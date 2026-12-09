@@ -31,17 +31,39 @@ impl Connection {
         capabilities: ClientCapabilities,
         budget: OperationBudget,
     ) -> McpResult<Self> {
+        Self::connect_with_handlers(
+            cx,
+            url,
+            bearer,
+            protocol_policy,
+            capabilities,
+            fastmcp_client::ReverseRequestHandlers::new(),
+            budget,
+        )
+        .await
+    }
+
+    async fn connect_with_handlers(
+        cx: &Cx,
+        url: &str,
+        bearer: Option<&WebSocketBearerToken>,
+        protocol_policy: CliProtocolPolicy,
+        capabilities: ClientCapabilities,
+        handlers: fastmcp_client::ReverseRequestHandlers,
+        budget: OperationBudget,
+    ) -> McpResult<Self> {
         let remaining = budget.remaining(cx)?;
         let policy = OperationBudget::request_policy(remaining)?;
         asupersync::time::timeout(
             cx.now(),
             remaining,
-            Box::pin(Self::connect_with_policy(
+            Box::pin(Self::connect_with_policy_and_handlers(
                 cx,
                 url,
                 bearer,
                 protocol_policy,
                 capabilities,
+                handlers,
                 policy,
             )),
         )
@@ -57,6 +79,27 @@ impl Connection {
         bearer: Option<&WebSocketBearerToken>,
         protocol_policy: CliProtocolPolicy,
         capabilities: ClientCapabilities,
+        policy: fastmcp_client::RequestTimeoutPolicy,
+    ) -> McpResult<Self> {
+        Self::connect_with_policy_and_handlers(
+            cx,
+            url,
+            bearer,
+            protocol_policy,
+            capabilities,
+            fastmcp_client::ReverseRequestHandlers::new(),
+            policy,
+        )
+        .await
+    }
+
+    async fn connect_with_policy_and_handlers(
+        cx: &Cx,
+        url: &str,
+        bearer: Option<&WebSocketBearerToken>,
+        protocol_policy: CliProtocolPolicy,
+        capabilities: ClientCapabilities,
+        handlers: fastmcp_client::ReverseRequestHandlers,
         policy: fastmcp_client::RequestTimeoutPolicy,
     ) -> McpResult<Self> {
         validate_websocket_cli_policy(protocol_policy)?;
@@ -80,7 +123,7 @@ impl Connection {
         }
         if endpoint.tls {
             Ok(Self::Tls(Box::new(
-                connect_client(cx, protocol_policy, capabilities, policy, |factory_cx| {
+                connect_client(cx, protocol_policy, capabilities, handlers, policy, |factory_cx| {
                     let factory_cx = factory_cx.clone();
                     async move {
                         let transport = match bearer {
@@ -100,7 +143,7 @@ impl Connection {
             )))
         } else {
             Ok(Self::Plain(Box::new(
-                connect_client(cx, protocol_policy, capabilities, policy, |factory_cx| {
+                connect_client(cx, protocol_policy, capabilities, handlers, policy, |factory_cx| {
                     let factory_cx = factory_cx.clone();
                     async move {
                         AsyncWsClientTransport::connect(&factory_cx, url)
@@ -156,6 +199,7 @@ async fn connect_client<IO, F, Fut>(
     cx: &Cx,
     protocol_policy: CliProtocolPolicy,
     capabilities: ClientCapabilities,
+    handlers: fastmcp_client::ReverseRequestHandlers,
     policy: fastmcp_client::RequestTimeoutPolicy,
     mut fresh_transport: F,
 ) -> McpResult<WebSocketClient<IO>>
@@ -169,6 +213,7 @@ where
             protocol_policy.protocol_policy(),
         ))
         .capabilities(capabilities)
+        .reverse_request_handlers(handlers)
         .request_timeout_policy(policy);
     // The native Auto driver owns fallback eligibility, first-connection
     // cleanup and the shared deadline. Every factory invocation receives its
@@ -334,12 +379,23 @@ pub(super) async fn operation(
     #[cfg(unix)]
     let cancellation = McpRequestCancellation::new();
     let bearer = read_websocket_bearer_token(url, connection.bearer_token_file.as_deref())?;
-    let connect = Connection::connect(
+    let capabilities = operation_input_capabilities(&connection.input_capability);
+    #[cfg(all(unix, feature = "tasks"))]
+    let handlers = interaction
+        .as_ref()
+        .filter(|_| mode == CallTaskMode::Wait)
+        .map_or_else(fastmcp_client::ReverseRequestHandlers::new, |interaction| {
+            interaction.task_input_handlers(&capabilities)
+        });
+    #[cfg(not(all(unix, feature = "tasks")))]
+    let handlers = fastmcp_client::ReverseRequestHandlers::new();
+    let connect = Connection::connect_with_handlers(
         cx,
         url,
         bearer.as_ref(),
         connection.protocol_policy,
-        operation_input_capabilities(&connection.input_capability),
+        capabilities,
+        handlers,
         budget,
     );
     #[cfg(unix)]
@@ -352,6 +408,23 @@ pub(super) async fn operation(
     let acquisition = async {
         #[cfg(unix)]
         if let Some(interaction) = interaction.as_mut() {
+            #[cfg(feature = "tasks")]
+            if mode != CallTaskMode::Core {
+                return match &mut client {
+                    Connection::Plain(client) => {
+                        Box::pin(interaction.websocket_task_operation(
+                            cx, client, &cancellation, connection, parameters, mode,
+                        ))
+                        .await
+                    }
+                    Connection::Tls(client) => {
+                        Box::pin(interaction.websocket_task_operation(
+                            cx, client, &cancellation, connection, parameters, mode,
+                        ))
+                        .await
+                    }
+                };
+            }
             let result = match &mut client {
                 Connection::Plain(client) => {
                     Box::pin(interaction.websocket_operation(

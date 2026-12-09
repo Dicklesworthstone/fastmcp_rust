@@ -5781,17 +5781,22 @@ mod interactive_input_admission {
         }
     }
 
+    #[cfg(not(feature = "tasks"))]
     #[test]
-    fn interactive_input_cannot_join_task_creation_or_completion_commands() {
+    fn interactive_task_input_requires_compiled_tasks_support() {
         for task_flag in ["--wait", "--accept-task"] {
             assert_refused_before_contact(
                 &["call", "review", task_flag],
                 "modern-only",
                 &["--input-capability", "roots"],
                 &["stdio", "http"],
-                &["without manual input capabilities", "FeatureUnavailable"],
+                &["requires Tasks support", "FeatureUnavailable"],
             );
         }
+    }
+
+    #[test]
+    fn interactive_input_cannot_join_completion_commands() {
         assert_refused_before_contact(
             &[
                 "complete",
