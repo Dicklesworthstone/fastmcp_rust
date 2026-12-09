@@ -841,7 +841,7 @@ fn managed_apps_authenticated_json_sse_mrtr_resource_and_teardown() {
                         json!({
                             "resultType":"complete", "contents":[{
                                 "uri":"resource://document","text":"protected document"
-                            }]
+                            }], "ttlMs":0, "cacheScope":"private"
                         }),
                         sse,
                     )

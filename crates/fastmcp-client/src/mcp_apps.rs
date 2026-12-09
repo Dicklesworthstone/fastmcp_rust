@@ -6641,7 +6641,11 @@ exec sleep 10
                 json!({"content": vec![json!({"type": "text", "text": text}); blocks]})
             }
             McpAppsRoutedMethod::ResourcesRead => {
-                json!({"contents": vec![json!({"uri": "test://private", "text": text}); blocks]})
+                json!({
+                    "contents": vec![json!({"uri": "test://private", "text": text}); blocks],
+                    "ttlMs": 0,
+                    "cacheScope": "private"
+                })
             }
             _ => panic!("large completion fixture requires a tool or resource"),
         }
@@ -8263,7 +8267,7 @@ exec sleep 10
             server_input_required("tool-state"),
             server_input_complete(),
             server_input_required("resource-state"),
-            json!({"resultType":"complete","contents":[{"uri":"test://private","text":"read completed"}]}),
+            json!({"resultType":"complete","contents":[{"uri":"test://private","text":"read completed"}],"ttlMs":0,"cacheScope":"private"}),
         ]);
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -8281,7 +8285,7 @@ exec sleep 10
             })).await;
             assert_eq!(tool["result"], json!({"content":[{"type":"text","text":"completed core operation"}]}));
             let read = stateful_wire_request(&mut host, &mut view, &cx, "view-read", "resources/read", json!({"uri":"test://private"})).await;
-            assert_eq!(read["result"], json!({"contents":[{"uri":"test://private","text":"read completed"}]}));
+            assert_eq!(read["result"], json!({"contents":[{"uri":"test://private","text":"read completed"}],"ttlMs":0,"cacheScope":"private"}));
             assert_eq!(*calls.lock().unwrap(), vec![
                 json!({"params":{"name":"server_echo","arguments":{"value":7}},"state":"tool-state"}),
                 json!({"params":{"uri":"test://private"},"state":"resource-state"}),
@@ -8811,7 +8815,7 @@ case "$resumed" in *'"method":"resources/read"'*) ;; *) exit 102 ;; esac
 case "$resumed" in *'"requestState":"stdio-state-only"'*) ;; *) exit 102 ;; esac
 case "$resumed" in *'"uri":"test://private"'*) ;; *) exit 102 ;; esac
 case "$resumed" in *inputResponses*|*stdio-sampling-state*|*view-read*) exit 103 ;; esac
-printf '%s\n' '{"jsonrpc":"2.0","id":6,"result":{"resultType":"complete","contents":[{"uri":"test://private","text":"stdio read completed"}]}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":6,"result":{"resultType":"complete","contents":[{"uri":"test://private","text":"stdio read completed"}],"ttlMs":0,"cacheScope":"private"}}'
 IFS= read -r ping || exit 104
 case "$ping" in *'"id":7'*) ;; *) exit 105 ;; esac
 case "$ping" in *'"method":"server/discover"'*) ;; *) exit 105 ;; esac
