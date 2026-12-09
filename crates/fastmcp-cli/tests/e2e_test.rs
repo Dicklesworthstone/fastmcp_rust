@@ -3474,12 +3474,23 @@ fn e2e_cli_test_http_modern_uses_discovery_and_only_advertised_catalogs() {
             );
             assert_eq!(report["tests"][3]["details"], "1 resources");
             assert_eq!(report["tests"][4]["details"], "1 prompts");
-            if !malformed_templates {
+            if malformed_templates {
+                assert!(
+                    report["tests"][5]["error"]
+                        .as_str()
+                        .is_some_and(|error| !error.is_empty())
+                );
+            } else {
                 assert_eq!(
                     report["tests"][5]["details"],
                     "1 resource templates in the bounded first page; more were omitted"
                 );
             }
+        } else {
+            assert_eq!(
+                report["tests"][5]["details"],
+                "server did not advertise resources"
+            );
         }
     }
 }
@@ -3521,6 +3532,8 @@ fn e2e_cli_test_http_legacy_only_and_authorized_auto_fallback() {
         assert_eq!(report["tests"][2]["details"], "1 tools");
         assert_eq!(report["tests"][3]["skipped"], true);
         assert_eq!(report["tests"][4]["skipped"], true);
+        assert_eq!(report["tests"][5]["name"], "list_resource_templates");
+        assert_eq!(report["tests"][5]["skipped"], true);
     }
 }
 
@@ -5197,6 +5210,7 @@ fn e2e_test_json_report_against_compiled_fastmcp_server() {
         ("list_tools", "2 tools"),
         ("list_resources", "1 resources"),
         ("list_prompts", "1 prompts"),
+        ("list_resource_templates", "0 resource templates"),
     ] {
         let result = tests
             .iter()
@@ -5773,7 +5787,12 @@ mod shipped_pair {
     }
 
     fn assert_catalog_tests_ran(report: &serde_json::Value) {
-        for name in ["list_tools", "list_resources", "list_prompts"] {
+        for name in [
+            "list_tools",
+            "list_resources",
+            "list_prompts",
+            "list_resource_templates",
+        ] {
             let entry = test_entry(report, name);
             assert_ne!(entry["skipped"], true, "`{name}` must run: {entry}");
             assert_eq!(entry["success"], true, "`{name}` must pass: {entry}");

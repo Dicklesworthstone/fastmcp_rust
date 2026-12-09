@@ -417,6 +417,7 @@ fn websocket_cli_test_probes_real_catalogs_and_closes() {
     assert_eq!(tests[0]["details"], "protocol 2026-07-28 over WebSocket");
     assert_eq!(tests[3]["details"], "1 resources");
     assert_eq!(tests[4]["details"], "1 prompts");
+    assert_eq!(tests[5]["details"], "0 resource templates");
     assert_eq!(tests[6]["details"], "WebSocket connection closed");
     let methods: Vec<_> = fixture
         .requests()
@@ -915,11 +916,12 @@ enum ConnectivityPeerMode {
     NoCatalogs,
     QuietLiveness,
     ForgedTimeout,
+    ResourceTemplates { malformed: bool },
 }
 
 /// The positive full-server case above uses the shipped framework fixture.
-/// These peers vary only the advertised catalog or liveness behavior through
-/// production HTTP Upgrade and WebSocket framing, and observe actual closure.
+/// These peers vary the advertised catalog, template reply, or liveness
+/// behavior through production WebSocket framing and observe actual closure.
 fn connectivity_peer(mode: ConnectivityPeerMode) -> (String, std::thread::JoinHandle<Vec<String>>) {
     let (ready, address) = mpsc::sync_channel(1);
     let peer = std::thread::spawn(move || {
@@ -966,7 +968,11 @@ fn connectivity_peer(mode: ConnectivityPeerMode) -> (String, std::thread::JoinHa
                         json!({"jsonrpc": "2.0", "id": index + 1, "result": {
                             "resultType": "complete",
                             "supportedVersions": ["2026-07-28"],
-                            "capabilities": {},
+                            "capabilities": if matches!(mode, ConnectivityPeerMode::ResourceTemplates { .. }) {
+                                json!({"resources": {}})
+                            } else {
+                                json!({})
+                            },
                             "_meta": {"io.modelcontextprotocol/serverInfo": {
                                 "name": "connectivity-peer", "version": "1",
                             }},
@@ -975,6 +981,59 @@ fn connectivity_peer(mode: ConnectivityPeerMode) -> (String, std::thread::JoinHa
                         }})
                     };
                     transport.send(&cx, &serde_json::from_value(response).unwrap()).await.unwrap();
+                }
+                if let ConnectivityPeerMode::ResourceTemplates { malformed } = mode {
+                    let templates = if malformed {
+                        json!({})
+                    } else {
+                        json!([{"uriTemplate": "test://probe/{name}", "name": "probe-template"}])
+                    };
+                    for (id, method, result) in [
+                        (
+                            3,
+                            "resources/list",
+                            json!({
+                                "resultType": "complete",
+                                "resources": [
+                                    {"uri": "test://probe", "name": "probe-resource"}
+                                ],
+                                "ttlMs": 0,
+                                "cacheScope": "private",
+                            }),
+                        ),
+                        (
+                            4,
+                            "resources/templates/list",
+                            json!({
+                                "resultType": "complete",
+                                "resourceTemplates": templates,
+                                "nextCursor": "more-templates",
+                                "ttlMs": 0,
+                                "cacheScope": "private",
+                            }),
+                        ),
+                    ] {
+                        let fastmcp_protocol::JsonRpcMessage::Request(request) =
+                            transport.recv(&cx).await.unwrap()
+                        else {
+                            panic!("catalog probe must be a request");
+                        };
+                        assert_eq!(request.method, method);
+                        assert_eq!(request.id, Some(fastmcp_protocol::RequestId::Number(id)));
+                        assert!(
+                            request
+                                .params
+                                .as_ref()
+                                .and_then(|params| params.get("cursor"))
+                                .is_none()
+                        );
+                        methods.push(request.method);
+                        let response = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                        transport
+                            .send(&cx, &serde_json::from_value(response).unwrap())
+                            .await
+                            .unwrap();
+                    }
                 }
                 loop {
                     match transport.recv(&cx).await {
@@ -1009,8 +1068,60 @@ fn websocket_cli_test_unadvertised_catalogs_are_skipped() {
         assert_eq!(test["skipped"], true);
         assert!(test["details"].as_str().unwrap().starts_with("server did not advertise"));
     }
+    assert_eq!(tests[5]["name"], "list_resource_templates");
+    assert_eq!(tests[6]["name"], "cleanup");
     assert_eq!(tests[6]["success"], true);
     assert_eq!(peer.join().unwrap(), ["server/discover", "server/discover", "close"]);
+}
+
+#[test]
+fn websocket_cli_test_resource_templates_are_bounded_and_validated() {
+    for malformed in [false, true] {
+        let (endpoint, peer) =
+            connectivity_peer(ConnectivityPeerMode::ResourceTemplates { malformed });
+        let output = run_connectivity_test(&endpoint, 2, 3);
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(malformed)),
+            "{}",
+            stderr_str(&output)
+        );
+        assert_eq!(
+            peer.join().unwrap(),
+            [
+                "server/discover",
+                "server/discover",
+                "resources/list",
+                "resources/templates/list",
+                "close",
+            ]
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["schema"], "fastmcp.cli.test/v1");
+        assert_eq!(report["success"], !malformed);
+        let tests = report["tests"].as_array().unwrap();
+        assert_eq!(tests[3]["name"], "list_resources");
+        assert_eq!(tests[3]["success"], true);
+        assert_eq!(tests[3]["details"], "1 resources");
+        assert_eq!(tests[5]["name"], "list_resource_templates");
+        assert_ne!(tests[5]["skipped"], true);
+        assert_eq!(tests[5]["success"], !malformed);
+        if malformed {
+            assert!(
+                tests[5]["error"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("WebSocket MCP probe failed")
+            );
+        } else {
+            assert_eq!(
+                tests[5]["details"],
+                "1 resource templates in the bounded first page; more were omitted"
+            );
+        }
+        assert_eq!(tests[6]["name"], "cleanup");
+        assert_eq!(tests[6]["success"], true);
+    }
 }
 
 #[test]
