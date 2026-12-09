@@ -68659,7 +68659,13 @@ mod lib_unit_tests {
                 );
                 control.release();
                 assert!(control.wait_for_finished(Duration::from_secs(2)));
-                let cleanup_deadline = cx.now().saturating_add_nanos(2_000_000_000);
+                // Same anti-hang watchdog class as the cleanup pump above: an
+                // upper bound on real wall time while the released region drains.
+                // It asserts no postcondition -- the loop's exit condition does --
+                // so reusing RETURNING_PUMP_WATCHDOG_NANOS keeps a genuine
+                // non-drain failing loudly without flaking under parallel host
+                // load (bd-n3m6v).
+                let cleanup_deadline = cx.now().saturating_add_nanos(RETURNING_PUMP_WATCHDOG_NANOS);
                 while !active_requests_for_assert
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
