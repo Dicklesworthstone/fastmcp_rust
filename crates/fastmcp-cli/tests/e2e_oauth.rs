@@ -664,6 +664,7 @@ def run_cli(command, label, timeout=30):
     termios.tcsetattr(slave, termios.TCSANOW, settings)
     child = None
     terminal = bytearray()
+    inert = lambda text: text.replace('/', '\\/').encode()
     approved = opened = interrupted = answered = False
     mrtr_reviewed = 0
     task_reviewed = 0
@@ -690,15 +691,15 @@ def run_cli(command, label, timeout=30):
                 assert len(terminal) < 128 * 1024
             if not approved and b'oauth-authorize> ' in terminal:
                 if core_watch_mode:
-                    assert b'subscriptions/listen' in terminal and b'test://status' in terminal
+                    assert inert('subscriptions/listen') in terminal and inert('test://status') in terminal
                 approved = True
                 os.write(master, b'no\n' if mode == 'decline' else b'yes\n')
             if mrtr_mode and terminal.count(b'inputResponses> ') > mrtr_reviewed:
                 mrtr_reviewed += 1
-                assert resource.encode() in terminal and issuer.encode() in terminal
+                assert inert(resource) in terminal and inert(issuer) in terminal
                 method = {'call':'tools/call','read':'resources/read','prompt':'prompts/get'}[command[0]]
-                assert method.encode() in terminal and command[1].encode() in terminal
-                assert MRTR_STATE.encode() not in terminal, 'opaque continuation state was displayed'
+                assert inert(method) in terminal and inert(command[1]) in terminal
+                assert MRTR_STATE.encode() not in terminal and inert(MRTR_STATE) not in terminal, 'opaque continuation state was displayed'
                 if mode not in ['mrtr_expired','mrtr_deadline']:
                     if mode == 'mrtr_cancel' or (mode == 'mrtr_wrong_input' and mrtr_reviewed > 1):
                         answer = b'/cancel\n'
@@ -709,9 +710,9 @@ def run_cli(command, label, timeout=30):
                     os.write(master, answer)
             if interactive_task_mode and terminal.count(b'inputResponses> ') > task_reviewed:
                 task_reviewed += 1
-                assert resource.encode() in terminal and issuer.encode() in terminal
-                assert b'tools/call' in terminal and b'background_with_input' in terminal
-                assert MRTR_STATE.encode() not in terminal, 'opaque initial state crossed the review boundary'
+                assert inert(resource) in terminal and inert(issuer) in terminal
+                assert inert('tools/call') in terminal and inert('background_with_input') in terminal
+                assert MRTR_STATE.encode() not in terminal and inert(MRTR_STATE) not in terminal, 'opaque initial state crossed the review boundary'
                 if mode not in ['task_interactive_expired_grant','task_interactive_deadline']:
                     if mode == 'task_interactive_cancel':
                         answer = b'/cancel\n'
