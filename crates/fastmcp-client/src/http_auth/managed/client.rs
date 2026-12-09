@@ -624,15 +624,19 @@ impl ManagedHttpClient {
         let previous = self.connection.take();
         let session = self.session.clone();
         let builder = self.builder.clone();
+        fn require_send<F: std::future::Future + Send>(f: F) -> F {
+            f
+        }
         let guarded = session.await_active(
             cx,
             cancellation,
             deadline,
             None,
-            Box::pin(async {
-                let snapshot = session
-                    .credential_with_cancellation(cx, cancellation)
-                    .await?;
+            Box::pin(require_send(async {
+                let snapshot = require_send(
+                    session.credential_with_cancellation(cx, cancellation),
+                )
+                .await?;
                 let generation = snapshot.generation();
                 if continuation
                     && previous
@@ -644,65 +648,64 @@ impl ManagedHttpClient {
                 // Scope/credential changes invalidate the entire ordinary client,
                 // including its discovery capabilities and response/catalog caches.
                 let reusable = previous.filter(|old| old.generation == generation);
-                session
-                    .await_credential(
-                        cx,
-                        cancellation,
-                        deadline,
-                        snapshot.expires_at(),
-                        &snapshot.credential.revoked,
-                        Box::pin(async {
-                            let (mut client, mut cursors) = match reusable {
-                                Some(connection) => (connection.client, connection.cursors),
-                                None => match builder
-                                    .http_bearer_credential(snapshot.credential().clone())
-                                    .connect_http_client_with_cx(cx)
-                                    .await
-                                {
-                                    Ok(client) => (client, CursorLedger::default()),
-                                    Err(_) => return Ok(Err(ManagedHttpClientError::Connection)),
-                                },
-                            };
-                            let wire_cursor = match catalog {
-                                Some((kind, cursor)) => match cursors.take(kind, cursor) {
-                                    Ok(cursor) => cursor,
-                                    Err(error) => return Ok(Err(error)),
-                                },
-                                None => None,
-                            };
-                            let callbacks = callbacks::CallbackBoundary::new(
-                                &session,
-                                cancellation,
-                                deadline,
-                                &snapshot,
-                            );
-                            let result = callbacks
-                                .dispatch(cx, call, &mut client, wire_cursor.as_deref())
-                                .await;
-                            let mut value = match result {
-                                // A failed traversal never restores its connection
-                                // or releases a successful partial catalog.
-                                Ok(CallResult::Catalog(Err(error))) => return Ok(Err(error)),
-                                Ok(value) => value,
-                                Err(error) => return Ok(Err(request_error(error))),
-                            };
-                            if let Some((kind, _)) = catalog {
-                                if let Err(error) = value.publish_catalog(&mut cursors, kind) {
-                                    return Ok(Err(error));
-                                }
+                require_send(session.await_credential(
+                    cx,
+                    cancellation,
+                    deadline,
+                    snapshot.expires_at(),
+                    &snapshot.credential.revoked,
+                    Box::pin(require_send(async {
+                        let (mut client, mut cursors) = match reusable {
+                            Some(connection) => (connection.client, connection.cursors),
+                            None => match builder
+                                .http_bearer_credential(snapshot.credential().clone())
+                                .connect_http_client_with_cx(cx)
+                                .await
+                            {
+                                Ok(client) => (client, CursorLedger::default()),
+                                Err(_) => return Ok(Err(ManagedHttpClientError::Connection)),
+                            },
+                        };
+                        let wire_cursor = match catalog {
+                            Some((kind, cursor)) => match cursors.take(kind, cursor) {
+                                Ok(cursor) => cursor,
+                                Err(error) => return Ok(Err(error)),
+                            },
+                            None => None,
+                        };
+                        let callbacks = callbacks::CallbackBoundary::new(
+                            &session,
+                            cancellation,
+                            deadline,
+                            &snapshot,
+                        );
+                        let result = callbacks
+                            .dispatch(cx, call, &mut client, wire_cursor.as_deref())
+                            .await;
+                        let mut value = match result {
+                            // A failed traversal never restores its connection
+                            // or releases a successful partial catalog.
+                            Ok(CallResult::Catalog(Err(error))) => return Ok(Err(error)),
+                            Ok(value) => value,
+                            Err(error) => return Ok(Err(request_error(error))),
+                        };
+                        if let Some((kind, _)) = catalog {
+                            if let Err(error) = value.publish_catalog(&mut cursors, kind) {
+                                return Ok(Err(error));
                             }
-                            Ok(Ok((
-                                value,
-                                Connection {
-                                    client,
-                                    generation,
-                                    cursors,
-                                },
-                            )))
-                        }),
-                    )
-                    .await
-            }),
+                        }
+                        Ok(Ok((
+                            value,
+                            Connection {
+                                client,
+                                generation,
+                                cursors,
+                            },
+                        )))
+                    })),
+                ))
+                .await
+            })),
         );
         // Heap the outer guard rather than awaiting it inline. `await_active`
         // wraps the whole two-layer credential guard, and `perform` holds its
@@ -714,7 +717,7 @@ impl ManagedHttpClient {
         // measured and is a NO-OP, because dispatch already runs inside the
         // `Box::pin(async { .. })` closures above, so boxing it just nests one
         // allocation inside another. Every future size came back byte-identical.
-        let guarded = Box::pin(guarded).await?;
+        let guarded = require_send(Box::pin(guarded)).await?;
         let (value, connection) = guarded?;
         // Both managed guards have made their final cancellation/expiry checks.
         // Failed or abandoned requests never restore their connection or cache.

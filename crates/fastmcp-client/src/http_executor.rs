@@ -1067,10 +1067,17 @@ impl HttpResponseTimeoutPolicy {
     }
 }
 
-struct LiveCredentialGuard {
-    credential: Arc<crate::http_auth::BoundBearerCredential>,
+struct LiveCredentialWaits {
     revoked_wait: Pin<Box<dyn Future<Output = ()> + Send>>,
     owner_wait: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+struct LiveCredentialGuard {
+    credential: Arc<crate::http_auth::BoundBearerCredential>,
+    // `Mutex::get_mut` provides zero-lock `&mut` polling while keeping
+    // `HttpResponseDeadline` and `ModernHttpResponseStream` `Sync` without
+    // unsafe code.
+    waits: std::sync::Mutex<LiveCredentialWaits>,
     expiry_deadline: Option<Time>,
 }
 
@@ -1087,8 +1094,10 @@ impl LiveCredentialGuard {
         });
         Self {
             credential,
-            revoked_wait,
-            owner_wait,
+            waits: std::sync::Mutex::new(LiveCredentialWaits {
+                revoked_wait,
+                owner_wait,
+            }),
             expiry_deadline: None,
         }
     }
@@ -1106,10 +1115,14 @@ impl LiveCredentialGuard {
         cx: &mut Context<'_>,
     ) -> Result<Option<Time>, ModernHttpExecutorError> {
         self.check()?;
-        if self.revoked_wait.as_mut().poll(cx).is_ready() {
+        let waits = self
+            .waits
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if waits.revoked_wait.as_mut().poll(cx).is_ready() {
             return Err(ModernHttpExecutorError::CredentialUnavailable);
         }
-        if let Some(owner_wait) = &mut self.owner_wait
+        if let Some(owner_wait) = &mut waits.owner_wait
             && owner_wait.as_mut().poll(cx).is_ready()
         {
             return Err(ModernHttpExecutorError::CredentialUnavailable);
@@ -16480,6 +16493,15 @@ mod tests {
                 last_progress: None,
                 live_credential: None,
             }
+        }
+
+        #[test]
+        fn response_deadline_and_stream_remain_send_and_sync() {
+            const fn assert_send_sync<T: Send + Sync>() {}
+            assert_send_sync::<HttpResponseDeadline>();
+            assert_send_sync::<crate::http_executor::ModernHttpBody>();
+            assert_send_sync::<crate::http_executor::ModernHttpNativeResponse>();
+            assert_send_sync::<crate::http_executor::ModernHttpResponseStream>();
         }
 
         #[test]

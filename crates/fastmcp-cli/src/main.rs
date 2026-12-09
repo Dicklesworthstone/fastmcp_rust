@@ -10686,7 +10686,7 @@ async fn cmd_inspect(
 async fn bounded_stdio_catalogs<T>(
     cx: &Cx,
     budget: OperationBudget,
-    catalogs: impl std::future::Future<Output = McpResult<T>>,
+    catalogs: impl std::future::Future<Output = McpResult<T>> + Send,
 ) -> McpResult<T> {
     cx.checkpoint()
         .map_err(|_| fastmcp_core::McpError::request_cancelled())?;

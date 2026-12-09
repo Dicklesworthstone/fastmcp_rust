@@ -54,6 +54,7 @@ impl Arguments {
             || !self.oauth_scope.is_empty()
     }
 
+    #[cfg(feature = "tasks")]
     pub(super) const fn has_client_id(&self) -> bool {
         self.oauth_client_id.is_some()
     }
