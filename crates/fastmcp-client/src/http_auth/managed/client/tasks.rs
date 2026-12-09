@@ -431,7 +431,7 @@ impl ManagedHttpClient {
         self
     }
 
-    fn admit_tasks(
+    pub(super) fn admit_tasks(
         &self,
         cx: &Cx,
         cancellation: &McpRequestCancellation,
@@ -462,6 +462,39 @@ impl ManagedHttpClient {
             | CallResult::ExtensionAdmission(_)
             | CallResult::ExtensionNotification => Err(ManagedHttpClientError::InvalidPolicy),
         }
+    }
+
+    /// Adopts an accepted creation receipt without another request.
+    ///
+    /// This validates and retains the original Task ID, creation instant,
+    /// retention and polling interval, and binds the driver to this client.
+    /// It acquires no credential and runs no callback. Requires a live selected
+    /// client and explicit [Self::with_tasks] policy; the receipt itself grants
+    /// no authority. Supply the originating client and publish the accepted
+    /// receipt before this local handoff so a later failure cannot hide it.
+    ///
+    /// A subsequent [Self::drive_task_final] obtains the current grant and fresh
+    /// discovery, observes the original polling floor and retention, and reads
+    /// an identity-matching authoritative snapshot before any input callback or
+    /// update. It never recreates the tool call. Terminal receipts can be
+    /// returned directly by the caller without starting another operation.
+    pub fn task_driver_from_created(
+        &self,
+        cx: &Cx,
+        created: &fastmcp_protocol::CreateTaskResult,
+        policy: FinalTaskDrivePolicy,
+    ) -> Result<ManagedFinalTaskDriver, ManagedHttpClientError> {
+        self.admit_tasks(cx, &McpRequestCancellation::new())?;
+        let admitted = FinalTaskHandle::from_created(created).map_err(|error| {
+            ManagedHttpClientError::Request {
+                code: Some(error.code),
+            }
+        })?;
+        Ok(ManagedFinalTaskDriver {
+            driver: FinalTaskHandle::attached(admitted.task().clone(), &self.task_owner)
+                .into_driver(policy),
+            owner: Arc::clone(&self.task_owner),
+        })
     }
 
     /// Attaches a reusable automatic Task owner after one authenticated get.

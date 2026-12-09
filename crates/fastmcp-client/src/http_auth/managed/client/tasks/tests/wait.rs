@@ -503,3 +503,202 @@ fn managed_task_wait_expires_during_a_long_poll_delay_without_another_read() {
         peer.no_more(&cx).await;
     });
 }
+
+#[test]
+fn managed_task_creation_driver_retains_receipt_and_reconciles_before_host_input() {
+    use crate::ReverseRequestHandlers;
+    use fastmcp_protocol::{ClientCapabilities, RootsCapability};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    run(async {
+        let cx = Cx::current().unwrap();
+        let peer = Peer::new().await;
+        let session = peer.login(&cx).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let called = calls.clone();
+        let handlers = ReverseRequestHandlers::new().with_modern_roots_list(move |_, _, _| {
+            called.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(serde_json::from_value(json!({"roots":[]})).unwrap()) })
+        });
+        let mut client = peer.client(session.clone()).with_tasks();
+        client.builder = client.builder.clone()
+            .capabilities(ClientCapabilities {
+                roots: Some(RootsCapability { list_changed: false }),
+                ..ClientCapabilities::default()
+            })
+            .reverse_request_handlers(handlers);
+        let mut receipt = task("input_required", "task");
+        receipt["pollIntervalMs"] = json!(250);
+        let created: fastmcp_protocol::CreateTaskResult =
+            serde_json::from_str(&receipt.to_string()).unwrap();
+        let mut driver = client.task_driver_from_created(
+            &cx, &created, FinalTaskDrivePolicy::default(),
+        ).unwrap();
+        assert_eq!(
+            serde_json::to_string(driver.task()).unwrap(),
+            serde_json::to_string(&created.task).unwrap(),
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(client.cached_credential_generation(), None);
+        peer.no_more(&cx).await;
+
+        // A shared login is not driver ownership, even before a cached native
+        // connection exists or after credential renewal becomes due.
+        let mut sibling = peer.client(session.clone()).with_tasks();
+        renew(&session);
+        assert!(matches!(
+            sibling.drive_task_final(&cx, &mut driver).await,
+            Err(ManagedHttpClientError::TaskDriverOwnerMismatch),
+        ));
+        peer.no_more(&cx).await;
+        let (outcome, ()) = pair(client.drive_task_final(&cx, &mut driver), async {
+            peer.token(true).await;
+            peer.discovery("access-two", true).await;
+            // Neither a get nor host input may shorten the creation's floor.
+            peer.no_more(&cx).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            let first = peer.rpc(
+                "tasks/get", "access-two", task("input_required", "complete"), false,
+            ).await;
+            assert_eq!(first["params"]["taskId"], "task-1");
+            let update = peer.rpc(
+                "tasks/update", "access-two", json!({"resultType":"complete"}), false,
+            ).await;
+            assert_ne!(update["id"], first["id"]);
+            assert_eq!(update["params"]["inputResponses"], json!({"roots":{"roots":[]}}));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            // An unchanged authoritative input snapshot cannot replay its
+            // callback or update after an acknowledged submission.
+            peer.rpc("tasks/get", "access-two", task("input_required", "complete"), false).await;
+            peer.rpc("tasks/get", "access-two", task("completed", "complete"), false).await;
+        }).await;
+        assert_eq!(outcome.unwrap(), FinalTaskWaitOutcome::Completed);
+        assert!(matches!(driver.task(), FinalTask::Completed { .. }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(client.cached_credential_generation(), Some(2));
+        peer.no_more(&cx).await;
+    });
+}
+
+#[test]
+fn managed_task_creation_driver_rejects_replaced_identity_without_losing_receipt() {
+    use crate::ReverseRequestHandlers;
+    use fastmcp_protocol::{ClientCapabilities, RootsCapability};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for replace_id in [false, true] {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let called = calls.clone();
+            let mut client = peer.client(session).with_tasks();
+            client.builder = client.builder.clone()
+                .capabilities(ClientCapabilities {
+                    roots: Some(RootsCapability { list_changed: false }),
+                    ..ClientCapabilities::default()
+                })
+                .reverse_request_handlers(
+                    ReverseRequestHandlers::new().with_modern_roots_list(move |_, _, _| {
+                        called.fetch_add(1, Ordering::SeqCst);
+                        Box::pin(async { Ok(serde_json::from_value(json!({"roots":[]})).unwrap()) })
+                    }),
+                );
+            let created: fastmcp_protocol::CreateTaskResult =
+                serde_json::from_str(&task("input_required", "task").to_string()).unwrap();
+            let mut driver = client.task_driver_from_created(
+                &cx, &created, FinalTaskDrivePolicy::default(),
+            ).unwrap();
+            let (outcome, ()) = pair(client.drive_task_final(&cx, &mut driver), async {
+                peer.discovery("access-one", true).await;
+                let mut replaced = task("input_required", "complete");
+                if replace_id {
+                    replaced["taskId"] = json!("another-task");
+                } else {
+                    replaced["createdAt"] = json!("2026-07-29T12:00:00Z");
+                    replaced["lastUpdatedAt"] = replaced["createdAt"].clone();
+                }
+                peer.rpc("tasks/get", "access-one", replaced, false).await;
+            }).await;
+            assert!(outcome.is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                serde_json::to_string(driver.task()).unwrap(),
+                serde_json::to_string(&created.task).unwrap(),
+            );
+            assert_eq!(client.cached_credential_generation(), None);
+            peer.no_more(&cx).await;
+        });
+    }
+}
+
+#[test]
+fn managed_task_creation_driver_cannot_refresh_expired_original_retention() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let peer = Peer::new().await;
+        let session = peer.login(&cx).await;
+        let mut client = peer.client(session).with_tasks();
+        let mut receipt = task("input_required", "task");
+        receipt["createdAt"] = json!("1970-01-01T00:00:00Z");
+        receipt["ttlMs"] = json!(1);
+        let created: fastmcp_protocol::CreateTaskResult =
+            serde_json::from_str(&receipt.to_string()).unwrap();
+        let mut driver = client.task_driver_from_created(
+            &cx, &created, FinalTaskDrivePolicy::default(),
+        ).unwrap();
+        // Adoption preserves already-delivered data, but an expired creation
+        // cannot authorize a get that replaces its retention or any input work.
+        peer.no_more(&cx).await;
+        let (outcome, ()) = pair(
+            client.drive_task_final(&cx, &mut driver),
+            peer.discovery("access-one", true),
+        ).await;
+        assert_eq!(outcome.unwrap(), FinalTaskWaitOutcome::TaskExpired);
+        assert_eq!(
+            serde_json::to_string(driver.task()).unwrap(),
+            serde_json::to_string(&created.task).unwrap(),
+        );
+        peer.no_more(&cx).await;
+    });
+}
+
+#[test]
+fn managed_task_creation_driver_requires_valid_receipt_and_live_local_selection() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let peer = Peer::new().await;
+        let session = peer.login(&cx).await;
+        let created: fastmcp_protocol::CreateTaskResult =
+            serde_json::from_str(&task("working", "task").to_string()).unwrap();
+        let mut client = peer.client(session.clone());
+        assert!(matches!(
+            client.task_driver_from_created(&cx, &created, FinalTaskDrivePolicy::default()),
+            Err(ManagedHttpClientError::InvalidPolicy),
+        ));
+        client = client.with_tasks();
+        let mut malformed = created.clone();
+        if let FinalTask::Working(base) = &mut malformed.task {
+            base.status = fastmcp_protocol::tasks_extension::TaskStatus::Completed;
+        } else {
+            panic!("working receipt expected");
+        }
+        assert!(matches!(
+            client.task_driver_from_created(&cx, &malformed, FinalTaskDrivePolicy::default()),
+            Err(ManagedHttpClientError::Request { code: Some(McpErrorCode::InvalidRequest) }),
+        ));
+        let mut closed = peer.client(session.clone()).with_tasks();
+        closed.close();
+        assert!(matches!(
+            closed.task_driver_from_created(&cx, &created, FinalTaskDrivePolicy::default()),
+            Err(ManagedHttpClientError::Closed),
+        ));
+        session.close();
+        assert!(matches!(
+            client.task_driver_from_created(&cx, &created, FinalTaskDrivePolicy::default()),
+            Err(ManagedHttpClientError::Session(OAuthSessionError::Closed)),
+        ));
+        peer.no_more(&cx).await;
+    });
+}

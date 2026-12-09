@@ -556,3 +556,412 @@ fn async_mrtr_continuation_401_is_terminal_without_refresh_or_replay() {
         });
     }
 }
+
+#[cfg(feature = "tasks")]
+mod task_creation {
+    use super::*;
+    use crate::FinalToolCallOutcome;
+    use fastmcp_protocol::TASKS_EXTENSION;
+
+    async fn discover(peer: &Peer, tasks: bool) {
+        let mut result = discovery();
+        if tasks {
+            result["capabilities"]["extensions"] = json!({TASKS_EXTENSION:{}});
+        }
+        peer.mcp("server/discover", "access-one", result).await;
+    }
+
+    fn accepted() -> Value {
+        json!({
+            "resultType":"task", "taskId":"created-task", "status":"working",
+            "createdAt":"2026-07-28T12:00:00Z", "lastUpdatedAt":"2026-07-28T12:00:00Z",
+            "ttlMs":null, "pollIntervalMs":250
+        })
+    }
+
+    async fn call<A>(
+        client: &mut ManagedHttpClient,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        respond: A,
+    ) -> Result<FinalToolCallOutcome, ManagedHttpClientError>
+    where
+        A: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a> + Send,
+    {
+        client
+            .call_tool_final_outcome_with_async_mrtr_retry_with_cancellation(
+                cx, cancellation, deadline, "lookup", json!({"query":"original"}),
+                limits(), RESPONSE_BYTES, respond,
+            )
+            .await
+    }
+
+    async fn finish(peer: &Peer, first: Value, result: Value, sse: bool) {
+        let (mut stream, request, _) = peer.mcp_request("tools/call", "access-one").await;
+        assert_ne!(request["id"], first["id"]);
+        assert_eq!(request["params"]["requestState"], "bound-state");
+        assert_eq!(request["params"]["inputResponses"], json!({"roots":{"roots":[]}}));
+        let mut continued = request["params"].clone();
+        continued.as_object_mut().unwrap().remove("requestState");
+        continued.as_object_mut().unwrap().remove("inputResponses");
+        assert_eq!(continued, first["params"]);
+        assert_eq!(
+            request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]
+                ["extensions"][TASKS_EXTENSION],
+            json!({})
+        );
+        assert!(request["params"].get("task").is_none());
+        let response = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+        if sse {
+            let body = format!("event: message\ndata: {response}\n\n");
+            stream.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len(),
+            ).as_bytes()).await.unwrap();
+            stream.write_all(body.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        } else {
+            reply(&mut stream, 200, response).await;
+        }
+    }
+
+    #[test]
+    fn async_mrtr_task_creation_keeps_bilateral_admission_and_original_grant() {
+        for sse in [false, true] {
+            for creates_task in [false, true] {
+                run(async {
+                    let cx = Cx::current().unwrap();
+                    let peer = Peer::new().await;
+                    let session = peer.login(&cx).await;
+                    let installed = Arc::new(AtomicUsize::new(0));
+                    let invoked = installed.clone();
+                    let handlers = ReverseRequestHandlers::new()
+                        .with_modern_roots_list(move |_, _, _| {
+                            invoked.fetch_add(1, Ordering::SeqCst);
+                            Box::pin(async { Ok(serde_json::from_value(json!({"roots":[]})).unwrap()) })
+                        });
+                    let mut client = ManagedHttpClient::new(
+                        session.clone(),
+                        roots_builder(&peer, true).reverse_request_handlers(handlers),
+                        Duration::from_secs(30),
+                    ).unwrap().with_tasks();
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let called = calls.clone();
+                    let owner = session.clone();
+                    let cancellation = McpRequestCancellation::new();
+                    let (result, ()) = Box::pin(pair(
+                        assert_send(call(
+                            &mut client, &cx, &cancellation,
+                            Instant::now() + Duration::from_secs(30),
+                            move |_, input| {
+                                called.fetch_add(1, Ordering::SeqCst);
+                                force_renewal(&owner);
+                                Box::pin(async move {
+                                    yield_once().await;
+                                    assert_eq!(input.input_requests().unwrap().members().len(), 1);
+                                    Ok(answers())
+                                })
+                            },
+                        )),
+                        async {
+                            discover(&peer, true).await;
+                            let first = challenge(&peer, Verb::Tool).await;
+                            finish(&peer, first, if creates_task { accepted() } else { complete() }, sse).await;
+                        },
+                    )).await;
+                    match result.unwrap() {
+                        FinalToolCallOutcome::Task(created) => {
+                            assert!(creates_task);
+                            assert_eq!(created.task.base().task_id.as_str(), "created-task");
+                        }
+                        FinalToolCallOutcome::Complete(_) => assert!(!creates_task),
+                        FinalToolCallOutcome::InputRequired(_) => panic!("MRTR stopped before continuation"),
+                    }
+                    assert_eq!(calls.load(Ordering::SeqCst), 1);
+                    assert_eq!(installed.load(Ordering::SeqCst), 0);
+                    assert_eq!(client.cached_credential_generation(), Some(1));
+                    peer.no_more(&cx).await;
+                    // Renewal made due during host input is deferred to this
+                    // explicit later operation, never an automatic replay.
+                    let (listed, ()) = pair(client.list_tools(&cx, None), async {
+                        peer.token("refresh_token", true).await;
+                        peer.discovery("access-two").await;
+                        peer.catalog("access-two", "renewed").await;
+                    }).await;
+                    assert_catalog(listed.unwrap(), "renewed");
+                    assert_eq!(client.cached_credential_generation(), Some(2));
+                    peer.no_more(&cx).await;
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn async_mrtr_tasks_require_local_remote_and_input_opt_in_before_effects() {
+        for missing in 0..3 {
+            run(async {
+                let cx = Cx::current().unwrap();
+                let peer = Peer::new().await;
+                let session = peer.login(&cx).await;
+                let mut client = ManagedHttpClient::new(
+                    session.clone(), roots_builder(&peer, missing != 2), Duration::from_secs(30),
+                ).unwrap();
+                if missing != 0 {
+                    client = client.with_tasks();
+                } else {
+                    force_renewal(&session);
+                }
+                let calls = Arc::new(AtomicUsize::new(0));
+                let called = calls.clone();
+                let cancellation = McpRequestCancellation::new();
+                let (result, ()) = Box::pin(pair(
+                    call(
+                        &mut client, &cx, &cancellation,
+                        Instant::now() + Duration::from_secs(30),
+                        move |_, _| {
+                            called.fetch_add(1, Ordering::SeqCst);
+                            Box::pin(async { Ok(answers()) })
+                        },
+                    ),
+                    async {
+                        if missing != 0 {
+                            discover(&peer, missing != 1).await;
+                        }
+                        if missing == 2 {
+                            challenge(&peer, Verb::Tool).await;
+                        }
+                    },
+                )).await;
+                assert!(result.is_err());
+                if missing == 0 {
+                    assert!(matches!(result, Err(ManagedHttpClientError::InvalidPolicy)));
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert_eq!(client.cached_credential_generation(), None);
+                peer.no_more(&cx).await;
+            });
+        }
+    }
+
+    #[test]
+    fn async_mrtr_task_creation_cannot_continue_after_callback_authority_loss() {
+        for in_poll in [false, true] {
+            for cause in 0..3 {
+                run(async {
+                    let cx = Cx::current().unwrap();
+                    let peer = Peer::new().await;
+                    let session = peer.login(&cx).await;
+                    let credential = session.credential(&cx).await.unwrap().credential().clone();
+                    let mut client = ManagedHttpClient::new(
+                        session.clone(), roots_builder(&peer, true), Duration::from_secs(30),
+                    ).unwrap().with_tasks();
+                    let cancellation = McpRequestCancellation::new();
+                    let cancelled = cancellation.clone();
+                    let owner = session.clone();
+                    let polls = Arc::new(AtomicUsize::new(0));
+                    let polled = polls.clone();
+                    let (result, ()) = Box::pin(pair(
+                        call(
+                            &mut client, &cx, &cancellation,
+                            Instant::now() + Duration::from_secs(30),
+                            move |_, _| {
+                                let cancelled = cancelled.clone();
+                                let owner = owner.clone();
+                                let credential = credential.clone();
+                                let stop = move || match cause {
+                                    0 => { cancelled.cancel(); }
+                                    1 => owner.close(),
+                                    _ => credential.revoke(),
+                                };
+                                if !in_poll {
+                                    stop();
+                                }
+                                let polled = polled.clone();
+                                Box::pin(async move {
+                                    polled.fetch_add(1, Ordering::SeqCst);
+                                    if in_poll {
+                                        stop();
+                                    }
+                                    Ok(answers())
+                                })
+                            },
+                        ),
+                        async {
+                            discover(&peer, true).await;
+                            challenge(&peer, Verb::Tool).await;
+                        },
+                    )).await;
+                    match (cause, result) {
+                        (0, Err(ManagedHttpClientError::Session(OAuthSessionError::Cancelled)))
+                        | (1, Err(ManagedHttpClientError::Session(OAuthSessionError::Closed)))
+                        | (2, Err(ManagedHttpClientError::Session(OAuthSessionError::LoginRequired))) => {}
+                        _ => panic!("wrong managed Task creation authority disposition"),
+                    }
+                    assert_eq!(polls.load(Ordering::SeqCst), usize::from(in_poll));
+                    assert_eq!(client.cached_credential_generation(), None);
+                    assert!(!cx.is_cancel_requested());
+                    peer.no_more(&cx).await;
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn async_mrtr_task_creation_redacts_panics_and_does_not_replay_failed_input() {
+        for cause in 0..4 {
+            run(async {
+                let cx = Cx::current().unwrap();
+                let peer = Peer::new().await;
+                let session = peer.login(&cx).await;
+                let mut client = ManagedHttpClient::new(
+                    session.clone(), roots_builder(&peer, true), Duration::from_secs(30),
+                ).unwrap().with_tasks();
+                let cancellation = McpRequestCancellation::new();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let called = calls.clone();
+                let (result, ()) = Box::pin(pair(
+                    call(
+                        &mut client, &cx, &cancellation,
+                        Instant::now() + Duration::from_secs(30),
+                        move |_, _| {
+                            called.fetch_add(1, Ordering::SeqCst);
+                            assert_ne!(cause, 0, "private Task responder constructor panic");
+                            Box::pin(async move {
+                                yield_once().await;
+                                assert_ne!(cause, 1, "private Task responder polling panic");
+                                if cause == 2 {
+                                    Err(McpError::invalid_request("private Task responder refusal"))
+                                } else {
+                                    Ok(BTreeMap::from([("wrong".to_owned(), json!({"roots":[]}))]))
+                                }
+                            })
+                        },
+                    ),
+                    async {
+                        discover(&peer, true).await;
+                        challenge(&peer, Verb::Tool).await;
+                    },
+                )).await;
+                assert!(result.is_err());
+                assert!(!format!("{result:?}").contains("private"));
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert_eq!(client.cached_credential_generation(), None);
+                assert_eq!(session.credential(&cx).await.unwrap().generation(), 1);
+                peer.no_more(&cx).await;
+            });
+        }
+    }
+
+    #[test]
+    fn async_mrtr_task_creation_drops_pending_input_at_its_original_deadline() {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let mut client = ManagedHttpClient::new(
+                session.clone(), roots_builder(&peer, true), Duration::from_secs(30),
+            ).unwrap().with_tasks();
+            let (discovery, ()) = pair(client.server_discovery(&cx), discover(&peer, true)).await;
+            discovery.unwrap();
+            let cancellation = McpRequestCancellation::new();
+            let drops = Arc::new(AtomicUsize::new(0));
+            let dropped = drops.clone();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let (result, ()) = Box::pin(pair(
+                call(&mut client, &cx, &cancellation, deadline, move |_, _| {
+                    let retained = DropCount(dropped.clone());
+                    Box::pin(async move {
+                        let _retained = retained;
+                        std::future::pending::<McpResult<MrtrInputResponses>>().await
+                    })
+                }),
+                async { challenge(&peer, Verb::Tool).await; },
+            )).await;
+            assert!(result.is_err());
+            assert!(Instant::now() >= deadline);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(client.cached_credential_generation(), None);
+            assert!(!cancellation.is_cancel_requested());
+            peer.no_more(&cx).await;
+        });
+    }
+
+    #[test]
+    fn async_mrtr_task_creation_never_replays_a_rejected_or_uncertain_continuation() {
+        for reject in [false, true] {
+            run(async {
+                let cx = Cx::current().unwrap();
+                let peer = Peer::new().await;
+                let session = peer.login(&cx).await;
+                let mut client = ManagedHttpClient::new(
+                    session.clone(), roots_builder(&peer, true), Duration::from_secs(30),
+                ).unwrap().with_tasks();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let called = calls.clone();
+                let cancellation = McpRequestCancellation::new();
+                let (result, ()) = Box::pin(pair(
+                    call(
+                        &mut client, &cx, &cancellation,
+                        Instant::now() + Duration::from_secs(30),
+                        move |_, _| {
+                            called.fetch_add(1, Ordering::SeqCst);
+                            Box::pin(async { Ok(answers()) })
+                        },
+                    ),
+                    async {
+                        discover(&peer, true).await;
+                        let first = challenge(&peer, Verb::Tool).await;
+                        let (mut stream, request, _) =
+                            peer.mcp_request("tools/call", "access-one").await;
+                        assert_ne!(request["id"], first["id"]);
+                        assert_eq!(request["params"]["requestState"], "bound-state");
+                        assert_eq!(request["params"]["inputResponses"], json!({"roots":{"roots":[]}}));
+                        if reject {
+                            reply(&mut stream, 401, json!({"error":"private rejection"})).await;
+                        }
+                        // Otherwise the continuation was received, but its
+                        // outcome is lost. Dropping TLS must not replay it.
+                    },
+                )).await;
+                assert!(result.is_err());
+                assert!(!format!("{result:?}").contains("private"));
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert_eq!(client.cached_credential_generation(), None);
+                assert_eq!(session.credential(&cx).await.unwrap().generation(), 1);
+                peer.no_more(&cx).await;
+            });
+        }
+    }
+
+    #[test]
+    fn async_mrtr_task_creation_admits_deadline_and_limits_before_credential_acquisition() {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let mut client = ManagedHttpClient::new(
+                session.clone(), roots_builder(&peer, true), Duration::from_secs(30),
+            ).unwrap().with_tasks();
+            force_renewal(&session);
+            let expired = client.call_tool_final_outcome_with_async_mrtr_retry(
+                &cx, Instant::now() - Duration::from_secs(1), "lookup", json!({}),
+                limits(), RESPONSE_BYTES,
+                |_, _| panic!("expired creation must not invoke the responder"),
+            ).await;
+            assert!(matches!(
+                expired,
+                Err(ManagedHttpClientError::Session(OAuthSessionError::TimedOut)),
+            ));
+            let unbounded = client.call_tool_final_outcome_with_async_mrtr_retry(
+                &cx, Instant::now() + Duration::from_secs(30), "lookup", json!({}),
+                crate::sse::SseLimits::new(RESPONSE_BYTES, RESPONSE_BYTES, 4096).unwrap(),
+                RESPONSE_BYTES,
+                |_, _| panic!("unbounded creation must not invoke the responder"),
+            ).await;
+            assert!(matches!(unbounded, Err(ManagedHttpClientError::InvalidPolicy)));
+            assert_eq!(client.cached_credential_generation(), None);
+            peer.no_more(&cx).await;
+        });
+    }
+}

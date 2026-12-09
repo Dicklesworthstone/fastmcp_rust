@@ -15,7 +15,7 @@ use fastmcp_protocol::{CoreResult, FinalCoreResult, InputRequiredResult};
 use serde_json::Value;
 
 use super::callbacks::CallbackBoundary;
-use super::{Call, ManagedHttpClient, ManagedHttpClientError, OAuthSessionError};
+use super::{Call, CallResult, ManagedHttpClient, ManagedHttpClientError, OAuthSessionError};
 use crate::http_executor::{ClientHttpConnectionError, ModernHttpMrtrError};
 use crate::sse::SseLimits;
 use crate::{
@@ -33,6 +33,8 @@ type Responder<'a> = &'a mut (
 
 enum Method<'a> {
     Tool(&'a str, Value),
+    #[cfg(feature = "tasks")]
+    TaskTool(&'a str, Value),
     Read(&'a str),
     Prompt(&'a str, HashMap<String, String>),
 }
@@ -89,10 +91,29 @@ impl<'a> Request<'a> {
         cancellation: &McpRequestCancellation,
         client: &mut HttpClient,
         boundary: &CallbackBoundary,
-    ) -> Result<CoreResult, HttpClientError> {
+    ) -> Result<CallResult, HttpClientError> {
         boundary.check(cx).map_err(HttpClientError::CoreResult)?;
         let respond = guarded_responder(boundary.clone(), self.respond);
+        let core = |result| CallResult::Core(Box::new(CoreResult::Final(result)));
         let result = match self.method {
+            #[cfg(feature = "tasks")]
+            Method::TaskTool(name, arguments) => {
+                client
+                    .call_tool_final_outcome_with_async_mrtr_retry(
+                        cx,
+                        cancellation,
+                        self.deadline,
+                        name,
+                        arguments,
+                        self.limits,
+                        self.response_bytes,
+                        respond,
+                    )
+                    .await
+                    .map(|result| {
+                        CallResult::Task(Box::new(super::tasks::TaskResult::Tool(Box::new(result))))
+                    })
+            }
             Method::Tool(name, arguments) => {
                 client
                     .call_tool_with_async_mrtr_retry(
@@ -106,6 +127,7 @@ impl<'a> Request<'a> {
                         respond,
                     )
                     .await
+                    .map(core)
             }
             Method::Read(uri) => {
                 client
@@ -119,6 +141,7 @@ impl<'a> Request<'a> {
                         respond,
                     )
                     .await
+                    .map(core)
             }
             Method::Prompt(name, arguments) => {
                 client
@@ -133,12 +156,13 @@ impl<'a> Request<'a> {
                         respond,
                     )
                     .await
+                    .map(core)
             }
         };
         // A ready callback/native result cannot outrun closure or revocation
         // in the same poll. The outer guards retain the precise stop reason.
         boundary.check(cx).map_err(HttpClientError::CoreResult)?;
-        result.map(CoreResult::Final).map_err(|error| match error {
+        result.map_err(|error| match error {
             HttpClientError::Connection(ClientHttpConnectionError::Mrtr(
                 ModernHttpMrtrError::Driver(error),
             )) => HttpClientError::CoreResult(error),
@@ -266,6 +290,81 @@ impl ManagedHttpClient {
             respond,
         )
         .await
+    }
+
+    /// Calls a Tasks-capable tool with an asynchronous MRTR responder.
+    ///
+    /// Requires explicit [Self::with_tasks] selection and fresh upstream Tasks
+    /// admission. Initial input-required rounds use only this responder, then
+    /// return the complete result or accepted Task without polling it or invoking
+    /// installed reverse handlers. Continuations preserve the original arguments,
+    /// Tasks advertisement, credential and absolute operation deadline.
+    ///
+    /// The callback, bounded-response and cancellation contract is the same as
+    /// [Self::call_tool_with_async_mrtr_retry]. No creating call or uncertain
+    /// continuation is replayed. Publish an accepted Task receipt before adopting
+    /// it with [Self::task_driver_from_created] for a later managed drive.
+    #[cfg(feature = "tasks")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_tool_final_outcome_with_async_mrtr_retry<A>(
+        &mut self,
+        cx: &Cx,
+        deadline: Instant,
+        name: &str,
+        arguments: Value,
+        limits: SseLimits,
+        response_bytes: usize,
+        respond: A,
+    ) -> Result<crate::FinalToolCallOutcome, ManagedHttpClientError>
+    where
+        A: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a> + Send,
+    {
+        self.call_tool_final_outcome_with_async_mrtr_retry_with_cancellation(
+            cx,
+            &McpRequestCancellation::new(),
+            deadline,
+            name,
+            arguments,
+            limits,
+            response_bytes,
+            respond,
+        )
+        .await
+    }
+
+    /// Retains one cancellation domain across acquisition, MRTR and Task creation.
+    /// Every callback and the returned outcome remain inside the original grant.
+    #[cfg(feature = "tasks")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_tool_final_outcome_with_async_mrtr_retry_with_cancellation<A>(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        deadline: Instant,
+        name: &str,
+        arguments: Value,
+        limits: SseLimits,
+        response_bytes: usize,
+        mut respond: A,
+    ) -> Result<crate::FinalToolCallOutcome, ManagedHttpClientError>
+    where
+        A: for<'a> FnMut(&'a Cx, &'a InputRequiredResult) -> MrtrResponderFuture<'a> + Send,
+    {
+        self.admit_tasks(cx, cancellation)?;
+        let request = Request::new(
+            Method::TaskTool(name, arguments),
+            deadline,
+            limits,
+            response_bytes,
+            &mut respond,
+        )?;
+        match self.perform_any(cx, cancellation, Call::Mrtr(request)).await? {
+            CallResult::Task(result) => match *result {
+                super::tasks::TaskResult::Tool(outcome) => Ok(*outcome),
+                _ => Err(ManagedHttpClientError::InvalidPolicy),
+            },
+            _ => Err(ManagedHttpClientError::InvalidPolicy),
+        }
     }
 
     /// Reads a resource with the same whole-operation lifetime and host input

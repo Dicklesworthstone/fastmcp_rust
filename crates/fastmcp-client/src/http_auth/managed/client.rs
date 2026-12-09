@@ -839,7 +839,7 @@ impl<'a> Call<'a> {
                     .await
             }
             Self::Mrtr(request) => {
-                request.dispatch(cx, cancellation, client, boundary).await
+                return request.dispatch(cx, cancellation, client, boundary).await;
             }
             Self::Reviewed {
                 arguments,
