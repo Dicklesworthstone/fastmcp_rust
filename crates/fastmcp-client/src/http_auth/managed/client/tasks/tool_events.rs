@@ -217,10 +217,12 @@ impl ManagedHttpClient {
     /// Calls a Tasks-capable tool and delivers its notifications before completion.
     ///
     /// Requires `with_tasks` and bilateral Tasks admission. Progress is delivered
-    /// only for the supplied exact marker and must strictly increase; log and
-    /// other native-admitted core notifications retain wire order. The callback
-    /// never receives the terminal: the exact Complete, Task or InputRequired
-    /// outcome is returned instead. No reverse input is automatically answered.
+    /// only for the supplied exact marker and must strictly increase; log
+    /// notifications require opting in via [`Self::with_log_level`] or
+    /// [`Self::set_log_level`], and other native-admitted core notifications
+    /// retain wire order. The callback never receives the terminal: the exact
+    /// Complete, Task or InputRequired outcome is returned instead. No reverse
+    /// input is automatically answered.
     ///
     /// All I/O and callbacks share one original credential and one deadline.
     /// No live stream escapes. A callback error or panic stops local delivery;

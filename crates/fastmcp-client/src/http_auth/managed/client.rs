@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use super::{ManagedOAuthSession, OAuthSessionError, deadline_after};
 use crate::http_executor::parameter_headers::ReviewedToolHeaders;
-use crate::{ClientBuilder, HttpClient, HttpClientError, ProtocolPolicy};
+use crate::{ClientBuilder, HttpClient, HttpClientError, LoggingLevel, ProtocolPolicy};
 
 /// Apps Hosts whose complete lifetime stays inside a managed OAuth grant.
 #[cfg(feature = "apps")]
@@ -245,6 +245,7 @@ pub struct ManagedHttpClient {
     session: ManagedOAuthSession,
     builder: ClientBuilder,
     operation_timeout: Duration,
+    log_level: Option<LoggingLevel>,
     connection: Option<Connection>,
     closed: bool,
     #[cfg(feature = "tasks")]
@@ -301,6 +302,7 @@ impl ManagedHttpClient {
             session,
             builder,
             operation_timeout,
+            log_level: None,
             connection: None,
             closed: false,
             #[cfg(feature = "tasks")]
@@ -308,6 +310,33 @@ impl ManagedHttpClient {
             #[cfg(feature = "tasks")]
             task_owner: std::sync::Arc::new(()),
         })
+    }
+
+    /// Selects the RFC 5424 severity floor stamped as
+    /// `io.modelcontextprotocol/logLevel` on post-discovery requests.
+    ///
+    /// Without an explicit log level, MCP 2026-07-28 HTTP response streams
+    /// refuse `notifications/message` records fail-closed. The selected floor
+    /// survives connection retirement and OAuth credential renewal.
+    #[must_use]
+    pub fn with_log_level(mut self, level: LoggingLevel) -> Self {
+        self.set_log_level(level);
+        self
+    }
+
+    /// Updates the RFC 5424 severity floor stamped on subsequent modern HTTP
+    /// requests, including across connection retirement and OAuth renewal.
+    pub fn set_log_level(&mut self, level: LoggingLevel) {
+        self.log_level = Some(level);
+        if let Some(connection) = &mut self.connection {
+            let _ = connection.client.set_log_level_typed(level);
+        }
+    }
+
+    /// Returns the modern request `logLevel` floor configured on this client.
+    #[must_use]
+    pub const fn log_level(&self) -> Option<LoggingLevel> {
+        self.log_level
     }
 
     pub fn resource(&self) -> &CanonicalHttpUrl {
@@ -624,6 +653,7 @@ impl ManagedHttpClient {
         let previous = self.connection.take();
         let session = self.session.clone();
         let builder = self.builder.clone();
+        let log_level = self.log_level;
         fn require_send<F: std::future::Future + Send>(f: F) -> F {
             f
         }
@@ -666,6 +696,11 @@ impl ManagedHttpClient {
                                 Err(_) => return Ok(Err(ManagedHttpClientError::Connection)),
                             },
                         };
+                        if let Some(level) = log_level
+                            && client.set_log_level_typed(level).is_err()
+                        {
+                            return Ok(Err(ManagedHttpClientError::InvalidPolicy));
+                        }
                         let wire_cursor = match catalog {
                             Some((kind, cursor)) => match cursors.take(kind, cursor) {
                                 Ok(cursor) => cursor,

@@ -1473,7 +1473,7 @@ pub async fn probe_proxy_http_upstream_config_facade_closure(
     caps: fastmcp_rust::ClientCapabilities,
     credential: fastmcp_rust::BoundBearerCredential,
     resource: fastmcp_rust::CanonicalHttpUrl,
-    cert: fastmcp_rust::asupersync::tls::Certificate,
+    cert: fastmcp_rust::tls::Certificate,
     request_policy: fastmcp_rust::RequestTimeoutPolicy,
     subscription_policy: fastmcp_rust::SubscriptionTimeoutPolicy,
 ) -> Result<fastmcp_rust::ProxyClient, fastmcp_rust::McpError> {
@@ -1503,6 +1503,12 @@ pub fn probe_managed_oauth_task_watch_facade_closure() {
         ManagedHttpClient, ManagedTaskWatchEvent, ManagedTaskWatchOutcome,
     };
     let _: Option<ManagedHttpClient> = None;
+    let _: fn(ManagedHttpClient, fastmcp_rust::LoggingLevel) -> ManagedHttpClient =
+        ManagedHttpClient::with_log_level;
+    let _: fn(&mut ManagedHttpClient, fastmcp_rust::LoggingLevel) =
+        ManagedHttpClient::set_log_level;
+    let _: fn(&ManagedHttpClient) -> Option<fastmcp_rust::LoggingLevel> =
+        ManagedHttpClient::log_level;
     let _: Option<ManagedTaskWatchOutcome> = None;
     let _: Option<fn(ManagedTaskWatchEvent<'_>)> = None;
 }

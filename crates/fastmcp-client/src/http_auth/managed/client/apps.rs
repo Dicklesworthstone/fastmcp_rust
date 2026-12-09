@@ -377,6 +377,7 @@ impl ManagedHttpClient {
         let deadline = deadline_after(cx, self.operation_timeout)?;
         let session = self.session.clone();
         let builder = self.builder.clone();
+        let log_level = self.log_level;
         #[cfg(feature = "tasks")]
         let tasks_enabled = self.tasks_enabled;
         let guarded = session.await_active(
@@ -412,6 +413,13 @@ impl ManagedHttpClient {
                                     }
                                 },
                             };
+                            if let Some(level) = log_level
+                                && client.set_log_level_typed(level).is_err()
+                            {
+                                return Ok(Err(ManagedMcpAppsError::Managed(
+                                    ManagedHttpClientError::InvalidPolicy,
+                                )));
+                            }
                             if !client.mcp_apps_active() {
                                 return Ok(Err(ManagedMcpAppsError::NotNegotiated));
                             }

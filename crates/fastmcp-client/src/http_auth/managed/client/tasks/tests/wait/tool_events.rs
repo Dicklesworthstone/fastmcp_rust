@@ -87,7 +87,10 @@ fn live_tool_notifications_precede_the_terminal_and_preserve_every_outcome() {
             let cx = Cx::current().unwrap();
             let peer = Peer::new().await;
             let session = peer.login(&cx).await;
-            let mut client = peer.client(session.clone()).with_tasks();
+            let mut client = peer
+                .client(session.clone())
+                .with_tasks()
+                .with_log_level(crate::LoggingLevel::Info);
             let marker = marker();
             let (delivered, mut receipt) = oneshot::channel::<()>();
             let mut delivered = Some(delivered);
@@ -113,6 +116,10 @@ fn live_tool_notifications_precede_the_terminal_and_preserve_every_outcome() {
                 async {
                     peer.discovery("access-one", true).await;
                     let (mut stream, request) = request(&peer).await;
+                    assert_eq!(
+                        request["params"]["_meta"]["io.modelcontextprotocol/logLevel"],
+                        "info"
+                    );
                     let first = frame(&progress(9_007_199_254_740_992));
                     let rest: String = [
                         json!({"jsonrpc":"2.0", "method":"notifications/message",
@@ -604,4 +611,88 @@ fn live_tool_local_policy_refuses_without_contact_or_retiring_an_existing_connec
         }
         peer.no_more(&cx).await;
     });
+}
+
+#[test]
+fn live_tool_log_notifications_require_opt_in_and_respect_configured_floor() {
+    use crate::LoggingLevel;
+
+    for (configured, expected_wire, sent_level, succeeds) in [
+        (None, None, "info", false),
+        (Some(LoggingLevel::Warning), Some("warning"), "info", false),
+        (Some(LoggingLevel::Warning), Some("warning"), "warning", true),
+    ] {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let mut client = peer.client(session.clone()).with_tasks();
+            if let Some(level) = configured {
+                client.set_log_level(level);
+            }
+            assert_eq!(client.log_level(), configured);
+            let mut observed = Vec::new();
+            let mut observer = |notification: &ServerNotification| {
+                observed.push(serde_json::to_value(notification.encode().unwrap()).unwrap());
+                Ok(())
+            };
+            let (result, ()) = Box::pin(pair(
+                client.call_tool_final_outcome_with_events(
+                    &cx,
+                    "build",
+                    json!({"input":7}),
+                    None,
+                    4,
+                    EVENT_BYTES,
+                    &mut observer,
+                ),
+                async {
+                    peer.discovery("access-one", true).await;
+                    let (mut stream, request) = peer.request("tools/call", "access-one").await;
+                    assert_eq!(
+                        request["params"]["_meta"]
+                            .get("io.modelcontextprotocol/logLevel")
+                            .and_then(Value::as_str),
+                        expected_wire
+                    );
+                    frames(
+                        &mut stream,
+                        &[
+                            json!({"jsonrpc":"2.0", "method":"notifications/message",
+                                "params":{"level":sent_level, "data":"working"}}),
+                            terminal(&request, 0),
+                        ],
+                    )
+                    .await;
+                },
+            ))
+            .await;
+            assert_eq!(result.is_ok(), succeeds);
+            assert_eq!(observed.len(), usize::from(succeeds));
+            assert_eq!(client.log_level(), configured);
+            assert_eq!(client.cached_credential_generation(), None);
+            if succeeds {
+                // Connection retirement preserves the client's configured floor
+                // for subsequent requests on a freshly discovered connection.
+                let (next, ()) = Box::pin(pair(client.get_task_final(&cx, id()), async {
+                    peer.discovery("access-one", true).await;
+                    let next_req = peer
+                        .rpc(
+                            "tasks/get",
+                            "access-one",
+                            task("working", "complete"),
+                            false,
+                        )
+                        .await;
+                    assert_eq!(
+                        next_req["params"]["_meta"]["io.modelcontextprotocol/logLevel"],
+                        "warning"
+                    );
+                }))
+                .await;
+                assert!(next.is_ok());
+            }
+            peer.no_more(&cx).await;
+        });
+    }
 }
