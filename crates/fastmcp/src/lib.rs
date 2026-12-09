@@ -326,18 +326,20 @@ pub mod client {
         SubscriptionTimeoutPolicy,
     };
     pub use crate::{
-        BearerBindingError, BoundBearerCredential, ConfigError, ConfigLoader, HttpEndpointConfig,
-        HttpEndpointConfigError, MAX_MODERN_HTTP_PROBE_BODY_BYTES, MODERN_MCP_ACCEPT,
-        MODERN_MCP_ACCEPT_ENCODING, MODERN_MCP_CONTENT_TYPE, McpConfig, ModernHttpClient,
-        ModernHttpClientError, ModernHttpConnectOutcome, ModernHttpExecutor,
-        ModernHttpExecutorError, ModernHttpExtensionEvent, ModernHttpExtensionExecution,
-        ModernHttpFinalCoreEvent, ModernHttpFinalCoreListenError, ModernHttpRequest,
-        ModernHttpRequestControl, ModernHttpRequestExecution, ModernHttpResponseKind,
-        ModernHttpResponseMetadata, ModernHttpResponseStream, ModernHttpSseResponseStream,
+        BearerBindingError, BoundBearerCredential, ConfigError, ConfigLoader, GatewayToolHeaders,
+        HttpEndpointConfig, HttpEndpointConfigError, MAX_MODERN_HTTP_PROBE_BODY_BYTES,
+        MAX_TOOL_HEADER_REQUEST_BYTES, MODERN_MCP_ACCEPT, MODERN_MCP_ACCEPT_ENCODING,
+        MODERN_MCP_CONTENT_TYPE, McpConfig, ModernHttpClient, ModernHttpClientError,
+        ModernHttpConnectOutcome, ModernHttpExecutor, ModernHttpExecutorError,
+        ModernHttpExtensionEvent, ModernHttpExtensionExecution, ModernHttpFinalCoreEvent,
+        ModernHttpFinalCoreListenError, ModernHttpRequest, ModernHttpRequestControl,
+        ModernHttpRequestExecution, ModernHttpResponseKind, ModernHttpResponseMetadata,
+        ModernHttpResponseStream, ModernHttpSseResponseStream,
         ModernHttpSubscriptionListenCollector, ModernHttpSubscriptionListenError,
         ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionListener,
-        ModernHttpSubscriptionTermination, ServerConfig, SseEndOfStream, SseLimits, SseParseError,
-        claude_desktop_config_path, default_config_paths, validate_response_head,
+        ModernHttpSubscriptionTermination, ReviewedToolHeaders, ServerConfig, SseEndOfStream,
+        SseLimits, SseParseError, ToolHeaderDispatchError, claude_desktop_config_path,
+        default_config_paths, validate_response_head,
     };
     #[cfg(feature = "tasks")]
     pub use crate::{
@@ -1296,6 +1298,10 @@ pub use fastmcp_client::http_executor::{
     ModernHttpSubscriptionListenError, ModernHttpSubscriptionListenEvent,
     ModernHttpSubscriptionListener, ModernHttpSubscriptionTermination, validate_response_head,
 };
+pub use fastmcp_client::http_executor::parameter_headers::{
+    GatewayToolHeaders, MAX_TOOL_HEADER_REQUEST_BYTES, ReviewedToolHeaders,
+    ToolHeaderDispatchError,
+};
 pub use fastmcp_client::mcp_config::{
     ConfigError, ConfigLoader, HttpEndpointConfig, HttpEndpointConfigError, McpConfig,
     ServerConfig, claude_desktop_config_path, default_config_paths,
@@ -1331,6 +1337,10 @@ pub mod auto {
         ModernHttpSubscriptionListenCollector, ModernHttpSubscriptionListenError,
         ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionListener,
         ModernHttpSubscriptionTermination,
+    };
+    pub use fastmcp_client::http_executor::parameter_headers::{
+        GatewayToolHeaders, MAX_TOOL_HEADER_REQUEST_BYTES, ReviewedToolHeaders,
+        ToolHeaderDispatchError,
     };
     pub use fastmcp_client::sse::{SseEndOfStream, SseLimits, SseParseError};
     pub use fastmcp_client::{
@@ -2291,6 +2301,12 @@ pub mod auto {
         #[must_use]
         pub fn outbound_trace_context(&self) -> Option<&crate::OutboundTraceDecision> {
             self.inner.outbound_trace_context()
+        }
+
+        /// Returns bilaterally negotiated final extensions after discovery.
+        #[must_use]
+        pub fn negotiated_extensions(&self) -> Option<&crate::NegotiatedExtensionSet> {
+            self.inner.session().negotiated_extensions()
         }
     }
 
@@ -3660,6 +3676,10 @@ pub mod modern {
         ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionListener,
         ModernHttpSubscriptionTermination,
     };
+    pub use fastmcp_client::http_executor::parameter_headers::{
+        GatewayToolHeaders, MAX_TOOL_HEADER_REQUEST_BYTES, ReviewedToolHeaders,
+        ToolHeaderDispatchError,
+    };
     pub use fastmcp_client::sse::SseLimits;
     pub use fastmcp_client::{
         AsyncStdioClient, AsyncStdioClientBuilder, AsyncStdioExtensionEvent,
@@ -3783,7 +3803,7 @@ pub mod modern {
         exact_json_from_serde, exact_json_to_serde, parse_exact_json, validate_final_core_result,
         validate_final_protocol_version,
     };
-    pub use fastmcp_protocol::{common_types, schema};
+    pub use fastmcp_protocol::{common_types, http_headers, schema};
 
     /// Curated final extension vocabulary.
     ///
@@ -4631,6 +4651,12 @@ pub mod modern {
         #[must_use]
         pub fn outbound_trace_context(&self) -> Option<&OutboundTraceDecision> {
             self.inner.outbound_trace_context()
+        }
+
+        /// Returns bilaterally negotiated final extensions after discovery.
+        #[must_use]
+        pub fn negotiated_extensions(&self) -> Option<&NegotiatedExtensionSet> {
+            self.inner.session().negotiated_extensions()
         }
 
         /// Structurally closes the connection through the caller Cx.
@@ -6342,6 +6368,27 @@ pub mod modern {
             self.inner.outbound_trace_context()
         }
 
+        /// Returns bilaterally negotiated final extensions after discovery.
+        #[must_use]
+        pub fn negotiated_extensions(&self) -> Option<&NegotiatedExtensionSet> {
+            self.inner.negotiated_extensions()
+        }
+
+        /// Returns the active idle and absolute request timeout policy.
+        #[must_use]
+        pub const fn request_timeout_policy(&self) -> RequestTimeoutPolicy {
+            self.inner.request_timeout_policy()
+        }
+
+        /// Replaces the timeout policy applied to subsequent ordinary requests.
+        /// Rejects invalid zero/unbounded policies without mutating the active policy.
+        pub fn set_request_timeout_policy(
+            &mut self,
+            policy: RequestTimeoutPolicy,
+        ) -> McpResult<()> {
+            self.inner.set_request_timeout_policy(policy)
+        }
+
         /// Completes deferred final discovery on the caller's Unix runtime.
         ///
         /// Dropping the future retains an already published handshake and its
@@ -8034,6 +8081,12 @@ pub mod modern {
             )
         }
 
+        /// Returns bilaterally negotiated final extensions after discovery.
+        #[must_use]
+        pub fn negotiated_extensions(&self) -> Option<NegotiatedExtensionSet> {
+            self.inner.negotiated_extensions()
+        }
+
         /// Installs an explicit outbound trace-context policy decision for the
         /// negotiated modern POST origin. Trace-bearing responses bypass this
         /// client's result cache.
@@ -8572,12 +8625,64 @@ pub mod modern {
             cx: &Cx,
             name: &str,
             arguments: JsonValue,
-            reviewed: &fastmcp_client::http_executor::parameter_headers::ReviewedToolHeaders,
-            review: &dyn Fn(&fastmcp_protocol::http_headers::ParameterHeaderBinding) -> bool,
+            reviewed: &ReviewedToolHeaders,
+            review: &dyn Fn(&http_headers::ParameterHeaderBinding) -> bool,
         ) -> Result<fastmcp_protocol::FinalCoreResult, HttpClientError> {
             match self
                 .inner
                 .call_tool_with_parameter_headers(cx, name, arguments, reviewed, review)
+                .await?
+            {
+                fastmcp_protocol::CoreResult::Final(
+                    result @ (fastmcp_protocol::FinalCoreResult::ToolsCall { .. }
+                    | fastmcp_protocol::FinalCoreResult::ToolsCallInputRequired { .. }),
+                ) => Ok(result),
+                _ => Err(unexpected_modern_http_result("tools/call")),
+            }
+        }
+
+        /// Calls the reviewed tool with `Mcp-Param-*` mirrors, following
+        /// installed modern reverse handlers and permitting at most one bounded
+        /// catalog-refresh retry on a canonical HTTP 400 HeaderMismatch refusal.
+        pub async fn call_tool_with_reviewed_headers(
+            &mut self,
+            cx: &Cx,
+            arguments: JsonValue,
+            reviewed: &ReviewedToolHeaders,
+            review: &dyn Fn(&http_headers::ParameterHeaderBinding) -> bool,
+        ) -> Result<fastmcp_protocol::FinalCoreResult, HttpClientError> {
+            match self
+                .inner
+                .call_tool_with_reviewed_headers(cx, arguments, reviewed, review)
+                .await?
+            {
+                fastmcp_protocol::CoreResult::Final(
+                    result @ (fastmcp_protocol::FinalCoreResult::ToolsCall { .. }
+                    | fastmcp_protocol::FinalCoreResult::ToolsCallInputRequired { .. }),
+                ) => Ok(result),
+                _ => Err(unexpected_modern_http_result("tools/call")),
+            }
+        }
+
+        /// Multi-round reviewed parameter-header tool call under an explicit
+        /// caller-owned cancellation domain.
+        pub async fn call_tool_with_reviewed_headers_and_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            arguments: JsonValue,
+            reviewed: &ReviewedToolHeaders,
+            review: &dyn Fn(&http_headers::ParameterHeaderBinding) -> bool,
+        ) -> Result<fastmcp_protocol::FinalCoreResult, HttpClientError> {
+            match self
+                .inner
+                .call_tool_with_reviewed_headers_and_cancellation(
+                    cx,
+                    cancellation,
+                    arguments,
+                    reviewed,
+                    review,
+                )
                 .await?
             {
                 fastmcp_protocol::CoreResult::Final(

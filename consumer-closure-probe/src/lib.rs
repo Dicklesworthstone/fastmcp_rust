@@ -1204,6 +1204,59 @@ pub fn probe_facade_http_endpoint_stats_and_trace_closure(
     fastmcp_rust::modern::ServerBuilder::new("probe-ep-2", "1.0.0").build_http_endpoint()
 }
 
+/// External facade-only closure for `ReviewedToolHeaders`,
+/// `ToolHeaderDispatchError`, `GatewayToolHeaders`, `modern::http_headers`,
+/// `modern::HttpClient::call_tool_with_parameter_headers` /
+/// `call_tool_with_reviewed_headers` / `call_tool_with_reviewed_headers_and_cancellation`,
+/// `negotiated_extensions`, and `modern::Client::request_timeout_policy` /
+/// `set_request_timeout_policy`.
+pub async fn probe_facade_reviewed_tool_headers_and_client_closure(
+    cx: &fastmcp_rust::Cx,
+    cancellation: &fastmcp_rust::McpRequestCancellation,
+    http_client: &mut fastmcp_rust::modern::HttpClient,
+    stdio_client: &mut fastmcp_rust::modern::Client,
+    resource: fastmcp_rust::CanonicalHttpUrl,
+    schema: fastmcp_rust::JsonValue,
+    policy: fastmcp_rust::modern::RequestTimeoutPolicy,
+) -> Result<fastmcp_rust::modern::FinalCoreResult, fastmcp_rust::modern::HttpClientError> {
+    use fastmcp_rust::modern::http_headers::{
+        NonSensitiveHeaderExposure, ParameterHeaderBinding, ToolSchemaRevision,
+    };
+    use fastmcp_rust::modern::{
+        GatewayToolHeaders, MAX_TOOL_HEADER_REQUEST_BYTES, ReviewedToolHeaders,
+        ToolHeaderDispatchError,
+    };
+
+    let _: usize = MAX_TOOL_HEADER_REQUEST_BYTES;
+    let _: Option<GatewayToolHeaders> = None;
+    let _: Option<ToolHeaderDispatchError> = None;
+    let _: Option<NonSensitiveHeaderExposure> = None;
+    let _: Option<ToolSchemaRevision> = None;
+    let _ = http_client.negotiated_extensions();
+    let _ = stdio_client.negotiated_extensions();
+    let _: fastmcp_rust::modern::RequestTimeoutPolicy = stdio_client.request_timeout_policy();
+    let _ = stdio_client.set_request_timeout_policy(policy);
+
+    let review = |binding: &ParameterHeaderBinding| binding.header_name() == "Mcp-Param-Region";
+    let reviewed = ReviewedToolHeaders::new(resource, "lookup", schema, review)
+        .expect("closure check only");
+    let _ = http_client
+        .call_tool_with_parameter_headers(cx, "lookup", fastmcp_rust::json!({}), &reviewed, &review)
+        .await;
+    let _ = http_client
+        .call_tool_with_reviewed_headers(cx, fastmcp_rust::json!({}), &reviewed, &review)
+        .await;
+    http_client
+        .call_tool_with_reviewed_headers_and_cancellation(
+            cx,
+            cancellation,
+            fastmcp_rust::json!({}),
+            &reviewed,
+            &review,
+        )
+        .await
+}
+
 /// External facade-only closure for native OIDC authorization-code binding
 /// (`5cac72e6`): proves `OidcProvider::authorize`,
 /// `AuthorizationApprovalRequest::oidc_nonce`, and

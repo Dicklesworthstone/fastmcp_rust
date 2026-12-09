@@ -2533,3 +2533,295 @@ fn facade_enterprise_auth_provider_end_to_end_over_live_secured_https() {
         .join()
         .expect("enterprise HTTPS server thread settled cleanly");
 }
+
+/// Live end-to-end consumer-position proof for `ReviewedToolHeaders`,
+/// `ToolHeaderDispatchError`, `GatewayToolHeaders`, `modern::http_headers`,
+/// `modern::HttpClient::call_tool_with_parameter_headers`,
+/// `call_tool_with_reviewed_headers`, `call_tool_with_reviewed_headers_and_cancellation`,
+/// and `negotiated_extensions`, with four RH-5 planted negatives.
+#[test]
+fn facade_modern_http_reviewed_parameter_headers_end_to_end_closure() {
+    use asupersync::runtime::{RuntimeBuilder, reactor::create_reactor};
+    use fastmcp_rust::modern::http_headers::{
+        NonSensitiveHeaderExposure, ParameterHeaderBinding, ToolSchemaRevision,
+    };
+    use fastmcp_rust::modern::{
+        ClientBuilder, FinalCoreResult, GatewayToolHeaders, MAX_TOOL_HEADER_REQUEST_BYTES,
+        ReviewedToolHeaders, ServerBuilder, ToolHandler, ToolHeaderDispatchError,
+    };
+    use fastmcp_rust::{
+        Content, HttpServerConfig, McpContext, McpRequestCancellation, McpResult,
+        OperatorSnapshotSource, Tool, json,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    assert!(MAX_TOOL_HEADER_REQUEST_BYTES > 0);
+    let _: Option<GatewayToolHeaders> = None;
+
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "region": { "type": "string", "x-mcp-header": "Region" }
+        },
+        "required": ["region"]
+    });
+    let server_schema = schema.clone();
+
+    struct RegionLookupTool {
+        schema: serde_json::Value,
+        invocations: Arc<AtomicUsize>,
+    }
+
+    impl ToolHandler for RegionLookupTool {
+        fn definition(&self) -> Tool {
+            Tool {
+                name: "region_lookup".to_owned(),
+                description: Some("looks up region with reviewed Mcp-Param-Region mirror".to_owned()),
+                input_schema: self.schema.clone(),
+                output_schema: None,
+                icon: None,
+                version: None,
+                tags: vec![],
+                annotations: None,
+            }
+        }
+
+        fn header_exposure_reviews(&self) -> Vec<NonSensitiveHeaderExposure> {
+            vec![NonSensitiveHeaderExposure::new(
+                "region_lookup",
+                ToolSchemaRevision::of(&self.schema).expect("bounded schema"),
+                ["region"],
+            )]
+        }
+
+        fn call(&self, _ctx: &McpContext, arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            let region = arguments["region"].as_str().unwrap_or("missing");
+            Ok(vec![Content::Text {
+                text: format!("region:{region}"),
+            }])
+        }
+    }
+
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let tool_invocations = Arc::clone(&invocations);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let server_thread = std::thread::spawn(move || {
+        let rt = RuntimeBuilder::current_thread()
+            .with_reactor(create_reactor().expect("header server reactor"))
+            .blocking_threads(0, 4)
+            .build()
+            .expect("header server runtime");
+        rt.block_on(async move {
+            let cx = fastmcp_rust::Cx::current().expect("header server Cx");
+            let bound = ServerBuilder::new("facade-param-headers", "1.0.0")
+                .http_config(HttpServerConfig::new().max_connections(4))
+                .tool(RegionLookupTool {
+                    schema: server_schema,
+                    invocations: tool_invocations,
+                })
+                .build()
+                .bind_http(&cx, "127.0.0.1:0")
+                .await
+                .expect("bind loopback HTTP server");
+            let addr = bound.local_addr().expect("HTTP local addr");
+            let operator = bound.operator_handle();
+            let serve_cx = cx.clone();
+            let mut serve_task = cx
+                .spawn(move |_| async move { bound.serve(&serve_cx).await })
+                .expect("spawn HTTP serve");
+            let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !operator
+                .operator_snapshot()
+                .is_ok_and(|snap| snap.lifecycle() == fastmcp_rust::OperatorLifecycle::Running)
+            {
+                assert!(std::time::Instant::now() < ready_deadline);
+                asupersync::time::sleep(cx.now(), Duration::from_millis(5)).await;
+            }
+            let _ = ready_tx.send((addr, cx.clone()));
+            while cx.checkpoint().is_ok() {
+                asupersync::time::sleep(cx.now(), Duration::from_millis(10)).await;
+            }
+            let _ = operator.begin_drain();
+            let _ = serve_task.join(&cx).await;
+        });
+    });
+
+    struct HeaderServerGuard {
+        cx: fastmcp_rust::Cx,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for HeaderServerGuard {
+        fn drop(&mut self) {
+            self.cx.set_cancel_requested(true);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let (addr, server_cx) = ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("header HTTP server ready");
+    let mut guard = HeaderServerGuard {
+        cx: server_cx,
+        thread: Some(server_thread),
+    };
+    let endpoint = CanonicalHttpUrl::parse(&format!("http://{addr}/mcp")).expect("loopback URL");
+
+    // PLANTED NEGATIVE 1 (RH-5): ReviewedToolHeaders::new refuses cleartext http://.
+    assert_eq!(
+        ReviewedToolHeaders::new(endpoint.clone(), "region_lookup", schema.clone(), |_| true)
+            .err(),
+        Some(ToolHeaderDispatchError::InvalidBinding),
+        "ReviewedToolHeaders::new must refuse cleartext HTTP"
+    );
+
+    // PLANTED NEGATIVE 2 (RH-5): declining disclosure fails closed with DisclosureDenied.
+    assert_eq!(
+        ReviewedToolHeaders::new_for_loopback_http(
+            endpoint.clone(),
+            "region_lookup",
+            schema.clone(),
+            |_| false,
+        )
+        .err(),
+        Some(ToolHeaderDispatchError::DisclosureDenied),
+        "declining disclosure review must fail closed"
+    );
+
+    // PLANTED NEGATIVE 3 (RH-5): writeOnly/password field annotated with x-mcp-header
+    // fails closed BEFORE invoking the review callback.
+    let secret_schema = json!({
+        "type": "object",
+        "properties": {
+            "secret": { "type": "string", "writeOnly": true, "x-mcp-header": "Secret" }
+        }
+    });
+    let mut callback_calls = 0_usize;
+    assert!(
+        ReviewedToolHeaders::new_for_loopback_http(
+            endpoint.clone(),
+            "region_lookup",
+            secret_schema,
+            |_| {
+                callback_calls += 1;
+                true
+            },
+        )
+        .is_err(),
+        "writeOnly field with x-mcp-header must be rejected fail-closed"
+    );
+    assert_eq!(
+        callback_calls, 0,
+        "writeOnly rejection must happen before invoking disclosure callback"
+    );
+
+    let review = |binding: &ParameterHeaderBinding| binding.header_name() == "Mcp-Param-Region";
+    let reviewed = ReviewedToolHeaders::new_for_loopback_http(
+        endpoint.clone(),
+        "region_lookup",
+        schema,
+        review,
+    )
+    .expect("reviewed loopback parameter-header plan succeeds");
+
+    let client_rt = RuntimeBuilder::current_thread()
+        .with_reactor(create_reactor().expect("header client reactor"))
+        .blocking_threads(0, 4)
+        .build()
+        .expect("header client runtime");
+    client_rt.block_on(async {
+        let cx = fastmcp_rust::Cx::current().expect("header client Cx");
+        let mut client = ClientBuilder::new()
+            .connect_http_with_cx(&cx, endpoint)
+            .await
+            .expect("connect modern::HttpClient");
+        let _ = client.negotiated_extensions();
+        let cancel = McpRequestCancellation::new();
+
+        // PLANTED NEGATIVE 4 (RH-5): calling the annotated tool WITHOUT the reviewed
+        // Mcp-Param-Region mirror fails closed before invoking the tool handler.
+        let unmirrored = client
+            .call_tool_with_cancellation(&cx, &cancel, "region_lookup", json!({"region": "us-east"}))
+            .await;
+        assert!(
+            unmirrored.is_err(),
+            "calling x-mcp-header tool without Mcp-Param-Region header must be refused"
+        );
+        assert_eq!(
+            invocations.load(Ordering::SeqCst),
+            0,
+            "missing parameter header must fail before tool execution"
+        );
+
+        // POSITIVE 1: one-round call_tool_with_parameter_headers succeeds through facade.
+        let FinalCoreResult::ToolsCall { result, .. } = client
+            .call_tool_with_parameter_headers(
+                &cx,
+                "region_lookup",
+                json!({"region": "us-east"}),
+                &reviewed,
+                &review,
+            )
+            .await
+            .expect("call_tool_with_parameter_headers must succeed")
+        else {
+            panic!("expected FinalCoreResult::ToolsCall");
+        };
+        assert_eq!(
+            serde_json::to_value(result.payload).expect("serialize")["content"][0]["text"],
+            "region:us-east"
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        // POSITIVE 2: multi-round call_tool_with_reviewed_headers_and_cancellation succeeds.
+        let FinalCoreResult::ToolsCall { result, .. } = client
+            .call_tool_with_reviewed_headers_and_cancellation(
+                &cx,
+                &cancel,
+                json!({"region": "eu-west"}),
+                &reviewed,
+                &review,
+            )
+            .await
+            .expect("call_tool_with_reviewed_headers_and_cancellation must succeed")
+        else {
+            panic!("expected FinalCoreResult::ToolsCall");
+        };
+        assert_eq!(
+            serde_json::to_value(result.payload).expect("serialize")["content"][0]["text"],
+            "region:eu-west"
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 2);
+
+        // POSITIVE 3: multi-round call_tool_with_reviewed_headers succeeds.
+        let FinalCoreResult::ToolsCall { result, .. } = client
+            .call_tool_with_reviewed_headers(
+                &cx,
+                json!({"region": "ap-south"}),
+                &reviewed,
+                &review,
+            )
+            .await
+            .expect("call_tool_with_reviewed_headers must succeed")
+        else {
+            panic!("expected FinalCoreResult::ToolsCall");
+        };
+        assert_eq!(
+            serde_json::to_value(result.payload).expect("serialize")["content"][0]["text"],
+            "region:ap-south"
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 3);
+    });
+
+    guard.cx.set_cancel_requested(true);
+    guard
+        .thread
+        .take()
+        .expect("header server handle")
+        .join()
+        .expect("header HTTP server settled cleanly");
+}
