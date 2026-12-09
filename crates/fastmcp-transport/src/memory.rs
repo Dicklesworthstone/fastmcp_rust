@@ -906,9 +906,11 @@ mod tests {
     fn unsplit_source_receive_preserves_exact_numbers_and_terminal_close() {
         let (mut client, mut server) = create_memory_transport_pair();
         let cx = Cx::for_testing();
-        let exact = serde_json::Value::Number(serde_json::Number::from_string_unchecked(
-            "7.30e-2".to_owned(),
-        ));
+        let exact = serde_json::Value::Number(
+            <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                "7.30e-2".to_owned(),
+            ),
+        );
         let response = JsonRpcResponse::success(
             RequestId::Number(7),
             serde_json::json!({

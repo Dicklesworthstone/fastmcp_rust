@@ -1285,10 +1285,15 @@ mod native_tests {
                 receive(&cx, &mut peer, "tools/list", Some(3)).await;
                 let mut terminal = completed();
                 terminal["result"]["lexeme"] = Value::Number(
-                    serde_json::Number::from_string_unchecked("1.20e+4".to_owned()),
+                    <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                        "1.20e+4".to_owned(),
+                    ),
                 );
-                terminal["result"]["zero"] =
-                    Value::Number(serde_json::Number::from_string_unchecked("-0".to_owned()));
+                terminal["result"]["zero"] = Value::Number(
+                    <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                        "-0".to_owned(),
+                    ),
+                );
                 let exact_result = serde_json::to_string(&terminal["result"]).unwrap();
                 let mut server = cx
                     .spawn(move |peer_cx| async move {
@@ -2318,7 +2323,9 @@ mod native_tests {
                         terminal.as_object_mut().unwrap().remove("resultType");
                         terminal["lastUpdatedAt"] = json!("2026-07-28T12:00:04Z");
                         terminal["result"]["exact"] = Value::Number(
-                            serde_json::Number::from_string_unchecked("1.20e+4".to_owned()),
+                            <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                                "1.20e+4".to_owned(),
+                            ),
                         );
                         watch_event(&mut events, "notifications/tasks", terminal);
                         7

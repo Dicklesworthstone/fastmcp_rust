@@ -2724,9 +2724,11 @@ mod tests {
                         ("x-zero", "-0"),
                         ("x-large", "123456789012345678901234567890"),
                     ] {
-                        payload[name] = Value::Number(serde_json::Number::from_string_unchecked(
-                            exact.to_owned(),
-                        ));
+                        payload[name] = Value::Number(
+                            <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                                exact.to_owned(),
+                            ),
+                        );
                     }
                     peer.send_async(&peer_cx, &response(2, payload))
                         .await

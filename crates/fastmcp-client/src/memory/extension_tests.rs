@@ -350,8 +350,11 @@ fn memory_extensions_preserve_owned_progress_exact_source_and_reordered_siblings
                     ("zero", "-0"),
                     ("large", "123456789012345678901234567890"),
                 ] {
-                    result[name] =
-                        Value::Number(serde_json::Number::from_string_unchecked(source.to_owned()));
+                    result[name] = Value::Number(
+                        <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                            source.to_owned(),
+                        ),
+                    );
                 }
                 peer.send_async(&peer_cx, &response(2, result))
                     .await

@@ -5121,16 +5121,20 @@ where
             .expect("typed progress admission requires object parameters");
         retained_params.insert(
             "progress".to_owned(),
-            Value::Number(serde_json::Number::from_string_unchecked(
-                progress.progress.as_str().to_owned(),
-            )),
+            Value::Number(
+                <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                    progress.progress.as_str().to_owned(),
+                ),
+            ),
         );
         if let Some(total) = &progress.total {
             retained_params.insert(
                 "total".to_owned(),
-                Value::Number(serde_json::Number::from_string_unchecked(
-                    total.as_str().to_owned(),
-                )),
+                Value::Number(
+                    <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                        total.as_str().to_owned(),
+                    ),
+                ),
             );
         }
         if let ProgressMarker::Number(marker) = &progress.progress_token {
@@ -8723,15 +8727,19 @@ mod tests {
             ("_meta", Value::Null),
             (
                 "total",
-                Value::Number(serde_json::Number::from_string_unchecked(
-                    "1e10000".to_owned(),
-                )),
+                Value::Number(
+                    <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                        "1e10000".to_owned(),
+                    ),
+                ),
             ),
             (
                 "progress",
-                Value::Number(serde_json::Number::from_string_unchecked(
-                    "1e10000".to_owned(),
-                )),
+                Value::Number(
+                    <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                        "1e10000".to_owned(),
+                    ),
+                ),
             ),
         ] {
             let before = executor.pending_records();
@@ -8857,8 +8865,11 @@ mod tests {
     fn executor_progress_tokens_reject_active_numeric_aliases_and_allow_terminal_reuse() {
         fn with_marker(id: i64, marker: &str) -> JsonRpcRequest {
             let mut request = request(id);
-            request.params.as_mut().unwrap()["_meta"]["progressToken"] =
-                Value::Number(serde_json::Number::from_string_unchecked(marker.to_owned()));
+            request.params.as_mut().unwrap()["_meta"]["progressToken"] = Value::Number(
+                <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                    marker.to_owned(),
+                ),
+            );
             request
         }
 

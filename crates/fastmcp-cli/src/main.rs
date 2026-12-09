@@ -22949,7 +22949,13 @@ IFS= read -r end
             use serde_json::{Number, Value};
             use std::collections::BTreeMap;
 
-            let lexeme = || Value::Number(Number::from_string_unchecked("1e2".to_owned()));
+            let lexeme = || {
+                Value::Number(
+                    <Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                        "1e2".to_owned(),
+                    ),
+                )
+            };
             let fixture = modern_inspect_fixture();
             let mut tool: fastmcp_protocol::FinalTool =
                 serde_json::from_value(fixture["tools"][0].clone()).unwrap();

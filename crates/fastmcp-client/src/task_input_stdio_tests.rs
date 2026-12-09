@@ -140,7 +140,9 @@ fn mrtr_terminal(create_task: bool) -> Value {
     };
     result["_meta"] = json!({"com.example/receipt":"résumé 東京"});
     result["com.example/exact"] = Value::Number(
-        serde_json::Number::from_string_unchecked("1.20e+4".to_owned()),
+        <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+            "1.20e+4".to_owned(),
+        ),
     );
     result
 }

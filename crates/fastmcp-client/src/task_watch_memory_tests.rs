@@ -41,7 +41,11 @@ fn opaque_result() -> Value {
         ("x-zero", "-0"),
         ("x-last", "123456789012345678901234567890"),
     ] {
-        result[key] = Value::Number(serde_json::Number::from_string_unchecked(lexeme.to_owned()));
+        result[key] = Value::Number(
+            <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                lexeme.to_owned(),
+            ),
+        );
     }
     result
 }

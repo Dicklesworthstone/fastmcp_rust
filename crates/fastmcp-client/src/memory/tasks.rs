@@ -832,9 +832,11 @@ mod tests {
         value["resultType"] = json!("task");
         value["ttlMs"] = Value::Null;
         value["_meta"] = json!({"com.example/receipt": "résumé 東京"});
-        value["com.example/exact"] = Value::Number(serde_json::Number::from_string_unchecked(
-            "7.30e-2".to_owned(),
-        ));
+        value["com.example/exact"] = Value::Number(
+            <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                "7.30e-2".to_owned(),
+            ),
+        );
         value
     }
 
@@ -1032,9 +1034,11 @@ mod tests {
                         };
                         result["resultType"] = json!("complete");
                         result["_meta"] = json!({"com.example/receipt": method});
-                        result["exact"] = Value::Number(serde_json::Number::from_string_unchecked(
-                            "7.30e-2".to_owned(),
-                        ));
+                        result["exact"] = Value::Number(
+                            <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                                "7.30e-2".to_owned(),
+                            ),
+                        );
                         peer.send_async(&peer_cx, &response(id, result))
                             .await
                             .unwrap();
@@ -1710,7 +1714,9 @@ mod tests {
                     complete["status"] = json!("completed");
                     complete["result"] = json!({"content": [], "receipt": "résumé 東京"});
                     complete["result"]["exact"] = Value::Number(
-                        serde_json::Number::from_string_unchecked("7.30e-2".to_owned()),
+                        <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                            "7.30e-2".to_owned(),
+                        ),
                     );
                     complete["_meta"] = json!({"com.example/source": "memory"});
                     complete["applicationReceipt"] = json!({"accepted": true});

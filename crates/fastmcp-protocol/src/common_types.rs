@@ -505,9 +505,11 @@ impl std::str::FromStr for JsonInteger {
         // integrality before retaining the caller's exact token. serde_json's
         // parser inserts `+` into a positive exponent, so parsing first would
         // lose a valid lexeme such as `-326e2`.
-        Ok(Self(serde_json::Number::from_string_unchecked(
-            value.to_owned(),
-        )))
+        Ok(Self(
+            <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                value.to_owned(),
+            ),
+        ))
     }
 }
 

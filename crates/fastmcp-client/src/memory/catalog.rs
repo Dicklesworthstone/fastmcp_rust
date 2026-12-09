@@ -450,8 +450,11 @@ mod tests {
             ("vendorDecimal", "7.30e-2"),
             ("vendorHuge", "18446744073709551617"),
         ] {
-            result[key] =
-                Value::Number(serde_json::Number::from_string_unchecked(exact.to_owned()));
+            result[key] = Value::Number(
+                <serde_json::Number as serde_json::number::NumberTestingExt>::from_string_unchecked(
+                    exact.to_owned(),
+                ),
+            );
         }
         result
     }
