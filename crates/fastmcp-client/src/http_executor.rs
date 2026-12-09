@@ -9902,6 +9902,29 @@ impl ModernHttpClient {
         self.final_log_level = Some(level);
     }
 
+    fn stamp_final_log_level(
+        &self,
+        parameters: &mut serde_json::Value,
+    ) -> Result<(), ModernHttpClientError> {
+        if let Some(level) = self.final_log_level
+            && let Some(object) = parameters.as_object_mut()
+        {
+            let metadata = object
+                .entry("_meta")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if let Some(metadata) = metadata.as_object_mut()
+                && !metadata.contains_key(FINAL_LOG_LEVEL_META_KEY)
+            {
+                metadata.insert(
+                    FINAL_LOG_LEVEL_META_KEY.to_owned(),
+                    serde_json::to_value(level)
+                        .map_err(|_| ModernHttpClientError::RequestEncodingFailed)?,
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Overlays inbound sampling/roots/elicitation onto this request handle.
     ///
     /// Official Tasks and other extension settings stay on the handle. Only
@@ -10101,19 +10124,7 @@ impl ModernHttpClient {
             extensions.remove("io.modelcontextprotocol/tasks");
         }
         let mut parameters = parameters;
-        if let Some(level) = self.final_log_level {
-            if let Some(object) = parameters.as_object_mut() {
-                let metadata = object
-                    .entry("_meta")
-                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-                if let Some(metadata) = metadata.as_object_mut()
-                    && !metadata.contains_key(FINAL_LOG_LEVEL_META_KEY)
-                    && let Ok(value) = serde_json::to_value(level)
-                {
-                    metadata.insert(FINAL_LOG_LEVEL_META_KEY.to_owned(), value);
-                }
-            }
-        }
+        self.stamp_final_log_level(&mut parameters)?;
         let request = build_modern_request_with_extensions(
             &self.modern_post_target,
             &self.stamped_client_identity(),
@@ -10720,22 +10731,7 @@ impl ModernHttpClient {
                 .flatten(),
             client_extension_settings.as_ref(),
         );
-        if let Some(level) = self.final_log_level
-            && let Some(object) = parameters.as_object_mut()
-        {
-            let metadata = object
-                .entry("_meta")
-                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-            if let Some(metadata) = metadata.as_object_mut() {
-                if !metadata.contains_key(FINAL_LOG_LEVEL_META_KEY) {
-                    metadata.insert(
-                        FINAL_LOG_LEVEL_META_KEY.to_owned(),
-                        serde_json::to_value(level)
-                            .map_err(|_| ModernHttpClientError::RequestEncodingFailed)?,
-                    );
-                }
-            }
-        }
+        self.stamp_final_log_level(&mut parameters)?;
         build_modern_request_after_method_validation(
             &self.modern_post_target,
             &self.stamped_client_identity(),
@@ -11715,7 +11711,7 @@ impl ModernHttpClient {
         cx: &Cx,
         method: &'static str,
         request_id: RequestId,
-        parameters: serde_json::Value,
+        mut parameters: serde_json::Value,
         client_extensions: &BTreeMap<String, serde_json::Value>,
         maximum_response_bytes: usize,
         input_task: Option<&FinalTask>,
@@ -11755,6 +11751,7 @@ impl ModernHttpClient {
             configured_extensions.as_ref(),
         )
         .ok_or(ModernHttpClientError::TasksRequestEncoding { method })?;
+        self.stamp_final_log_level(&mut parameters)?;
         let request = build_modern_tasks_request(
             &self.modern_post_target,
             &self.stamped_client_identity(),
