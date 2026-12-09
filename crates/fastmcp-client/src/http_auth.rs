@@ -260,6 +260,26 @@ impl BoundBearerCredential {
                 .is_some_and(McpRequestCancellation::is_cancel_requested)
     }
 
+    /// Returns whether this credential is currently unavailable because it has
+    /// been revoked, its owner cancelled, its enterprise guard invalidated, or
+    /// its wall-clock expiry elapsed.
+    #[must_use]
+    pub(crate) fn is_unavailable(&self) -> bool {
+        self.is_revoked()
+            || self
+                .expires_at
+                .is_some_and(|expiry| Instant::now() >= expiry)
+    }
+
+    /// Returns cloned cancellation handles so live response readers can wake
+    /// immediately on local revocation or owner cancellation without retaining
+    /// any lock or polling loop.
+    pub(crate) fn revocation_signals(
+        &self,
+    ) -> (McpRequestCancellation, Option<McpRequestCancellation>) {
+        (self.revoked.clone(), self.owner_cancellation.clone())
+    }
+
     /// Returns the `Authorization` header value for `target`, or `None`
     /// when the target is not canonically identical to the bound resource or
     /// the credential has expired or been revoked.

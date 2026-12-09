@@ -1067,6 +1067,70 @@ impl HttpResponseTimeoutPolicy {
     }
 }
 
+struct LiveCredentialGuard {
+    credential: Arc<crate::http_auth::BoundBearerCredential>,
+    revoked_wait: Pin<Box<dyn Future<Output = ()> + Send>>,
+    owner_wait: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    expiry_deadline: Option<Time>,
+}
+
+impl LiveCredentialGuard {
+    fn new(credential: Arc<crate::http_auth::BoundBearerCredential>) -> Self {
+        let (revoked, owner) = credential.revocation_signals();
+        let revoked_wait = Box::pin(async move {
+            revoked.cancelled().await;
+        });
+        let owner_wait = owner.map(|cancellation| -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async move {
+                cancellation.cancelled().await;
+            })
+        });
+        Self {
+            credential,
+            revoked_wait,
+            owner_wait,
+            expiry_deadline: None,
+        }
+    }
+
+    fn check(&self) -> Result<(), ModernHttpExecutorError> {
+        if self.credential.is_unavailable() {
+            return Err(ModernHttpExecutorError::CredentialUnavailable);
+        }
+        Ok(())
+    }
+
+    fn poll(
+        &mut self,
+        now: Time,
+        cx: &mut Context<'_>,
+    ) -> Result<Option<Time>, ModernHttpExecutorError> {
+        self.check()?;
+        if self.revoked_wait.as_mut().poll(cx).is_ready() {
+            return Err(ModernHttpExecutorError::CredentialUnavailable);
+        }
+        if let Some(owner_wait) = &mut self.owner_wait
+            && owner_wait.as_mut().poll(cx).is_ready()
+        {
+            return Err(ModernHttpExecutorError::CredentialUnavailable);
+        }
+        let Some(expiry) = self.credential.expires_at() else {
+            return Ok(None);
+        };
+        let remaining = expiry.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ModernHttpExecutorError::CredentialUnavailable);
+        }
+        if self.expiry_deadline.is_none_or(|deadline| now >= deadline) {
+            self.expiry_deadline = Some(HttpResponseDeadline::add_timeout(
+                now,
+                remaining.max(std::time::Duration::from_millis(1)),
+            )?);
+        }
+        Ok(self.expiry_deadline)
+    }
+}
+
 struct HttpResponseDeadline {
     cx: Cx,
     committed_at: Arc<OnceLock<Time>>,
@@ -1076,6 +1140,7 @@ struct HttpResponseDeadline {
     sleep: Option<Sleep>,
     progress_marker: Option<fastmcp_protocol::ProgressMarker>,
     last_progress: Option<fastmcp_protocol::common_types::ExactNonNegativeJsonNumber>,
+    live_credential: Option<LiveCredentialGuard>,
 }
 
 impl HttpResponseDeadline {
@@ -1092,6 +1157,11 @@ impl HttpResponseDeadline {
 
     fn check(&mut self) -> Result<(), ModernHttpExecutorError> {
         check_modern_http_effects(&self.cx)?;
+        if self.committed_at.get().is_some()
+            && let Some(guard) = &self.live_credential
+        {
+            guard.check()?;
+        }
         if self.response_deadlines.is_none()
             && let Some(committed_at) = self.committed_at.get()
         {
@@ -1127,10 +1197,22 @@ impl HttpResponseDeadline {
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Result<(), ModernHttpExecutorError> {
         self.check()?;
+        let credential_expiry = if self.committed_at.get().is_some()
+            && let Some(guard) = &mut self.live_credential
+        {
+            guard.poll(self.cx.now(), cx)?
+        } else {
+            None
+        };
         let next = self
             .response_deadlines
             .map(|(idle, absolute)| idle.min(absolute));
-        let Some(next) = next.into_iter().chain(self.caller_deadline).min() else {
+        let Some(next) = next
+            .into_iter()
+            .chain(self.caller_deadline)
+            .chain(credential_expiry)
+            .min()
+        else {
             return Ok(());
         };
         let sleep = self.sleep.get_or_insert_with(|| Sleep::new(next));
@@ -1146,6 +1228,26 @@ impl HttpResponseDeadline {
         };
         if ready {
             self.check()?;
+            if self.committed_at.get().is_some()
+                && let Some(guard) = &mut self.live_credential
+                && let Some(rearmed) = guard.poll(self.cx.now(), cx)?
+            {
+                let next = self
+                    .response_deadlines
+                    .map(|(idle, absolute)| idle.min(absolute))
+                    .into_iter()
+                    .chain(self.caller_deadline)
+                    .chain(Some(rearmed))
+                    .min()
+                    .expect("rearmed credential expiry is present");
+                if let Some(sleep) = &mut self.sleep {
+                    sleep.reset(next);
+                    let _caller = bind_modern_http_caller(&self.cx)?;
+                    if Pin::new(sleep).poll(cx).is_ready() {
+                        self.check()?;
+                    }
+                }
+            }
         }
         // Registration and a timer firing can race; do not admit late data.
         self.check()
@@ -1209,10 +1311,15 @@ pub struct ModernHttpBody {
 }
 
 impl ModernHttpBody {
+    fn release(&mut self) {
+        self.inner = None;
+        self.deadline.sleep = None;
+        self.deadline.live_credential = None;
+    }
+
     fn check_deadline(&mut self) -> Result<(), ModernHttpExecutorError> {
         if let Err(error) = self.deadline.check() {
-            self.inner = None;
-            self.deadline.sleep = None;
+            self.release();
             return Err(error);
         }
         Ok(())
@@ -1231,8 +1338,7 @@ impl Body for ModernHttpBody {
             return Poll::Ready(None);
         }
         if let Err(error) = self.deadline.poll(cx) {
-            self.inner = None;
-            self.deadline.sleep = None;
+            self.release();
             return Poll::Ready(Some(Err(error)));
         }
         let frame = Pin::new(self.inner.as_mut().expect("body ownership checked")).poll_frame(cx);
@@ -1260,13 +1366,11 @@ impl Body for ModernHttpBody {
                     // and malformed chunk syntax. Keep ambiguous errors terminal.
                     _ => false,
                 };
-                self.inner = None;
-                self.deadline.sleep = None;
+                self.release();
                 Poll::Ready(Some(Err(ModernHttpExecutorError::ResponseBodyReadFailed)))
             }
             Poll::Ready(None) => {
-                self.inner = None;
-                self.deadline.sleep = None;
+                self.release();
                 Poll::Ready(None)
             }
             other => other.map(|frame| {
@@ -5241,6 +5345,16 @@ impl ModernHttpExecutor {
         let response_head_admitted = Arc::new(AtomicBool::new(false));
         let notification_policy = ModernHttpNotificationPolicy::from_request(request);
         let progress_marker = notification_policy.progress_marker.clone();
+        let live_credential = self
+            .bearer_credential
+            .clone()
+            .or_else(|| {
+                request
+                    .attached_credential
+                    .as_ref()
+                    .map(|credential| Arc::clone(&credential.0))
+            })
+            .map(LiveCredentialGuard::new);
         let mut deadline = HttpResponseDeadline {
             cx: cx.clone(),
             committed_at: Arc::clone(&committed_at),
@@ -5250,6 +5364,7 @@ impl ModernHttpExecutor {
             sleep: None,
             progress_marker,
             last_progress: None,
+            live_credential,
         };
         let mut exchange = Box::pin(execute_native_modern_request(
             cx,
@@ -5314,6 +5429,7 @@ impl ModernHttpExecutor {
             return Err(ModernHttpExecutorError::Cancelled);
         }
         check_modern_http_effects(cx)?;
+        deadline.check()?;
         let metadata = validate_response_head(response.head.status, &response.head.headers)?;
         if metadata.kind != ModernHttpResponseKind::Sse {
             response_head_admitted.store(true, Ordering::Release);
@@ -12049,6 +12165,7 @@ impl LegacyHttpRequestDeadline {
                     .cloned()
                     .and_then(|marker| serde_json::from_value(marker).ok()),
                 last_progress: None,
+                live_credential: None,
             },
             last_progress: None,
         })
@@ -16361,6 +16478,7 @@ mod tests {
                 sleep: None,
                 progress_marker: None,
                 last_progress: None,
+                live_credential: None,
             }
         }
 
