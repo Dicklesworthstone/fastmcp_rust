@@ -3540,8 +3540,8 @@ mod tests {
 
     #[test]
     fn parse_rfc3339_utc_rejects_non_ascii_without_panicking_and_accepts_valid_utc() {
-        let whole = parse_rfc3339_utc("2026-01-01T00:00:00Z")
-            .expect("canonical UTC timestamp must parse");
+        let whole =
+            parse_rfc3339_utc("2026-01-01T00:00:00Z").expect("canonical UTC timestamp must parse");
         let frac = parse_rfc3339_utc("2026-01-01T00:00:00.123456789Z")
             .expect("UTC timestamp with nanosecond fraction must parse");
         assert_eq!(
