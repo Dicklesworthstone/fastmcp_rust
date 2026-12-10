@@ -2019,6 +2019,132 @@ pub async fn probe_auto_websocket_facade_closure(
     Ok((tools, catalog_owner, task_owner))
 }
 
+/// POSITIVE (all profiles, including `--no-default-features`) — proves
+/// `modern::ServerBuilder::{log_level, log_level_filter}` and
+/// `modern::Server::{logging_config, console_config}` are usable through
+/// `fastmcp_rust::modern` alone.
+pub fn probe_modern_server_logging_and_config_facade_closure()
+-> (fastmcp_rust::modern::LoggingConfig, fastmcp_rust::modern::ConsoleConfig) {
+    use fastmcp_rust::modern::{ServerBuilder, logging};
+
+    let server = ServerBuilder::new("modern-log-probe", "1.0.0")
+        .log_level(logging::Level::Debug)
+        .log_level_filter(logging::LevelFilter::Warn)
+        .build();
+    (
+        server.logging_config().clone(),
+        server.console_config().clone(),
+    )
+}
+
+/// POSITIVE (`readme-default`) — proves `auto::ServerBuilder`,
+/// `legacy_2024::ServerBuilder`, `auto::Server`, `legacy_2024::Server` expose
+/// `log_level`, `log_level_filter`, `logging_config`, and `console_config`, and
+/// (on Unix) `auto::ClientBuilder::connect_supervised_stdio_with_cx` resolves
+/// through `fastmcp_rust::auto` alone.
+#[cfg(feature = "readme-default")]
+pub async fn probe_auto_and_legacy_logging_and_supervised_stdio_closure(
+    cx: &fastmcp_rust::Cx,
+) -> (
+    fastmcp_rust::auto::LoggingConfig,
+    fastmcp_rust::legacy_2024::LoggingConfig,
+) {
+    let auto_server = fastmcp_rust::auto::ServerBuilder::new("auto-log-probe", "1.0.0")
+        .log_level(fastmcp_rust::auto::logging::Level::Info)
+        .log_level_filter(fastmcp_rust::auto::logging::LevelFilter::Error)
+        .build();
+    let _auto_console = auto_server.console_config();
+
+    let legacy_server = fastmcp_rust::legacy_2024::ServerBuilder::new("legacy-log-probe", "1.0.0")
+        .log_level(fastmcp_rust::legacy_2024::logging::Level::Info)
+        .log_level_filter(fastmcp_rust::legacy_2024::logging::LevelFilter::Off)
+        .build();
+    let _legacy_console = legacy_server.console_config();
+
+    #[cfg(unix)]
+    if let Ok(policy) = fastmcp_rust::auto::StdioRestartPolicy::new(
+        2,
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_secs(1),
+    ) {
+        let _ = fastmcp_rust::auto::ClientBuilder::new().connect_supervised_stdio_with_cx(
+            cx,
+            "/nonexistent-probe",
+            &[],
+            policy,
+        );
+    }
+    let _ = cx;
+
+    (
+        auto_server.logging_config().clone(),
+        legacy_server.logging_config().clone(),
+    )
+}
+
+/// POSITIVE (`websocket` + `readme-default` + `proxy` + `apps`) — proves the
+/// newly wired `auto::WebSocketClient` task-handle/driver, log-level, proxy,
+/// and MCP Apps methods resolve through `fastmcp_rust::auto` alone.
+#[cfg(all(
+    feature = "websocket",
+    feature = "readme-default",
+    feature = "proxy",
+    feature = "apps"
+))]
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_auto_websocket_full_parity_facade_closure(
+    mut ws: fastmcp_rust::auto::WebSocketClient<std::io::Cursor<Vec<u8>>>,
+    cx: &fastmcp_rust::Cx,
+    cancellation: &fastmcp_rust::auto::McpRequestCancellation,
+    task_id: fastmcp_rust::auto::FinalTaskId,
+    driver: &mut fastmcp_rust::auto::FinalTaskDriver,
+    wait_policy: fastmcp_rust::auto::FinalTaskWaitPolicy,
+    responses: fastmcp_rust::auto::FinalTaskInputResponses,
+    progress_marker: fastmcp_rust::ProgressMarker,
+    apps_transport: fastmcp_rust::auto::McpAppsInMemoryWireHostTransport,
+    apps_config: fastmcp_rust::auto::McpAppsWireHostConfiguration,
+) -> Result<fastmcp_rust::ProxyClient, fastmcp_rust::McpError> {
+    let _: Option<fastmcp_rust::auto::McpAppsWebSocketClientWirePolicy<'_, std::io::Cursor<Vec<u8>>>> =
+        None;
+    let _ = ws.set_log_level(fastmcp_rust::LoggingLevel::Info);
+    let _ = ws
+        .set_legacy_log_level(cx, fastmcp_rust::LogLevel::Warning)
+        .await;
+    let _ = ws
+        .call_tool_outcome(cx, "probe", fastmcp_rust::json!({}))
+        .await?;
+    let _ = ws
+        .call_tool_outcome_with_cancellation(cx, cancellation, "probe", fastmcp_rust::json!({}))
+        .await?;
+    let _ = ws
+        .call_tool_outcome_with_progress_marker(
+            cx,
+            "probe",
+            fastmcp_rust::json!({}),
+            progress_marker,
+        )
+        .await?;
+    let mut handle = ws.attach_final_task(cx, cancellation, task_id).await?;
+    let _ = ws.poll_final_task(cx, cancellation, &mut handle).await?;
+    let _ = ws
+        .wait_final_task(cx, cancellation, &mut handle, wait_policy)
+        .await?;
+    let _ = ws.drive_final_task(cx, cancellation, driver).await?;
+    let _ = ws
+        .drive_final_task_watching(cx, cancellation, driver)
+        .await?;
+    {
+        let _watch = ws.watch_final_task(cx, cancellation, &mut handle).await?;
+    }
+    let _ = ws
+        .resume_final_task(cx, cancellation, &mut handle, responses)
+        .await?;
+    let _active: bool = ws.mcp_apps_active();
+    let _ = ws.mcp_apps_wire_host(apps_transport, apps_config);
+    ws.into_proxy(1)
+}
+
 /// NEGATIVE 1 — the EXTERN PRELUDE half. Differs from the positive above in
 /// exactly one dimension: a leading `::`. That is the defect verbatim; the
 /// prompt and resource expansions emitted

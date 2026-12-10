@@ -3777,3 +3777,227 @@ fn facade_modern_reverse_handlers_elicitation_and_form_schema_end_to_end_closure
         .join()
         .expect("MRTR HTTP server settled cleanly");
 }
+
+/// Live consumer-position proof for `ServerBuilder::{log_level, log_level_filter}`
+/// and `Server::{logging_config, console_config}` across `modern` (plus `auto`
+/// and `legacy_2024` when `legacy-2024-11-05` is enabled), together with a live
+/// `modern::ServerBuilder::mount` proof verifying tool prefixing, exact
+/// resource-URI preservation, and RH-5 planted negatives (overriding a verbose
+/// log level down to `Off` does not leak the prior filter, and calling the
+/// unprefixed mounted tool name is rejected fail-closed).
+#[test]
+fn facade_server_log_level_config_inspection_and_mount_uri_preservation_closure() {
+    use asupersync::runtime::RuntimeBuilder;
+    use fastmcp_rust::memory::create_memory_transport_pair;
+    use fastmcp_rust::modern::{
+        ClientInfo, FinalCoreResult, FinalResource, McpContext, McpRequestCancellation, McpResult,
+        MemoryClient, ResourceHandler, ServerBuilder, ToolHandler, logging,
+    };
+    use fastmcp_rust::{Content, CoreResult, ListResourcesParams, ResourceContent, Tool, json};
+
+    // POSITIVE 1 (modern): `log_level` propagates to both `logging_config()` and `console_config()`.
+    let debug_server = ServerBuilder::new("modern-log-debug", "1.0.0")
+        .log_level(logging::Level::Debug)
+        .build();
+    assert_eq!(debug_server.logging_config().level, logging::LevelFilter::Debug);
+    assert_eq!(
+        debug_server.console_config().log_level,
+        logging::LevelFilter::Debug
+    );
+
+    // RH-5 PLANTED NEGATIVE 1 (modern): overriding verbose `Trace` down to
+    // `LevelFilter::Off` clears verbosity on BOTH `logging_config()` and `console_config()`.
+    let silent_server = ServerBuilder::new("modern-log-off", "1.0.0")
+        .log_level(logging::Level::Trace)
+        .log_level_filter(logging::LevelFilter::Off)
+        .build();
+    assert_eq!(silent_server.logging_config().level, logging::LevelFilter::Off);
+    assert_eq!(
+        silent_server.console_config().log_level,
+        logging::LevelFilter::Off
+    );
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    {
+        let auto_debug = fastmcp_rust::auto::ServerBuilder::new("auto-log-debug", "1.0.0")
+            .log_level(fastmcp_rust::auto::logging::Level::Warn)
+            .build();
+        assert_eq!(
+            auto_debug.logging_config().level,
+            fastmcp_rust::auto::logging::LevelFilter::Warn
+        );
+        assert_eq!(
+            auto_debug.console_config().log_level,
+            fastmcp_rust::auto::logging::LevelFilter::Warn
+        );
+        let auto_off = fastmcp_rust::auto::ServerBuilder::new("auto-log-off", "1.0.0")
+            .log_level(fastmcp_rust::auto::logging::Level::Debug)
+            .log_level_filter(fastmcp_rust::auto::logging::LevelFilter::Off)
+            .build();
+        assert_eq!(
+            auto_off.logging_config().level,
+            fastmcp_rust::auto::logging::LevelFilter::Off
+        );
+
+        let legacy_err =
+            fastmcp_rust::legacy_2024::ServerBuilder::new("legacy-log-error", "1.0.0")
+                .log_level(fastmcp_rust::legacy_2024::logging::Level::Error)
+                .build();
+        assert_eq!(
+            legacy_err.logging_config().level,
+            fastmcp_rust::legacy_2024::logging::LevelFilter::Error
+        );
+        assert_eq!(
+            legacy_err.console_config().log_level,
+            fastmcp_rust::legacy_2024::logging::LevelFilter::Error
+        );
+        let legacy_off =
+            fastmcp_rust::legacy_2024::ServerBuilder::new("legacy-log-off", "1.0.0")
+                .log_level(fastmcp_rust::legacy_2024::logging::Level::Debug)
+                .log_level_filter(fastmcp_rust::legacy_2024::logging::LevelFilter::Off)
+                .build();
+        assert_eq!(
+            legacy_off.logging_config().level,
+            fastmcp_rust::legacy_2024::logging::LevelFilter::Off
+        );
+    }
+
+    // POSITIVE 2 + RH-5 PLANTED NEGATIVE 2: live `modern::ServerBuilder::mount`
+    // prefixes child tool names (`sub/ping`) while preserving exact resource URIs
+    // (`https://example.test/docs/readme`), and rejects unprefixed `ping`.
+    struct ChildPingTool;
+    impl ToolHandler for ChildPingTool {
+        fn definition(&self) -> Tool {
+            Tool {
+                name: "ping".to_owned(),
+                description: Some("child ping".to_owned()),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                icon: None,
+                version: None,
+                tags: vec![],
+                annotations: None,
+            }
+        }
+
+        fn call(&self, _ctx: &McpContext, _arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+            Ok(vec![Content::Text {
+                text: "child-pong".to_owned(),
+            }])
+        }
+    }
+
+    struct ExactUriResource;
+    impl ResourceHandler for ExactUriResource {
+        fn definition(&self) -> fastmcp_rust::Resource {
+            fastmcp_rust::Resource {
+                uri: "https://example.test/docs/readme".to_owned(),
+                name: "readme".to_owned(),
+                description: Some("exact URI doc".to_owned()),
+                mime_type: Some("text/plain".to_owned()),
+                icon: None,
+                version: None,
+                tags: vec![],
+            }
+        }
+
+        fn read(&self, _ctx: &McpContext) -> McpResult<Vec<ResourceContent>> {
+            Ok(vec![ResourceContent {
+                uri: "https://example.test/docs/readme".to_owned(),
+                mime_type: Some("text/plain".to_owned()),
+                text: Some("exact-uri-content".to_owned()),
+                blob: None,
+            }])
+        }
+    }
+
+    let child = ServerBuilder::new("child", "1.0.0")
+        .tool(ChildPingTool)
+        .resource(ExactUriResource)
+        .build();
+    let parent = ServerBuilder::new("parent", "1.0.0")
+        .log_level_filter(logging::LevelFilter::Warn)
+        .mount(child, Some("sub"))
+        .build();
+    assert_eq!(parent.logging_config().level, logging::LevelFilter::Warn);
+
+    let rt = RuntimeBuilder::current_thread()
+        .build()
+        .expect("mount closure runtime");
+    rt.block_on(async move {
+        let cx = fastmcp_rust::Cx::current().expect("mount closure Cx");
+        let (client_transport, server_transport) = create_memory_transport_pair();
+        let server_cx = cx.clone();
+        let mut server_task = cx
+            .spawn(move |_| async move { parent.serve_memory(&server_cx, server_transport).await })
+            .expect("spawn mounted modern server");
+
+        let mut client = MemoryClient::builder(ClientInfo {
+            name: "mount-client".to_owned(),
+            version: "1.0.0".to_owned(),
+        })
+        .connect(&cx, client_transport)
+        .await
+        .expect("connect modern MemoryClient");
+        let cancel = McpRequestCancellation::new();
+
+        // Prefixed tool succeeds.
+        let CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) = client
+            .call_tool(&cx, &cancel, "sub/ping", json!({}))
+            .await
+            .expect("mounted prefixed tool sub/ping must succeed")
+        else {
+            panic!("expected FinalCoreResult::ToolsCall");
+        };
+        assert_eq!(
+            serde_json::to_value(result.payload).expect("serialize tool result")["content"][0]
+                ["text"],
+            "child-pong"
+        );
+
+        // Exact resource URI is preserved (not rewritten to `sub/https://...`).
+        let CoreResult::Final(FinalCoreResult::ResourcesList { result, .. }) = client
+            .list_resources(&cx, &cancel, ListResourcesParams::default())
+            .await
+            .expect("list_resources must succeed")
+        else {
+            panic!("expected FinalCoreResult::ResourcesList");
+        };
+        let uris: Vec<&str> = result
+            .payload
+            .resources
+            .iter()
+            .map(|r: &FinalResource| r.uri.as_str())
+            .collect();
+        assert_eq!(uris, vec!["https://example.test/docs/readme"]);
+
+        let CoreResult::Final(FinalCoreResult::ResourcesRead { result, .. }) = client
+            .read_resource(&cx, &cancel, "https://example.test/docs/readme")
+            .await
+            .expect("exact resource URI read must succeed")
+        else {
+            panic!("expected FinalCoreResult::ResourcesRead");
+        };
+        assert_eq!(
+            serde_json::to_value(result.payload).expect("serialize read")["contents"][0]["text"],
+            "exact-uri-content"
+        );
+
+        // RH-5 PLANTED NEGATIVE: calling the unprefixed child tool `ping` is rejected.
+        let err = client
+            .call_tool(&cx, &cancel, "ping", json!({}))
+            .await
+            .expect_err("unprefixed child tool name must be rejected on mounted server");
+        assert!(
+            !err.to_string().is_empty(),
+            "rejected unprefixed tool call must return a non-empty error"
+        );
+
+        client.close(&cx).expect("close mount client");
+        server_task
+            .join(&cx)
+            .await
+            .expect("join mount server")
+            .expect("mount server settled cleanly");
+    });
+}
