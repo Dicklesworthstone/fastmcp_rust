@@ -1586,8 +1586,13 @@ pub fn probe_dual_and_legacy_server_scope_authorization_facade_closure(
     legacy_server: fastmcp_rust::legacy_2024::Server,
     request_policy: fastmcp_rust::ScopeRequestPolicy,
     operation_policy: fastmcp_rust::OperationScopePolicy,
-) -> Result<(fastmcp_rust::auto::Server, fastmcp_rust::legacy_2024::Server), fastmcp_rust::McpError>
-{
+) -> Result<
+    (
+        fastmcp_rust::auto::Server,
+        fastmcp_rust::legacy_2024::Server,
+    ),
+    fastmcp_rust::McpError,
+> {
     let auto_server = auto_server
         .with_scope_authorization(request_policy.clone())?
         .with_operation_scope_authorization(operation_policy.clone())?;
@@ -1607,14 +1612,14 @@ pub fn probe_modern_client_catalog_and_subscription_facade_closure(
     request_id: &fastmcp_rust::RequestId,
 ) -> Result<
     (
-        Option<&str>,
-        Option<&fastmcp_rust::RequestId>,
+        Option<String>,
+        Option<fastmcp_rust::RequestId>,
         bool,
         fastmcp_rust::modern::CollectedCatalog,
     ),
     fastmcp_rust::McpError,
 > {
-    let instructions = http.instructions();
+    let instructions = http.instructions().map(ToOwned::to_owned);
     let _active = http.active_http_subscription_request_id();
     let cancelled = http.cancel_http_subscription(request_id);
     stdio.cancel_live_catalog_subscription(cx)?;
@@ -1623,7 +1628,12 @@ pub fn probe_modern_client_catalog_and_subscription_facade_closure(
         stdio.list_all_resource_templates(fastmcp_rust::ListResourceTemplatesParams::default())?;
     let _ = stdio.list_all_prompts(fastmcp_rust::ListPromptsParams::default())?;
     let tools = stdio.list_all_tools(fastmcp_rust::ListToolsParams::default())?;
-    Ok((instructions, http.active_http_subscription_request_id(), cancelled, tools))
+    Ok((
+        instructions,
+        http.active_http_subscription_request_id().cloned(),
+        cancelled,
+        tools,
+    ))
 }
 
 /// POSITIVE (`readme-default` / `tasks`) — proves one-shot Task input
@@ -1749,9 +1759,7 @@ pub async fn probe_modern_websocket_task_inputs_facade_closure(
     task_id: fastmcp_rust::FinalTaskId,
 ) -> Result<fastmcp_rust::FinalUpdateTaskResult, fastmcp_rust::McpError> {
     let _: Option<fastmcp_rust::modern::WebSocketTaskSubscriptionOwner> = None;
-    let _ = ws
-        .resolve_task_inputs(cx, task_id.clone(), 4, 4096)
-        .await?;
+    let _ = ws.resolve_task_inputs(cx, task_id.clone(), 4, 4096).await?;
     ws.resolve_task_inputs_with_cancellation(cx, cancellation, task_id, 4, 4096)
         .await
 }
