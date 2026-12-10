@@ -1764,6 +1764,261 @@ pub async fn probe_modern_websocket_task_inputs_facade_closure(
         .await
 }
 
+/// POSITIVE (all profiles, including `--no-default-features`) — proves a
+/// downstream consumer depending solely on `fastmcp_rust` can advertise
+/// `sampling`, `roots`, and `elicitation` capabilities, author modern reverse
+/// handlers with `ReverseRequestFuture` / `ReverseRequestCancellation` /
+/// `Elicit*` / `Root` / `Role`, validate form schemas via
+/// `admit_final_form_schema`, use `SchemaResourceRegistry`, and compose
+/// `RejectingExtensionNegotiationResolver` through `fastmcp_rust::modern` alone.
+pub fn probe_modern_reverse_handlers_and_elicitation_facade_closure()
+-> Result<fastmcp_rust::modern::ClientBuilder, fastmcp_rust::modern::SchemaAdmissionError> {
+    use fastmcp_rust::modern::extensions::RejectingExtensionNegotiationResolver as ModernExtRejector;
+    use fastmcp_rust::modern::{
+        AdmittedFinalFormSchema, ClientBuilder, ClientCapabilities, ElicitAction,
+        ElicitCompleteNotificationParams, ElicitContentValue, ElicitMode, ElicitRequestFormParams,
+        ElicitRequestParams, ElicitRequestUrlParams, ElicitRequestedSchema, ElicitResult,
+        ElicitationCapability, ElicitationRequiredErrorData, FinalCreateMessageParams,
+        FinalCreateMessageResult, FinalEmbeddedRootsListParams, FinalEmbeddedRootsListResult,
+        FinalSamplingMessageContent, FormElicitationCapability, ModernElicitationRequestHandler,
+        ModernRootsRequestHandler, ModernSamplingRequestHandler,
+        RejectingExtensionNegotiationResolver, ResultMeta, ReverseRequestCancellation,
+        ReverseRequestFuture, ReverseRequestHandlers, Role, Root, RootsCapability,
+        SamplingCapability, SamplingContentBlock, SchemaRegistryError, SchemaRegistryLimits,
+        SchemaResourceRegistry, UrlElicitationCapability, admit_final_form_schema,
+    };
+
+    let _: Option<FormElicitationCapability> = None;
+    let _: Option<UrlElicitationCapability> = None;
+    let _: Option<ElicitMode> = None;
+    let _: Option<ElicitRequestFormParams> = None;
+    let _: Option<ElicitRequestUrlParams> = None;
+    let _: Option<ElicitRequestedSchema> = None;
+    let _: Option<ElicitCompleteNotificationParams> = None;
+    let _: Option<ElicitationRequiredErrorData> = None;
+    let _: Option<ModernSamplingRequestHandler> = None;
+    let _: Option<ModernRootsRequestHandler> = None;
+    let _: Option<ModernElicitationRequestHandler> = None;
+    let _: Option<SchemaRegistryError> = None;
+    let _: RejectingExtensionNegotiationResolver = ModernExtRejector;
+    let _: ResultMeta = ResultMeta::empty();
+    let _: Option<fastmcp_rust::client::ReverseRequestHandlers> = None;
+    let _: Option<fastmcp_rust::client::SamplingRequestHandler> = None;
+    let _: Option<fastmcp_rust::client::RootsRequestHandler> = None;
+    let _: Option<fastmcp_rust::prelude::ReverseRequestHandlers> = None;
+    let _: Option<fastmcp_rust::prelude::ElicitResult> = None;
+
+    let admitted_form: AdmittedFinalFormSchema = admit_final_form_schema(fastmcp_rust::json!({
+        "type": "object",
+        "properties": {
+            "confirm": { "type": "boolean" }
+        },
+        "required": ["confirm"]
+    }))?;
+    let _ = admitted_form.schema();
+
+    let mut registry = SchemaResourceRegistry::new(SchemaRegistryLimits::default());
+    let _ = registry.len();
+    let _ = registry.insert("schema://probe/v1", fastmcp_rust::json!({"type": "object"}));
+
+    let capabilities = ClientCapabilities {
+        sampling: Some(SamplingCapability::default()),
+        elicitation: Some(ElicitationCapability::both()),
+        roots: Some(RootsCapability { list_changed: false }),
+        ..ClientCapabilities::default()
+    };
+
+    let handlers = ReverseRequestHandlers::new()
+        .with_modern_sampling_create_message(
+            |_cx,
+             _cancel: ReverseRequestCancellation,
+             _params: FinalCreateMessageParams|
+             -> ReverseRequestFuture<'_, FinalCreateMessageResult> {
+                Box::pin(async move {
+                    Ok(FinalCreateMessageResult {
+                        content: FinalSamplingMessageContent::Block(SamplingContentBlock::Text {
+                            text: "sampled".to_owned(),
+                            annotations: None,
+                            meta: None,
+                            additional: std::collections::BTreeMap::new(),
+                        }),
+                        model: "probe-model".to_owned(),
+                        role: Role::Assistant,
+                        stop_reason: None,
+                        meta: None,
+                    })
+                })
+            },
+        )
+        .with_modern_roots_list(
+            |_cx,
+             _cancel: ReverseRequestCancellation,
+             _params: FinalEmbeddedRootsListParams|
+             -> ReverseRequestFuture<'_, FinalEmbeddedRootsListResult> {
+                Box::pin(async move {
+                    Ok(FinalEmbeddedRootsListResult {
+                        roots: vec![Root::with_name("file:///workspace", "workspace")],
+                    })
+                })
+            },
+        )
+        .with_modern_elicitation_create(
+            |_cx,
+             _cancel: ReverseRequestCancellation,
+             params: ElicitRequestParams|
+             -> ReverseRequestFuture<'_, ElicitResult> {
+                Box::pin(async move {
+                    let result = match params {
+                        ElicitRequestParams::Form(_) => {
+                            let mut content = std::collections::HashMap::new();
+                            content.insert("confirm".to_owned(), ElicitContentValue::Boolean(true));
+                            ElicitResult::accept(content)
+                        }
+                        ElicitRequestParams::Url(_) => ElicitResult::accept_url(),
+                    };
+                    debug_assert!(matches!(result.action, ElicitAction::Accept));
+                    Ok(result)
+                })
+            },
+        );
+
+    Ok(ClientBuilder::new()
+        .capabilities(capabilities)
+        .modern_reverse_request_handlers(handlers))
+}
+
+/// POSITIVE (`readme-default`) — proves `legacy_2024::ReverseRequestFuture`
+/// closes exact-2024 handler signatures and `TasksNegotiationResolver` composes
+/// with `RejectingExtensionNegotiationResolver` across root, `auto`, and `modern`.
+#[cfg(feature = "readme-default")]
+pub fn probe_legacy_reverse_future_and_tasks_resolver_facade_closure()
+-> fastmcp_rust::legacy_2024::ClientBuilder {
+    use fastmcp_rust::legacy_2024::{
+        ClientBuilder, LegacyListRootsParams, LegacyListRootsResult, LegacyReverseRequestHandlers,
+        LegacyRootsRequestHandler, LegacySamplingRequestHandler, ReverseRequestCancellation,
+        ReverseRequestFuture, Root,
+    };
+
+    let _: Option<LegacySamplingRequestHandler> = None;
+    let _: Option<LegacyRootsRequestHandler> = None;
+    let _modern_tasks_resolver = fastmcp_rust::modern::TasksNegotiationResolver::with_fallback(
+        fastmcp_rust::modern::RejectingExtensionNegotiationResolver,
+    );
+    let _auto_tasks_resolver = fastmcp_rust::auto::TasksNegotiationResolver::with_fallback(
+        fastmcp_rust::auto::RejectingExtensionNegotiationResolver,
+    );
+
+    let handlers = LegacyReverseRequestHandlers::new().with_roots_list(
+        |_cx,
+         _cancel: ReverseRequestCancellation,
+         _params: LegacyListRootsParams|
+         -> ReverseRequestFuture<'_, LegacyListRootsResult> {
+            Box::pin(async move {
+                Ok(LegacyListRootsResult {
+                    roots: vec![Root::new("file:///legacy")],
+                })
+            })
+        },
+    );
+    ClientBuilder::new().reverse_request_handlers(handlers)
+}
+
+/// POSITIVE (`websocket` + `readme-default`) — proves `auto::WebSocketClient`
+/// exposes complete catalog traversal, owned subscription listeners, and Tasks
+/// lifecycle/input-resolution parity through `fastmcp-rust` alone.
+#[cfg(all(feature = "websocket", feature = "readme-default"))]
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_auto_websocket_facade_closure(
+    ws: &mut fastmcp_rust::auto::WebSocketClient<std::io::Cursor<Vec<u8>>>,
+    cx: &fastmcp_rust::Cx,
+    cancellation: &fastmcp_rust::auto::McpRequestCancellation,
+    metadata: fastmcp_rust::auto::FinalRequestMeta,
+    task_id: fastmcp_rust::auto::FinalTaskId,
+    task: &fastmcp_rust::auto::FinalTask,
+    responses: fastmcp_rust::auto::FinalTaskInputResponses,
+) -> Result<
+    (
+        fastmcp_rust::auto::CollectedCatalog,
+        fastmcp_rust::auto::WebSocketCatalogSubscriptionOwner,
+        fastmcp_rust::auto::WebSocketTaskSubscriptionOwner,
+    ),
+    fastmcp_rust::McpError,
+> {
+    let _ = ws
+        .list_all_tools_with_cancellation(
+            cx,
+            cancellation,
+            fastmcp_rust::ListToolsParams::default(),
+        )
+        .await?;
+    let _ = ws
+        .list_all_resources(cx, fastmcp_rust::ListResourcesParams::default())
+        .await?;
+    let _ = ws
+        .list_all_resources_with_cancellation(
+            cx,
+            cancellation,
+            fastmcp_rust::ListResourcesParams::default(),
+        )
+        .await?;
+    let _ = ws
+        .list_all_resource_templates(cx, fastmcp_rust::ListResourceTemplatesParams::default())
+        .await?;
+    let _ = ws
+        .list_all_resource_templates_with_cancellation(
+            cx,
+            cancellation,
+            fastmcp_rust::ListResourceTemplatesParams::default(),
+        )
+        .await?;
+    let _ = ws
+        .list_all_prompts(cx, fastmcp_rust::ListPromptsParams::default())
+        .await?;
+    let _ = ws
+        .list_all_prompts_with_cancellation(
+            cx,
+            cancellation,
+            fastmcp_rust::ListPromptsParams::default(),
+        )
+        .await?;
+    let _ = ws.get_task(cx, task_id.clone()).await?;
+    let _ = ws.update_task(cx, task, responses).await?;
+    let _ = ws.cancel_task(cx, task_id.clone()).await?;
+    let _ = ws.resolve_task_inputs(cx, task_id.clone(), 4, 4096).await?;
+    let _ = ws
+        .resolve_task_inputs_with_cancellation(cx, cancellation, task_id, 4, 4096)
+        .await?;
+    ws.open_final_task_subscription_listener(cx, fastmcp_rust::auto::SubscriptionFilter::default())
+        .await?;
+    let _ = ws
+        .poll_final_task_subscription_event(cx, cancellation)
+        .await?;
+    let _ = ws
+        .next_final_task_subscription_event(cx, cancellation)
+        .await?;
+    let task_owner = ws
+        .open_owned_final_task_subscription_listener(
+            cx,
+            fastmcp_rust::auto::SubscriptionFilter::default(),
+            metadata.clone(),
+        )
+        .await?;
+    let tools = ws
+        .list_all_tools(cx, fastmcp_rust::ListToolsParams::default())
+        .await?;
+    let catalog_owner = ws
+        .open_owned_subscriptions_listener(
+            cx,
+            fastmcp_rust::auto::SubscriptionFilter {
+                tools_list_changed: Some(true),
+                ..fastmcp_rust::auto::SubscriptionFilter::default()
+            },
+            metadata,
+        )
+        .await?;
+    Ok((tools, catalog_owner, task_owner))
+}
+
 /// NEGATIVE 1 — the EXTERN PRELUDE half. Differs from the positive above in
 /// exactly one dimension: a leading `::`. That is the defect verbatim; the
 /// prompt and resource expansions emitted

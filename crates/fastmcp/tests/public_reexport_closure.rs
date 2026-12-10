@@ -3285,3 +3285,486 @@ fn facade_modern_http_client_instructions_and_subscription_cancel_closure() {
         .join()
         .expect("sub-cancel HTTP server settled cleanly");
 }
+
+/// Live end-to-end consumer-position proof using ONLY `fastmcp_rust::modern::*`
+/// for modern reverse handlers (`elicitation/create` + `roots/list`),
+/// `ClientCapabilities` (`ElicitationCapability`, `RootsCapability`,
+/// `SamplingCapability`), `admit_final_form_schema`, `SchemaResourceRegistry`,
+/// and `RejectingExtensionNegotiationResolver` — with positive + RH-5 planted
+/// negatives (invalid nested form schema rejected, decline propagated without
+/// leaking accepted fields, missing elicitation capability refused with 0
+/// client handler invocations, and registry limit overflow rejected).
+#[test]
+fn facade_modern_reverse_handlers_elicitation_and_form_schema_end_to_end_closure() {
+    use asupersync::runtime::{RuntimeBuilder, reactor::create_reactor};
+    use fastmcp_rust::modern::{
+        AdmittedFinalFormSchema, BoxFuture, ClientBuilder, ClientCapabilities, CompleteResult,
+        ContentBlock, Cx, ElicitAction, ElicitContentValue, ElicitRequestParams, ElicitResult,
+        ElicitationCapability, ExtensionSettings, ExtensionSettingsCompatibilityResolver,
+        FinalCallToolResult, FinalElicitationContextExt, FinalEmbeddedRootsListParams,
+        FinalEmbeddedRootsListResult, FinalRootsContextExt, FinalToolOutcome,
+        MISSING_REQUIRED_CLIENT_CAPABILITY_ERROR_CODE, McpContext, McpOutcome, McpResult,
+        MrtrCompletedInputs, Outcome, RejectingExtensionNegotiationResolver, ResultMeta,
+        ReverseRequestCancellation, ReverseRequestFuture, ReverseRequestHandlers, Root,
+        RootsCapability, SamplingCapability, SchemaAdmissionError, SchemaRegistryError,
+        SchemaRegistryLimits, SchemaResourceRegistry, ServerBuilder, ToolHandler,
+        admit_final_form_schema,
+    };
+    use fastmcp_rust::{
+        Content, HttpServerConfig, OperatorLifecycle, OperatorSnapshotSource, Tool, json,
+    };
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // POSITIVE 0 + RH-5 PLANTED NEGATIVE 0: `admit_final_form_schema` admits a
+    // flat primitive object schema and rejects nested object schemas fail-closed.
+    let valid_form: AdmittedFinalFormSchema = admit_final_form_schema(json!({
+        "type": "object",
+        "properties": {
+            "environment": { "type": "string" }
+        },
+        "required": ["environment"]
+    }))
+    .expect("flat primitive object form schema must be admitted");
+    let nested_err: SchemaAdmissionError = admit_final_form_schema(json!({
+        "type": "object",
+        "properties": {
+            "nested": {
+                "type": "object",
+                "properties": { "bad": { "type": "string" } }
+            }
+        }
+    }))
+    .expect_err("nested object property must be rejected by admit_final_form_schema");
+    assert!(!nested_err.to_string().is_empty());
+
+    // POSITIVE 1 + RH-5 PLANTED NEGATIVE 1: `SchemaResourceRegistry` admits a
+    // valid schema resource and enforces `SchemaRegistryLimits` fail-closed.
+    let limits = SchemaRegistryLimits::new(1, 1_024, 4_096).expect("valid schema registry limits");
+    let mut registry = SchemaResourceRegistry::new(limits);
+    registry
+        .insert("https://example.test/schemas/deploy/v1", valid_form.schema().clone())
+        .expect("first schema within limits must be admitted");
+    assert_eq!(registry.len(), 1);
+    let _compiled = registry
+        .compile("https://example.test/schemas/deploy/v1")
+        .expect("admitted schema compiles cleanly");
+    let overflow_err: SchemaRegistryError = registry
+        .insert(
+            "https://example.test/schemas/deploy/v2",
+            json!({"type": "object"}),
+        )
+        .expect_err("exceeding max_schemas=1 must fail closed");
+    assert_eq!(overflow_err, SchemaRegistryError::ResourceLimit);
+    assert_eq!(registry.len(), 1, "rejected insert must not mutate registry");
+
+    // RH-5 PLANTED NEGATIVE 2: `RejectingExtensionNegotiationResolver` refuses
+    // extension compatibility negotiation fail-closed.
+    let descriptor = fastmcp_rust::modern::ExtensionDescriptor {
+        id: fastmcp_rust::modern::ExtensionId::parse("com.example/unknown-ext")
+            .expect("valid extension id"),
+        client_settings: fastmcp_rust::modern::ExtensionSettingsSchema {
+            schema_id: "https://example.test/ext/client".to_owned(),
+            codec_id: "example-client".to_owned(),
+        },
+        server_settings: fastmcp_rust::modern::ExtensionSettingsSchema {
+            schema_id: "https://example.test/ext/server".to_owned(),
+            codec_id: "example-server".to_owned(),
+        },
+        resolver: fastmcp_rust::modern::ExtensionNegotiationResolver {
+            id: "https://example.test/ext/resolver".to_owned(),
+            version: 1,
+            fallback: fastmcp_rust::modern::ExtensionFallbackPolicy::RejectOneSided,
+        },
+        method: None,
+        notification: None,
+        result_discriminator: None,
+        routing_headers: Vec::new(),
+        stdio_correlation: None,
+    };
+    let empty_settings = ExtensionSettings::new(json!({})).expect("empty extension settings");
+    let mut rejector = RejectingExtensionNegotiationResolver;
+    assert!(
+        rejector
+            .resolve(&descriptor, &empty_settings, &empty_settings)
+            .is_err(),
+        "RejectingExtensionNegotiationResolver must fail closed"
+    );
+
+    fn text_outcome(text: impl Into<String>) -> FinalToolOutcome {
+        FinalToolOutcome::Complete(CompleteResult::new(
+            FinalCallToolResult {
+                content: vec![ContentBlock::Text {
+                    text: text.into(),
+                    annotations: None,
+                    meta: None,
+                    additional: BTreeMap::new(),
+                }],
+                is_error: false,
+                structured_content: None,
+            },
+            ResultMeta::empty(),
+        ))
+    }
+
+    struct ConfirmDeployTool {
+        schema: serde_json::Value,
+    }
+    impl ToolHandler for ConfirmDeployTool {
+        fn definition(&self) -> Tool {
+            Tool {
+                name: "confirm_deploy".to_owned(),
+                description: Some("MRTR elicitation tool".to_owned()),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                icon: None,
+                version: None,
+                tags: vec![],
+                annotations: None,
+            }
+        }
+
+        fn call(&self, _ctx: &McpContext, _arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+            Ok(vec![])
+        }
+
+        fn call_final_outcome_async_resuming_in_request<'a>(
+            &'a self,
+            ctx: &'a McpContext,
+            _request_cx: &'a Cx,
+            _arguments: serde_json::Value,
+            resume_inputs: Option<&'a MrtrCompletedInputs>,
+        ) -> BoxFuture<'a, McpOutcome<FinalToolOutcome>> {
+            let schema = self.schema.clone();
+            Box::pin(async move {
+                if let Some(inputs) = resume_inputs {
+                    match inputs.elicitation("confirm") {
+                        Ok(Some(elicit)) => match elicit.action {
+                            ElicitAction::Accept => {
+                                let env = match elicit
+                                    .content
+                                    .as_ref()
+                                    .and_then(|map| map.get("environment"))
+                                {
+                                    Some(ElicitContentValue::String(s)) => s.clone(),
+                                    _ => "missing".to_owned(),
+                                };
+                                Outcome::Ok(text_outcome(format!("accepted:{env}")))
+                            }
+                            ElicitAction::Decline => Outcome::Ok(text_outcome("declined")),
+                            ElicitAction::Cancel => Outcome::Ok(text_outcome("cancelled")),
+                        },
+                        Ok(None) => Outcome::Err(fastmcp_rust::McpError::internal_error(
+                            "missing resumed elicitation input",
+                        )),
+                        Err(err) => Outcome::Err(err),
+                    }
+                } else {
+                    match ctx
+                        .final_elicitation_form("confirm", "Select deploy environment", schema)
+                        .and_then(|req| req.into_input_required())
+                    {
+                        Ok(input_required) => {
+                            Outcome::Ok(FinalToolOutcome::InputRequired(input_required))
+                        }
+                        Err(err) => Outcome::Err(err),
+                    }
+                }
+            })
+        }
+    }
+
+    struct InspectRootsTool;
+    impl ToolHandler for InspectRootsTool {
+        fn definition(&self) -> Tool {
+            Tool {
+                name: "inspect_roots".to_owned(),
+                description: Some("MRTR roots tool".to_owned()),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                icon: None,
+                version: None,
+                tags: vec![],
+                annotations: None,
+            }
+        }
+
+        fn call(&self, _ctx: &McpContext, _arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+            Ok(vec![])
+        }
+
+        fn call_final_outcome_async_resuming_in_request<'a>(
+            &'a self,
+            ctx: &'a McpContext,
+            _request_cx: &'a Cx,
+            _arguments: serde_json::Value,
+            resume_inputs: Option<&'a MrtrCompletedInputs>,
+        ) -> BoxFuture<'a, McpOutcome<FinalToolOutcome>> {
+            Box::pin(async move {
+                if let Some(inputs) = resume_inputs {
+                    match inputs.roots("roots") {
+                        Ok(Some(res)) => {
+                            let uris = res
+                                .roots
+                                .iter()
+                                .map(|root| {
+                                    format!(
+                                        "{}:{}",
+                                        root.name.as_deref().unwrap_or(""),
+                                        root.uri
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            Outcome::Ok(text_outcome(uris))
+                        }
+                        Ok(None) => Outcome::Err(fastmcp_rust::McpError::internal_error(
+                            "missing resumed roots input",
+                        )),
+                        Err(err) => Outcome::Err(err),
+                    }
+                } else {
+                    match ctx
+                        .final_roots("roots", FinalEmbeddedRootsListParams::default())
+                        .and_then(|req| req.into_input_required())
+                    {
+                        Ok(input_required) => {
+                            Outcome::Ok(FinalToolOutcome::InputRequired(input_required))
+                        }
+                        Err(err) => Outcome::Err(err),
+                    }
+                }
+            })
+        }
+    }
+
+    let form_schema = valid_form.schema().clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let server_thread = std::thread::spawn(move || {
+        let rt = RuntimeBuilder::current_thread()
+            .with_reactor(create_reactor().expect("mrtr server reactor"))
+            .blocking_threads(0, 4)
+            .build()
+            .expect("mrtr server runtime");
+        rt.block_on(async move {
+            let cx = Cx::current().expect("mrtr server Cx");
+            let bound = ServerBuilder::new("facade-mrtr-reverse", "1.0.0")
+                .http_config(HttpServerConfig::new().max_connections(8))
+                .tool(ConfirmDeployTool {
+                    schema: form_schema,
+                })
+                .tool(InspectRootsTool)
+                .build()
+                .bind_http(&cx, "127.0.0.1:0")
+                .await
+                .expect("bind modern HTTP MRTR server");
+            let addr = bound.local_addr().expect("MRTR HTTP local addr");
+            let operator = bound.operator_handle();
+            let serve_cx = cx.clone();
+            let mut serve_task = cx
+                .spawn(move |_| async move { bound.serve(&serve_cx).await })
+                .expect("spawn MRTR HTTP serve");
+            let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !operator
+                .operator_snapshot()
+                .is_ok_and(|snap| snap.lifecycle() == OperatorLifecycle::Running)
+            {
+                assert!(std::time::Instant::now() < ready_deadline);
+                asupersync::time::sleep(cx.now(), Duration::from_millis(5)).await;
+            }
+            let _ = ready_tx.send((addr, cx.clone()));
+            while cx.checkpoint().is_ok() {
+                asupersync::time::sleep(cx.now(), Duration::from_millis(10)).await;
+            }
+            let _ = operator.begin_drain();
+            let _ = serve_task.join(&cx).await;
+        });
+    });
+
+    struct ServerGuard {
+        cx: Cx,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for ServerGuard {
+        fn drop(&mut self) {
+            self.cx.set_cancel_requested(true);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let (addr, server_cx) = ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("MRTR HTTP server ready");
+    let mut guard = ServerGuard {
+        cx: server_cx,
+        thread: Some(server_thread),
+    };
+    let endpoint = CanonicalHttpUrl::parse(&format!("http://{addr}/mcp")).expect("loopback URL");
+
+    let rt = RuntimeBuilder::current_thread()
+        .with_reactor(create_reactor().expect("mrtr client reactor"))
+        .blocking_threads(0, 2)
+        .build()
+        .expect("mrtr client runtime");
+
+    rt.block_on(async move {
+        let cx = Cx::current().expect("mrtr client Cx");
+
+        // POSITIVE 2 (live HTTP MRTR elicitation + roots via modern_reverse_request_handlers):
+        let elicit_calls = Arc::new(AtomicUsize::new(0));
+        let roots_calls = Arc::new(AtomicUsize::new(0));
+        let elicit_calls_h = Arc::clone(&elicit_calls);
+        let roots_calls_h = Arc::clone(&roots_calls);
+
+        let handlers = ReverseRequestHandlers::new()
+            .with_modern_elicitation_create(
+                move |_cx,
+                      _cancel: ReverseRequestCancellation,
+                      params: ElicitRequestParams|
+                      -> ReverseRequestFuture<'_, ElicitResult> {
+                    let calls = Arc::clone(&elicit_calls_h);
+                    Box::pin(async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        assert!(matches!(params, ElicitRequestParams::Form(_)));
+                        let mut content = HashMap::new();
+                        content.insert(
+                            "environment".to_owned(),
+                            ElicitContentValue::String("staging".to_owned()),
+                        );
+                        Ok(ElicitResult::accept(content))
+                    })
+                },
+            )
+            .with_modern_roots_list(
+                move |_cx,
+                      _cancel: ReverseRequestCancellation,
+                      _params: FinalEmbeddedRootsListParams|
+                      -> ReverseRequestFuture<'_, FinalEmbeddedRootsListResult> {
+                    let calls = Arc::clone(&roots_calls_h);
+                    Box::pin(async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(FinalEmbeddedRootsListResult {
+                            roots: vec![Root::with_name("file:///srv/app", "app")],
+                        })
+                    })
+                },
+            );
+
+        let mut accept_client = ClientBuilder::new()
+            .capabilities(ClientCapabilities {
+                elicitation: Some(ElicitationCapability::form()),
+                roots: Some(RootsCapability {
+                    list_changed: false,
+                }),
+                sampling: Some(SamplingCapability::default()),
+                ..ClientCapabilities::default()
+            })
+            .modern_reverse_request_handlers(handlers)
+            .connect_http_with_cx(&cx, endpoint.clone())
+            .await
+            .expect("connect modern::HttpClient with modern reverse handlers");
+
+        let deploy_res = accept_client
+            .call_tool(&cx, "confirm_deploy", json!({}))
+            .await
+            .expect("live MRTR elicitation accept round-trip must succeed");
+        assert_eq!(elicit_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            serde_json::to_value(deploy_res).expect("serialize deploy")["content"][0]["text"],
+            "accepted:staging"
+        );
+
+        let roots_res = accept_client
+            .call_tool(&cx, "inspect_roots", json!({}))
+            .await
+            .expect("live MRTR roots round-trip must succeed");
+        assert_eq!(roots_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            serde_json::to_value(roots_res).expect("serialize roots")["content"][0]["text"],
+            "app:file:///srv/app"
+        );
+
+        // RH-5 PLANTED NEGATIVE 3 (decline path): identical request with
+        // `ElicitResult::decline()` propagates decline without accepted data.
+        let decline_calls = Arc::new(AtomicUsize::new(0));
+        let decline_calls_h = Arc::clone(&decline_calls);
+        let mut decline_client = ClientBuilder::new()
+            .capabilities(ClientCapabilities {
+                elicitation: Some(ElicitationCapability::form()),
+                ..ClientCapabilities::default()
+            })
+            .modern_reverse_request_handlers(
+                ReverseRequestHandlers::new().with_modern_elicitation_create(
+                    move |_cx, _cancel, _params| {
+                        let calls = Arc::clone(&decline_calls_h);
+                        Box::pin(async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            Ok(ElicitResult::decline())
+                        })
+                    },
+                ),
+            )
+            .connect_http_with_cx(&cx, endpoint.clone())
+            .await
+            .expect("connect declining modern::HttpClient");
+        let declined = decline_client
+            .call_tool(&cx, "confirm_deploy", json!({}))
+            .await
+            .expect("declined elicitation must settle cleanly");
+        assert_eq!(decline_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            serde_json::to_value(declined).expect("serialize declined")["content"][0]["text"],
+            "declined"
+        );
+
+        // RH-5 PLANTED NEGATIVE 4 (missing client elicitation capability):
+        // server refuses with MISSING_REQUIRED_CLIENT_CAPABILITY_ERROR_CODE and
+        // the client's elicitation handler is never invoked (0 calls).
+        let unadvertised_calls = Arc::new(AtomicUsize::new(0));
+        let unadvertised_calls_h = Arc::clone(&unadvertised_calls);
+        let mut no_cap_client = ClientBuilder::new()
+            .capabilities(ClientCapabilities::default())
+            .modern_reverse_request_handlers(
+                ReverseRequestHandlers::new().with_modern_elicitation_create(
+                    move |_cx, _cancel, _params| {
+                        let calls = Arc::clone(&unadvertised_calls_h);
+                        Box::pin(async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            Ok(ElicitResult::accept_url())
+                        })
+                    },
+                ),
+            )
+            .connect_http_with_cx(&cx, endpoint)
+            .await
+            .expect("connect modern::HttpClient without elicitation capability");
+        let cap_err = no_cap_client
+            .call_tool(&cx, "confirm_deploy", json!({}))
+            .await
+            .expect_err("calling confirm_deploy without elicitation capability must fail closed");
+        let err_str = cap_err.to_string();
+        assert!(
+            err_str.contains(&MISSING_REQUIRED_CLIENT_CAPABILITY_ERROR_CODE.to_string())
+                || err_str.to_ascii_lowercase().contains("capability")
+                || err_str.to_ascii_lowercase().contains("elicitation"),
+            "expected missing client capability rejection, got: {err_str}"
+        );
+        assert_eq!(
+            unadvertised_calls.load(Ordering::SeqCst),
+            0,
+            "unadvertised elicitation handler must never be invoked"
+        );
+    });
+
+    guard.cx.set_cancel_requested(true);
+    guard
+        .thread
+        .take()
+        .expect("mrtr server handle")
+        .join()
+        .expect("MRTR HTTP server settled cleanly");
+}
