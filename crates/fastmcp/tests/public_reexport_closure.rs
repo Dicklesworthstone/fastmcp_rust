@@ -3864,7 +3864,7 @@ fn facade_server_log_level_config_inspection_and_mount_uri_preservation_closure(
 
     // POSITIVE 2 + RH-5 PLANTED NEGATIVE 2: live `modern::ServerBuilder::mount`
     // prefixes child tool names (`sub/ping`) while preserving exact resource URIs
-    // (`https://example.test/docs/readme`), and rejects unprefixed `ping`.
+    // (`mcp://docs/readme`), and rejects unprefixed `ping`.
     struct ChildPingTool;
     impl ToolHandler for ChildPingTool {
         fn definition(&self) -> Tool {
@@ -3891,7 +3891,7 @@ fn facade_server_log_level_config_inspection_and_mount_uri_preservation_closure(
     impl ResourceHandler for ExactUriResource {
         fn definition(&self) -> fastmcp_rust::Resource {
             fastmcp_rust::Resource {
-                uri: "https://example.test/docs/readme".to_owned(),
+                uri: "mcp://docs/readme".to_owned(),
                 name: "readme".to_owned(),
                 description: Some("exact URI doc".to_owned()),
                 mime_type: Some("text/plain".to_owned()),
@@ -3903,7 +3903,7 @@ fn facade_server_log_level_config_inspection_and_mount_uri_preservation_closure(
 
         fn read(&self, _ctx: &McpContext) -> McpResult<Vec<ResourceContent>> {
             Ok(vec![ResourceContent {
-                uri: "https://example.test/docs/readme".to_owned(),
+                uri: "mcp://docs/readme".to_owned(),
                 mime_type: Some("text/plain".to_owned()),
                 text: Some("exact-uri-content".to_owned()),
                 blob: None,
@@ -3955,7 +3955,7 @@ fn facade_server_log_level_config_inspection_and_mount_uri_preservation_closure(
             "child-pong"
         );
 
-        // Exact resource URI is preserved (not rewritten to `sub/https://...`).
+        // Exact resource URI is preserved (not rewritten to `sub/mcp://...`).
         let CoreResult::Final(FinalCoreResult::ResourcesList { result, .. }) = client
             .list_resources(&cx, &cancel, ListResourcesParams::default())
             .await
@@ -3969,10 +3969,10 @@ fn facade_server_log_level_config_inspection_and_mount_uri_preservation_closure(
             .iter()
             .map(|r: &FinalResource| r.uri.as_str())
             .collect();
-        assert_eq!(uris, vec!["https://example.test/docs/readme"]);
+        assert_eq!(uris, vec!["mcp://docs/readme"]);
 
         let CoreResult::Final(FinalCoreResult::ResourcesRead { result, .. }) = client
-            .read_resource(&cx, &cancel, "https://example.test/docs/readme")
+            .read_resource(&cx, &cancel, "mcp://docs/readme")
             .await
             .expect("exact resource URI read must succeed")
         else {
