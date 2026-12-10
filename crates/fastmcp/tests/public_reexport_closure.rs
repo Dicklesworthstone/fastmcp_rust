@@ -2556,7 +2556,7 @@ fn facade_modern_http_reviewed_parameter_headers_end_to_end_closure() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    assert!(MAX_TOOL_HEADER_REQUEST_BYTES > 0);
+    const { assert!(MAX_TOOL_HEADER_REQUEST_BYTES > 0) };
     let _: Option<GatewayToolHeaders> = None;
 
     let schema = json!({

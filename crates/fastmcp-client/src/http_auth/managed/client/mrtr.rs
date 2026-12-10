@@ -175,12 +175,12 @@ fn responder_panicked() -> McpError {
     McpError::internal_error("Managed MRTR responder panicked; payload redacted")
 }
 
-fn guarded_responder<'a>(
+fn guarded_responder(
     boundary: CallbackBoundary,
-    respond: Responder<'a>,
+    respond: Responder<'_>,
 ) -> impl for<'cx> FnMut(&'cx Cx, &'cx InputRequiredResult) -> MrtrResponderFuture<'cx>
        + Send
-       + 'a {
+       + '_ {
     move |cx, input| guarded_response(boundary.clone(), cx, input, &mut *respond)
 }
 
