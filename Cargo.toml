@@ -30,6 +30,15 @@ lto = true
 codegen-units = 1
 strip = true
 
+# Memory-hard KDF crates are intentionally expensive without optimization;
+# compile Argon2id and BLAKE2 at opt-level 3 in test builds so bounded auth
+# deadlines measure protocol behavior rather than unoptimized debug hashing.
+[profile.test.package.argon2]
+opt-level = 3
+
+[profile.test.package.blake2]
+opt-level = 3
+
 [workspace.dependencies]
 # Runtime (our own). Library surfaces accept caller-owned contexts; process
 # owners install an ambient context only at their top-level runtime boundary.

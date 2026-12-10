@@ -2185,7 +2185,13 @@ mod tests {
                 let observations = Arc::new(Mutex::new(Vec::new()));
                 let endpoint = endpoint(exchange.clone(), observations.clone());
                 let admitted = call(&cx, &endpoint, token).await;
-                assert_eq!(admitted.status, HttpStatus::OK);
+                assert_eq!(
+                    admitted.status,
+                    HttpStatus::OK,
+                    "calls={} body={}",
+                    exchange.calls.load(Ordering::SeqCst),
+                    String::from_utf8_lossy(&admitted.body),
+                );
                 let rpc: JsonRpcResponse = serde_json::from_slice(&admitted.body).unwrap();
                 assert!(rpc.error.is_none());
                 let first_owner = observations.lock().unwrap()[0].session_owner();
@@ -2210,6 +2216,7 @@ mod tests {
                     HttpStatus::OK
                 );
                 assert_eq!(observations.lock().unwrap()[1].session_owner(), first_owner);
+                issuer.unregister_client("integration-client").unwrap();
                 issuer.register_client(client()).unwrap();
                 assert_eq!(
                     call(&cx, &endpoint, next["access_token"].as_str().unwrap())

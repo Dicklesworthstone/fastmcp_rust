@@ -8297,6 +8297,7 @@ mod tests {
         assert!(!development_introspect(&server, &machine.access_token).is_active());
         assert!(development_introspect(&server, &user.access_token).is_active());
         assert!(development_introspect(&server, &next_machine.access_token).is_active());
+        server.unregister_client("approved-subject").unwrap();
         server.register_client(client()).unwrap();
         assert!(!development_introspect(&server, &user.access_token).is_active());
         assert!(!development_introspect(&server, &next_machine.access_token).is_active());
