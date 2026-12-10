@@ -31,17 +31,17 @@ use fastmcp_rust::testing::prelude::*;
 use fastmcp_rust::{
     ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, BoxFuture, CacheScope, CacheTtl,
     CanonicalHttpUrl, ClientHttpConnectionError, ClientProtocolPlan, CompleteResult, ContentBlock,
-    CoreResult, CoreResultDiscriminatorPolicy, Cx, DecodedResult, FinalCallToolResult,
-    FinalCoreResult, FinalGetPromptResult, FinalPromptMessage, FinalReadResourceResult,
-    FinalResourceReadCacheHintProvenance, FinalResourceTemplate, FinalTask, FinalTaskInputRequests,
-    FinalTaskInputResponses, FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSupervisorFuture,
-    FinalTaskSupervisorHandoff, FinalTaskWatchEvent, FinalTaskWorkDescriptor, FinalToolCallOutcome,
-    FinalToolOutcome, HttpServerShutdown, Implementation, InMemoryFinalTaskStore,
-    InputRequiredResult, McpContext, McpError, McpErrorCode, McpOutcome, McpResult,
-    MrtrCompletedInputs, MrtrInputRequest, MrtrInputRequests, Outcome, Prompt, PromptHandler,
-    PromptMessage, ProtocolPolicy, RequestId, Resource, ResourceContent, ResourceHandler,
-    ResultMeta, ResultPeerEra, Role, SseLimits, ToolHandler, Transport, auto,
-    decode_peer_result, legacy_2024, modern, prompt, resource, tool,
+    CoreResult, CoreResultDiscriminatorPolicy, Cx, DecodedResult, FileFinalTaskStore,
+    FinalCallToolResult, FinalCoreResult, FinalGetPromptResult, FinalPromptMessage,
+    FinalReadResourceResult, FinalResourceReadCacheHintProvenance, FinalResourceTemplate,
+    FinalTask, FinalTaskInputRequests, FinalTaskInputResponses, FinalTaskRuntime,
+    FinalTaskRuntimeConfig, FinalTaskStore, FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff,
+    FinalTaskWatchEvent, FinalTaskWorkDescriptor, FinalToolCallOutcome, FinalToolOutcome,
+    HttpServerShutdown, Implementation, InMemoryFinalTaskStore, InputRequiredResult, McpContext,
+    McpError, McpErrorCode, McpOutcome, McpResult, MrtrCompletedInputs, MrtrInputRequest,
+    MrtrInputRequests, Outcome, Prompt, PromptHandler, PromptMessage, ProtocolPolicy, RequestId,
+    Resource, ResourceContent, ResourceHandler, ResultMeta, ResultPeerEra, Role, SseLimits,
+    ToolHandler, Transport, auto, decode_peer_result, legacy_2024, modern, prompt, resource, tool,
 };
 use fastmcp_server::Server;
 use serde_json::json;
@@ -1916,66 +1916,106 @@ impl FinalTasksHttpFixture {
                             let _ = task_done_tx.send(());
                             return;
                         }
-                        let outcome =
-                            asupersync::time::timeout(cx.now(), FINAL_TASKS_SERVER_BOUND, async {
-                                let bound = server.bind_http(&cx, "127.0.0.1:0").await.map_err(
-                                    |error| format!("final Tasks E2E bind failed: {error}"),
-                                )?;
-                                let address = bound.local_addr().map_err(|error| {
-                                    format!("final Tasks E2E address failed: {error}")
-                                })?;
-                                ready_tx.send(Ok(address)).map_err(|_| {
-                                    "final Tasks E2E startup receiver went away".to_owned()
-                                })?;
-                                let mut serving = Box::pin(bound.serve(&cx));
-                                let mut service_stopped = false;
-                                std::future::poll_fn(|task_context| {
-                                    if !service_stopped {
-                                        match service.as_mut().poll(task_context) {
-                                            Poll::Ready(Ok(())) if cx.checkpoint().is_ok() => {
-                                                return Poll::Ready(Err(
-                                                    "final Tasks service stopped while HTTP server remained live"
-                                                        .to_owned(),
-                                                ));
-                                            }
-                                            Poll::Ready(Err(error)) if cx.checkpoint().is_ok() => {
-                                                return Poll::Ready(Err(format!(
-                                                    "final Tasks service failed while HTTP server remained live: {error}"
-                                                )));
-                                            }
-                                            Poll::Ready(_) => service_stopped = true,
-                                            Poll::Pending => {}
+                        let outcome = async {
+                            let bound = match asupersync::time::timeout(
+                                cx.now(),
+                                FINAL_TASKS_SERVER_BOUND,
+                                server.bind_http(&cx, "127.0.0.1:0"),
+                            )
+                            .await
+                            {
+                                Ok(Ok(bound)) => bound,
+                                Ok(Err(error)) => {
+                                    return Err(format!("final Tasks E2E bind failed: {error}"));
+                                }
+                                Err(_) => {
+                                    return if shutdown_observed.load(Ordering::SeqCst) {
+                                        Ok(())
+                                    } else {
+                                        Err("final Tasks E2E server exceeded its deadline"
+                                            .to_owned())
+                                    };
+                                }
+                            };
+                            let address = bound.local_addr().map_err(|error| {
+                                format!("final Tasks E2E address failed: {error}")
+                            })?;
+                            ready_tx.send(Ok(address)).map_err(|_| {
+                                "final Tasks E2E startup receiver went away".to_owned()
+                            })?;
+                            let mut serving = Box::pin(bound.serve(&cx));
+                            let mut live_deadline = Some(Box::pin(asupersync::time::sleep(
+                                cx.now(),
+                                FINAL_TASKS_SERVER_BOUND,
+                            )));
+                            let mut service_stopped = false;
+                            let mut server_outcome: Option<Result<(), String>> = None;
+                            std::future::poll_fn(|task_context| {
+                                if shutdown_observed.load(Ordering::SeqCst) {
+                                    // Intentional shutdown cancels `cx`; stop polling the live
+                                    // deadline sleep so both `service` and `serving` can settle
+                                    // cleanly while `bound` keeps tool registrations live.
+                                    live_deadline = None;
+                                } else if live_deadline
+                                    .as_mut()
+                                    .is_some_and(|timer| timer.as_mut().poll(task_context).is_ready())
+                                {
+                                    live_deadline = None;
+                                    return Poll::Ready(Err(
+                                        "final Tasks E2E server exceeded its deadline".to_owned(),
+                                    ));
+                                }
+                                if !service_stopped {
+                                    match service.as_mut().poll(task_context) {
+                                        Poll::Ready(Ok(())) if cx.checkpoint().is_ok() => {
+                                            return Poll::Ready(Err(
+                                                "final Tasks service stopped while HTTP server remained live"
+                                                    .to_owned(),
+                                            ));
                                         }
+                                        Poll::Ready(Err(error)) if cx.checkpoint().is_ok() => {
+                                            return Poll::Ready(Err(format!(
+                                                "final Tasks service failed while HTTP server remained live: {error}"
+                                            )));
+                                        }
+                                        Poll::Ready(_) => service_stopped = true,
+                                        Poll::Pending => {}
                                     }
+                                }
+                                if server_outcome.is_none() {
                                     match serving.as_mut().poll(task_context) {
                                         Poll::Ready(Ok(HttpServerShutdown::Quiescent)) => {
-                                            Poll::Ready(Ok(()))
+                                            server_outcome = Some(Ok(()));
                                         }
                                         Poll::Ready(Ok(HttpServerShutdown::Nonquiescent(
                                             mut shutdown,
-                                        ))) => Poll::Ready(Err(format!(
-                                            "final Tasks E2E server stopped nonquiescently: {:?}",
-                                            shutdown.poll_settlement()
-                                        ))),
-                                        Poll::Ready(Err(error)) => Poll::Ready(Err(format!(
-                                            "final Tasks E2E server stopped: {error}"
-                                        ))),
-                                        Poll::Pending => Poll::Pending,
+                                        ))) => {
+                                            server_outcome = Some(Err(format!(
+                                                "final Tasks E2E server stopped nonquiescently: {:?}",
+                                                shutdown.poll_settlement()
+                                            )));
+                                        }
+                                        Poll::Ready(Err(error)) => {
+                                            server_outcome = Some(Err(format!(
+                                                "final Tasks E2E server stopped: {error}"
+                                            )));
+                                        }
+                                        Poll::Pending => {}
                                     }
-                                })
-                                .await
+                                }
+                                if service_stopped && server_outcome.is_some() {
+                                    Poll::Ready(
+                                        server_outcome
+                                            .take()
+                                            .expect("server outcome retained until service settles"),
+                                    )
+                                } else {
+                                    Poll::Pending
+                                }
                             })
                             .await
-                            .unwrap_or_else(|_| {
-                                if shutdown_observed.load(Ordering::SeqCst) {
-                                    // The fixture cancelled this context on
-                                    // purpose; that is a clean stop, not a
-                                    // deadline breach.
-                                    Ok(())
-                                } else {
-                                    Err("final Tasks E2E server exceeded its deadline".to_owned())
-                                }
-                            });
+                        }
+                        .await;
                         let _ = finished_tx.send(outcome);
                         let _ = task_done_tx.send(());
                     })
@@ -2182,6 +2222,7 @@ fn workflow_final_tasks_startup_guard_resumes_planted_pre_readiness_panic() {
 
 struct E2eFinalTaskSupervisor {
     input_required: mpsc::SyncSender<()>,
+    resumed_started: Option<mpsc::SyncSender<()>>,
     cancelled: mpsc::SyncSender<()>,
 }
 
@@ -2192,6 +2233,7 @@ impl ApplicationTaskSupervisor for E2eFinalTaskSupervisor {
         handoff: FinalTaskSupervisorHandoff,
     ) -> FinalTaskSupervisorFuture<'a> {
         let input_required = self.input_required.clone();
+        let resumed_started = self.resumed_started.clone();
         let cancelled = self.cancelled.clone();
         Box::pin(async move {
             match handoff {
@@ -2208,17 +2250,25 @@ impl ApplicationTaskSupervisor for E2eFinalTaskSupervisor {
                         McpError::internal_error("E2E input-required observer dropped")
                     })?;
                 }
-                FinalTaskSupervisorHandoff::Resumed(accepted) => loop {
-                    if accepted.is_cancellation_requested()? {
-                        accepted
-                            .honor_cancellation(Some("cancelled by live supervisor".to_owned()))?;
-                        cancelled.send(()).map_err(|_| {
-                            McpError::internal_error("E2E cancellation observer dropped")
+                FinalTaskSupervisorHandoff::Resumed(accepted) => {
+                    if let Some(started) = resumed_started {
+                        started.send(()).map_err(|_| {
+                            McpError::internal_error("E2E resumed-start observer dropped")
                         })?;
-                        break;
                     }
-                    asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
-                },
+                    loop {
+                        if accepted.is_cancellation_requested()? {
+                            accepted.honor_cancellation(Some(
+                                "cancelled by live supervisor".to_owned(),
+                            ))?;
+                            cancelled.send(()).map_err(|_| {
+                                McpError::internal_error("E2E cancellation observer dropped")
+                            })?;
+                            break;
+                        }
+                        asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+                    }
+                }
             }
             Ok(())
         })
@@ -2754,12 +2804,14 @@ fn workflow_final_tasks_public_facade_lifecycle_and_legacy_negative() {
         }),
     );
     let (input_required_tx, input_required_rx) = mpsc::sync_channel(1);
+    let (resumed_started_tx, resumed_started_rx) = mpsc::sync_channel(1);
     let (cancelled_tx, cancelled_rx) = mpsc::sync_channel(1);
     let runner = runtime
         .install_task_service(
             1,
             Arc::new(E2eFinalTaskSupervisor {
                 input_required: input_required_tx,
+                resumed_started: Some(resumed_started_tx),
                 cancelled: cancelled_tx,
             }),
         )
@@ -2964,6 +3016,9 @@ fn workflow_final_tasks_public_facade_lifecycle_and_legacy_negative() {
     .expect("official tasks/get observes the resumed working task");
     assert!(matches!(resumed.task, FinalTask::Working(_)));
 
+    resumed_started_rx
+        .recv_timeout(FINAL_TASKS_E2E_BOUND)
+        .expect("the live supervisor resumes with accepted input before cancellation");
     final_tasks_runtime_block_on_bounded(
         &cx,
         modern
@@ -3257,7 +3312,9 @@ fn workflow_final_tasks_unexpired_work_remains_owned() {
     public_final_task_retention_boundary(false);
 }
 
-struct HoldingInitialTaskSupervisor;
+struct HoldingInitialTaskSupervisor {
+    started: mpsc::SyncSender<()>,
+}
 
 impl ApplicationTaskSupervisor for HoldingInitialTaskSupervisor {
     fn resume<'a>(
@@ -3265,11 +3322,15 @@ impl ApplicationTaskSupervisor for HoldingInitialTaskSupervisor {
         cx: &'a Cx,
         handoff: FinalTaskSupervisorHandoff,
     ) -> FinalTaskSupervisorFuture<'a> {
+        let started = self.started.clone();
         Box::pin(async move {
             // Keep the first server's claim live until its caller-owned
             // service context is cancelled. The runner then returns the
             // durable work to the retained store for the reconstructed server.
             let _handoff = handoff;
+            started
+                .send(())
+                .map_err(|_| McpError::internal_error("E2E initial-claim observer dropped"))?;
             loop {
                 cx.checkpoint()
                     .map_err(|error| McpError::internal_error(error.to_string()))?;
@@ -3279,14 +3340,47 @@ impl ApplicationTaskSupervisor for HoldingInitialTaskSupervisor {
     }
 }
 
+struct FinalTasksTempDir(std::path::PathBuf);
+
+impl FinalTasksTempDir {
+    fn new(label: &str) -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fastmcp-e2e-workflow-{label}-{}-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock is after UNIX_EPOCH")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temporary final Tasks store directory creates");
+        Self(dir)
+    }
+}
+
+impl Drop for FinalTasksTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn workflow_final_tasks_public_facade_rebuild_recovers_retained_work() {
-    let store = Arc::new(InMemoryFinalTaskStore::new(8).expect("bounded retained task store"));
+    let dir = FinalTasksTempDir::new("rebuild");
+    let first_store = Arc::new(FileFinalTaskStore::open(&dir.0).expect("durable task store opens"));
     let policy = FinalTaskRuntimeConfig::new(60_000, Some(1_000))
         .expect("finite retained final Tasks policy");
-    let first_runtime = FinalTaskRuntime::new(store.clone(), policy.clone(), Arc::new(|_| {}));
+    let first_runtime =
+        FinalTaskRuntime::new(first_store.clone(), policy.clone(), Arc::new(|_| {}));
+    let (holding_started_tx, holding_started_rx) = mpsc::sync_channel(1);
     let first_runner = first_runtime
-        .install_task_service(1, Arc::new(HoldingInitialTaskSupervisor))
+        .install_task_service(
+            1,
+            Arc::new(HoldingInitialTaskSupervisor {
+                started: holding_started_tx,
+            }),
+        )
         .expect("first caller-owned service installs");
     let first_server = auto::server_builder("final-tasks-rebuild-a", "1.0.0")
         .tool(PublicFinalTaskTool {
@@ -3320,22 +3414,43 @@ fn workflow_final_tasks_public_facade_rebuild_recovers_retained_work() {
         panic!("first public facade call returns the final Task branch");
     };
     let task_id = created.task.base().task_id.clone();
+    holding_started_rx
+        .recv_timeout(FINAL_TASKS_E2E_BOUND)
+        .expect("first server claims the initial work before shutdown");
     assert_eq!(
-        store.task_count(),
+        first_store.task_count(),
         1,
         "the retained application store owns the task"
     );
     drop(first_client);
     first_fixture.shutdown();
+    drop(first_store);
+
+    let recovered_store =
+        Arc::new(FileFinalTaskStore::open(&dir.0).expect("durable task store reopens"));
+    assert_eq!(
+        recovered_store
+            .persisted_original_operation_tool_name(&task_id)
+            .expect("persisted original tool name reads")
+            .as_deref(),
+        Some("public-final-task")
+    );
+    let reviewed = recovered_store
+        .get_task_snapshot(&task_id)
+        .expect("retained snapshot reads")
+        .expect("retained task survives server rebuild");
+    assert!(matches!(reviewed.task(), FinalTask::Working(_)));
 
     let (input_required_tx, input_required_rx) = mpsc::sync_channel(1);
     let (cancelled_tx, _cancelled_rx) = mpsc::sync_channel(1);
-    let recovered_runtime = FinalTaskRuntime::new(store.clone(), policy, Arc::new(|_| {}));
+    let recovered_runtime =
+        FinalTaskRuntime::new(recovered_store.clone(), policy, Arc::new(|_| {}));
     let recovered_runner = recovered_runtime
         .install_task_service(
             1,
             Arc::new(E2eFinalTaskSupervisor {
                 input_required: input_required_tx,
+                resumed_started: None,
                 cancelled: cancelled_tx,
             }),
         )
@@ -3347,6 +3462,21 @@ fn workflow_final_tasks_public_facade_rebuild_recovers_retained_work() {
         .final_tasks(recovered_runtime)
         .expect("reconstructed public facade server installs final Tasks")
         .build();
+    let rebound = recovered_server
+        .reauthorize_file_task(&recovered_store, &reviewed)
+        .expect("reauthorization of the exact reviewed task succeeds")
+        .expect("reconstructed server reauthorizes the retained task");
+    assert!(
+        rebound.generation() > reviewed.generation(),
+        "reauthorization fences pre-rebuild snapshots with a higher generation"
+    );
+    assert!(
+        recovered_server
+            .reauthorize_file_task(&recovered_store, &reviewed)
+            .expect("stale snapshot reauthorization check runs cleanly")
+            .is_none(),
+        "stale pre-reauthorization snapshot must not re-apply"
+    );
     let recovered_fixture = FinalTasksHttpFixture::spawn(recovered_server, recovered_runner);
     input_required_rx
         .recv_timeout(FINAL_TASKS_E2E_BOUND)
@@ -3368,7 +3498,7 @@ fn workflow_final_tasks_public_facade_rebuild_recovers_retained_work() {
     .expect("reconstructed public facade server reads the retained task");
     assert!(matches!(recovered.task, FinalTask::InputRequired { .. }));
     assert_eq!(
-        store.task_count(),
+        recovered_store.task_count(),
         1,
         "reconstructed server preserves the one retained task without duplication"
     );
@@ -3475,6 +3605,7 @@ fn workflow_public_http_state_only_mrtr_rejects_explicit_empty_without_consuming
             1,
             Arc::new(E2eFinalTaskSupervisor {
                 input_required,
+                resumed_started: None,
                 cancelled,
             }),
         )
@@ -3604,6 +3735,7 @@ fn workflow_public_http_resource_and_prompt_mrtr_preserve_typed_state_and_bounds
             1,
             Arc::new(E2eFinalTaskSupervisor {
                 input_required,
+                resumed_started: None,
                 cancelled,
             }),
         )
