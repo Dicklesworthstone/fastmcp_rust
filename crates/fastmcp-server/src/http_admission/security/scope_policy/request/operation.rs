@@ -426,25 +426,27 @@ impl Server {
         mut self,
         policy: OperationScopePolicy,
     ) -> McpResult<Self> {
-        let middleware = Arc::get_mut(&mut self.middleware).ok_or_else(|| {
-            McpError::invalid_request(
-                "operation authorization must be installed before sharing the server",
-            )
-        })?;
-        middleware.try_reserve(1).map_err(|_| {
-            McpError::internal_error("operation authorization installation exceeds capacity")
-        })?;
-        #[cfg(feature = "tasks")]
-        if let Some(runtime) = self.final_task_runtime.as_ref() {
-            runtime.install_access_authorizer(Arc::new(policy.clone()))?;
-        }
-        #[cfg(all(feature = "tasks", feature = "proxy"))]
-        if self.final_task_runtime.is_none()
-            && let Some(relay) = self.final_task_relay.as_ref()
-        {
-            relay.install_access_authorizers(vec![Arc::new(policy.clone())])?;
-        }
-        middleware.insert(0, Box::new(OperationScopeMiddleware(policy)));
+        let middleware_policy = policy.clone();
+        self.install_front_middleware(
+            "operation authorization must be installed before sharing the server",
+            "operation authorization installation exceeds capacity",
+            Box::new(OperationScopeMiddleware(middleware_policy)),
+            move |server| {
+                #[cfg(not(feature = "tasks"))]
+                let _ = (server, &policy);
+                #[cfg(feature = "tasks")]
+                if let Some(runtime) = server.final_task_runtime.as_ref() {
+                    runtime.install_access_authorizer(Arc::new(policy.clone()))?;
+                }
+                #[cfg(all(feature = "tasks", feature = "proxy"))]
+                if server.final_task_runtime.is_none()
+                    && let Some(relay) = server.final_task_relay.as_ref()
+                {
+                    relay.install_access_authorizers(vec![Arc::new(policy.clone())])?;
+                }
+                Ok(())
+            },
+        )?;
         Ok(self)
     }
 }

@@ -6263,6 +6263,57 @@ impl fastmcp_core::CatalogChangePublisher for FinalCatalogPublisher {
 /// and cancel that opening reservation without waiting on an external sender.
 /// Events are cloned and tagged per entry so a notification can never escape
 /// its accepted filter or correlation ID.
+/// Weak back-reference from [`FinalSubscriptionRegistry`] to [`Server::middleware`]
+/// for response-cache invalidation.
+///
+/// Storing the single internal `Weak` behind a short-lived mutex lets
+/// pre-serve middleware installation (such as `Server::with_scope_authorization`
+/// and `Server::with_operation_scope_authorization`) temporarily release this
+/// registry's back-reference, prove exclusive ownership of `Server::middleware`
+/// via [`Arc::get_mut`], and unconditionally rebind it before returning, without
+/// allowing retained publishers or listen handles to keep middleware alive after
+/// the server is dropped.
+#[derive(Default)]
+struct CacheInvalidationMiddleware(Mutex<std::sync::Weak<Vec<Box<dyn Middleware>>>>);
+
+impl CacheInvalidationMiddleware {
+    fn new(middleware: &Arc<Vec<Box<dyn Middleware>>>) -> Self {
+        Self(Mutex::new(Arc::downgrade(middleware)))
+    }
+
+    fn upgrade(&self) -> Option<Arc<Vec<Box<dyn Middleware>>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade()
+    }
+
+    fn clear_and_rebind<R>(
+        &self,
+        middleware: &mut Arc<Vec<Box<dyn Middleware>>>,
+        f: impl FnOnce(&mut Arc<Vec<Box<dyn Middleware>>>) -> R,
+    ) -> R {
+        struct RebindGuard<'a> {
+            slot: std::sync::MutexGuard<'a, std::sync::Weak<Vec<Box<dyn Middleware>>>>,
+            middleware: &'a mut Arc<Vec<Box<dyn Middleware>>>,
+        }
+
+        impl Drop for RebindGuard<'_> {
+            fn drop(&mut self) {
+                *self.slot = Arc::downgrade(self.middleware);
+            }
+        }
+
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = std::mem::take(&mut *slot);
+        let guard = RebindGuard { slot, middleware };
+        f(guard.middleware)
+    }
+}
+
 struct FinalSubscriptionRegistry {
     inner: Mutex<FinalSubscriptionRegistryState>,
     admission: Arc<Mutex<FinalSubscriptionAdmissionState>>,
@@ -6273,7 +6324,7 @@ struct FinalSubscriptionRegistry {
     terminating: AtomicBool,
     /// The server owns middleware. Publishers and retained listen handles must
     /// not keep it alive after the server's own lifetime has ended.
-    cache_invalidation_middleware: std::sync::Weak<Vec<Box<dyn Middleware>>>,
+    cache_invalidation_middleware: CacheInvalidationMiddleware,
     /// The server and its live listen handles own Task observation. The
     /// runtime keeps only a weak reference; this observer also reaches this
     /// registry weakly so neither edge can retain a retired subscription.
@@ -7101,14 +7152,14 @@ impl FinalSubscriptionRegistry {
             max_event_bytes: MAX_FINAL_SUBSCRIPTION_TOTAL_EVENT_BYTES,
             max_event_bytes_per_principal: MAX_FINAL_SUBSCRIPTION_PRINCIPAL_EVENT_BYTES,
             terminating: AtomicBool::new(false),
-            cache_invalidation_middleware: std::sync::Weak::new(),
+            cache_invalidation_middleware: CacheInvalidationMiddleware::default(),
             #[cfg(feature = "tasks")]
             task_notification_emitter: OnceLock::new(),
         }
     }
 
     fn with_cache_invalidation(mut self, middleware: &Arc<Vec<Box<dyn Middleware>>>) -> Self {
-        self.cache_invalidation_middleware = Arc::downgrade(middleware);
+        self.cache_invalidation_middleware = CacheInvalidationMiddleware::new(middleware);
         self
     }
 
@@ -18473,6 +18524,39 @@ impl Server {
     #[must_use]
     pub const fn protocol_policy(&self) -> ProtocolPolicy {
         self.protocol_policy
+    }
+
+    /// Prepends one authorization middleware ahead of application caches and
+    /// handlers while proving exclusive ownership of `self.middleware`.
+    ///
+    /// Task runtime/relay hooks run outside the cache-invalidation mutex to
+    /// preserve strict lock ordering.
+    pub(crate) fn install_front_middleware(
+        &mut self,
+        shared_error: &'static str,
+        capacity_error: &'static str,
+        entry: Box<dyn Middleware>,
+        install_task_hooks: impl FnOnce(&mut Self) -> McpResult<()>,
+    ) -> McpResult<()> {
+        self.final_subscriptions
+            .cache_invalidation_middleware
+            .clear_and_rebind(&mut self.middleware, |middleware| {
+                let entries = Arc::get_mut(middleware)
+                    .ok_or_else(|| McpError::invalid_request(shared_error))?;
+                entries
+                    .try_reserve(1)
+                    .map_err(|_| McpError::internal_error(capacity_error))?;
+                McpResult::Ok(())
+            })?;
+        install_task_hooks(self)?;
+        self.final_subscriptions
+            .cache_invalidation_middleware
+            .clear_and_rebind(&mut self.middleware, |middleware| {
+                let entries = Arc::get_mut(middleware)
+                    .ok_or_else(|| McpError::invalid_request(shared_error))?;
+                entries.insert(0, entry);
+                Ok(())
+            })
     }
 
     /// Returns the installed frozen extension handler registry, if configured.

@@ -767,6 +767,11 @@ mod named_operation_tests {
                             SseAuthorizationError::Rejected
                         ))
                     ));
+                    assert_eq!(
+                        probe.counts.auth.load(Ordering::SeqCst),
+                        1,
+                        "per-credential revocation closes the SSE lease before re-invoking the provider"
+                    );
                 } else {
                     let bytes = event.unwrap().unwrap().to_bytes().unwrap();
                     let wire = String::from_utf8(bytes).unwrap();
@@ -795,11 +800,11 @@ mod named_operation_tests {
                         .unwrap()
                         .is_none()
                     );
+                    assert!(
+                        probe.counts.auth.load(Ordering::SeqCst) >= 2,
+                        "fresh provider verdict is required after interval expiry"
+                    );
                 }
-                assert!(
-                    probe.counts.auth.load(Ordering::SeqCst) >= 2,
-                    "fresh provider verdict is required after interval expiry"
-                );
                 assert_eq!(probe.counts.handler.load(Ordering::SeqCst), 1);
                 stream.close(&cx).await;
                 assert!(cx.checkpoint().is_ok());

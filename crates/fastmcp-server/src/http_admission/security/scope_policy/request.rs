@@ -359,25 +359,27 @@ impl Server {
     /// policy failures retain the native error mapping, not a fabricated OAuth
     /// HTTP status/challenge inferred from application error data.
     pub fn with_scope_authorization(mut self, policy: ScopeRequestPolicy) -> McpResult<Self> {
-        let middleware = Arc::get_mut(&mut self.middleware).ok_or_else(|| {
-            McpError::invalid_request(
-                "scope authorization must be installed before sharing the server",
-            )
-        })?;
-        middleware.try_reserve(1).map_err(|_| {
-            McpError::internal_error("scope authorization installation exceeds capacity")
-        })?;
-        #[cfg(feature = "tasks")]
-        if let Some(runtime) = self.final_task_runtime.as_ref() {
-            runtime.install_access_authorizer(Arc::new(policy.clone()))?;
-        }
-        #[cfg(all(feature = "tasks", feature = "proxy"))]
-        if self.final_task_runtime.is_none()
-            && let Some(relay) = self.final_task_relay.as_ref()
-        {
-            relay.install_access_authorizers(vec![Arc::new(policy.clone())])?;
-        }
-        middleware.insert(0, Box::new(ScopeAdmissionMiddleware(policy)));
+        let middleware_policy = policy.clone();
+        self.install_front_middleware(
+            "scope authorization must be installed before sharing the server",
+            "scope authorization installation exceeds capacity",
+            Box::new(ScopeAdmissionMiddleware(middleware_policy)),
+            move |server| {
+                #[cfg(not(feature = "tasks"))]
+                let _ = (server, &policy);
+                #[cfg(feature = "tasks")]
+                if let Some(runtime) = server.final_task_runtime.as_ref() {
+                    runtime.install_access_authorizer(Arc::new(policy.clone()))?;
+                }
+                #[cfg(all(feature = "tasks", feature = "proxy"))]
+                if server.final_task_runtime.is_none()
+                    && let Some(relay) = server.final_task_relay.as_ref()
+                {
+                    relay.install_access_authorizers(vec![Arc::new(policy.clone())])?;
+                }
+                Ok(())
+            },
+        )?;
         Ok(self)
     }
 }
@@ -708,5 +710,88 @@ mod tests {
             Err(ScopeRequestPolicyError::NestedOperationPolicy)
         ));
         assert_eq!(policy.fingerprint(), before);
+    }
+
+    #[test]
+    fn server_scope_authorization_installs_with_cache_invalidation_and_refuses_shared_middleware() {
+        let cache = Arc::new(crate::caching::ResponseCachingMiddleware::new());
+        let weak_cache = Arc::downgrade(&cache);
+        let method_policy = rules(&[("admin", "write"), ("write", "read")]);
+        let op_policy = operation::OperationScopePolicy::new(
+            1,
+            method_policy.clone(),
+            vec![(
+                operation::ScopedOperation::ToolCall("demo".into()),
+                required(&["read"]),
+            )],
+        )
+        .unwrap();
+
+        // POSITIVE: freshly built server with response caching (which binds
+        // FinalSubscriptionRegistry::cache_invalidation_middleware) accepts
+        // both scope and operation authorization and preserves the weak link.
+        let server = Server::new("scope-install-rebind", "1.0.0")
+            .middleware(Arc::clone(&cache))
+            .build()
+            .with_scope_authorization(method_policy.clone())
+            .expect("unshared server must accept with_scope_authorization")
+            .with_operation_scope_authorization(op_policy.clone())
+            .expect("unshared server must accept chained with_operation_scope_authorization");
+        assert_eq!(server.middleware.len(), 3);
+        let registry = Arc::clone(&server.final_subscriptions);
+        assert!(
+            registry.cache_invalidation_middleware.upgrade().is_some(),
+            "weak cache-invalidation back-reference must remain rebound after install"
+        );
+
+        // RH-5 PLANTED NEGATIVE: once an external Arc shares `server.middleware`,
+        // both scope and operation installation must still refuse fail-closed
+        // while keeping the existing weak back-reference intact.
+        let _shared_middleware = Arc::clone(&server.middleware);
+        let scope_err = server
+            .with_scope_authorization(method_policy)
+            .err()
+            .expect("shared middleware must refuse with_scope_authorization");
+        assert!(
+            scope_err
+                .message
+                .contains("must be installed before sharing the server"),
+            "unexpected error: {scope_err}"
+        );
+        drop(_shared_middleware);
+
+        let server2 = Server::new("op-install-shared-neg", "1.0.0")
+            .middleware(Arc::clone(&cache))
+            .build();
+        let registry2 = Arc::clone(&server2.final_subscriptions);
+        let _shared2 = Arc::clone(&server2.middleware);
+        let op_err = server2
+            .with_operation_scope_authorization(op_policy)
+            .err()
+            .expect("shared middleware must refuse with_operation_scope_authorization");
+        assert!(
+            op_err
+                .message
+                .contains("must be installed before sharing the server"),
+            "unexpected error: {op_err}"
+        );
+        assert!(
+            registry2.cache_invalidation_middleware.upgrade().is_some(),
+            "failed installation must rebind the weak cache-invalidation back-reference"
+        );
+        drop(_shared2);
+        drop(cache);
+        assert!(
+            registry.cache_invalidation_middleware.upgrade().is_none(),
+            "retained subscription registry must not keep dropped server middleware alive"
+        );
+        assert!(
+            registry2.cache_invalidation_middleware.upgrade().is_none(),
+            "failed-install registry must not keep dropped server middleware alive"
+        );
+        assert!(
+            weak_cache.upgrade().is_none(),
+            "cache must be released once server and caller drop their strong refs"
+        );
     }
 }

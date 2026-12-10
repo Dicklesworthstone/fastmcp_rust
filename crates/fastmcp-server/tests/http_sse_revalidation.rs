@@ -646,8 +646,8 @@ fn idle_native_socket_revocation_closes_only_the_original_stream_without_a_succe
                     break;
                 }
             }
-            let before = probe.calls();
-            while probe.calls() == before {
+            let before_idle = probe.calls();
+            while probe.calls() == before_idle {
                 asupersync::time::sleep(cx.now(), Duration::from_millis(5)).await;
             }
             let successful_check = probe.calls();
@@ -690,7 +690,13 @@ fn idle_native_socket_revocation_closes_only_the_original_stream_without_a_succe
                     return Err("sibling response bound");
                 }
             }
-            Ok((received, surviving, successful_check, rejected_check))
+            Ok((
+                received,
+                surviving,
+                before_idle,
+                successful_check,
+                rejected_check,
+            ))
         })
         .await;
         server_cx.cancel_with(CancelKind::User, Some("SSE revalidation test complete"));
@@ -698,7 +704,7 @@ fn idle_native_socket_revocation_closes_only_the_original_stream_without_a_succe
         if let HttpServerShutdown::Nonquiescent(shutdown) = shutdown {
             shutdown.settle(&cx).await.unwrap();
         }
-        let (received, surviving, before, after) = result
+        let (received, surviving, before_idle, successful_check, rejected_check) = result
             .expect("bounded socket test")
             .expect("native socket scenario");
         let received = String::from_utf8(received).unwrap();
@@ -713,8 +719,12 @@ fn idle_native_socket_revocation_closes_only_the_original_stream_without_a_succe
             "failed stream cannot claim clean chunked completion"
         );
         assert!(
-            after > before,
-            "credential was actually revalidated after revocation"
+            successful_check > before_idle,
+            "idle subscription actually revalidated against the provider before revocation"
+        );
+        assert!(
+            rejected_check <= successful_check + 1,
+            "per-credential revocation must close the idle stream without spinning provider rechecks"
         );
         let surviving = String::from_utf8(surviving).unwrap();
         assert!(surviving.starts_with("HTTP/1.1 200"));
@@ -1006,9 +1016,17 @@ mod resource_watch_tests {
                     SseAuthorizationError::Rejected
                 ))
             ));
-            assert!(probe.calls() > before);
+            assert_eq!(
+                probe.calls(),
+                before,
+                "per-credential revocation closes the revoked stream before re-invoking the provider"
+            );
             first.close(&cx).await;
             let event = document(next(&cx, &mut sibling).await.unwrap().unwrap());
+            assert!(
+                probe.calls() > before,
+                "unrevoked sibling stream still requires a fresh provider verdict after interval expiry"
+            );
             assert_eq!(event["method"], "notifications/resources/updated");
             assert_eq!(event["params"]["uri"], A);
             assert_eq!(

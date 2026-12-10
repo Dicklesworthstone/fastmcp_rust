@@ -3044,10 +3044,10 @@ fn facade_server_scope_and_operation_authorization_end_to_end_closure() {
 
         // POSITIVE 1 (ordinary dispatch via modern::Server::with_operation_scope_authorization):
         // "admin" implies "write" and "read", so write_doc succeeds.
-        let mut session = ordinary_endpoint
+        let mut admin_session = ordinary_endpoint
             .open_session(&cx)
-            .expect("open ordinary session");
-        let resp = Box::pin(session.handle_async(
+            .expect("open ordinary admin session");
+        let resp = Box::pin(admin_session.handle_async(
             &cx,
             make_tool_request(1, Some("admin-token-secret"), "write_doc"),
         ))
@@ -3061,10 +3061,17 @@ fn facade_server_scope_and_operation_authorization_end_to_end_closure() {
             serde_json::from_slice(&http_resp.body).expect("parse ordinary response");
         assert_eq!(doc["result"]["content"][0]["text"], "write_doc:1");
         assert_eq!(write_invocations.load(Ordering::SeqCst), 1);
+        admin_session.close(&cx).await;
+
+        // Open a distinct session for bob-reader so denials below exercise
+        // operation-scope enforcement rather than cross-principal session binding.
+        let mut reader_session = ordinary_endpoint
+            .open_session(&cx)
+            .expect("open ordinary reader session");
 
         // PLANTED NEGATIVE 3 (RH-5, ordinary dispatch): reader-only token calling
         // write_doc is rejected before handler execution (write_invocations unchanged).
-        let resp = Box::pin(session.handle_async(
+        let resp = Box::pin(reader_session.handle_async(
             &cx,
             make_tool_request(2, Some("reader-token-secret"), "write_doc"),
         ))
@@ -3084,7 +3091,7 @@ fn facade_server_scope_and_operation_authorization_end_to_end_closure() {
 
         // PLANTED NEGATIVE 4 (RH-5, ordinary dispatch): reader-only token calling
         // an unconfigured/unknown tool returns the identical opaque error.
-        let resp = Box::pin(session.handle_async(
+        let resp = Box::pin(reader_session.handle_async(
             &cx,
             make_tool_request(3, Some("reader-token-secret"), "unknown_tool"),
         ))
@@ -3096,7 +3103,7 @@ fn facade_server_scope_and_operation_authorization_end_to_end_closure() {
         let doc: serde_json::Value =
             serde_json::from_slice(&http_resp.body).expect("parse unknown tool response");
         assert_eq!(doc["error"]["message"], "Operation is not permitted");
-        session.close(&cx).await;
+        reader_session.close(&cx).await;
 
         // POSITIVE 2 (secured HTTP via HttpSecurityPolicy::with_scope_authorization +
         // modern::Server::with_scope_authorization): reader token calls read_doc.
