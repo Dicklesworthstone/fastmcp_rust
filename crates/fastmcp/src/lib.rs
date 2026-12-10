@@ -319,13 +319,13 @@ pub mod client {
         MAX_HTTP_IN_FLIGHT_EXECUTIONS, MAX_HTTP_RETAINED_EXECUTION_BYTES, MemoryClient,
         MemoryClientBuilder, MemoryExtensionEvent, MemoryExtensionExecution, MemoryRequestEvent,
         MemoryRequestExecution, MemorySubscriptionEvent, MemorySubscriptionExecution,
+        ModernElicitationRequestHandler, ModernRootsRequestHandler, ModernSamplingRequestHandler,
         OpaquePagination, PaginationBounds, PendingRequestRecord, ProgressCallback, Request,
         RequestExecution, RequestExecutor, RequestTimeoutPolicy, RequestTimeoutSource,
         ReverseRequest, ReverseRequestCancellation, ReverseRequestFuture, ReverseRequestHandlers,
         RootsRequestHandler, SamplingRequestHandler, StdioRequestExecution, StdioRequestExecutor,
         StdioSubscriptionEvent, SubscriptionFilter, SubscriptionListenCollector,
         SubscriptionTimeoutPolicy,
-        ModernElicitationRequestHandler, ModernRootsRequestHandler, ModernSamplingRequestHandler,
     };
     pub use crate::{
         BearerBindingError, BoundBearerCredential, ConfigError, ConfigLoader, GatewayToolHeaders,
@@ -1395,7 +1395,13 @@ pub mod auto {
         RootsRequestHandler, SamplingRequestHandler, StdioRequestExecution, StdioRequestExecutor,
         StdioSubscriptionEvent, SubscriptionFilter, SubscriptionListenCollector,
     };
-    pub use fastmcp_core::{CanonicalHttpUrl, Cx, McpError, McpRequestCancellation, McpResult};
+    #[cfg(unix)]
+    pub use fastmcp_client::{
+        StdioInterruptedRequest, StdioProcessExit, StdioRecovery, StdioRestartError,
+        StdioRestartPolicy, StdioSubscriptionRecovery, SupervisedStdioClient,
+    };
+    pub use fastmcp_core::{CanonicalHttpUrl, Cx, McpError, McpRequestCancellation, McpResult, logging};
+    pub use fastmcp_server::LoggingConfig;
     pub use fastmcp_protocol::extensions::{
         ClientExtensionDiscovery, ExtensionDescriptor, ExtensionDescriptorRegistry,
         ExtensionNegotiationError, ExtensionSettings, ExtensionSettingsCompatibilityResolver,
@@ -1434,6 +1440,8 @@ pub mod auto {
         FinalTaskStatusNotification, FinalTaskWaitOutcome, FinalTaskWaitPolicy,
         FinalToolCallOutcome, FinalUpdateTaskResult,
     };
+    #[cfg(all(feature = "apps", feature = "websocket-experimental"))]
+    pub use fastmcp_client::McpAppsWebSocketClientWirePolicy;
     #[cfg(feature = "apps")]
     pub use fastmcp_client::{
         McpAppsCatalogBinding, McpAppsClientWirePolicy, McpAppsHostError,
@@ -1475,6 +1483,80 @@ pub mod auto {
     {
         fn from_inner(inner: fastmcp_client::WebSocketClient<IO>) -> Self {
             Self { inner }
+        }
+
+        /// Transfers an idle, negotiated Auto WebSocket connection into a proxy
+        /// route.
+        #[cfg(feature = "proxy")]
+        pub fn into_proxy(self, configuration_generation: u64) -> McpResult<crate::ProxyClient>
+        where
+            IO: Send + 'static,
+        {
+            crate::ProxyClient::from_websocket(self.inner, configuration_generation)
+        }
+
+        /// Reports live bilateral MCP Apps activation on this caller-upgraded
+        /// WebSocket stream.
+        #[cfg(feature = "apps")]
+        #[must_use]
+        pub fn mcp_apps_active(&self) -> bool {
+            self.inner.mcp_apps_active()
+        }
+
+        /// Starts a closed Apps Host whose reused core methods, MRTR rounds,
+        /// and explicitly approved Tasks share this Auto-selected modern
+        /// WebSocket client.
+        #[cfg(feature = "apps")]
+        pub fn mcp_apps_wire_host<T>(
+            &mut self,
+            transport: T,
+            configuration: McpAppsWireHostConfiguration,
+        ) -> Result<McpAppsWireHost<T, McpAppsWebSocketClientWirePolicy<'_, IO>>, McpAppsHostError>
+        where
+            T: McpAppsWireBridgeTransport,
+            IO: Send + 'static,
+        {
+            self.inner.mcp_apps_wire_host(transport, configuration)
+        }
+
+        /// Starts an activated Apps Host with explicit embedder forwarding.
+        #[cfg(feature = "apps")]
+        pub fn mcp_apps_wire_host_with_policy<T, P>(
+            &self,
+            transport: T,
+            configuration: McpAppsWireHostConfiguration,
+            policy: P,
+        ) -> Result<McpAppsWireHost<T, P>, McpAppsHostError>
+        where
+            T: McpAppsWireBridgeTransport,
+            P: McpAppsWireHostPolicy,
+        {
+            self.inner
+                .mcp_apps_wire_host_with_policy(transport, configuration, policy)
+        }
+
+        /// Sets the modern request `logLevel` metadata floor for subsequent
+        /// requests on an Auto-selected modern WebSocket session. Exact-2024
+        /// sessions reject this method; use [`Self::set_legacy_log_level`].
+        pub fn set_log_level(&mut self, level: crate::LoggingLevel) -> McpResult<()>
+        where
+            IO: Send + 'static,
+        {
+            self.inner.set_log_level_typed(level)
+        }
+
+        /// Sends exact-2024 `logging/setLevel` on an Auto-selected legacy
+        /// WebSocket session. Modern sessions reject this method; use
+        /// [`Self::set_log_level`].
+        pub async fn set_legacy_log_level(
+            &mut self,
+            cx: &Cx,
+            level: crate::LogLevel,
+        ) -> McpResult<()>
+        where
+            IO: Send + 'static,
+        {
+            self.inner.set_legacy_log_level(cx, level).await
         }
 
         /// Returns the session whose era was frozen by Auto negotiation.
@@ -2348,6 +2430,176 @@ pub mod auto {
             }
         }
 
+        /// Calls one Tasks-capable tool through an Auto-selected modern session
+        /// without projecting its result algebra.
+        #[cfg(feature = "tasks")]
+        pub async fn call_tool_outcome(
+            &mut self,
+            cx: &Cx,
+            name: &str,
+            arguments: JsonValue,
+        ) -> McpResult<FinalToolCallOutcome>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .call_tool_final_outcome(cx, name, arguments)
+                .await
+        }
+
+        /// Calls a Tasks-capable tool through an Auto-selected modern session
+        /// under a caller-owned cancellation token.
+        #[cfg(feature = "tasks")]
+        pub async fn call_tool_outcome_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            name: &str,
+            arguments: JsonValue,
+        ) -> McpResult<FinalToolCallOutcome>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .call_tool_final_outcome_with_cancellation(cx, cancellation, name, arguments)
+                .await
+        }
+
+        /// Calls one Tasks-capable tool through an Auto-selected modern session
+        /// while stamping the caller's progress token.
+        #[cfg(feature = "tasks")]
+        pub async fn call_tool_outcome_with_progress_marker(
+            &mut self,
+            cx: &Cx,
+            name: &str,
+            arguments: JsonValue,
+            progress_marker: crate::ProgressMarker,
+        ) -> McpResult<FinalToolCallOutcome>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .call_tool_final_outcome_with_progress_marker(cx, name, arguments, progress_marker)
+                .await
+        }
+
+        /// Attaches an existing Task through an Auto-selected modern WebSocket
+        /// session. Attachment is read-only and never repeats creation.
+        #[cfg(feature = "tasks")]
+        pub async fn attach_final_task(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            task_id: FinalTaskId,
+        ) -> McpResult<FinalTaskHandle>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .attach_final_task(cx, cancellation, task_id)
+                .await
+        }
+
+        /// Reconciles a retained Task without changing its identity or retention.
+        #[cfg(feature = "tasks")]
+        pub async fn poll_final_task<'handle>(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            handle: &'handle mut FinalTaskHandle,
+        ) -> McpResult<&'handle FinalTask>
+        where
+            IO: Send + 'static,
+        {
+            handle
+                .poll_with_websocket(cx, &mut self.inner, cancellation)
+                .await
+        }
+
+        /// Waits for a terminal Task or input request under a finite local budget.
+        #[cfg(feature = "tasks")]
+        pub async fn wait_final_task(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            handle: &mut FinalTaskHandle,
+            policy: FinalTaskWaitPolicy,
+        ) -> McpResult<FinalTaskWaitOutcome>
+        where
+            IO: Send + 'static,
+        {
+            handle
+                .wait_with_websocket(cx, &mut self.inner, cancellation, policy)
+                .await
+        }
+
+        /// Drives an existing Task through this client's installed input
+        /// callbacks and authoritative reads.
+        #[cfg(feature = "tasks")]
+        pub async fn drive_final_task(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            driver: &mut FinalTaskDriver,
+        ) -> McpResult<FinalTaskWaitOutcome>
+        where
+            IO: Send + 'static,
+        {
+            driver
+                .drive_with_websocket(cx, &mut self.inner, cancellation)
+                .await
+        }
+
+        /// Drives a Task from notifications, bounded authoritative reads, and
+        /// installed input handlers.
+        #[cfg(feature = "tasks")]
+        pub async fn drive_final_task_watching(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            driver: &mut FinalTaskDriver,
+        ) -> McpResult<FinalTaskWaitOutcome>
+        where
+            IO: Send + 'static,
+        {
+            driver
+                .drive_watching_with_websocket(cx, &mut self.inner, cancellation)
+                .await
+        }
+
+        /// Watches one Task through this session's existing subscription owner.
+        #[cfg(feature = "tasks")]
+        pub async fn watch_final_task<'client, 'handle>(
+            &'client mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            handle: &'handle mut FinalTaskHandle,
+        ) -> McpResult<FinalTaskStreamWatch<'client, 'handle, fastmcp_client::WebSocketClient<IO>>>
+        where
+            IO: Send + 'static,
+        {
+            handle
+                .watch_with_websocket(cx, &mut self.inner, cancellation)
+                .await
+        }
+
+        /// Submits explicit Task input without replaying an uncertain update.
+        #[cfg(feature = "tasks")]
+        pub async fn resume_final_task(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            handle: &mut FinalTaskHandle,
+            input_responses: FinalTaskInputResponses,
+        ) -> McpResult<FinalUpdateTaskResult>
+        where
+            IO: Send + 'static,
+        {
+            handle
+                .resume_input_with_websocket(cx, &mut self.inner, cancellation, input_responses)
+                .await
+        }
+
         /// Calls a Tasks-capable tool through an Auto-selected modern session,
         /// answering bounded input-required rounds with installed handlers.
         ///
@@ -2894,6 +3146,21 @@ pub mod auto {
             self.inner.connect_stdio_with_cx(cx, command, args).await
         }
 
+        /// Connects a Unix stdio subprocess with bounded, policy-preserving
+        /// restart supervision.
+        #[cfg(unix)]
+        pub async fn connect_supervised_stdio_with_cx(
+            self,
+            cx: &Cx,
+            command: &str,
+            args: &[&str],
+            policy: StdioRestartPolicy,
+        ) -> Result<SupervisedStdioClient, StdioRestartError> {
+            self.inner
+                .connect_supervised_stdio_with_cx(cx, command, args, policy)
+                .await
+        }
+
         /// Negotiates Auto WebSocket discovery with caller-owned fresh transports.
         ///
         /// The factory is called once for modern discovery and exactly once
@@ -2983,6 +3250,22 @@ pub mod auto {
         pub fn logging(self, config: crate::LoggingConfig) -> Self {
             Self {
                 inner: self.inner.logging(config),
+            }
+        }
+
+        /// Sets the minimum server log level without changing the Auto policy.
+        #[must_use]
+        pub fn log_level(self, level: crate::logging::Level) -> Self {
+            Self {
+                inner: self.inner.log_level(level),
+            }
+        }
+
+        /// Sets the server log level filter without changing the Auto policy.
+        #[must_use]
+        pub fn log_level_filter(self, filter: crate::logging::LevelFilter) -> Self {
+            Self {
+                inner: self.inner.log_level_filter(filter),
             }
         }
 
@@ -3809,6 +4092,18 @@ pub mod auto {
             self.inner.stats_collector()
         }
 
+        /// Returns the active server logging configuration.
+        #[must_use]
+        pub fn logging_config(&self) -> &crate::LoggingConfig {
+            self.inner.logging_config()
+        }
+
+        /// Returns the active server console configuration.
+        #[must_use]
+        pub fn console_config(&self) -> &crate::ConsoleConfig {
+            self.inner.console_config()
+        }
+
         /// Consumes this Auto server into a live dual-era HTTP endpoint.
         ///
         /// `legacy_origin` is used only for the exact MCP 2024-11-05 SSE
@@ -4102,7 +4397,7 @@ pub mod modern {
         ResourceReadResult, ResourceReader, RootsProvider, SamplingIncludeContext,
         SamplingMessageContent, SamplingModelHint, SamplingModelPreferences, SamplingRequest,
         SamplingRequestMessage, SamplingResponse, SamplingRole, SamplingSender, SamplingStopReason,
-        ServerCapabilityInfo, ToolCallResult, ToolCaller, ToolContentItem,
+        ServerCapabilityInfo, ToolCallResult, ToolCaller, ToolContentItem, logging,
     };
     pub use fastmcp_derive::{JsonSchema, prompt, resource, tool};
     pub use fastmcp_protocol::common_types::{
@@ -10921,6 +11216,22 @@ pub mod modern {
             }
         }
 
+        /// Sets the minimum server log level without changing the modern-only policy.
+        #[must_use]
+        pub fn log_level(self, level: logging::Level) -> Self {
+            Self {
+                inner: self.inner.log_level(level),
+            }
+        }
+
+        /// Sets the server log level filter without changing the modern-only policy.
+        #[must_use]
+        pub fn log_level_filter(self, filter: logging::LevelFilter) -> Self {
+            Self {
+                inner: self.inner.log_level_filter(filter),
+            }
+        }
+
         /// Sets whether to include timestamps in server log output.
         #[must_use]
         pub fn log_timestamps(self, show: bool) -> Self {
@@ -11833,6 +12144,18 @@ pub mod modern {
             self.inner.stats_collector()
         }
 
+        /// Returns the active server logging configuration.
+        #[must_use]
+        pub fn logging_config(&self) -> &LoggingConfig {
+            self.inner.logging_config()
+        }
+
+        /// Returns the active server console configuration.
+        #[must_use]
+        pub fn console_config(&self) -> &ConsoleConfig {
+            self.inner.console_config()
+        }
+
         /// Consumes this final-only server into a live Streamable HTTP endpoint.
         ///
         /// Because this facade server is permanently pinned to `ModernOnly`,
@@ -12063,7 +12386,7 @@ pub mod legacy_2024 {
     };
     pub use fastmcp_core::{
         CanonicalHttpUrl, ClientRoot, Cx, McpContext, McpError, McpOutcome, McpRequestCancellation,
-        McpResult, RootsProvider,
+        McpResult, RootsProvider, logging,
     };
     pub use fastmcp_derive::{JsonSchema, prompt, resource, tool};
     pub use fastmcp_protocol::common_types::JsonInteger;
@@ -12102,9 +12425,9 @@ pub mod legacy_2024 {
     };
     pub use fastmcp_server::{
         AuthProvider, BannerStyle, CompletionHandler, ConsoleConfig, DuplicateBehavior,
-        HttpNonquiescentShutdown, HttpServerShutdown, HttpShutdownSettlement, Middleware,
-        PromptHandler, ResourceHandler, ServerLaunchPolicyError, ToolErrorKind, ToolExecutionMode,
-        ToolHandler, TrafficVerbosity, UriParams,
+        HttpNonquiescentShutdown, HttpServerShutdown, HttpShutdownSettlement, LoggingConfig,
+        Middleware, PromptHandler, ResourceHandler, ServerLaunchPolicyError, ToolErrorKind,
+        ToolExecutionMode, ToolHandler, TrafficVerbosity, UriParams,
     };
     #[cfg(feature = "websocket-experimental")]
     pub use fastmcp_server::{
@@ -12361,9 +12684,25 @@ pub mod legacy_2024 {
 
         /// Sets logging behavior without changing the exact-2024 policy.
         #[must_use]
-        pub fn logging(self, config: crate::LoggingConfig) -> Self {
+        pub fn logging(self, config: LoggingConfig) -> Self {
             Self {
                 inner: self.inner.logging(config),
+            }
+        }
+
+        /// Sets the minimum server log level without changing the exact-2024 policy.
+        #[must_use]
+        pub fn log_level(self, level: logging::Level) -> Self {
+            Self {
+                inner: self.inner.log_level(level),
+            }
+        }
+
+        /// Sets the server log level filter without changing the exact-2024 policy.
+        #[must_use]
+        pub fn log_level_filter(self, filter: logging::LevelFilter) -> Self {
+            Self {
+                inner: self.inner.log_level_filter(filter),
             }
         }
 
@@ -12982,6 +13321,18 @@ pub mod legacy_2024 {
         #[must_use]
         pub fn stats_collector(&self) -> Option<&crate::ServerStats> {
             self.inner.stats_collector()
+        }
+
+        /// Returns the active server logging configuration.
+        #[must_use]
+        pub fn logging_config(&self) -> &LoggingConfig {
+            self.inner.logging_config()
+        }
+
+        /// Returns the active server console configuration.
+        #[must_use]
+        pub fn console_config(&self) -> &ConsoleConfig {
+            self.inner.console_config()
         }
 
         /// Consumes this exact-2024 server into a live HTTP+SSE endpoint.
