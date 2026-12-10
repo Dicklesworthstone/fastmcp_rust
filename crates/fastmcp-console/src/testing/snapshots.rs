@@ -563,18 +563,19 @@ mod tests {
         assert_eq!(truncate_for_display("abcd", 1), "");
         assert_eq!(truncate_for_display("abcd", 2), "");
         assert_eq!(truncate_for_display("abcd", 3), "");
-        assert_eq!(truncate_for_display("abcd", 4), "a");
+        assert_eq!(truncate_for_display("abcd", 4), "abcd");
+        assert_eq!(truncate_for_display("abcde", 4), "a");
 
         // Exact fit returns the original string unchanged even for multibyte UTF-8.
         assert_eq!(truncate_for_display("🦀", 4), "🦀");
 
         // Multibyte characters whose end exceeds `max_len - 3` must not be included.
         assert_eq!(truncate_for_display("a🦀b", 5), "a");
-        assert_eq!(truncate_for_display("🦀abc", 4), "");
-        assert_eq!(truncate_for_display("🦀abc", 6), "");
-        assert_eq!(truncate_for_display("🦀abc", 7), "🦀");
-        assert_eq!(truncate_for_display("aé!", 5), "a");
-        assert_eq!(truncate_for_display("aé!!", 6), "aé");
+        assert_eq!(truncate_for_display("🦀abcd", 4), "");
+        assert_eq!(truncate_for_display("🦀abcd", 6), "");
+        assert_eq!(truncate_for_display("🦀abcd", 7), "🦀");
+        assert_eq!(truncate_for_display("aé!!!", 5), "a");
+        assert_eq!(truncate_for_display("aé!!!!", 6), "aé");
     }
 
     #[test]
