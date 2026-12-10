@@ -6584,6 +6584,11 @@ fn stale_final_task_handoff_error() -> McpError {
 const FINAL_TASK_DISPATCH_LEASE_LOST_MESSAGE: &str =
     "Final task dispatch lease was lost while application work was running";
 
+fn is_stale_final_task_handoff_error(error: &McpError) -> bool {
+    let stale = stale_final_task_handoff_error();
+    error.code == stale.code && error.message == stale.message && error.data == stale.data
+}
+
 fn is_lost_final_task_dispatch_lease_error(error: &McpError) -> bool {
     let lost = McpError::internal_error(FINAL_TASK_DISPATCH_LEASE_LOST_MESSAGE);
     error.code == lost.code && error.message == lost.message && error.data == lost.data
@@ -12302,6 +12307,13 @@ impl FinalTaskHandoffExecutor {
                                 return std::task::Poll::Ready(Some(Ok(())));
                             }
                             std::task::Poll::Ready(Err(error)) => {
+                                if matches!(
+                                    &observed_application,
+                                    Some(std::task::Poll::Ready(Ok(())))
+                                ) && is_stale_final_task_handoff_error(&error)
+                                {
+                                    return std::task::Poll::Ready(Some(Ok(())));
+                                }
                                 return std::task::Poll::Ready(Some(Err(error)));
                             }
                         }
