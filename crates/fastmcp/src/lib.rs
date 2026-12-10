@@ -321,9 +321,11 @@ pub mod client {
         MemoryRequestExecution, MemorySubscriptionEvent, MemorySubscriptionExecution,
         OpaquePagination, PaginationBounds, PendingRequestRecord, ProgressCallback, Request,
         RequestExecution, RequestExecutor, RequestTimeoutPolicy, RequestTimeoutSource,
-        ReverseRequest, ReverseRequestCancellation, StdioRequestExecution, StdioRequestExecutor,
+        ReverseRequest, ReverseRequestCancellation, ReverseRequestFuture, ReverseRequestHandlers,
+        RootsRequestHandler, SamplingRequestHandler, StdioRequestExecution, StdioRequestExecutor,
         StdioSubscriptionEvent, SubscriptionFilter, SubscriptionListenCollector,
         SubscriptionTimeoutPolicy,
+        ModernElicitationRequestHandler, ModernRootsRequestHandler, ModernSamplingRequestHandler,
     };
     pub use crate::{
         BearerBindingError, BoundBearerCredential, ConfigError, ConfigLoader, GatewayToolHeaders,
@@ -708,7 +710,8 @@ pub use fastmcp_core::{
 // types live in `legacy_2024`; modern discovery types live in `modern`.
 pub use fastmcp_protocol::{
     CallToolParams, CallToolResult, ClientCapabilities, ClientInfo, ClientIngressFailureScope,
-    CompletionsCapability, Content, CorrelationKey, GetPromptParams, GetPromptResult,
+    CompletionsCapability, Content, CorrelationKey, ElicitationCapability,
+    FormElicitationCapability, GetPromptParams, GetPromptResult,
     JSONRPC_VERSION, JsonRpcAdmissionError, JsonRpcEndpointRole, JsonRpcError, JsonRpcMessage,
     JsonRpcMessageDirection, JsonRpcRequest, JsonRpcResponse, JsonRpcResponseAdmission,
     ListPromptsParams, ListPromptsResult, ListResourceTemplatesParams, ListResourceTemplatesResult,
@@ -717,11 +720,11 @@ pub use fastmcp_protocol::{
     MAX_RAW_JSON_CONTAINER_ENTRIES, MAX_RAW_JSON_EXPONENT, MAX_RAW_JSON_NESTING_DEPTH,
     MAX_RAW_JSON_NUMBER_BYTES, ProgressMarker, Prompt, PromptArgument, PromptMessage,
     RawJsonAdmissionError, RawJsonRpcDisposition, ReadResourceParams, ReadResourceResult,
-    RequestId, Resource, ResourceContent, ResourceTemplate, ResourcesCapability, Role,
-    ServerCapabilities, ServerInfo, SubscribeResourceParams, Tool, ToolAnnotations,
-    ToolsCapability, UncorrelatedJsonRpcErrorResponse, UnsubscribeResourceParams,
-    admit_raw_jsonrpc_document, decode_strict_jsonrpc_message, decode_strict_jsonrpc_response,
-    dispose_raw_jsonrpc_failure,
+    RequestId, Resource, ResourceContent, ResourceTemplate, ResourcesCapability, Role, Root,
+    RootsCapability, SamplingCapability, ServerCapabilities, ServerInfo, SubscribeResourceParams,
+    Tool, ToolAnnotations, ToolsCapability, UncorrelatedJsonRpcErrorResponse,
+    UnsubscribeResourceParams, UrlElicitationCapability, admit_raw_jsonrpc_document,
+    decode_strict_jsonrpc_message, decode_strict_jsonrpc_response, dispose_raw_jsonrpc_failure,
 };
 #[cfg(feature = "apps")]
 pub use fastmcp_protocol::{
@@ -783,7 +786,9 @@ pub use fastmcp_protocol::{
     CacheScope, CacheTtl, CacheTtlConversionError, CacheableResult, CancellationSender,
     CancellationWireCodecError, CancellationWireMessage, ClientNotification, CompleteResult,
     CompleteResultPayload, CoreDispatchError, CoreRequest, CoreResult,
-    CoreResultDiscriminatorPolicy, DecodedResult, ElicitRequestParams, ElicitResult,
+    CoreResultDiscriminatorPolicy, DecodedResult, ElicitAction, ElicitCompleteNotificationParams,
+    ElicitContentValue, ElicitMode, ElicitRequestFormParams, ElicitRequestParams,
+    ElicitRequestUrlParams, ElicitRequestedSchema, ElicitResult, ElicitationRequiredErrorData,
     ExactJsonMember, ExactJsonObject, ExactJsonValue, FINAL_CLIENT_CAPABILITIES_META_KEY,
     FINAL_CLIENT_INFO_META_KEY, FINAL_PROTOCOL_VERSION_META_KEY, FINAL_SERVER_INFO_META_KEY,
     FinalArguments, FinalCallToolParams, FinalCallToolResult, FinalCancelledNotificationParams,
@@ -851,8 +856,8 @@ pub use fastmcp_protocol::extensions::{
     MAX_EXTENSION_SETTINGS_NESTING, MAX_EXTENSION_SETTINGS_VALUE_BYTES,
     MAX_STDIO_CORRELATION_METHODS, NegotiatedExtension, NegotiatedExtensionSet,
     NotificationActivationProofDescriptor, NotificationActivationProofLocation,
-    ServerExtensionDiscovery, StdioCorrelationCodec, StdioCorrelationDescriptor,
-    StdioNotificationCorrelation,
+    RejectingExtensionNegotiationResolver, ServerExtensionDiscovery, StdioCorrelationCodec,
+    StdioCorrelationDescriptor, StdioNotificationCorrelation,
 };
 
 #[cfg(feature = "apps")]
@@ -878,7 +883,7 @@ pub use fastmcp_protocol::extensions::{
 pub use fastmcp_protocol::extensions::{
     OFFICIAL_TASKS_EMPTY_SETTINGS_CODEC_ID, OFFICIAL_TASKS_EMPTY_SETTINGS_SCHEMA_ID,
     OFFICIAL_TASKS_EXTENSION_ID, OFFICIAL_TASKS_METHODS, OFFICIAL_TASKS_NOTIFICATION,
-    OFFICIAL_TASKS_RESULT_DISCRIMINATOR, OfficialTasksNegotiationResolver,
+    OFFICIAL_TASKS_RESULT_DISCRIMINATOR, OfficialTasksNegotiationResolver, TasksNegotiationResolver,
     official_tasks_descriptor, official_tasks_empty_settings, official_tasks_extension_id,
     register_official_tasks_extension,
 };
@@ -890,8 +895,10 @@ pub use fastmcp_protocol::tasks_extension;
 #[cfg(feature = "tasks")]
 pub use fastmcp_protocol::tasks_extension::TASK_UPDATE;
 pub use fastmcp_protocol::{
-    AdmittedSchema, FinalCoreResultType, SchemaAdmissionError, ValidationError, ValidationResult,
-    admit_final_schema, validate, validate_final_core_result, validate_strict,
+    AdmittedFinalFormSchema, AdmittedSchema, FinalCoreResultType, SchemaAdmissionError,
+    SchemaRegistryError, SchemaRegistryLimits, SchemaResourceRegistry, ValidationError,
+    ValidationResult, admit_final_form_schema, admit_final_schema, validate,
+    validate_final_core_result, validate_strict,
 };
 #[cfg(feature = "tasks")]
 pub use fastmcp_protocol::{
@@ -1234,9 +1241,11 @@ pub use fastmcp_client::{
     MAX_FINAL_CACHE_MAX_BYTES, MAX_HTTP_EXECUTION_REQUEST_BYTES, MAX_HTTP_IN_FLIGHT_EXECUTIONS,
     MAX_HTTP_RETAINED_EXECUTION_BYTES, MemoryClient, MemoryClientBuilder, MemoryExtensionEvent,
     MemoryExtensionExecution, MemoryRequestEvent, MemoryRequestExecution, MemorySubscriptionEvent,
-    MemorySubscriptionExecution, MrtrResponderFuture, OpaquePagination, PaginationBounds,
+    MemorySubscriptionExecution, ModernElicitationRequestHandler, ModernRootsRequestHandler,
+    ModernSamplingRequestHandler, MrtrResponderFuture, OpaquePagination, PaginationBounds,
     PendingRequestRecord, ProgressCallback, Request, RequestExecution, RequestExecutor,
     RequestTimeoutPolicy, RequestTimeoutSource, ReverseRequest, ReverseRequestCancellation,
+    ReverseRequestFuture, ReverseRequestHandlers, RootsRequestHandler, SamplingRequestHandler,
     StdioRequestExecution, StdioRequestExecutor, StdioSubscriptionEvent, SubscriptionFilter,
     SubscriptionListenCollector, SubscriptionTimeoutPolicy,
 };
@@ -1350,6 +1359,10 @@ pub use fastmcp_derive::{JsonSchema, prompt, resource, tool};
 /// URI transports and has no synchronous split-transport escape route.
 #[cfg(feature = "legacy-2024-11-05")]
 pub mod auto {
+    #[cfg(feature = "websocket-experimental")]
+    pub use crate::WebSocketCatalogSubscriptionOwner;
+    #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+    pub use crate::WebSocketTaskSubscriptionOwner;
     pub use crate::{
         ResourceSubscriptionMatcher, ResourceSubscriptionRelations, SubscriptionListenRequest,
     };
@@ -1375,17 +1388,18 @@ pub mod auto {
         HttpClientError, HttpSubscriptionListener, HttpSubscriptionRecoveryError,
         HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatch, HttpSubscriptionWatchEvent,
         MAX_HTTP_EXECUTION_REQUEST_BYTES,
-        MAX_HTTP_IN_FLIGHT_EXECUTIONS, MAX_HTTP_RETAINED_EXECUTION_BYTES, MrtrInputResponses,
-        MrtrResponderFuture,
-        Request, RequestExecution, RequestExecutor, ReverseRequest, ReverseRequestCancellation,
-        ReverseRequestHandlers, StdioRequestExecution, StdioRequestExecutor,
+        MAX_HTTP_IN_FLIGHT_EXECUTIONS, MAX_HTTP_RETAINED_EXECUTION_BYTES,
+        ModernElicitationRequestHandler, ModernRootsRequestHandler, ModernSamplingRequestHandler,
+        MrtrInputResponses, MrtrResponderFuture, Request, RequestExecution, RequestExecutor,
+        ReverseRequest, ReverseRequestCancellation, ReverseRequestFuture, ReverseRequestHandlers,
+        RootsRequestHandler, SamplingRequestHandler, StdioRequestExecution, StdioRequestExecutor,
         StdioSubscriptionEvent, SubscriptionFilter, SubscriptionListenCollector,
     };
-    pub use fastmcp_core::{CanonicalHttpUrl, Cx, McpError, McpResult};
+    pub use fastmcp_core::{CanonicalHttpUrl, Cx, McpError, McpRequestCancellation, McpResult};
     pub use fastmcp_protocol::extensions::{
         ClientExtensionDiscovery, ExtensionDescriptor, ExtensionDescriptorRegistry,
         ExtensionNegotiationError, ExtensionSettings, ExtensionSettingsCompatibilityResolver,
-        ExtensionSettingsResolution,
+        ExtensionSettingsResolution, RejectingExtensionNegotiationResolver,
     };
     pub use fastmcp_protocol::protocol_policy::{
         HttpEndpointBundle, HttpEndpointBundleError, ProtocolEra, ProtocolPolicy, ProtocolVersion,
@@ -1393,12 +1407,18 @@ pub mod auto {
     pub use fastmcp_protocol::schema;
     pub use fastmcp_protocol::schema::FINAL_JSON_SCHEMA_DIALECT;
     pub use fastmcp_protocol::{
-        AdmittedSchema, ClientCapabilities, ClientInfo, CoreResult, FinalCallToolResult,
-        FinalCoreResult, FinalCoreResultType, FinalGetPromptResult, FinalReadResourceResult,
-        JsonRpcRequest,
-        JsonRpcResponse, RequestId, ReversibleResourceTemplate, SchemaAdmissionError,
-        TemplateValue, TemplateValues, UriTemplate, UriTemplateError, UriTemplateExpansionLimits,
-        ValidationError, ValidationResult, admit_final_schema, validate_final_core_result,
+        AdmittedFinalFormSchema, AdmittedSchema, ClientCapabilities, ClientInfo, CoreResult,
+        ElicitAction, ElicitCompleteNotificationParams, ElicitContentValue, ElicitMode,
+        ElicitRequestFormParams, ElicitRequestParams, ElicitRequestUrlParams,
+        ElicitRequestedSchema, ElicitResult, ElicitationCapability, ElicitationRequiredErrorData,
+        FinalCallToolResult, FinalCoreResult, FinalCoreResultType, FinalCreateMessageParams,
+        FinalCreateMessageResult, FinalEmbeddedRootsListParams, FinalEmbeddedRootsListResult,
+        FinalGetPromptResult, FinalReadResourceResult, FinalRequestMeta, FormElicitationCapability,
+        JsonRpcRequest, JsonRpcResponse, RequestId, ReversibleResourceTemplate, Role, Root,
+        RootsCapability, SamplingCapability, SchemaAdmissionError, SchemaRegistryError,
+        SchemaRegistryLimits, SchemaResourceRegistry, TemplateValue, TemplateValues, UriTemplate,
+        UriTemplateError, UriTemplateExpansionLimits, UrlElicitationCapability, ValidationError,
+        ValidationResult, admit_final_form_schema, admit_final_schema, validate_final_core_result,
     };
     pub use fastmcp_transport::Transport;
     pub use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -1427,7 +1447,8 @@ pub mod auto {
     #[cfg(feature = "tasks")]
     pub use fastmcp_protocol::extensions::{
         OFFICIAL_TASKS_EXTENSION_ID, OFFICIAL_TASKS_RESULT_DISCRIMINATOR,
-        OfficialTasksNegotiationResolver, official_tasks_descriptor, official_tasks_empty_settings,
+        OfficialTasksNegotiationResolver, TasksNegotiationResolver, official_tasks_descriptor,
+        official_tasks_empty_settings,
         register_official_tasks_extension,
     };
     #[cfg(feature = "tasks")]
@@ -1741,6 +1762,128 @@ pub mod auto {
             self.inner
                 .list_prompts_with_params_and_cancellation(cx, cancellation, params)
                 .await
+        }
+
+        /// Collects every tool page through the selected era under one
+        /// absolute deadline, preserving all admitted pages without returning a
+        /// partial collection on error.
+        pub async fn list_all_tools(
+            &mut self,
+            cx: &Cx,
+            params: crate::ListToolsParams,
+        ) -> McpResult<CollectedCatalog>
+        where
+            IO: Send + 'static,
+        {
+            Box::pin(self.inner.list_all_tools(cx, params)).await
+        }
+
+        /// Collects every tool page under a caller-owned cancellation domain.
+        pub async fn list_all_tools_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            params: crate::ListToolsParams,
+        ) -> McpResult<CollectedCatalog>
+        where
+            IO: Send + 'static,
+        {
+            Box::pin(
+                self.inner
+                    .list_all_tools_with_cancellation(cx, cancellation, params),
+            )
+            .await
+        }
+
+        /// Collects every resource page through the selected era under one
+        /// absolute deadline.
+        pub async fn list_all_resources(
+            &mut self,
+            cx: &Cx,
+            params: crate::ListResourcesParams,
+        ) -> McpResult<CollectedCatalog>
+        where
+            IO: Send + 'static,
+        {
+            Box::pin(self.inner.list_all_resources(cx, params)).await
+        }
+
+        /// Collects every resource page under a caller-owned cancellation domain.
+        pub async fn list_all_resources_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            params: crate::ListResourcesParams,
+        ) -> McpResult<CollectedCatalog>
+        where
+            IO: Send + 'static,
+        {
+            Box::pin(
+                self.inner
+                    .list_all_resources_with_cancellation(cx, cancellation, params),
+            )
+            .await
+        }
+
+        /// Collects every resource-template page through the selected era under
+        /// one absolute deadline.
+        pub async fn list_all_resource_templates(
+            &mut self,
+            cx: &Cx,
+            params: crate::ListResourceTemplatesParams,
+        ) -> McpResult<CollectedCatalog>
+        where
+            IO: Send + 'static,
+        {
+            Box::pin(self.inner.list_all_resource_templates(cx, params)).await
+        }
+
+        /// Collects every resource-template page under a caller-owned
+        /// cancellation domain.
+        pub async fn list_all_resource_templates_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            params: crate::ListResourceTemplatesParams,
+        ) -> McpResult<CollectedCatalog>
+        where
+            IO: Send + 'static,
+        {
+            Box::pin(
+                self.inner
+                    .list_all_resource_templates_with_cancellation(cx, cancellation, params),
+            )
+            .await
+        }
+
+        /// Collects every prompt page through the selected era under one
+        /// absolute deadline.
+        pub async fn list_all_prompts(
+            &mut self,
+            cx: &Cx,
+            params: crate::ListPromptsParams,
+        ) -> McpResult<CollectedCatalog>
+        where
+            IO: Send + 'static,
+        {
+            Box::pin(self.inner.list_all_prompts(cx, params)).await
+        }
+
+        /// Collects every prompt page under a caller-owned cancellation domain.
+        pub async fn list_all_prompts_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            params: crate::ListPromptsParams,
+        ) -> McpResult<CollectedCatalog>
+        where
+            IO: Send + 'static,
+        {
+            Box::pin(
+                self.inner
+                    .list_all_prompts_with_cancellation(cx, cancellation, params),
+            )
+            .await
         }
 
         /// Reads one resource through the era selected by Auto negotiation.
@@ -2262,6 +2405,99 @@ pub mod auto {
                 .await
         }
 
+        /// Resolves one fresh Task input batch over an Auto-selected modern
+        /// WebSocket session using the installed modern reverse handlers, then
+        /// submits one update.
+        ///
+        /// Exact-2024 Auto sessions reject before allocating a request or
+        /// writing a frame.
+        #[cfg(feature = "tasks")]
+        pub async fn resolve_task_inputs(
+            &mut self,
+            cx: &Cx,
+            task_id: FinalTaskId,
+            max_inputs: usize,
+            max_payload_bytes: usize,
+        ) -> McpResult<FinalUpdateTaskResult>
+        where
+            IO: Send + 'static,
+        {
+            Box::pin(
+                self.inner
+                    .resolve_task_inputs_final(cx, task_id, max_inputs, max_payload_bytes),
+            )
+            .await
+        }
+
+        /// One-shot Task input resolution over an Auto-selected modern
+        /// WebSocket session with caller-owned cancellation.
+        #[cfg(feature = "tasks")]
+        pub async fn resolve_task_inputs_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+            task_id: FinalTaskId,
+            max_inputs: usize,
+            max_payload_bytes: usize,
+        ) -> McpResult<FinalUpdateTaskResult>
+        where
+            IO: Send + 'static,
+        {
+            Box::pin(self.inner.resolve_task_inputs_final_with_cancellation(
+                cx,
+                cancellation,
+                task_id,
+                max_inputs,
+                max_payload_bytes,
+            ))
+            .await
+        }
+
+        /// Reads one task through the official final Tasks extension on an
+        /// Auto-selected modern WebSocket session.
+        #[cfg(feature = "tasks")]
+        pub async fn get_task(
+            &mut self,
+            cx: &Cx,
+            task_id: FinalTaskId,
+        ) -> McpResult<FinalGetTaskResult>
+        where
+            IO: Send + 'static,
+        {
+            self.inner.get_task_final(cx, task_id).await
+        }
+
+        /// Supplies responses to one input-required final task on an
+        /// Auto-selected modern WebSocket session.
+        #[cfg(feature = "tasks")]
+        pub async fn update_task(
+            &mut self,
+            cx: &Cx,
+            task: &FinalTask,
+            input_responses: FinalTaskInputResponses,
+        ) -> McpResult<FinalUpdateTaskResult>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .update_task_final(cx, task, input_responses)
+                .await
+        }
+
+        /// Requests cancellation through the official final Tasks extension on
+        /// an Auto-selected modern WebSocket session.
+        #[cfg(feature = "tasks")]
+        pub async fn cancel_task(
+            &mut self,
+            cx: &Cx,
+            task_id: FinalTaskId,
+        ) -> McpResult<FinalCancelTaskResult>
+        where
+            IO: Send + 'static,
+        {
+            self.inner.cancel_task_final(cx, task_id).await
+        }
+
         /// Drains exact final progress notifications received by modern requests.
         #[must_use]
         pub fn take_progress_notifications(
@@ -2299,6 +2535,25 @@ pub mod auto {
                 .await
         }
 
+        /// Opens a catalog or resource listener with request-scoped identity
+        /// and capabilities, returning an independent owner for its lifetime.
+        ///
+        /// A legacy-selected Auto session rejects before sending because exact
+        /// 2024-11-05 has no final `subscriptions/listen` operation.
+        pub async fn open_owned_subscriptions_listener(
+            &mut self,
+            cx: &Cx,
+            notifications: impl Into<crate::SubscriptionListenRequest>,
+            metadata: FinalRequestMeta,
+        ) -> McpResult<crate::WebSocketCatalogSubscriptionOwner>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .open_owned_subscriptions_listener(cx, notifications, metadata)
+                .await
+        }
+
         /// Drives one incremental catalog-listener event.
         pub async fn next_subscription_event(
             &mut self,
@@ -2309,6 +2564,73 @@ pub mod auto {
             IO: Send + 'static,
         {
             self.inner.next_subscription_event(cx, cancellation).await
+        }
+
+        /// Starts an incremental official Tasks listener on an Auto-selected
+        /// modern WebSocket session.
+        ///
+        /// Exact-2024 sessions reject before sending.
+        #[cfg(feature = "tasks")]
+        pub async fn open_final_task_subscription_listener(
+            &mut self,
+            cx: &Cx,
+            notifications: SubscriptionFilter,
+        ) -> McpResult<()>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .open_final_task_subscription_listener(cx, notifications)
+                .await
+        }
+
+        /// Opens one Tasks listener with request-local identity and
+        /// capabilities on an Auto-selected modern WebSocket session.
+        #[cfg(feature = "tasks")]
+        pub async fn open_owned_final_task_subscription_listener(
+            &mut self,
+            cx: &Cx,
+            notifications: SubscriptionFilter,
+            metadata: FinalRequestMeta,
+        ) -> McpResult<crate::WebSocketTaskSubscriptionOwner>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .open_owned_final_task_subscription_listener(cx, notifications, metadata)
+                .await
+        }
+
+        /// Drives one bounded Tasks receive turn, returning `None` when an
+        /// idle listener yields so its connection can serve another request.
+        #[cfg(feature = "tasks")]
+        pub async fn poll_final_task_subscription_event(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+        ) -> McpResult<Option<StdioTaskSubscriptionEvent>>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .poll_final_task_subscription_event(cx, cancellation)
+                .await
+        }
+
+        /// Drives one incremental official Tasks listener event without
+        /// occupying ingress until the stream ends.
+        #[cfg(feature = "tasks")]
+        pub async fn next_final_task_subscription_event(
+            &mut self,
+            cx: &Cx,
+            cancellation: &crate::McpRequestCancellation,
+        ) -> McpResult<StdioTaskSubscriptionEvent>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .next_final_task_subscription_event(cx, cancellation)
+                .await
         }
 
         /// Binds an evaluated outbound trace-context policy decision to this
@@ -3752,11 +4074,12 @@ pub mod modern {
         MAX_HTTP_RETAINED_EXECUTION_BYTES, MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_INPUT_RESPONSES,
         MAX_MRTR_TOTAL_INPUT_RESPONSES, MemoryClient, MemoryClientBuilder, MemoryExtensionEvent,
         MemoryExtensionExecution, MemoryRequestEvent, MemoryRequestExecution,
-        MemorySubscriptionEvent, MemorySubscriptionExecution, MrtrInputResponses,
+        MemorySubscriptionEvent, MemorySubscriptionExecution, ModernElicitationRequestHandler,
+        ModernRootsRequestHandler, ModernSamplingRequestHandler, MrtrInputResponses,
         MrtrResponderFuture, OpaquePagination, PaginationBounds, PendingRequestRecord,
-        ProgressCallback, RequestTimeoutPolicy, RequestTimeoutSource, ReverseRequestHandlers,
-        StdioSubscriptionEvent, SubscriptionFilter, SubscriptionListenCollector,
-        SubscriptionTimeoutPolicy,
+        ProgressCallback, RequestTimeoutPolicy, RequestTimeoutSource, ReverseRequestCancellation,
+        ReverseRequestFuture, ReverseRequestHandlers, StdioSubscriptionEvent, SubscriptionFilter,
+        SubscriptionListenCollector, SubscriptionTimeoutPolicy,
     };
     #[cfg(unix)]
     pub use fastmcp_client::{
@@ -3806,16 +4129,19 @@ pub mod modern {
         MAX_EXTENSION_SETTINGS_NESTING, MAX_EXTENSION_SETTINGS_VALUE_BYTES,
         MAX_STDIO_CORRELATION_METHODS, NegotiatedExtension, NegotiatedExtensionSet,
         NotificationActivationProofDescriptor, NotificationActivationProofLocation,
-        ServerExtensionDiscovery, StdioCorrelationCodec, StdioCorrelationDescriptor,
-        StdioNotificationCorrelation,
+        RejectingExtensionNegotiationResolver, ServerExtensionDiscovery, StdioCorrelationCodec,
+        StdioCorrelationDescriptor, StdioNotificationCorrelation,
     };
     pub use fastmcp_protocol::methods::Final2026Peer;
     pub use fastmcp_protocol::protocol_policy::MODERN_PROTOCOL_VERSION;
     pub use fastmcp_protocol::schema::FINAL_JSON_SCHEMA_DIALECT;
     pub use fastmcp_protocol::{
-        AdmittedSchema, CacheScope, CacheTtl, CacheTtlConversionError, CacheableResult,
-        ClientCapabilities, ClientInfo, ClientNotification, CompleteResult, CompleteResultPayload,
-        DiscoveryCacheHints, ExactJsonMember, ExactJsonObject, ExactJsonValue,
+        AdmittedFinalFormSchema, AdmittedSchema, CacheScope, CacheTtl, CacheTtlConversionError,
+        CacheableResult, ClientCapabilities, ClientInfo, ClientNotification, CompleteResult,
+        CompleteResultPayload, DiscoveryCacheHints, ElicitAction, ElicitCompleteNotificationParams,
+        ElicitContentValue, ElicitMode, ElicitRequestFormParams, ElicitRequestParams,
+        ElicitRequestUrlParams, ElicitRequestedSchema, ElicitResult, ElicitationCapability,
+        ElicitationRequiredErrorData, ExactJsonMember, ExactJsonObject, ExactJsonValue,
         FINAL_CLIENT_CAPABILITIES_META_KEY, FINAL_CLIENT_INFO_META_KEY,
         FINAL_PROTOCOL_VERSION as PROTOCOL_VERSION, FINAL_PROTOCOL_VERSION_META_KEY,
         FINAL_SERVER_INFO_META_KEY, FinalArguments, FinalBaseMetadata, FinalCallToolParams,
@@ -3838,26 +4164,28 @@ pub mod modern {
         FinalResourceUpdatedNotificationParams, FinalSamplingMessage, FinalSamplingMessageContent,
         FinalSamplingMessageContentBlock, FinalSubscriptionsAcknowledgedNotificationParams,
         FinalSubscriptionsListenParams, FinalSubscriptionsListenResult, FinalTool,
-        FinalToolAnnotations, FinalToolChoice, FinalToolChoiceMode, HEADER_MISMATCH_ERROR_CODE,
-        HeaderMismatchError, HeaderMismatchReason, IncludeContext, InputRequiredResult,
-        MAX_RESULT_CONTAINER_MEMBERS, MAX_RESULT_DEPTH, MAX_RESULT_ENCODED_BYTES,
-        MAX_RESULT_NUMBER_BYTES, MAX_RESULT_STRING_BYTES, MCP_METHOD_HEADER, MCP_NAME_HEADER,
-        MCP_PROTOCOL_VERSION_HEADER, MISSING_REQUIRED_CLIENT_CAPABILITY_ERROR_CODE, MetadataView,
+        FinalToolAnnotations, FinalToolChoice, FinalToolChoiceMode, FormElicitationCapability,
+        HEADER_MISMATCH_ERROR_CODE, HeaderMismatchError, HeaderMismatchReason, IncludeContext,
+        InputRequiredResult, MAX_RESULT_CONTAINER_MEMBERS, MAX_RESULT_DEPTH,
+        MAX_RESULT_ENCODED_BYTES, MAX_RESULT_NUMBER_BYTES, MAX_RESULT_STRING_BYTES,
+        MCP_METHOD_HEADER, MCP_NAME_HEADER, MCP_PROTOCOL_VERSION_HEADER,
+        MISSING_REQUIRED_CLIENT_CAPABILITY_ERROR_CODE, MetadataView,
         MissingRequiredClientCapabilityError, ModelHint, ModelPreferences, PaginatedResult,
         ProgressMarker, ProtocolVersionError as FinalProtocolVersionError, RawResultEnvelope,
         RequestAdmissionError, RequestId, RequestVersionMetadata, RequiredCapabilitiesError,
-        ReversibleResourceTemplate, SERVER_DISCOVER_METHOD, SERVER_DISCOVER_SUPPORTED_VERSIONS,
-        SUPPORTED_FINAL_PROTOCOL_VERSIONS, SchemaAdmissionError, ServerBehavior,
-        ServerBehaviorRegistry, ServerDiscoverCapabilities, ServerDiscoverRequest,
+        ReversibleResourceTemplate, Role, Root, RootsCapability, SERVER_DISCOVER_METHOD,
+        SERVER_DISCOVER_SUPPORTED_VERSIONS, SUPPORTED_FINAL_PROTOCOL_VERSIONS, SamplingCapability,
+        SchemaAdmissionError, SchemaRegistryError, SchemaRegistryLimits, SchemaResourceRegistry,
+        ServerBehavior, ServerBehaviorRegistry, ServerDiscoverCapabilities, ServerDiscoverRequest,
         ServerDiscoverResult, ServerDiscoveryError, ServerInstructionError, ServerInstructions,
         ServerNotification, StopReason, TemplateValue, TemplateValues, TypedCompleteMembers,
         UNSUPPORTED_PROTOCOL_VERSION_ERROR_CODE, UnknownResultMembers,
         UnsupportedProtocolVersionError, UriTemplate, UriTemplateError, UriTemplateExpansionLimits,
         UriTemplateExpression, UriTemplateModifier, UriTemplateOperator, UriTemplatePart,
-        ValidationError, ValidationResult, admit_final_http_request, admit_final_request,
-        admit_final_schema, decode_typed_complete, encode_complete_result, encode_result,
-        exact_json_from_serde, exact_json_to_serde, parse_exact_json, validate_final_core_result,
-        validate_final_protocol_version,
+        UrlElicitationCapability, ValidationError, ValidationResult, admit_final_form_schema,
+        admit_final_http_request, admit_final_request, admit_final_schema, decode_typed_complete,
+        encode_complete_result, encode_result, exact_json_from_serde, exact_json_to_serde,
+        parse_exact_json, validate_final_core_result, validate_final_protocol_version,
     };
     pub use fastmcp_protocol::{common_types, http_headers, schema};
 
@@ -3907,8 +4235,8 @@ pub mod modern {
             MAX_EXTENSION_SETTINGS_NESTING, MAX_EXTENSION_SETTINGS_VALUE_BYTES,
             MAX_STDIO_CORRELATION_METHODS, NegotiatedExtension, NegotiatedExtensionSet,
             NotificationActivationProofDescriptor, NotificationActivationProofLocation,
-            ServerExtensionDiscovery, StdioCorrelationCodec, StdioCorrelationDescriptor,
-            StdioNotificationCorrelation,
+            RejectingExtensionNegotiationResolver, ServerExtensionDiscovery, StdioCorrelationCodec,
+            StdioCorrelationDescriptor, StdioNotificationCorrelation,
         };
 
         #[cfg(feature = "apps")]
@@ -3935,7 +4263,7 @@ pub mod modern {
             OFFICIAL_TASKS_EMPTY_SETTINGS_CODEC_ID, OFFICIAL_TASKS_EMPTY_SETTINGS_SCHEMA_ID,
             OFFICIAL_TASKS_EXTENSION_ID, OFFICIAL_TASKS_METHODS, OFFICIAL_TASKS_NOTIFICATION,
             OFFICIAL_TASKS_RESULT_DISCRIMINATOR, OfficialTasksNegotiationResolver,
-            official_tasks_descriptor, official_tasks_empty_settings, official_tasks_extension_id,
+            TasksNegotiationResolver, official_tasks_descriptor, official_tasks_empty_settings, official_tasks_extension_id,
             register_official_tasks_extension,
         };
     }
@@ -4006,7 +4334,8 @@ pub mod modern {
         OFFICIAL_TASKS_EMPTY_SETTINGS_CODEC_ID, OFFICIAL_TASKS_EMPTY_SETTINGS_SCHEMA_ID,
         OFFICIAL_TASKS_EXTENSION_ID, OFFICIAL_TASKS_METHODS, OFFICIAL_TASKS_NOTIFICATION,
         OFFICIAL_TASKS_RESULT_DISCRIMINATOR, OfficialTasksNegotiationResolver,
-        official_tasks_descriptor, official_tasks_empty_settings, official_tasks_extension_id,
+        TasksNegotiationResolver, official_tasks_descriptor, official_tasks_empty_settings,
+        official_tasks_extension_id,
         register_official_tasks_extension,
     };
     #[cfg(feature = "tasks")]
@@ -11727,7 +12056,7 @@ pub mod legacy_2024 {
         CreateMessageResult as LegacyCreateMessageResult, HttpClientError,
         ListRootsParams as LegacyListRootsParams, ListRootsResult as LegacyListRootsResult,
         RequestTimeoutPolicy, RequestTimeoutSource, ReverseRequest, ReverseRequestCancellation,
-        ReverseRequestHandlers as LegacyReverseRequestHandlers,
+        ReverseRequestFuture, ReverseRequestHandlers as LegacyReverseRequestHandlers,
         RootsRequestHandler as LegacyRootsRequestHandler,
         SamplingRequestHandler as LegacySamplingRequestHandler,
     };
@@ -15877,6 +16206,7 @@ pub mod prelude {
         AccessToken,
         AdmittedSchema,
         ArgTransform,
+        AdmittedFinalFormSchema,
         AsyncStdioClient,
         AsyncStdioClientBuilder,
         AsyncStdioExtensionEvent,
@@ -15928,6 +16258,17 @@ pub mod prelude {
         DecodedResult,
         DiscoveryCacheHints,
         DuplicateBehavior,
+        ElicitAction,
+        ElicitCompleteNotificationParams,
+        ElicitContentValue,
+        ElicitMode,
+        ElicitRequestFormParams,
+        ElicitRequestParams,
+        ElicitRequestUrlParams,
+        ElicitRequestedSchema,
+        ElicitResult,
+        ElicitationCapability,
+        ElicitationRequiredErrorData,
         ExactNonNegativeJsonNumber,
         ExtensionDescriptor,
         ExtensionDescriptorRegistry,
@@ -15967,6 +16308,7 @@ pub mod prelude {
         FinalResourceUpdatedNotificationParams,
         FinalSubscriptionsAcknowledgedNotificationParams,
         FinalToolOutcome,
+        FormElicitationCapability,
         HttpAdmissionLimits,
         HttpClient,
         HttpClientError,
@@ -16020,6 +16362,7 @@ pub mod prelude {
         MemorySubscriptionExecution,
         Middleware,
         MiddlewareDecision,
+        ModernElicitationRequestHandler,
         ModernHttpClient,
         ModernHttpClientError,
         ModernHttpConnectOutcome,
@@ -16040,6 +16383,8 @@ pub mod prelude {
         ModernHttpSubscriptionListenEvent,
         ModernHttpSubscriptionListener,
         ModernHttpSubscriptionTermination,
+        ModernRootsRequestHandler,
+        ModernSamplingRequestHandler,
         NegotiatedExtensionSet,
         OperationScopePolicy,
         OperationScopePolicyError,
@@ -16056,6 +16401,7 @@ pub mod prelude {
         ProtocolPolicy,
         ProtocolVersion,
         RateLimitingMiddleware,
+        RejectingExtensionNegotiationResolver,
         RequestAdmissionError,
         RequestId,
         RequestTimeoutPolicy,
@@ -16067,8 +16413,16 @@ pub mod prelude {
         ResultExt,
         ReversibleResourceTemplate,
         Role,
+        Root,
+        RootsCapability,
         RootsProvider,
+        RootsRequestHandler,
+        SamplingCapability,
+        SamplingRequestHandler,
         SchemaAdmissionError,
+        SchemaRegistryError,
+        SchemaRegistryLimits,
+        SchemaResourceRegistry,
         ScopeImplicationPolicy,
         ScopePolicyAuthProvider,
         ScopePolicyError,
@@ -16118,8 +16472,10 @@ pub mod prelude {
         UriTemplate,
         UriTemplateError,
         UriTemplateExpansionLimits,
+        UrlElicitationCapability,
         ValidationError,
         ValidationResult,
+        admit_final_form_schema,
         admit_final_schema,
         cancelled,
         err,
@@ -16154,7 +16510,7 @@ pub mod prelude {
         TaskAccessAction, TaskAccessAuthorizer, TaskExecutionAuthorizer,
         TaskRetentionAdministrator, TaskRetentionAuditPage, TaskRetentionAuthorization,
         TaskRetentionPolicy, TaskRetentionReason, TaskRetentionReceipt, TaskRetentionReclamation,
-        TaskRetentionTarget, official_tasks_descriptor, official_tasks_empty_settings,
+        TaskRetentionTarget, TasksNegotiationResolver, official_tasks_descriptor, official_tasks_empty_settings,
         register_official_tasks_extension, tasks_extension,
     };
     pub use crate::{
@@ -16181,7 +16537,8 @@ pub mod prelude {
         ProgressReporter, PromptCaller, PromptGetResult, PromptHandler, PromptMessageItem,
         PromptMessageRole, ReceivedTransportFrame, Request, RequestExecution, RequestExecutor,
         RequestSender, ResourceContentItem, ResourceHandler, ResourceReadResult, ResourceReader,
-        ReverseRequest, ReverseRequestCancellation, SamplingIncludeContext, SamplingMessageContent,
+        ReverseRequest, ReverseRequestCancellation, ReverseRequestFuture, ReverseRequestHandlers,
+        SamplingIncludeContext, SamplingMessageContent,
         SamplingModelHint, SamplingModelPreferences, SamplingRequest, SamplingRequestMessage,
         SamplingResponse, SamplingRole, SamplingSender, SamplingStopReason, ServerCapabilityInfo,
         StdioRequestExecution, StdioRequestExecutor, ToolCallResult, ToolCaller, ToolContentItem,
