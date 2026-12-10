@@ -1542,6 +1542,9 @@ fn check_lifetime(
 /// Strict RFC 3339 / XML Schema `dateTime` UTC parser (`YYYY-MM-DDTHH:MM:SS(.frac)?Z`).
 /// Refuses non-UTC offsets to avoid ambiguous time-zone rewrites.
 pub(crate) fn parse_rfc3339_utc(input: &str) -> Result<SystemTime, SamlVerificationError> {
+    if !input.is_ascii() {
+        return Err(SamlVerificationError::InvalidTime);
+    }
     let bytes = input.as_bytes();
     if bytes.len() < 20 || bytes.len() > 35 || bytes[bytes.len() - 1] != b'Z' {
         return Err(SamlVerificationError::InvalidTime);
@@ -3533,5 +3536,33 @@ mod tests {
             .unwrap_err(),
             SamlVerificationError::InvalidStructure
         );
+    }
+
+    #[test]
+    fn parse_rfc3339_utc_rejects_non_ascii_without_panicking_and_accepts_valid_utc() {
+        let whole = parse_rfc3339_utc("2026-01-01T00:00:00Z")
+            .expect("canonical UTC timestamp must parse");
+        let frac = parse_rfc3339_utc("2026-01-01T00:00:00.123456789Z")
+            .expect("UTC timestamp with nanosecond fraction must parse");
+        assert_eq!(
+            frac.duration_since(whole).expect("frac is after whole"),
+            std::time::Duration::from_nanos(123_456_789)
+        );
+
+        // RH-5 planted negatives: non-ASCII UTF-8 bytes that preserve length
+        // and separator positions (byte 19 splits U+00E9 in the first case)
+        // must return InvalidTime rather than panicking on a char boundary.
+        for bad in [
+            "2026-01-01T00:00:0\u{00e9}Z",
+            "2026-01-01T00:00:00.\u{1f980}Z",
+            "20\u{00e9}-01-01T00:00:00Z",
+            "2026-01-01T00:00:00+00:00",
+        ] {
+            assert_eq!(
+                parse_rfc3339_utc(bad),
+                Err(SamlVerificationError::InvalidTime),
+                "timestamp {bad:?} must fail closed as InvalidTime"
+            );
+        }
     }
 }
