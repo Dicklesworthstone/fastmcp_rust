@@ -2084,7 +2084,8 @@ impl OidcProvider {
             oidc_exchange_checkpoint(cx, expires)
         };
         let signed = {
-            let signing = self.prepare_authorization_code_id_token(cx, &prepared)?;
+            let signing =
+                self.prepare_authorization_code_id_token_checked(cx, &prepared, &checkpoint)?;
             let sign = signing.sign(cx, deadline);
             let mut sign = std::pin::pin!(sign);
             loop {
@@ -2134,21 +2135,6 @@ impl OidcProvider {
     }
 
     /// Native HTTP calls this only on its admitted blocking preparation lane.
-    #[cfg(feature = "builtin-auth-server")]
-    pub(crate) fn prepare_authorization_code_id_token(
-        &self,
-        cx: &Cx,
-        prepared: &PreparedAuthorizationCodeExchange,
-    ) -> Result<PreparedOidcIdToken, OidcError> {
-        self.prepare_authorization_code_id_token_checked(cx, prepared, || {
-            cx.checkpoint().map_err(|_| {
-                OAuthError::TemporarilyUnavailable(
-                    "OIDC token exchange was cancelled".to_string(),
-                )
-            })
-        })
-    }
-
     #[cfg(feature = "builtin-auth-server")]
     pub(crate) fn prepare_authorization_code_id_token_checked<F>(
         &self,

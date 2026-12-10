@@ -773,7 +773,7 @@ pub enum LegacyHttpInitAction {
     /// Another caller owns the in-flight `initialize` handshake.
     Wait(Arc<LegacyHttpInitWaiter>),
     /// This caller owns executing the prepared `initialize` handshake.
-    Initialize(PreparedLegacyHttpInitialize),
+    Initialize(Box<PreparedLegacyHttpInitialize>),
 }
 
 #[cfg(feature = "legacy-2024-11-05")]
@@ -9901,14 +9901,14 @@ impl ProxyBackend for ProxyHttpClient {
             .map_err(proxy_http_connection_error)?;
         let waiter = Arc::new(LegacyHttpInitWaiter::new());
         self.legacy_initializing = Some(Arc::clone(&waiter));
-        Ok(LegacyHttpInitAction::Initialize(
+        Ok(LegacyHttpInitAction::Initialize(Box::new(
             PreparedLegacyHttpInitialize {
                 receiver,
                 reserved,
                 parameters,
                 waiter,
             },
-        ))
+        )))
     }
 
     #[cfg(feature = "legacy-2024-11-05")]
@@ -13583,14 +13583,20 @@ impl ProxyClient {
                     .await?;
                 }
                 LegacyHttpInitAction::Initialize(init) => {
+                    let PreparedLegacyHttpInitialize {
+                        receiver,
+                        reserved,
+                        parameters,
+                        waiter,
+                    } = *init;
                     let mut guard = LegacyHttpInitGuard {
                         client: self,
-                        waiter: Arc::clone(&init.waiter),
+                        waiter: Arc::clone(&waiter),
                         armed: true,
                     };
                     let mut handle = await_proxy_request_or_cancellation(ctx, async {
-                        init.reserved
-                            .send(ctx.cx(), fastmcp_protocol::methods::INITIALIZE, init.parameters)
+                        reserved
+                            .send(ctx.cx(), fastmcp_protocol::methods::INITIALIZE, parameters)
                             .await
                             .map_err(proxy_http_connection_error)
                     })
@@ -13611,7 +13617,7 @@ impl ProxyClient {
                         backend.admit_legacy_http_initialize_response(response)
                     })?;
                     await_proxy_request_or_cancellation(ctx, async {
-                        init.receiver
+                        receiver
                             .notify(
                                 ctx.cx(),
                                 fastmcp_protocol::methods::NOTIFICATIONS_INITIALIZED,
@@ -13623,7 +13629,7 @@ impl ProxyClient {
                     .await?;
                     self.with_backend(|backend| backend.complete_legacy_http_initialize())?;
                     guard.armed = false;
-                    init.waiter.notify_all();
+                    waiter.notify_all();
                     return Ok(());
                 }
             }
