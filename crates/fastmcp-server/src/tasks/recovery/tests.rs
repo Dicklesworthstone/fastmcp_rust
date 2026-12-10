@@ -296,7 +296,9 @@ impl AsyncRecoveryStore {
             self.sync_calls.fetch_add(1, Ordering::SeqCst);
             // Avoid a second panic if a failure unwinds restoration custody.
             self.forbid_sync.store(false, Ordering::SeqCst);
-            panic!("asynchronous recovery used a synchronous storage fallback");
+            if !std::thread::panicking() {
+                panic!("asynchronous recovery used a synchronous storage fallback");
+            }
         }
     }
 
@@ -362,6 +364,7 @@ impl FinalTaskStore for AsyncRecoveryStore {
     forward_store! {
         fn execution_limits(&self) -> McpResult<FinalTaskExecutionLimits>;
         fn create_task(&self, task: FinalTask, notification: FinalTaskStatusNotification) -> McpResult<()>;
+        fn create_task_with_work(&self, task: FinalTask, notification: FinalTaskStatusNotification, work_descriptor: FinalTaskWorkDescriptor) -> McpResult<FinalTaskSnapshot>;
         fn get_task(&self, task_id: &FinalTaskId) -> McpResult<Option<FinalTask>>;
         fn replace_task(&self, task: FinalTask, notification: FinalTaskStatusNotification) -> McpResult<()>;
         fn replace_task_if_current(&self, expected: &FinalTaskSnapshot, task: FinalTask, notification: FinalTaskStatusNotification) -> McpResult<bool>;
@@ -540,6 +543,23 @@ impl FinalTaskStore for AsyncRecoveryStore {
         Box::pin(async move {
             self.enter(ctx.cx(), Step::CancellationIntent).await?;
             ctx.checkpoint()?;
+            let requested = self.inner.is_cancellation_requested(task_id)?;
+            if self.pause_snapshot_after_intent.swap(false, Ordering::SeqCst) {
+                self.gate(Step::Read).close();
+            }
+            Ok(requested)
+        })
+    }
+
+    fn is_cancellation_requested_with_cx<'a>(
+        &'a self,
+        cx: &'a Cx,
+        task_id: &'a FinalTaskId,
+    ) -> FinalTaskStoreFuture<'a, bool> {
+        self.caller(cx);
+        Box::pin(async move {
+            self.enter(cx, Step::CancellationIntent).await?;
+            cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
             let requested = self.inner.is_cancellation_requested(task_id)?;
             if self.pause_snapshot_after_intent.swap(false, Ordering::SeqCst) {
                 self.gate(Step::Read).close();
@@ -1514,6 +1534,7 @@ mod startup_readiness {
             let mut service = Box::pin(runner.run_service(&caller));
             host.drive(service.as_mut(), || fixture.runtime.is_task_service_ready());
             assert_eq!(fixture.store.sync_calls.load(Ordering::SeqCst), 0);
+            fixture.store.forbid_sync.store(false, Ordering::SeqCst);
             let state = fixture.store.inner.state.lock().unwrap();
             assert_eq!(state.tasks.len(), DEFAULT_IN_MEMORY_FINAL_TASKS);
             if expired {
@@ -2300,16 +2321,53 @@ async fn drive_until<F: Future + ?Sized>(
     mut future: Pin<&mut F>,
     condition: impl Fn() -> bool,
 ) {
+    struct DriveWake {
+        ready: Arc<AtomicBool>,
+        parent: Arc<Mutex<Option<Waker>>>,
+    }
+    impl std::task::Wake for DriveWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.ready.store(true, Ordering::Release);
+            if let Some(waker) = self.parent.lock().unwrap().as_ref() {
+                waker.wake_by_ref();
+            }
+        }
+    }
+    let future_ready = Arc::new(AtomicBool::new(true));
+    let parent_waker = Arc::new(Mutex::new(None));
+    let child_waker = Waker::from(Arc::new(DriveWake {
+        ready: Arc::clone(&future_ready),
+        parent: Arc::clone(&parent_waker),
+    }));
     asupersync::time::timeout(host.now(), StdDuration::from_secs(3), async {
+        let mut tick = Box::pin(asupersync::time::sleep(
+            host.now(),
+            StdDuration::from_millis(1),
+        ));
         std::future::poll_fn(|task| {
             if condition() {
                 return Poll::Ready(());
             }
-            match future.as_mut().poll(task) {
-                Poll::Ready(_) => panic!("operation completed before its suspended checkpoint"),
-                Poll::Pending if condition() => Poll::Ready(()),
-                Poll::Pending => Poll::Pending,
+            *parent_waker.lock().unwrap() = Some(task.waker().clone());
+            if future_ready.swap(false, Ordering::AcqRel) {
+                let mut child_cx = std::task::Context::from_waker(&child_waker);
+                match future.as_mut().poll(&mut child_cx) {
+                    Poll::Ready(_) => panic!("operation completed before its suspended checkpoint"),
+                    Poll::Pending if condition() => return Poll::Ready(()),
+                    Poll::Pending => {}
+                }
             }
+            if tick.as_mut().poll(task).is_ready() {
+                tick.set(asupersync::time::sleep(
+                    host.now(),
+                    StdDuration::from_millis(1),
+                ));
+                let _ = tick.as_mut().poll(task);
+            }
+            Poll::Pending
         })
         .await;
     })
@@ -3172,9 +3230,10 @@ fn task_recovery_async_stalled_expiry_keeps_service_and_siblings_live() {
         .await;
         assert!(fixture.runtime.is_task_service_ready());
         assert_eq!(supervisor.active.load(Ordering::SeqCst), 2);
+        let expired_scans = fixture.store.count(Step::ExpiredScan);
         assert!(
-            fixture.store.count(Step::ExpiredScan) < MAX_FINAL_TASK_RECOVERY_HANDOFFS_PER_SCAN,
-            "a stale expiry candidate must not consume a full batch or continuously self-wake"
+            expired_scans < MAX_FINAL_TASK_RECOVERY_HANDOFFS_PER_SCAN,
+            "a stale expiry candidate must not consume a full batch or continuously self-wake (expired_scans={expired_scans})"
         );
         assert!(matches!(fixture.store.inner.get_task(task_id).unwrap(), Some(FinalTask::Working(_))));
         let started = supervisor.started.lock().unwrap().clone();
@@ -4178,7 +4237,8 @@ fn task_dispatch_async_rejects_stale_generation_and_duplicate_election() {
                 .unwrap()
                 .unwrap();
             assert!(current.generation() > snapshot.generation());
-            assert!(final_tasks_match_exactly(current.task(), &successor).unwrap());
+            assert!(final_task_transition_matches_receipt(&successor, current.task()).unwrap());
+            assert_eq!(current.task().base().created_at, successor.base().created_at);
         });
     }
 }

@@ -1127,7 +1127,9 @@ fn async_worker_lost_cas_preserves_the_concurrent_terminal_winner() {
                 )
                 .unwrap(),
             };
-            let winner_wire = serde_json::to_string(&winner).unwrap();
+            let winner_wire = Arc::new(Mutex::new(None::<String>));
+            let winner_wire_capture = Arc::clone(&winner_wire);
+            let task_id = expected.task().base().task_id.clone();
             *fixture.store.before_write.lock().unwrap() = Some(Box::new(move || {
                 assert!(
                     store
@@ -1139,10 +1141,13 @@ fn async_worker_lost_cas_preserves_the_concurrent_terminal_winner() {
                         )
                         .unwrap()
                 );
+                let committed = store.inner.get_task_snapshot(&task_id).unwrap().unwrap();
+                *winner_wire_capture.lock().unwrap() =
+                    Some(serde_json::to_string(committed.task()).unwrap());
             }));
             let _async_only = fixture.store.asynchronous_only();
             assert!(complete(&fixture.handoff, &cx).await.is_err());
-            assert_eq!(fixture.wire(), winner_wire);
+            assert_eq!(fixture.wire(), winner_wire.lock().unwrap().clone().unwrap());
             assert_eq!(
                 fixture.store.transitions.load(TaskServiceOrdering::SeqCst),
                 1

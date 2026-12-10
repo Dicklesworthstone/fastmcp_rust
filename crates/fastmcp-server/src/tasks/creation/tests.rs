@@ -681,6 +681,7 @@ fn async_creation_public_tools_call_uses_async_storage_and_returns_committed_tas
     let fixture = Fixture::new();
     fixture.store.before_commit.close();
     let server = crate::Server::new("async-creation", "1.0")
+        .request_timeout(0)
         .tool(CreationTool)
         .final_tasks(fixture.runtime.clone())
         .unwrap()
@@ -729,6 +730,7 @@ fn async_creation_public_tools_call_never_describes_committed_work_as_clean_canc
         .cancel_after_commit
         .store(true, Ordering::SeqCst);
     let server = crate::Server::new("async-creation", "1.0")
+        .request_timeout(0)
         .tool(CreationTool)
         .final_tasks(fixture.runtime.clone())
         .unwrap()

@@ -3812,6 +3812,7 @@ mod tests {
         store.require_no_spawn.store(true, Ordering::SeqCst);
         store.block_metadata.store(true, Ordering::SeqCst);
         let mut checking = {
+            let _host = Cx::set_current(Some(caller.cx().clone()));
             let _restriction = Cx::push_restriction(CapSet::<false, true, true, true, true>::MASK);
             Box::pin(runtime.task_access_is_current_async(&caller, &admitted))
         };

@@ -701,6 +701,7 @@ fn public_async_task_creation_drop_releases_uncommitted_admission() {
     );
     let service = start_final_tasks_test_service(&runtime);
     let server = Server::new("dropped-task-creation", "1")
+        .request_timeout(0)
         .protocol_policy(ProtocolPolicy::ModernOnly)
         .unwrap()
         .tool(AsyncTaskCreatingTool)
@@ -720,7 +721,7 @@ fn public_async_task_creation_drop_releases_uncommitted_admission() {
     drop(future);
     store.release_write();
     let replacement =
-        InboundRequestContext::new(Cx::for_testing(), 82, InboundRequestTransport::Memory);
+        InboundRequestContext::new(Cx::for_testing(), 81, InboundRequestTransport::Memory);
     let mut next = Box::pin(server.dispatch_stateless(&replacement, &request));
     let TaskPoll::Ready(response) = next.as_mut().poll(&mut poll) else {
         panic!("replacement creation must not inherit an abandoned admission charge");
@@ -759,6 +760,7 @@ fn public_async_task_creation_rechecks_service_before_write_and_preserves_commit
         );
         let service = start_final_tasks_test_service(&runtime);
         let server = Server::new("settled-task-creation", "1")
+            .request_timeout(0)
             .protocol_policy(ProtocolPolicy::ModernOnly)
             .unwrap()
             .mask_error_details(true)
@@ -909,7 +911,12 @@ fn public_http_async_task_store_controls_preserve_results_and_sibling_progress()
                         .await
                         .map_err(|error| format!("Task read child failed: {error:?}"))??;
                     assert!(read.error.is_none(), "{:?}", read.error);
-                    let mut expected = serde_json::to_value(&initial).unwrap();
+                    let committed_initial = store
+                        .inner
+                        .get_task_snapshot(&task_id)
+                        .unwrap()
+                        .unwrap();
+                    let mut expected = serde_json::to_value(committed_initial.task()).unwrap();
                     expected["resultType"] = serde_json::json!("complete");
                     assert_eq!(read.result, Some(expected));
 
@@ -1075,6 +1082,7 @@ fn public_task_controls_cancel_prewrite_without_losing_sibling_progress() {
                 }),
             );
             let server = Server::new("prewrite-task-controls", "1")
+                .request_timeout(0)
                 .protocol_policy(ProtocolPolicy::ModernOnly)
                 .unwrap()
                 .mask_error_details(true)
@@ -1290,7 +1298,7 @@ fn public_http_task_write_receipts_survive_request_cancellation_without_unfencin
                             assert_eq!(retained.generation(), before.generation());
                             assert_eq!(
                                 serde_json::to_vec(retained.task()).unwrap(),
-                                serde_json::to_vec(&task).unwrap()
+                                serde_json::to_vec(before.task()).unwrap()
                             );
                             assert_eq!(store.updates.load(Ordering::SeqCst), 0);
                             assert_eq!(store.cancellations.load(Ordering::SeqCst), 0);

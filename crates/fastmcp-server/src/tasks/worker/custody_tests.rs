@@ -1019,7 +1019,10 @@ fn async_worker_websocket_shutdown_retains_pending_receipt_and_defers_cleanup() 
         let expected = "The hosted Task service did not settle within its bound";
         assert_eq!(retained.remaining_connections(), 0);
         assert_eq!(retained.listener_error().unwrap().message, expected);
-        assert!(fixture.runtime.is_task_service_ready());
+        // Commit 34d26a4c revokes service readiness as soon as shutdown/cleanup
+        // begins so new tasks cannot be admitted while the nonquiescent worker
+        // receipt is still draining (`remaining_connections == 0` and `cleanups == 0`).
+        assert!(!fixture.runtime.is_task_service_ready());
         assert_eq!(cleanups.load(Ordering::SeqCst), 0);
         assert!(
             !retained

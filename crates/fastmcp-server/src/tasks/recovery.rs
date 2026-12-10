@@ -587,6 +587,39 @@ impl FinalTaskSupervisionProbe {
             .expect("supervision proof is retained")
             .as_mut()
             .poll(task);
+        if let Poll::Ready(Err(error)) = observed {
+            final_task_service_caller(cx)?;
+            if guard.pending_write.application_closed() {
+                return Poll::Ready(Err(McpError::request_cancelled()));
+            }
+            let expected = guard.execution_authorization.as_ref().ok_or_else(|| {
+                McpError::internal_error(
+                    "Final task handoff has no execution authorization binding",
+                )
+            })?;
+            if guard.execution_revoked.load(TaskServiceOrdering::Acquire)
+                || expected
+                    .original_operation()
+                    .is_some_and(|operation| !operation.is_registered())
+            {
+                guard
+                    .execution_revoked
+                    .store(true, TaskServiceOrdering::Release);
+                return Poll::Ready(Err(authorization::task_execution_denied()));
+            }
+            if guard
+                .transition_committed
+                .load(TaskServiceOrdering::Acquire)
+            {
+                // Return custody to the outer executor so `finish_handoff`
+                // settles this owner's committed transition without treating
+                // consumed handoff ownership as a storage failure.
+                return Poll::Ready(Ok(FinalTaskSupervisionState::Inactive));
+            }
+            // Do not let local lease/TTL expiry launder a real backend storage
+            // error, expired dispatch lease, or foreign transition.
+            return Poll::Ready(Err(error));
+        }
         // Storage and policy callbacks may cancel the caller, consume the
         // original budget, or revoke registration while producing a receipt.
         match Self::terminal(cx, guard) {
@@ -594,11 +627,9 @@ impl FinalTaskSupervisionProbe {
             Ok(None) => {}
             Err(error) => return Poll::Ready(Err(error)),
         }
-        if let Poll::Ready(result) = observed {
-            return Poll::Ready(result.map(|cancellation_requested| {
-                FinalTaskSupervisionState::Active {
-                    cancellation_requested,
-                }
+        if let Poll::Ready(Ok(cancellation_requested)) = observed {
+            return Poll::Ready(Ok(FinalTaskSupervisionState::Active {
+                cancellation_requested,
             }));
         }
         // Worker reads already subscribe to caller cancellation and its mapped

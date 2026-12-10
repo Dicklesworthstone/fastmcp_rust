@@ -6581,6 +6581,14 @@ fn stale_final_task_handoff_error() -> McpError {
     )
 }
 
+const FINAL_TASK_DISPATCH_LEASE_LOST_MESSAGE: &str =
+    "Final task dispatch lease was lost while application work was running";
+
+fn is_lost_final_task_dispatch_lease_error(error: &McpError) -> bool {
+    let lost = McpError::internal_error(FINAL_TASK_DISPATCH_LEASE_LOST_MESSAGE);
+    error.code == lost.code && error.message == lost.message && error.data == lost.data
+}
+
 fn in_memory_final_task_expiry(task: &FinalTask, now: Instant) -> McpResult<Option<Instant>> {
     let Some(ttl_ms) = task.base().ttl_ms.as_ref() else {
         return Ok(None);
@@ -8654,6 +8662,12 @@ fn final_task_execution_caller(cx: &Cx) -> McpResult<Cx> {
             "Task execution requires caller spawning and deadline capabilities",
         ));
     }
+    // Check deadline before `Cx::checkpoint()`: in asupersync, `checkpoint()`
+    // mutates the shared `Cx` cancellation flag when the budget deadline has
+    // elapsed, which would corrupt an expired caller's `is_cancel_requested()`.
+    if caller.budget().is_past_deadline(caller.now()) {
+        return Err(McpError::request_cancelled());
+    }
     caller
         .checkpoint()
         .map_err(|_| McpError::request_cancelled())?;
@@ -10661,7 +10675,14 @@ impl FinalTaskRuntime {
         &self,
         committed: &FinalTaskSnapshot,
     ) {
-        let current = self.load_task_snapshot(&committed.task().base().task_id);
+        let task_id = &committed.task().base().task_id;
+        let current = self
+            .store
+            .get_task_snapshot(task_id)
+            .and_then(|snapshot| match snapshot {
+                Some(snapshot) => self.validate_loaded_task_snapshot(snapshot, Some(task_id)),
+                None => Err(McpError::invalid_params("Unknown task")),
+            });
         if current.is_ok_and(|current| {
             current.generation() == committed.generation()
                 && current.creation_generation() == committed.creation_generation()
@@ -11717,7 +11738,9 @@ impl AuthorizedTaskServiceRunner {
             let retry_key = (kind, task_id.clone());
             last_recovered_task_id = Some(task_id);
             if let Err(error) = self.resume_handoff(cx, handoff).await {
-                if recovery::TaskRecoveryCycle::exceeded(&error) {
+                if recovery::TaskRecoveryCycle::exceeded(&error)
+                    || is_lost_final_task_dispatch_lease_error(&error)
+                {
                     return Err(error);
                 }
                 // A supervisor error restores this exact durable handoff.
@@ -12040,102 +12063,105 @@ impl FinalTaskHandoffExecutor {
         mut guard: FinalTaskExecutionGuard,
         result: McpResult<()>,
     ) -> McpResult<()> {
-        if guard.pending_write.outcome_uncertain() {
-            // A failed observer does not establish that an admitted transaction
-            // rolled back. Leave its exact store fence for reconciliation.
-            guard.disarm();
-            return Err(worker::worker_outcome_unknown());
-        }
-        if result.is_ok()
-            && guard.transition_committed.load(TaskServiceOrdering::Acquire)
-            && cx.checkpoint().is_err()
-        {
-            // The original validated commit survives the sanctioned
-            // self-cancel-on-success wind-down and late service cancellation.
-            guard.disarm();
-            return Ok(());
-        }
-        match result {
-            Ok(()) => {
-                if guard
-                    .retire_if_execution_authorization_lost_with_cx(cx)
-                    .await?
-                {
-                    return Ok(());
-                }
-                if guard.retire_if_execution_expired_with_cx(cx).await? {
-                    return Ok(());
-                }
-                if guard.is_authoritatively_expired() {
+        CallerContextFuture::new(cx, async move {
+            if guard.pending_write.outcome_uncertain() {
+                // A failed observer does not establish that an admitted transaction
+                // rolled back. Leave its exact store fence for reconciliation.
+                guard.disarm();
+                return Err(worker::worker_outcome_unknown());
+            }
+            if result.is_ok()
+                && guard.transition_committed.load(TaskServiceOrdering::Acquire)
+                && cx.checkpoint().is_err()
+            {
+                // The original validated commit survives the sanctioned
+                // self-cancel-on-success wind-down and late service cancellation.
+                guard.disarm();
+                return Ok(());
+            }
+            match result {
+                Ok(()) => {
+                    if guard
+                        .retire_if_execution_authorization_lost_with_cx(cx)
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                    if guard.retire_if_execution_expired_with_cx(cx).await? {
+                        return Ok(());
+                    }
+                    if guard.is_authoritatively_expired() {
+                        guard.disarm();
+                        return Ok(());
+                    }
+                    if guard.retire_if_cancellation_requested_with_cx(cx).await? {
+                        return Ok(());
+                    }
+                    if guard.is_recoverable_without_transition_with_cx(cx).await? {
+                        let restored = guard
+                            .settle_dispatch_with_cx(cx, FinalTaskDispatchSettlement::Restore)
+                            .await?;
+                        if !restored {
+                            if guard.retire_if_cancellation_requested_with_cx(cx).await? {
+                                return Ok(());
+                            }
+                            return Err(McpError::internal_error(
+                                "Final task supervisor returned success without a fenced transition and its handoff could not be restored",
+                            ));
+                        }
+                        return Err(McpError::internal_error(
+                            "Final task supervisor returned success without a fenced task transition",
+                        ));
+                    }
+                    let finish = guard
+                        .settle_dispatch_with_cx(cx, FinalTaskDispatchSettlement::Finish)
+                        .await;
+                    // Late cancellation during bookkeeping cannot erase an
+                    // already validated Task transition.
+                    if guard.transition_committed.load(TaskServiceOrdering::Acquire)
+                        && cx.checkpoint().is_err()
+                        && finish.as_ref().is_err_and(|error| {
+                            error.code == fastmcp_core::McpErrorCode::RequestCancelled
+                        })
+                    {
+                        guard.disarm();
+                        return Ok(());
+                    }
+                    let finished = finish?;
+                    if !finished && guard.retire_if_cancellation_requested_with_cx(cx).await? {
+                        return Ok(());
+                    }
                     guard.disarm();
-                    return Ok(());
+                    Ok(())
                 }
-                if guard.retire_if_cancellation_requested_with_cx(cx).await? {
-                    return Ok(());
-                }
-                if guard.is_recoverable_without_transition_with_cx(cx).await? {
+                Err(error) => {
+                    if guard
+                        .retire_if_execution_authorization_lost_with_cx(cx)
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                    if guard.retire_if_execution_expired_with_cx(cx).await? {
+                        return Ok(());
+                    }
+                    if guard.is_authoritatively_expired() {
+                        guard.disarm();
+                        return Err(error);
+                    }
+                    if guard.retire_if_cancellation_requested_with_cx(cx).await? {
+                        return Ok(());
+                    }
                     let restored = guard
                         .settle_dispatch_with_cx(cx, FinalTaskDispatchSettlement::Restore)
                         .await?;
-                    if !restored {
-                        if guard.retire_if_cancellation_requested_with_cx(cx).await? {
-                            return Ok(());
-                        }
-                        return Err(McpError::internal_error(
-                            "Final task supervisor returned success without a fenced transition and its handoff could not be restored",
-                        ));
+                    if !restored && guard.retire_if_cancellation_requested_with_cx(cx).await? {
+                        return Ok(());
                     }
-                    return Err(McpError::internal_error(
-                        "Final task supervisor returned success without a fenced task transition",
-                    ));
+                    Err(error)
                 }
-                let finish = guard
-                    .settle_dispatch_with_cx(cx, FinalTaskDispatchSettlement::Finish)
-                    .await;
-                // Late cancellation during bookkeeping cannot erase an
-                // already validated Task transition.
-                if guard.transition_committed.load(TaskServiceOrdering::Acquire)
-                    && cx.checkpoint().is_err()
-                    && finish.as_ref().is_err_and(|error| {
-                        error.code == fastmcp_core::McpErrorCode::RequestCancelled
-                    })
-                {
-                    guard.disarm();
-                    return Ok(());
-                }
-                let finished = finish?;
-                if !finished && guard.retire_if_cancellation_requested_with_cx(cx).await? {
-                    return Ok(());
-                }
-                guard.disarm();
-                Ok(())
             }
-            Err(error) => {
-                if guard
-                    .retire_if_execution_authorization_lost_with_cx(cx)
-                    .await?
-                {
-                    return Ok(());
-                }
-                if guard.retire_if_execution_expired_with_cx(cx).await? {
-                    return Ok(());
-                }
-                if guard.is_authoritatively_expired() {
-                    guard.disarm();
-                    return Err(error);
-                }
-                if guard.retire_if_cancellation_requested_with_cx(cx).await? {
-                    return Ok(());
-                }
-                let restored = guard
-                    .settle_dispatch_with_cx(cx, FinalTaskDispatchSettlement::Restore)
-                    .await?;
-                if !restored && guard.retire_if_cancellation_requested_with_cx(cx).await? {
-                    return Ok(());
-                }
-                Err(error)
-            }
-        }
+        })
+        .await
     }
 
     async fn run_supervisor_with_lease_heartbeat(
@@ -12238,17 +12264,17 @@ impl FinalTaskHandoffExecutor {
                         return std::task::Poll::Ready(Some(Ok(())));
                     }
                     if matches!(stage, Stage::Parked) {
-                        if heartbeat.as_mut().poll(task_context).is_ready() {
-                            return std::task::Poll::Ready(None);
-                        }
-                        if !application_wake.ready.load(TaskServiceOrdering::Acquire)
-                            && !supervision.cancellation_notified()
+                        if application_wake.ready.load(TaskServiceOrdering::Acquire)
+                            || supervision.cancellation_notified()
                         {
+                            stage = Stage::BeforeRenewal;
+                        } else if heartbeat.as_mut().poll(task_context).is_ready() {
+                            return std::task::Poll::Ready(None);
+                        } else {
                             // Storage wakes cannot repeatedly poll a parked
                             // application or start an endless proof/read loop.
                             return std::task::Poll::Pending;
                         }
-                        stage = Stage::BeforeRenewal;
                     }
                     let cancellation_requested = if committed {
                         // The ordinary worker proof rejects consumed ownership.
@@ -12313,7 +12339,7 @@ impl FinalTaskHandoffExecutor {
                             std::task::Poll::Ready(Ok(true)) => stage = Stage::AfterRenewal,
                             std::task::Poll::Ready(Ok(false)) => {
                                 return std::task::Poll::Ready(Some(Err(McpError::internal_error(
-                                    "Final task dispatch lease was lost while application work was running",
+                                    FINAL_TASK_DISPATCH_LEASE_LOST_MESSAGE,
                                 ))));
                             }
                             std::task::Poll::Ready(Err(error)) => {
@@ -12347,8 +12373,7 @@ impl FinalTaskHandoffExecutor {
                                         || supervision.cancellation_notified()
                                     {
                                         task_context.waker().wake_by_ref();
-                                    }
-                                    if heartbeat.as_mut().poll(task_context).is_ready() {
+                                    } else if heartbeat.as_mut().poll(task_context).is_ready() {
                                         return std::task::Poll::Ready(None);
                                     }
                                     return std::task::Poll::Pending;
@@ -13395,7 +13420,7 @@ impl FinalTaskExecutionGuard {
         match renewed {
             Some(true) => Ok(()),
             Some(false) => Err(McpError::internal_error(
-                "Final task dispatch lease was lost while application work was running",
+                FINAL_TASK_DISPATCH_LEASE_LOST_MESSAGE,
             )),
             None => Err(McpError::request_cancelled()),
         }
@@ -14791,7 +14816,7 @@ mod tests {
                                     Sha256Digest::from_bytes([owner; 32]),
                                 )
                                 .unwrap();
-                            let completed = terminal(&task, FinalTaskStatus::Completed);
+                            let completed = terminal(initial.task(), FinalTaskStatus::Completed);
                             assert!(
                                 store
                                     .replace_task_if_current(
@@ -24473,7 +24498,8 @@ mod tests {
                 )
                 .unwrap();
             let base =
-                transition_terminal_final_task_base(working.base().clone(), status, None).unwrap();
+                transition_terminal_final_task_base(initial.task().base().clone(), status, None)
+                    .unwrap();
             let task = match status {
                 FinalTaskStatus::Completed => FinalTask::Completed {
                     base,
@@ -26407,9 +26433,14 @@ mod tests {
             .store
             .create_task(working.clone(), final_task_notification(&working))
             .unwrap();
+        let initial = probe
+            .store
+            .get_task_snapshot(&task_id)
+            .unwrap()
+            .unwrap();
         let cancelled = FinalTask::Cancelled(
             transition_terminal_final_task_base(
-                working.base().clone(),
+                initial.task().base().clone(),
                 FinalTaskStatus::Cancelled,
                 None,
             )
@@ -31773,11 +31804,17 @@ mod tests {
                     .checked_add(1)
                     .expect("live replacement generation remains representable")
             };
+            let mut expected_replacement = replacement.clone();
+            if let FinalTask::InputRequired { base, .. } = &mut expected_replacement {
+                base.last_updated_at =
+                    FinalTaskTimestamp::parse("2026-07-28T12:00:00.000Z").unwrap();
+            }
             let replacement_value =
-                serde_json::to_value(&replacement).expect("encode live replacement task");
+                serde_json::to_value(&expected_replacement).expect("encode live replacement task");
             let replacement_notification = final_task_notification(&replacement);
-            let replacement_notification_value = serde_json::to_value(&replacement_notification)
-                .expect("encode live replacement notification");
+            let replacement_notification_value =
+                serde_json::to_value(final_task_notification(&expected_replacement))
+                    .expect("encode live replacement notification");
             let append_input_responses: FinalTaskInputResponses =
                 serde_json::from_value(serde_json::json!({
                     "roots": {"roots": []}

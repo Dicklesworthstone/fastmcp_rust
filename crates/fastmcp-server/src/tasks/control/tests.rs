@@ -1895,6 +1895,7 @@ fn application_async_controls_keep_restricted_caller_at_storage_and_notification
         }));
     let responses = roots_response();
     let mut operation = {
+        let _host = Cx::set_current(Some(fixture.ctx.cx().clone()));
         let _restriction = Cx::push_restriction(CapSet::<false, true, true, true, true>::MASK);
         Box::pin(fixture.runtime.update_task_with_cx(
             fixture.ctx.cx(),
