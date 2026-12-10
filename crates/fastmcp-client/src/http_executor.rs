@@ -9614,6 +9614,143 @@ fn typed_http_response_error(
 }
 
 #[cfg(feature = "tasks")]
+async fn read_typed_http_sse_jsonrpc_response(
+    cx: &Cx,
+    response: ModernHttpResponseStream,
+    expected_id: &RequestId,
+    maximum_response_bytes: usize,
+    task_method: Option<&'static str>,
+) -> Result<(JsonRpcResponse, Option<String>), ModernHttpClientError> {
+    if maximum_response_bytes == 0 {
+        return Err(ModernHttpClientError::Executor(
+            ModernHttpExecutorError::ResponseBodyTooLarge { maximum_bytes: 0 },
+        ));
+    }
+    let limits = SseLimits::new(
+        maximum_response_bytes
+            .saturating_add(8)
+            .clamp(1, 8 * 1024 * 1024 + 8),
+        maximum_response_bytes.clamp(1, 8 * 1024 * 1024),
+        32,
+    )
+    .ok_or(ModernHttpClientError::UnexpectedHttpResponse {
+        status: response.metadata().status(),
+        kind: response.metadata().kind(),
+    })?;
+    let mut stream = response
+        .into_sse_stream(limits)
+        .map_err(ModernHttpClientError::Executor)?;
+    let mut interleaved_control_frames = 0_usize;
+    loop {
+        cx.checkpoint()
+            .map_err(|_| ModernHttpClientError::Executor(ModernHttpExecutorError::Cancelled))?;
+        let event = match stream.next_event(cx).await {
+            Ok(Some(event)) => event,
+            Ok(None) => {
+                stream.close();
+                return Err(ModernHttpClientError::Executor(
+                    ModernHttpExecutorError::ResponseBodyInterrupted,
+                ));
+            }
+            Err(error) => {
+                stream.close();
+                return Err(ModernHttpClientError::Executor(error));
+            }
+        };
+        let message = decode_strict_jsonrpc_message(event.as_bytes(), maximum_response_bytes)
+            .map_err(|error| {
+                stream.close();
+                typed_http_response_error(TypedHttpResponseAdmissionError::JsonRpc(error), task_method)
+            })?;
+        match message {
+            JsonRpcMessage::Response(_) => {
+                stream.mark_terminal_admitted();
+                let admission =
+                    decode_strict_jsonrpc_response(event.as_bytes(), maximum_response_bytes)
+                        .map_err(|error| {
+                            stream.close();
+                            typed_http_response_error(
+                                TypedHttpResponseAdmissionError::JsonRpc(error),
+                                task_method,
+                            )
+                        })?;
+                let (response, result_source) = admission.into_parts();
+                stream.close();
+                if !response
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| id.correlates_with(expected_id))
+                {
+                    return Err(typed_http_response_error(
+                        TypedHttpResponseAdmissionError::ResponseIdMismatch {
+                            expected: expected_id.clone(),
+                            actual: response.id,
+                        },
+                        task_method,
+                    ));
+                }
+                return Ok((response, result_source));
+            }
+            JsonRpcMessage::Request(request) if request.is_notification() => {
+                interleaved_control_frames = interleaved_control_frames.checked_add(1).ok_or_else(
+                    || {
+                        stream.close();
+                        typed_http_response_error(
+                            TypedHttpResponseAdmissionError::JsonRpc(
+                                JsonRpcAdmissionError::InvalidEnvelope,
+                            ),
+                            task_method,
+                        )
+                    },
+                )?;
+                if interleaved_control_frames > MAX_MODERN_HTTP_INTERLEAVED_CONTROL_FRAMES {
+                    stream.close();
+                    return Err(typed_http_response_error(
+                        TypedHttpResponseAdmissionError::JsonRpc(
+                            JsonRpcAdmissionError::InvalidEnvelope,
+                        ),
+                        task_method,
+                    ));
+                }
+                let notification =
+                    decode_final_http_server_notification(&request, event.as_bytes()).map_err(
+                        |_| {
+                            stream.close();
+                            typed_http_response_error(
+                                TypedHttpResponseAdmissionError::JsonRpc(
+                                    JsonRpcAdmissionError::InvalidEnvelope,
+                                ),
+                                task_method,
+                            )
+                        },
+                    )?;
+                stream
+                    .notification_policy
+                    .admit(&request, &notification)
+                    .map_err(|_| {
+                        stream.close();
+                        typed_http_response_error(
+                            TypedHttpResponseAdmissionError::JsonRpc(
+                                JsonRpcAdmissionError::InvalidEnvelope,
+                            ),
+                            task_method,
+                        )
+                    })?;
+            }
+            JsonRpcMessage::Request(_) => {
+                stream.close();
+                return Err(typed_http_response_error(
+                    TypedHttpResponseAdmissionError::JsonRpc(
+                        JsonRpcAdmissionError::InvalidEnvelope,
+                    ),
+                    task_method,
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "tasks")]
 async fn read_typed_http_jsonrpc_response(
     cx: &Cx,
     response: ModernHttpResponseStream,
@@ -9622,6 +9759,18 @@ async fn read_typed_http_jsonrpc_response(
     task_method: Option<&'static str>,
 ) -> Result<(JsonRpcResponse, Option<String>), ModernHttpClientError> {
     let metadata = response.metadata().clone();
+    if metadata.kind() == ModernHttpResponseKind::Sse
+        && response.notification_policy.log_level.is_some()
+    {
+        return read_typed_http_sse_jsonrpc_response(
+            cx,
+            response,
+            expected_id,
+            maximum_response_bytes,
+            task_method,
+        )
+        .await;
+    }
     admit_typed_http_response_head(&metadata)
         .map_err(|error| typed_http_response_error(error, task_method))?;
     // Keep the existing request-owned body reader: it enforces the caller's
@@ -22131,6 +22280,25 @@ mod tests {
         body: &[u8],
         maximum_bytes: usize,
     ) -> Result<serde_json::Value, ClientHttpConnectionError> {
+        run_public_http_tasks_response_with_log_level(
+            method,
+            status,
+            content_type,
+            body,
+            maximum_bytes,
+            None,
+        )
+    }
+
+    #[cfg(feature = "tasks")]
+    fn run_public_http_tasks_response_with_log_level(
+        method: &'static str,
+        status: u16,
+        content_type: &str,
+        body: &[u8],
+        maximum_bytes: usize,
+        log_level: Option<super::LoggingLevel>,
+    ) -> Result<serde_json::Value, ClientHttpConnectionError> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let target = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -22197,7 +22365,7 @@ mod tests {
         });
         let result = runtime_block_on(async {
             let cx = Cx::current().expect("Tasks response test uses its caller runtime");
-            let connection = ClientBuilder::new()
+            let mut connection = ClientBuilder::new()
                 .client_info("public-http-client", "1.0.0")
                 .protocol_plan(plan(
                     &target,
@@ -22208,6 +22376,11 @@ mod tests {
                 .connect_http_with_cx(&cx)
                 .await
                 .unwrap();
+            if let Some(level) = log_level
+                && let ClientHttpConnection::Modern(modern) = &mut connection
+            {
+                modern.set_log_level(level);
+            }
             let task_id = fastmcp_protocol::FinalTaskId::parse("task-73").unwrap();
             let response = match method {
                 "tools/call" => connection
@@ -22368,6 +22541,104 @@ mod tests {
                     "a zero body budget would fail if collection preceded head admission"
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
+    fn public_http_tasks_log_level_sse_admits_in_band_logs_and_rejects_violations() {
+        for method in ["tools/call", "tasks/get", "tasks/update", "tasks/cancel"] {
+            let expected = public_http_tasks_success_result(method);
+            let terminal = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": expected,
+            });
+            let admitted_log = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/message",
+                "params": {
+                    "level": "notice",
+                    "data": "tasks-log-line",
+                },
+            });
+            let positive_sse = format!("data: {admitted_log}\n\ndata: {terminal}\n\n");
+            let actual = run_public_http_tasks_response_with_log_level(
+                method,
+                200,
+                "text/event-stream",
+                positive_sse.as_bytes(),
+                4_096,
+                Some(super::LoggingLevel::Notice),
+            )
+            .expect("log_level-stamped Tasks requests must admit request-scoped SSE");
+            assert_eq!(actual, expected, "{method}");
+
+            // Planted negative 1: identical SSE body without a stamped log_level
+            // stays rejected at head admission.
+            let unrequested = run_public_http_tasks_response_with_log_level(
+                method,
+                200,
+                "text/event-stream",
+                positive_sse.as_bytes(),
+                4_096,
+                None,
+            )
+            .expect_err("without log_level, SSE must stay refused");
+            assert!(
+                matches!(
+                    unrequested,
+                    ClientHttpConnectionError::Modern(
+                        ModernHttpClientError::UnexpectedHttpResponse {
+                            status: 200,
+                            kind: ModernHttpResponseKind::Sse,
+                        }
+                    )
+                ),
+                "{method}: {unrequested:?}"
+            );
+
+            // Planted negative 2: a log notification below the stamped minimum
+            // level fails closed rather than silently draining.
+            let below_floor = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/message",
+                "params": {
+                    "level": "debug",
+                    "data": "too-verbose",
+                },
+            });
+            let violated_sse = format!("data: {below_floor}\n\ndata: {terminal}\n\n");
+            let rejected = run_public_http_tasks_response_with_log_level(
+                method,
+                200,
+                "text/event-stream",
+                violated_sse.as_bytes(),
+                4_096,
+                Some(super::LoggingLevel::Notice),
+            )
+            .expect_err("below-threshold log notifications must be rejected");
+            let expected_variant = if method == "tools/call" {
+                matches!(
+                    rejected,
+                    ClientHttpConnectionError::Modern(
+                        ModernHttpClientError::InvalidJsonRpcResponse(
+                            super::JsonRpcAdmissionError::InvalidEnvelope
+                        )
+                    )
+                )
+            } else {
+                matches!(
+                    rejected,
+                    ClientHttpConnectionError::Modern(
+                        ModernHttpClientError::InvalidTasksJsonRpcResponse {
+                            method: actual_method,
+                            error: super::JsonRpcAdmissionError::InvalidEnvelope,
+                        }
+                    ) if actual_method == method
+                )
+            };
+            assert!(expected_variant, "{method}: {rejected:?}");
         }
     }
 
