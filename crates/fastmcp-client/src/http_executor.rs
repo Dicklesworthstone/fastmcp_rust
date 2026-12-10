@@ -7368,6 +7368,79 @@ impl ClientHttpConnection {
         Ok(())
     }
 
+    /// Starts the persistent exact-2024 SSE pump (if not already running) with
+    /// one request waiter pre-registered before the reader task is spawned.
+    ///
+    /// This prevents a pre-buffered SSE response (such as an immediate
+    /// `initialize` reply bundled after `event: endpoint`) from racing ahead of
+    /// the caller's first waiter registration on a multi-threaded runtime.
+    #[doc(hidden)]
+    #[cfg(feature = "legacy-2024-11-05")]
+    pub fn start_legacy_receive_pump_with_reserved_request(
+        &mut self,
+        pump_cx: &Cx,
+        request_cx: &Cx,
+        parameters: &serde_json::Value,
+        request_id: RequestId,
+    ) -> Result<(Arc<LegacySsePersistentReceiver>, LegacyHttpReservedRequest), ClientHttpConnectionError>
+    {
+        let Self::LegacySse(LegacySseConnection {
+            client,
+            client_capabilities,
+            reverse_request_handlers,
+            persistent_receiver,
+            request_timeout_policy,
+            ..
+        }) = self
+        else {
+            return Err(ClientHttpConnectionError::LegacyRequestOperationRequiresLegacy);
+        };
+        if let Some(receiver) = persistent_receiver.as_ref() {
+            let reserved = receiver.reserve_request(request_cx, parameters, request_id, false)?;
+            return Ok((Arc::clone(receiver), reserved));
+        }
+        reverse_request_handlers
+            .validate_legacy_capabilities(client_capabilities)
+            .map_err(ClientHttpConnectionError::LegacyCallbackConfiguration)?;
+        let caller = legacy_receive_pump_caller(pump_cx)?;
+        client
+            .admit_send(&caller)
+            .map_err(ClientHttpConnectionError::Legacy)?;
+        let state = Arc::new(std::sync::Mutex::new(LegacySsePersistentState::default()));
+        let mut outbound = client.outbound();
+        outbound.generation = Some(Arc::clone(
+            &state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .post_gate,
+        ));
+        let reserved = LegacySsePersistentReceiver::reserve_in_state(
+            &state,
+            &caller,
+            &outbound,
+            *request_timeout_policy,
+            request_cx,
+            parameters,
+            request_id,
+            false,
+        )?;
+        let reader = client
+            .take_reader()
+            .ok_or(ClientHttpConnectionError::LegacyPersistentReceiverUnavailable)?;
+        let receiver = Arc::new(LegacySsePersistentReceiver::start_with_state(
+            state,
+            &caller,
+            reader,
+            &mut client.stream,
+            outbound,
+            client_capabilities.clone(),
+            reverse_request_handlers.clone(),
+            *request_timeout_policy,
+        )?);
+        *persistent_receiver = Some(Arc::clone(&receiver));
+        Ok((receiver, reserved))
+    }
+
     /// Admits one explicit ready-client reconnect before its first await.
     ///
     /// Keep the stopped receiver installed: old retained receiver Arcs and
@@ -8863,24 +8936,7 @@ impl ClientHttpConnection {
                     reject_final_only_legacy_request_metadata(parameters)?;
                 }
                 if let Some(receiver) = persistent_receiver {
-                    let message =
-                        JsonRpcMessage::Request(JsonRpcRequest::notification(method, parameters));
-                    return receiver.outbound.send(cx, &message).await.map_err(|error| {
-                        let state = receiver
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if state.stopped
-                            && matches!(
-                                error.error,
-                                LegacySseHttpClientError::StreamGenerationEnded
-                            )
-                        {
-                            state.stopped_error()
-                        } else {
-                            ClientHttpConnectionError::Legacy(error.error)
-                        }
-                    });
+                    return receiver.notify(cx, method, parameters).await;
                 }
                 client
                     .send(
@@ -12936,10 +12992,136 @@ fn legacy_receive_pump_caller(cx: &Cx) -> Result<Cx, ClientHttpConnectionError> 
 }
 
 #[cfg(feature = "legacy-2024-11-05")]
+struct LegacyHttpReservedRequestInner {
+    state: Arc<std::sync::Mutex<LegacySsePersistentState>>,
+    outbound: LegacySseHttpOutbound,
+    request_id: RequestId,
+    key: CorrelationKey,
+    receiver: oneshot::Receiver<LegacyPersistentResponse>,
+    deadline: Arc<std::sync::Mutex<LegacyHttpRequestDeadline>>,
+    progress: Option<Arc<LegacyHttpProgress>>,
+}
+
+/// Pre-registered exact-2024 waiter slot whose correlation key is already
+/// installed in the persistent SSE receiver before POSTing.
+#[doc(hidden)]
+#[cfg(feature = "legacy-2024-11-05")]
+pub struct LegacyHttpReservedRequest {
+    inner: Option<LegacyHttpReservedRequestInner>,
+}
+
+#[cfg(feature = "legacy-2024-11-05")]
+impl Drop for LegacyHttpReservedRequest {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let mut effects = LegacySseDeferredEffects::default();
+            let mut state = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(waiter) = state.pending.remove(&inner.key) {
+                effects.retired_waiters.push(waiter);
+            }
+            state.pending_changed(&mut effects);
+        }
+    }
+}
+
+#[cfg(feature = "legacy-2024-11-05")]
+impl LegacyHttpReservedRequest {
+    /// Sends the reserved exact-2024 request POST and returns its active waiter.
+    pub async fn send(
+        mut self,
+        cx: &Cx,
+        method: &str,
+        parameters: serde_json::Value,
+    ) -> Result<LegacyHttpRequest, ClientHttpConnectionError> {
+        let LegacyHttpReservedRequestInner {
+            state: shared_state,
+            outbound,
+            request_id,
+            key,
+            receiver,
+            deadline,
+            progress,
+        } = self
+            .inner
+            .take()
+            .expect("reserved legacy HTTP request is consumed once");
+        let mut pending_post = LegacyPendingPost {
+            state: &shared_state,
+            key: &key,
+            request_id: &request_id,
+            armed: true,
+        };
+        let request = JsonRpcRequest::new(method, Some(parameters), request_id.clone());
+        let sent = outbound.send(cx, &JsonRpcMessage::Request(request)).await;
+        pending_post.armed = false;
+        drop(pending_post);
+        if let Err(LegacySseOutboundSendError {
+            error,
+            request_may_have_reached_peer,
+        }) = sent
+        {
+            let mut effects = LegacySseDeferredEffects::default();
+            let mut state = shared_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // The SSE response can outrun the POST acknowledgement: a peer may
+            // answer and end the generation before its 202 is read, and the
+            // ended generation then aborts the POST. The reader removes a
+            // waiter only to route its terminal outcome, which it sends after
+            // releasing this lock; a stopped reader has finished every routing
+            // it began and dropped the remaining waiters. Once the reader owns
+            // the outcome of a request that may have reached the peer, the
+            // POST's own failure must not discard it: the returned waiter
+            // delivers that outcome, or the stop if the reader dropped it.
+            let reader_owns_outcome = request_may_have_reached_peer
+                && (receiver.is_ready() || (!state.stopped && !state.pending.contains_key(&key)));
+            if !reader_owns_outcome {
+                if state.stopped {
+                    return Err(
+                        if matches!(error, LegacySseHttpClientError::StreamGenerationEnded) {
+                            state.stopped_error()
+                        } else {
+                            ClientHttpConnectionError::Legacy(error)
+                        },
+                    );
+                }
+                if request_may_have_reached_peer {
+                    retire_abandoned_persistent_waiter(&mut state, &key, request_id, &mut effects)?;
+                } else {
+                    if let Some(waiter) = state.pending.remove(&key) {
+                        effects.retired_waiters.push(waiter);
+                    }
+                    state.pending_changed(&mut effects);
+                }
+                return Err(ClientHttpConnectionError::Legacy(error));
+            }
+        }
+        deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .commit();
+        Ok(LegacyHttpRequest {
+            commit: LegacyHttpRequestCommit { request_id },
+            key,
+            receiver,
+            state: shared_state,
+            outbound,
+            deadline,
+            progress,
+            request_cx: cx.clone(),
+            terminal: false,
+        })
+    }
+}
+
+#[cfg(feature = "legacy-2024-11-05")]
 impl LegacySsePersistentReceiver {
     fn start(
         cx: &Cx,
-        mut reader: LegacySseResponseStream,
+        reader: LegacySseResponseStream,
         reader_slot: &mut Option<LegacySseResponseStream>,
         mut outbound: LegacySseHttpOutbound,
         client_capabilities: ClientCapabilities,
@@ -12953,6 +13135,29 @@ impl LegacySsePersistentReceiver {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .post_gate,
         ));
+        Self::start_with_state(
+            state,
+            cx,
+            reader,
+            reader_slot,
+            outbound,
+            client_capabilities,
+            reverse_request_handlers,
+            request_timeout_policy,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_state(
+        state: Arc<std::sync::Mutex<LegacySsePersistentState>>,
+        cx: &Cx,
+        mut reader: LegacySseResponseStream,
+        reader_slot: &mut Option<LegacySseResponseStream>,
+        outbound: LegacySseHttpOutbound,
+        client_capabilities: ClientCapabilities,
+        reverse_request_handlers: ReverseRequestHandlers,
+        request_timeout_policy: RequestTimeoutPolicy,
+    ) -> Result<Self, ClientHttpConnectionError> {
         reader.persistent_state = Some(Arc::clone(&state));
         let shared_reader = Arc::new(std::sync::Mutex::new(Some(reader)));
         let task_reader = Arc::clone(&shared_reader);
@@ -13311,27 +13516,73 @@ impl LegacySsePersistentReceiver {
             .await
     }
 
-    async fn start_request_inner(
+    /// Sends one exact-2024 notification through this connection-owned pump.
+    pub async fn notify(
         &self,
         cx: &Cx,
         method: &str,
-        parameters: serde_json::Value,
+        parameters: Option<serde_json::Value>,
+    ) -> Result<(), ClientHttpConnectionError> {
+        if let Some(parameters) = parameters.as_ref() {
+            reject_final_only_legacy_request_metadata(parameters)?;
+        }
+        let message = JsonRpcMessage::Request(JsonRpcRequest::notification(method, parameters));
+        self.outbound.send(cx, &message).await.map_err(|error| {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.stopped
+                && matches!(
+                    error.error,
+                    LegacySseHttpClientError::StreamGenerationEnded
+                )
+            {
+                state.stopped_error()
+            } else {
+                ClientHttpConnectionError::Legacy(error.error)
+            }
+        })
+    }
+
+    fn reserve_request(
+        &self,
+        cx: &Cx,
+        parameters: &serde_json::Value,
         request_id: RequestId,
         capture_progress: bool,
-    ) -> Result<LegacyHttpRequest, ClientHttpConnectionError> {
+    ) -> Result<LegacyHttpReservedRequest, ClientHttpConnectionError> {
+        Self::reserve_in_state(
+            &self.state,
+            &self.clock_cx,
+            &self.outbound,
+            self.request_timeout_policy,
+            cx,
+            parameters,
+            request_id,
+            capture_progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_in_state(
+        shared_state: &Arc<std::sync::Mutex<LegacySsePersistentState>>,
+        clock_cx: &Cx,
+        outbound: &LegacySseHttpOutbound,
+        request_timeout_policy: RequestTimeoutPolicy,
+        cx: &Cx,
+        parameters: &serde_json::Value,
+        request_id: RequestId,
+        capture_progress: bool,
+    ) -> Result<LegacyHttpReservedRequest, ClientHttpConnectionError> {
         let key = request_id.correlation_key().map_err(|_| {
             ClientHttpConnectionError::Legacy(LegacySseHttpClientError::MessageEncodingFailed)
         })?;
         let deadline = Arc::new(std::sync::Mutex::new(
-            LegacyHttpRequestDeadline::new(
-                &self.clock_cx,
-                cx,
-                self.request_timeout_policy,
-                &parameters,
-            )
-            .map_err(|error| {
-                ClientHttpConnectionError::Legacy(LegacySseHttpClientError::Executor(error))
-            })?,
+            LegacyHttpRequestDeadline::new(clock_cx, cx, request_timeout_policy, parameters)
+                .map_err(|error| {
+                    ClientHttpConnectionError::Legacy(LegacySseHttpClientError::Executor(error))
+                })?,
         ));
         let (sender, receiver) = oneshot::channel();
         let marker = deadline
@@ -13349,8 +13600,7 @@ impl LegacySsePersistentReceiver {
         });
         let mut effects = LegacySseDeferredEffects::default();
         {
-            let mut state = self
-                .state
+            let mut state = shared_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.stopped {
@@ -13396,7 +13646,7 @@ impl LegacySsePersistentReceiver {
                 return Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse);
             }
             if state.pending.is_empty() {
-                state.pending_since = Some(self.clock_cx.now());
+                state.pending_since = Some(clock_cx.now());
             }
             state.pending.insert(
                 key.clone(),
@@ -13408,77 +13658,30 @@ impl LegacySsePersistentReceiver {
             );
             state.pending_changed(&mut effects);
         }
-        let mut pending_post = LegacyPendingPost {
-            state: &self.state,
-            key: &key,
-            request_id: &request_id,
-            armed: true,
-        };
         drop(effects);
-        let request = JsonRpcRequest::new(method, Some(parameters), request_id.clone());
-        let sent = self
-            .outbound
-            .send(cx, &JsonRpcMessage::Request(request))
-            .await;
-        pending_post.armed = false;
-        drop(pending_post);
-        if let Err(LegacySseOutboundSendError {
-            error,
-            request_may_have_reached_peer,
-        }) = sent
-        {
-            let mut effects = LegacySseDeferredEffects::default();
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // The SSE response can outrun the POST acknowledgement: a peer may
-            // answer and end the generation before its 202 is read, and the
-            // ended generation then aborts the POST. The reader removes a
-            // waiter only to route its terminal outcome, which it sends after
-            // releasing this lock; a stopped reader has finished every routing
-            // it began and dropped the remaining waiters. Once the reader owns
-            // the outcome of a request that may have reached the peer, the
-            // POST's own failure must not discard it: the returned waiter
-            // delivers that outcome, or the stop if the reader dropped it.
-            let reader_owns_outcome = request_may_have_reached_peer
-                && (receiver.is_ready() || (!state.stopped && !state.pending.contains_key(&key)));
-            if !reader_owns_outcome {
-                if state.stopped {
-                    return Err(
-                        if matches!(error, LegacySseHttpClientError::StreamGenerationEnded) {
-                            state.stopped_error()
-                        } else {
-                            ClientHttpConnectionError::Legacy(error)
-                        },
-                    );
-                }
-                if request_may_have_reached_peer {
-                    retire_abandoned_persistent_waiter(&mut state, &key, request_id, &mut effects)?;
-                } else {
-                    if let Some(waiter) = state.pending.remove(&key) {
-                        effects.retired_waiters.push(waiter);
-                    }
-                    state.pending_changed(&mut effects);
-                }
-                return Err(ClientHttpConnectionError::Legacy(error));
-            }
-        }
-        deadline
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .commit();
-        Ok(LegacyHttpRequest {
-            commit: LegacyHttpRequestCommit { request_id },
-            key,
-            receiver,
-            state: Arc::clone(&self.state),
-            outbound: self.outbound.clone(),
-            deadline,
-            progress,
-            request_cx: cx.clone(),
-            terminal: false,
+        Ok(LegacyHttpReservedRequest {
+            inner: Some(LegacyHttpReservedRequestInner {
+                state: Arc::clone(shared_state),
+                outbound: outbound.clone(),
+                request_id,
+                key,
+                receiver,
+                deadline,
+                progress,
+            }),
         })
+    }
+
+    async fn start_request_inner(
+        &self,
+        cx: &Cx,
+        method: &str,
+        parameters: serde_json::Value,
+        request_id: RequestId,
+        capture_progress: bool,
+    ) -> Result<LegacyHttpRequest, ClientHttpConnectionError> {
+        let reserved = self.reserve_request(cx, &parameters, request_id, capture_progress)?;
+        reserved.send(cx, method, parameters).await
     }
 
     async fn request(

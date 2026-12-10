@@ -66,7 +66,7 @@ use fastmcp_client::{
 #[cfg(feature = "legacy-2024-11-05")]
 use fastmcp_client::{
     ClientHttpResponse, LegacyHttpRequest, ReverseRequestHandlers,
-    http_executor::LegacySsePersistentReceiver,
+    http_executor::{LegacyHttpReservedRequest, LegacySsePersistentReceiver},
 };
 #[cfg(feature = "tasks")]
 use fastmcp_client::{StdioFinalTaskExecution, StdioTaskSubscriptionEvent};
@@ -690,6 +690,109 @@ pub struct PreparedLegacyHttpStart {
     parameters: serde_json::Value,
     request_id: RequestId,
     receiver: Arc<LegacySsePersistentReceiver>,
+}
+
+#[cfg(feature = "legacy-2024-11-05")]
+struct LegacyHttpInitWaitState {
+    done: bool,
+    wakers: Vec<std::task::Waker>,
+}
+
+/// Coordinates concurrent async callers awaiting a single exact-2024 HTTP
+/// `initialize` handshake after the route mutex drops.
+#[doc(hidden)]
+#[cfg(feature = "legacy-2024-11-05")]
+pub struct LegacyHttpInitWaiter {
+    state: Mutex<LegacyHttpInitWaitState>,
+}
+
+#[cfg(feature = "legacy-2024-11-05")]
+impl LegacyHttpInitWaiter {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(LegacyHttpInitWaitState {
+                done: false,
+                wakers: Vec::new(),
+            }),
+        }
+    }
+
+    fn notify_all(&self) {
+        let wakers = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.done = true;
+            std::mem::take(&mut state.wakers)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    async fn wait(&self) {
+        std::future::poll_fn(|task_cx| {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.done {
+                return std::task::Poll::Ready(());
+            }
+            if !state
+                .wakers
+                .iter()
+                .any(|existing| existing.will_wake(task_cx.waker()))
+            {
+                state.wakers.push(task_cx.waker().clone());
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+    }
+}
+
+/// Prepared exact-2024 HTTP `initialize` handshake that runs without holding
+/// the route mutex across `.await`.
+#[doc(hidden)]
+#[cfg(feature = "legacy-2024-11-05")]
+pub struct PreparedLegacyHttpInitialize {
+    receiver: Arc<LegacySsePersistentReceiver>,
+    reserved: LegacyHttpReservedRequest,
+    parameters: serde_json::Value,
+    waiter: Arc<LegacyHttpInitWaiter>,
+}
+
+/// Single-flight state for async exact-2024 HTTP initialization.
+#[doc(hidden)]
+#[cfg(feature = "legacy-2024-11-05")]
+pub enum LegacyHttpInitAction {
+    /// Already initialized (or not an exact-2024 HTTP upstream).
+    Ready,
+    /// Another caller owns the in-flight `initialize` handshake.
+    Wait(Arc<LegacyHttpInitWaiter>),
+    /// This caller owns executing the prepared `initialize` handshake.
+    Initialize(PreparedLegacyHttpInitialize),
+}
+
+#[cfg(feature = "legacy-2024-11-05")]
+struct LegacyHttpInitGuard<'a> {
+    client: &'a ProxyClient,
+    waiter: Arc<LegacyHttpInitWaiter>,
+    armed: bool,
+}
+
+#[cfg(feature = "legacy-2024-11-05")]
+impl Drop for LegacyHttpInitGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self
+                .client
+                .with_backend(|backend| backend.abort_legacy_http_initialize());
+            self.waiter.notify_all();
+        }
+    }
 }
 
 /// Prepared exact-2024 stdio start that can yield after the route mutex drops.
@@ -1907,6 +2010,34 @@ pub trait ProxyBackend: Send {
     /// waits for reverse sampling/roots.
     #[cfg(feature = "legacy-2024-11-05")]
     fn start_legacy_receive_pump(&mut self) -> McpResult<()> {
+        Ok(())
+    }
+
+    /// Prepares one exact-2024 HTTP `initialize` handshake so async callers do
+    /// not block on `poll_on_cx` inside an async task or race duplicate inits.
+    #[cfg(feature = "legacy-2024-11-05")]
+    fn prepare_legacy_http_initialize(
+        &mut self,
+        _ctx: &McpContext,
+    ) -> McpResult<LegacyHttpInitAction> {
+        Ok(LegacyHttpInitAction::Ready)
+    }
+
+    /// Validates an exact-2024 HTTP `initialize` response after the await.
+    #[cfg(feature = "legacy-2024-11-05")]
+    fn admit_legacy_http_initialize_response(&mut self, _response: JsonRpcResponse) -> McpResult<()> {
+        Ok(())
+    }
+
+    /// Marks the exact-2024 HTTP `initialize` handshake complete.
+    #[cfg(feature = "legacy-2024-11-05")]
+    fn complete_legacy_http_initialize(&mut self) -> McpResult<()> {
+        Ok(())
+    }
+
+    /// Releases an in-flight exact-2024 HTTP `initialize` reservation on failure or cancellation.
+    #[cfg(feature = "legacy-2024-11-05")]
+    fn abort_legacy_http_initialize(&mut self) -> McpResult<()> {
         Ok(())
     }
 
@@ -8846,6 +8977,8 @@ pub struct ProxyHttpClient {
     next_request_id: i64,
     #[cfg(feature = "legacy-2024-11-05")]
     legacy_initialized: bool,
+    #[cfg(feature = "legacy-2024-11-05")]
+    legacy_initializing: Option<Arc<LegacyHttpInitWaiter>>,
     /// Exact capabilities retained only after a valid upstream initialize.
     legacy_server_capabilities: Option<fastmcp_protocol::ServerCapabilities>,
     instructions: Option<String>,
@@ -8950,6 +9083,8 @@ impl ProxyHttpClient {
             next_request_id,
             #[cfg(feature = "legacy-2024-11-05")]
             legacy_initialized: false,
+            #[cfg(feature = "legacy-2024-11-05")]
+            legacy_initializing: None,
             legacy_server_capabilities: None,
             instructions,
             implementation,
@@ -9721,9 +9856,80 @@ impl ProxyBackend for ProxyHttpClient {
 
     #[cfg(feature = "legacy-2024-11-05")]
     fn start_legacy_receive_pump(&mut self) -> McpResult<()> {
+        if !self.legacy_initialized {
+            return Ok(());
+        }
         self.connection
             .start_legacy_receive_pump(&self.cx)
             .map_err(proxy_http_connection_error)
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    fn prepare_legacy_http_initialize(
+        &mut self,
+        ctx: &McpContext,
+    ) -> McpResult<LegacyHttpInitAction> {
+        if self.connection.selected_protocol_era() != ProtocolEra::Legacy2024
+            || self.legacy_initialized
+        {
+            return Ok(LegacyHttpInitAction::Ready);
+        }
+        if let Some(waiter) = &self.legacy_initializing {
+            return Ok(LegacyHttpInitAction::Wait(Arc::clone(waiter)));
+        }
+        ctx.checkpoint()?;
+        self.configure_legacy_reverse_request_handlers()?;
+        let request_id = self.next_request_id()?;
+        let parameters = serde_json::to_value(InitializeParams {
+            protocol_version: fastmcp_protocol::PROTOCOL_VERSION.to_owned(),
+            capabilities: self.client_capabilities.clone(),
+            client_info: self.client_info.clone(),
+        })
+        .map_err(|error| {
+            McpError::internal_error(format!(
+                "Proxy HTTP legacy initialize parameters could not be encoded: {error}"
+            ))
+        })?;
+        let (receiver, reserved) = self
+            .connection
+            .start_legacy_receive_pump_with_reserved_request(
+                &self.cx,
+                ctx.cx(),
+                &parameters,
+                request_id,
+            )
+            .map_err(proxy_http_connection_error)?;
+        let waiter = Arc::new(LegacyHttpInitWaiter::new());
+        self.legacy_initializing = Some(Arc::clone(&waiter));
+        Ok(LegacyHttpInitAction::Initialize(
+            PreparedLegacyHttpInitialize {
+                receiver,
+                reserved,
+                parameters,
+                waiter,
+            },
+        ))
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    fn admit_legacy_http_initialize_response(
+        &mut self,
+        response: JsonRpcResponse,
+    ) -> McpResult<()> {
+        self.admit_legacy_initialize_response(response)
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    fn complete_legacy_http_initialize(&mut self) -> McpResult<()> {
+        self.legacy_initialized = true;
+        self.legacy_initializing = None;
+        Ok(())
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    fn abort_legacy_http_initialize(&mut self) -> McpResult<()> {
+        self.legacy_initializing = None;
+        Ok(())
     }
 
     #[cfg(feature = "legacy-2024-11-05")]
@@ -13364,6 +13570,67 @@ impl ProxyClient {
     /// requests explicitly yield between bounded pump steps so the inbound
     /// server runtime remains able to make progress and observe cancellation.
     #[cfg(feature = "legacy-2024-11-05")]
+    async fn ensure_legacy_http_initialized_async(&self, ctx: &McpContext) -> McpResult<()> {
+        loop {
+            ctx.checkpoint()?;
+            match self.with_backend(|backend| backend.prepare_legacy_http_initialize(ctx))? {
+                LegacyHttpInitAction::Ready => return Ok(()),
+                LegacyHttpInitAction::Wait(waiter) => {
+                    await_proxy_request_or_cancellation(ctx, async {
+                        waiter.wait().await;
+                        Ok(())
+                    })
+                    .await?;
+                }
+                LegacyHttpInitAction::Initialize(init) => {
+                    let mut guard = LegacyHttpInitGuard {
+                        client: self,
+                        waiter: Arc::clone(&init.waiter),
+                        armed: true,
+                    };
+                    let mut handle = await_proxy_request_or_cancellation(ctx, async {
+                        init.reserved
+                            .send(ctx.cx(), fastmcp_protocol::methods::INITIALIZE, init.parameters)
+                            .await
+                            .map_err(proxy_http_connection_error)
+                    })
+                    .await?;
+                    let response = await_proxy_request_or_cancellation(ctx, async {
+                        handle
+                            .wait(ctx.cx())
+                            .await
+                            .map_err(proxy_http_connection_error)
+                    })
+                    .await?;
+                    let JsonRpcMessage::Response(response) = response else {
+                        return Err(McpError::invalid_request(
+                            "Proxy HTTP legacy initialize did not return a JSON-RPC response",
+                        ));
+                    };
+                    self.with_backend(|backend| {
+                        backend.admit_legacy_http_initialize_response(response)
+                    })?;
+                    await_proxy_request_or_cancellation(ctx, async {
+                        init.receiver
+                            .notify(
+                                ctx.cx(),
+                                fastmcp_protocol::methods::NOTIFICATIONS_INITIALIZED,
+                                None,
+                            )
+                            .await
+                            .map_err(proxy_http_connection_error)
+                    })
+                    .await?;
+                    self.with_backend(|backend| backend.complete_legacy_http_initialize())?;
+                    guard.armed = false;
+                    init.waiter.notify_all();
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
     async fn request_legacy_yielding_with_context(
         &self,
         ctx: &McpContext,
@@ -13376,6 +13643,7 @@ impl ProxyClient {
         {
             return Ok(Some(result));
         }
+        self.ensure_legacy_http_initialized_async(ctx).await?;
         if let Some(prepared) = self.with_backend(|backend| {
             backend.prepare_legacy_http_start(ctx, method, parameters.clone())
         })? {
@@ -14064,6 +14332,8 @@ impl ProxyClient {
         let _inbound_reverse = self.inbound_legacy_reverse_guard(ctx)?;
         #[cfg(feature = "legacy-2024-11-05")]
         let parameters = serde_json::json!({"name": name, "arguments": arguments.clone()});
+        #[cfg(feature = "legacy-2024-11-05")]
+        self.ensure_legacy_http_initialized_async(ctx).await?;
         #[cfg(feature = "legacy-2024-11-05")]
         if let Some(prepared) = self.with_backend(|backend| {
             backend.prepare_legacy_http_start(
@@ -30815,6 +31085,22 @@ IFS= read -r end
                             },
                             context: None,
                         }),
+                    fastmcp_protocol::LegacyCoreRequest::ResourcesSubscribe(params) => {
+                        self.subscribe_resource(&params.uri)?;
+                        Ok(CoreResult::Legacy(
+                            fastmcp_protocol::LegacyCoreResult::ResourcesSubscribe(
+                                fastmcp_protocol::LegacyEmptyResult::default(),
+                            ),
+                        ))
+                    }
+                    fastmcp_protocol::LegacyCoreRequest::ResourcesUnsubscribe(params) => {
+                        self.unsubscribe_resource(&params.uri)?;
+                        Ok(CoreResult::Legacy(
+                            fastmcp_protocol::LegacyCoreResult::ResourcesUnsubscribe(
+                                fastmcp_protocol::LegacyEmptyResult::default(),
+                            ),
+                        ))
+                    }
                     _ => Err(fastmcp_core::McpError::invalid_request(
                         "legacy fixture does not implement this owned request",
                     )),
