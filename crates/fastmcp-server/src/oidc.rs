@@ -1910,6 +1910,7 @@ impl OidcProvider {
             &issuer,
             key_ring_generation,
             activation_generation,
+            &|| Ok(()),
         )?;
         if durable.maximum_id_token_expires_at() > now_unix_seconds {
             return Err(OidcError::SigningError(
@@ -2116,8 +2117,13 @@ impl OidcProvider {
             .ok_or_else(|| OidcError::ClaimsNotFound("no subject in access token".to_string()))?;
         validate_oidc_nonce(nonce)?;
         let user_claims = self.get_user_claims(subject, &access_token.scopes)?;
-        let prepared = self.prepare_id_token(
-            cx, access_token, nonce, authenticated_at, user_claims,
+        let prepared = self.prepare_id_token_checked(
+            cx,
+            access_token,
+            nonce,
+            authenticated_at,
+            user_claims,
+            &|| Ok(()),
         )?;
         let signed = prepared.sign(cx, deadline).await?;
         cx.checkpoint().map_err(|_| {
@@ -2134,37 +2140,68 @@ impl OidcProvider {
         cx: &Cx,
         prepared: &PreparedAuthorizationCodeExchange,
     ) -> Result<PreparedOidcIdToken, OidcError> {
+        self.prepare_authorization_code_id_token_checked(cx, prepared, || {
+            cx.checkpoint().map_err(|_| {
+                OAuthError::TemporarilyUnavailable(
+                    "OIDC token exchange was cancelled".to_string(),
+                )
+            })
+        })
+    }
+
+    #[cfg(feature = "builtin-auth-server")]
+    pub(crate) fn prepare_authorization_code_id_token_checked<F>(
+        &self,
+        cx: &Cx,
+        prepared: &PreparedAuthorizationCodeExchange,
+        checkpoint: F,
+    ) -> Result<PreparedOidcIdToken, OidcError>
+    where
+        F: Fn() -> Result<(), OAuthError>,
+    {
         if !prepared.requests_openid() {
             return Err(OidcError::MissingOpenIdScope);
         }
+        checkpoint()?;
         self.oauth.validate_authorization_code_exchange(prepared)?;
         let metadata = prepared.access_metadata();
         let subject = metadata.subject.as_deref().ok_or_else(|| {
             OidcError::ClaimsNotFound("no subject in authorization code".to_string())
         })?;
         let user_claims = self.get_user_claims_checked(subject, &metadata.scopes, || {
+            checkpoint().map_err(OidcError::from)?;
             cx.checkpoint().map_err(|_| {
                 OidcError::SigningError("OIDC claims lookup was cancelled before dispatch".to_string())
             })
         })?;
+        checkpoint()?;
         cx.checkpoint().map_err(|_| {
             OidcError::SigningError("OIDC claims lookup was cancelled".to_string())
         })?;
         self.oauth.validate_authorization_code_exchange(prepared)?;
-        self.prepare_id_token(
-            cx, metadata, prepared.nonce(), prepared.authenticated_at(), user_claims,
+        self.prepare_id_token_checked(
+            cx,
+            metadata,
+            prepared.nonce(),
+            prepared.authenticated_at(),
+            user_claims,
+            &checkpoint,
         )
     }
 
     #[cfg(feature = "builtin-auth-server")]
-    fn prepare_id_token(
+    fn prepare_id_token_checked<F>(
         &self,
         cx: &Cx,
         access_token: &OAuthToken,
         nonce: Option<&str>,
         authenticated_at: Option<i64>,
         user_claims: UserClaims,
-    ) -> Result<PreparedOidcIdToken, OidcError> {
+        checkpoint: &F,
+    ) -> Result<PreparedOidcIdToken, OidcError>
+    where
+        F: Fn() -> Result<(), OAuthError>,
+    {
         let subject = access_token.subject.as_deref().ok_or_else(|| {
             OidcError::ClaimsNotFound("no subject in ID-token authorization".to_string())
         })?;
@@ -2217,6 +2254,7 @@ impl OidcProvider {
             let slot = self.signing_activation.read().map_err(|_| {
                 OidcError::SigningError("OIDC signing activation state is unavailable".to_string())
             })?;
+            checkpoint()?;
             cx.checkpoint().map_err(|_| {
                 OidcError::SigningError("OIDC signing preparation was cancelled".to_string())
             })?;
@@ -2272,6 +2310,7 @@ impl OidcProvider {
             &self.config.issuer,
             key_ring_generation,
             activation_generation,
+            checkpoint,
         )?;
         let signer_key_id = signer.key_id().to_string();
         let signer_key_identity = signer
@@ -2566,13 +2605,18 @@ fn same_oidc_authorization(left: &OAuthToken, right: &OAuthToken) -> bool {
 /// must change the CAS generation, so a stale process cannot overwrite a
 /// retire/revoke record with its old local activation.
 #[cfg(feature = "builtin-auth-server")]
-fn fence_active_oidc_activation_store(
+fn fence_active_oidc_activation_store<F>(
     cx: &Cx,
     dependencies: &OidcSigningActivationDependencies,
     issuer: &str,
     key_ring_generation: u64,
     activation_generation: u64,
-) -> Result<OidcSigningActivationStoreRecord, OidcError> {
+    checkpoint: &F,
+) -> Result<OidcSigningActivationStoreRecord, OidcError>
+where
+    F: Fn() -> Result<(), OAuthError>,
+{
+    checkpoint()?;
     cx.checkpoint().map_err(|_| {
         OidcError::SigningError("OIDC activation lookup was cancelled before dispatch".to_string())
     })?;
@@ -2588,6 +2632,7 @@ fn fence_active_oidc_activation_store(
             "OIDC durable activation record no longer authorizes this signer".to_string(),
         ));
     }
+    checkpoint()?;
     cx.checkpoint().map_err(|_| {
         OidcError::SigningError("OIDC activation fence was cancelled before dispatch".to_string())
     })?;

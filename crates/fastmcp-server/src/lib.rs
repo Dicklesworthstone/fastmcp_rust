@@ -5841,10 +5841,15 @@ where
         }
         polled = true;
         let result = write.as_mut().poll(task);
-        if !matches!(authority(), Ok(true)) {
-            return std::task::Poll::Ready(Err(()));
+        match (result, authority()) {
+            // Complete keepalive chunk flushed cleanly; a concurrent shutdown or
+            // terminal election may now write the terminal frame without splicing.
+            (std::task::Poll::Ready(Ok(())), Ok(_)) => std::task::Poll::Ready(Ok(true)),
+            (std::task::Poll::Pending, Ok(true)) => std::task::Poll::Pending,
+            (_, Err(()))
+            | (std::task::Poll::Pending, Ok(false))
+            | (std::task::Poll::Ready(Err(())), _) => std::task::Poll::Ready(Err(())),
         }
-        result.map(|result| result.map(|()| true))
     })
     .await
 }
@@ -15034,6 +15039,8 @@ fn native_oidc_error(error: oidc::OidcError) -> HttpResponse {
 /// the asynchronous lane; ordinary OAuth and refresh behavior stay unchanged.
 fn prepare_oauth_h1_dispatch(
     cx: &Cx,
+    original_cx: &Cx,
+    listener_shutdown: &HttpListenerShutdown,
     routes: &OAuthHttpRoutes,
     request: &asupersync::http::h1::Request,
     raw_path: &str,
@@ -15043,16 +15050,26 @@ fn prepare_oauth_h1_dispatch(
     if let Some(oidc) = routes.oidc_routes()
         && raw_path == routes.token_path()
     {
-        return prepare_oidc_code_h1_dispatch(cx, routes, oidc, request, raw_query);
+        return prepare_oidc_code_h1_dispatch(
+            cx,
+            original_cx,
+            listener_shutdown,
+            routes,
+            oidc,
+            request,
+            raw_query,
+        );
     }
     #[cfg(not(feature = "builtin-auth-server"))]
-    let _ = cx;
+    let _ = (cx, original_cx, listener_shutdown);
     OAuthH1Dispatch::Ready(dispatch_oauth_h1_request(routes, request, raw_path, raw_query))
 }
 
 #[cfg(feature = "builtin-auth-server")]
 fn prepare_oidc_code_h1_dispatch(
     cx: &Cx,
+    original_cx: &Cx,
+    listener_shutdown: &HttpListenerShutdown,
     routes: &OAuthHttpRoutes,
     oidc: &oauth::OidcHttpRoutes,
     request: &asupersync::http::h1::Request,
@@ -15101,11 +15118,21 @@ fn prepare_oidc_code_h1_dispatch(
         match routes.server().prepare_authorization_code_exchange(&token) {
             Ok(prepared) if prepared.requests_openid() => {
                 let expires = native_oidc_exchange_deadline(cx);
-                let signing = match oidc.provider().prepare_authorization_code_id_token(cx, &prepared) {
+                let checkpoint = || {
+                    native_oidc_checkpoint(original_cx, listener_shutdown, expires)?;
+                    native_oidc_checkpoint(cx, listener_shutdown, expires)
+                };
+                let signing = match oidc.provider().prepare_authorization_code_id_token_checked(
+                    cx,
+                    &prepared,
+                    checkpoint,
+                ) {
                     Ok(signing) => signing,
                     Err(error) => return OAuthH1Dispatch::Ready(native_oidc_error(error)),
                 };
-                if let Err(error) = oidc::oidc_exchange_checkpoint(cx, expires) {
+                if let Err(error) = native_oidc_checkpoint(original_cx, listener_shutdown, expires)
+                    .and_then(|()| native_oidc_checkpoint(cx, listener_shutdown, expires))
+                {
                     return OAuthH1Dispatch::Ready(oauth_http_error(error));
                 }
                 return OAuthH1Dispatch::PendingIdToken(Box::new(PendingOidcCodeResponse {
@@ -15516,14 +15543,27 @@ where
     let request = request.clone();
     let raw_path = raw_path.to_owned();
     let raw_query = raw_query.to_owned();
+    let original_cx = cx.clone();
+    let shutdown = listener_shutdown.clone();
     let response = match cx.spawn_blocking_drained_in(&dispatch_scope, move |route_cx| {
         let _dispatch_permit = dispatch_permit;
         let _lane = fastmcp_core::runtime::enter_blocking_lane();
-        if route_cx.checkpoint().is_err() {
+        if shutdown.is_requested()
+            || original_cx.checkpoint().is_err()
+            || route_cx.checkpoint().is_err()
+        {
             return OAuthH1Dispatch::Ready(HttpResponse::new(HttpStatus::SERVICE_UNAVAILABLE));
         }
         fastmcp_core::runtime::with_caller_context(&route_cx, || {
-            prepare_oauth_h1_dispatch(&route_cx, &routes, &request, &raw_path, &raw_query)
+            prepare_oauth_h1_dispatch(
+                &route_cx,
+                &original_cx,
+                &shutdown,
+                &routes,
+                &request,
+                &raw_path,
+                &raw_query,
+            )
         })
     }) {
         Ok(mut dispatch) => {
@@ -15749,6 +15789,36 @@ where
             asupersync::runtime::yield_now().await;
         }
     }
+}
+
+/// Writes one complete SSE keepalive chunk under the listener's response write
+/// timeout and caller deadline without deferring a completed flush behind
+/// `AwaitingSubscriptionTermination` (whose authority is owned by
+/// `guard_http_sse_keepalive`).
+async fn write_native_http_keepalive_chunk<W>(
+    cx: &Cx,
+    listener_shutdown: &HttpListenerShutdown,
+    writer: &mut W,
+    chunk: &'static [u8],
+) -> Result<(), ()>
+where
+    W: asupersync::io::AsyncWrite + Unpin,
+{
+    let write_deadline = cx.now().saturating_add_nanos(
+        u64::try_from(listener_shutdown.response_write_timeout.as_nanos()).unwrap_or(u64::MAX),
+    );
+    let deadline = cx
+        .budget()
+        .deadline
+        .map_or(write_deadline, |caller| caller.min(write_deadline));
+    let now = cx.now();
+    if now >= deadline {
+        return Err(());
+    }
+    let wait = Duration::from_nanos(deadline.duration_since(now));
+    asupersync::time::timeout(now, wait, write_http_response_parts(writer, &[chunk]))
+        .await
+        .map_err(|_| ())?
 }
 
 async fn write_native_http_response_parts<W>(
@@ -16854,12 +16924,11 @@ async fn send_modern_sse_stream(
                                 listener_shutdown,
                                 &request_cancellation,
                                 &terminal_delivery,
-                                write_native_http_response_parts(
+                                write_native_http_keepalive_chunk(
                                     cx,
                                     listener_shutdown,
-                                    Some(&terminal_delivery),
                                     &mut writer,
-                                    &[chunk],
+                                    chunk,
                                 ),
                             )
                             .await?
@@ -52693,7 +52762,7 @@ mod lib_unit_tests {
             let routes = fixture();
             let alternate = OAuthHttpRoutes::new(
                 Arc::clone(routes.server()),
-                "https://different.example/oauth",
+                "https://fastmcp.invalid/alternate-oauth",
             )
             .unwrap();
             let body = token_form(
