@@ -1528,6 +1528,234 @@ pub fn probe_native_tls_roots_facade_closure() -> fastmcp_rust::modern::ClientBu
     fastmcp_rust::modern::ClientBuilder::new()
 }
 
+/// POSITIVE (all profiles, including `--no-default-features`) — proves server
+/// scope authorization, named-operation scope policy, and SSE revalidation
+/// surfaces are name-closed through `fastmcp-rust` alone across root, `server`,
+/// `modern`, and `prelude`.
+pub fn probe_server_scope_authorization_facade_closure(
+    server: fastmcp_rust::modern::Server,
+    request_policy: fastmcp_rust::ScopeRequestPolicy,
+    operation_policy: fastmcp_rust::OperationScopePolicy,
+    security_policy: fastmcp_rust::HttpSecurityPolicy,
+    revalidation: fastmcp_rust::SseRevalidationPolicy,
+) -> Result<
+    (
+        fastmcp_rust::modern::Server,
+        fastmcp_rust::HttpSecurityPolicy,
+    ),
+    fastmcp_rust::McpError,
+> {
+    let _: Option<fastmcp_rust::modern::HttpSecurityError> = None;
+    let _: Option<fastmcp_rust::modern::RequiredScopes> = None;
+    let _: Option<fastmcp_rust::modern::ScopeImplicationPolicy> = None;
+    let _: Option<fastmcp_rust::modern::ScopePolicyAuthProvider> = None;
+    let _: Option<fastmcp_rust::modern::ScopePolicyError> = None;
+    let _: Option<fastmcp_rust::modern::ScopeRequestPolicyError> = None;
+    let _: Option<fastmcp_rust::modern::ScopeRequestRejection> = None;
+    let _: Option<fastmcp_rust::modern::OperationScopePolicyError> = None;
+    let _: Option<fastmcp_rust::modern::OperationScopeRejection> = None;
+    let _: Option<fastmcp_rust::modern::ScopedOperation> = None;
+    let _: Option<fastmcp_rust::modern::SseAuthorizationError> = None;
+    let _: Option<fastmcp_rust::server::ScopeRequestPolicy> = None;
+    let _: Option<fastmcp_rust::server::OperationScopePolicy> = None;
+    let _: Option<fastmcp_rust::prelude::ScopeRequestPolicy> = None;
+    let _: Option<fastmcp_rust::prelude::OperationScopePolicy> = None;
+    let _: Option<fastmcp_rust::prelude::SseRevalidationPolicy> = None;
+
+    let server = server
+        .with_scope_authorization(request_policy.clone())?
+        .with_operation_scope_authorization(operation_policy)?;
+    let security_policy = security_policy
+        .with_scope_authorization(request_policy)
+        .map_err(|_: fastmcp_rust::HttpSecurityError| {
+            fastmcp_rust::McpError::invalid_params("probe scope policy")
+        })?
+        .with_sse_revalidation(revalidation)
+        .map_err(|_: fastmcp_rust::HttpSecurityError| {
+            fastmcp_rust::McpError::invalid_params("probe sse revalidation")
+        })?;
+    Ok((server, security_policy))
+}
+
+/// POSITIVE (`readme-default` / `legacy-2024-11-05`) — proves `auto::Server`
+/// and `legacy_2024::Server` expose scope and operation authorization through
+/// the facade alone.
+#[cfg(feature = "readme-default")]
+pub fn probe_dual_and_legacy_server_scope_authorization_facade_closure(
+    auto_server: fastmcp_rust::auto::Server,
+    legacy_server: fastmcp_rust::legacy_2024::Server,
+    request_policy: fastmcp_rust::ScopeRequestPolicy,
+    operation_policy: fastmcp_rust::OperationScopePolicy,
+) -> Result<(fastmcp_rust::auto::Server, fastmcp_rust::legacy_2024::Server), fastmcp_rust::McpError>
+{
+    let auto_server = auto_server
+        .with_scope_authorization(request_policy.clone())?
+        .with_operation_scope_authorization(operation_policy.clone())?;
+    let legacy_server = legacy_server
+        .with_scope_authorization(request_policy)?
+        .with_operation_scope_authorization(operation_policy)?;
+    Ok((auto_server, legacy_server))
+}
+
+/// POSITIVE (all profiles, including `--no-default-features`) — proves the
+/// newly wired `modern::HttpClient` and `modern::Client` catalog, instruction,
+/// and subscription-cancellation methods are name-closed through the facade.
+pub fn probe_modern_client_catalog_and_subscription_facade_closure(
+    http: &mut fastmcp_rust::modern::HttpClient,
+    stdio: &mut fastmcp_rust::modern::Client,
+    cx: &fastmcp_rust::Cx,
+    request_id: &fastmcp_rust::RequestId,
+) -> Result<
+    (
+        Option<&str>,
+        Option<&fastmcp_rust::RequestId>,
+        bool,
+        fastmcp_rust::modern::CollectedCatalog,
+    ),
+    fastmcp_rust::McpError,
+> {
+    let instructions = http.instructions();
+    let _active = http.active_http_subscription_request_id();
+    let cancelled = http.cancel_http_subscription(request_id);
+    stdio.cancel_live_catalog_subscription(cx)?;
+    let _ = stdio.list_all_resources(fastmcp_rust::ListResourcesParams::default())?;
+    let _ =
+        stdio.list_all_resource_templates(fastmcp_rust::ListResourceTemplatesParams::default())?;
+    let _ = stdio.list_all_prompts(fastmcp_rust::ListPromptsParams::default())?;
+    let tools = stdio.list_all_tools(fastmcp_rust::ListToolsParams::default())?;
+    Ok((instructions, http.active_http_subscription_request_id(), cancelled, tools))
+}
+
+/// POSITIVE (`readme-default` / `tasks`) — proves one-shot Task input
+/// resolution and cancellable Task methods are wired on `modern::HttpClient`
+/// and `modern::Client` through `fastmcp-rust` alone.
+#[cfg(feature = "readme-default")]
+pub async fn probe_modern_tasks_input_resolution_facade_closure(
+    http: &mut fastmcp_rust::modern::HttpClient,
+    stdio: &mut fastmcp_rust::modern::Client,
+    cx: &fastmcp_rust::Cx,
+    cancellation: &fastmcp_rust::McpRequestCancellation,
+    task_id: fastmcp_rust::FinalTaskId,
+    task: &fastmcp_rust::FinalTask,
+    responses: fastmcp_rust::FinalTaskInputResponses,
+) -> Result<fastmcp_rust::FinalUpdateTaskResult, fastmcp_rust::HttpClientError> {
+    let _active_task_sub = http.active_final_task_subscription_request_id();
+    let _outcome = http
+        .call_tool_outcome_with_cancellation(cx, cancellation, "probe", fastmcp_rust::json!({}))
+        .await?;
+    let _ = stdio.cancel_live_final_task_subscription(cx);
+    let _ = stdio.get_task_with_cancellation(cx, cancellation, task_id.clone());
+    let _ = stdio.update_task_with_cancellation(cx, cancellation, task, responses);
+    let _ = stdio.cancel_task_with_cancellation(cx, cancellation, task_id.clone());
+    #[cfg(unix)]
+    let _ = stdio
+        .resolve_task_inputs(cx, task_id.clone(), 4, 4096)
+        .await;
+    #[cfg(unix)]
+    let _ = stdio
+        .resolve_task_inputs_with_cancellation(cx, cancellation, task_id.clone(), 4, 4096)
+        .await;
+    let _ = http
+        .resolve_task_inputs(cx, task_id.clone(), 4, 4096)
+        .await?;
+    http.resolve_task_inputs_with_cancellation(cx, cancellation, task_id, 4, 4096)
+        .await
+}
+
+/// POSITIVE (`websocket`) — proves the newly wired `modern::WebSocketClient`
+/// catalog collection, MRTR tool retry, owned subscription listener, and
+/// (when `tasks` is enabled) Task input resolution are name-closed through
+/// `fastmcp-rust` alone.
+#[cfg(feature = "websocket")]
+pub async fn probe_modern_websocket_facade_closure(
+    ws: &mut fastmcp_rust::modern::WebSocketClient<std::io::Cursor<Vec<u8>>>,
+    cx: &fastmcp_rust::Cx,
+    cancellation: &fastmcp_rust::McpRequestCancellation,
+    metadata: fastmcp_rust::modern::FinalRequestMeta,
+) -> Result<
+    (
+        fastmcp_rust::modern::CollectedCatalog,
+        fastmcp_rust::modern::WebSocketCatalogSubscriptionOwner,
+    ),
+    fastmcp_rust::McpError,
+> {
+    let _ = ws
+        .list_all_tools_with_cancellation(
+            cx,
+            cancellation,
+            fastmcp_rust::ListToolsParams::default(),
+        )
+        .await?;
+    let _ = ws
+        .list_all_resources(cx, fastmcp_rust::ListResourcesParams::default())
+        .await?;
+    let _ = ws
+        .list_all_resources_with_cancellation(
+            cx,
+            cancellation,
+            fastmcp_rust::ListResourcesParams::default(),
+        )
+        .await?;
+    let _ = ws
+        .list_all_resource_templates(cx, fastmcp_rust::ListResourceTemplatesParams::default())
+        .await?;
+    let _ = ws
+        .list_all_resource_templates_with_cancellation(
+            cx,
+            cancellation,
+            fastmcp_rust::ListResourceTemplatesParams::default(),
+        )
+        .await?;
+    let _ = ws
+        .list_all_prompts(cx, fastmcp_rust::ListPromptsParams::default())
+        .await?;
+    let _ = ws
+        .list_all_prompts_with_cancellation(
+            cx,
+            cancellation,
+            fastmcp_rust::ListPromptsParams::default(),
+        )
+        .await?;
+    let _ = ws
+        .call_tool_with_mrtr_retry(
+            cx,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            "probe",
+            fastmcp_rust::json!({}),
+            |_| Err(fastmcp_rust::McpError::invalid_params("probe")),
+        )
+        .await?;
+    let tools = ws
+        .list_all_tools(cx, fastmcp_rust::ListToolsParams::default())
+        .await?;
+    let owner = ws
+        .open_owned_subscriptions_listener(
+            cx,
+            fastmcp_rust::SubscriptionFilter {
+                tools_list_changed: Some(true),
+                ..fastmcp_rust::SubscriptionFilter::default()
+            },
+            metadata,
+        )
+        .await?;
+    Ok((tools, owner))
+}
+
+#[cfg(all(feature = "websocket", feature = "readme-default"))]
+pub async fn probe_modern_websocket_task_inputs_facade_closure(
+    ws: &mut fastmcp_rust::modern::WebSocketClient<std::io::Cursor<Vec<u8>>>,
+    cx: &fastmcp_rust::Cx,
+    cancellation: &fastmcp_rust::McpRequestCancellation,
+    task_id: fastmcp_rust::FinalTaskId,
+) -> Result<fastmcp_rust::FinalUpdateTaskResult, fastmcp_rust::McpError> {
+    let _: Option<fastmcp_rust::modern::WebSocketTaskSubscriptionOwner> = None;
+    let _ = ws
+        .resolve_task_inputs(cx, task_id.clone(), 4, 4096)
+        .await?;
+    ws.resolve_task_inputs_with_cancellation(cx, cancellation, task_id, 4, 4096)
+        .await
+}
+
 /// NEGATIVE 1 — the EXTERN PRELUDE half. Differs from the positive above in
 /// exactly one dimension: a leading `::`. That is the defect verbatim; the
 /// prompt and resource expansions emitted

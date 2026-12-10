@@ -496,10 +496,22 @@ pub mod server {
     pub use fastmcp_server::bidirectional;
     pub use fastmcp_server::http_admission;
     pub use fastmcp_server::http_admission::HttpAdmissionLimits;
-    pub use fastmcp_server::http_admission::security::HttpSecurityPolicy;
     pub use fastmcp_server::http_admission::security::endpoint::listener::{
         BoundSecuredHttpServer, SecuredHttpIoLimits,
     };
+    pub use fastmcp_server::http_admission::security::endpoint::revalidation::{
+        SseAuthorizationError, SseRevalidationPolicy,
+    };
+    pub use fastmcp_server::http_admission::security::scope_policy::request::operation::{
+        OperationScopePolicy, OperationScopePolicyError, OperationScopeRejection, ScopedOperation,
+    };
+    pub use fastmcp_server::http_admission::security::scope_policy::request::{
+        ScopeRequestPolicy, ScopeRequestPolicyError, ScopeRequestRejection,
+    };
+    pub use fastmcp_server::http_admission::security::scope_policy::{
+        RequiredScopes, ScopeImplicationPolicy, ScopePolicyAuthProvider, ScopePolicyError,
+    };
+    pub use fastmcp_server::http_admission::security::{HttpSecurityError, HttpSecurityPolicy};
     #[cfg(feature = "enterprise-auth")]
     pub use fastmcp_server::auth::enterprise::{
         ENTERPRISE_AUTHORIZATION_EXTENSION_ID, EnterpriseAuthProvider,
@@ -1178,10 +1190,22 @@ pub use fastmcp_server::rate_limiting::{
 // forward. Until then this gap was blocked twice over.
 pub use fastmcp_server::http_admission;
 pub use fastmcp_server::http_admission::HttpAdmissionLimits;
-pub use fastmcp_server::http_admission::security::HttpSecurityPolicy;
 pub use fastmcp_server::http_admission::security::endpoint::listener::{
     BoundSecuredHttpServer, SecuredHttpIoLimits,
 };
+pub use fastmcp_server::http_admission::security::endpoint::revalidation::{
+    SseAuthorizationError, SseRevalidationPolicy,
+};
+pub use fastmcp_server::http_admission::security::scope_policy::request::operation::{
+    OperationScopePolicy, OperationScopePolicyError, OperationScopeRejection, ScopedOperation,
+};
+pub use fastmcp_server::http_admission::security::scope_policy::request::{
+    ScopeRequestPolicy, ScopeRequestPolicyError, ScopeRequestRejection,
+};
+pub use fastmcp_server::http_admission::security::scope_policy::{
+    RequiredScopes, ScopeImplicationPolicy, ScopePolicyAuthProvider, ScopePolicyError,
+};
+pub use fastmcp_server::http_admission::security::{HttpSecurityError, HttpSecurityPolicy};
 pub use fastmcp_server::transform::{ArgTransform, TransformedTool, TransformedToolBuilder};
 pub use fastmcp_server::{
     ContinuationReplayAuthority, ContinuationReplayLimits, ContinuationReplayMiddleware,
@@ -3342,6 +3366,38 @@ pub mod auto {
             ProtocolPolicy::Auto
         }
 
+        /// Installs default-deny request-scope authorization ahead of
+        /// application middleware and handlers on ordinary dispatch paths.
+        ///
+        /// Also installs original-operation and management Task authorization
+        /// when local or proxied Tasks are configured. See
+        /// [`fastmcp_server::Server::with_scope_authorization`] for full
+        /// authentication, Task, and non-OAuth error semantics.
+        pub fn with_scope_authorization(
+            self,
+            policy: crate::ScopeRequestPolicy,
+        ) -> McpResult<Self> {
+            self.inner
+                .with_scope_authorization(policy)
+                .map(|inner| Self { inner })
+        }
+
+        /// Installs named-operation and method scope authorization ahead of
+        /// application caches, middleware, and handlers on ordinary dispatch
+        /// paths.
+        ///
+        /// Calling twice intersects policies. See
+        /// [`fastmcp_server::Server::with_operation_scope_authorization`] for
+        /// Task authorization and unknown-target parity boundaries.
+        pub fn with_operation_scope_authorization(
+            self,
+            policy: crate::OperationScopePolicy,
+        ) -> McpResult<Self> {
+            self.inner
+                .with_operation_scope_authorization(policy)
+                .map(|inner| Self { inner })
+        }
+
         pub fn server_discovery(&self) -> McpResult<crate::ServerDiscoverResult> {
             self.inner.server_discovery()
         }
@@ -4059,10 +4115,26 @@ pub mod modern {
         ProxyTaskRetentionPolicy,
     };
 
+    #[cfg(feature = "websocket-experimental")]
+    pub use crate::WebSocketCatalogSubscriptionOwner;
+    #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+    pub use crate::WebSocketTaskSubscriptionOwner;
     pub use fastmcp_server::http_admission;
     pub use fastmcp_server::http_admission::HttpAdmissionLimits;
-    pub use fastmcp_server::http_admission::security::HttpSecurityPolicy;
     pub use fastmcp_server::http_admission::security::endpoint::listener::SecuredHttpIoLimits;
+    pub use fastmcp_server::http_admission::security::endpoint::revalidation::{
+        SseAuthorizationError, SseRevalidationPolicy,
+    };
+    pub use fastmcp_server::http_admission::security::scope_policy::request::operation::{
+        OperationScopePolicy, OperationScopePolicyError, OperationScopeRejection, ScopedOperation,
+    };
+    pub use fastmcp_server::http_admission::security::scope_policy::request::{
+        ScopeRequestPolicy, ScopeRequestPolicyError, ScopeRequestRejection,
+    };
+    pub use fastmcp_server::http_admission::security::scope_policy::{
+        RequiredScopes, ScopeImplicationPolicy, ScopePolicyAuthProvider, ScopePolicyError,
+    };
+    pub use fastmcp_server::http_admission::security::{HttpSecurityError, HttpSecurityPolicy};
 
     /// A non-resettable marker for the modern facade's sole protocol policy.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5402,6 +5474,144 @@ pub mod modern {
             }
         }
 
+        /// Collects every tools page, preserving complete modern result members.
+        ///
+        /// The initial cursor must be absent. Tag filters survive every page
+        /// and the single permitted cursorless rebuild. One absolute deadline
+        /// covers all requests and rebuilds; errors return no partial
+        /// collection.
+        pub async fn list_all_tools(
+            &mut self,
+            cx: &Cx,
+            params: crate::ListToolsParams,
+        ) -> McpResult<CollectedCatalog>
+        where
+            IO: Send + 'static,
+        {
+            CollectedCatalog::from_inner(Box::pin(self.inner.list_all_tools(cx, params)).await?)
+        }
+
+        /// Collects every tools page under a request-local cancellation domain.
+        pub async fn list_all_tools_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            params: crate::ListToolsParams,
+        ) -> McpResult<CollectedCatalog>
+        where
+            IO: Send + 'static,
+        {
+            CollectedCatalog::from_inner(
+                Box::pin(
+                    self.inner
+                        .list_all_tools_with_cancellation(cx, cancellation, params),
+                )
+                .await?,
+            )
+        }
+
+        /// Collects every resource page with the bounds and consistency policy
+        /// of [`Self::list_all_tools`]. The initial cursor must be absent.
+        pub async fn list_all_resources(
+            &mut self,
+            cx: &Cx,
+            params: crate::ListResourcesParams,
+        ) -> McpResult<CollectedCatalog>
+        where
+            IO: Send + 'static,
+        {
+            CollectedCatalog::from_inner(
+                Box::pin(self.inner.list_all_resources(cx, params)).await?,
+            )
+        }
+
+        /// Collects every resource page under a request-local cancellation domain.
+        pub async fn list_all_resources_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            params: crate::ListResourcesParams,
+        ) -> McpResult<CollectedCatalog>
+        where
+            IO: Send + 'static,
+        {
+            CollectedCatalog::from_inner(
+                Box::pin(
+                    self.inner
+                        .list_all_resources_with_cancellation(cx, cancellation, params),
+                )
+                .await?,
+            )
+        }
+
+        /// Collects every resource-template page with the bounds and
+        /// consistency policy of [`Self::list_all_tools`]. The initial cursor
+        /// must be absent.
+        pub async fn list_all_resource_templates(
+            &mut self,
+            cx: &Cx,
+            params: crate::ListResourceTemplatesParams,
+        ) -> McpResult<CollectedCatalog>
+        where
+            IO: Send + 'static,
+        {
+            CollectedCatalog::from_inner(
+                Box::pin(self.inner.list_all_resource_templates(cx, params)).await?,
+            )
+        }
+
+        /// Collects every resource-template page under a request-local
+        /// cancellation domain.
+        pub async fn list_all_resource_templates_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            params: crate::ListResourceTemplatesParams,
+        ) -> McpResult<CollectedCatalog>
+        where
+            IO: Send + 'static,
+        {
+            CollectedCatalog::from_inner(
+                Box::pin(
+                    self.inner
+                        .list_all_resource_templates_with_cancellation(cx, cancellation, params),
+                )
+                .await?,
+            )
+        }
+
+        /// Collects every prompt page with the bounds and consistency policy
+        /// of [`Self::list_all_tools`]. The initial cursor must be absent.
+        pub async fn list_all_prompts(
+            &mut self,
+            cx: &Cx,
+            params: crate::ListPromptsParams,
+        ) -> McpResult<CollectedCatalog>
+        where
+            IO: Send + 'static,
+        {
+            CollectedCatalog::from_inner(Box::pin(self.inner.list_all_prompts(cx, params)).await?)
+        }
+
+        /// Collects every prompt page under a request-local cancellation domain.
+        pub async fn list_all_prompts_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            params: crate::ListPromptsParams,
+        ) -> McpResult<CollectedCatalog>
+        where
+            IO: Send + 'static,
+        {
+            CollectedCatalog::from_inner(
+                Box::pin(
+                    self.inner
+                        .list_all_prompts_with_cancellation(cx, cancellation, params),
+                )
+                .await?,
+            )
+        }
+
         /// Calls one tool under a caller-owned cancellation domain.
         pub async fn call_tool_with_cancellation(
             &mut self,
@@ -5663,6 +5873,54 @@ pub mod modern {
                 .await
         }
 
+        /// Resolves one fresh Task input batch over this negotiated WebSocket
+        /// using the installed modern reverse handlers, then submits one update.
+        ///
+        /// See [`fastmcp_client::WebSocketClient::resolve_task_inputs_final`]
+        /// for count/payload limits, explicit host-effect authorization, and
+        /// single-update semantics.
+        #[cfg(feature = "tasks")]
+        pub async fn resolve_task_inputs(
+            &mut self,
+            cx: &Cx,
+            task_id: FinalTaskId,
+            max_inputs: usize,
+            max_payload_bytes: usize,
+        ) -> McpResult<FinalUpdateTaskResult>
+        where
+            IO: Send + 'static,
+        {
+            Box::pin(
+                self.inner
+                    .resolve_task_inputs_final(cx, task_id, max_inputs, max_payload_bytes),
+            )
+            .await
+        }
+
+        /// One-shot Task input resolution over this negotiated WebSocket with
+        /// caller-owned cancellation.
+        #[cfg(feature = "tasks")]
+        pub async fn resolve_task_inputs_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            task_id: FinalTaskId,
+            max_inputs: usize,
+            max_payload_bytes: usize,
+        ) -> McpResult<FinalUpdateTaskResult>
+        where
+            IO: Send + 'static,
+        {
+            Box::pin(self.inner.resolve_task_inputs_final_with_cancellation(
+                cx,
+                cancellation,
+                task_id,
+                max_inputs,
+                max_payload_bytes,
+            ))
+            .await
+        }
+
         /// Reads one task through the official final Tasks extension.
         #[cfg(feature = "tasks")]
         pub async fn get_task(
@@ -5910,6 +6168,32 @@ pub mod modern {
                 .await
         }
 
+        /// Calls a tool through the pinned modern WebSocket session, following
+        /// bounded MRTR continuations to its typed terminal result.
+        pub async fn call_tool_with_mrtr_retry<F>(
+            &mut self,
+            cx: &Cx,
+            deadline: std::time::Instant,
+            name: &str,
+            arguments: JsonValue,
+            respond: F,
+        ) -> McpResult<FinalCallToolResult>
+        where
+            F: FnMut(&InputRequiredResult) -> McpResult<MrtrInputResponses>,
+            IO: Send + 'static,
+        {
+            match self
+                .inner
+                .call_tool_with_mrtr_retry(cx, deadline, name, arguments, respond)
+                .await?
+            {
+                fastmcp_protocol::FinalCoreResult::ToolsCall { result, .. } => Ok(result.payload),
+                _ => Err(McpError::internal_error(
+                    "Modern WebSocket MRTR tools/call received a non-terminal result",
+                )),
+            }
+        }
+
         /// Reads a resource through the pinned modern WebSocket session,
         /// following bounded MRTR continuations to its typed terminal result.
         pub async fn read_resource_with_mrtr_retry<F>(
@@ -6000,6 +6284,25 @@ pub mod modern {
         {
             self.inner
                 .open_subscriptions_listener(cx, notifications)
+                .await
+        }
+
+        /// Opens a catalog or resource listener with request-scoped identity
+        /// and capabilities, returning an independent owner for its lifetime.
+        ///
+        /// Dropping the returned owner retires only this listener when native
+        /// ingress next runs; other requests and Tasks listeners stay live.
+        pub async fn open_owned_subscriptions_listener(
+            &mut self,
+            cx: &Cx,
+            notifications: impl Into<SubscriptionListenRequest>,
+            metadata: fastmcp_protocol::FinalRequestMeta,
+        ) -> McpResult<crate::WebSocketCatalogSubscriptionOwner>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .open_owned_subscriptions_listener(cx, notifications, metadata)
                 .await
         }
 
@@ -6741,6 +7044,42 @@ pub mod modern {
                     .list_all_prompts_with_cx(cx, cancellation, params)
                     .await?,
             )
+        }
+
+        /// Collects every tools page synchronously, preserving complete modern
+        /// result members. The initial cursor must be absent.
+        pub fn list_all_tools(
+            &mut self,
+            params: crate::ListToolsParams,
+        ) -> McpResult<CollectedCatalog> {
+            CollectedCatalog::from_inner(self.inner.list_all_tools(params)?)
+        }
+
+        /// Collects every resource page synchronously with the bounds and
+        /// consistency policy of [`Self::list_all_tools`].
+        pub fn list_all_resources(
+            &mut self,
+            params: crate::ListResourcesParams,
+        ) -> McpResult<CollectedCatalog> {
+            CollectedCatalog::from_inner(self.inner.list_all_resources(params)?)
+        }
+
+        /// Collects every resource-template page synchronously with the bounds
+        /// and consistency policy of [`Self::list_all_tools`].
+        pub fn list_all_resource_templates(
+            &mut self,
+            params: crate::ListResourceTemplatesParams,
+        ) -> McpResult<CollectedCatalog> {
+            CollectedCatalog::from_inner(self.inner.list_all_resource_templates(params)?)
+        }
+
+        /// Collects every prompt page synchronously with the bounds and
+        /// consistency policy of [`Self::list_all_tools`].
+        pub fn list_all_prompts(
+            &mut self,
+            params: crate::ListPromptsParams,
+        ) -> McpResult<CollectedCatalog> {
+            CollectedCatalog::from_inner(self.inner.list_all_prompts(params)?)
         }
 
         /// Calls a tool while yielding the caller's Unix runtime.
@@ -7825,6 +8164,49 @@ pub mod modern {
                 .await
         }
 
+        /// Resolves one fresh Task input batch through the yielding Unix stdio
+        /// request owner using installed modern reverse handlers, then submits
+        /// one update.
+        ///
+        /// See [`fastmcp_client::Client::resolve_task_inputs_final`] for
+        /// count/payload limits, explicit host-effect authorization, and
+        /// single-update semantics.
+        #[cfg(all(unix, feature = "tasks"))]
+        pub async fn resolve_task_inputs(
+            &mut self,
+            cx: &Cx,
+            task_id: FinalTaskId,
+            max_inputs: usize,
+            max_payload_bytes: usize,
+        ) -> McpResult<FinalUpdateTaskResult> {
+            Box::pin(
+                self.inner
+                    .resolve_task_inputs_final(cx, task_id, max_inputs, max_payload_bytes),
+            )
+            .await
+        }
+
+        /// One-shot Task input resolution over yielding Unix stdio with
+        /// caller-owned cancellation.
+        #[cfg(all(unix, feature = "tasks"))]
+        pub async fn resolve_task_inputs_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            task_id: FinalTaskId,
+            max_inputs: usize,
+            max_payload_bytes: usize,
+        ) -> McpResult<FinalUpdateTaskResult> {
+            Box::pin(self.inner.resolve_task_inputs_final_with_cancellation(
+                cx,
+                cancellation,
+                task_id,
+                max_inputs,
+                max_payload_bytes,
+            ))
+            .await
+        }
+
         /// Opens an official Tasks listener while yielding deferred discovery.
         /// The client retains the listener between waits and task-control calls.
         #[cfg(all(unix, feature = "tasks"))]
@@ -7885,6 +8267,19 @@ pub mod modern {
         ) -> McpResult<()> {
             self.inner
                 .open_final_task_subscription_listener(notifications)
+        }
+
+        /// Commits upstream cancellation before retiring the live catalog
+        /// listener on this stdio client. A missing listener is a no-op.
+        pub fn cancel_live_catalog_subscription(&mut self, cx: &Cx) -> McpResult<()> {
+            self.inner.cancel_live_catalog_subscription(cx)
+        }
+
+        /// Commits upstream cancellation before retiring the live Tasks
+        /// listener on this stdio client. A missing listener is a no-op.
+        #[cfg(feature = "tasks")]
+        pub fn cancel_live_final_task_subscription(&mut self, cx: &Cx) -> McpResult<()> {
+            self.inner.cancel_live_final_task_subscription(cx)
         }
 
         /// Drives one incremental catalog listener event without occupying
@@ -7978,6 +8373,49 @@ pub mod modern {
         #[cfg(feature = "tasks")]
         pub fn cancel_task(&mut self, task_id: FinalTaskId) -> McpResult<FinalCancelTaskResult> {
             self.inner.cancel_task_final(task_id)
+        }
+
+        /// Reads one task synchronously under a request-local cancellation domain.
+        #[cfg(feature = "tasks")]
+        pub fn get_task_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            task_id: FinalTaskId,
+        ) -> McpResult<FinalGetTaskResult> {
+            self.inner
+                .get_task_final_with_cancellation(cx, cancellation, task_id)
+        }
+
+        /// Supplies responses to one input-required final task synchronously
+        /// under a request-local cancellation domain.
+        #[cfg(feature = "tasks")]
+        pub fn update_task_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            task: &FinalTask,
+            input_responses: FinalTaskInputResponses,
+        ) -> McpResult<FinalUpdateTaskResult> {
+            self.inner.update_task_final_with_cancellation(
+                cx,
+                cancellation,
+                task,
+                input_responses,
+            )
+        }
+
+        /// Requests task cancellation synchronously under a request-local
+        /// cancellation domain.
+        #[cfg(feature = "tasks")]
+        pub fn cancel_task_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            task_id: FinalTaskId,
+        ) -> McpResult<FinalCancelTaskResult> {
+            self.inner
+                .cancel_task_final_with_cancellation(cx, cancellation, task_id)
         }
 
         /// Closes the owned final client connection.
@@ -8079,6 +8517,12 @@ pub mod modern {
             self.inner.server_discovery().expect(
                 "the modern facade only retains an HTTP client admitted by final server/discover",
             )
+        }
+
+        /// Returns server instructions retained from final discovery, if any.
+        #[must_use]
+        pub fn instructions(&self) -> Option<&str> {
+            self.inner.instructions()
         }
 
         /// Returns bilaterally negotiated final extensions after discovery.
@@ -8408,6 +8852,48 @@ pub mod modern {
                 .await
         }
 
+        /// Resolves one fresh Task input batch over modern HTTP using this
+        /// client's installed modern reverse handlers, then submits one update.
+        ///
+        /// See [`fastmcp_client::HttpClient::resolve_task_inputs_final`] for
+        /// count/payload limits, explicit host-effect authorization, and
+        /// single-update semantics.
+        #[cfg(feature = "tasks")]
+        pub async fn resolve_task_inputs(
+            &mut self,
+            cx: &Cx,
+            task_id: FinalTaskId,
+            max_inputs: usize,
+            max_payload_bytes: usize,
+        ) -> Result<FinalUpdateTaskResult, HttpClientError> {
+            Box::pin(
+                self.inner
+                    .resolve_task_inputs_final(cx, task_id, max_inputs, max_payload_bytes),
+            )
+            .await
+        }
+
+        /// One-shot Task input resolution over modern HTTP with caller-owned
+        /// cancellation.
+        #[cfg(feature = "tasks")]
+        pub async fn resolve_task_inputs_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            task_id: FinalTaskId,
+            max_inputs: usize,
+            max_payload_bytes: usize,
+        ) -> Result<FinalUpdateTaskResult, HttpClientError> {
+            Box::pin(self.inner.resolve_task_inputs_final_with_cancellation(
+                cx,
+                cancellation,
+                task_id,
+                max_inputs,
+                max_payload_bytes,
+            ))
+            .await
+        }
+
         /// Requests cancellation for the exact task owned by a handle.
         ///
         /// The acknowledgement does not replace the handle's snapshot; poll
@@ -8447,6 +8933,26 @@ pub mod modern {
                 .call_tool_final_outcome(cx, request_id, name, arguments, maximum_response_bytes)
                 .await
                 .map_err(HttpClientError::Connection)
+        }
+
+        /// Calls one Tasks-capable tool under a caller-owned cancellation
+        /// domain without invoking installed input handlers or polling a
+        /// created Task.
+        #[cfg(feature = "tasks")]
+        pub async fn call_tool_outcome_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            name: &str,
+            arguments: JsonValue,
+        ) -> Result<FinalToolCallOutcome, HttpClientError> {
+            Box::pin(self.inner.call_tool_final_outcome_with_cancellation(
+                cx,
+                cancellation,
+                name,
+                arguments,
+            ))
+            .await
         }
 
         /// Calls a Tasks-capable tool and answers input rounds with the installed handlers.
@@ -9896,6 +10402,30 @@ pub mod modern {
             self.inner.next_http_subscription_event(cx).await
         }
 
+        /// Returns the request ID owned by the active incremental catalog
+        /// listener started by [`Self::start_subscriptions_listener`].
+        #[must_use]
+        pub fn active_http_subscription_request_id(&self) -> Option<&RequestId> {
+            self.inner.active_http_subscription_request_id()
+        }
+
+        /// Returns the request ID owned by the active incremental Tasks
+        /// listener started by [`Self::open_final_task_subscription_listener`].
+        #[cfg(feature = "tasks")]
+        #[must_use]
+        pub fn active_final_task_subscription_request_id(&self) -> Option<&RequestId> {
+            self.inner.active_final_task_subscription_request_id()
+        }
+
+        /// Cancels the incremental HTTP catalog or Tasks listener owned by
+        /// `request_id`, returning `true` when a matching listener was retired.
+        ///
+        /// Performs no network write, preserves sibling listeners and ordinary
+        /// requests, and discards buffered events from the retired response.
+        pub fn cancel_http_subscription(&mut self, request_id: &RequestId) -> bool {
+            self.inner.cancel_http_subscription(request_id)
+        }
+
         /// Opens and collects one typed final subscriptions listener.
         pub async fn listen_subscriptions(
             &mut self,
@@ -10845,6 +11375,38 @@ pub mod modern {
         #[must_use]
         pub const fn protocol_policy(&self) -> ModernOnly {
             ModernOnly
+        }
+
+        /// Installs default-deny request-scope authorization ahead of
+        /// application middleware and handlers on ordinary dispatch paths.
+        ///
+        /// Also installs original-operation and management Task authorization
+        /// when local or proxied Tasks are configured. Share the same
+        /// [`ScopeRequestPolicy`] with [`HttpSecurityPolicy::with_scope_authorization`]
+        /// when serving secured HTTP/HTTPS. See
+        /// [`fastmcp_server::Server::with_scope_authorization`] for full
+        /// authentication, Task, and non-OAuth error semantics.
+        pub fn with_scope_authorization(self, policy: ScopeRequestPolicy) -> McpResult<Self> {
+            self.inner
+                .with_scope_authorization(policy)
+                .map(|inner| Self { inner })
+        }
+
+        /// Installs named-operation and method scope authorization ahead of
+        /// application caches, middleware, and handlers on ordinary dispatch
+        /// paths.
+        ///
+        /// Calling twice intersects policies. Unknown targets and insufficient
+        /// grants return the same wire error. See
+        /// [`fastmcp_server::Server::with_operation_scope_authorization`] for
+        /// Task authorization and boundary guarantees.
+        pub fn with_operation_scope_authorization(
+            self,
+            policy: OperationScopePolicy,
+        ) -> McpResult<Self> {
+            self.inner
+                .with_operation_scope_authorization(policy)
+                .map(|inner| Self { inner })
         }
 
         /// Returns final discovery metadata.
@@ -11978,6 +12540,36 @@ pub mod legacy_2024 {
         #[must_use]
         pub const fn protocol_policy(&self) -> ProtocolPolicy {
             ProtocolPolicy::LegacyOnly
+        }
+
+        /// Installs default-deny request-scope authorization ahead of
+        /// application middleware and handlers on exact-2024 dispatch paths.
+        ///
+        /// See [`fastmcp_server::Server::with_scope_authorization`] for full
+        /// authentication and error semantics.
+        pub fn with_scope_authorization(
+            self,
+            policy: crate::ScopeRequestPolicy,
+        ) -> McpResult<Self> {
+            self.inner
+                .with_scope_authorization(policy)
+                .map(|inner| Self { inner })
+        }
+
+        /// Installs named-operation and method scope authorization ahead of
+        /// application caches, middleware, and handlers on exact-2024 dispatch
+        /// paths.
+        ///
+        /// Calling twice intersects policies. See
+        /// [`fastmcp_server::Server::with_operation_scope_authorization`] for
+        /// unknown-target parity and boundary guarantees.
+        pub fn with_operation_scope_authorization(
+            self,
+            policy: crate::OperationScopePolicy,
+        ) -> McpResult<Self> {
+            self.inner
+                .with_operation_scope_authorization(policy)
+                .map(|inner| Self { inner })
         }
 
         /// Serves exact MCP 2024-11-05 over one bounded in-process connection.
@@ -15375,6 +15967,7 @@ pub mod prelude {
         FinalResourceUpdatedNotificationParams,
         FinalSubscriptionsAcknowledgedNotificationParams,
         FinalToolOutcome,
+        HttpAdmissionLimits,
         HttpClient,
         HttpClientError,
         HttpEndpointBundle,
@@ -15388,6 +15981,8 @@ pub mod prelude {
         HttpRequest,
         HttpRequestHandler,
         HttpResponse,
+        HttpSecurityError,
+        HttpSecurityPolicy,
         HttpServerConfig,
         HttpServerShutdown,
         HttpShutdownSettlement,
@@ -15446,6 +16041,9 @@ pub mod prelude {
         ModernHttpSubscriptionListener,
         ModernHttpSubscriptionTermination,
         NegotiatedExtensionSet,
+        OperationScopePolicy,
+        OperationScopePolicyError,
+        OperationScopeRejection,
         // Outcome types (4-valued result)
         Outcome,
         OutcomeExt,
@@ -15462,6 +16060,7 @@ pub mod prelude {
         RequestId,
         RequestTimeoutPolicy,
         RequestTimeoutSource,
+        RequiredScopes,
         Resource,
         ResourceContent,
         ResponseCachingMiddleware,
@@ -15470,6 +16069,14 @@ pub mod prelude {
         Role,
         RootsProvider,
         SchemaAdmissionError,
+        ScopeImplicationPolicy,
+        ScopePolicyAuthProvider,
+        ScopePolicyError,
+        ScopeRequestPolicy,
+        ScopeRequestPolicyError,
+        ScopeRequestRejection,
+        ScopedOperation,
+        SecuredHttpIoLimits,
         ServerBehavior,
         ServerBehaviorRegistry,
         ServerConfig,
@@ -15483,10 +16090,12 @@ pub mod prelude {
         ServerHttpSseResponse,
         ServerNotification,
         SlidingWindowRateLimitingMiddleware,
+        SseAuthorizationError,
         SseEndOfStream,
         SseEvent,
         SseLimits,
         SseParseError,
+        SseRevalidationPolicy,
         StaticTokenVerifier,
         StdioSubscriptionEvent,
         StreamableHttpRequestIngress,

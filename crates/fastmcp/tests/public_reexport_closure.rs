@@ -2825,3 +2825,456 @@ fn facade_modern_http_reviewed_parameter_headers_end_to_end_closure() {
         .join()
         .expect("header HTTP server settled cleanly");
 }
+
+/// Live end-to-end consumer-position proof for `modern::Server::with_scope_authorization`,
+/// `modern::Server::with_operation_scope_authorization`, `ScopeImplicationPolicy`,
+/// `ScopePolicyAuthProvider`, `ScopeRequestPolicy`, `OperationScopePolicy`,
+/// `ScopedOperation`, `RequiredScopes`, `HttpSecurityPolicy::with_scope_authorization`,
+/// and `HttpSecurityPolicy::with_sse_revalidation` with five RH-5 planted negatives.
+#[test]
+fn facade_server_scope_and_operation_authorization_end_to_end_closure() {
+    use asupersync::runtime::{RuntimeBuilder, reactor::create_reactor};
+    use fastmcp_rust::http_admission::HttpEndpointConfig;
+    use fastmcp_rust::modern::{
+        HttpAdmissionLimits, HttpSecurityError, HttpSecurityPolicy, OperationScopePolicy,
+        PROTOCOL_VERSION, RequiredScopes, ScopeImplicationPolicy, ScopePolicyAuthProvider,
+        ScopePolicyError, ScopeRequestPolicy, ScopedOperation, ServerBuilder,
+        SseRevalidationPolicy, ToolHandler,
+    };
+    use fastmcp_rust::{
+        AuthContext, Content, HttpMethod, HttpRequest, HttpServerConfig, McpContext, McpResult,
+        ServerHttpEndpointResponse, StaticTokenVerifier, TokenAuthProvider, Tool, json,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // PLANTED NEGATIVE 1 (RH-5): cyclic implication graph is refused fail-closed.
+    assert_eq!(
+        ScopeImplicationPolicy::new(
+            1,
+            vec![
+                ("a".to_owned(), "b".to_owned()),
+                ("b".to_owned(), "a".to_owned()),
+            ],
+        )
+        .err(),
+        Some(ScopePolicyError::CyclicImplication)
+    );
+
+    let implications = ScopeImplicationPolicy::new(
+        1,
+        vec![
+            ("admin".to_owned(), "write".to_owned()),
+            ("write".to_owned(), "read".to_owned()),
+        ],
+    )
+    .expect("acyclic scope implications");
+
+    let required = |scopes: &[&str]| {
+        RequiredScopes::new(scopes.iter().map(|s| (*s).to_owned()).collect())
+            .expect("valid required scopes")
+    };
+    let method_policy = ScopeRequestPolicy::new(
+        1,
+        implications.clone(),
+        vec![
+            ("tools/list".to_owned(), required(&["read"])),
+            ("tools/call".to_owned(), required(&["read"])),
+        ],
+    )
+    .expect("valid method policy");
+    let operation_policy = OperationScopePolicy::new(
+        1,
+        method_policy,
+        vec![
+            (
+                ScopedOperation::ToolCall("read_doc".to_owned()),
+                required(&["read"]),
+            ),
+            (
+                ScopedOperation::ToolCall("write_doc".to_owned()),
+                required(&["write"]),
+            ),
+        ],
+    )
+    .expect("valid operation scope policy");
+    let adapted_request_policy =
+        ScopeRequestPolicy::for_operations(operation_policy.clone()).expect("adapted policy");
+
+    let revalidation = SseRevalidationPolicy::new(
+        Duration::from_millis(50),
+        Duration::from_millis(25),
+        8,
+    )
+    .expect("valid SSE revalidation policy");
+    let base_security = HttpSecurityPolicy::new(
+        HttpEndpointConfig::new(
+            "/mcp",
+            HttpAdmissionLimits::new(32, 8192, 65536).expect("valid admission limits"),
+        )
+        .expect("valid endpoint config"),
+        "https://scope-closure.example",
+        vec![],
+    )
+    .expect("valid HTTP security policy");
+    let security = base_security
+        .with_scope_authorization(adapted_request_policy.clone())
+        .expect("install first scope policy")
+        .with_sse_revalidation(revalidation)
+        .expect("install SSE revalidation");
+
+    // PLANTED NEGATIVE 2 (RH-5): installing a second scope policy on the same
+    // HttpSecurityPolicy fails closed rather than replacing or widening policy.
+    assert_eq!(
+        security
+            .clone()
+            .with_scope_authorization(adapted_request_policy.clone())
+            .err(),
+        Some(HttpSecurityError::InvalidPolicy)
+    );
+
+    struct CountingTool {
+        name: &'static str,
+        invocations: Arc<AtomicUsize>,
+    }
+
+    impl ToolHandler for CountingTool {
+        fn definition(&self) -> Tool {
+            Tool {
+                name: self.name.to_owned(),
+                description: Some("counting scope-gated tool".to_owned()),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                icon: None,
+                version: None,
+                tags: vec![],
+                annotations: None,
+            }
+        }
+
+        fn call(&self, _ctx: &McpContext, _arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+            let count = self.invocations.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(vec![Content::Text {
+                text: format!("{}:{count}", self.name),
+            }])
+        }
+    }
+
+    let read_invocations = Arc::new(AtomicUsize::new(0));
+    let write_invocations = Arc::new(AtomicUsize::new(0));
+
+    let make_auth_provider = || {
+        let mut admin_facts = AuthContext::with_subject("alice-admin");
+        admin_facts.scopes = vec!["admin".to_owned()];
+        let mut reader_facts = AuthContext::with_subject("bob-reader");
+        reader_facts.scopes = vec!["read".to_owned()];
+        let verifier = StaticTokenVerifier::new([
+            ("admin-token-secret", admin_facts),
+            ("reader-token-secret", reader_facts),
+        ])
+        .expect("static token verifier");
+        ScopePolicyAuthProvider::new(TokenAuthProvider::new(verifier), implications.clone())
+    };
+
+    let build_server = || {
+        ServerBuilder::new("facade-scope-closure", "1.0.0")
+            .http_config(HttpServerConfig::new().mcp_path("/mcp").max_connections(4))
+            .auth_provider(make_auth_provider())
+            .tool(CountingTool {
+                name: "read_doc",
+                invocations: Arc::clone(&read_invocations),
+            })
+            .tool(CountingTool {
+                name: "write_doc",
+                invocations: Arc::clone(&write_invocations),
+            })
+            .build()
+    };
+
+    let ordinary_endpoint = build_server()
+        .with_operation_scope_authorization(operation_policy)
+        .expect("install operation scope authorization on modern::Server")
+        .into_http_endpoint()
+        .expect("build ordinary HTTP endpoint");
+
+    let secured_endpoint = build_server()
+        .with_scope_authorization(adapted_request_policy)
+        .expect("install adapted scope authorization on modern::Server")
+        .into_http_endpoint()
+        .expect("build secured HTTP endpoint");
+
+    let make_tool_request = |id: i64, token: Option<&str>, tool_name: &str| {
+        let mut req = HttpRequest::new(HttpMethod::Post, "/mcp")
+            .with_header("host", "scope-closure.example")
+            .with_header("content-type", "application/json")
+            .with_header("accept", "application/json")
+            .with_header("mcp-protocol-version", PROTOCOL_VERSION)
+            .with_header("mcp-method", "tools/call")
+            .with_header("mcp-name", tool_name)
+            .with_body(
+                serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool_name,
+                        "arguments": {},
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+                            "io.modelcontextprotocol/clientCapabilities": {},
+                        }
+                    }
+                }))
+                .expect("serialize tool call"),
+            );
+        if let Some(bearer) = token {
+            req = req.with_header("authorization", format!("Bearer {bearer}"));
+        }
+        req
+    };
+
+    let rt = RuntimeBuilder::current_thread()
+        .with_reactor(create_reactor().expect("scope test reactor"))
+        .blocking_threads(1, 4)
+        .build()
+        .expect("scope test runtime");
+
+    rt.block_on(async move {
+        let cx = fastmcp_rust::Cx::current().expect("scope test Cx");
+
+        // POSITIVE 1 (ordinary dispatch via modern::Server::with_operation_scope_authorization):
+        // "admin" implies "write" and "read", so write_doc succeeds.
+        let mut session = ordinary_endpoint
+            .open_session(&cx)
+            .expect("open ordinary session");
+        let resp = Box::pin(session.handle_async(
+            &cx,
+            make_tool_request(1, Some("admin-token-secret"), "write_doc"),
+        ))
+        .await
+        .expect("ordinary admin write_doc");
+        let ServerHttpEndpointResponse::Immediate(http_resp) = resp else {
+            panic!("expected immediate JSON response");
+        };
+        assert_eq!(http_resp.status.0, 200);
+        let doc: serde_json::Value =
+            serde_json::from_slice(&http_resp.body).expect("parse ordinary response");
+        assert_eq!(doc["result"]["content"][0]["text"], "write_doc:1");
+        assert_eq!(write_invocations.load(Ordering::SeqCst), 1);
+
+        // PLANTED NEGATIVE 3 (RH-5, ordinary dispatch): reader-only token calling
+        // write_doc is rejected before handler execution (write_invocations unchanged).
+        let resp = Box::pin(session.handle_async(
+            &cx,
+            make_tool_request(2, Some("reader-token-secret"), "write_doc"),
+        ))
+        .await
+        .expect("ordinary reader write_doc response");
+        let ServerHttpEndpointResponse::Immediate(http_resp) = resp else {
+            panic!("expected immediate JSON error response");
+        };
+        let doc: serde_json::Value =
+            serde_json::from_slice(&http_resp.body).expect("parse denied response");
+        assert_eq!(doc["error"]["message"], "Operation is not permitted");
+        assert_eq!(
+            write_invocations.load(Ordering::SeqCst),
+            1,
+            "denied reader call must not invoke write_doc"
+        );
+
+        // PLANTED NEGATIVE 4 (RH-5, ordinary dispatch): reader-only token calling
+        // an unconfigured/unknown tool returns the identical opaque error.
+        let resp = Box::pin(session.handle_async(
+            &cx,
+            make_tool_request(3, Some("reader-token-secret"), "unknown_tool"),
+        ))
+        .await
+        .expect("ordinary unknown tool response");
+        let ServerHttpEndpointResponse::Immediate(http_resp) = resp else {
+            panic!("expected immediate JSON error response");
+        };
+        let doc: serde_json::Value =
+            serde_json::from_slice(&http_resp.body).expect("parse unknown tool response");
+        assert_eq!(doc["error"]["message"], "Operation is not permitted");
+        session.close(&cx).await;
+
+        // POSITIVE 2 (secured HTTP via HttpSecurityPolicy::with_scope_authorization +
+        // modern::Server::with_scope_authorization): reader token calls read_doc.
+        let secured_ok = Box::pin(secured_endpoint.handle_secured_async(
+            &cx,
+            &security,
+            make_tool_request(4, Some("reader-token-secret"), "read_doc"),
+        ))
+        .await
+        .expect("secured read_doc");
+        assert_eq!(secured_ok.response().status.0, 200);
+        assert_eq!(read_invocations.load(Ordering::SeqCst), 1);
+
+        // PLANTED NEGATIVE 5 (RH-5, secured HTTP): identical reader token calling
+        // write_doc receives HTTP 403 empty body; anonymous receives HTTP 401;
+        // handler invocation counters remain strictly unchanged.
+        let secured_forbidden = Box::pin(secured_endpoint.handle_secured_async(
+            &cx,
+            &security,
+            make_tool_request(5, Some("reader-token-secret"), "write_doc"),
+        ))
+        .await
+        .expect("secured forbidden response");
+        assert_eq!(secured_forbidden.response().status.0, 403);
+        assert!(secured_forbidden.response().body.is_empty());
+        assert_eq!(write_invocations.load(Ordering::SeqCst), 1);
+
+        let secured_anon = Box::pin(secured_endpoint.handle_secured_async(
+            &cx,
+            &security,
+            make_tool_request(6, None, "read_doc"),
+        ))
+        .await
+        .expect("secured unauthorized response");
+        assert_eq!(secured_anon.response().status.0, 401);
+        assert_eq!(read_invocations.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// Live end-to-end consumer-position proof for `modern::HttpClient::instructions`,
+/// `active_http_subscription_request_id`, and `cancel_http_subscription` with
+/// an RH-5 planted negative verifying an unrelated request ID leaves the active
+/// subscription untouched.
+#[test]
+fn facade_modern_http_client_instructions_and_subscription_cancel_closure() {
+    use asupersync::runtime::{RuntimeBuilder, reactor::create_reactor};
+    use fastmcp_rust::modern::{
+        ClientBuilder, RequestId, ServerBuilder, SseLimits, SubscriptionFilter,
+    };
+    use fastmcp_rust::{HttpServerConfig, OperatorLifecycle, OperatorSnapshotSource};
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let server_thread = std::thread::spawn(move || {
+        let rt = RuntimeBuilder::current_thread()
+            .with_reactor(create_reactor().expect("sub-cancel server reactor"))
+            .blocking_threads(0, 4)
+            .build()
+            .expect("sub-cancel server runtime");
+        rt.block_on(async move {
+            let cx = fastmcp_rust::Cx::current().expect("sub-cancel server Cx");
+            let bound = ServerBuilder::new("facade-sub-cancel", "1.0.0")
+                .instructions("Use facade scope rules")
+                .http_config(HttpServerConfig::new().max_connections(4))
+                .build()
+                .bind_http(&cx, "127.0.0.1:0")
+                .await
+                .expect("bind loopback HTTP server");
+            let addr = bound.local_addr().expect("HTTP local addr");
+            let operator = bound.operator_handle();
+            let serve_cx = cx.clone();
+            let mut serve_task = cx
+                .spawn(move |_| async move { bound.serve(&serve_cx).await })
+                .expect("spawn HTTP serve");
+            let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !operator
+                .operator_snapshot()
+                .is_ok_and(|snap| snap.lifecycle() == OperatorLifecycle::Running)
+            {
+                assert!(std::time::Instant::now() < ready_deadline);
+                asupersync::time::sleep(cx.now(), Duration::from_millis(5)).await;
+            }
+            let _ = ready_tx.send((addr, cx.clone()));
+            while cx.checkpoint().is_ok() {
+                asupersync::time::sleep(cx.now(), Duration::from_millis(10)).await;
+            }
+            let _ = operator.begin_drain();
+            let _ = serve_task.join(&cx).await;
+        });
+    });
+
+    struct ServerGuard {
+        cx: fastmcp_rust::Cx,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for ServerGuard {
+        fn drop(&mut self) {
+            self.cx.set_cancel_requested(true);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let (addr, server_cx) = ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sub-cancel HTTP server ready");
+    let mut guard = ServerGuard {
+        cx: server_cx,
+        thread: Some(server_thread),
+    };
+    let endpoint = CanonicalHttpUrl::parse(&format!("http://{addr}/mcp")).expect("loopback URL");
+
+    let rt = RuntimeBuilder::current_thread()
+        .with_reactor(create_reactor().expect("sub-cancel client reactor"))
+        .blocking_threads(0, 2)
+        .build()
+        .expect("sub-cancel client runtime");
+
+    rt.block_on(async move {
+        let cx = fastmcp_rust::Cx::current().expect("sub-cancel client Cx");
+        let mut client = ClientBuilder::new()
+            .connect_http_with_cx(&cx, endpoint)
+            .await
+            .expect("connect modern::HttpClient");
+
+        // POSITIVE 1: instructions retained from final discovery are accessible.
+        assert_eq!(client.instructions(), Some("Use facade scope rules"));
+        assert_eq!(client.active_http_subscription_request_id(), None);
+
+        // POSITIVE 2: starting an incremental catalog listener publishes its request ID.
+        client
+            .start_subscriptions_listener(
+                &cx,
+                SubscriptionFilter {
+                    tools_list_changed: Some(true),
+                    ..SubscriptionFilter::default()
+                },
+                SseLimits::new(4_096, 65_536, 16).expect("bounded SSE limits"),
+            )
+            .await
+            .expect("start incremental HTTP catalog listener");
+        let active_id = client
+            .active_http_subscription_request_id()
+            .cloned()
+            .expect("active subscription request ID must be retained");
+
+        // PLANTED NEGATIVE (RH-5): cancelling with a non-matching request ID
+        // returns false and leaves the active listener untouched.
+        let wrong_id = RequestId::String("not-the-active-listener".to_owned());
+        assert!(
+            !client.cancel_http_subscription(&wrong_id),
+            "non-matching request ID must not retire the active HTTP listener"
+        );
+        assert_eq!(
+            client.active_http_subscription_request_id(),
+            Some(&active_id),
+            "failed cancel must leave active listener state unchanged"
+        );
+
+        // POSITIVE 3: cancelling with the active request ID retires the listener
+        // once, clears the active ID, and leaves ordinary RPCs usable.
+        assert!(client.cancel_http_subscription(&active_id));
+        assert_eq!(client.active_http_subscription_request_id(), None);
+        assert!(!client.cancel_http_subscription(&active_id));
+
+        let tools = client
+            .list_tools(&cx, None)
+            .await
+            .expect("ordinary RPC must succeed after retiring incremental listener");
+        assert!(tools.tools.is_empty());
+    });
+
+    guard.cx.set_cancel_requested(true);
+    guard
+        .thread
+        .take()
+        .expect("sub-cancel server handle")
+        .join()
+        .expect("sub-cancel HTTP server settled cleanly");
+}
