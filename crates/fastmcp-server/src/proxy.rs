@@ -20,6 +20,17 @@ use websocket::PreparedProxyWebSocketLegacyPoll;
 #[cfg(all(feature = "websocket", feature = "tasks"))]
 use websocket::{PreparedProxyWebSocketTaskListener, PreparedProxyWebSocketTaskRequest};
 
+// The upstream client must use the same root store as this crate. The other
+// `proxy-*` pairings fail to compile when mismatched, because this module calls
+// client items that exist only under the client's feature. Root selection is
+// internal to the client, so this pairing needs an explicit check.
+#[cfg(feature = "native-tls-roots")]
+const _: () = assert!(
+    fastmcp_client::NATIVE_TLS_ROOTS,
+    "fastmcp-server: `proxy` with `native-tls-roots` needs fastmcp-client's \
+     `native-tls-roots` as well; enable the `proxy-native-tls-roots` feature"
+);
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(feature = "tasks")]
 use std::collections::{BTreeSet, VecDeque};

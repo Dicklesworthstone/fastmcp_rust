@@ -2,7 +2,7 @@
 name = "fastmcp-server"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 rust-version.workspace = true
 description = "MCP server implementation for FastMCP"
 repository.workspace = true
@@ -14,9 +14,27 @@ categories = ["network-programming", "development-tools"]
 exclude = ["src/docket.rs"]
 
 [features]
-default = ["legacy-2024-11-05", "console"]
+# `fastmcp-console/legacy-2024-11-05` keeps the default profile's resolved
+# feature graph what it was when `legacy-2024-11-05` forwarded to the console
+# through a weak `fastmcp-console?/` reference. It selects only the console's
+# protocol renderer modules, which this crate does not use.
+default = [
+    "legacy-2024-11-05",
+    "console",
+    "tls",
+    "fastmcp-console/legacy-2024-11-05",
+]
+# Native HTTPS listener (`Server::bind_secured_https`/`serve_secured_https`)
+# and the transport's TLS clients. A stdio-only embedding disables defaults to
+# drop rustls/ring/webpki-roots (and ring's C build) from its graph; features
+# that cannot work without TLS below select it themselves.
+tls = ["fastmcp-transport/tls", "asupersync/tls"]
 # Headless embeddings can omit terminal rendering without losing protocol
 # logging, statistics, or any selected transport/extension implementation.
+# The era features below do not reach the console: they gate only its
+# protocol renderers (`client`, `handlers`, `tables`), which this crate neither
+# uses nor re-exports. A consumer that renders with them enables them on its
+# own `fastmcp-console` dependency, as the facade and fastmcp-cli do.
 console = ["dep:fastmcp-console", "log-timestamps"]
 # RFC 3339 prefix on framework-generated legacy protocol log messages.
 # Headless servers may opt in independently of terminal rendering.
@@ -27,19 +45,9 @@ log-timestamps = ["dep:chrono"]
 legacy-2024-11-05 = [
     "fastmcp-protocol/legacy-2024-11-05",
     "fastmcp-transport/legacy-2024-11-05",
-    "fastmcp-console?/legacy-2024-11-05",
-    "fastmcp-client?/legacy-2024-11-05",
 ]
-# When proxy activates the optional client, keep its Tasks protocol surface in
-# lockstep with the server. The `?` avoids adding a client dependency to a
-# server that enables Tasks without proxy support.
-tasks = [
-    "dep:chrono",
-    "fastmcp-protocol/tasks",
-    "fastmcp-console?/tasks",
-    "fastmcp-client?/tasks",
-]
-apps = ["fastmcp-protocol/apps", "fastmcp-console?/apps", "dep:html5ever"]
+tasks = ["dep:chrono", "fastmcp-protocol/tasks"]
+apps = ["fastmcp-protocol/apps", "dep:html5ever"]
 # Typed, capability-restricted out-of-tree extension handlers. This does not
 # activate an extension without explicit installation and per-request negotiation.
 extension-authoring = []
@@ -51,25 +59,52 @@ enterprise-auth = ["jwt-resource-auth"]
 # server code.
 oauth-client-credentials = ["builtin-auth-server"]
 builtin-auth-server = ["fastmcp-protocol/jose", "dep:argon2"]
-proxy = ["dep:fastmcp-client"]
-# Opt in to host-provisioned root certificates for native HTTPS egress. Do not
-# activate the optional proxy client merely to select the shared TLS root policy.
-native-tls-roots = ["asupersync/tls-native-roots", "fastmcp-client?/native-tls-roots"]
+# The upstream client is HTTPS-capable unconditionally, so proxying implies TLS.
+#
+# LOCKSTEP. The optional client must carry the same era, transport and root
+# features as this crate. Measured: with `fastmcp-protocol/tasks` on and the
+# client's own `tasks` off, fastmcp-client does not compile (E0004 in its result
+# cache), and this crate's proxy calls client items that exist only under the
+# client's `legacy-2024-11-05` (E0432/E0599) and `websocket-experimental`
+# (E0425/E0432). Root selection is internal to the client, so for
+# `native-tls-roots` src/proxy.rs asserts `fastmcp_client::NATIVE_TLS_ROOTS` at
+# compile time instead. Each pairing is therefore an explicit `proxy-*` feature
+# below that enables both halves. No other feature names the client: a weak
+# `fastmcp-client?/` reference would put the client and its TLS stack into the
+# Cargo.lock of every consumer, including one that never enables `proxy`.
+# Combining `proxy` with a base feature instead of its `proxy-*` feature does
+# not compile unless the client's feature comes from elsewhere in the graph, as
+# it does under the facade and fastmcp-cli.
+proxy = ["dep:fastmcp-client", "tls"]
+# Opt in to host-provisioned root certificates for native HTTPS egress. Never
+# activates the optional proxy client; with `proxy`, use `proxy-native-tls-roots`.
+native-tls-roots = ["tls", "asupersync/tls-native-roots"]
 proxy-legacy = [
     "proxy",
     "legacy-2024-11-05",
     "fastmcp-client/legacy-2024-11-05",
 ]
-proxy-tasks = ["proxy", "tasks"]
+proxy-tasks = ["proxy", "tasks", "fastmcp-client/tasks"]
+# Native roots for this crate and for the proxy's upstream client.
+proxy-native-tls-roots = [
+    "proxy",
+    "native-tls-roots",
+    "fastmcp-client/native-tls-roots",
+]
 # Enables the server-owned WebSocket listener and HTTP Upgrade bridge.
-websocket = [
-    "fastmcp-transport/websocket-experimental",
-    "fastmcp-client?/websocket-experimental",
+websocket = ["fastmcp-transport/websocket-experimental"]
+# The listener plus `ProxyClient::from_websocket` upstreams.
+proxy-websocket = [
+    "proxy",
+    "websocket",
+    "fastmcp-client/websocket-experimental",
 ]
 # Retained while the facade's caller-upgraded transport profile remains named
 # `websocket-experimental`; it does not enable the turnkey listener.
 websocket-experimental = ["fastmcp-transport/websocket-experimental"]
-jwt-resource-auth = ["fastmcp-protocol/jose"]
+# JWKS refresh and token introspection fetch over the transport's guarded
+# HTTPS client, which exists only with TLS.
+jwt-resource-auth = ["fastmcp-protocol/jose", "tls"]
 
 [dependencies]
 fastmcp-core.workspace = true
@@ -143,11 +178,19 @@ path = "tests/proxy_websocket.rs"
 required-features = ["proxy", "websocket"]
 
 [[test]]
+# Drives `Server::bind_secured_https` over real TLS. Without `tls` that API and
+# asupersync's Rustls stack are absent, so the target cannot compile; the
+# stanza makes a TLS-off run skip it, and naming it explicitly refuse loudly.
+name = "https_native_listener"
+path = "tests/https_native_listener.rs"
+required-features = ["tls"]
+
+[[test]]
 # TASK-02-B's durability proofs (bd-mcp-task-02-b-x5r3). `FinalTaskStore`,
 # `InMemoryFinalTaskStore`, `FinalTaskSnapshot`, `FinalTaskWorkDescriptor` and
 # `FinalTaskRetentionDeadline` are all exported from `lib.rs` behind
 # `#[cfg(feature = "tasks")]`, and this package's default is
-# `["legacy-2024-11-05", "console"]`. Without this stanza the target is always built and
+# `["legacy-2024-11-05", "console", "tls"]`. Without this stanza the target is always built and
 # always fails E0432, breaking every other test target here.
 #
 # As above: this stanza is exactly why the runner card must pass

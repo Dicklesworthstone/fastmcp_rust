@@ -2,7 +2,7 @@
 name = "fastmcp-rust"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 rust-version.workspace = true
 description = "Asupersync-based MCP framework for Rust"
 repository.workspace = true
@@ -117,11 +117,14 @@ testing-lab = ["testing", "asupersync/test-internals"]
 [dependencies]
 fastmcp-core.workspace = true
 fastmcp-protocol.workspace = true
-fastmcp-transport.workspace = true
+# The facade re-exports asupersync's TLS types and depends on the always-TLS
+# client, so it keeps TLS in every profile. TLS-free (stdio-only) embeddings
+# depend on fastmcp-server/fastmcp-transport directly with defaults disabled.
+fastmcp-transport = { workspace = true, features = ["tls"] }
 # The facade exposes console configuration in every era namespace. Its
 # existing rendering surface remains enabled; headless embeddings depend on
 # fastmcp-server directly with default-features = false.
-fastmcp-server = { workspace = true, default-features = false, features = ["console"] }
+fastmcp-server = { workspace = true, default-features = false, features = ["console", "tls"] }
 # Keep the facade's ModernOnly graph free of the component's default
 # exact-2024 adapter. The explicit facade forwarding feature above is the
 # sole owner of that legacy selection.

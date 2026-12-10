@@ -39,6 +39,13 @@
 
 #![forbid(unsafe_code)]
 
+/// The JSON library whose `Value` appears throughout this crate's public types
+/// (tool input schemas, arguments, structured content). Re-exported so a
+/// consumer can name those types without declaring its own `serde_json`
+/// dependency, which could otherwise resolve to a different version than the
+/// one these types are built from.
+pub use serde_json;
+
 pub mod common_types;
 #[cfg(feature = "jose")]
 pub mod dpop;

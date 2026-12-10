@@ -1482,7 +1482,7 @@ fn readme_asupersync_pin_console_license_and_conformance_versions_match_workspac
     let console_readme = read(&root.join("crates/fastmcp-console/README.md"));
     assert!(
         !console_readme_contradicts_license(&console_readme),
-        "crates/fastmcp-console/README.md must not claim dual MIT/Apache-2.0 when Cargo.toml uses license-file = \"LICENSE\""
+        "crates/fastmcp-console/README.md must not claim dual MIT/Apache-2.0 when Cargo.toml declares license = \"LicenseRef-MIT-OpenAI-Anthropic-Rider\""
     );
     assert!(
         console_readme.contains("LICENSE"),

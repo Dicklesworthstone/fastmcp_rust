@@ -11243,6 +11243,9 @@ impl BoundHttpServer {
                             ));
                             connection.await;
                         }
+                        // The modern-only connection future is too large to
+                        // hold inline on the task stack; box it like the
+                        // legacy arm above.
                         #[cfg(not(feature = "legacy-2024-11-05"))]
                         Box::pin(serve_modern_http_connection(
                             &connection_cx,
@@ -24307,6 +24310,8 @@ impl Server {
                     continue;
                 }
 
+                // Request timing feeds only the console renderer.
+                #[cfg(feature = "console")]
                 let start_time = Instant::now();
                 #[cfg(feature = "console")]
                 if let Some(renderer) = &worker_renderer {
@@ -24444,6 +24449,7 @@ impl Server {
                         break;
                     }
                 };
+                #[cfg(feature = "console")]
                 let duration = start_time.elapsed();
                 let Some(handled) = handled else {
                     if let Some(id) = request_id.as_ref() {
@@ -25081,6 +25087,8 @@ impl Server {
                                                 &task_modern_connection,
                                                 task_transport_authorization.clone(),
                                             );
+                                            // Timing feeds only the console renderer.
+                                            #[cfg(feature = "console")]
                                             let started = Instant::now();
                                             let notification_send = Arc::clone(&request_send);
                                             let notification_cx = request_cx.clone();

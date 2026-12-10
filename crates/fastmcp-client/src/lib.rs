@@ -121,6 +121,13 @@ mod session;
 pub mod sse;
 mod trace;
 
+/// Whether this build verifies HTTPS peers against the platform trust store
+/// (`native-tls-roots`) rather than the bundled WebPKI roots. Not application
+/// API: fastmcp-server asserts it at compile time, so that a proxy whose server
+/// side uses native roots cannot build with an upstream client that does not.
+#[doc(hidden)]
+pub const NATIVE_TLS_ROOTS: bool = cfg!(feature = "native-tls-roots");
+
 pub use builder::ClientBuilder;
 pub use cache::{
     CachePartitionKey, DEFAULT_FINAL_CACHE_CAPACITY, DEFAULT_FINAL_CACHE_MAX_BYTES,

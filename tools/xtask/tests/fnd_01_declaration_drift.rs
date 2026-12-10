@@ -74,9 +74,16 @@ const POLICY: &str = "evidence/fnd-01/dependency-verification.toml";
 /// outlive a rebase names the content. The shas above are a convenience for a
 /// reader who wants context, not the anchor.
 ///
-/// Thirteen drifts render as thirteen keys: the license VALUE drift ("MIT" -> gone)
-/// and the license KEY drift (`license.workspace` -> `license-file.workspace`)
-/// are one observation here, reported as `policy="MIT" tree="(key absent)"`.
+/// Thirteen drifts render as thirteen keys. The license drift is a VALUE drift
+/// only: the policy freezes `workspace_package_license = "MIT"`, while the tree
+/// declares the license it actually ships, the MIT text with the OpenAI/Anthropic
+/// rider, as the SPDX `LicenseRef-MIT-OpenAI-Anthropic-Rider` (the one custom
+/// reference the policy's license grammar admits). It is reported as
+/// `policy="MIT" tree="LicenseRef-MIT-OpenAI-Anthropic-Rider"`. The former KEY
+/// drift (members on `license-file.workspace` where the policy's member rule
+/// requires `license.workspace`) was visible here only as the root key's
+/// absence; it is repaired now that every member inherits `license.workspace`.
+/// The value stays baselined until an FND-01 re-attestation.
 ///
 /// This baseline is itself a frozen constant and will rot — which is the exact
 /// defect this file exists to catch. So the test fails in BOTH directions: a new

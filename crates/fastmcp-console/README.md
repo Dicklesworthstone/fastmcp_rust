@@ -112,5 +112,6 @@ See `crates/fastmcp-console/examples`:
 ## License
 
 MIT License (with OpenAI/Anthropic Rider). Every workspace crate inherits the
-root `LICENSE` file through Cargo's `license-file = "LICENSE"` workspace
-metadata; see the repository root `LICENSE` for the exact terms.
+SPDX identifier `LicenseRef-MIT-OpenAI-Anthropic-Rider` through Cargo's
+`license.workspace = true` metadata; see the repository root `LICENSE` for the
+exact terms.

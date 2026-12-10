@@ -110,6 +110,8 @@ use std::{
 };
 use std::{net::SocketAddr, pin::Pin};
 
+#[cfg(feature = "tls")]
+use asupersync::tls::{TlsConnector, TlsStream};
 use asupersync::{
     Cx,
     bytes::{Bytes, BytesMut},
@@ -127,7 +129,6 @@ use asupersync::{
     },
     security::SecretString,
     sync::{Mutex, Notify, OwnedMutexGuard},
-    tls::{TlsConnector, TlsStream},
 };
 #[cfg(test)]
 use fastmcp_core::{WebSocketMask, draw_websocket_mask};
@@ -198,9 +199,12 @@ fn websocket_connect_error(cx: &Cx, error: WsConnectError) -> TransportError {
         WsConnectError::InvalidUrl(error) | WsConnectError::Handshake(error) => {
             websocket_handshake_error(error)
         }
+        #[cfg(feature = "tls")]
         WsConnectError::TlsRequired => websocket_invalid_data(
             "native ws connector received wss://; use connect_wss or connect_wss_with_connector",
         ),
+        #[cfg(not(feature = "tls"))]
+        WsConnectError::TlsRequired => crate::TlsFeatureDisabled::new("wss").into(),
         WsConnectError::Protocol(error) => websocket_invalid_data(error.to_string()),
     }
 }
@@ -209,6 +213,7 @@ fn websocket_handshake_error(error: HandshakeError) -> TransportError {
     websocket_invalid_data(error.to_string())
 }
 
+#[cfg(feature = "tls")]
 fn websocket_tls_error(error: impl std::fmt::Display) -> TransportError {
     websocket_invalid_data(format!("WebSocket TLS handshake failed: {error}"))
 }
@@ -1268,16 +1273,20 @@ impl AsyncWsClientTransport<TcpStream> {
     ///
     /// The connection, HTTP Upgrade, framing, masking, and close handshake are
     /// all owned by asupersync. `wss://` is deliberately rejected here so TLS
-    /// authentication cannot be bypassed accidentally; use
-    /// [`connect_wss`](AsyncWsClientTransport::connect_wss) or
-    /// [`connect_wss_with_connector`](AsyncWsClientTransport::connect_wss_with_connector)
-    /// for that scheme.
+    /// authentication cannot be bypassed accidentally; use `connect_wss` or
+    /// `connect_wss_with_connector` for that scheme. Those exist only with the
+    /// `tls` feature; without it a `wss://` URL fails before any contact with
+    /// [`TlsFeatureDisabled`](crate::TlsFeatureDisabled) (see
+    /// [`TransportError::tls_feature_disabled`]).
     pub async fn connect(cx: &Cx, url: &str) -> Result<Self, TransportError> {
         let parsed = WsUrl::parse(url).map_err(websocket_handshake_error)?;
         if parsed.tls {
+            #[cfg(feature = "tls")]
             return Err(websocket_invalid_data(
                 "wss:// requires AsyncWsClientTransport::connect_wss",
             ));
+            #[cfg(not(feature = "tls"))]
+            return Err(crate::TlsFeatureDisabled::new("wss").into());
         }
         websocket_checkpoint(cx)?;
         let address = websocket_socket_address(&parsed);
@@ -1299,6 +1308,8 @@ impl AsyncWsClientTransport<TcpStream> {
     }
 }
 
+/// `wss://` connectors. Requires the `tls` feature.
+#[cfg(feature = "tls")]
 impl AsyncWsClientTransport<TlsStream<TcpStream>> {
     /// Connects to a `wss://` endpoint using the built-in WebPKI root store.
     ///
@@ -1418,6 +1429,7 @@ impl AsyncWsClientTransport<TlsStream<TcpStream>> {
     }
 }
 
+#[cfg(feature = "tls")]
 fn validate_authenticated_websocket_url(url: &str) -> Result<(), TransportError> {
     let invalid = || websocket_invalid_data("invalid authenticated wss:// endpoint");
     if url.len() > FASTMCP_WEBSOCKET_MAX_HTTP_HEADER_SIZE
@@ -4378,6 +4390,7 @@ mod tests {
             .contains("authorization:"));
     }
 
+    #[cfg(feature = "tls")]
     #[test]
     fn authenticated_upgrade_composition_enforces_exact_header_bound() {
         let cx = Cx::for_testing();
@@ -4398,6 +4411,7 @@ mod tests {
         assert!(prepare_client_upgrade(&cx, &excessive, Some(&bearer)).is_err());
     }
 
+    #[cfg(feature = "tls")]
     #[test]
     fn public_authenticated_wss_refuses_invalid_endpoint_before_contact() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4708,6 +4722,93 @@ mod tests {
         });
         peer.join()
             .expect("loopback forbidden WebSocket peer completes");
+    }
+
+    /// Dials `wss://` through the plain connector at a live loopback listener
+    /// and returns the refusal plus whether the listener saw any connection.
+    fn refused_wss_connect() -> (TransportError, bool) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        listener
+            .set_nonblocking(true)
+            .expect("make loopback listener nonblocking");
+        let address = listener.local_addr().expect("read listener address");
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("build WebSocket client runtime");
+        let error = runtime.block_on(async {
+            let cx = Cx::current().expect("runtime installs a caller context");
+            let url = format!("wss://{address}/mcp");
+            match AsyncWsClientTransport::<TcpStream>::connect(&cx, &url).await {
+                Ok(_) => panic!("the plain connector must never complete a wss:// URL"),
+                Err(error) => error,
+            }
+        });
+        // The kernel completes a TCP handshake into the backlog even before
+        // accept, so any dial (TLS or a plaintext downgrade) would show here.
+        let contacted = match listener.accept() {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+            Err(error) => panic!("unexpected listener error: {error}"),
+        };
+        (error, contacted)
+    }
+
+    #[cfg(not(feature = "tls"))]
+    #[test]
+    fn wss_without_tls_feature_is_refused_typed_before_contact() {
+        let (error, contacted) = refused_wss_connect();
+        assert!(
+            !contacted,
+            "a TLS-free build must not dial a wss:// endpoint"
+        );
+        assert!(
+            matches!(error, TransportError::Io(ref source) if source.kind() == io::ErrorKind::Unsupported),
+            "the refusal must travel as an Unsupported I/O error: {error:?}"
+        );
+        let refusal = error
+            .tls_feature_disabled()
+            .expect("a wss:// refusal must carry the typed TlsFeatureDisabled");
+        assert_eq!(refusal.scheme(), "wss");
+        let message = error.to_string();
+        assert!(
+            message.contains("wss://") && message.contains("`tls` feature"),
+            "the message must name the scheme and the missing feature: {message}"
+        );
+
+        // The connector-error mapping refuses with the same typed value.
+        let mapped = websocket_connect_error(&Cx::for_testing(), WsConnectError::TlsRequired);
+        assert_eq!(
+            mapped
+                .tls_feature_disabled()
+                .map(crate::TlsFeatureDisabled::scheme),
+            Some("wss")
+        );
+        // Other errors never read as a TLS-feature refusal.
+        assert!(TransportError::Closed.tls_feature_disabled().is_none());
+        assert!(
+            TransportError::Io(io::Error::new(io::ErrorKind::Unsupported, "other"))
+                .tls_feature_disabled()
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn wss_through_plain_connector_with_tls_feature_points_at_connect_wss() {
+        let (error, contacted) = refused_wss_connect();
+        assert!(
+            !contacted,
+            "the plain connector must not dial a wss:// endpoint"
+        );
+        assert!(
+            error.tls_feature_disabled().is_none(),
+            "a TLS-enabled build never reports the tls feature as missing: {error:?}"
+        );
+        assert!(
+            matches!(error, TransportError::Io(ref source) if source.kind() == io::ErrorKind::InvalidData),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("connect_wss"), "{error}");
     }
 
     fn virtual_socket_pair() -> (

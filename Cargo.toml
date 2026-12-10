@@ -17,7 +17,7 @@ members = [
 [workspace.package]
 version = "0.15.0"
 edition = "2024"
-license-file = "LICENSE"
+license = "LicenseRef-MIT-OpenAI-Anthropic-Rider"
 # Cargo lower-bound check only; the supported compiler is the dated nightly
 # pinned in rust-toolchain.toml (nightly-2026-12-02 / rustc 1.102.0-nightly).
 rust-version = "1.100"
@@ -112,7 +112,9 @@ trybuild = { version = "=1.0.126", default-features = false }
 # Internal crates
 fastmcp-rust = { version = "0.15.0", path = "crates/fastmcp" }
 fastmcp-core = { version = "0.15.0", path = "crates/fastmcp-core" }
-fastmcp-transport = { version = "0.15.0", path = "crates/fastmcp-transport" }
+# Defaults off so a stdio-only embedding can omit the transport's `tls` feature
+# (and with it rustls/ring/webpki-roots/cc). Members needing TLS request it.
+fastmcp-transport = { version = "0.15.0", path = "crates/fastmcp-transport", default-features = false }
 fastmcp-protocol = { version = "0.15.0", path = "crates/fastmcp-protocol" }
 fastmcp-server = { version = "0.15.0", path = "crates/fastmcp-server", default-features = false }
 fastmcp-client = { version = "0.15.0", path = "crates/fastmcp-client", default-features = false }

@@ -850,6 +850,37 @@ the console by default. Use `fastmcp-server` directly for a headless build.
 This feature selection does not change the transport qualification boundaries
 described above.
 
+### TLS-free (stdio-only) embeddings (current source tree)
+
+`fastmcp-transport` and `fastmcp-server` each carry a default-on `tls` feature
+that selects asupersync's Rustls stack and WebPKI roots. An embedding that never
+speaks HTTPS or `wss://`, such as a stdio-only server, can disable it, which
+removes `rustls`, `rustls-webpki`, `webpki-roots`, `ring`, `untrusted` and the
+`cc` C-compiler build dependency from its graph:
+
+```toml
+[dependencies]
+fastmcp-server = { git = "https://github.com/Dicklesworthstone/fastmcp_rust", default-features = false, features = ["legacy-2024-11-05"] }
+```
+
+Disabling `tls` removes the TLS stack only. `builtin-auth-server` and
+`oauth-client-credentials` still link `ring` (and its `cc` build step) for JOSE
+signing through `fastmcp-protocol`'s `jose` feature, and `tasks` adds `cc` only
+on the Haiku target, as a build dependency of `chrono`'s time-zone lookup.
+
+Without `tls`, stdio, plain `http://` and `ws://` transports and the plaintext
+`Server::bind_secured_http` listener are unchanged. Native HTTPS
+(`Server::bind_secured_https` and `Server::serve_secured_https`) and the
+transport's guarded HTTPS fetcher (`GuardedHttpFetcher`, `GuardedRootSet`) are
+not compiled. A `wss://` URL passed to `AsyncWsClientTransport::connect` is
+refused before any network contact. The refusal is a `TransportError::Io` of kind
+`Unsupported`; `TransportError::tls_feature_disabled()` returns the
+`TlsFeatureDisabled` reason naming the missing feature. It is never downgraded
+to plaintext. Features that need TLS (`proxy`, `jwt-resource-auth` and therefore
+`enterprise-auth`, `native-tls-roots`) enable it themselves. `fastmcp-client`,
+the `fastmcp-rust` facade and `fastmcp-cli` always build with TLS, so their
+dependency graphs are unchanged.
+
 ### Asynchronous server startup and cleanup (current source tree)
 
 The modern, Auto and exact-2024 server builders provide `on_startup_async` and
@@ -4544,8 +4575,9 @@ Please don't take this the wrong way, but I do not accept outside contributions 
 ## License
 
 FastMCP Rust is distributed under the terms in [LICENSE](LICENSE): the MIT
-License with the included OpenAI/Anthropic rider. Every workspace crate uses
-that file as its Cargo `license-file`. [LICENSE-MIT](LICENSE-MIT) is retained
+License with the included OpenAI/Anthropic rider. Every workspace crate
+declares it in Cargo's `license` field as the SPDX identifier
+`LicenseRef-MIT-OpenAI-Anthropic-Rider`. [LICENSE-MIT](LICENSE-MIT) is retained
 as a reference copy of the underlying MIT text; it is not an alternative
 license for this project.
 
