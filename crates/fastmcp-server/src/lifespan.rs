@@ -476,14 +476,16 @@ async fn run_hook(
         }
         // A cancelled ambient context must not make a pending cleanup timer
         // spin. Its own fixed deadline remains checked on every poll.
-        let _ = cx.masked(|| timer.as_mut().poll(task));
+        if cx.masked(|| timer.as_mut().poll(task)).is_ready() {
+            return Poll::Ready(Err(lifecycle_error("hook exceeded its deadline")));
+        }
         if cx
             .masked(|| cancellation_poll.as_mut().poll(task))
             .is_ready()
         {
             cancellation_poll =
                 Box::pin(asupersync::time::sleep(cx.now(), Duration::from_millis(25)));
-            let _ = cx.masked(|| cancellation_poll.as_mut().poll(task));
+            task.waker().wake_by_ref();
         }
         Poll::Pending
     })
