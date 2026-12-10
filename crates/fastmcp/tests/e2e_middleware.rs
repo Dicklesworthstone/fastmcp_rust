@@ -9,15 +9,16 @@
 //!   - Rate limiting
 //! - Verify response transformations are observable by clients (no mocks)
 
-use std::cell::RefCell;
+#![recursion_limit = "256"]
+
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use fastmcp_protocol::{JsonRpcRequest, LegacyContent};
+use fastmcp_protocol::{Content, JsonRpcRequest, LegacyContent, Tool, ToolAnnotations};
 use fastmcp_rust::testing::prelude::*;
-use fastmcp_rust::{McpContext, McpError, McpErrorCode, McpResult};
+use fastmcp_rust::{McpContext, McpError, McpErrorCode, McpResult, ToolHandler};
 
 use fastmcp_server::Middleware;
 use fastmcp_server::MiddlewareDecision;
@@ -241,30 +242,45 @@ impl Middleware for PrefixTextMw {
 // Test Handlers
 // ============================================================================
 
-thread_local! {
-    static ECHO_TOOL_CALLS: RefCell<Option<Arc<AtomicUsize>>> = const { RefCell::new(None) };
+struct CountingEchoTool {
+    calls: Arc<AtomicUsize>,
 }
 
-fn set_echo_tool_calls(calls: Option<Arc<AtomicUsize>>) {
-    ECHO_TOOL_CALLS.with(|slot| {
-        *slot.borrow_mut() = calls;
-    });
+impl CountingEchoTool {
+    fn new(calls: Arc<AtomicUsize>) -> Self {
+        Self { calls }
+    }
 }
 
-#[fastmcp_rust::tool(
-    name = "echo",
-    description = "Echo tool",
-    version = "1.0.0",
-    tags = ["middleware"],
-    annotations(read_only, idempotent)
-)]
-fn echo_tool(_ctx: &McpContext, message: String) -> String {
-    ECHO_TOOL_CALLS.with(|slot| {
-        if let Some(calls) = slot.borrow().as_ref() {
-            calls.fetch_add(1, Ordering::SeqCst);
+impl ToolHandler for CountingEchoTool {
+    fn definition(&self) -> Tool {
+        Tool {
+            name: "echo".to_string(),
+            description: Some("Echo tool".to_string()),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "message": { "type": "string" }
+                },
+                "required": ["message"]
+            }),
+            output_schema: None,
+            icon: None,
+            version: Some("1.0.0".to_string()),
+            tags: vec!["middleware".to_string()],
+            annotations: Some(ToolAnnotations::new().read_only(true).idempotent(true)),
         }
-    });
-    message
+    }
+
+    fn call(&self, _ctx: &McpContext, arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+        let message = arguments
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| McpError::invalid_params("missing required parameter: message"))?
+            .to_owned();
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![Content::text(message)])
+    }
 }
 
 #[fastmcp_rust::tool(
@@ -292,7 +308,6 @@ type E2eServer = fastmcp_rust::modern::Server;
 
 fn spawn_middleware_server(
     name: &str,
-    echo_calls: Option<Arc<AtomicUsize>>,
     build: impl FnOnce(E2eServerBuilder) -> E2eServer,
 ) -> (
     fastmcp_transport::memory::MemoryTransport,
@@ -320,12 +335,8 @@ fn spawn_middleware_server(
                 let (sender, receiver) = std::sync::mpsc::sync_channel(1);
                 let mut pump = cx
                     .spawn_blocking(move |pump_cx| {
-                        // The unsplit returning pump executes these handlers
-                        // on this thread, where their real call counter lives.
-                        set_echo_tool_calls(echo_calls);
                         let result =
                             server.run_transport_returning_with_cx(&pump_cx, server_transport);
-                        set_echo_tool_calls(None);
                         let _ = sender.send(result);
                     })
                     .map_err(|error| McpError::internal_error(error.to_string()))?;
@@ -400,14 +411,13 @@ fn middleware_ordering_success_request_in_order_response_in_reverse() {
     let events = Arc::new(Mutex::new(Vec::<String>::new()));
     let calls = Arc::new(AtomicUsize::new(0));
 
-    let (transport, server_handle) =
-        spawn_middleware_server("mw-order-success", Some(Arc::clone(&calls)), |builder| {
-            builder
-                .middleware(RecordingMw::new("A", Arc::clone(&events)))
-                .middleware(RecordingMw::new("B", Arc::clone(&events)))
-                .tool(EchoTool)
-                .build()
-        });
+    let (transport, server_handle) = spawn_middleware_server("mw-order-success", |builder| {
+        builder
+            .middleware(RecordingMw::new("A", Arc::clone(&events)))
+            .middleware(RecordingMw::new("B", Arc::clone(&events)))
+            .tool(CountingEchoTool::new(Arc::clone(&calls)))
+            .build()
+    });
 
     let mut client = TestClient::new(transport, Cx::for_testing());
     let init_res = client.initialize();
@@ -462,14 +472,13 @@ fn middleware_short_circuit_still_runs_entered_response_stack() {
     let events = Arc::new(Mutex::new(Vec::<String>::new()));
     let calls = Arc::new(AtomicUsize::new(0));
 
-    let (transport, server_handle) =
-        spawn_middleware_server("mw-short-circuit", Some(Arc::clone(&calls)), |builder| {
-            builder
-                .middleware(ShortCircuitMw::new("A", Arc::clone(&events), false))
-                .middleware(ShortCircuitMw::new("B", Arc::clone(&events), true))
-                .tool(EchoTool)
-                .build()
-        });
+    let (transport, server_handle) = spawn_middleware_server("mw-short-circuit", |builder| {
+        builder
+            .middleware(ShortCircuitMw::new("A", Arc::clone(&events), false))
+            .middleware(ShortCircuitMw::new("B", Arc::clone(&events), true))
+            .tool(CountingEchoTool::new(Arc::clone(&calls)))
+            .build()
+    });
 
     let mut client = TestClient::new(transport, Cx::for_testing());
     let init_res = client.initialize();
@@ -529,7 +538,7 @@ fn middleware_error_path_calls_on_error_in_reverse_and_can_rewrite() {
 
     let events = Arc::new(Mutex::new(Vec::<String>::new()));
 
-    let (transport, server_handle) = spawn_middleware_server("mw-error-rewrite", None, |builder| {
+    let (transport, server_handle) = spawn_middleware_server("mw-error-rewrite", |builder| {
         builder
             .middleware(RecordingMw::new("A", Arc::clone(&events)))
             .middleware(RewriteErrorMw::new("B", Arc::clone(&events), "mw:"))
@@ -606,13 +615,12 @@ fn middleware_response_transformation_is_observable_in_client() {
 
     let calls = Arc::new(AtomicUsize::new(0));
 
-    let (transport, server_handle) =
-        spawn_middleware_server("mw-transform", Some(Arc::clone(&calls)), |builder| {
-            builder
-                .middleware(PrefixTextMw { prefix: "mw:" })
-                .tool(EchoTool)
-                .build()
-        });
+    let (transport, server_handle) = spawn_middleware_server("mw-transform", |builder| {
+        builder
+            .middleware(PrefixTextMw { prefix: "mw:" })
+            .tool(CountingEchoTool::new(Arc::clone(&calls)))
+            .build()
+    });
 
     let mut client = TestClient::new(transport, Cx::for_testing());
     assert!(client.initialize().is_ok());
@@ -653,10 +661,12 @@ fn caching_middleware_caches_tools_call_until_ttl_expires() {
         .call_ttl_secs(1)
         .include_tools(vec!["echo".to_string()]);
 
-    let (transport, server_handle) =
-        spawn_middleware_server("mw-caching", Some(Arc::clone(&calls)), |builder| {
-            builder.middleware(caching).tool(EchoTool).build()
-        });
+    let (transport, server_handle) = spawn_middleware_server("mw-caching", |builder| {
+        builder
+            .middleware(caching)
+            .tool(CountingEchoTool::new(Arc::clone(&calls)))
+            .build()
+    });
 
     let mut client = TestClient::new(transport, Cx::for_testing());
     assert!(client.initialize().is_ok());
@@ -732,10 +742,12 @@ fn rate_limiting_middleware_blocks_second_tool_call_deterministically() {
         .client_id_extractor(|_, req| Some(req.method.clone()));
 
     let calls = Arc::new(AtomicUsize::new(0));
-    let (transport, server_handle) =
-        spawn_middleware_server("mw-rate-limit", Some(Arc::clone(&calls)), |builder| {
-            builder.middleware(limiter).tool(EchoTool).build()
-        });
+    let (transport, server_handle) = spawn_middleware_server("mw-rate-limit", |builder| {
+        builder
+            .middleware(limiter)
+            .tool(CountingEchoTool::new(Arc::clone(&calls)))
+            .build()
+    });
 
     let mut client = TestClient::new(transport, Cx::for_testing());
     assert!(client.initialize().is_ok());
