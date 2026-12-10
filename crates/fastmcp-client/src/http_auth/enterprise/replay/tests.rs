@@ -51,7 +51,7 @@ fn flow(byte: u8) -> IdentityAssertionFlowEvidence {
     IdentityAssertionFlowEvidence::new([byte; 32], [byte + 1; 32]).unwrap()
 }
 fn ready<F: Future>(future: F) -> F::Output {
-    match Box::pin(future)
+    match std::pin::pin!(future)
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
     {
@@ -574,7 +574,7 @@ impl IdentityAssertionUseStore for Store {
                     PendingStore {
                         journal: self.journal.clone(),
                     }
-                    .await
+                    .await;
                 }
                 4 => return Err(IdentityAssertionStoreError::Unavailable),
                 _ => {}

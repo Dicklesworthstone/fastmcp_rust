@@ -832,10 +832,10 @@ mod persistence {
             let current = binding("owner", client.resource().as_str());
             let ordered: Vec<_> = plan(&cx, &current).records().cloned().collect();
             let guard = ProcessGenerationGuard::install().unwrap();
-            let lane = CredentialIoLane::new(&guard, CredentialIoLimits::default()).unwrap();
+            let lane = CredentialIoLane::new(guard, CredentialIoLimits::default()).unwrap();
             let directory = Directory::new();
             let vault = Vault::default();
-            let mut store = open(&cx, &lane, &guard, &directory, vault.clone(), &current).await;
+            let mut store = open(&cx, &lane, guard, &directory, vault.clone(), &current).await;
             for previous in &ordered {
                 let (owner, result) = store
                     .try_insert(&cx, current.clone(), previous.clone())
@@ -954,7 +954,7 @@ mod persistence {
 
             // Verify the persisted effects through a fresh protected file open,
             // including the terminal removal and preserved active controls.
-            let store = open(&cx, &lane, &guard, &directory, vault.clone(), &current).await;
+            let store = open(&cx, &lane, guard, &directory, vault.clone(), &current).await;
             let (store, loaded) = store
                 .try_get(&cx, current.clone(), ordered[0].key())
                 .unwrap()
@@ -999,11 +999,11 @@ mod persistence {
                 let current = binding("owner", client.resource().as_str());
                 let previous = saved(&cx, &current, "pending-terminal");
                 let guard = ProcessGenerationGuard::install().unwrap();
-                let lane = CredentialIoLane::new(&guard, CredentialIoLimits::default()).unwrap();
+                let lane = CredentialIoLane::new(guard, CredentialIoLimits::default()).unwrap();
                 let directory = Directory::new();
                 let vault = Vault::default();
                 let _release = Release(Arc::clone(&vault.gate));
-                let store = open(&cx, &lane, &guard, &directory, vault.clone(), &current).await;
+                let store = open(&cx, &lane, guard, &directory, vault.clone(), &current).await;
                 let (store, inserted) = store
                     .try_insert(&cx, current.clone(), previous.clone())
                     .unwrap()

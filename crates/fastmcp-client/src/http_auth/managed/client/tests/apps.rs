@@ -33,9 +33,9 @@ fn configuration() -> McpAppsWireHostConfiguration {
             version: "1".into(),
         },
         host_capabilities: McpAppsPinnedHostCapabilities {
-            server_tools: Some(Default::default()),
-            server_resources: Some(Default::default()),
-            ..Default::default()
+            server_tools: Some(fastmcp_protocol::McpAppsServerToolsCapability::default()),
+            server_resources: Some(fastmcp_protocol::McpAppsServerResourcesCapability::default()),
+            ..McpAppsPinnedHostCapabilities::default()
         },
         host_context: McpAppsPinnedHostContext::default(),
     }

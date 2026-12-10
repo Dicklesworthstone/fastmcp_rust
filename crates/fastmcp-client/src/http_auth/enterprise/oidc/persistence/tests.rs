@@ -354,8 +354,10 @@ fn oidc_protected_pending_flow_expiry_and_slow_resume_do_not_restart_lifetime() 
         gate.release();
         assert!(matches!(
             slow.await,
-            Err(OidcPendingFlowError::CodeFlow(OidcCodeFlowError::InvalidLifetime))
-                | Err(OidcPendingFlowError::Expired),
+            Err(
+                OidcPendingFlowError::CodeFlow(OidcCodeFlowError::InvalidLifetime)
+                    | OidcPendingFlowError::Expired
+            ),
         ));
         assert_eq!(fixture.current_revision(revision.record_id()).encode(), revision.encode());
     });

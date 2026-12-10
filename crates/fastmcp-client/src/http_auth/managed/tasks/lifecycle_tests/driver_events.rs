@@ -296,11 +296,10 @@ async fn exercise(streams: [bool; 4], events: bool, failure: Option<(usize, Fail
                 } else {
                     let error = result
                         .unwrap()
-                        .err()
-                        .expect("failed stream must not publish a snapshot/ACK");
+                        .expect_err("failed stream must not publish a snapshot/ACK");
                     match failure {
                         Failure::Decline => {
-                            assert!(matches!(error, ManagedTaskDriverError::AbortedByHost))
+                            assert!(matches!(error, ManagedTaskDriverError::AbortedByHost));
                         }
                         Failure::Cancel | Failure::ResolverCancelConstructor => assert!(matches!(
                             error,

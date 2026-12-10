@@ -26,20 +26,20 @@ const KEY: &[u8] = b"-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM
 const SOURCE: &str = r#"{ "resultType" : "com.example/dpop-echo-result", "value" : {"number":1.20e+4,"zero":-0,"large":123456789012345678901234567890,"text":"雪"} }"#;
 const SSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nDPoP-Nonce: extension-next\r\nConnection: close\r\n\r\n";
 
-async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output) {
-    let mut left = std::pin::pin!(left);
-    let mut right = std::pin::pin!(right);
+fn pair<L: Future, R: Future>(left: L, right: R) -> impl Future<Output = (L::Output, R::Output)> {
+    let mut left = Box::pin(left);
+    let mut right = Box::pin(right);
     let (mut one, mut two) = (None, None);
-    poll_fn(|task| {
-        if one.is_none() {
-            if let Poll::Ready(value) = left.as_mut().poll(task) {
-                one = Some(value);
-            }
+    poll_fn(move |task| {
+        if one.is_none()
+            && let Poll::Ready(value) = left.as_mut().poll(task)
+        {
+            one = Some(value);
         }
-        if two.is_none() {
-            if let Poll::Ready(value) = right.as_mut().poll(task) {
-                two = Some(value);
-            }
+        if two.is_none()
+            && let Poll::Ready(value) = right.as_mut().poll(task)
+        {
+            two = Some(value);
         }
         if one.is_some() && two.is_some() {
             Poll::Ready((one.take().unwrap(), two.take().unwrap()))
@@ -47,7 +47,6 @@ async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output)
             Poll::Pending
         }
     })
-    .await
 }
 
 fn run(future: impl Future<Output = ()>) {
@@ -584,11 +583,10 @@ async fn exercise(case: Case) {
         assert_eq!(result.raw_result_source(), r#"{"value":7}"#);
         assert_eq!(result.into_result(), json!({"value":7}));
     } else {
-        let error = outcome
-            .err()
-            .expect("planted failure must not publish a result");
+        let error = outcome.expect_err("planted failure must not publish a result");
         assert!(!format!("{error:?} {error}").contains("canary"));
-        let expected = match (&case, &error) {
+        let expected = matches!(
+            (&case, &error),
             (
                 Case::ForeignId | Case::DiscoveryWrongId,
                 DpopStreamError::Core(DpopCoreError::Protocol(
@@ -661,9 +659,8 @@ async fn exercise(case: Case) {
             | (
                 Case::FrameLimit,
                 DpopStreamError::Core(DpopCoreError::Protocol(ManagedCoreError::ResponseByteLimit)),
-            ) => true,
-            _ => false,
-        };
+            )
+        );
         assert!(expected, "unexpected disposition for {case:?}: {error:?}");
     }
     assert_eq!(calls, usize::from(case.has_progress()));
@@ -913,9 +910,9 @@ fn extension_preflight_rejects_unowned_or_invalid_operations_without_a_connectio
                     selected,
                 )
                 .await
-                .err()
-                .expect("local refusal cannot succeed");
-            let expected = match (rejection, &error) {
+                .expect_err("local refusal cannot succeed");
+            let expected = matches!(
+                (rejection, &error),
                 (
                     Rejection::Owner
                     | Rejection::Direction
@@ -951,9 +948,8 @@ fn extension_preflight_rejects_unowned_or_invalid_operations_without_a_connectio
                     DpopStreamError::Core(DpopCoreError::Transport(DpopHttpError::Authorization(
                         _,
                     ))),
-                ) => true,
-                _ => false,
-            };
+                )
+            );
             assert!(
                 expected,
                 "unexpected local disposition for {rejection:?}: {error:?}"
@@ -1310,9 +1306,7 @@ fn resolver_cancellation_revocation_and_panics_cannot_dispatch_the_extension() {
                 .await;
             };
             let (outcome, ()) = pair(application, peer).await;
-            let error = outcome
-                .err()
-                .expect("resolver interruption cannot grant execution authority");
+            let error = outcome.expect_err("resolver interruption cannot grant execution authority");
             assert!(!format!("{error:?} {error}").contains("canary"));
             match stop {
                 Stop::Cancel | Stop::CancelAndPanic => assert!(matches!(

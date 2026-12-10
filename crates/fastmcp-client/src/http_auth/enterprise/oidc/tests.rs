@@ -1276,7 +1276,7 @@ fn oidc_reviewed_sector_refuses_extra_callback_and_registration_binding_changes(
                     REDIRECT,
                     "https://alternate.example/callback",
                     "https://extra.example/callback",
-                ])
+                ]);
             }
             2 => changed["sector_identifier_uri"] = json!("https://sector.example/other.json"),
             3 => {

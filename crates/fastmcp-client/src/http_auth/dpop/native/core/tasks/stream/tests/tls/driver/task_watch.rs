@@ -323,7 +323,7 @@ fn watch_refusals_stop_before_an_unauthorized_or_unbudgeted_reconciliation() {
                     Err(DpopTaskWatchError::TaskNotAcknowledged)
                 )),
                 WatchRefusal::SnapshotLimit => {
-                    assert!(matches!(result, Err(DpopTaskWatchError::SnapshotLimit)))
+                    assert!(matches!(result, Err(DpopTaskWatchError::SnapshotLimit)));
                 }
                 WatchRefusal::EarlyEof | WatchRefusal::WrongTask => assert!(result.is_err()),
             }
@@ -571,9 +571,7 @@ fn watch_retirement_releases_the_listen_and_stalled_reconciliation_together() {
                         } else {
                             watch.await
                         };
-                        let error = result
-                            .err()
-                            .expect("unfinished reconciliation cannot succeed");
+                        let error = result.expect_err("unfinished reconciliation cannot succeed");
                         match retirement {
                             WatchRetirement::Cancel => assert!(matches!(
                                 error,
@@ -587,7 +585,7 @@ fn watch_retirement_releases_the_listen_and_stalled_reconciliation_together() {
                                     DpopTaskWatchError::Stream(DpopStreamError::Core(
                                         DpopCoreError::Transport(DpopHttpError::Authorization(_))
                                     ))
-                                ))
+                                ));
                             }
                             WatchRetirement::Idle => assert!(matches!(
                                 error,

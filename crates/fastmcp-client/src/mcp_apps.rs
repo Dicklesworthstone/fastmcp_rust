@@ -7302,7 +7302,7 @@ exec sleep 10
         });
         match status {
             "input_required" => {
-                task["inputRequests"] = server_input_required("unused")["inputRequests"].clone()
+                task["inputRequests"] = server_input_required("unused")["inputRequests"].clone();
             }
             "completed" => {
                 let mut result = server_input_complete();
@@ -12103,6 +12103,10 @@ exec sleep 10
             dropped: Arc<Mutex<Vec<bool>>>,
         }
 
+        #[allow(
+            clippy::manual_noop_waker,
+            reason = "Drop impl asserts caller Cx and I/O ceiling when the timer waker is released"
+        )]
         impl std::task::Wake for TimerWake {
             fn wake(self: Arc<Self>) {}
         }

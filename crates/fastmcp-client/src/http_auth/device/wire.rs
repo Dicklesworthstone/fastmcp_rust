@@ -1223,7 +1223,7 @@ mod refresh_tests {
                         tls.shutdown().await.unwrap();
                     };
                     let application = configured.refresh(&cx, &cancellation, &mut grant);
-                    let (_, outcome) = super::super::super::within(
+                    let ((), outcome) = super::super::super::within(
                         &cx, &cancellation, deadline,
                         async { Ok(pair(server, application).await) },
                     ).await.unwrap();

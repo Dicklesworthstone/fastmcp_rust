@@ -43,20 +43,23 @@ pub(super) fn run(future: impl Future<Output = ()>) {
     });
     assert!(rt.shutdown_timeout(Duration::from_secs(1)));
 }
-pub(super) async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output) {
-    let mut left = std::pin::pin!(left);
-    let mut right = std::pin::pin!(right);
+pub(super) fn pair<L: Future, R: Future>(
+    left: L,
+    right: R,
+) -> impl Future<Output = (L::Output, R::Output)> {
+    let mut left = Box::pin(left);
+    let mut right = Box::pin(right);
     let (mut a, mut b) = (None, None);
-    poll_fn(|cx| {
-        if a.is_none() {
-            if let Poll::Ready(value) = left.as_mut().poll(cx) {
-                a = Some(value);
-            }
+    poll_fn(move |cx| {
+        if a.is_none()
+            && let Poll::Ready(value) = left.as_mut().poll(cx)
+        {
+            a = Some(value);
         }
-        if b.is_none() {
-            if let Poll::Ready(value) = right.as_mut().poll(cx) {
-                b = Some(value);
-            }
+        if b.is_none()
+            && let Poll::Ready(value) = right.as_mut().poll(cx)
+        {
+            b = Some(value);
         }
         if a.is_some() && b.is_some() {
             Poll::Ready((a.take().unwrap(), b.take().unwrap()))
@@ -64,7 +67,6 @@ pub(super) async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output,
             Poll::Pending
         }
     })
-    .await
 }
 pub(super) fn meta() -> FinalRequestMeta {
     let mut value =

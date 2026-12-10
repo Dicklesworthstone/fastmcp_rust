@@ -536,9 +536,9 @@ fn notification_local_owner_direction_proof_and_bounds_fail_before_any_connectio
                         selected,
                     )
                     .await
-                    .err()
-                    .expect("local rejection cannot acknowledge a notification");
-                let expected = match (rejection, &error) {
+                    .expect_err("local rejection cannot acknowledge a notification");
+                let expected = matches!(
+                    (rejection, &error),
                     (
                         Rejection::Version,
                         DpopCoreError::Protocol(ManagedCoreError::InvalidRequest),
@@ -563,9 +563,8 @@ fn notification_local_owner_direction_proof_and_bounds_fail_before_any_connectio
                         | Rejection::MalformedProof
                         | Rejection::BaseCapabilities,
                         DpopCoreError::Protocol(ManagedCoreError::UnsupportedRequest),
-                    ) => true,
-                    _ => false,
-                };
+                    )
+                );
                 assert!(
                     expected,
                     "unexpected local notification rejection {rejection:?}: {error:?}"

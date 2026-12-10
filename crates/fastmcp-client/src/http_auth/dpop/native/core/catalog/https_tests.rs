@@ -122,20 +122,20 @@ fn payload(method: &str, empty: bool, cursor: Option<&str>) -> Value {
     result
 }
 
-async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output) {
-    let mut left = pin!(left);
-    let mut right = pin!(right);
+fn pair<L: Future, R: Future>(left: L, right: R) -> impl Future<Output = (L::Output, R::Output)> {
+    let mut left = Box::pin(left);
+    let mut right = Box::pin(right);
     let (mut one, mut two) = (None, None);
-    poll_fn(|task| {
-        if one.is_none() {
-            if let Poll::Ready(value) = left.as_mut().poll(task) {
-                one = Some(value);
-            }
+    poll_fn(move |task| {
+        if one.is_none()
+            && let Poll::Ready(value) = left.as_mut().poll(task)
+        {
+            one = Some(value);
         }
-        if two.is_none() {
-            if let Poll::Ready(value) = right.as_mut().poll(task) {
-                two = Some(value);
-            }
+        if two.is_none()
+            && let Poll::Ready(value) = right.as_mut().poll(task)
+        {
+            two = Some(value);
         }
         if one.is_some() && two.is_some() {
             Poll::Ready((one.take().unwrap(), two.take().unwrap()))
@@ -143,7 +143,6 @@ async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output)
             Poll::Pending
         }
     })
-    .await
 }
 
 async fn read_request<IO: AsyncRead + Unpin>(io: &mut IO) -> (String, Value) {
@@ -319,10 +318,10 @@ fn https_traversal_preserves_filters_and_uses_fresh_ids_proofs_and_resource_nonc
             match (method, result.unwrap()) {
                 ("tools/list", CatalogCollection::Tools(catalog)) => check_catalog(&catalog),
                 ("resources/list", CatalogCollection::Resources(catalog)) => {
-                    check_catalog(&catalog)
+                    check_catalog(&catalog);
                 }
                 ("resources/templates/list", CatalogCollection::Templates(catalog)) => {
-                    check_catalog(&catalog)
+                    check_catalog(&catalog);
                 }
                 ("prompts/list", CatalogCollection::Prompts(catalog)) => check_catalog(&catalog),
                 _ => panic!("the initial method must own the complete catalog"),
@@ -708,10 +707,10 @@ fn https_streaming_catalog_preserves_mixed_pages_filters_proofs_and_nonces() {
             match (method, result.unwrap()) {
                 ("tools/list", CatalogCollection::Tools(catalog)) => check_catalog(&catalog),
                 ("resources/list", CatalogCollection::Resources(catalog)) => {
-                    check_catalog(&catalog)
+                    check_catalog(&catalog);
                 }
                 ("resources/templates/list", CatalogCollection::Templates(catalog)) => {
-                    check_catalog(&catalog)
+                    check_catalog(&catalog);
                 }
                 ("prompts/list", CatalogCollection::Prompts(catalog)) => check_catalog(&catalog),
                 _ => panic!("the original method must own the complete streaming catalog"),

@@ -869,27 +869,25 @@ mod acknowledged_input_custody {
     impl TaskInputTransport for UpdateBoundary {
         type Error = McpError;
 
-        fn read(
+        async fn read(
             &mut self,
             _cx: &Cx,
             cancellation: &McpRequestCancellation,
             task_id: FinalTaskId,
-        ) -> impl Future<Output = McpResult<FinalTask>> {
-            async move {
-                assert!(!cancellation.is_cancel_requested());
-                assert_eq!(task_id.as_str(), "retained-task");
-                self.reads += 1;
-                assert!(self.reads <= 2, "no extra reconciliation read");
-                Ok(task(
-                    if self.reads == 1 {
-                        "input_required"
-                    } else {
-                        "completed"
-                    },
-                    None,
-                    1,
-                ))
-            }
+        ) -> McpResult<FinalTask> {
+            assert!(!cancellation.is_cancel_requested());
+            assert_eq!(task_id.as_str(), "retained-task");
+            self.reads += 1;
+            assert!(self.reads <= 2, "no extra reconciliation read");
+            Ok(task(
+                if self.reads == 1 {
+                    "input_required"
+                } else {
+                    "completed"
+                },
+                None,
+                1,
+            ))
         }
 
         fn input_context(
@@ -898,31 +896,29 @@ mod acknowledged_input_custody {
             Ok((self.handlers.clone(), json!({"roots": {}})))
         }
 
-        fn update(
+        async fn update(
             &mut self,
             _cx: &Cx,
             cancellation: &McpRequestCancellation,
             snapshot: &FinalTask,
             responses: FinalTaskInputResponses,
-        ) -> impl Future<Output = McpResult<FinalUpdateTaskResult>> {
-            async move {
-                assert_eq!(snapshot.base().task_id.as_str(), "retained-task");
-                assert_eq!(
-                    serde_json::to_value(responses).unwrap(),
-                    json!({"roots": {"roots": []}}),
-                );
-                self.updates += 1;
-                assert_eq!(self.updates, 1, "an input update must never be replayed");
-                // Select cancellation in exactly the poll returning the transport
-                // disposition. Only a validated ACK is allowed to settle custody.
-                cancellation.cancel();
-                if self.acknowledged {
-                    Ok(serde_json::from_value(json!({"resultType": "complete"})).unwrap())
-                } else {
-                    Err(McpError::internal_error(
-                        "update acknowledgement unavailable",
-                    ))
-                }
+        ) -> McpResult<FinalUpdateTaskResult> {
+            assert_eq!(snapshot.base().task_id.as_str(), "retained-task");
+            assert_eq!(
+                serde_json::to_value(responses).unwrap(),
+                json!({"roots": {"roots": []}}),
+            );
+            self.updates += 1;
+            assert_eq!(self.updates, 1, "an input update must never be replayed");
+            // Select cancellation in exactly the poll returning the transport
+            // disposition. Only a validated ACK is allowed to settle custody.
+            cancellation.cancel();
+            if self.acknowledged {
+                Ok(serde_json::from_value(json!({"resultType": "complete"})).unwrap())
+            } else {
+                Err(McpError::internal_error(
+                    "update acknowledgement unavailable",
+                ))
             }
         }
     }

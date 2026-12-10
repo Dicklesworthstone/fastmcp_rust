@@ -601,8 +601,12 @@ fn recovering_policy_deadline_includes_silent_acquisition_stream_and_backoff() {
             } else {
                 assert!(matches!(
                     result,
-                    Err(ManagedHttpClientError::Session(OAuthSessionError::TimedOut))
-                        | Err(ManagedHttpClientError::Request { code: Some(McpErrorCode::RequestCancelled) })
+                    Err(
+                        ManagedHttpClientError::Session(OAuthSessionError::TimedOut)
+                            | ManagedHttpClientError::Request {
+                                code: Some(McpErrorCode::RequestCancelled)
+                            }
+                    )
                 ));
                 assert!(started.elapsed() >= Duration::from_secs(1));
                 assert!(started.elapsed() < Duration::from_secs(10),

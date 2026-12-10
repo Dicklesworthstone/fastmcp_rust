@@ -1287,7 +1287,7 @@ fn reviewed_sector_documents_bind_both_mapping_roles_and_resolve_signed_subjects
                 changed
                     .resource_as_relying_party
                     .relying_party
-                    .registration_generation += 1
+                    .registration_generation += 1;
             }
             1 => {
                 changed

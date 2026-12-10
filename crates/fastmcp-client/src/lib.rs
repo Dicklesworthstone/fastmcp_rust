@@ -33809,6 +33809,10 @@ mod tests {
                 drops: Arc<Mutex<Vec<bool>>>,
             }
 
+            #[allow(
+                clippy::manual_noop_waker,
+                reason = "Drop impl asserts caller Cx and I/O ceiling when the timer waker is released"
+            )]
             impl Wake for TimerWake {
                 fn wake(self: Arc<Self>) {}
 
@@ -36972,7 +36976,7 @@ exec sleep 2
             let this = self.get_mut();
             let opcode = this.probe.opcode.load(Ordering::Acquire);
             if !this.active {
-                if opcode == 0 || !bytes.first().is_some_and(|byte| byte & 0x0F == opcode) {
+                if opcode == 0 || bytes.first().is_none_or(|byte| byte & 0x0F != opcode) {
                     return Pin::new(&mut this.inner).poll_write(cx, bytes);
                 }
                 this.active = true;
@@ -47535,7 +47539,7 @@ exec sleep 2
     #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
     fn websocket_explicit_tasks_test_metadata() -> FinalRequestMeta {
         FinalRequestMeta::new(ClientCapabilities {
-            roots: Some(Default::default()),
+            roots: Some(fastmcp_protocol::RootsCapability::default()),
             extensions: Some(std::collections::BTreeMap::from([(
                 fastmcp_protocol::TASKS_EXTENSION.to_owned(),
                 serde_json::json!({}),
@@ -48493,7 +48497,7 @@ exec sleep 2
             ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly),
             async_websocket_client_info(),
             ClientCapabilities {
-                roots: Some(Default::default()),
+                roots: Some(fastmcp_protocol::RootsCapability::default()),
                 ..ClientCapabilities::default()
             },
             AsyncWsClientTransport::from_upgraded(client_io),
@@ -49362,7 +49366,10 @@ exec sleep 2
                         &healthy,
                         ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly),
                         async_websocket_client_info(),
-                        ClientCapabilities { roots: Some(Default::default()), ..ClientCapabilities::default() },
+                        ClientCapabilities {
+                            roots: Some(fastmcp_protocol::RootsCapability::default()),
+                            ..ClientCapabilities::default()
+                        },
                         AsyncWsClientTransport::from_upgraded(client_io),
                     ).await.unwrap();
                     let cancellation = McpRequestCancellation::new();

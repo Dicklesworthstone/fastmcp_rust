@@ -62,20 +62,20 @@ fn snapshot(index: usize, status: &str) -> Value {
     task
 }
 
-async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output) {
-    let mut left = std::pin::pin!(left);
-    let mut right = std::pin::pin!(right);
+fn pair<L: Future, R: Future>(left: L, right: R) -> impl Future<Output = (L::Output, R::Output)> {
+    let mut left = Box::pin(left);
+    let mut right = Box::pin(right);
     let (mut one, mut two) = (None, None);
-    poll_fn(|cx| {
-        if one.is_none() {
-            if let Poll::Ready(value) = left.as_mut().poll(cx) {
-                one = Some(value);
-            }
+    poll_fn(move |cx| {
+        if one.is_none()
+            && let Poll::Ready(value) = left.as_mut().poll(cx)
+        {
+            one = Some(value);
         }
-        if two.is_none() {
-            if let Poll::Ready(value) = right.as_mut().poll(cx) {
-                two = Some(value);
-            }
+        if two.is_none()
+            && let Poll::Ready(value) = right.as_mut().poll(cx)
+        {
+            two = Some(value);
         }
         if one.is_some() && two.is_some() {
             Poll::Ready((one.take().unwrap(), two.take().unwrap()))
@@ -83,7 +83,6 @@ async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output)
             Poll::Pending
         }
     })
-    .await
 }
 
 fn field<'a>(headers: &'a str, name: &str) -> &'a str {
@@ -483,10 +482,10 @@ fn run_case(case: Case) {
                         Err(DpopTaskWatchError::SubscriptionEndedWhileWorking)
                     )),
                     Case::ReconnectCap => {
-                        assert!(matches!(result, Err(DpopTaskWatchError::ReconnectLimit)))
+                        assert!(matches!(result, Err(DpopTaskWatchError::ReconnectLimit)));
                     }
                     Case::SnapshotCap => {
-                        assert!(matches!(result, Err(DpopTaskWatchError::SnapshotLimit)))
+                        assert!(matches!(result, Err(DpopTaskWatchError::SnapshotLimit)));
                     }
                     Case::AckCap => {
                         assert!(matches!(
@@ -512,7 +511,7 @@ fn run_case(case: Case) {
                         );
                     }
                     Case::StaleAck | Case::MalformedTail | Case::MissingTerminal => {
-                        assert!(result.is_err())
+                        assert!(result.is_err());
                     }
                 }
                 assert!(!client.revocation_handle().is_revoked());

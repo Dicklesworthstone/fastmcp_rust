@@ -276,7 +276,7 @@ fn sector_review_refuses_redirects_representation_confusion_and_foreign_provenan
                 wire.redirect = Some(GuardedHttpRedirect {
                     status: 302,
                     location: Some("https://other.example/redirects.json".into()),
-                })
+                });
             }
             2 => wire.headers.clear(),
             3 => wire.headers[0].1 = "text/plain".into(),

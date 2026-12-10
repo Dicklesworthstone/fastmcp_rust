@@ -123,8 +123,8 @@ fn configuration() -> McpAppsWireHostConfiguration {
             version: "1".to_owned(),
         },
         host_capabilities: McpAppsPinnedHostCapabilities {
-            server_tools: Some(Default::default()),
-            server_resources: Some(Default::default()),
+            server_tools: Some(fastmcp_protocol::McpAppsServerToolsCapability::default()),
+            server_resources: Some(fastmcp_protocol::McpAppsServerResourcesCapability::default()),
             ..McpAppsPinnedHostCapabilities::default()
         },
         host_context: McpAppsPinnedHostContext::default(),
@@ -935,10 +935,10 @@ mod tasks {
         });
         match status {
             "input_required" => {
-                value["inputRequests"] = input_required("unused")["inputRequests"].clone()
+                value["inputRequests"] = input_required("unused")["inputRequests"].clone();
             }
             "completed" => {
-                value["result"] = json!({"content": [{"type": "text", "text": "Task completed"}]})
+                value["result"] = json!({"content": [{"type": "text", "text": "Task completed"}]});
             }
             _ => {}
         }

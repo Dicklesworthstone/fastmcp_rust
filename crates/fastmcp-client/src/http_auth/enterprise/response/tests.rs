@@ -2395,10 +2395,10 @@ fn enterprise_oidc_code_redemption_rejects_binding_drift_before_any_post() {
     let poster = ScriptedExchangePoster::new(vec![]);
     let (driver, _) = driver_with_poster(selected.clone(), Arc::clone(&poster));
     let different_policy = EnterpriseResponsePolicy::new(
-        Duration::from_secs(1800),
-        Duration::from_secs(300),
-        Duration::from_secs(3600),
-        Duration::from_secs(60),
+        Duration::from_mins(30),
+        Duration::from_mins(5),
+        Duration::from_hours(1),
+        Duration::from_mins(1),
         Duration::from_hours(24),
     )
     .unwrap();
@@ -2948,16 +2948,16 @@ fn enterprise_oidc_code_redemption_cancellation_and_deadline_retain_dispatch_cus
 }
 
 enum VerifiedExchangeGrant {
-    Identity(EnterpriseIdentityAssertion),
-    IdJag(EnterpriseIdJagResponse),
-    Access(EnterpriseAccessTokenResponse),
+    Identity(Box<EnterpriseIdentityAssertion>),
+    IdJag(Box<EnterpriseIdJagResponse>),
+    Access(Box<EnterpriseAccessTokenResponse>),
 }
 
 impl VerifiedExchangeGrant {
     fn decode(stage: usize) -> Result<Self, EnterpriseExchangeError> {
         let selected = profile(&["read"]);
         if stage == 0 {
-            return Ok(Self::Identity(identity_for_exchange(&selected)));
+            return Ok(Self::Identity(Box::new(identity_for_exchange(&selected))));
         }
         let (_, keys) = keys();
         let id_jag = success(
@@ -2965,11 +2965,11 @@ impl VerifiedExchangeGrant {
                 .map_err(EnterpriseExchangeError::ResponseRejected)?,
         );
         if stage == 1 {
-            Ok(Self::IdJag(id_jag))
+            Ok(Self::IdJag(Box::new(id_jag)))
         } else {
             finish(id_jag, &access_body(), now() + Duration::from_secs(1))
                 .map(success)
-                .map(Self::Access)
+                .map(|access| Self::Access(Box::new(access)))
                 .map_err(EnterpriseExchangeError::ResponseRejected)
         }
     }

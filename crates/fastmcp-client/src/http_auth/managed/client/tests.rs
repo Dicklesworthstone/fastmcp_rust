@@ -75,21 +75,21 @@ fn run(future: impl Future<Output = ()>) {
         });
 }
 
-async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output) {
-    let mut left = std::pin::pin!(left);
-    let mut right = std::pin::pin!(right);
+fn pair<L: Future, R: Future>(left: L, right: R) -> impl Future<Output = (L::Output, R::Output)> {
+    let mut left = Box::pin(left);
+    let mut right = Box::pin(right);
     let mut l = None;
     let mut r = None;
-    poll_fn(|cx| {
-        if l.is_none() {
-            if let Poll::Ready(value) = left.as_mut().poll(cx) {
-                l = Some(value);
-            }
+    poll_fn(move |cx| {
+        if l.is_none()
+            && let Poll::Ready(value) = left.as_mut().poll(cx)
+        {
+            l = Some(value);
         }
-        if r.is_none() {
-            if let Poll::Ready(value) = right.as_mut().poll(cx) {
-                r = Some(value);
-            }
+        if r.is_none()
+            && let Poll::Ready(value) = right.as_mut().poll(cx)
+        {
+            r = Some(value);
         }
         if l.is_some() && r.is_some() {
             Poll::Ready((l.take().unwrap(), r.take().unwrap()))
@@ -97,7 +97,6 @@ async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output)
             Poll::Pending
         }
     })
-    .await
 }
 
 fn encode(text: &str) -> String {

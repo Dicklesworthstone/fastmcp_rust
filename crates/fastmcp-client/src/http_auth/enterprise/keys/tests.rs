@@ -287,7 +287,7 @@ fn poll<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(Waker::noop()))
 }
 fn ready<F: Future>(future: F) -> F::Output {
-    match poll(Box::pin(future).as_mut()) {
+    match poll(std::pin::pin!(future).as_mut()) {
         Poll::Ready(value) => value,
         Poll::Pending => panic!("fixture unexpectedly suspended"),
     }

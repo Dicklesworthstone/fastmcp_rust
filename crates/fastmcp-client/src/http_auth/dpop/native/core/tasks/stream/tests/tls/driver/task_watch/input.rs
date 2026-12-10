@@ -204,7 +204,7 @@ fn input_refusals_and_handoffs_do_not_dispatch_updates_or_revoke_the_login() {
             let cancellation = McpRequestCancellation::new();
             let mut metadata = driver_metadata();
             if matches!(refusal, Refusal::NoCapability) {
-                metadata.client_capabilities = Default::default();
+                metadata.client_capabilities = ClientCapabilities::default();
             }
             let selected = policy(
                 if matches!(refusal, Refusal::NoSnapshots) {
@@ -212,11 +212,7 @@ fn input_refusals_and_handoffs_do_not_dispatch_updates_or_revoke_the_login() {
                 } else {
                     4
                 },
-                if matches!(refusal, Refusal::NoUpdates) {
-                    0
-                } else {
-                    1
-                },
+                usize::from(!matches!(refusal, Refusal::NoUpdates)),
             );
             let mut resolutions = 0;
             let application = client.drive_task_with_subscription(
@@ -266,7 +262,7 @@ fn input_refusals_and_handoffs_do_not_dispatch_updates_or_revoke_the_login() {
                     ))
                 )),
                 Refusal::NoSnapshots => {
-                    assert!(matches!(result, Err(DpopTaskWatchError::SnapshotLimit)))
+                    assert!(matches!(result, Err(DpopTaskWatchError::SnapshotLimit)));
                 }
                 Refusal::HostError => assert!(matches!(
                     result,
@@ -476,7 +472,7 @@ fn update_progress_and_all_discoveries_spend_the_same_watch_byte_and_notificatio
             let (result, ()) = pair(application, server).await;
             match quota {
                 Quota::Exact => {
-                    assert!(matches!(result.unwrap(), DpopTaskWaitOutcome::Terminal(_)))
+                    assert!(matches!(result.unwrap(), DpopTaskWaitOutcome::Terminal(_)));
                 }
                 Quota::ByteShort => assert!(matches!(
                     result,
@@ -702,7 +698,7 @@ fn resolver_panics_are_redacted_and_constructor_revocation_prevents_first_future
                 assert_watch_closed(&mut listen).await;
             };
             let (result, ()) = pair(application, server).await;
-            let error = result.err().expect("host did not authorize an update");
+            let error = result.expect_err("host did not authorize an update");
             assert!(!format!("{error:?} {error}").contains("canary"));
             if case == 1 {
                 assert!(matches!(

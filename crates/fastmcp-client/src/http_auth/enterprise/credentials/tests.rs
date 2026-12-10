@@ -1053,7 +1053,7 @@ fn enterprise_protected_credential_rotation_keeps_revision_and_generation_fences
         let wake = Arc::new(CountWakes::default());
         let waker = Waker::from(Arc::clone(&wake));
         let mut context = Context::from_waker(&waker);
-        let mut notified = Box::pin(old.revoked());
+        let mut notified = std::pin::pin!(old.revoked());
         assert!(notified.as_mut().poll(&mut context).is_pending());
         assert_eq!(wake.0.load(Ordering::Acquire), 0);
         provider.rotate(&first, second, 2, valid_until).unwrap();
@@ -1145,7 +1145,7 @@ fn enterprise_protected_credential_revoke_wakes_pending_read_and_cannot_cancel_s
         let mut read = Box::pin(pending.read(&cx, deadline(&cx)));
         assert!(read.as_mut().poll(&mut context).is_pending());
         assert_eq!(fixture.read_count(), 1);
-        let mut revoked = Box::pin(pending.revoked());
+        let mut revoked = std::pin::pin!(pending.revoked());
         assert!(revoked.as_mut().poll(&mut context).is_pending());
         let previous_wakes = wake.0.load(Ordering::Acquire);
         provider.revoke();
@@ -1216,7 +1216,7 @@ fn enterprise_protected_credential_poisoned_lock_still_revokes_and_wakes_pending
         let wake = Arc::new(CountWakes::default());
         let waker = Waker::from(Arc::clone(&wake));
         let mut context = Context::from_waker(&waker);
-        let mut notified = Box::pin(pending.revoked());
+        let mut notified = std::pin::pin!(pending.revoked());
         assert!(notified.as_mut().poll(&mut context).is_pending());
 
         // Simulate the exceptional path in which an application panic poisons

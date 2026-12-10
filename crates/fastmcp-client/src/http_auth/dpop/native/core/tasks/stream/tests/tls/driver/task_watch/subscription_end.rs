@@ -359,7 +359,7 @@ fn invalid_watch_termination_never_schedules_a_final_get_or_replays_the_listen()
                     0 => invalid["params"]["requestId"] = json!("foreign.listen"),
                     1 => {
                         invalid["params"]["_meta"][FINAL_SUBSCRIPTION_ID_META_KEY] =
-                            json!("foreign.listen")
+                            json!("foreign.listen");
                     }
                     2 => {
                         invalid["params"].as_object_mut().unwrap().remove("_meta");

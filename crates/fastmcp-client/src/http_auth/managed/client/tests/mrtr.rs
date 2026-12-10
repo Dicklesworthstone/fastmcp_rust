@@ -66,7 +66,7 @@ async fn yield_once() {
             Poll::Pending
         }
     })
-    .await
+    .await;
 }
 
 fn assert_send<F: Future + Send>(future: F) -> F {
@@ -434,8 +434,12 @@ fn async_mrtr_silent_host_is_dropped_at_the_original_deadline() {
         .await;
         assert!(matches!(
             result,
-            Err(ManagedHttpClientError::Session(OAuthSessionError::TimedOut))
-                | Err(ManagedHttpClientError::Request { code: Some(McpErrorCode::InternalError) })
+            Err(
+                ManagedHttpClientError::Session(OAuthSessionError::TimedOut)
+                    | ManagedHttpClientError::Request {
+                        code: Some(McpErrorCode::InternalError)
+                    }
+            )
         ));
         // Native MRTR reports its wall-clock absolute timeout as InternalError;
         // the enclosing managed timer may win with the typed session timeout.

@@ -480,14 +480,7 @@ fn refused_hosted_stages_never_replay_or_enter_the_task_driver() {
             let cx = Cx::current().unwrap();
             let (mut peer, mut client, credential) = Peer::new().await;
             let cancellation = McpRequestCancellation::new();
-            let limits = hosted_limits(
-                8,
-                if matches!(refusal, Refuse::Limit) {
-                    0
-                } else {
-                    1
-                },
-            );
+            let limits = hosted_limits(8, usize::from(!matches!(refusal, Refuse::Limit)));
             let operation = initial_operation(&peer.target, "refused-host");
             let mut host = Host {
                 deny: matches!(refusal, Refuse::Host),
@@ -536,9 +529,7 @@ fn refused_hosted_stages_never_replay_or_enter_the_task_driver() {
                 }
             };
             let (result, ()) = pair(application, server).await;
-            let error = result
-                .err()
-                .expect("a refused stage cannot return a successful execution");
+            let error = result.expect_err("a refused stage cannot return a successful execution");
             if matches!(refusal, Refuse::Observer) {
                 assert!(matches!(
                     error,
@@ -812,7 +803,7 @@ fn hosted_cancellation_revocation_and_drop_retire_each_owned_stage_without_repla
                         .await;
                         drop(drive);
                     } else {
-                        let error = drive.await.err().expect("retired execution cannot succeed");
+                        let error = drive.await.expect_err("retired execution cannot succeed");
                         let error = match error {
                             DpopTaskHostedExecutionError::Conversation(
                                 DpopTaskHostError::Stream(DpopStreamError::Core(

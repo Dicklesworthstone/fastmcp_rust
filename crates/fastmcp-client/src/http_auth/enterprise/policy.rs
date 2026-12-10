@@ -1231,7 +1231,7 @@ mod tests {
                 1 => configuration.id_jag_crypto.issuer = "https://another.example".to_owned(),
                 2 => {
                     configuration.id_jag_crypto.resource_as_issuer =
-                        "https://another.example".to_owned()
+                        "https://another.example".to_owned();
                 }
                 3 => configuration.id_jag_crypto.jwks_uri = "http://idp.example/keys".to_owned(),
                 _ => configuration.id_jag_crypto.key_generation = 0,
