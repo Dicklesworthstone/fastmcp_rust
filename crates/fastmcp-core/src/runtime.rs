@@ -509,6 +509,12 @@ pub fn enter_blocking_lane() -> BlockingLaneGuard {
     }
 }
 
+/// Reports whether the current thread is inside an active [`enter_blocking_lane`] guard.
+#[must_use]
+pub fn in_blocking_lane() -> bool {
+    BLOCKING_LANE_DEPTH.with(|depth| depth.get() > 0)
+}
+
 /// Reports whether an async operation awaited here is being driven by a bridge
 /// that would block the only thread able to complete it.
 ///
@@ -1499,27 +1505,35 @@ mod tests {
         let _current = asupersync::Cx::set_current(Some(cx.clone()));
         let starves = || super::poll_on_cx(&cx, async { super::bridge_would_starve_its_driver() });
 
+        assert!(!super::in_blocking_lane());
         assert!(starves());
         for outer_first in [false, true] {
             let outer = super::enter_blocking_lane();
+            assert!(super::in_blocking_lane());
             let inner = super::enter_blocking_lane();
+            assert!(super::in_blocking_lane());
             assert!(!starves());
             if outer_first {
                 drop(outer);
+                assert!(super::in_blocking_lane());
                 assert!(!starves());
                 drop(inner);
             } else {
                 drop(inner);
+                assert!(super::in_blocking_lane());
                 assert!(!starves());
                 drop(outer);
             }
+            assert!(!super::in_blocking_lane());
             assert!(starves(), "the final guard releases the declaration");
         }
         let panic = std::panic::catch_unwind(|| {
             let _lane = super::enter_blocking_lane();
+            assert!(super::in_blocking_lane());
             panic!("blocking lane panic");
         });
         assert!(panic.is_err());
+        assert!(!super::in_blocking_lane());
         assert!(starves(), "unwinding releases the declaration");
     }
 

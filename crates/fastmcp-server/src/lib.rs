@@ -22288,6 +22288,54 @@ impl Server {
                     }
                     "tools/call" => {
                         let params: CallToolParams = parse_params(params)?;
+                        if self.router.is_blocking_legacy_tool(&params.name)
+                            && cx.timer_driver().is_some()
+                            && !fastmcp_core::runtime::in_blocking_lane()
+                        {
+                            let router = Arc::clone(&self.router);
+                            let request_ctx = request_ctx.clone();
+                            let blocking_cx = cx.clone();
+                            let session_state = session_state.clone();
+                            let notification_sender =
+                                runtime.map(|runtime| Arc::clone(&runtime.notification_sender));
+                            let bidirectional_senders = bidirectional_senders.clone();
+                            let legacy_application_tool_content =
+                                self.legacy_application_tool_content;
+                            return router::run_modern_blocking_dispatch(cx, move || {
+                                crate::poll_on_cx(&blocking_cx, async {
+                                    if legacy_application_tool_content {
+                                        serde_json::to_value(
+                                            router
+                                                .handle_application_tools_call_in_request(
+                                                    &request_ctx,
+                                                    &blocking_cx,
+                                                    params,
+                                                    session_state,
+                                                    notification_sender.as_ref(),
+                                                    bidirectional_senders.as_ref(),
+                                                )
+                                                .await?,
+                                        )
+                                        .map_err(McpError::from)
+                                    } else {
+                                        serde_json::to_value(
+                                            router
+                                                .handle_tools_call_in_request(
+                                                    &request_ctx,
+                                                    &blocking_cx,
+                                                    params,
+                                                    session_state,
+                                                    notification_sender.as_ref(),
+                                                    bidirectional_senders.as_ref(),
+                                                )
+                                                .await?,
+                                        )
+                                        .map_err(McpError::from)
+                                    }
+                                })
+                            })
+                            .await;
+                        }
                         if self.legacy_application_tool_content {
                             return serde_json::to_value(
                                 self.router

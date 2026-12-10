@@ -1978,7 +1978,7 @@ pub(crate) async fn open_modern_request_region(ctx: &McpContext) -> McpResult<Op
 /// Runs declared blocking work without occupying the caller's async worker.
 /// The enclosing region task retains the pool handle until actual completion,
 /// including when cancellation arrives after the closure has started.
-async fn run_modern_blocking_dispatch(
+pub(crate) async fn run_modern_blocking_dispatch(
     request_cx: &Cx,
     dispatch: impl FnOnce() -> McpResult<serde_json::Value> + Send + 'static,
 ) -> McpResult<serde_json::Value> {
@@ -5892,6 +5892,14 @@ impl Router {
             bidirectional_senders,
         )
         .await
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    pub(crate) fn is_blocking_legacy_tool(&self, name: &str) -> bool {
+        self.tools.get(name).is_some_and(|registration| {
+            registration.legacy_enabled
+                && registration.execution_mode == crate::ToolExecutionMode::Blocking
+        })
     }
 
     pub(crate) async fn handle_tools_call_in_request(
