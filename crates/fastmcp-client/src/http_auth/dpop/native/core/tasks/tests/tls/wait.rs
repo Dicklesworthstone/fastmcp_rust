@@ -67,7 +67,14 @@ async fn answer_poll(
             json!({TASKS_EXTENSION:{}})
         );
         assert_eq!(header(&head, "authorization"), "DPoP tasks-token");
-        assert_eq!(header(&head, "accept"), "application/json");
+        assert_eq!(
+            header(&head, "accept"),
+            if is_discovery {
+                "application/json"
+            } else {
+                "application/json, text/event-stream"
+            }
+        );
         if !is_discovery {
             assert_eq!(request["params"]["taskId"], "task-one");
         }

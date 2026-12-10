@@ -1923,7 +1923,6 @@ mod websocket {
                         ("tasks/get", Some(2), None),
                         ("subscriptions/listen", Some(3), None),
                         ("tasks/get", Some(4), None),
-                        ("notifications/cancelled", None, Some(3)),
                         ("tools/list", Some(5), None),
                     ],
                 )

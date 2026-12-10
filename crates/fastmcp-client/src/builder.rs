@@ -5350,7 +5350,7 @@ exit 73
                         RequestTimeoutPolicy::new(Duration::from_secs(2), Duration::from_secs(5))
                             .expect("bounded probe timeout is valid"),
                     )
-                    .connect_stdio_with_cx(&Cx::for_request(), "sh", &["-c", script.as_str()]),
+                    .connect_stdio_with_cx(&stdio_test_caller(), "sh", &["-c", script.as_str()]),
             );
             assert!(
                 result.is_err(),
@@ -5476,7 +5476,7 @@ exit 73
                     McpAppsClientSettings::new(vec!["text/html;profile=mcp-app".to_owned()])
                         .expect("valid Apps MIME settings"),
                 )
-                .connect_stdio_with_cx(&Cx::for_request(), "sh", &["-c", script.as_str()]),
+                .connect_stdio_with_cx(&stdio_test_caller(), "sh", &["-c", script.as_str()]),
         )
         .expect("recognized discovery refusal starts a fresh exact legacy client");
 
@@ -5539,7 +5539,7 @@ exit 73
         let state_before_connect = builder.selected_protocol_plan().clone();
 
         let error = match block_on(builder.clone().connect_stdio_with_cx(
-            &Cx::for_request(),
+            &stdio_test_caller(),
             "sh",
             &["-c", script.as_str()],
         )) {
@@ -5563,7 +5563,7 @@ exit 73
                         .expect("valid Apps MIME settings"),
                 )
                 .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly))
-                .connect_stdio_with_cx(&Cx::for_request(), "sh", &["-c", script.as_str()]),
+                .connect_stdio_with_cx(&stdio_test_caller(), "sh", &["-c", script.as_str()]),
         )
         .expect("active modern discovery initializes the public Apps client");
 
@@ -5586,7 +5586,7 @@ exit 73
                         .expect("valid Apps MIME settings"),
                 )
                 .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly))
-                .connect_stdio_with_cx(&Cx::for_request(), "sh", &["-c", script.as_str()]),
+                .connect_stdio_with_cx(&stdio_test_caller(), "sh", &["-c", script.as_str()]),
         )
         .expect("one missing server Apps declaration initializes modern inactive Apps state");
 

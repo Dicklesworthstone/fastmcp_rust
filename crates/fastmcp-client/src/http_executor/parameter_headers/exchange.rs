@@ -703,7 +703,11 @@ mod tests {
                         json!([{"name":"lookup", "inputSchema":schema("Region")}]),
                     ),
                     catalog_page(scope, Some(""), json!([])),
-                    catalog_page(scope, None, json!([{"name":"sibling", "inputSchema":{}}])),
+                    catalog_page(
+                        scope,
+                        None,
+                        json!([{"name":"sibling", "inputSchema":{"type":"object"}}]),
+                    ),
                 ];
                 if follow_inputs {
                     replies.push(input_required());
@@ -790,7 +794,7 @@ mod tests {
                             Some("tail"),
                             json!([
                                 {"name":"lookup", "inputSchema":schema("Region")},
-                                {"name":"sibling", "inputSchema":{}}
+                                {"name":"sibling", "inputSchema":{"type":"object"}}
                             ]),
                         ),
                         tail,
@@ -884,7 +888,7 @@ mod tests {
             let mut tail = catalog_page(
                 "private",
                 None,
-                json!([{"name":"sibling", "inputSchema":{}}]),
+                json!([{"name":"sibling", "inputSchema":{"type":"object"}}]),
             );
             first.payload.as_mut().unwrap()["ttlMs"] = json!(0);
             let tail_payload = tail.payload.as_mut().unwrap();

@@ -30,7 +30,9 @@ use crate::http_auth::dpop::native::core::tasks::wait::DpopTaskWaitOutcome;
 use crate::http_auth::dpop::native::core::tasks::{
     DpopTaskOperation, ManagedTaskEvent, ManagedTaskRequest,
 };
-use crate::http_auth::dpop::native::{DpopHttpError, check_live, resource_headers, within};
+use crate::http_auth::dpop::native::{
+    BodyFrameError, DpopHttpError, check_live, map_client_error, resource_headers, within,
+};
 use crate::http_executor::{MODERN_MCP_ACCEPT, validate_response_head};
 use input::{InputDecision, InputDriver, ManagedTaskDriverError, ManagedTaskInputAction, NoInput};
 use live::{Follow, LiveListen, LiveStep, ReadOwner};
@@ -547,6 +549,7 @@ impl DpopHttpClient {
         O: FnMut(&Task) -> Result<(), ManagedTaskDriverError>,
         B: Body + Unpin,
         B::Data: Buf,
+        B::Error: BodyFrameError,
     {
         let cx = owner.cx;
         let cancellation = owner.cancellation;
@@ -929,7 +932,7 @@ impl DpopHttpClient {
                             wire.body().to_vec(),
                         )
                         .await
-                        .map_err(|_| DpopHttpError::TransportFailed)
+                        .map_err(|error| map_client_error(&error))
                 },
             )
             .await?;

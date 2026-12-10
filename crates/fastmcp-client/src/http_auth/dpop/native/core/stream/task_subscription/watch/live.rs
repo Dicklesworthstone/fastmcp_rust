@@ -15,7 +15,9 @@ use super::super::super::{BYTES_PER_TURN, FRAMES_PER_TURN};
 use super::*;
 use crate::http_auth::dpop::DpopSession;
 use crate::http_auth::dpop::native::core::stream::budget::{Budgeted, SharedStreamBudget};
-use crate::http_auth::dpop::native::{check_live_owner, require_runtime, within_owner};
+use crate::http_auth::dpop::native::{
+    BodyFrameError, check_live_owner, require_runtime, within_owner,
+};
 
 pub(super) struct ReadOwner<'a> {
     pub(super) cx: &'a Cx,
@@ -91,6 +93,7 @@ impl<B> LiveListen<B>
 where
     B: Body + Unpin,
     B::Data: Buf,
+    B::Error: BodyFrameError,
 {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -210,7 +213,7 @@ where
                 Poll::Pending => return Ok(Pump::Idle),
                 Poll::Ready(frame) => frame
                     .transpose()
-                    .map_err(|_| DpopHttpError::TransportFailed)?,
+                    .map_err(|error| error.to_dpop_http_error())?,
             };
             owner.check(&self.idle)?;
             frames_left -= 1;

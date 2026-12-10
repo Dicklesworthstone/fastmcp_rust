@@ -34,8 +34,8 @@ use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::{CoreRequest, CoreResult, RequestId, ServerNotification};
 
 use super::super::{
-    DpopCredential, DpopHttpClient, DpopHttpError, DpopSession, WaitBounds, check_live,
-    require_runtime, resource_headers, within,
+    BodyFrameError, DpopCredential, DpopHttpClient, DpopHttpError, DpopSession, WaitBounds,
+    check_live, map_client_error, require_runtime, resource_headers, within,
 };
 use super::{DpopCoreError, ModernHttpRequest, prepare};
 use crate::http_auth::caller::with_caller;
@@ -415,7 +415,7 @@ impl DpopHttpClient {
                         body,
                     )
                     .await
-                    .map_err(|_| DpopHttpError::TransportFailed)
+                    .map_err(|error| map_client_error(&error))
             },
         )
         .await?;
@@ -726,6 +726,7 @@ async fn consume<B, N, D, E>(
 where
     B: Body + Unpin,
     B::Data: Buf,
+    B::Error: BodyFrameError,
     N: FnMut(&E) -> bool,
     D: StreamDecoder<E>,
     E: StreamNotification,
@@ -748,7 +749,7 @@ where
                 poll_fn(|task| Pin::new(&mut body).poll_frame(task))
                     .await
                     .transpose()
-                    .map_err(|_| DpopHttpError::TransportFailed)
+                    .map_err(|error| error.to_dpop_http_error())
             },
         )
         .await?;

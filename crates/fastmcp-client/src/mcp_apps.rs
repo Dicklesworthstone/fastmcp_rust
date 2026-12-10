@@ -6812,7 +6812,10 @@ exec sleep 10
                     };
                     let body =
                         json!({"jsonrpc":"2.0","id":request["id"],"result":result}).to_string();
-                    let (body, content_type) = if sse && !requests.is_empty() {
+                    let is_task_method = request["method"]
+                        .as_str()
+                        .is_some_and(|method| method.starts_with("tasks/"));
+                    let (body, content_type) = if sse && !requests.is_empty() && !is_task_method {
                         (
                             format!("event: message\ndata: {body}\n\n"),
                             "text/event-stream",
@@ -9292,6 +9295,17 @@ exec sleep 10
                     .await
                     .unwrap();
                 let _ = view.receive_from_host(&cx).await.unwrap();
+                // Settle `sibling` into its retained completed state without
+                // taking its response yet: while a Host request is still
+                // incomplete, `process_next_frame` deliberately defers new
+                // View requests until it settles.
+                view.send_to_host(
+                    &cx,
+                    json!({"jsonrpc": "2.0", "id": sibling, "result": {}}).to_string(),
+                )
+                .await
+                .unwrap();
+                host.process_next(&cx).await.unwrap();
                 view.send_to_host(
                     &cx,
                     json!({
@@ -9360,16 +9374,26 @@ exec sleep 10
                     "the retired View ID is reusable and has no late response"
                 );
 
-                // A failure in this direction cannot retire a sibling Host
-                // request or make the otherwise healthy View unusable.
+                // A failure in this direction cannot retire retained Host
+                // responses or make the otherwise healthy View unusable.
+                assert!(host.take_host_response(&sibling).is_some());
+                let follow_up = host
+                    .send_host_request(
+                        &cx,
+                        McpAppsHostRequest::Ping(fastmcp_protocol::McpAppsPingParams::default()),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let _ = view.receive_from_host(&cx).await.unwrap();
                 view.send_to_host(
                     &cx,
-                    json!({"jsonrpc": "2.0", "id": sibling, "result": {}}).to_string(),
+                    json!({"jsonrpc": "2.0", "id": follow_up, "result": {}}).to_string(),
                 )
                 .await
                 .unwrap();
                 host.process_next(&cx).await.unwrap();
-                assert!(host.take_host_response(&sibling).is_some());
+                assert!(host.take_host_response(&follow_up).is_some());
                 assert_eq!(host.lifecycle(), McpAppsBridgeLifecycle::Active);
             }
         });

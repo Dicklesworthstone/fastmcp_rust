@@ -12218,6 +12218,14 @@ where
     where
         IO: Send + 'static,
     {
+        if self.live_catalog_subscription.as_ref().is_some_and(|subscription| {
+            subscription
+                .abandonment
+                .as_ref()
+                .is_some_and(McpRequestCancellation::is_cancel_requested)
+        }) {
+            self.settle_abandoned_catalog_subscription().await?;
+        }
         let delivery = self
             .live_catalog_subscription
             .as_ref()
@@ -12684,6 +12692,15 @@ where
     where
         IO: Send + 'static,
     {
+        if self.live_task_subscription.as_ref().is_some_and(|subscription| {
+            subscription.abandoned
+                || subscription
+                    .abandonment
+                    .as_ref()
+                    .is_some_and(McpRequestCancellation::is_cancel_requested)
+        }) {
+            self.settle_abandoned_task_subscription().await?;
+        }
         let delivery = self
             .live_task_subscription
             .as_ref()
@@ -18238,9 +18255,12 @@ impl HttpClient {
             .and_then(serde_json::Value::as_object_mut)
         {
             // The raw gateway seam accepts an explicit downstream identity.
-            // High-level executions always stamp the configured local one.
+            // High-level executions always stamp the configured local one,
+            // along with the client's configured log-level floor when set.
             metadata.remove(fastmcp_protocol::FINAL_CLIENT_INFO_META_KEY);
             metadata.remove("clientInfo");
+            insert_final_request_log_level(metadata, self.final_log_level)
+                .map_err(HttpClientError::CoreResult)?;
         }
         CoreRequest::decode(ProtocolEra::Modern2026, method, Some(&parameters)).map_err(|_| {
             HttpClientError::CoreResult(McpError::invalid_params(
@@ -20749,8 +20769,6 @@ impl HttpClient {
             ))
         })?;
         if let Some(object) = metadata.as_object_mut() {
-            insert_final_request_log_level(object, self.final_log_level)
-                .map_err(HttpClientError::CoreResult)?;
             #[cfg(feature = "tasks")]
             insert_negotiated_tasks_client_extension(object, self.server_discovery().as_ref())
                 .map_err(HttpClientError::CoreResult)?;
@@ -20761,6 +20779,10 @@ impl HttpClient {
                 for (key, value) in caller {
                     object.entry(key.clone()).or_insert_with(|| value.clone());
                 }
+            }
+            if !object.contains_key(FINAL_LOG_LEVEL_META_KEY) {
+                insert_final_request_log_level(object, self.final_log_level)
+                    .map_err(HttpClientError::CoreResult)?;
             }
             trace::apply_metadata(object, self.outbound_trace_context());
         }
@@ -36862,7 +36884,8 @@ exec sleep 2
             let result = Pin::new(&mut this.inner).poll_read(cx, buf);
             if this.sent_text_frames >= this.text_frames_before_stall
                 && matches!(result, Poll::Ready(Ok(())))
-                && buf.filled()[before..].ends_with(b"}}")
+                && (buf.filled()[before..].ends_with(b"}}")
+                    || buf.filled()[before..].ends_with(b",\"id\":3}"))
             {
                 // Elect listener cancellation while the ordinary response is
                 // becoming ready, before the client can start cleanup.
@@ -40993,14 +41016,29 @@ exec sleep 2
                 .await;
                 client.list_tools(&cx, None).await.unwrap();
                 let cancellation = McpRequestCancellation::new();
-                if !peer_cancel {
+                if peer_cancel {
+                    assert!(matches!(
+                        client.next_subscription_event(&cx, &cancellation).await.unwrap(),
+                        StdioSubscriptionEvent::Acknowledged(_)
+                    ));
+                    assert!(matches!(
+                        client.next_subscription_event(&cx, &cancellation).await.unwrap(),
+                        StdioSubscriptionEvent::Notification(
+                            ServerNotification::ToolsListChanged(_)
+                        )
+                    ));
+                    assert!(matches!(
+                        client.next_subscription_event(&cx, &cancellation).await.unwrap(),
+                        StdioSubscriptionEvent::Terminal
+                    ));
+                } else {
                     cancellation.cancel();
+                    let error = client
+                        .next_subscription_event(&cx, &cancellation)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::RequestCancelled);
                 }
-                let error = client
-                    .next_subscription_event(&cx, &cancellation)
-                    .await
-                    .unwrap_err();
-                assert_eq!(error.code, McpErrorCode::RequestCancelled);
                 let generic = client.take_final_server_notifications();
                 assert_eq!(
                     generic.len(),
@@ -68601,7 +68639,7 @@ exec sleep 30
                 .data
                 .expect("noncanonical code spelling remains observable")["jsonrpcErrorCode"]
                 .to_string(),
-            "-326e2"
+            "-326e+2"
         );
     }
 
@@ -76400,8 +76438,8 @@ while IFS= read -r unexpected; do exit 16; done
             assert_eq!(observed.len(), 80);
             assert!(observed.len() > MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS);
             for (index, (progress, total, message)) in observed.iter().enumerate() {
-                assert_eq!(progress, &format!("{}e400", index + 1));
-                assert_eq!(total, "1.2300e500");
+                assert_eq!(progress, &format!("{}e+400", index + 1));
+                assert_eq!(total, "1.2300e+500");
                 assert_eq!(message, &format!("step-{}", index + 1));
             }
             let diagnostics = client.take_final_progress_notifications();
@@ -76578,7 +76616,7 @@ while IFS= read -r unexpected; do exit 20; done
                         let observed = Arc::clone(&observed);
                         let cancellation = cancellation.clone();
                         move |progress| {
-                            assert_eq!(progress.progress.as_str(), "1e400");
+                            assert_eq!(progress.progress.as_str(), "1e+400");
                             observed.fetch_add(1, Ordering::SeqCst);
                             if stop == "panic" {
                                 panic!("private observer panic payload");
@@ -76852,12 +76890,12 @@ done
                     assert_eq!(
                         progress,
                         &if step == 0 {
-                            "1.2500e0".to_owned()
+                            "1.2500e+0".to_owned()
                         } else {
                             (step + 1).to_string()
                         }
                     );
-                    assert_eq!(total, "1.2300e5");
+                    assert_eq!(total, "1.2300e+5");
                     assert_eq!(message, &format!("step-{}", step + 1));
                 }
                 assert_eq!(
@@ -76956,7 +76994,7 @@ while IFS= read -r unexpected; do exit 23; done
                         let observed = Arc::clone(&observed);
                         let cancellation = cancellation.clone();
                         move |progress| {
-                            assert_eq!(progress.progress.as_str(), "1.2500e0");
+                            assert_eq!(progress.progress.as_str(), "1.2500e+0");
                             observed.fetch_add(1, Ordering::SeqCst);
                             if stop == "panic" {
                                 panic!("private legacy observer panic payload");

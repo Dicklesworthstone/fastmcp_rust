@@ -27,16 +27,6 @@ pub(super) fn admit_cancelled(
     if request.id.is_some() || request.method != "notifications/cancelled" {
         return Err(ManagedCoreError::UnexpectedNotification.into());
     }
-    #[derive(Deserialize)]
-    struct RawNotification {
-        params: Box<serde_json::value::RawValue>,
-    }
-    let raw: RawNotification =
-        serde_json::from_slice(frame).map_err(|_| ManagedCoreError::InvalidResponse)?;
-    // Discard the typed payload immediately: reason/unknown fields are not
-    // diagnostic authority and must never escape through the terminal error.
-    ServerNotification::decode_with_raw_params(&request, raw.params.get())
-        .map_err(|_| ManagedCoreError::UnexpectedNotification)?;
     let params = request
         .params
         .as_ref()
@@ -48,7 +38,18 @@ pub(super) fn admit_cancelled(
     if !target.correlates_with(id) {
         return Err(ManagedCoreError::ResponseIdMismatch.into());
     }
-    check_subscription_marker(params, id)
+    check_subscription_marker(params, id)?;
+    #[derive(Deserialize)]
+    struct RawNotification {
+        params: Box<serde_json::value::RawValue>,
+    }
+    let raw: RawNotification =
+        serde_json::from_slice(frame).map_err(|_| ManagedCoreError::InvalidResponse)?;
+    // Discard the typed payload immediately: reason/unknown fields are not
+    // diagnostic authority and must never escape through the terminal error.
+    ServerNotification::decode_with_raw_params(&request, raw.params.get())
+        .map_err(|_| ManagedCoreError::UnexpectedNotification)?;
+    Ok(())
 }
 
 fn check_subscription_marker(value: &Value, id: &RequestId) -> Result<(), DpopStreamError> {

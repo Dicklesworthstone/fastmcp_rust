@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use asupersync::Cx;
 use asupersync::channel::oneshot;
-use asupersync::http::h1::{HttpClient, Method, RedirectPolicy, RetryPolicy};
+use asupersync::http::h1::{ClientError, HttpClient, HttpError, Method, RedirectPolicy, RetryPolicy};
 use asupersync::time::Sleep;
 use asupersync::tls::{Certificate, RootCertStore};
 use asupersync::types::Time;
@@ -322,7 +322,7 @@ impl DpopHttpClient {
                     body,
                 )
                 .await
-                .map_err(|_| DpopHttpError::TransportFailed)?;
+                .map_err(|error| map_client_error(&error))?;
             Ok(DpopHttpResponse {
                 status: response.status,
                 headers: response.headers,
@@ -334,6 +334,41 @@ impl DpopHttpClient {
         let response = finish_response(&mut self.session, &self.policy, response)?;
         check_live(cx, cancellation, &self.session, credential, bounds)?;
         Ok(response)
+    }
+}
+
+fn map_client_error(error: &ClientError) -> DpopHttpError {
+    if matches!(
+        error,
+        ClientError::HttpError(HttpError::BodyTooLarge | HttpError::BodyTooLargeDetailed { .. })
+    ) {
+        DpopHttpError::BodyTooLarge
+    } else {
+        DpopHttpError::TransportFailed
+    }
+}
+
+trait BodyFrameError {
+    fn to_dpop_http_error(&self) -> DpopHttpError;
+}
+
+impl BodyFrameError for HttpError {
+    fn to_dpop_http_error(&self) -> DpopHttpError {
+        if matches!(
+            self,
+            Self::BodyTooLarge | Self::BodyTooLargeDetailed { .. }
+        ) {
+            DpopHttpError::BodyTooLarge
+        } else {
+            DpopHttpError::TransportFailed
+        }
+    }
+}
+
+#[cfg(test)]
+impl BodyFrameError for () {
+    fn to_dpop_http_error(&self) -> DpopHttpError {
+        DpopHttpError::TransportFailed
     }
 }
 

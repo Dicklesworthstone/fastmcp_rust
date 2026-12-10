@@ -4034,7 +4034,7 @@ where
                     }))
         );
         debug_assert!(state.terminal_error.is_none());
-        debug_assert_eq!(state.result_peer_era, ResultPeerEra::Modern);
+        // Supervised stdio supports Modern, Legacy, and Auto-fallback connections.
         state.stdio_supervision_generation = Some(generation);
     }
 

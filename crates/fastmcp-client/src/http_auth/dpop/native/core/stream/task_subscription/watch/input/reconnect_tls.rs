@@ -155,7 +155,7 @@ async fn event(io: &mut Socket, value: Value) {
     chunk(io, &[b"data: ".as_slice(), &payload, b"\r\n\r\n"].concat()).await;
 }
 async fn ended(io: &mut Socket, id: &str, case: Case) {
-    if !matches!(case, Case::MissingTerminal) {
+    if !matches!(case, Case::MissingTerminal | Case::MalformedTail) {
         event(
             io,
             json!({"jsonrpc":"2.0", "id":id,
@@ -293,6 +293,7 @@ impl Peer {
         let mut get_socket = self.request("tasks/get", &get_id).await;
         self.reply(&mut get_socket, &get_id, snapshot(index, status))
             .await;
+        expect_closed(&mut get_socket).await;
     }
 
     async fn listen(&mut self, ordinal: usize, stale: bool) -> Socket {
@@ -408,7 +409,7 @@ fn run_case(case: Case) {
                 };
                 let limits = DpopStreamLimits::new(
                     ManagedCoreLimits::new(8192, 8192, 262144, notifications, timeout).unwrap(),
-                    Duration::from_secs(10),
+                    Duration::from_secs(10).min(timeout),
                 )
                 .unwrap();
                 let mut policy = DpopTaskWatchPolicy::new(snapshots).unwrap();

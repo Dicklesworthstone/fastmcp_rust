@@ -2584,11 +2584,23 @@ data: {\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":3}\n\n";
 
     #[test]
     fn legacy_sse_reader_preserves_many_empty_data_fields_in_one_buffer() {
-        let mut wire = "data\n".repeat(4096);
+        let mut wire = "data\n".repeat(MAX_SSE_DATA_LINES - 1);
         wire.push_str("data: tail\n\n");
         let mut reader = SseReader::new(Cursor::new(wire.into_bytes()));
         let event = reader.read_event(&Cx::for_testing()).unwrap().unwrap();
-        assert_eq!(event.data, format!("{}tail", "\n".repeat(4096)));
+        assert_eq!(
+            event.data,
+            format!("{}tail", "\n".repeat(MAX_SSE_DATA_LINES - 1))
+        );
+
+        let mut over_limit = "data\n".repeat(MAX_SSE_DATA_LINES);
+        over_limit.push_str("data: tail\n\n");
+        let mut reader = SseReader::new(Cursor::new(over_limit.into_bytes()));
+        let err = reader.read_event(&Cx::for_testing()).unwrap_err();
+        assert!(matches!(
+            err,
+            TransportError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidData
+        ));
     }
 
     #[test]

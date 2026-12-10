@@ -3596,23 +3596,76 @@ pub struct FinalCompletionResult {
     pub completion: FinalCompletionValues,
 }
 
+fn deserialize_empty_json_object<'de, D, T>(deserializer: D, value: T) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct EmptyObjectVisitor<T>(T);
+
+    impl<'de, T> serde::de::Visitor<'de> for EmptyObjectVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an empty JSON object")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom(
+                    "unexpected field in empty JSON object",
+                ));
+            }
+            Ok(self.0)
+        }
+    }
+
+    deserializer.deserialize_map(EmptyObjectVisitor(value))
+}
+
 /// Empty final `subscriptions/listen` result body.
 ///
 /// The required subscription-stream ID is carried in the common result
 /// metadata and exposed by [`FinalCoreResult::SubscriptionsListen`].
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct FinalSubscriptionsListenResult {}
 
+impl<'de> Deserialize<'de> for FinalSubscriptionsListenResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_empty_json_object(deserializer, Self {})
+    }
+}
+
 /// Empty final complete-result payload used by acknowledgement methods.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct FinalEmptyResult {}
 
+impl<'de> Deserialize<'de> for FinalEmptyResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_empty_json_object(deserializer, Self {})
+    }
+}
+
 /// Empty exact-legacy result payload used by acknowledgement methods.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct LegacyEmptyResult {}
+
+impl<'de> Deserialize<'de> for LegacyEmptyResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_empty_json_object(deserializer, Self {})
+    }
+}
 
 /// Legacy core requests remain exact uses of the existing message structs.
 /// They are never reinterpreted as final requests.

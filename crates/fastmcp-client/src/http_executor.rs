@@ -14074,6 +14074,16 @@ impl LegacySseHttpClient {
         let mut exchange = std::pin::pin!(outbound.send_native(cx, message));
         let mut polled = false;
         poll_fn(|task_cx| {
+            // Check caller cancellation BEFORE polling the cancel-aware
+            // deadline timer; otherwise cancelling an in-flight POST causes
+            // `Sleep::poll` to resolve immediately and be misclassified as
+            // SSE generation expiry (which would kill the live stream).
+            if cx.checkpoint().is_err() {
+                return Poll::Ready(Err(LegacySseOutboundSendError {
+                    error: LegacySseHttpClientError::Cancelled,
+                    request_may_have_reached_peer: polled,
+                }));
+            }
             {
                 let _caller = Cx::set_current(Some(cx.clone()));
                 if cx.now() >= deadline || expiry.as_mut().poll(task_cx).is_ready() {

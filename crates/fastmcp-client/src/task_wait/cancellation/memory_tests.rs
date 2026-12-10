@@ -60,8 +60,9 @@ fn memory_driver_cancellation_retires_its_watch_and_preserves_an_unrelated_reque
             let before = serde_json::to_vec(driver.task()).unwrap();
             let control = driver.cancellation_handle();
             let local = McpRequestCancellation::new();
+            let sibling_cancel = McpRequestCancellation::new();
             let mut sibling = client
-                .execute_core(&cx, &local, "tools/list", json!({}))
+                .execute_core(&cx, &sibling_cancel, "tools/list", json!({}))
                 .await
                 .unwrap();
             receive(&cx, &mut peer, "tools/list", Some(3)).await;
