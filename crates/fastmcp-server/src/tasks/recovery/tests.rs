@@ -2365,7 +2365,7 @@ async fn drive_until<F: Future + ?Sized>(
                     host.now(),
                     StdDuration::from_millis(1),
                 ));
-                let _ = tick.as_mut().poll(task);
+                task.waker().wake_by_ref();
             }
             Poll::Pending
         })
