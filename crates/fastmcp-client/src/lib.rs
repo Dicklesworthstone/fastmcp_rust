@@ -12218,6 +12218,17 @@ where
     where
         IO: Send + 'static,
     {
+        let retiring_delivery = self
+            .live_catalog_subscription
+            .as_ref()
+            .filter(|subscription| {
+                subscription
+                    .abandonment
+                    .as_ref()
+                    .is_some_and(McpRequestCancellation::is_cancel_requested)
+                    && subscription.needs_cleanup()
+            })
+            .map(|subscription| Arc::clone(&subscription.delivery));
         if self.live_catalog_subscription.as_ref().is_some_and(|subscription| {
             subscription
                 .abandonment
@@ -12225,6 +12236,9 @@ where
                 .is_some_and(McpRequestCancellation::is_cancel_requested)
         }) {
             self.settle_abandoned_catalog_subscription().await?;
+            if let Some(delivery) = retiring_delivery {
+                return self.take_ready_catalog_subscription_event(&delivery);
+            }
         }
         let delivery = self
             .live_catalog_subscription
@@ -12692,6 +12706,18 @@ where
     where
         IO: Send + 'static,
     {
+        let retiring_delivery = self
+            .live_task_subscription
+            .as_ref()
+            .filter(|subscription| {
+                !subscription.abandoned
+                    && subscription
+                        .abandonment
+                        .as_ref()
+                        .is_some_and(McpRequestCancellation::is_cancel_requested)
+                    && subscription.needs_cleanup()
+            })
+            .map(|subscription| Arc::clone(&subscription.delivery));
         if self.live_task_subscription.as_ref().is_some_and(|subscription| {
             subscription.abandoned
                 || subscription
@@ -12700,6 +12726,9 @@ where
                     .is_some_and(McpRequestCancellation::is_cancel_requested)
         }) {
             self.settle_abandoned_task_subscription().await?;
+            if let Some(delivery) = retiring_delivery {
+                return self.take_ready_task_subscription_event(&delivery);
+            }
         }
         let delivery = self
             .live_task_subscription
