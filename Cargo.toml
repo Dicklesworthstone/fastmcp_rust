@@ -17,7 +17,7 @@ members = [
 [workspace.package]
 version = "0.15.0"
 edition = "2024"
-license-file = "LICENSE"
+license = "LicenseRef-MIT-OpenAI-Anthropic-Rider"
 # Cargo lower-bound check only; the supported compiler is the dated nightly
 # pinned in rust-toolchain.toml (nightly-2026-12-02 / rustc 1.102.0-nightly).
 rust-version = "1.100"

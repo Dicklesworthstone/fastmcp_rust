@@ -4575,8 +4575,9 @@ Please don't take this the wrong way, but I do not accept outside contributions 
 ## License
 
 FastMCP Rust is distributed under the terms in [LICENSE](LICENSE): the MIT
-License with the included OpenAI/Anthropic rider. Every workspace crate uses
-that file as its Cargo `license-file`. [LICENSE-MIT](LICENSE-MIT) is retained
+License with the included OpenAI/Anthropic rider. Every workspace crate
+declares it in Cargo's `license` field as the SPDX identifier
+`LicenseRef-MIT-OpenAI-Anthropic-Rider`. [LICENSE-MIT](LICENSE-MIT) is retained
 as a reference copy of the underlying MIT text; it is not an alternative
 license for this project.
 
