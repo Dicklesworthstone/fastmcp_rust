@@ -6,6 +6,166 @@ Format: version timeline, organized by landed capabilities. Commit links point t
 
 ---
 
+## [v0.15.0](https://github.com/Dicklesworthstone/fastmcp_rust/releases/tag/v0.15.0) -- 2026-12-09 (GitHub Release)
+
+407 commits since v0.14.0. Pre-1.0 minor release adopting `asupersync =0.7.0`
+and pinned `nightly-2026-12-02`, adding local zero-XXE SAML 2.0 assertion
+verification with ID-JAG exchange and refresh-token rotation, durable
+file-backed Task persistence (`FileFinalTaskStore`) with reauthorization
+inventory, full managed OAuth CLI interactive workflows (calls, reads, prompts,
+watches, Apps browsing, and Task controls), private-CA authenticated HTTP proxy
+upstreams, native async stdio/memory proxy relays, live-read bearer revocation
+guarding, and dependency security hardening (`serde 1.0.230`,
+`serde_json 1.0.157`, `url 2.5.9`, `notify 9.0.0`, `sha2 0.11.3`).
+
+### Breaking changes
+
+- **`asupersync` dependency bumped to `=0.7.0`** (`asupersync = "=0.7.0"` with
+  explicit host capabilities `proc-macros`, `runtime-core`, `native-runtime`,
+  `process`, `service-protocols`) and supported compiler toolchain updated to
+  `nightly-2026-12-02` (`rustc 1.102.0-nightly`, workspace `rust-version = "1.100"`).
+  Callers passing `asupersync::Cx` across crate boundaries must align on
+  `asupersync 0.7.0`
+  ([146b47cc](https://github.com/Dicklesworthstone/fastmcp_rust/commit/146b47cc),
+  [a1b146fe](https://github.com/Dicklesworthstone/fastmcp_rust/commit/a1b146fe)).
+- **`serde_json` bumped to `=1.0.157`** (resolving `RUSTSEC-2026-0649`,
+  `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659`). All `Value::Number` call sites
+  migrated from removed `Number::from_string_unchecked` to public
+  `str::parse::<serde_json::Number>()`; `JsonInteger` now backs validated
+  integers with `Box<serde_json::value::RawValue>` so exact protocol lexemes
+  remain preserved verbatim
+  ([2e73a35d](https://github.com/Dicklesworthstone/fastmcp_rust/commit/2e73a35d),
+  [0abfda15](https://github.com/Dicklesworthstone/fastmcp_rust/commit/0abfda15)).
+- **`notify` bumped to `=9.0.0`** (`fastmcp-cli` file watcher passes `Config`
+  by value into `RecommendedWatcher::new`)
+  ([ef5de31d](https://github.com/Dicklesworthstone/fastmcp_rust/commit/ef5de31d)).
+
+### Enterprise SAML 2.0, OIDC, and Managed OAuth
+
+- **Zero-XXE SAML 2.0 enterprise federation**: local zero-XXE XML verification
+  of SAML 2.0 assertions in `fastmcp-protocol`, SAML-to-ID-JAG exchange and
+  resource-token redemption, durable replay and identity-snapshot binding,
+  protected-credential HTTP policy binding, refresh-token rotation with family
+  revocation on `invalid_grant` or boundary reuse, and single-admission SAML
+  refresh-to-HTTP composition
+  ([2a9371e4](https://github.com/Dicklesworthstone/fastmcp_rust/commit/2a9371e4),
+  [f75869c8](https://github.com/Dicklesworthstone/fastmcp_rust/commit/f75869c8),
+  [85ebdd0d](https://github.com/Dicklesworthstone/fastmcp_rust/commit/85ebdd0d),
+  [48338587](https://github.com/Dicklesworthstone/fastmcp_rust/commit/48338587),
+  [3746387d](https://github.com/Dicklesworthstone/fastmcp_rust/commit/3746387d),
+  [4ec83129](https://github.com/Dicklesworthstone/fastmcp_rust/commit/4ec83129),
+  [604e8e4a](https://github.com/Dicklesworthstone/fastmcp_rust/commit/604e8e4a),
+  [efa03a6b](https://github.com/Dicklesworthstone/fastmcp_rust/commit/efa03a6b)).
+- **Native OIDC authorization-code flows**: persisted one-use OIDC
+  authorization flow resumption, native authorization-code exchanges, and
+  retained protected OIDC origin across enterprise exchanges
+  ([473e0aeb](https://github.com/Dicklesworthstone/fastmcp_rust/commit/473e0aeb),
+  [71563cd9](https://github.com/Dicklesworthstone/fastmcp_rust/commit/71563cd9),
+  [5cac72e6](https://github.com/Dicklesworthstone/fastmcp_rust/commit/5cac72e6)).
+- **Managed OAuth client & live revocation**: asynchronous MRTR input, Apps
+  catalog browsing, reconciled Task observation streaming, core subscription
+  watch recovery, log-level floor stamping across renewal, and live-read
+  interruption when a bearer credential becomes unavailable (`Send + Sync`
+  response deadlines and streams)
+  ([76d29345](https://github.com/Dicklesworthstone/fastmcp_rust/commit/76d29345),
+  [8b6f8297](https://github.com/Dicklesworthstone/fastmcp_rust/commit/8b6f8297),
+  [d501f13f](https://github.com/Dicklesworthstone/fastmcp_rust/commit/d501f13f),
+  [a6b0c4b8](https://github.com/Dicklesworthstone/fastmcp_rust/commit/a6b0c4b8),
+  [3e209f28](https://github.com/Dicklesworthstone/fastmcp_rust/commit/3e209f28),
+  [2447fb34](https://github.com/Dicklesworthstone/fastmcp_rust/commit/2447fb34),
+  [0f7ab1d1](https://github.com/Dicklesworthstone/fastmcp_rust/commit/0f7ab1d1),
+  [6318d860](https://github.com/Dicklesworthstone/fastmcp_rust/commit/6318d860)).
+
+### Durable Tasks, Native Transports, Proxy, and Facade
+
+- **File-backed durable Tasks (`FileFinalTaskStore`)**: restart-persistent
+  final-task storage with authoritative atomic commit timestamps, live
+  cancellation across restart, fail-closed non-Unix guards, stale temp-snapshot
+  cleanup, bounded durable reauthorization inventory, one-call runtime open,
+  and async caller-owned lease renewal, supervision, and dispatch preflight
+  ([5174f577](https://github.com/Dicklesworthstone/fastmcp_rust/commit/5174f577),
+  [34d26a4c](https://github.com/Dicklesworthstone/fastmcp_rust/commit/34d26a4c),
+  [3a6b076d](https://github.com/Dicklesworthstone/fastmcp_rust/commit/3a6b076d),
+  [4642333e](https://github.com/Dicklesworthstone/fastmcp_rust/commit/4642333e),
+  [56853f29](https://github.com/Dicklesworthstone/fastmcp_rust/commit/56853f29),
+  [5502cce8](https://github.com/Dicklesworthstone/fastmcp_rust/commit/5502cce8),
+  [e1d58526](https://github.com/Dicklesworthstone/fastmcp_rust/commit/e1d58526),
+  [85e98a1a](https://github.com/Dicklesworthstone/fastmcp_rust/commit/85e98a1a)).
+- **Native async transports & proxies**: native async process stdio server and
+  caller-owned async stdio client with bounded supervision, authenticated
+  private-CA HTTP proxy upstreams, native memory and async stdio proxy relays
+  for Tasks, catalog subscriptions, and typed extensions, exact-2024 WebSocket
+  proxy routing, and bounded encoded SSE event sizing
+  ([096dbc9a](https://github.com/Dicklesworthstone/fastmcp_rust/commit/096dbc9a),
+  [e74045de](https://github.com/Dicklesworthstone/fastmcp_rust/commit/e74045de),
+  [e396eeab](https://github.com/Dicklesworthstone/fastmcp_rust/commit/e396eeab),
+  [6a9056a6](https://github.com/Dicklesworthstone/fastmcp_rust/commit/6a9056a6),
+  [22f8a14e](https://github.com/Dicklesworthstone/fastmcp_rust/commit/22f8a14e),
+  [a1917baa](https://github.com/Dicklesworthstone/fastmcp_rust/commit/a1917baa),
+  [ba59d2af](https://github.com/Dicklesworthstone/fastmcp_rust/commit/ba59d2af),
+  [d5293e19](https://github.com/Dicklesworthstone/fastmcp_rust/commit/d5293e19),
+  [885b9d86](https://github.com/Dicklesworthstone/fastmcp_rust/commit/885b9d86)).
+- **Server, macros, and facade closure**: `chrono`-free headless MCP server
+  support, async middleware within request ownership, mounted component
+  lifecycle composition, shared-prefix resource routing with mandatory URI
+  suffixes and reverse-matched templates, typed prompt argument parsing from
+  MCP wire strings, and facade re-exports for private-CA TLS, listen timeouts,
+  retry config, HTTP endpoints, stats, outbound trace context, reviewed
+  parameter headers, and negotiated extensions
+  ([a5fbf58f](https://github.com/Dicklesworthstone/fastmcp_rust/commit/a5fbf58f),
+  [8dfdc9e7](https://github.com/Dicklesworthstone/fastmcp_rust/commit/8dfdc9e7),
+  [146a866b](https://github.com/Dicklesworthstone/fastmcp_rust/commit/146a866b),
+  [9c009296](https://github.com/Dicklesworthstone/fastmcp_rust/commit/9c009296),
+  [13d3c60d](https://github.com/Dicklesworthstone/fastmcp_rust/commit/13d3c60d),
+  [0e47db83](https://github.com/Dicklesworthstone/fastmcp_rust/commit/0e47db83),
+  [29adcdd2](https://github.com/Dicklesworthstone/fastmcp_rust/commit/29adcdd2),
+  [dc5742eb](https://github.com/Dicklesworthstone/fastmcp_rust/commit/dc5742eb),
+  [0d8c32f8](https://github.com/Dicklesworthstone/fastmcp_rust/commit/0d8c32f8)).
+
+### CLI (`fastmcp-cli`)
+
+- **Interactive managed OAuth & Task operations**: interactive HTTPS OAuth for
+  `call`, `read`, `prompt`, `watch`, `tasks`, and Apps browsing; interactive
+  Task input review across HTTP, stdio, WebSocket, and OAuth; Task receipts,
+  wait/poll controls, and `TaskConnection::timeout_secs` resolved after
+  subcommands; URL userinfo retained as remote credentials; catalog/resource
+  watching with bounded restart and observation-gap recovery across HTTP,
+  stdio, and WebSocket (modern and exact-2024)
+  ([43e2dbd4](https://github.com/Dicklesworthstone/fastmcp_rust/commit/43e2dbd4),
+  [eefe389e](https://github.com/Dicklesworthstone/fastmcp_rust/commit/eefe389e),
+  [c21a6edd](https://github.com/Dicklesworthstone/fastmcp_rust/commit/c21a6edd),
+  [1430f754](https://github.com/Dicklesworthstone/fastmcp_rust/commit/1430f754),
+  [d8a5e9c6](https://github.com/Dicklesworthstone/fastmcp_rust/commit/d8a5e9c6),
+  [ecfc4eac](https://github.com/Dicklesworthstone/fastmcp_rust/commit/ecfc4eac),
+  [2c7cc590](https://github.com/Dicklesworthstone/fastmcp_rust/commit/2c7cc590),
+  [87475a14](https://github.com/Dicklesworthstone/fastmcp_rust/commit/87475a14),
+  [8db60771](https://github.com/Dicklesworthstone/fastmcp_rust/commit/8db60771),
+  [efa9028f](https://github.com/Dicklesworthstone/fastmcp_rust/commit/efa9028f),
+  [10845435](https://github.com/Dicklesworthstone/fastmcp_rust/commit/10845435),
+  [3f5cd63e](https://github.com/Dicklesworthstone/fastmcp_rust/commit/3f5cd63e),
+  [6a79509f](https://github.com/Dicklesworthstone/fastmcp_rust/commit/6a79509f)).
+
+### Dependencies & security
+
+- Direct pins updated: `asupersync =0.7.0`, `serde =1.0.230` (clears yanked
+  `1.0.229`), `serde_json =1.0.157` (clears `RUSTSEC-2026-0649`,
+  `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`), `url =2.5.9`, `notify =9.0.0`,
+  `sha2 =0.11.3`, `console =0.16.8`, `trybuild =1.0.126` (`getrandom =0.4.3`
+  retained under FND-01 `ROOT-GETRANDOM`).
+- Transitive lockfile refreshes across workspace and `consumer-closure-probe`,
+  including `pin-project-lite 0.2.19` (clears yanked `0.2.18`), `rustls 0.23.48`,
+  `futures-lite 2.7.0`, `polling 3.12.0`, `memchr 2.8.4`, `cc 1.13.0`,
+  `windows-sys 0.101.0`, and `bincode-next 3.2.1`.
+- `cargo audit`: 0 yanked warnings and 1 remaining upstream advisory
+  (`RUSTSEC-2026-0620` in `curve25519-dalek 4.1.3` via `asupersync =0.7.0`).
+  Full dependency audit details live in [UPGRADE_LOG.md](UPGRADE_LOG.md)
+  ([7f6c8302](https://github.com/Dicklesworthstone/fastmcp_rust/commit/7f6c8302),
+  [9f05f6d5](https://github.com/Dicklesworthstone/fastmcp_rust/commit/9f05f6d5),
+  [2e73a35d](https://github.com/Dicklesworthstone/fastmcp_rust/commit/2e73a35d),
+  [0e8624c9](https://github.com/Dicklesworthstone/fastmcp_rust/commit/0e8624c9)).
+
+---
+
 ## [v0.14.0](https://github.com/Dicklesworthstone/fastmcp_rust/releases/tag/v0.14.0) -- 2026-11-22 (GitHub Release)
 
 1,100 commits since v0.13.0. Pre-1.0 minor release delivering native enterprise

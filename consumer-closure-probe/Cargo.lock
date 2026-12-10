@@ -439,7 +439,7 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "consumer-closure-probe"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "fastmcp-rust",
 ]
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "fastmcp-client"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "asupersync",
  "base64",
@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "fastmcp-console"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "fastmcp-core",
  "fastmcp-protocol",
@@ -834,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "fastmcp-core"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "asupersync",
  "chacha20poly1305",
@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "fastmcp-derive"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "fastmcp-protocol",
  "proc-macro-crate",
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "fastmcp-protocol"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "base64",
  "fastmcp-core",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "fastmcp-rust"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "asupersync",
  "fastmcp-client",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "fastmcp-server"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "argon2",
  "asupersync",
@@ -914,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "fastmcp-transport"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "asupersync",
  "fastmcp-core",
