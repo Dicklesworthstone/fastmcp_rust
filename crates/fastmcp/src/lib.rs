@@ -18313,6 +18313,280 @@ mod tests {
 
     #[cfg(feature = "websocket-experimental")]
     #[test]
+    fn facade_websocket_modern_inspection_lifecycle() {
+        run_test(|| async {
+            let cx = super::Cx::current().expect("test runtime installs caller context");
+            let (client_io, mut peer_io) = facade_async_websocket_pair();
+            write_facade_server_text_frame(
+                &mut peer_io,
+                r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"modern-inspect","version":"1.0"}},"ttlMs":0,"cacheScope":"private"}}"#,
+            )
+            .await;
+            let mut client = super::modern::ClientBuilder::new()
+                .connect_websocket_with_cx(
+                    &cx,
+                    super::AsyncWsClientTransport::from_upgraded(client_io),
+                )
+                .await
+                .expect("ModernOnly wrapper completes final discovery");
+            assert!(!client.is_closed());
+            assert!(!client.has_pending_protocol_work());
+
+            client
+                .close(&cx)
+                .await
+                .expect("ModernOnly wrapper forwards structural close");
+            assert!(client.is_closed());
+            assert!(!client.has_pending_protocol_work());
+
+            let mut peer = super::AsyncWsServerTransport::from_upgraded(peer_io);
+            let _ = peer.recv(&cx).await.expect("peer receives final discovery");
+            assert!(matches!(
+                peer.recv(&cx).await,
+                Err(super::TransportError::Closed)
+            ));
+        });
+    }
+
+    #[cfg(all(feature = "legacy-2024-11-05", feature = "websocket-experimental"))]
+    #[test]
+    fn facade_websocket_auto_and_legacy_logging_core_and_inspection_parity() {
+        run_test(|| async {
+            let cx = super::Cx::current().expect("test runtime installs caller context");
+
+            // 1. Auto-selected Modern2026 WebSocket session: positive modern
+            //    log-level + request_final_core_with_cancellation + inspection,
+            //    plus RH-5 planted negative rejecting set_legacy_log_level.
+            let (modern_client_io, mut modern_peer_io) = facade_async_websocket_pair();
+            write_facade_server_text_frame(
+                &mut modern_peer_io,
+                r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"auto-modern-ws","version":"1.0"}},"ttlMs":0,"cacheScope":"private"}}"#,
+            )
+            .await;
+            write_facade_server_text_frame(
+                &mut modern_peer_io,
+                r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private"}}"#,
+            )
+            .await;
+            let mut modern_transports =
+                VecDeque::from([super::AsyncWsClientTransport::from_upgraded(
+                    modern_client_io,
+                )]);
+            let mut auto_modern = super::auto::client_builder()
+                .connect_websocket_auto_with_cx(&cx, move |_| {
+                    let transport = modern_transports.pop_front();
+                    async move {
+                        transport.ok_or_else(|| {
+                            super::McpError::internal_error(
+                                "Auto attempted an unexpected second transport",
+                            )
+                        })
+                    }
+                })
+                .await
+                .expect("Auto facade negotiates Modern2026 over WebSocket");
+            assert_eq!(
+                auto_modern.selected_protocol_era(),
+                super::ProtocolEra::Modern2026
+            );
+            assert!(!auto_modern.is_closed());
+            assert!(!auto_modern.has_pending_protocol_work());
+
+            let wrong_era_err = auto_modern
+                .set_legacy_log_level(&cx, super::LogLevel::Warning)
+                .await
+                .expect_err("Auto modern WS session must reject exact-2024 logging/setLevel");
+            assert_eq!(wrong_era_err.code, super::McpErrorCode::InvalidParams);
+            assert!(!auto_modern.is_closed());
+            assert!(!auto_modern.has_pending_protocol_work());
+
+            auto_modern
+                .set_log_level(super::LoggingLevel::Debug)
+                .expect("Auto modern WS session accepts modern request logLevel");
+            let cancellation = super::McpRequestCancellation::new();
+            let core_result = auto_modern
+                .request_final_core_with_cancellation(
+                    &cx,
+                    &cancellation,
+                    "tools/list",
+                    serde_json::json!({}),
+                )
+                .await
+                .expect("Auto modern WS session forwards request_final_core_with_cancellation");
+            let super::FinalCoreResult::ToolsList { result, .. } = core_result else {
+                panic!("expected FinalCoreResult::ToolsList");
+            };
+            assert!(result.payload.tools.is_empty());
+            assert!(!cancellation.is_cancel_requested());
+
+            auto_modern
+                .close(&cx)
+                .await
+                .expect("Auto modern WS session closes cleanly");
+            assert!(auto_modern.is_closed());
+            assert!(!auto_modern.has_pending_protocol_work());
+
+            let mut modern_peer = super::AsyncWsServerTransport::from_upgraded(modern_peer_io);
+            let super::JsonRpcMessage::Request(discover) = modern_peer
+                .recv(&cx)
+                .await
+                .expect("peer receives Auto modern discovery")
+            else {
+                panic!("expected server/discover request");
+            };
+            assert_eq!(discover.method, "server/discover");
+            let super::JsonRpcMessage::Request(tools_list) = modern_peer
+                .recv(&cx)
+                .await
+                .expect("peer receives tools/list with modern logLevel metadata")
+            else {
+                panic!("expected tools/list request");
+            };
+            assert_eq!(tools_list.method, "tools/list");
+            let params = tools_list.params.expect("tools/list carries params");
+            assert_eq!(
+                params["_meta"][fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY],
+                serde_json::json!("debug")
+            );
+            assert!(matches!(
+                modern_peer.recv(&cx).await,
+                Err(super::TransportError::Closed)
+            ));
+
+            // 2. Auto-selected Legacy2024 WebSocket session: positive
+            //    set_legacy_log_level + inspection, plus RH-5 planted negatives
+            //    rejecting set_log_level and request_final_core_with_cancellation
+            //    with zero extra wire contact.
+            let (probe_client_io, mut probe_peer_io) = facade_async_websocket_pair();
+            write_facade_server_text_frame(
+                &mut probe_peer_io,
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"modern discovery refused"}}"#,
+            )
+            .await;
+            let (legacy_client_io, mut legacy_peer_io) = facade_async_websocket_pair();
+            write_facade_server_text_frame(
+                &mut legacy_peer_io,
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"auto-legacy-ws","version":"1.0"}}}"#,
+            )
+            .await;
+            write_facade_server_text_frame(
+                &mut legacy_peer_io,
+                r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
+            )
+            .await;
+            let mut legacy_transports = VecDeque::from([
+                super::AsyncWsClientTransport::from_upgraded(probe_client_io),
+                super::AsyncWsClientTransport::from_upgraded(legacy_client_io),
+            ]);
+            let mut auto_legacy = super::auto::client_builder()
+                .connect_websocket_auto_with_cx(&cx, move |_| {
+                    let transport = legacy_transports.pop_front();
+                    async move {
+                        transport.ok_or_else(|| {
+                            super::McpError::internal_error(
+                                "Auto attempted an unexpected third transport",
+                            )
+                        })
+                    }
+                })
+                .await
+                .expect("Auto facade falls back to exact 2024-11-05 over WebSocket");
+            assert_eq!(
+                auto_legacy.selected_protocol_era(),
+                super::ProtocolEra::Legacy2024
+            );
+            assert!(!auto_legacy.is_closed());
+            assert!(!auto_legacy.has_pending_protocol_work());
+
+            let modern_log_err = auto_legacy
+                .set_log_level(super::LoggingLevel::Debug)
+                .expect_err("Auto legacy WS session must reject modern logLevel metadata");
+            assert_eq!(modern_log_err.code, super::McpErrorCode::InvalidParams);
+            let legacy_cancel = super::McpRequestCancellation::new();
+            let modern_core_err = auto_legacy
+                .request_final_core_with_cancellation(
+                    &cx,
+                    &legacy_cancel,
+                    "tools/list",
+                    serde_json::json!({}),
+                )
+                .await
+                .expect_err("Auto legacy WS session must reject final core request");
+            assert_eq!(modern_core_err.code, super::McpErrorCode::InvalidParams);
+            assert!(!legacy_cancel.is_cancel_requested());
+
+            auto_legacy
+                .set_legacy_log_level(&cx, super::LogLevel::Warning)
+                .await
+                .expect("Auto legacy WS session forwards exact-2024 logging/setLevel");
+            auto_legacy
+                .close(&cx)
+                .await
+                .expect("Auto legacy WS session closes cleanly");
+            assert!(auto_legacy.is_closed());
+            assert!(!auto_legacy.has_pending_protocol_work());
+
+            let mut legacy_peer = super::AsyncWsServerTransport::from_upgraded(legacy_peer_io);
+            let super::JsonRpcMessage::Request(init_req) = legacy_peer
+                .recv(&cx)
+                .await
+                .expect("peer receives legacy initialize")
+            else {
+                panic!("expected initialize request");
+            };
+            assert_eq!(init_req.method, "initialize");
+            let super::JsonRpcMessage::Request(init_notif) = legacy_peer
+                .recv(&cx)
+                .await
+                .expect("peer receives legacy notifications/initialized")
+            else {
+                panic!("expected notifications/initialized");
+            };
+            assert_eq!(init_notif.method, "notifications/initialized");
+            let super::JsonRpcMessage::Request(set_level) = legacy_peer
+                .recv(&cx)
+                .await
+                .expect("peer receives legacy logging/setLevel")
+            else {
+                panic!("expected logging/setLevel request");
+            };
+            assert_eq!(set_level.method, "logging/setLevel");
+            assert_eq!(
+                set_level.params.expect("logging/setLevel carries params")["level"],
+                serde_json::json!("warning")
+            );
+            assert!(matches!(
+                legacy_peer.recv(&cx).await,
+                Err(super::TransportError::Closed)
+            ));
+
+            // 3. Pinned legacy_2024::WebSocketClient inspection lifecycle.
+            let (pinned_legacy_io, mut pinned_legacy_peer_io) = facade_async_websocket_pair();
+            write_facade_server_text_frame(
+                &mut pinned_legacy_peer_io,
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"pinned-legacy-inspect","version":"1.0"}}}"#,
+            )
+            .await;
+            let mut pinned_legacy = super::legacy_2024::ClientBuilder::new()
+                .connect_websocket_with_cx(
+                    &cx,
+                    super::AsyncWsClientTransport::from_upgraded(pinned_legacy_io),
+                )
+                .await
+                .expect("LegacyOnly wrapper completes exact initialization");
+            assert!(!pinned_legacy.is_closed());
+            assert!(!pinned_legacy.has_pending_protocol_work());
+            pinned_legacy
+                .close(&cx)
+                .await
+                .expect("LegacyOnly wrapper closes cleanly");
+            assert!(pinned_legacy.is_closed());
+            assert!(!pinned_legacy.has_pending_protocol_work());
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
     fn facade_modern_websocket_mrtr_resource_and_prompt_return_typed_terminals() {
         run_test(|| async {
             use std::collections::{BTreeMap, HashMap};
