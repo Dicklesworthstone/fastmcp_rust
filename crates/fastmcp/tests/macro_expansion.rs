@@ -10053,15 +10053,7 @@ fn raw_identifier_tool_resource_and_prompt_use_unraw_wire_names() {
 // Relative self:: / super:: paths in #[tool(output_schema = ...)]
 // ============================================================================
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-    JsonSchema,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema)]
 struct RelativeParentOutput {
     parent_value: String,
 }
@@ -10073,15 +10065,7 @@ fn relative_parent_error_mapper(_kind: fastmcp_rust::ToolErrorKind) -> Option<se
 mod relative_output_schema_nested {
     use super::*;
 
-    #[derive(
-        Debug,
-        Clone,
-        PartialEq,
-        Eq,
-        serde::Serialize,
-        serde::Deserialize,
-        JsonSchema,
-    )]
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema)]
     pub struct LocalNestedOutput {
         pub local_count: u32,
     }
