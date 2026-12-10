@@ -1872,6 +1872,7 @@ impl FinalTaskHandoffExecutor {
                         Err(error) => return Poll::Ready(Err(error)),
                     }
                 }
+                let mut heartbeat_rearmed = false;
                 if heartbeat.is_none() {
                     let interval = match std::task::ready!(Self::poll_renew_maintenance_lease(
                         cx,
@@ -1885,6 +1886,12 @@ impl FinalTaskHandoffExecutor {
                         Err(error) => return Poll::Ready(Err(error)),
                     };
                     heartbeat = Some(Box::pin(asupersync::time::sleep(cx.now(), interval)));
+                    if maintenance_polled {
+                        // Replacement after a pending renewal must register on a
+                        // later poll rather than spinning through a zero deadline.
+                        heartbeat_rearmed = true;
+                        task.waker().wake_by_ref();
+                    }
                 }
                 if !maintenance_polled {
                     // The phase survives an asynchronous post-poll proof.
@@ -1928,9 +1935,10 @@ impl FinalTaskHandoffExecutor {
                 if let Err(error) = final_task_service_caller(cx) {
                     return Poll::Ready(Err(error));
                 }
-                if heartbeat
-                    .as_mut()
-                    .is_some_and(|timer| timer.as_mut().poll(task).is_ready())
+                if !heartbeat_rearmed
+                    && heartbeat
+                        .as_mut()
+                        .is_some_and(|timer| timer.as_mut().poll(task).is_ready())
                 {
                     // Clear the completed `Sleep` before awaiting renewal so a
                     // pending renewal never re-polls a completed timer on the
