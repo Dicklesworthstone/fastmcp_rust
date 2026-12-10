@@ -1,7 +1,15 @@
 //! Caller-driven observation for an initialized exact-2024 WebSocket.
 
-use super::*;
+use asupersync::Cx;
+use asupersync::io::{AsyncRead, AsyncWrite};
+use fastmcp_client::WebSocketClient;
+use fastmcp_core::{McpRequestCancellation, McpResult};
 use fastmcp_protocol::SubscriptionFilter;
+
+use crate::{
+    WatchControl, WatchEnd, WatchOutput, operation_failure, selected_legacy_watch_notification,
+    validate_legacy_watch_capabilities, watch_remaining,
+};
 
 pub(super) async fn execute<IO>(
     cx: &Cx,

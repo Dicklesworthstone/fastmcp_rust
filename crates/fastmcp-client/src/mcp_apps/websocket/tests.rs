@@ -1614,10 +1614,11 @@ mod tasks {
                     "Host-owned task state cannot cross the View bridge"
                 );
             }
-            let calls = calls.lock().unwrap();
-            assert_eq!(calls.len(), 2, "one MRTR round and one Task input round");
-            assert!(calls.iter().all(|call| call["params"] == original));
-            drop(calls);
+            {
+                let calls = calls.lock().unwrap();
+                assert_eq!(calls.len(), 2, "one MRTR round and one Task input round");
+                assert!(calls.iter().all(|call| call["params"] == original));
+            }
             assert!(
                 snapshots
                     .lock()

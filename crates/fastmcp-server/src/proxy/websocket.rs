@@ -409,11 +409,11 @@ where
             // A dropped send retains the native client's uncertainty guard;
             // after commitment the returned owner marks this exact listen for
             // retirement if cancellation wins before its acknowledgement.
-            let owner = await_native_admission(ctx, &backend.stop, async {
+            let owner = Box::pin(await_native_admission(ctx, &backend.stop, async {
                 client
                     .open_owned_subscriptions_listener(ctx.cx(), notifications, metadata)
                     .await
-            })
+            }))
             .await?;
             drop(client);
             ctx.ensure_live()?;

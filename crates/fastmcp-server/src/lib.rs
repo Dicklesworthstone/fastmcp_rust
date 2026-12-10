@@ -8305,6 +8305,7 @@ fn accepted_subscription_filter(
 /// every admitted category plus the resource URI and Tasks ID sets must still
 /// match.
 #[cfg(feature = "proxy")]
+#[cfg_attr(not(feature = "tasks"), allow(clippy::unnecessary_wraps))]
 fn subscription_filter_admission_matches(
     expected: &SubscriptionFilter,
     acknowledged: &SubscriptionFilter,
@@ -11243,14 +11244,14 @@ impl BoundHttpServer {
                             connection.await;
                         }
                         #[cfg(not(feature = "legacy-2024-11-05"))]
-                        serve_modern_http_connection(
+                        Box::pin(serve_modern_http_connection(
                             &connection_cx,
                             stream,
                             endpoint,
                             admission,
                             modern_sessions,
                             listener_shutdown,
-                        )
+                        ))
                         .await;
                     })
                     .map_err(|error| {
@@ -11353,6 +11354,10 @@ pub struct BoundWebSocketServer {
 /// Result of a WebSocket listener shutdown.
 #[cfg(feature = "websocket")]
 #[must_use = "a nonquiescent WebSocket shutdown retains connection children that must be settled"]
+// Public enum whose `Nonquiescent(WebSocketNonquiescentShutdown)` variant is
+// pattern-matched directly by downstream servers and CLI fixtures (mirrors
+// `HttpServerShutdown`).
+#[allow(clippy::large_enum_variant)]
 pub enum WebSocketServerShutdown {
     /// The listener stopped and every accepted socket task joined.
     Quiescent,

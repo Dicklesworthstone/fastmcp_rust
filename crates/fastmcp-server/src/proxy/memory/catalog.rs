@@ -5,7 +5,11 @@ use fastmcp_client::{
 };
 use fastmcp_protocol::SubscriptionFilter;
 
-use super::*;
+use super::{
+    Arc, BoxFuture, Cx, FINAL_LOG_LEVEL_META_KEY, McpContext, McpError, McpErrorCode,
+    McpRequestCancellation, McpResult, MemoryClient, MemoryTurn, Mutex, ProxyMemoryClient,
+    drive_native_request, drive_native_request_with_priority, next_native_subscription_event,
+};
 use crate::proxy::{ProxyCatalogListener, ProxyCatalogListenerEvent, ProxyNativeCatalogCleanup};
 
 /// Sealed opening for a native memory or asynchronous stdio catalog listener.
@@ -58,7 +62,7 @@ impl PreparedProxyMemoryCatalogListener {
             retired: false,
         };
         let cancellation = McpRequestCancellation::new();
-        let opening = drive_native_request(
+        let opening = Box::pin(drive_native_request(
             ctx,
             &cancellation,
             &self.backend.stop,
@@ -69,7 +73,7 @@ impl PreparedProxyMemoryCatalogListener {
                 SubscriptionTimeoutPolicy::default(),
                 metadata,
             ),
-        )
+        ))
         .await;
         let execution = match opening {
             Ok(execution) => execution,

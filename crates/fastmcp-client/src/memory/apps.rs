@@ -339,7 +339,7 @@ impl McpAppsWireHostPolicy for McpAppsMemoryClientWirePolicy<'_> {
             self.settle_apps_transport().await?;
             #[cfg(feature = "tasks")]
             {
-                let result = self.task_cancellation.settle(self.client).await;
+                let result = Box::pin(self.task_cancellation.settle(self.client)).await;
                 let cleanup = self.settle_apps_transport().await;
                 result.and(cleanup)
             }

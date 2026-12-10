@@ -606,9 +606,8 @@ impl ProxyBackend for ProxyMemoryClient {
     ) -> McpResult<Option<super::ProxyFinalTaskRequest>> {
         self.require_tasks_relay()?;
         Ok(Some(super::ProxyFinalTaskRequest {
-            kind: super::ProxyFinalTaskRequestKind::Memory(PreparedProxyMemoryTaskRequest::new(
-                self.clone(),
-                operation,
+            kind: super::ProxyFinalTaskRequestKind::Memory(Box::new(
+                PreparedProxyMemoryTaskRequest::new(self.clone(), operation),
             )),
         }))
     }
@@ -620,9 +619,9 @@ impl ProxyBackend for ProxyMemoryClient {
     ) -> McpResult<Option<super::ProxyFinalTaskListenerRequest>> {
         self.require_tasks_relay()?;
         Ok(Some(super::ProxyFinalTaskListenerRequest {
-            kind: super::ProxyFinalTaskListenerRequestKind::Memory(
+            kind: super::ProxyFinalTaskListenerRequestKind::Memory(Box::new(
                 PreparedProxyMemoryTaskListener::new(self.clone(), notifications),
-            ),
+            )),
         }))
     }
 

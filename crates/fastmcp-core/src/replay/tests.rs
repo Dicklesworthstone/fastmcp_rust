@@ -867,7 +867,7 @@ fn multi_generation_derivation_retains_effect_limits_after_the_caller_relaxes_th
                 let lane = lane(ReplayDigestLimits::default());
                 let engine = facade(&backend, &lane, 2, &[1]);
                 let compact = hash(1);
-                let mut pending = Box::pin(async {
+                let mut pending = std::pin::pin!(async {
                     if id_jag {
                         engine
                             .derive_id_jag_jti(&cx, "idp", b"signed-jti", deadline(&cx))
@@ -934,7 +934,7 @@ fn entropy_revocation_while_pending_prevents_the_next_generation_dispatch() {
             let lane = lane(ReplayDigestLimits::default());
             let engine = facade(&backend, &lane, 2, &[1]);
             let compact = hash(1);
-            let mut pending = Box::pin(async {
+            let mut pending = std::pin::pin!(async {
                 if id_jag {
                     engine
                         .derive_id_jag_jti(&cx, "idp", b"signed-jti", deadline(&cx))

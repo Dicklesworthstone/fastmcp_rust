@@ -5,7 +5,15 @@ use fastmcp_client::{
 };
 use fastmcp_protocol::FinalCoreResult;
 
-use super::*;
+use super::{
+    Arc, AsyncRead, AsyncWrite, BoxFuture, CoreRequest, CoreResult, Cx,
+    FinalProgressNotificationParams, FinalRequestMeta, McpContext, McpError,
+    McpRequestCancellation, McpResult, Mutex, ProtocolEra, ProxyAsyncRequest,
+    ProxyNativeCatalogCleanup, ProxyWebSocketClient, SubscriptionFilter, WebSocketClient,
+    WebSocketCoreRequest, WebSocketSubscriptionTurn, await_native_admission,
+    drive_native_listener, drive_native_request, next_subscription_turn,
+    relay_upstream_log_message, websocket_requires_async,
+};
 use crate::proxy::{
     ProxyFinalTaskListener, ProxyFinalTaskListenerEvent, ProxyFinalTaskOperation,
     ProxyFinalTaskResponse,
@@ -236,7 +244,7 @@ where
             let backend_client = Arc::clone(&backend.client);
             let mut client = backend.lock_open_client(ctx).await?;
             ctx.ensure_live()?;
-            let owner = await_native_admission(ctx, &backend.stop, async {
+            let owner = Box::pin(await_native_admission(ctx, &backend.stop, async {
                 client
                     .open_owned_final_task_subscription_listener(
                         ctx.cx(),
@@ -244,7 +252,7 @@ where
                         metadata,
                     )
                     .await
-            })
+            }))
             .await?;
             drop(client);
             ctx.ensure_live()?;

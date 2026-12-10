@@ -281,14 +281,17 @@ pub struct ProxyFinalTaskRequest {
 }
 
 #[cfg(feature = "tasks")]
+struct PreparedProxyHttpTaskRequest {
+    client: ModernHttpClient,
+    request_id: RequestId,
+    operation: ProxyFinalTaskOperation,
+    maximum_response_bytes: usize,
+}
+
+#[cfg(feature = "tasks")]
 enum ProxyFinalTaskRequestKind {
-    Http {
-        client: ModernHttpClient,
-        request_id: RequestId,
-        operation: ProxyFinalTaskOperation,
-        maximum_response_bytes: usize,
-    },
-    Memory(PreparedProxyMemoryTaskRequest),
+    Http(Box<PreparedProxyHttpTaskRequest>),
+    Memory(Box<PreparedProxyMemoryTaskRequest>),
     #[cfg(feature = "websocket")]
     WebSocket(PreparedProxyWebSocketTaskRequest),
 }
@@ -308,15 +311,15 @@ impl ProxyFinalTaskRequest {
         ctx: &McpContext,
         on_progress: &mut (dyn FnMut(FinalProgressNotificationParams) + Send),
     ) -> McpResult<ProxyFinalTaskResponse> {
-        let (mut client, request_id, operation, maximum_response_bytes) = match self.kind {
-            ProxyFinalTaskRequestKind::Http {
-                client,
-                request_id,
-                operation,
-                maximum_response_bytes,
-            } => (client, request_id, operation, maximum_response_bytes),
+        let PreparedProxyHttpTaskRequest {
+            mut client,
+            request_id,
+            operation,
+            maximum_response_bytes,
+        } = match self.kind {
+            ProxyFinalTaskRequestKind::Http(request) => *request,
             ProxyFinalTaskRequestKind::Memory(request) => {
-                return request.execute(ctx, on_progress).await;
+                return (*request).execute(ctx, on_progress).await;
             }
             #[cfg(feature = "websocket")]
             ProxyFinalTaskRequestKind::WebSocket(request) => return request.execute(ctx, on_progress).await,
@@ -510,12 +513,12 @@ pub struct ProxyFinalTaskListenerRequest {
 #[cfg(feature = "tasks")]
 enum ProxyFinalTaskListenerRequestKind {
     Http {
-        client: ModernHttpClient,
+        client: Box<ModernHttpClient>,
         request_id: RequestId,
         notifications: SubscriptionFilter,
         limits: SseLimits,
     },
-    Memory(PreparedProxyMemoryTaskListener),
+    Memory(Box<PreparedProxyMemoryTaskListener>),
     #[cfg(feature = "websocket")]
     WebSocket(PreparedProxyWebSocketTaskListener),
 }
@@ -527,7 +530,7 @@ impl ProxyFinalTaskListenerRequest {
             ProxyFinalTaskListenerRequestKind::Http { client, request_id, notifications, limits } => {
                 (client, request_id, notifications, limits)
             }
-            ProxyFinalTaskListenerRequestKind::Memory(request) => return request.open(ctx).await,
+            ProxyFinalTaskListenerRequestKind::Memory(request) => return (*request).open(ctx).await,
             #[cfg(feature = "websocket")]
             ProxyFinalTaskListenerRequestKind::WebSocket(request) => return request.open(ctx).await,
         };
@@ -593,6 +596,7 @@ struct ProxyHttpCatalogListener {
 }
 
 impl ProxyHttpCatalogListener {
+    #[cfg_attr(not(feature = "tasks"), allow(clippy::unnecessary_wraps))]
     fn map_listen_event(
         event: Option<ModernHttpSubscriptionListenEvent>,
     ) -> McpResult<ProxyCatalogListenerEvent> {
@@ -8847,6 +8851,7 @@ pub struct ProxyHttpClient {
     gateway_tool_headers: Option<Arc<GatewayToolHeaders>>,
 }
 
+#[cfg_attr(not(feature = "legacy-2024-11-05"), allow(clippy::unnecessary_wraps))]
 fn modern_http_client(connection: &ClientHttpConnection) -> Option<&ModernHttpClient> {
     match connection {
         ClientHttpConnection::Modern(client) => Some(client),
@@ -8855,6 +8860,7 @@ fn modern_http_client(connection: &ClientHttpConnection) -> Option<&ModernHttpCl
     }
 }
 
+#[cfg_attr(not(feature = "legacy-2024-11-05"), allow(clippy::unnecessary_wraps))]
 fn modern_http_client_mut(connection: &mut ClientHttpConnection) -> Option<&mut ModernHttpClient> {
     match connection {
         ClientHttpConnection::Modern(client) => Some(client),
@@ -10534,12 +10540,14 @@ impl ProxyBackend for ProxyHttpClient {
         let Some(client) = modern_http_client(&self.connection) else {
             return Ok(None);
         };
-        Ok(Some(ProxyFinalTaskRequest { kind: ProxyFinalTaskRequestKind::Http {
-            client: client.clone(),
-            request_id: self.next_request_id()?,
-            operation,
-            maximum_response_bytes: Self::MAX_RESPONSE_BYTES,
-        }}))
+        Ok(Some(ProxyFinalTaskRequest {
+            kind: ProxyFinalTaskRequestKind::Http(Box::new(PreparedProxyHttpTaskRequest {
+                client: client.clone(),
+                request_id: self.next_request_id()?,
+                operation,
+                maximum_response_bytes: Self::MAX_RESPONSE_BYTES,
+            })),
+        }))
     }
 
     #[cfg(feature = "tasks")]
@@ -10556,7 +10564,7 @@ impl ProxyBackend for ProxyHttpClient {
             return Ok(None);
         };
         Ok(Some(ProxyFinalTaskListenerRequest { kind: ProxyFinalTaskListenerRequestKind::Http {
-            client: client.clone(),
+            client: Box::new(client.clone()),
             request_id: self.next_request_id()?,
             notifications,
             limits: Self::sse_limits(),
@@ -13472,6 +13480,10 @@ impl ProxyClient {
             .await
     }
 
+    #[cfg_attr(
+        not(feature = "legacy-2024-11-05"),
+        allow(clippy::unused_async, clippy::unused_async_trait_impl)
+    )]
     async fn change_resource_subscription_async(
         &self,
         ctx: &McpContext,
@@ -14550,7 +14562,7 @@ impl ProxyClient {
             if let Some(request) = self.with_backend(|backend| {
                 backend.prepare_native_memory_catalog_listener(notifications.clone())
             })? {
-                return request.open(ctx).await;
+                return Box::pin(request.open(ctx)).await;
             }
             #[cfg(feature = "websocket")]
             if let Some(request) = self.with_backend(|backend| {

@@ -6,7 +6,14 @@ use fastmcp_client::{
 };
 use fastmcp_protocol::{FinalCoreResult, SubscriptionFilter};
 
-use super::*;
+use super::{
+    Arc, BoxFuture, CoreRequest, CoreResult, Cx, FINAL_LOG_LEVEL_META_KEY,
+    FinalProgressNotificationParams, FinalRequestMeta, McpContext, McpError, McpErrorCode,
+    McpRequestCancellation, McpResult, MemoryClient, MemoryCoreRequest, MemoryTurn, Mutex,
+    ProtocolEra, ProxyAsyncRequest, ProxyMemoryClient, drive_native_request,
+    drive_native_request_with_priority, memory_requires_async, next_native_subscription_event,
+    relay_upstream_log_message,
+};
 use crate::proxy::{
     ProxyFinalTaskListener, ProxyFinalTaskListenerEvent, ProxyFinalTaskOperation,
     ProxyFinalTaskResponse, ProxyNativeCatalogCleanup,
@@ -100,7 +107,7 @@ impl PreparedProxyMemoryTaskRequest {
             let _ = turn.client.take_server_notifications();
             let cancellation = McpRequestCancellation::new();
             let mut forward_log = |message| relay_upstream_log_message(ctx, &message);
-            let outcome = drive_native_request(ctx, &cancellation, &backend.stop, async {
+            let outcome = Box::pin(drive_native_request(ctx, &cancellation, &backend.stop, async {
                 match operation {
                     ProxyFinalTaskOperation::Get { task_id } => turn
                         .client
@@ -141,7 +148,7 @@ impl PreparedProxyMemoryTaskRequest {
                         .map(ProxyFinalTaskResponse::Cancel),
                     ProxyFinalTaskOperation::CallTool { .. } => unreachable!("handled above"),
                 }
-            })
+            }))
             .await;
             let _ = turn.client.take_server_notifications();
             let cleanup = turn.client.flush_deferred_controls(ctx.cx()).await;
@@ -197,7 +204,7 @@ impl PreparedProxyMemoryTaskListener {
                 retired: false,
             };
             let cancellation = McpRequestCancellation::new();
-            let opening = drive_native_request(
+            let opening = Box::pin(drive_native_request(
                 ctx,
                 &cancellation,
                 &self.backend.stop,
@@ -208,7 +215,7 @@ impl PreparedProxyMemoryTaskListener {
                     SubscriptionTimeoutPolicy::default(),
                     metadata,
                 ),
-            )
+            ))
             .await;
             let execution = match opening {
                 Ok(execution) => execution,

@@ -5,15 +5,41 @@
 //! times out. Auto may open one fresh transport after an eligible modern
 //! discovery refusal; application requests are never replayed or downgraded.
 
+use std::collections::HashMap;
+use std::path::Path;
+
+use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncWrite};
 use asupersync::net::TcpStream;
 use asupersync::tls::TlsStream;
-use fastmcp_client::WebSocketClient;
-use fastmcp_core::{McpError, McpRequestCancellation};
+use fastmcp_client::{ClientBuilder, ClientProtocolPlan, WebSocketClient};
+use fastmcp_core::{McpError, McpRequestCancellation, McpResult};
+use fastmcp_protocol::protocol_policy::ProtocolEra;
 use fastmcp_protocol::{ClientCapabilities, CoreResult};
 use fastmcp_transport::websocket::{AsyncWsClientTransport, WebSocketBearerToken};
 
-use super::*;
+#[cfg(not(feature = "legacy-2024-11-05"))]
+use super::LEGACY_PROTOCOL_POLICY_FEATURE;
+#[cfg(unix)]
+use super::interactive_input;
+#[cfg(feature = "tasks")]
+use super::{
+    MAX_TASK_WATCH_RECONNECTS, TaskAction, TaskCallResult, TaskCommandBudget, TaskOutput,
+    TaskWatchStep, emitted_operation_task_outcome, finish_operation_task_wait,
+    observe_task_notification, operation_task_wait_policy, prepare_task_call_result,
+    reconcile_task_snapshot, task_poll, task_poll_delay, validate_task_watch_acknowledgement,
+    wait_for_task_poll_delay,
+};
+use super::{
+    CallTaskMode, CliProtocolPolicy, CoreOperation, InspectCapabilities, InspectClient,
+    InspectFormat, InspectIdentity, InspectProtocolStatus, OperationBudget, OperationConnection,
+    OutputMutationMetadata, PEER_FIELD_LIMIT, TestReport, TestResult, WatchArguments, WatchControl,
+    WatchEnd, WatchOutput, combine_test_failure_with_output, failed_test_result,
+    finish_inspect_acquisition_async, http_test_timeout_error, inspect_catalogs, operation_failure,
+    operation_input_capabilities, print_test_result, read_bearer_token_file, run_test,
+    sanitize_peer_text, skipped_test, validate_websocket_cli_policy, write_inspect_report,
+    write_stdout, write_test_report,
+};
 
 mod legacy_watch;
 
@@ -996,7 +1022,7 @@ where
             output.write_event(cx, "update-acknowledged", &result)
         }
         TaskAction::Watch { max_events, poll, .. } => {
-            watch_task(
+            Box::pin(watch_task(
                 cx,
                 client,
                 output,
@@ -1005,7 +1031,7 @@ where
                 *max_events,
                 *poll,
                 &cancellation,
-            )
+            ))
             .await
         }
         TaskAction::Cancel { .. } => unreachable!("cancel returned before reading a snapshot"),
@@ -1132,8 +1158,12 @@ where
         {
             clock.until(cx, &latest_task, wait_for_task_poll_delay(cx, budget, delay)).await??;
         }
-        let task = clock.until(cx, &latest_task, handle.poll_with_websocket(cx, client, cancellation))
-            .await?
+        let task = Box::pin(clock.until(
+            cx,
+            &latest_task,
+            handle.poll_with_websocket(cx, client, cancellation),
+        ))
+        .await?
             .map_err(|error| operation_failure(error, "WebSocket Task reconciliation failed"))?
             .clone();
         last_poll = std::time::Instant::now();
@@ -1171,6 +1201,8 @@ where
 #[cfg(test)]
 mod bearer_tests {
     use super::*;
+    use crate::build_cli_runtime;
+    use std::path::PathBuf;
 
     fn token_file(contents: &[u8]) -> PathBuf {
         use std::io::Write as _;
@@ -1262,7 +1294,9 @@ mod bearer_tests {
 #[cfg(all(test, feature = "tasks"))]
 mod tests {
     use super::*;
+    use crate::{Cli, Commands, ProtocolPolicy, RuntimeBuilder, build_cli_runtime};
     use asupersync::net::tcp::VirtualTcpStream;
+    use clap::Parser as _;
     use fastmcp_protocol::{
         DiscoveryCacheHints, JsonRpcMessage, RequestId, ServerBehavior, ServerBehaviorRegistry,
         ServerDiscoverCapabilities, ServerDiscoverResult, ServerInfo,
