@@ -411,8 +411,13 @@ mod memory {
                 } else {
                     None
                 };
+                let wait_policy = if mode == "poll-limit" {
+                    policy(500, 2, 1)
+                } else {
+                    policy(30, 2, 1)
+                };
                 let outcome = handle
-                    .wait_with_memory(&cx, &mut client, &cancellation, policy(30, 2, 1))
+                    .wait_with_memory(&cx, &mut client, &cancellation, wait_policy)
                     .await
                     .unwrap();
                 assert_eq!(

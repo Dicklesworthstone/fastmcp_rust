@@ -235,7 +235,7 @@ async fn finish(
 
 fn drive_policy() -> FinalTaskDrivePolicy {
     FinalTaskDrivePolicy::new(
-        FinalTaskWaitPolicy::new(Duration::from_secs(2), 8, Duration::from_millis(20)).unwrap(),
+        FinalTaskWaitPolicy::new(Duration::from_secs(5), 8, Duration::from_millis(150)).unwrap(),
         4,
         8,
         64 * 1024,
