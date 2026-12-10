@@ -526,8 +526,10 @@ mod tests {
                 version: "1".to_owned(),
             },
             host_capabilities: McpAppsPinnedHostCapabilities {
-                server_tools: Some(Default::default()),
-                server_resources: Some(Default::default()),
+                server_tools: Some(fastmcp_protocol::McpAppsServerToolsCapability::default()),
+                server_resources: Some(
+                    fastmcp_protocol::McpAppsServerResourcesCapability::default(),
+                ),
                 ..McpAppsPinnedHostCapabilities::default()
             },
             host_context: McpAppsPinnedHostContext::default(),
@@ -1381,7 +1383,7 @@ mod tests {
                     return Ok(None);
                 }
                 Ok(Some(McpAppsServerTaskPolicy::new(
-                    Duration::from_millis(1),
+                    Duration::from_millis(10),
                     8,
                     64 * 1024,
                 )?))
