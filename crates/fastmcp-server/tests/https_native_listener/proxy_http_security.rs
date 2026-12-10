@@ -104,20 +104,31 @@ impl Upstream {
             "refusal or cache reuse must not open another upstream connection");
     }
 
-    async fn complete<T>(
-        self: &Arc<Self>, cx: &Cx, requests: usize, operation: impl Future<Output = T>,
-    ) -> T {
-        let peer = self.clone();
-        let mut task = cx.spawn(move |peer_cx| async move {
-            for _ in 0..requests {
-                peer.reply(&peer_cx, ReplyMode::Complete).await;
-            }
-        }).unwrap();
-        let result = asupersync::time::timeout(cx.now(), EXCHANGE_TIMEOUT, operation)
-            .await.expect("configured proxy exchange remains bounded");
-        asupersync::time::timeout(cx.now(), EXCHANGE_TIMEOUT, task.join(cx))
-            .await.unwrap().unwrap();
-        result
+    fn complete<'a, T: 'a>(
+        self: &'a Arc<Self>,
+        cx: &'a Cx,
+        requests: usize,
+        operation: impl Future<Output = T> + 'a,
+    ) -> impl Future<Output = T> + 'a {
+        let operation = Box::pin(operation);
+        async move {
+            let peer = self.clone();
+            let mut task = cx
+                .spawn(move |peer_cx| async move {
+                    for _ in 0..requests {
+                        peer.reply(&peer_cx, ReplyMode::Complete).await;
+                    }
+                })
+                .unwrap();
+            let result = asupersync::time::timeout(cx.now(), EXCHANGE_TIMEOUT, operation)
+                .await
+                .expect("configured proxy exchange remains bounded");
+            asupersync::time::timeout(cx.now(), EXCHANGE_TIMEOUT, task.join(cx))
+                .await
+                .unwrap()
+                .unwrap();
+            result
+        }
     }
 
     async fn reply(&self, cx: &Cx, mode: ReplyMode) {

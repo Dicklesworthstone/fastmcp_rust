@@ -10877,7 +10877,7 @@ mod tests {
                             if family != 2 {
                                 match &mut first.resource_templates {
                                     ProxyResourceTemplateCatalog::Legacy(entries) => {
-                                        entries.clear()
+                                        entries.clear();
                                     }
                                     ProxyResourceTemplateCatalog::Final(catalog) => {
                                         catalog.entries.clear();

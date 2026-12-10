@@ -108,10 +108,11 @@ async fn subscription(peer: &Peer, case: Case) {
             "result": {"resultType": "complete", "_meta": tag}
         }));
     }
-    let body: String = records
-        .iter()
-        .map(|record| format!("data: {record}\n\n"))
-        .collect();
+    let mut body = String::new();
+    for record in &records {
+        use std::fmt::Write as _;
+        let _ = write!(body, "data: {record}\n\n");
+    }
     write_reply(
         &mut socket,
         200,
@@ -242,7 +243,7 @@ pub(super) async fn scenario(cx: Cx, case: Case) {
                     downstream.request_cancellation().cancel();
                 }
                 Case::Deadline => {
-                    asupersync::time::sleep(cx.now(), Duration::from_millis(1100)).await
+                    asupersync::time::sleep(cx.now(), Duration::from_millis(1100)).await;
                 }
                 _ => {}
             }

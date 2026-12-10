@@ -2763,7 +2763,7 @@ mod tests {
             polls.fetch_add(1, Ordering::SeqCst);
             std::task::Poll::Ready(Ok(()))
         });
-        let mut guarded = Box::pin(runtime.guard_task_subscription_operation(
+        let mut guarded = std::pin::pin!(runtime.guard_task_subscription_operation(
             &cx,
             &ctx,
             &admitted,

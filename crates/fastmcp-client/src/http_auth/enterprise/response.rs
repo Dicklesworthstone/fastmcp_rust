@@ -2383,13 +2383,13 @@ impl EnterpriseExchangeDriver {
         ),
         EnterpriseExchangeError,
     > {
-        self.exchange_oidc_code_using(
+        Box::pin(self.exchange_oidc_code_using(
             cx,
             grant,
             ExchangeCredentials::Local(idp_client_secret),
             oidc_keys,
             received_at,
-        )
+        ))
         .await
     }
 
@@ -2419,7 +2419,7 @@ impl EnterpriseExchangeDriver {
         ),
         EnterpriseExchangeError,
     > {
-        self.exchange_oidc_code_using(
+        Box::pin(self.exchange_oidc_code_using(
             cx,
             grant,
             ExchangeCredentials::Protected {
@@ -2428,7 +2428,7 @@ impl EnterpriseExchangeDriver {
             },
             oidc_keys,
             received_at,
-        )
+        ))
         .await
     }
 

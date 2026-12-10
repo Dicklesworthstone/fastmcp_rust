@@ -869,17 +869,17 @@ mod acknowledged_input_custody {
     impl TaskInputTransport for UpdateBoundary {
         type Error = McpError;
 
-        async fn read(
+        fn read(
             &mut self,
             _cx: &Cx,
             cancellation: &McpRequestCancellation,
             task_id: FinalTaskId,
-        ) -> McpResult<FinalTask> {
+        ) -> impl Future<Output = McpResult<FinalTask>> {
             assert!(!cancellation.is_cancel_requested());
             assert_eq!(task_id.as_str(), "retained-task");
             self.reads += 1;
             assert!(self.reads <= 2, "no extra reconciliation read");
-            Ok(task(
+            std::future::ready(Ok(task(
                 if self.reads == 1 {
                     "input_required"
                 } else {
@@ -887,7 +887,7 @@ mod acknowledged_input_custody {
                 },
                 None,
                 1,
-            ))
+            )))
         }
 
         fn input_context(
@@ -896,13 +896,13 @@ mod acknowledged_input_custody {
             Ok((self.handlers.clone(), json!({"roots": {}})))
         }
 
-        async fn update(
+        fn update(
             &mut self,
             _cx: &Cx,
             cancellation: &McpRequestCancellation,
             snapshot: &FinalTask,
             responses: FinalTaskInputResponses,
-        ) -> McpResult<FinalUpdateTaskResult> {
+        ) -> impl Future<Output = McpResult<FinalUpdateTaskResult>> {
             assert_eq!(snapshot.base().task_id.as_str(), "retained-task");
             assert_eq!(
                 serde_json::to_value(responses).unwrap(),
@@ -913,13 +913,13 @@ mod acknowledged_input_custody {
             // Select cancellation in exactly the poll returning the transport
             // disposition. Only a validated ACK is allowed to settle custody.
             cancellation.cancel();
-            if self.acknowledged {
+            std::future::ready(if self.acknowledged {
                 Ok(serde_json::from_value(json!({"resultType": "complete"})).unwrap())
             } else {
                 Err(McpError::internal_error(
                     "update acknowledgement unavailable",
                 ))
-            }
+            })
         }
     }
 

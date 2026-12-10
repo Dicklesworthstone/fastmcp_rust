@@ -554,20 +554,20 @@ async fn browser(authorization: CanonicalHttpUrl) -> Result<(), OAuthError> {
     socket.write_all(format!("GET /oauth/callback?code=native-recovery-code&iss=https%3A%2F%2Fissuer.example&state={} HTTP/1.1\r\nHost: {address}\r\n\r\n",fields["state"]).as_bytes())
         .await.map_err(|_|OAuthError::CallbackRejected)
 }
-async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output) {
+fn pair<L: Future, R: Future>(left: L, right: R) -> impl Future<Output = (L::Output, R::Output)> {
     let mut left = Box::pin(left);
     let mut right = Box::pin(right);
     let (mut one, mut two) = (None, None);
-    poll_fn(|cx| {
-        if one.is_none() {
-            if let Poll::Ready(value) = left.as_mut().poll(cx) {
-                one = Some(value);
-            }
+    poll_fn(move |cx| {
+        if one.is_none()
+            && let Poll::Ready(value) = left.as_mut().poll(cx)
+        {
+            one = Some(value);
         }
-        if two.is_none() {
-            if let Poll::Ready(value) = right.as_mut().poll(cx) {
-                two = Some(value);
-            }
+        if two.is_none()
+            && let Poll::Ready(value) = right.as_mut().poll(cx)
+        {
+            two = Some(value);
         }
         if one.is_some() && two.is_some() {
             Poll::Ready((one.take().unwrap(), two.take().unwrap()))
@@ -575,7 +575,6 @@ async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output)
             Poll::Pending
         }
     })
-    .await
 }
 fn original() -> CoreRequest {
     CoreRequest::decode(ProtocolEra::Modern2026,"tools/call",Some(&json!({"name":"checkout","arguments":{"quantity":1},

@@ -340,7 +340,7 @@ fn public_https_streaming_host_preserves_reviews_and_never_replays_failed_rounds
                     ).alpn_protocols(vec![b"http/1.1".to_vec()]).build().unwrap();
                     let mut observations = 0;
                     let application = async {
-                        client.execute_core_with_streaming_input_host_and_headers(
+                        Box::pin(client.execute_core_with_streaming_input_host_and_headers(
                             &cx, &cancellation, &credential, request, "flow".to_owned(), limits,
                             &reviewed, &mut host,
                             |notification| {
@@ -351,7 +351,8 @@ fn public_https_streaming_host_preserves_reviews_and_never_replays_failed_rounds
                                 if matches!(case, Case::RevokeObserver) { credential.revoke(); }
                                 true
                             },
-                        ).await
+                        ))
+                        .await
                     };
                     let server = async {
                         let (socket, _) = listener.accept().await.unwrap();

@@ -129,21 +129,21 @@ fn isolated(name: &str, case: Case) {
     }
 }
 
-async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output) {
-    let mut left = std::pin::pin!(left);
-    let mut right = std::pin::pin!(right);
+fn pair<L: Future, R: Future>(left: L, right: R) -> impl Future<Output = (L::Output, R::Output)> {
+    let mut left = Box::pin(left);
+    let mut right = Box::pin(right);
     let mut one = None;
     let mut two = None;
-    poll_fn(|task| {
-        if one.is_none() {
-            if let Poll::Ready(value) = left.as_mut().poll(task) {
-                one = Some(value);
-            }
+    poll_fn(move |task| {
+        if one.is_none()
+            && let Poll::Ready(value) = left.as_mut().poll(task)
+        {
+            one = Some(value);
         }
-        if two.is_none() {
-            if let Poll::Ready(value) = right.as_mut().poll(task) {
-                two = Some(value);
-            }
+        if two.is_none()
+            && let Poll::Ready(value) = right.as_mut().poll(task)
+        {
+            two = Some(value);
         }
         if one.is_some() && two.is_some() {
             Poll::Ready((one.take().unwrap(), two.take().unwrap()))
@@ -151,7 +151,6 @@ async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output)
             Poll::Pending
         }
     })
-    .await
 }
 
 fn url(text: &str) -> CanonicalHttpUrl {

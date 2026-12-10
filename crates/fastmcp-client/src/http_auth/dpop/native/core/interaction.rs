@@ -1093,7 +1093,6 @@ mod tests {
 #[cfg(all(test, feature = "native-tls-roots"))]
 mod tls_tests {
     use std::future::poll_fn;
-    use std::pin::pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant};
@@ -1121,21 +1120,24 @@ mod tls_tests {
     const LEAF: &[u8] = b"-----BEGIN CERTIFICATE-----\nMIIBjjCCATSgAwIBAgICA+owCgYIKoZIzj0EAwIwJzElMCMGA1UEAwwcRmFzdE1D\nUCBPQXV0aCBURVNUIE9OTFkgUm9vdDAeFw0yMDAxMDEwMDAwMDBaFw00OTEyMzEw\nMDAwMDBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49\nAwEHA0IABPPKylLna9VpWAlpshHBhSsQHNOv3BaEGX4HSBhHiBVel0ce+qfHF15O\n0T63Zlp7TtxlMdEY+rPpgioSFDQVadijYzBhMAwGA1UdEwEB/wQCMAAwLAYDVR0R\nBCUwI4IJbG9jYWxob3N0hwR/AAABhxAAAAAAAAAAAAAAAAAAAAABMBMGA1UdJQQM\nMAoGCCsGAQUFBwMBMA4GA1UdDwEB/wQEAwIHgDAKBggqhkjOPQQDAgNIADBFAiEA\n6qrAr2qp/t6K62T9Et2mUU/zfd4kJb+ekyoAim1yTFcCICb6SdVY2fg15/SXf0vE\nIvYelqtTk8FQInCEcIxvfF3m\n-----END CERTIFICATE-----\n";
     const KEY: &[u8] = b"-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcCe44IBKhbw+D/s7\nBjDHOOV0g+EoxFno7VJGKhJeer2hRANCAATzyspS52vVaVgJabIRwYUrEBzTr9wW\nhBl+B0gYR4gVXpdHHvqnxxdeTtE+t2Zae07cZTHRGPqz6YIqEhQ0FWnY\n-----END PRIVATE KEY-----\n";
 
-    async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output) {
-        let mut left = pin!(left);
-        let mut right = pin!(right);
+    fn pair<L: Future, R: Future>(
+        left: L,
+        right: R,
+    ) -> impl Future<Output = (L::Output, R::Output)> {
+        let mut left = Box::pin(left);
+        let mut right = Box::pin(right);
         let mut l = None;
         let mut r = None;
-        poll_fn(|task| {
-            if l.is_none() {
-                if let Poll::Ready(value) = left.as_mut().poll(task) {
-                    l = Some(value);
-                }
+        poll_fn(move |task| {
+            if l.is_none()
+                && let Poll::Ready(value) = left.as_mut().poll(task)
+            {
+                l = Some(value);
             }
-            if r.is_none() {
-                if let Poll::Ready(value) = right.as_mut().poll(task) {
-                    r = Some(value);
-                }
+            if r.is_none()
+                && let Poll::Ready(value) = right.as_mut().poll(task)
+            {
+                r = Some(value);
             }
             if l.is_some() && r.is_some() {
                 Poll::Ready((l.take().unwrap(), r.take().unwrap()))
@@ -1143,7 +1145,6 @@ mod tls_tests {
                 Poll::Pending
             }
         })
-        .await
     }
 
     async fn read_request<IO: AsyncRead + Unpin>(io: &mut IO) -> (String, Value) {

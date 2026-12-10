@@ -758,7 +758,7 @@ mod subscriptions {
         runtime.block_on(async {
             let cx = Cx::current().unwrap();
             assert!(cx.blocking_pool_handle().is_none());
-            asupersync::time::timeout(cx.now(), Duration::from_secs(12), async {
+            Box::pin(asupersync::time::timeout(cx.now(), Duration::from_secs(12), async {
                 let upstream_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
                 let release_held = Arc::new(AtomicBool::new(false));
                 let upstream = modern::ServerBuilder::new("native-proxy-upstream", "1")
@@ -962,7 +962,7 @@ mod subscriptions {
                 gateway_serving.join(&cx).await.unwrap().unwrap();
                 upstream_serving.join(&cx).await.unwrap().unwrap();
                 assert!(cx.checkpoint().is_ok());
-            })
+            }))
             .await
             .expect("native proxy subscriptions must make progress and settle on the caller runtime");
         });
@@ -1065,7 +1065,7 @@ mod subscriptions {
             .unwrap();
         runtime.block_on(async {
             let cx = Cx::current().unwrap();
-            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+            Box::pin(asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
                 let mut peers = Vec::new();
                 let mut gateway = modern::ServerBuilder::new("failed-catalog-gateway", "1")
                     .tool(MemoryEcho);
@@ -1135,7 +1135,7 @@ mod subscriptions {
                 assert!(result.encode().unwrap().contains("still live"));
                 client.close(&cx).unwrap();
                 serving.join(&cx).await.unwrap().unwrap();
-            })
+            }))
             .await
             .expect("failed proxy opening must settle every acquired native listener");
         });
@@ -1791,7 +1791,7 @@ mod interactions {
         runtime.block_on(async {
             let cx = Cx::current().unwrap();
             assert!(cx.blocking_pool_handle().is_none());
-            asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
+            Box::pin(asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
                 let stopped = Arc::new(AtomicBool::new(false));
                 let server_stopped = Arc::clone(&stopped);
                 let server = modern::ServerBuilder::new("testing-handoff", "1")
@@ -1928,7 +1928,7 @@ mod interactions {
                     stopped.load(Ordering::Acquire),
                     "the real server must finish cleanup"
                 );
-            })
+            }))
             .await
             .expect("the public testing handoff must make bounded caller-runtime progress");
         });
@@ -2029,7 +2029,7 @@ mod apps_resources {
                     binding.resolve_read_result(&result.payload, None).unwrap();
                 assert!(std::ptr::eq(
                     admitted.contents(),
-                    &result.payload.contents[0]
+                    &raw const result.payload.contents[0]
                 ));
                 assert_eq!(admitted.metadata(), expected_metadata.as_ref());
                 let contents = serde_json::to_value(&result.payload).unwrap();

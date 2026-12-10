@@ -4971,63 +4971,69 @@ fn enterprise_exchange_restore_quarantine_during_post_discards_the_reply() {
 }
 
 
-async fn resumed_protected_code(
-    cx: &Cx,
-    fixture: &CredentialStoreFixture,
+fn resumed_protected_code<'a>(
+    cx: &'a Cx,
+    fixture: &'a CredentialStoreFixture,
     configuration: crate::http_auth::enterprise::oidc::OidcCodeFlowConfiguration,
-    snapshot: &EnterpriseIdentitySnapshotKey,
+    snapshot: &'a EnterpriseIdentitySnapshotKey,
     resume_at: SystemTime,
     callback_at: SystemTime,
-) -> (OidcCodeGrant, fastmcp_core::persistent::PersistentBlobRevision) {
-    use crate::http_auth::enterprise::oidc::{
-        OidcCallbackOutcome,
-        browser::tests::{SESSION, SigningBrowser, configuration as browser_configuration},
-        persistence::OidcPendingFlowStore,
-    };
+) -> std::pin::Pin<
+    Box<
+        dyn Future<Output = (OidcCodeGrant, fastmcp_core::persistent::PersistentBlobRevision)> + 'a,
+    >,
+> {
+    Box::pin(async move {
+        use crate::http_auth::enterprise::oidc::{
+            OidcCallbackOutcome,
+            browser::tests::{SESSION, SigningBrowser, configuration as browser_configuration},
+            persistence::OidcPendingFlowStore,
+        };
 
-    let browser_configuration = browser_configuration();
-    let flows = OidcPendingFlowStore::new(
-        configuration.clone(), snapshot.clone(), fixture.store(),
-        Arc::clone(&browser_configuration),
-    ).unwrap();
-    let pending = flows.prepare(
-        cx, now(), Duration::from_secs(300), SESSION, Time::MAX,
-    ).await.unwrap();
-    let browser = SigningBrowser::default();
-    let pending = pending.launch(cx, &browser, now(), Time::MAX).await.unwrap();
-    let revision = pending.revision();
-    let url = browser.authorization_url();
-    let parsed = CanonicalHttpUrl::parse(&url).unwrap();
-    let state = parsed.query().unwrap().split('&')
-        .find_map(|field| field.strip_prefix("state=")).unwrap();
-    let callback = format!(
-        "https://client.example/callback?state={state}&iss=https%3A%2F%2Fidp.example&code=resumed-code",
-    );
-    drop(pending);
-    let pending = flows.resume(cx, revision, resume_at, Time::MAX).await.unwrap();
-    let outcome = pending.admit_callback(
-        cx, &callback, SESSION, callback_at, Time::MAX,
-    ).await.unwrap();
-    let (code_revision, launch_receipt, callback_receipt) = match outcome {
-        OidcCallbackOutcome::Code(grant) => {
-            let revision = grant.persistent_revision().unwrap();
-            let launch_receipt = *grant.browser_launch_receipt_digest().unwrap();
-            let callback_receipt = *grant.authorization_callback_receipt_digest().unwrap();
-            drop(grant);
-            (revision, launch_receipt, callback_receipt)
-        }
-        OidcCallbackOutcome::Denied(_) => panic!("expected persisted code grant"),
-    };
-    drop(flows);
-    let flows = OidcPendingFlowStore::new(
-        configuration, snapshot.clone(), fixture.store(), browser_configuration,
-    ).unwrap();
-    let grant = flows.resume_code(
-        cx, code_revision, resume_at.max(callback_at), Time::MAX,
-    ).await.unwrap();
-    assert_eq!(grant.browser_launch_receipt_digest(), Some(&launch_receipt));
-    assert_eq!(grant.authorization_callback_receipt_digest(), Some(&callback_receipt));
-    (grant, code_revision)
+        let browser_configuration = browser_configuration();
+        let flows = OidcPendingFlowStore::new(
+            configuration.clone(), snapshot.clone(), fixture.store(),
+            Arc::clone(&browser_configuration),
+        ).unwrap();
+        let pending = flows.prepare(
+            cx, now(), Duration::from_secs(300), SESSION, Time::MAX,
+        ).await.unwrap();
+        let browser = SigningBrowser::default();
+        let pending = pending.launch(cx, &browser, now(), Time::MAX).await.unwrap();
+        let revision = pending.revision();
+        let url = browser.authorization_url();
+        let parsed = CanonicalHttpUrl::parse(&url).unwrap();
+        let state = parsed.query().unwrap().split('&')
+            .find_map(|field| field.strip_prefix("state=")).unwrap();
+        let callback = format!(
+            "https://client.example/callback?state={state}&iss=https%3A%2F%2Fidp.example&code=resumed-code",
+        );
+        drop(pending);
+        let pending = flows.resume(cx, revision, resume_at, Time::MAX).await.unwrap();
+        let outcome = pending.admit_callback(
+            cx, &callback, SESSION, callback_at, Time::MAX,
+        ).await.unwrap();
+        let (code_revision, launch_receipt, callback_receipt) = match outcome {
+            OidcCallbackOutcome::Code(grant) => {
+                let revision = grant.persistent_revision().unwrap();
+                let launch_receipt = *grant.browser_launch_receipt_digest().unwrap();
+                let callback_receipt = *grant.authorization_callback_receipt_digest().unwrap();
+                drop(grant);
+                (revision, launch_receipt, callback_receipt)
+            }
+            OidcCallbackOutcome::Denied(_) => panic!("expected persisted code grant"),
+        };
+        drop(flows);
+        let flows = OidcPendingFlowStore::new(
+            configuration, snapshot.clone(), fixture.store(), browser_configuration,
+        ).unwrap();
+        let grant = flows.resume_code(
+            cx, code_revision, resume_at.max(callback_at), Time::MAX,
+        ).await.unwrap();
+        assert_eq!(grant.browser_launch_receipt_digest(), Some(&launch_receipt));
+        assert_eq!(grant.authorization_callback_receipt_digest(), Some(&callback_receipt));
+        (grant, code_revision)
+    })
 }
 
 #[test]

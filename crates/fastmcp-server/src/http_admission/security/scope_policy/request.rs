@@ -747,7 +747,7 @@ mod tests {
         // RH-5 PLANTED NEGATIVE: once an external Arc shares `server.middleware`,
         // both scope and operation installation must still refuse fail-closed
         // while keeping the existing weak back-reference intact.
-        let _shared_middleware = Arc::clone(&server.middleware);
+        let shared_middleware = Arc::clone(&server.middleware);
         let scope_err = server
             .with_scope_authorization(method_policy)
             .err()
@@ -758,13 +758,13 @@ mod tests {
                 .contains("must be installed before sharing the server"),
             "unexpected error: {scope_err}"
         );
-        drop(_shared_middleware);
+        drop(shared_middleware);
 
         let server2 = Server::new("op-install-shared-neg", "1.0.0")
             .middleware(Arc::clone(&cache))
             .build();
         let registry2 = Arc::clone(&server2.final_subscriptions);
-        let _shared2 = Arc::clone(&server2.middleware);
+        let shared2 = Arc::clone(&server2.middleware);
         let op_err = server2
             .with_operation_scope_authorization(op_policy)
             .err()
@@ -779,7 +779,7 @@ mod tests {
             registry2.cache_invalidation_middleware.upgrade().is_some(),
             "failed installation must rebind the weak cache-invalidation back-reference"
         );
-        drop(_shared2);
+        drop(shared2);
         drop(cache);
         assert!(
             registry.cache_invalidation_middleware.upgrade().is_none(),

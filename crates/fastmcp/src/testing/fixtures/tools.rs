@@ -584,7 +584,7 @@ mod tests {
         assert_eq!(tool.name, "error_simulator");
         assert!(tool.description.is_some());
         assert_eq!(tool.version, Some("1.0.0".to_string()));
-        assert!(tool.tags.contains(&"error".to_string()));
+        assert!(tool.tags.iter().any(|tag| tag == "error"));
         assert!(tool.annotations.is_none());
 
         let props = tool.input_schema.get("properties").unwrap();
@@ -599,7 +599,7 @@ mod tests {
         assert_eq!(tool.version, Some("2.0.0".to_string()));
         assert!(tool.output_schema.is_none());
         assert!(tool.annotations.is_none());
-        assert!(tool.tags.contains(&"nested".to_string()));
+        assert!(tool.tags.iter().any(|tag| tag == "nested"));
 
         let props = tool.input_schema.get("properties").unwrap();
         assert!(props.get("config").is_some());
@@ -611,7 +611,7 @@ mod tests {
         let tool = greeting_tool();
         let annotations = tool.annotations.as_ref().unwrap();
         assert_eq!(annotations.read_only, Some(true));
-        assert!(tool.tags.contains(&"greeting".to_string()));
+        assert!(tool.tags.iter().any(|tag| tag == "greeting"));
         assert_eq!(tool.version, Some("1.0.0".to_string()));
     }
 
@@ -621,7 +621,7 @@ mod tests {
         let annotations = tool.annotations.as_ref().unwrap();
         assert_eq!(annotations.read_only, Some(true));
         assert_eq!(annotations.idempotent, Some(true));
-        assert!(tool.tags.contains(&"math".to_string()));
+        assert!(tool.tags.iter().any(|tag| tag == "math"));
     }
 
     #[test]

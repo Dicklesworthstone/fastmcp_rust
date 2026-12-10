@@ -700,7 +700,7 @@ fn typed_http_endpoint_elects_after_admission_and_owns_the_pending_producer() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     runtime.block_on(async {
         let cx = Cx::current().unwrap();
-        asupersync::time::timeout(cx.now(), Duration::from_secs(10), async {
+        Box::pin(asupersync::time::timeout(cx.now(), Duration::from_secs(10), async {
             let registration = builder()
                 .typed_request_notification::<ScaleResponse>(EVENT, "request-scaled-v1", OWNER)
                 .unwrap()
@@ -792,7 +792,7 @@ fn typed_http_endpoint_elects_after_admission_and_owns_the_pending_producer() {
             assert_eq!(refused.load(Ordering::SeqCst), 1);
             session.close(&cx).await;
             assert!(cx.checkpoint().is_ok());
-        })
+        }))
         .await
         .expect("endpoint admission and owned body cancellation stay bounded");
     });

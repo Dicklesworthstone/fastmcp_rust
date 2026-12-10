@@ -3,24 +3,25 @@
 use super::*;
 use std::pin::Pin;
 use std::sync::Mutex as StdMutex;
-use std::task::Context;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use asupersync::runtime::RuntimeBuilder;
+use asupersync::sync::OwnedMutexGuard;
 use fastmcp_core::{
     AuthContext, ClientCapabilityInfo, ClientImplementationInfo, Outcome, SessionState,
 };
 use fastmcp_protocol::{
-    ClientInfo, FinalTaskId, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, RequestId, Task,
-    set_task_subscription_ids, task_subscription_ids,
+    ClientCapabilities, ClientInfo, FinalTaskId, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse,
+    RequestId, Task, set_task_subscription_ids, task_subscription_ids,
 };
 use fastmcp_transport::memory::{MemoryTransport, create_memory_transport_pair_with_capacity};
 use serde_json::{Value, json};
 
 use crate::handler::{FinalToolOutcome, ToolHandler};
 use crate::proxy::{
-    ProxyClient, ProxyFinalTaskRelay, ProxyTaskRetentionPolicy, ProxyToolHandler,
+    ProxyBackend, ProxyClient, ProxyFinalTaskRelay, ProxyTaskRetentionPolicy, ProxyToolHandler,
     ProxyUpstreamAdapter, ProxyUpstreamBinding, finish_proxy_task_listener,
 };
 use fastmcp_protocol::protocol_policy::ProtocolPolicy;

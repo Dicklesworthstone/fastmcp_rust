@@ -466,7 +466,7 @@ mod tests {
                     ..Default::default()
                 },
                 Arc::new(|event| {
-                    assert_eq!(event.method, "notifications/subscriptions/acknowledged")
+                    assert_eq!(event.method, "notifications/subscriptions/acknowledged");
                 }),
             )
             .unwrap();

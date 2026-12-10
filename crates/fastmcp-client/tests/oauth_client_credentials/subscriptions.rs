@@ -278,9 +278,16 @@ fn run_subscription(case: SubCase) {
                                     "requestId":listen_id, "reason":"subscription maintenance",
                                     "_meta":{(FINAL_SUBSCRIPTION_ID_META_KEY):if foreign_owner { 99 } else { listen_id }}
                                 }}).to_string();
-                                let body = [ack(listen_id, &selected()), cancellation,
-                                    task_notice(listen_id, "machine-task", "cancelled"), terminal_listen(listen_id)]
-                                    .iter().map(|value| format!("data: {value}\n\n")).collect::<String>();
+                                let mut body = String::new();
+                                for value in [
+                                    ack(listen_id, &selected()),
+                                    cancellation,
+                                    task_notice(listen_id, "machine-task", "cancelled"),
+                                    terminal_listen(listen_id),
+                                ] {
+                                    use std::fmt::Write as _;
+                                    let _ = write!(body, "data: {value}\n\n");
+                                }
                                 tls.write_all(format!("{:X}\r\n{body}\r\n", body.len()).as_bytes()).await.unwrap();
                                 tls.flush().await.unwrap();
                                 let mut byte = [0];

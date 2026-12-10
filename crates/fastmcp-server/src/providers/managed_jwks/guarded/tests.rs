@@ -944,7 +944,7 @@ mod enterprise {
                 assert!(!delayed.released.load(Ordering::SeqCst));
                 match authentication.as_mut().poll(&mut task) {
                     Poll::Ready(Err(error)) => {
-                        assert_eq!(error.code, McpErrorCode::ResourceForbidden)
+                        assert_eq!(error.code, McpErrorCode::ResourceForbidden);
                     }
                     _ => {
                         panic!("{change} did not interrupt the suspended authentication")

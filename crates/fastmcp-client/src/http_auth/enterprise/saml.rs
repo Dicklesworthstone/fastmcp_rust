@@ -3315,7 +3315,8 @@ pub(in crate::http_auth) mod tests {
         ]);
         let (driver, _) = driver_with_poster(profile.clone(), Arc::clone(&poster));
         let exchanged =
-            exchange_test_saml(cx, &replay, &driver, &profile, &policy, assertion_id).await;
+            Box::pin(exchange_test_saml(cx, &replay, &driver, &profile, &policy, assertion_id))
+                .await;
         let secret = EnterpriseClientSecret::try_new("reserved-saml-resource-secret").unwrap();
         let (outcome, _) = driver
             .exchange_reserved_saml_id_jag_for_access_token(

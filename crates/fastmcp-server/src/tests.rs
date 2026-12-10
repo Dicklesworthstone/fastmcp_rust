@@ -822,10 +822,10 @@ mod provider_resource_subscription_http_tests {
                 .spawn(move |client_cx| async move {
                     let _stop_server = StopHttpServer(server_cx);
                     let deadline = client_cx.now().saturating_add_nanos(10_000_000_000);
-                    let result = asupersync::time::timeout_at(
+                    let result = Box::pin(asupersync::time::timeout_at(
                         deadline,
                         observe_child(&client_cx, target, admit_relation),
-                    )
+                    ))
                     .await
                     .map_err(|_| "Resource subscription HTTP scenario timed out".to_owned())
                     .and_then(std::convert::identity);

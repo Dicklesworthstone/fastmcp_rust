@@ -429,14 +429,22 @@ fn run_case(case: Case) {
                                 .unwrap()
                                 .with_reconnects(1, delay)
                                 .unwrap();
-                            client.drive_task_with_subscription(&cx, &cancellation, &credential,
-                        FinalRequestMeta::new(serde_json::from_value(json!({"roots":{}})).unwrap()),
-                        TaskId::parse("task-one").unwrap(), "watch", driver, limits,
-                        |_| -> Ready<Result<ManagedTaskInputAction, ManagedTaskDriverError>> {
-                            resolver_calls.set(resolver_calls.get() + 1);
-                            panic!("reconnection cannot revive a resolver or update capability")
-                        }, |_| Ok(()),
-                    ).await
+                            Box::pin(client.drive_task_with_subscription(
+                                &cx,
+                                &cancellation,
+                                &credential,
+                                FinalRequestMeta::new(serde_json::from_value(json!({"roots":{}})).unwrap()),
+                                TaskId::parse("task-one").unwrap(),
+                                "watch",
+                                driver,
+                                limits,
+                                |_| -> Ready<Result<ManagedTaskInputAction, ManagedTaskDriverError>> {
+                                    resolver_calls.set(resolver_calls.get() + 1);
+                                    panic!("reconnection cannot revive a resolver or update capability")
+                                },
+                                |_| Ok(()),
+                            ))
+                            .await
                         } else {
                             client
                                 .watch_task_with_cancellation(

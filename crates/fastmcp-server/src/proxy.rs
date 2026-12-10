@@ -16706,12 +16706,12 @@ mod tests {
         struct Listener {
             gate: Arc<AtomicBool>,
             read_drops: Arc<AtomicUsize>,
-            listener_drops: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
             terminal: bool,
         }
         impl Drop for Listener {
             fn drop(&mut self) {
-                self.listener_drops.fetch_add(1, Ordering::SeqCst);
+                self.drops.fetch_add(1, Ordering::SeqCst);
             }
         }
         impl ProxyCatalogListener for Listener {
@@ -16755,13 +16755,13 @@ mod tests {
                 Box::new(Listener {
                     gate: Arc::clone(&slow_gate),
                     read_drops: Arc::clone(&slow_read_drops),
-                    listener_drops: Arc::clone(&slow_listener_drops),
+                    drops: Arc::clone(&slow_listener_drops),
                     terminal: false,
                 }),
                 Box::new(Listener {
                     gate: Arc::new(AtomicBool::new(true)),
                     read_drops: Arc::new(AtomicUsize::new(0)),
-                    listener_drops: Arc::clone(&fast_listener_drops),
+                    drops: Arc::clone(&fast_listener_drops),
                     terminal: false,
                 }),
             ],
@@ -16830,8 +16830,8 @@ mod tests {
     #[cfg(feature = "tasks")]
     fn relay_test_retention_policy() -> ProxyTaskRetentionPolicy {
         ProxyTaskRetentionPolicy::new(
-            Duration::from_secs(30 * 24 * 60 * 60),
-            Duration::from_secs(30 * 24 * 60 * 60),
+            Duration::from_hours(30 * 24),
+            Duration::from_hours(30 * 24),
         )
         .unwrap()
     }
@@ -25792,7 +25792,7 @@ IFS= read -r end
         let fixture = task_reconciliation_fixture(initial, Vec::new());
         age_relay_task_mappings(
             &fixture.relay,
-            &[fixture.handle.clone()],
+            std::slice::from_ref(&fixture.handle),
             Duration::from_secs(90),
         );
         let metadata =
@@ -26044,8 +26044,8 @@ IFS= read -r end
             initial.clone(),
             Vec::new(),
             ProxyTaskRetentionPolicy::new(
-                Duration::from_secs(45 * 24 * 60 * 60),
-                Duration::from_secs(90 * 24 * 60 * 60),
+                Duration::from_hours(45 * 24),
+                Duration::from_hours(90 * 24),
             )
             .unwrap(),
         );
@@ -26053,7 +26053,7 @@ IFS= read -r end
         // clock if it used admission time rather than the retained anchors.
         age_relay_task_mappings(
             &fixture.relay,
-            &[fixture.handle.clone()],
+            std::slice::from_ref(&fixture.handle),
             Duration::from_secs(90),
         );
         let alias = issue_relay_test_task(&fixture.relay, &fixture.context, initial.clone())
@@ -26068,7 +26068,7 @@ IFS= read -r end
             assert!(retained.expires_at < retained.recovery_until);
             assert_eq!(
                 retained.recovery_until,
-                Some(retained.retained_at + Duration::from_secs(90 * 24 * 60 * 60)),
+                Some(retained.retained_at + Duration::from_hours(90 * 24)),
                 "the hard ceiling comes from the explicit mapping contract"
             );
             assert_eq!(alias.expires_at, retained.expires_at);
@@ -26101,7 +26101,7 @@ IFS= read -r end
         let fixture = task_reconciliation_fixture(initial.clone(), Vec::new());
         age_relay_task_mappings(
             &fixture.relay,
-            &[fixture.handle.clone()],
+            std::slice::from_ref(&fixture.handle),
             Duration::from_secs(90),
         );
         let route = Arc::downgrade(&fixture.relay);
@@ -27821,8 +27821,10 @@ IFS= read -r end
         });
         let cx = runtime.request_cx_with_budget(asupersync::Budget::default());
         let (notifications, response, handle, requested) = runtime.block_on(async {
-            asupersync::time::timeout_at(cx.now().saturating_add_nanos(12_000_000_000), async {
-                let plan = ClientProtocolPlan::http(
+            Box::pin(asupersync::time::timeout_at(
+                cx.now().saturating_add_nanos(12_000_000_000),
+                async {
+                    let plan = ClientProtocolPlan::http(
                     ProtocolPolicy::ModernOnly,
                     Some(CanonicalHttpUrl::parse(&format!("http://{address}/mcp")).unwrap()),
                     None,
@@ -27967,7 +27969,7 @@ IFS= read -r end
                         .is_empty()
                 );
                 (notifications, response, handle, requested)
-            })
+            }))
             .await
             .expect("mixed native HTTP operation has a finite deadline")
         });
@@ -29553,7 +29555,7 @@ IFS= read -r end
             expires_at,
             "a fresh read of the same task must preserve its authoritative deadline"
         );
-        age_relay_task_mappings(&relay, &[handle.clone()], Duration::from_secs(90));
+        age_relay_task_mappings(&relay, std::slice::from_ref(&handle), Duration::from_secs(90));
         let error = block_on(relay.dispatch_get(&owner, parameters)).unwrap_err();
         assert_eq!(error.code, McpErrorCode::InvalidParams);
         assert_eq!(error.message, "Unknown proxy-relayed final Task handle");
@@ -36529,9 +36531,9 @@ expect_request notifications/initialized '' absent
             let initialize_result = serde_json::to_value(fastmcp_protocol::InitializeResult {
                 protocol_version: fastmcp_protocol::PROTOCOL_VERSION.to_owned(),
                 capabilities: fastmcp_protocol::ServerCapabilities {
-                    tools: Some(Default::default()),
-                    resources: Some(Default::default()),
-                    prompts: Some(Default::default()),
+                    tools: Some(fastmcp_protocol::ToolsCapability::default()),
+                    resources: Some(fastmcp_protocol::ResourcesCapability::default()),
+                    prompts: Some(fastmcp_protocol::PromptsCapability::default()),
                     ..Default::default()
                 },
                 server_info: fastmcp_protocol::ServerInfo {
@@ -39527,7 +39529,10 @@ printf '%s\n' '{discovery}'
                             "the authoritative handler mapping must preserve both URI spellings"
                         );
                         client.relay_resource_updated_notifications(&ctx).unwrap();
-                        assert_eq!(captured.0.lock().unwrap().as_slice(), [inbound.clone()]);
+                        assert_eq!(
+                            captured.0.lock().unwrap().as_slice(),
+                            std::slice::from_ref(&inbound)
+                        );
 
                         let cancellation = McpRequestCancellation::new();
                         assert!(cancellation.cancel());

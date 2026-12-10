@@ -663,12 +663,12 @@ fn native_oauth_reviewed_task_calls_keep_headers_through_public_continuation_and
                                         ManagedTaskInteractionPolicy::new(1, 8, 8).unwrap(),
                                     ).await.unwrap();
                                     if sse {
-                                        assert!(matches!(interaction.next_event(&cx).await.unwrap(),
+                                        assert!(matches!(Box::pin(interaction.next_event(&cx)).await.unwrap(),
                                             Some(ManagedTaskInteractionEvent::Notification(notification))
                                             if matches!(*notification, ServerNotification::Progress(_))));
                                         observed[0].cancel();
                                     }
-                                    assert!(matches!(interaction.next_event(&cx).await.unwrap(),
+                                    assert!(matches!(Box::pin(interaction.next_event(&cx)).await.unwrap(),
                                         Some(ManagedTaskInteractionEvent::InputRequired(_))));
                                     let answers = || serde_json::from_value(json!({"roots":{"roots":[]}})).unwrap();
                                     // Reusing the opening identities cannot consume this
@@ -678,18 +678,18 @@ fn native_oauth_reviewed_task_calls_keep_headers_through_public_continuation_and
                                     assert_eq!(interaction.continuation_count(), 0);
                                     interaction.resume(&cx, sequential_ids(3), Some(answers())).await.unwrap();
                                     if sse {
-                                        assert!(matches!(interaction.next_event(&cx).await.unwrap(),
+                                        assert!(matches!(Box::pin(interaction.next_event(&cx)).await.unwrap(),
                                             Some(ManagedTaskInteractionEvent::Notification(notification))
                                             if matches!(*notification, ServerNotification::Progress(_))));
                                         observed[1].cancel();
                                     }
                                     let Some(ManagedTaskInteractionEvent::Result(result)) =
-                                        interaction.next_event(&cx).await.unwrap()
+                                        Box::pin(interaction.next_event(&cx)).await.unwrap()
                                     else { panic!("expected resumed tool result") };
                                     assert_tool_kind(kind, &result);
                                     assert_eq!(interaction.continuation_count(), 1);
                                     assert!(interaction.is_finished());
-                                    assert!(interaction.next_event(&cx).await.unwrap().is_none());
+                                    assert!(Box::pin(interaction.next_event(&cx)).await.unwrap().is_none());
                                 } else {
                                     let mut call = client.request(&cx, sequential_ids(1), ManagedTaskRequest::CallTool {
                                         name: "echo".to_owned(), arguments: Some(reviewed_tool_arguments()),

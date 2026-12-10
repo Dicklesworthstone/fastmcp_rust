@@ -1275,12 +1275,26 @@ fn run_recovery(case: RecoveryCase) {
                             )))));
                         }
                         RecoveryCase::Revoked => {
-                            assert!(matches!(result, Err(WatchError::Catalog(ManagedCatalogError::CredentialRevoked))
-                                | Err(WatchError::Catalog(ManagedCatalogError::Core(ManagedCoreError::Session(OAuthSessionError::LoginRequired))))));
+                            assert!(matches!(
+                                result,
+                                Err(WatchError::Catalog(
+                                    ManagedCatalogError::CredentialRevoked
+                                        | ManagedCatalogError::Core(ManagedCoreError::Session(
+                                            OAuthSessionError::LoginRequired
+                                        ))
+                                ))
+                            ));
                         }
                         RecoveryCase::SessionClose => {
-                            assert!(matches!(result, Err(WatchError::Catalog(ManagedCatalogError::CredentialRevoked))
-                                | Err(WatchError::Catalog(ManagedCatalogError::Core(ManagedCoreError::Session(OAuthSessionError::Closed))))));
+                            assert!(matches!(
+                                result,
+                                Err(WatchError::Catalog(
+                                    ManagedCatalogError::CredentialRevoked
+                                        | ManagedCatalogError::Core(ManagedCoreError::Session(
+                                            OAuthSessionError::Closed
+                                        ))
+                                ))
+                            ));
                         }
                         RecoveryCase::Expired => {
                             assert!(matches!(result, Err(WatchError::Catalog(ManagedCatalogError::Core(

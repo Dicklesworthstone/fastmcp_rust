@@ -224,17 +224,16 @@ async fn exercise(streams: [bool; 4], events: bool, failure: Option<(usize, Fail
             }
         } else {
             Some(
-                client
-                    .drive_task_with_cancellation(
-                        &cx,
-                        &cancellation,
-                        TaskId::parse("task-one").unwrap(),
-                        policy,
-                        next_ids,
-                        resolve,
-                        observe,
-                    )
-                    .await,
+                Box::pin(client.drive_task_with_cancellation(
+                    &cx,
+                    &cancellation,
+                    TaskId::parse("task-one").unwrap(),
+                    policy,
+                    next_ids,
+                    resolve,
+                    observe,
+                ))
+                .await,
             )
         };
 
@@ -296,7 +295,8 @@ async fn exercise(streams: [bool; 4], events: bool, failure: Option<(usize, Fail
                 } else {
                     let error = result
                         .unwrap()
-                        .expect_err("failed stream must not publish a snapshot/ACK");
+                        .err()
+                        .expect("failed stream must not publish a snapshot/ACK");
                     match failure {
                         Failure::Decline => {
                             assert!(matches!(error, ManagedTaskDriverError::AbortedByHost));

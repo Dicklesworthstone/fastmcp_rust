@@ -46,20 +46,20 @@ const SSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n
 
 type Socket = TlsStream<TcpStream>;
 
-async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output) {
-    let mut left = std::pin::pin!(left);
-    let mut right = std::pin::pin!(right);
+fn pair<L: Future, R: Future>(left: L, right: R) -> impl Future<Output = (L::Output, R::Output)> {
+    let mut left = Box::pin(left);
+    let mut right = Box::pin(right);
     let (mut one, mut two) = (None, None);
-    poll_fn(|cx| {
-        if one.is_none() {
-            if let Poll::Ready(value) = left.as_mut().poll(cx) {
-                one = Some(value);
-            }
+    poll_fn(move |cx| {
+        if one.is_none()
+            && let Poll::Ready(value) = left.as_mut().poll(cx)
+        {
+            one = Some(value);
         }
-        if two.is_none() {
-            if let Poll::Ready(value) = right.as_mut().poll(cx) {
-                two = Some(value);
-            }
+        if two.is_none()
+            && let Poll::Ready(value) = right.as_mut().poll(cx)
+        {
+            two = Some(value);
         }
         if one.is_some() && two.is_some() {
             Poll::Ready((one.take().unwrap(), two.take().unwrap()))
@@ -67,7 +67,6 @@ async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output)
             Poll::Pending
         }
     })
-    .await
 }
 
 fn run(future: impl Future<Output = ()>) {

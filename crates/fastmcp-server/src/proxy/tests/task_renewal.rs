@@ -437,7 +437,7 @@ fn proxy_task_renewal_public_controls_and_listener_use_fresh_extensions_and_shor
                 let handle = create(&server, &cx, TOOL).await;
                 age_relay_task_mappings(
                     &route.relay,
-                    &[handle.clone()],
+                    std::slice::from_ref(&handle),
                     Duration::from_secs(elapsed),
                 );
                 let before = checkpoint(&route, &handle);
@@ -494,7 +494,11 @@ fn proxy_task_renewal_public_controls_outside_margin_need_no_get_grant_or_extra_
                 Arc::new(Revocations::default()),
             );
             let handle = create(&server, &cx, TOOL).await;
-            age_relay_task_mappings(&route.relay, &[handle.clone()], Duration::from_secs(20));
+            age_relay_task_mappings(
+                &route.relay,
+                std::slice::from_ref(&handle),
+                Duration::from_secs(20),
+            );
             auth.lock().unwrap().scopes.retain(|scope| scope != "get");
             let before = checkpoint(&route, &handle);
             let reply = dispatch(&server, &cx, control.method(), control.parameters(&handle)).await;
@@ -529,7 +533,7 @@ fn proxy_task_renewal_public_missing_get_or_requested_grant_refuses_before_conta
                     let handle = create(&server, &cx, TOOL).await;
                     age_relay_task_mappings(
                         &route.relay,
-                        &[handle.clone()],
+                        std::slice::from_ref(&handle),
                         Duration::from_secs(elapsed),
                     );
                     auth.lock().unwrap().scopes.retain(|scope| scope != missing);
@@ -563,7 +567,11 @@ fn proxy_task_renewal_public_outage_retains_quota_and_a_later_read_can_recover()
                 Arc::new(Revocations::default()),
             );
             let handle = create(&server, &cx, TOOL).await;
-            age_relay_task_mappings(&route.relay, &[handle.clone()], Duration::from_secs(65));
+            age_relay_task_mappings(
+                &route.relay,
+                std::slice::from_ref(&handle),
+                Duration::from_secs(65),
+            );
             let before = checkpoint(&route, &handle);
             route
                 .replies
@@ -612,7 +620,7 @@ fn proxy_task_renewal_authoritative_shortening_past_now_refuses_control_and_rele
                 Arc::new(Revocations::default()),
             );
             let handle = create(&server, &cx, TOOL).await;
-            age_relay_task_mappings(&route.relay, &[handle.clone()], Duration::from_secs(55));
+            age_relay_task_mappings(&route.relay, std::slice::from_ref(&handle), Duration::from_secs(55));
             queue(&route, 50_000);
             let reply = dispatch(&server, &cx, control.method(), control.parameters(&handle)).await;
             assert_refused(&reply, McpErrorCode::InvalidParams);
@@ -650,7 +658,7 @@ fn proxy_task_renewal_get_revocation_during_read_prevents_state_changes_cleanup_
                     Arc::clone(&revocations),
                 );
                 let handle = create(&server, &cx, TOOL).await;
-                age_relay_task_mappings(&route.relay, &[handle.clone()], Duration::from_secs(55));
+                age_relay_task_mappings(&route.relay, std::slice::from_ref(&handle), Duration::from_secs(55));
                 let before = checkpoint(&route, &handle);
                 route
                     .replies
@@ -659,7 +667,7 @@ fn proxy_task_renewal_get_revocation_during_read_prevents_state_changes_cleanup_
                     .push_back(TaskReconciliationReply {
                         result: Ok(relay_task_with_ttl(&route.creation.task, ttl)),
                         before_reply: Some(Box::new(move || {
-                            revocations.revoke(TOOL, TaskAccessAction::Get)
+                            revocations.revoke(TOOL, TaskAccessAction::Get);
                         })),
                     });
                 let reply =
@@ -701,7 +709,7 @@ fn proxy_task_renewal_requested_action_is_rechecked_after_the_get() {
                 Arc::clone(&revocations),
             );
             let handle = create(&server, &cx, TOOL).await;
-            age_relay_task_mappings(&route.relay, &[handle.clone()], Duration::from_secs(55));
+            age_relay_task_mappings(&route.relay, std::slice::from_ref(&handle), Duration::from_secs(55));
             let ceiling = checkpoint(&route, &handle).2;
             route
                 .replies
@@ -710,7 +718,7 @@ fn proxy_task_renewal_requested_action_is_rechecked_after_the_get() {
                 .push_back(TaskReconciliationReply {
                     result: Ok(relay_task_with_ttl(&route.creation.task, Some(90_000))),
                     before_reply: Some(Box::new(move || {
-                        revocations.revoke(TOOL, control.action())
+                        revocations.revoke(TOOL, control.action());
                     })),
                 });
             let reply = dispatch(&server, &cx, control.method(), control.parameters(&handle)).await;
@@ -752,12 +760,12 @@ fn proxy_task_renewal_listener_preflights_every_route_and_needed_get_before_any_
             *auth.lock().unwrap() = facts(OWNER);
             age_relay_task_mappings(
                 &first.relay,
-                &[first_handle.clone()],
+                std::slice::from_ref(&first_handle),
                 Duration::from_secs(55),
             );
             age_relay_task_mappings(
                 &second.relay,
-                &[second_handle.clone()],
+                std::slice::from_ref(&second_handle),
                 Duration::from_secs(55),
             );
             if denied == "listen" {
@@ -823,7 +831,7 @@ fn proxy_task_renewal_listen_reconciliation_requires_its_own_current_get_grant()
                 let before_reply: Option<Box<dyn FnOnce() + Send>> =
                     if grant == "revoked-during-read" {
                         Some(Box::new(move || {
-                            revocations.revoke(TOOL, TaskAccessAction::Get)
+                            revocations.revoke(TOOL, TaskAccessAction::Get);
                         }))
                     } else {
                         None

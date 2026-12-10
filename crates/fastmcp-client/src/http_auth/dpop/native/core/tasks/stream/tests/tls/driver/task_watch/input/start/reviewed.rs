@@ -142,20 +142,19 @@ fn colliding_reviewed_creation_ids_fail_before_any_tls_request() {
         .with_reviewed_tool_headers(reviewed)
         .unwrap();
 
-        let result = client
-            .start_and_drive_task_operation_with_subscription(
-                &cx,
-                &cancellation,
-                &credential,
-                driver_metadata(),
-                operation,
-                "collision",
-                policy(2, 1),
-                watch_limits(8),
-                |_| std::future::ready(Ok(ManagedTaskInputAction::ReturnToCaller)),
-                |_| Ok(()),
-            )
-            .await;
+        let result = Box::pin(client.start_and_drive_task_operation_with_subscription(
+            &cx,
+            &cancellation,
+            &credential,
+            driver_metadata(),
+            operation,
+            "collision",
+            policy(2, 1),
+            watch_limits(8),
+            |_| std::future::ready(Ok(ManagedTaskInputAction::ReturnToCaller)),
+            |_| Ok(()),
+        ))
+        .await;
         assert!(matches!(
             result,
             Err(DpopTaskWatchError::Driver(

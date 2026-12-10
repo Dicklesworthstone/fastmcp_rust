@@ -7667,7 +7667,7 @@ mod tests {
                 "family-expiry" => candidate.family_expires_at = Instant::now(),
                 "owner-epoch" => candidate.registration_epoch = test_registration_epoch(0x99),
                 "not-yet-issued" => {
-                    candidate.metadata.issued_at = Instant::now() + Duration::from_secs(60)
+                    candidate.metadata.issued_at = Instant::now() + Duration::from_secs(60);
                 }
                 _ => unreachable!(),
             }
@@ -17404,10 +17404,10 @@ mod development_private_key_jwt_tests {
                 )
             })
             .collect();
-        codes.sort();
-        access.sort();
-        refresh.sort();
-        revoked.sort();
+        codes.sort_unstable();
+        access.sort_unstable();
+        refresh.sort_unstable();
+        revoked.sort_unstable();
         replay.sort();
         Snapshot {
             clients,

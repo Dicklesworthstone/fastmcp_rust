@@ -417,22 +417,21 @@ fn invalid_creation_selection_is_refused_before_discovery_or_host_work() {
                 1 => ManagedTaskRequest::Cancel(TaskId::parse("task-one").unwrap()),
                 _ => call(),
             };
-            let result = client
-                .start_and_drive_task_with_subscription(
-                    &cx,
-                    &cancellation,
-                    &credential,
-                    driver_metadata(),
-                    request,
-                    if case == 2 { "" } else { "preflight" },
-                    policy(2, 1),
-                    watch_limits(4),
-                    |_| -> std::future::Ready<
-                        Result<ManagedTaskInputAction, ManagedTaskDriverError>,
-                    > { panic!("invalid creation cannot invoke a resolver") },
-                    |_| panic!("invalid creation cannot publish a Task"),
-                )
-                .await;
+            let result = Box::pin(client.start_and_drive_task_with_subscription(
+                &cx,
+                &cancellation,
+                &credential,
+                driver_metadata(),
+                request,
+                if case == 2 { "" } else { "preflight" },
+                policy(2, 1),
+                watch_limits(4),
+                |_| -> std::future::Ready<
+                    Result<ManagedTaskInputAction, ManagedTaskDriverError>,
+                > { panic!("invalid creation cannot invoke a resolver") },
+                |_| panic!("invalid creation cannot publish a Task"),
+            ))
+            .await;
             if case == 2 {
                 assert!(matches!(result, Err(DpopTaskWatchError::InvalidIdPrefix)));
             } else {
@@ -464,7 +463,7 @@ fn a_valid_creation_without_http_eof_remains_provisional_until_cancel_or_idle() 
             .unwrap();
             let mut observed = 0;
             let application = async {
-                let start = client.start_and_drive_task_with_subscription(
+                let start = Box::pin(client.start_and_drive_task_with_subscription(
                     &cx,
                     &cancellation,
                     &credential,
@@ -478,7 +477,7 @@ fn a_valid_creation_without_http_eof_remains_provisional_until_cancel_or_idle() 
                         observed += 1;
                         Ok(())
                     },
-                );
+                ));
                 if idle {
                     asupersync::time::timeout_at(
                         cx.now().saturating_add_nanos(3_000_000_000),

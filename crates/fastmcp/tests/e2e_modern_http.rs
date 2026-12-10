@@ -136,7 +136,7 @@ fn proxy_task_fixture_retention() -> ProxyTaskRetentionPolicy {
     // The owned HTTP fixtures retain Tasks for one minute; echo_server uses
     // ten minutes. This deployment contract leaves both within a one-hour
     // mapping ceiling without trusting peer discovery to choose the bound.
-    ProxyTaskRetentionPolicy::new(Duration::from_secs(10 * 60), Duration::from_secs(60 * 60))
+    ProxyTaskRetentionPolicy::new(Duration::from_mins(10), Duration::from_hours(1))
         .expect("the owned Tasks upstreams have a finite retention contract")
 }
 
@@ -11115,7 +11115,12 @@ fn e2e_public_http_async_mrtr_facade_preserves_all_terminal_envelopes() {
     {
         let requests = requests.lock().expect("request audit is not poisoned");
         assert_eq!(requests.len(), 6, "each operation sends one initial request and retry");
-        for (pair, verb) in requests.chunks_exact(2).zip(PublicHttpAsyncMrtrVerb::ALL) {
+        for (pair, verb) in requests
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(PublicHttpAsyncMrtrVerb::ALL)
+        {
             assert_eq!(pair[0].method, verb.method());
             assert_eq!(pair[1].method, verb.method());
             assert!(pair[0].id.is_some());
@@ -43433,14 +43438,17 @@ mod live_websocket_bind {
         }
     }
 
-    async fn websocket_client_bounded<F: std::future::Future>(
-        cx: &Cx,
-        operation: &str,
+    fn websocket_client_bounded<'a, F: std::future::Future + 'a>(
+        cx: &'a Cx,
+        operation: &'a str,
         future: F,
-    ) -> F::Output {
-        asupersync::time::timeout(cx.now(), HTTP_OPERATION_BOUND, future)
-            .await
-            .unwrap_or_else(|_| panic!("{operation} stays within its caller-owned deadline"))
+    ) -> impl std::future::Future<Output = F::Output> + 'a {
+        let future = Box::pin(future);
+        async move {
+            asupersync::time::timeout(cx.now(), HTTP_OPERATION_BOUND, future)
+                .await
+                .unwrap_or_else(|_| panic!("{operation} stays within its caller-owned deadline"))
+        }
     }
 
     fn websocket_test_runtime() -> asupersync::runtime::Runtime {

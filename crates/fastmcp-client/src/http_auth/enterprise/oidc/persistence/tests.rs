@@ -624,33 +624,35 @@ fn oidc_protected_code_ready_uncertain_claim_returns_no_redemption_authority() {
 /// Uses the existing fixture's admitted OIDC configuration, then prepares new
 /// random challenges through the public protected flow. The returned fixture
 /// keeps its restore authority alive independently of the credential provider.
-pub(in crate::http_auth::enterprise) async fn browser_grant_for_exchange(
-    cx: &Cx,
+pub(in crate::http_auth::enterprise) fn browser_grant_for_exchange<'a>(
+    cx: &'a Cx,
     profile: crate::http_auth::enterprise::policy::EnterpriseProfile,
     policy: crate::http_auth::enterprise::response::EnterpriseResponsePolicy,
-    snapshot: &EnterpriseIdentitySnapshotKey,
-) -> (CredentialStoreFixture, OidcCodeGrant, String) {
-    let local = super::super::tests::grant_for_exchange(profile, policy, 0x22);
-    let configuration = local.configuration.clone();
-    drop(local);
-    let fixture = CredentialStoreFixture::new(cx).await;
-    let store = OidcPendingFlowStore::new(
-        configuration, snapshot.clone(), fixture.store(), browser_configuration(),
-    ).unwrap();
-    let pending = store.prepare(
-        cx, now(), Duration::from_secs(300), SESSION, Time::MAX,
-    ).await.unwrap();
-    let browser = SigningBrowser::default();
-    let pending = pending.launch(cx, &browser, now(), Time::MAX).await.unwrap();
-    let url = browser.authorization_url();
-    let nonce = url.split_once('?').unwrap().1.split('&')
-        .find_map(|field| field.strip_prefix("nonce=")).unwrap().to_owned();
-    let reply = callback(&pending, "code=one-time%2Bcode%3Dvalue");
-    let grant = code(pending.admit_callback(
-        cx, &reply, SESSION, now(), Time::MAX,
-    ).await.unwrap());
-    assert!(grant.browser_launch_receipt_digest().is_some());
-    assert!(grant.authorization_callback_receipt_digest().is_some());
-    assert!(grant.persistent_revision().is_some());
-    (fixture, grant, nonce)
+    snapshot: &'a EnterpriseIdentitySnapshotKey,
+) -> std::pin::Pin<Box<dyn Future<Output = (CredentialStoreFixture, OidcCodeGrant, String)> + 'a>> {
+    Box::pin(async move {
+        let local = super::super::tests::grant_for_exchange(profile, policy, 0x22);
+        let configuration = local.configuration.clone();
+        drop(local);
+        let fixture = CredentialStoreFixture::new(cx).await;
+        let store = OidcPendingFlowStore::new(
+            configuration, snapshot.clone(), fixture.store(), browser_configuration(),
+        ).unwrap();
+        let pending = store.prepare(
+            cx, now(), Duration::from_secs(300), SESSION, Time::MAX,
+        ).await.unwrap();
+        let browser = SigningBrowser::default();
+        let pending = pending.launch(cx, &browser, now(), Time::MAX).await.unwrap();
+        let url = browser.authorization_url();
+        let nonce = url.split_once('?').unwrap().1.split('&')
+            .find_map(|field| field.strip_prefix("nonce=")).unwrap().to_owned();
+        let reply = callback(&pending, "code=one-time%2Bcode%3Dvalue");
+        let grant = code(pending.admit_callback(
+            cx, &reply, SESSION, now(), Time::MAX,
+        ).await.unwrap());
+        assert!(grant.browser_launch_receipt_digest().is_some());
+        assert!(grant.authorization_callback_receipt_digest().is_some());
+        assert!(grant.persistent_revision().is_some());
+        (fixture, grant, nonce)
+    })
 }

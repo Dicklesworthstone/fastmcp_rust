@@ -99,20 +99,20 @@ async fn callback(authorization: CanonicalHttpUrl, issuer: String) -> Result<(),
     Ok(())
 }
 
-async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output) {
-    let mut left = std::pin::pin!(left);
-    let mut right = std::pin::pin!(right);
+fn pair<L: Future, R: Future>(left: L, right: R) -> impl Future<Output = (L::Output, R::Output)> {
+    let mut left = Box::pin(left);
+    let mut right = Box::pin(right);
     let (mut first, mut second) = (None, None);
-    poll_fn(|task| {
-        if first.is_none() {
-            if let Poll::Ready(value) = left.as_mut().poll(task) {
-                first = Some(value);
-            }
+    poll_fn(move |task| {
+        if first.is_none()
+            && let Poll::Ready(value) = left.as_mut().poll(task)
+        {
+            first = Some(value);
         }
-        if second.is_none() {
-            if let Poll::Ready(value) = right.as_mut().poll(task) {
-                second = Some(value);
-            }
+        if second.is_none()
+            && let Poll::Ready(value) = right.as_mut().poll(task)
+        {
+            second = Some(value);
         }
         if first.is_some() && second.is_some() {
             Poll::Ready((first.take().unwrap(), second.take().unwrap()))
@@ -120,7 +120,6 @@ async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output)
             Poll::Pending
         }
     })
-    .await
 }
 
 struct Peer {

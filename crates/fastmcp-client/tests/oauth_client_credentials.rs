@@ -196,21 +196,21 @@ fn isolated(name: &str, case: Case) {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
-async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output) {
+fn pair<L: Future, R: Future>(left: L, right: R) -> impl Future<Output = (L::Output, R::Output)> {
     let mut left = Box::pin(left);
     let mut right = Box::pin(right);
     let mut one = None;
     let mut two = None;
-    poll_fn(|task| {
-        if one.is_none() {
-            if let Poll::Ready(value) = left.as_mut().poll(task) {
-                one = Some(value);
-            }
+    poll_fn(move |task| {
+        if one.is_none()
+            && let Poll::Ready(value) = left.as_mut().poll(task)
+        {
+            one = Some(value);
         }
-        if two.is_none() {
-            if let Poll::Ready(value) = right.as_mut().poll(task) {
-                two = Some(value);
-            }
+        if two.is_none()
+            && let Poll::Ready(value) = right.as_mut().poll(task)
+        {
+            two = Some(value);
         }
         if one.is_some() && two.is_some() {
             Poll::Ready((one.take().unwrap(), two.take().unwrap()))
@@ -218,7 +218,6 @@ async fn pair<L: Future, R: Future>(left: L, right: R) -> (L::Output, R::Output)
             Poll::Pending
         }
     })
-    .await
 }
 fn url(text: &str) -> CanonicalHttpUrl {
     CanonicalHttpUrl::parse(text).unwrap()
@@ -1788,12 +1787,23 @@ fn run_machine_catalog_binding(case: MachineCatalogBindingCase) {
                                 Ok(Control::Continue)
                             }).await;
                         if matches!(case, MachineCatalogBindingCase::ExpireWatch) {
-                            assert!(matches!(result,
-                                Err(WatchError::Catalog(ClientCredentialsCatalogError::Core(
-                                    ClientCredentialsCoreError::Authentication(Error::Expired
-                                        | Error::Discovery(OAuthDiscoveryError::TimedOut)))))
-                                | Err(WatchError::Subscription(ClientCredentialsCoreSubscriptionError::Authentication(
-                                    Error::Expired | Error::Discovery(OAuthDiscoveryError::TimedOut))))));
+                            assert!(matches!(
+                                result,
+                                Err(
+                                    WatchError::Catalog(ClientCredentialsCatalogError::Core(
+                                        ClientCredentialsCoreError::Authentication(
+                                            Error::Expired
+                                                | Error::Discovery(OAuthDiscoveryError::TimedOut)
+                                        )
+                                    ))
+                                    | WatchError::Subscription(
+                                        ClientCredentialsCoreSubscriptionError::Authentication(
+                                            Error::Expired
+                                                | Error::Discovery(OAuthDiscoveryError::TimedOut)
+                                        )
+                                    )
+                                )
+                            ));
                         } else {
                             assert_eq!(result.unwrap(), Outcome::StoppedByHost);
                         }

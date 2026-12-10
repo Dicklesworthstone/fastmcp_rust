@@ -1719,14 +1719,16 @@ fn task_driver_recovery_backoff_preserves_cancellation_drop_and_deadline() {
             true
         }
 
-        async fn read(
+        fn read(
             &mut self,
             _: &Cx,
             _: &McpRequestCancellation,
             _: FinalTaskId,
-        ) -> McpResult<FinalTask> {
+        ) -> impl Future<Output = McpResult<FinalTask>> {
             self.0.set(self.0.get() + 1);
-            Err(McpError::internal_error("scripted transient read failure"))
+            std::future::ready(Err(McpError::internal_error(
+                "scripted transient read failure",
+            )))
         }
 
         fn input_context(&self) -> McpResult<(crate::ReverseRequestHandlers, Value)> {
@@ -1818,14 +1820,14 @@ fn cancelling_during_task_recovery_backoff_stops_before_another_read() {
     impl TaskWaitTransport for Disconnected<'_> {
         type Error = McpError;
 
-        async fn read_task(
+        fn read_task(
             &mut self,
             _: &Cx,
             _: &McpRequestCancellation,
             _: FinalTaskId,
-        ) -> McpResult<FinalTask> {
+        ) -> impl Future<Output = McpResult<FinalTask>> {
             self.0.set(self.0.get() + 1);
-            Err(McpError::internal_error("scripted read failed"))
+            std::future::ready(Err(McpError::internal_error("scripted read failed")))
         }
     }
 

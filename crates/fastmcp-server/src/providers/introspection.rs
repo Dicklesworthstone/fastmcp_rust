@@ -1359,7 +1359,7 @@ mod tests {
         for body in [
             br#"{"active":true,"active":false}"#.to_vec(),
             br#"{"active":false,"extension":{"duplicate":1,"duplicate":2}}"#.to_vec(),
-            br#"[]"#.to_vec(),
+            b"[]".to_vec(),
             vec![b' '; MAX_INTROSPECTION_RESPONSE_BYTES + 1],
         ] {
             let mut altered = good.clone();

@@ -405,7 +405,7 @@ mod tests {
         assert!(prompt.arguments[0].required); // text
         assert!(!prompt.arguments[1].required); // max_length
         assert!(!prompt.arguments[2].required); // style
-        assert!(prompt.tags.contains(&"summarize".to_string()));
+        assert!(prompt.tags.iter().any(|tag| tag == "summarize"));
     }
 
     #[test]
@@ -430,8 +430,8 @@ mod tests {
         let prompt = sql_prompt();
         assert_eq!(prompt.name, "sql_query");
         assert_eq!(prompt.arguments.len(), 3);
-        assert!(prompt.tags.contains(&"sql".to_string()));
-        assert!(prompt.tags.contains(&"database".to_string()));
+        assert!(prompt.tags.iter().any(|tag| tag == "sql"));
+        assert!(prompt.tags.iter().any(|tag| tag == "database"));
     }
 
     #[test]

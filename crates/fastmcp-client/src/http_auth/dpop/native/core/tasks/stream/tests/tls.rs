@@ -381,7 +381,9 @@ async fn exercise(kind: usize, case: Case) {
     match case {
         Case::Json | Case::Sse => assert_result(kind, outcome.unwrap()),
         case => {
-            let error = outcome.expect_err("planted failure must not publish a result");
+            let error = outcome
+                .err()
+                .expect("planted failure must not publish a result");
             assert!(!format!("{error:?} {error}").contains("canary"));
             assert!(
                 matches!(

@@ -1205,10 +1205,13 @@ mod bearer_tests {
     use std::path::PathBuf;
 
     fn token_file(contents: &[u8]) -> PathBuf {
+        use std::fmt::Write as _;
         use std::io::Write as _;
         let identifier = fastmcp_core::draw_security_identifier().unwrap();
-        let suffix = identifier.as_bytes().iter()
-            .map(|byte| format!("{byte:02x}")).collect::<String>();
+        let mut suffix = String::with_capacity(identifier.as_bytes().len() * 2);
+        for byte in identifier.as_bytes() {
+            let _ = write!(suffix, "{byte:02x}");
+        }
         let path = std::env::temp_dir().join(format!("fastmcp-wss-bearer-{suffix}"));
         let mut file = std::fs::OpenOptions::new()
             .write(true).create_new(true).open(&path).unwrap();

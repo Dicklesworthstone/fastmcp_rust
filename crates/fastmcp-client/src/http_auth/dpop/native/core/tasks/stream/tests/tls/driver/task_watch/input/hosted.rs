@@ -933,9 +933,12 @@ fn both_original_task_policy_and_request_host_deadlines_survive_task_creation() 
                     },
                     |_| true,
                 );
-                asupersync::time::timeout_at(started.saturating_add_nanos(4_000_000_000), drive)
-                    .await
-                    .expect("resetting the three-second lifetime after creation must not pass")
+                Box::pin(asupersync::time::timeout_at(
+                    started.saturating_add_nanos(4_000_000_000),
+                    drive,
+                ))
+                .await
+                .expect("resetting the three-second lifetime after creation must not pass")
             };
             let server = async {
                 peer.hosted_reply("deadline-host", 0, &challenge(), true)
