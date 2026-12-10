@@ -1146,21 +1146,33 @@ impl Implementation {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ImplementationWire {
-    name: String,
-    version: String,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    website_url: Option<AbsoluteUri>,
-    #[serde(default)]
-    icons: Vec<RawIcon>,
-    #[serde(flatten, default)]
-    additional: BTreeMap<String, Value>,
+fn take_required_field<T, E>(
+    object: &mut serde_json::Map<String, Value>,
+    field: &'static str,
+) -> Result<T, E>
+where
+    T: serde::de::DeserializeOwned,
+    E: serde::de::Error,
+{
+    let value = object
+        .remove(field)
+        .ok_or_else(|| E::missing_field(field))?;
+    serde_json::from_value(value).map_err(E::custom)
+}
+
+fn take_optional_field<T, E>(
+    object: &mut serde_json::Map<String, Value>,
+    field: &'static str,
+) -> Result<Option<T>, E>
+where
+    T: serde::de::DeserializeOwned,
+    E: serde::de::Error,
+{
+    object
+        .remove(field)
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(E::custom)
 }
 
 impl<'de> Deserialize<'de> for Implementation {
@@ -1171,15 +1183,19 @@ impl<'de> Deserialize<'de> for Implementation {
         let value = Value::deserialize(deserializer)?;
         reject_explicit_null_fields(&value, &["title", "description", "websiteUrl", "icons"])
             .map_err(serde::de::Error::custom)?;
-        let wire: ImplementationWire =
-            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        let mut implementation =
-            Self::try_new(wire.name, wire.version).map_err(serde::de::Error::custom)?;
-        implementation.title = wire.title;
-        implementation.description = wire.description;
-        implementation.website_url = wire.website_url;
-        implementation.icons = wire.icons;
-        implementation.additional = wire.additional;
+        let Value::Object(mut object) = value else {
+            return Err(serde::de::Error::custom(
+                "implementation must be an object",
+            ));
+        };
+        let name: String = take_required_field(&mut object, "name")?;
+        let version: String = take_required_field(&mut object, "version")?;
+        let mut implementation = Self::try_new(name, version).map_err(serde::de::Error::custom)?;
+        implementation.title = take_optional_field(&mut object, "title")?;
+        implementation.description = take_optional_field(&mut object, "description")?;
+        implementation.website_url = take_optional_field(&mut object, "websiteUrl")?;
+        implementation.icons = take_optional_field(&mut object, "icons")?.unwrap_or_default();
+        implementation.additional = object.into_iter().collect();
         Ok(implementation)
     }
 }
@@ -1669,20 +1685,6 @@ impl RawIcon {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawIconWire {
-    src: RawIconSourceUri,
-    #[serde(default)]
-    mime_type: Option<String>,
-    #[serde(default)]
-    sizes: Option<Vec<String>>,
-    #[serde(default)]
-    theme: Option<IconTheme>,
-    #[serde(flatten, default)]
-    additional: BTreeMap<String, Value>,
-}
-
 impl<'de> Deserialize<'de> for RawIcon {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -1691,11 +1693,16 @@ impl<'de> Deserialize<'de> for RawIcon {
         let value = Value::deserialize(deserializer)?;
         reject_explicit_null_fields(&value, &["mimeType", "sizes", "theme"])
             .map_err(serde::de::Error::custom)?;
-        let wire: RawIconWire = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        let mut icon =
-            Self::try_with_details(wire.src.as_str(), wire.mime_type, wire.sizes, wire.theme)
-                .map_err(serde::de::Error::custom)?;
-        icon.additional = wire.additional;
+        let Value::Object(mut object) = value else {
+            return Err(serde::de::Error::custom("icon must be an object"));
+        };
+        let src: RawIconSourceUri = take_required_field(&mut object, "src")?;
+        let mime_type: Option<String> = take_optional_field(&mut object, "mimeType")?;
+        let sizes: Option<Vec<String>> = take_optional_field(&mut object, "sizes")?;
+        let theme: Option<IconTheme> = take_optional_field(&mut object, "theme")?;
+        let mut icon = Self::try_with_details(src.as_str(), mime_type, sizes, theme)
+            .map_err(serde::de::Error::custom)?;
+        icon.additional = object.into_iter().collect();
         Ok(icon)
     }
 }
@@ -1741,19 +1748,6 @@ impl Annotations {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AnnotationsWire {
-    #[serde(default)]
-    audience: Option<Vec<AnnotationAudience>>,
-    #[serde(default)]
-    priority: Option<f64>,
-    #[serde(default)]
-    last_modified: Option<String>,
-    #[serde(flatten, default)]
-    additional: BTreeMap<String, Value>,
-}
-
 impl<'de> Deserialize<'de> for Annotations {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -1762,16 +1756,44 @@ impl<'de> Deserialize<'de> for Annotations {
         let value = Value::deserialize(deserializer)?;
         reject_explicit_null_fields(&value, &["audience", "priority", "lastModified"])
             .map_err(serde::de::Error::custom)?;
-        let wire: AnnotationsWire =
-            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        if let Some(priority) = wire.priority {
-            Self::try_with_priority(priority).map_err(serde::de::Error::custom)?;
-        }
+        let Value::Object(mut object) = value else {
+            return Err(serde::de::Error::custom("annotations must be an object"));
+        };
+        let audience = object
+            .remove("audience")
+            .map(serde_json::from_value::<Vec<AnnotationAudience>>)
+            .transpose()
+            .map_err(serde::de::Error::custom)?;
+        let priority = match object.remove("priority") {
+            Some(Value::Number(number)) => {
+                let priority = number
+                    .as_f64()
+                    .ok_or_else(|| serde::de::Error::custom("annotation priority must be finite"))?;
+                Self::try_with_priority(priority).map_err(serde::de::Error::custom)?;
+                Some(priority)
+            }
+            Some(_) => {
+                return Err(serde::de::Error::custom(
+                    "annotation priority must be a number",
+                ));
+            }
+            None => None,
+        };
+        let last_modified = match object.remove("lastModified") {
+            Some(Value::String(value)) => Some(value),
+            Some(_) => {
+                return Err(serde::de::Error::custom(
+                    "annotation lastModified must be a string",
+                ));
+            }
+            None => None,
+        };
+        let additional = object.into_iter().collect();
         Ok(Self {
-            audience: wire.audience,
-            priority: wire.priority,
-            last_modified: wire.last_modified,
-            additional: wire.additional,
+            audience,
+            priority,
+            last_modified,
+            additional,
         })
     }
 }
@@ -1847,37 +1869,6 @@ impl Serialize for ResourceLink {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ResourceLinkWire {
-    #[serde(rename = "type")]
-    kind: ResourceLinkKind,
-    #[serde(default)]
-    icons: Option<Vec<RawIcon>>,
-    name: String,
-    #[serde(default)]
-    title: Option<String>,
-    uri: AbsoluteUri,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(rename = "mimeType", default)]
-    mime_type: Option<String>,
-    #[serde(default)]
-    annotations: Option<Annotations>,
-    #[serde(default)]
-    size: Option<JsonInteger>,
-    #[serde(rename = "_meta", default)]
-    meta: Option<OpenMetadata>,
-    #[serde(flatten, default)]
-    additional: BTreeMap<String, Value>,
-}
-
-#[derive(Deserialize)]
-enum ResourceLinkKind {
-    #[serde(rename = "resource_link")]
-    ResourceLink,
-}
-
 impl<'de> Deserialize<'de> for ResourceLink {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -1897,20 +1888,34 @@ impl<'de> Deserialize<'de> for ResourceLink {
             ],
         )
         .map_err(serde::de::Error::custom)?;
-        let wire: ResourceLinkWire =
-            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        let ResourceLinkKind::ResourceLink = wire.kind;
+        let Value::Object(mut object) = value else {
+            return Err(serde::de::Error::custom("resource link must be an object"));
+        };
+        let kind: String = take_required_field(&mut object, "type")?;
+        if kind != "resource_link" {
+            return Err(serde::de::Error::custom("expected resource_link type"));
+        }
+        let icons = take_optional_field(&mut object, "icons")?;
+        let name = take_required_field(&mut object, "name")?;
+        let title = take_optional_field(&mut object, "title")?;
+        let uri = take_required_field(&mut object, "uri")?;
+        let description = take_optional_field(&mut object, "description")?;
+        let mime_type = take_optional_field(&mut object, "mimeType")?;
+        let annotations = take_optional_field(&mut object, "annotations")?;
+        let size = take_optional_field(&mut object, "size")?;
+        let meta = take_optional_field(&mut object, "_meta")?;
+        let additional = object.into_iter().collect();
         Ok(Self {
-            icons: wire.icons,
-            name: wire.name,
-            title: wire.title,
-            uri: wire.uri,
-            description: wire.description,
-            mime_type: wire.mime_type,
-            annotations: wire.annotations,
-            size: wire.size,
-            meta: wire.meta,
-            additional: wire.additional,
+            icons,
+            name,
+            title,
+            uri,
+            description,
+            mime_type,
+            annotations,
+            size,
+            meta,
+            additional,
         })
     }
 }
@@ -1944,32 +1949,6 @@ pub enum EmbeddedResourceContents {
     },
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[serde(untagged)]
-enum EmbeddedResourceContentsWire {
-    Text {
-        uri: AbsoluteUri,
-        text: String,
-        #[serde(rename = "mimeType", default)]
-        mime_type: Option<String>,
-        #[serde(rename = "_meta", default)]
-        meta: Option<OpenMetadata>,
-        #[serde(flatten, default)]
-        additional: BTreeMap<String, Value>,
-    },
-    Blob {
-        uri: AbsoluteUri,
-        blob: String,
-        #[serde(rename = "mimeType", default)]
-        mime_type: Option<String>,
-        #[serde(rename = "_meta", default)]
-        meta: Option<OpenMetadata>,
-        #[serde(flatten, default)]
-        additional: BTreeMap<String, Value>,
-    },
-}
-
 impl<'de> Deserialize<'de> for EmbeddedResourceContents {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -1993,35 +1972,34 @@ impl<'de> Deserialize<'de> for EmbeddedResourceContents {
             .map_err(serde::de::Error::custom)?;
         reject_explicit_null_fields(&value, &["mimeType", "_meta"])
             .map_err(serde::de::Error::custom)?;
-        let wire: EmbeddedResourceContentsWire =
-            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        let resource = match wire {
-            EmbeddedResourceContentsWire::Text {
+        let Value::Object(mut object) = value else {
+            return Err(serde::de::Error::custom(
+                "embedded resource must be an object",
+            ));
+        };
+        let uri = take_required_field(&mut object, "uri")?;
+        let mime_type = take_optional_field(&mut object, "mimeType")?;
+        let meta = take_optional_field(&mut object, "_meta")?;
+        let resource = if has_text {
+            let text = take_required_field(&mut object, "text")?;
+            let additional = object.into_iter().collect();
+            Self::Text {
                 uri,
                 text,
                 mime_type,
                 meta,
                 additional,
-            } => Self::Text {
-                uri,
-                text,
-                mime_type,
-                meta,
-                additional,
-            },
-            EmbeddedResourceContentsWire::Blob {
+            }
+        } else {
+            let blob = take_required_field(&mut object, "blob")?;
+            let additional = object.into_iter().collect();
+            Self::Blob {
                 uri,
                 blob,
                 mime_type,
                 meta,
                 additional,
-            } => Self::Blob {
-                uri,
-                blob,
-                mime_type,
-                meta,
-                additional,
-            },
+            }
         };
         validate_embedded_resource(&resource).map_err(serde::de::Error::custom)?;
         Ok(resource)
@@ -2099,71 +2077,6 @@ pub enum ContentBlock {
     },
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ContentBlockWire {
-    Text {
-        text: String,
-        #[serde(default)]
-        annotations: Option<Annotations>,
-        #[serde(rename = "_meta", default)]
-        meta: Option<OpenMetadata>,
-        #[serde(flatten, default)]
-        additional: BTreeMap<String, Value>,
-    },
-    Image {
-        data: String,
-        #[serde(rename = "mimeType")]
-        mime_type: String,
-        #[serde(default)]
-        annotations: Option<Annotations>,
-        #[serde(rename = "_meta", default)]
-        meta: Option<OpenMetadata>,
-        #[serde(flatten, default)]
-        additional: BTreeMap<String, Value>,
-    },
-    Audio {
-        data: String,
-        #[serde(rename = "mimeType")]
-        mime_type: String,
-        #[serde(default)]
-        annotations: Option<Annotations>,
-        #[serde(rename = "_meta", default)]
-        meta: Option<OpenMetadata>,
-        #[serde(flatten, default)]
-        additional: BTreeMap<String, Value>,
-    },
-    ResourceLink {
-        #[serde(default)]
-        icons: Option<Vec<RawIcon>>,
-        name: String,
-        #[serde(default)]
-        title: Option<String>,
-        uri: AbsoluteUri,
-        #[serde(default)]
-        description: Option<String>,
-        #[serde(rename = "mimeType", default)]
-        mime_type: Option<String>,
-        #[serde(default)]
-        annotations: Option<Annotations>,
-        #[serde(default)]
-        size: Option<JsonInteger>,
-        #[serde(rename = "_meta", default)]
-        meta: Option<OpenMetadata>,
-        #[serde(flatten, default)]
-        additional: BTreeMap<String, Value>,
-    },
-    Resource {
-        resource: EmbeddedResourceContents,
-        #[serde(default)]
-        annotations: Option<Annotations>,
-        #[serde(rename = "_meta", default)]
-        meta: Option<OpenMetadata>,
-        #[serde(flatten, default)]
-        additional: BTreeMap<String, Value>,
-    },
-}
-
 impl<'de> Deserialize<'de> for ContentBlock {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -2173,9 +2086,10 @@ impl<'de> Deserialize<'de> for ContentBlock {
         let kind = value
             .get("type")
             .and_then(Value::as_str)
-            .ok_or_else(|| serde::de::Error::custom("missing content discriminator"))?;
+            .ok_or_else(|| serde::de::Error::custom("missing content discriminator"))?
+            .to_owned();
         if !matches!(
-            kind,
+            kind.as_str(),
             "text" | "image" | "audio" | "resource_link" | "resource"
         ) {
             return Err(serde::de::Error::custom("content discriminator"));
@@ -2183,7 +2097,7 @@ impl<'de> Deserialize<'de> for ContentBlock {
         // Schema-allowed additional properties are namespaced extension
         // members; a bare unknown member is a shadow/squatting risk and must
         // reject without consuming the block.
-        let known_members: &[&str] = match kind {
+        let known_members: &[&str] = match kind.as_str() {
             "text" => &["type", "text", "annotations", "_meta"],
             "image" | "audio" => &["type", "data", "mimeType", "annotations", "_meta"],
             "resource_link" => &[
@@ -2201,7 +2115,7 @@ impl<'de> Deserialize<'de> for ContentBlock {
             _ => &["type", "resource", "annotations", "_meta"],
         };
         reject_bare_unknown_members(&value, known_members).map_err(serde::de::Error::custom)?;
-        let optional_non_null_fields = match kind {
+        let optional_non_null_fields = match kind.as_str() {
             "resource_link" => &[
                 "icons",
                 "title",
@@ -2215,36 +2129,29 @@ impl<'de> Deserialize<'de> for ContentBlock {
         };
         reject_explicit_null_fields(&value, optional_non_null_fields)
             .map_err(serde::de::Error::custom)?;
-        if kind == "resource" {
-            let resource = value
-                .get("resource")
-                .ok_or_else(|| serde::de::Error::custom("missing embedded resource"))?;
-            let _ = serde_json::from_value::<EmbeddedResourceContents>(resource.clone())
-                .map_err(serde::de::Error::custom)?;
-        }
-        let wire: ContentBlockWire =
-            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        let content = match wire {
-            ContentBlockWire::Text {
-                text,
-                annotations,
-                meta,
-                additional,
-            } => Self::Text {
-                text,
-                annotations,
-                meta,
-                additional,
-            },
-            ContentBlockWire::Image {
-                data,
-                mime_type,
-                annotations,
-                meta,
-                additional,
-            } => {
+        let Value::Object(mut object) = value else {
+            return Err(serde::de::Error::custom("content block must be an object"));
+        };
+        let _ = object.remove("type");
+        let annotations = take_optional_field(&mut object, "annotations")?;
+        let meta = take_optional_field(&mut object, "_meta")?;
+        let content = match kind.as_str() {
+            "text" => {
+                let text = take_required_field(&mut object, "text")?;
+                let additional = object.into_iter().collect();
+                Self::Text {
+                    text,
+                    annotations,
+                    meta,
+                    additional,
+                }
+            }
+            "image" => {
+                let data: String = take_required_field(&mut object, "data")?;
+                let mime_type: String = take_required_field(&mut object, "mimeType")?;
                 valid_binary_content(&data, &mime_type, "image/")
                     .map_err(serde::de::Error::custom)?;
+                let additional = object.into_iter().collect();
                 Self::Image {
                     data,
                     mime_type,
@@ -2253,15 +2160,12 @@ impl<'de> Deserialize<'de> for ContentBlock {
                     additional,
                 }
             }
-            ContentBlockWire::Audio {
-                data,
-                mime_type,
-                annotations,
-                meta,
-                additional,
-            } => {
+            "audio" => {
+                let data: String = take_required_field(&mut object, "data")?;
+                let mime_type: String = take_required_field(&mut object, "mimeType")?;
                 valid_binary_content(&data, &mime_type, "audio/")
                     .map_err(serde::de::Error::custom)?;
+                let additional = object.into_iter().collect();
                 Self::Audio {
                     data,
                     mime_type,
@@ -2270,36 +2174,32 @@ impl<'de> Deserialize<'de> for ContentBlock {
                     additional,
                 }
             }
-            ContentBlockWire::ResourceLink {
-                icons,
-                name,
-                title,
-                uri,
-                description,
-                mime_type,
-                annotations,
-                size,
-                meta,
-                additional,
-            } => Self::ResourceLink {
-                icons,
-                name,
-                title,
-                uri,
-                description,
-                mime_type,
-                annotations,
-                size,
-                meta,
-                additional,
-            },
-            ContentBlockWire::Resource {
-                resource,
-                annotations,
-                meta,
-                additional,
-            } => {
+            "resource_link" => {
+                let icons = take_optional_field(&mut object, "icons")?;
+                let name = take_required_field(&mut object, "name")?;
+                let title = take_optional_field(&mut object, "title")?;
+                let uri = take_required_field(&mut object, "uri")?;
+                let description = take_optional_field(&mut object, "description")?;
+                let mime_type = take_optional_field(&mut object, "mimeType")?;
+                let size = take_optional_field(&mut object, "size")?;
+                let additional = object.into_iter().collect();
+                Self::ResourceLink {
+                    icons,
+                    name,
+                    title,
+                    uri,
+                    description,
+                    mime_type,
+                    annotations,
+                    size,
+                    meta,
+                    additional,
+                }
+            }
+            _ => {
+                let resource = take_required_field(&mut object, "resource")?;
                 validate_embedded_resource(&resource).map_err(serde::de::Error::custom)?;
+                let additional = object.into_iter().collect();
                 Self::Resource {
                     resource,
                     annotations,
@@ -4248,5 +4148,73 @@ mod tests {
             serde_json::to_value(explicit_null).expect("explicit null re-encodes"),
             null_wire
         );
+    }
+
+    #[test]
+    fn multimodal_content_blocks_preserve_annotations_and_arbitrary_precision_extras() {
+        let blocks_json = r#"[
+            {
+                "type": "image", "data": "aGk=", "mimeType": "image/png",
+                "annotations": {
+                    "audience": ["assistant"], "priority": 0.75,
+                    "lastModified": "2026-11-24T00:00:00Z",
+                    "com.example/annotation": {"preserved": true}
+                },
+                "_meta": {"com.example/image": {"width": 2}},
+                "com.example/sequence": 9007199254740993123456789
+            },
+            {
+                "type": "text", "text": "modern nested text",
+                "annotations": {"audience": ["user"], "priority": 0.25},
+                "_meta": {"com.example/text": null},
+                "com.example/exponent": 1.234567890123456789e+100
+            },
+            {
+                "type": "audio", "data": "aGk=", "mimeType": "audio/wav",
+                "annotations": {"priority": 0.5},
+                "_meta": {"com.example/audio": {"transcript": "hi"}},
+                "com.example/audio-field": [false, null]
+            },
+            {
+                "type": "resource_link",
+                "uri": "https://example.test/linked-report", "name": "report",
+                "title": "Linked report", "description": "Open the complete report",
+                "mimeType": "text/plain", "size": 17,
+                "icons": [{
+                    "src": "https://example.test/report.png",
+                    "mimeType": "image/png", "sizes": ["48x48"], "theme": "light"
+                }],
+                "annotations": {"audience": ["assistant"], "priority": 1.0},
+                "_meta": {"com.example/link": "retained"},
+                "com.example/link-field": {"opaque": true}
+            },
+            {
+                "type": "resource",
+                "resource": {
+                    "uri": "https://example.test/embedded-text",
+                    "mimeType": "text/plain", "text": "embedded text",
+                    "_meta": {"com.example/inner": "text metadata"},
+                    "com.example/inner-sequence": 9007199254740993123456789
+                },
+                "annotations": {"priority": 0.0},
+                "_meta": {"com.example/outer": "text resource metadata"},
+                "com.example/resource-field": {"keep": true}
+            },
+            {
+                "type": "resource",
+                "resource": {
+                    "uri": "https://example.test/embedded-blob",
+                    "mimeType": "application/octet-stream", "blob": "aGk=",
+                    "_meta": {"com.example/inner": "blob metadata"},
+                    "com.example/inner-exponent": 1.234567890123456789e+100
+                },
+                "annotations": {"audience": ["user"], "priority": 0.5},
+                "_meta": {"com.example/outer": "blob resource metadata"},
+                "com.example/blob-field": [1, "two"]
+            }
+        ]"#;
+        let blocks: Vec<ContentBlock> =
+            serde_json::from_str(blocks_json).expect("all multimodal content blocks decode");
+        assert_eq!(blocks.len(), 6);
     }
 }

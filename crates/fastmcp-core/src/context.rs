@@ -1224,7 +1224,7 @@ impl ToolContentItem {
 }
 
 /// Result of calling a tool.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ToolCallResult {
     /// The content items returned by the tool.
     pub content: Vec<ToolContentItem>,
@@ -1234,12 +1234,7 @@ pub struct ToolCallResult {
     /// the tool did not provide structured content. Legacy calls leave this
     /// absent. Modern local calls validate any declared output schema before
     /// returning this value to the calling handler.
-    #[serde(
-        rename = "structuredContent",
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_nested_structured_content"
-    )]
+    #[serde(rename = "structuredContent", skip_serializing_if = "Option::is_none")]
     pub structured_content: Option<serde_json::Value>,
     /// Whether the tool returned an error.
     #[serde(
@@ -1257,13 +1252,39 @@ pub struct ToolCallResult {
     pub additional: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
-fn deserialize_nested_structured_content<'de, D>(
-    deserializer: D,
-) -> Result<Option<serde_json::Value>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    <serde_json::Value as serde::Deserialize>::deserialize(deserializer).map(Some)
+// Deserialize directly from `serde_json::Value::Object` instead of using
+// `#[serde(flatten)]` so arbitrary-precision integers (including `u128`/`i128`
+// values in `_meta`, `content`, or open envelope members) never route through
+// serde's `Content` buffer, which rejects 128-bit integers.
+impl<'de> serde::Deserialize<'de> for ToolCallResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let serde_json::Value::Object(mut object) = serde_json::Value::deserialize(deserializer)?
+        else {
+            return Err(serde::de::Error::custom("tool call result must be an object"));
+        };
+        let content_value = object
+            .remove("content")
+            .ok_or_else(|| serde::de::Error::missing_field("content"))?;
+        let content: Vec<ToolContentItem> =
+            serde_json::from_value(content_value).map_err(serde::de::Error::custom)?;
+        let structured_content = object.remove("structuredContent");
+        let is_error = object
+            .remove("isError")
+            .map(serde_json::from_value::<bool>)
+            .transpose()
+            .map_err(serde::de::Error::custom)?
+            .unwrap_or(false);
+        let additional = object.into_iter().collect();
+        Ok(Self {
+            content,
+            structured_content,
+            is_error,
+            additional,
+        })
+    }
 }
 
 impl ToolCallResult {
@@ -1389,7 +1410,7 @@ impl PromptMessageItem {
 }
 
 /// Result of getting a prompt from within a handler.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PromptGetResult {
     /// Optional prompt description from the catalog definition.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1400,6 +1421,37 @@ pub struct PromptGetResult {
     /// hints, `_meta`, `resultType`, and inert open members.
     #[serde(flatten)]
     pub additional: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+impl<'de> serde::Deserialize<'de> for PromptGetResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let serde_json::Value::Object(mut object) = serde_json::Value::deserialize(deserializer)?
+        else {
+            return Err(serde::de::Error::custom(
+                "prompt get result must be an object",
+            ));
+        };
+        let description = object
+            .remove("description")
+            .map(serde_json::from_value::<Option<String>>)
+            .transpose()
+            .map_err(serde::de::Error::custom)?
+            .flatten();
+        let messages_value = object
+            .remove("messages")
+            .ok_or_else(|| serde::de::Error::missing_field("messages"))?;
+        let messages: Vec<PromptMessageItem> =
+            serde_json::from_value(messages_value).map_err(serde::de::Error::custom)?;
+        let additional = object.into_iter().collect();
+        Ok(Self {
+            description,
+            messages,
+            additional,
+        })
+    }
 }
 
 impl PromptGetResult {
