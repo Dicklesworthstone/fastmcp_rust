@@ -57,6 +57,7 @@ legacy-2024-11-05 = [
     "fastmcp-server?/legacy-2024-11-05",
 ]
 tasks = [
+    "dep:chrono",
     "fastmcp-protocol/tasks",
     "fastmcp-client/tasks",
     "fastmcp-console/tasks",
@@ -132,8 +133,8 @@ clap = { workspace = true }
 # Logging
 log = { workspace = true }
 
-# Time/date handling
-chrono = { workspace = true }
+# Time/date handling (only used by RFC 3339 Task watch/poll timestamp checks)
+chrono = { workspace = true, optional = true }
 
 # File watching (for dev command)
 notify = { workspace = true }

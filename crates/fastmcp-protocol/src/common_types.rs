@@ -453,9 +453,10 @@ impl OpaqueCursor {
 /// A JSON integer retained without an implementation-width bound.
 ///
 /// The final schema uses JSON Schema's `integer` type, which is not limited to
-/// Rust's fixed-width integer types. The workspace enables serde_json's
-/// arbitrary-precision feature, so retaining the original [`serde_json::Number`]
-/// preserves both large positive and negative integer spellings on re-encode.
+/// Rust's fixed-width integer types. Storing the validated token in a
+/// [`serde_json::value::RawValue`] preserves both arbitrary-precision digits
+/// and exact wire spellings (such as `-326e2` and `1e2`) on re-encode without
+/// exponent canonicalization.
 #[derive(Clone, Debug)]
 pub struct JsonInteger(Box<RawValue>);
 
@@ -3311,6 +3312,26 @@ mod tests {
                 Err(CommonTypeError::Invalid("JSON integer")),
                 "the string conversion only admits JSON number grammar"
             );
+        }
+    }
+
+    #[test]
+    fn json_integer_serializes_verbatim_and_to_value_yields_number() {
+        for lexeme in ["-326e2", "1e2", "-2147483648e0", "123456789012345678901234567890"] {
+            let parsed = lexeme.parse::<JsonInteger>().expect("valid JSON integer");
+            assert_eq!(parsed.as_str(), lexeme);
+            assert_eq!(
+                serde_json::to_string(&parsed).expect("verbatim JSON encode"),
+                lexeme
+            );
+            let value = serde_json::to_value(&parsed).expect("to_value produces Number");
+            assert!(
+                value.is_number(),
+                "to_value must produce Value::Number, not a raw-value object: {value:?}"
+            );
+            let round_tripped: JsonInteger =
+                serde_json::from_value(value).expect("from_value round-trips");
+            assert_eq!(round_tripped.as_i32(), parsed.as_i32());
         }
     }
 

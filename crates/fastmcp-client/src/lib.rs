@@ -2086,6 +2086,7 @@ const DIRECT_CHILD_REAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const STDIO_EOF_EXIT_GRACE: Duration = Duration::from_secs(2);
 const PROCESS_CLEANUP_CALLER_DEADLINE_ERROR: &str =
     "Subprocess cleanup exceeded the caller deadline";
+#[cfg(unix)]
 const OWNED_PROCESS_GROUP_QUIESCENCE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
 const OWNED_PROCESS_GROUP_INSPECTION_TIMEOUT: Duration = Duration::from_secs(1);
@@ -2095,6 +2096,7 @@ const LINUX_PROC_MOUNTS_MAX_BYTES: u64 = 256 * 1024;
 const LINUX_PROC_STAT_MAX_BYTES: u64 = 64 * 1024;
 #[cfg(target_os = "linux")]
 const LINUX_PROC_STATUS_MAX_BYTES: u64 = 256 * 1024;
+#[cfg(unix)]
 const PROCESS_GROUP_ANCHOR_READY_TIMEOUT: Duration = Duration::from_secs(2);
 const CLEANUP_UNVERIFIED_DATA_KEY: &str = "fastmcpCleanupUnverified";
 const CLEANUP_DURATION_MS_DATA_KEY: &str = "cleanupDurationMs";
@@ -5088,6 +5090,7 @@ pub(crate) enum AutoStdioFallbackSignal {
     /// (see [`authorizes_auto_legacy_fallback`]).
     CorrelatedDiscoverNonModernError,
     /// The committed first discovery request reached a clean receive deadline.
+    #[cfg(any(unix, test))]
     CleanFirstProbeTimeout { source: RequestTimeoutSource },
 }
 
@@ -22222,6 +22225,7 @@ impl Client {
 
     #[cfg(not(unix))]
     fn stop_owned_child_group(&mut self) -> McpResult<()> {
+        let _ = self.group_anchor.take();
         Err(McpError::internal_error(
             "Owned subprocess groups are unavailable on this platform",
         ))

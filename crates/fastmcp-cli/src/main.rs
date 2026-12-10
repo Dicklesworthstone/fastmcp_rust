@@ -7373,6 +7373,7 @@ impl OperationBudget {
 
 /// Peer errors can reflect arguments, content, or credentials without a
 /// recognizable secret label. Preserve the typed code and cleanup fact only.
+#[cfg(any(unix, feature = "websocket-experimental"))]
 fn operation_failure(
     error: fastmcp_core::McpError,
     message: &'static str,
@@ -22969,7 +22970,7 @@ IFS= read -r end
                 .insert("iconLexeme".to_owned(), lexeme());
             let mut resource: fastmcp_protocol::FinalResource =
                 serde_json::from_value(fixture["resources"][0].clone()).unwrap();
-            resource.size = Some("1.20e+4".parse::<JsonInteger>().unwrap());
+            resource.size = Some("1e2".parse::<JsonInteger>().unwrap());
             resource
                 .annotations
                 .as_mut()
@@ -23011,13 +23012,16 @@ IFS= read -r end
                 "annotationLexeme",
                 "identityLexeme",
                 "capabilityLexeme",
-                "size",
             ] {
                 assert!(
                     output.contains(&format!("\"{key}\": 1.20e+4")),
                     "retained {key} lexeme was reparsed: {output}"
                 );
             }
+            assert!(
+                output.contains("\"size\": 1e2"),
+                "retained JsonInteger size lexeme was canonicalized or reparsed: {output}"
+            );
             let value: Value = serde_json::from_str(&output).unwrap();
             assert_eq!(value["redacted"], false);
             assert_eq!(value["truncated"], false);
