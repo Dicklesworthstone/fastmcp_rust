@@ -1,6 +1,95 @@
 # Dependency Upgrade Log
 
-**Date:** 2026-12-02 | **Project:** fastmcp_rust | **Language:** Rust
+**Date:** 2026-12-09 | **Project:** fastmcp_rust | **Language:** Rust
+
+## 2026-12-09 dependency refresh and `serde_json` 1.0.157 migration
+
+Direct registry pins were audited against crates.io `max_stable_version` on the
+pinned `nightly-2026-12-02` toolchain (`rustc 1.102.0-nightly (852931e6d 2026-12-01)`):
+
+- **`serde = "=1.0.230"`** (replaces yanked `=1.0.229`; clears all 3 yanked
+  warnings across `serde` checksum
+  `8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9`,
+  `serde_core` checksum
+  `10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28`, and
+  `serde_derive` checksum
+  `b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e`).
+- **`serde_json = "=1.0.157"`** (replaces `=1.0.154`; checksum
+  `debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc`). Resolves
+  all three `serde_json` advisories (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`,
+  `RUSTSEC-2026-0659`) and stays inside the existing `dependency.serde_json`
+  FND-01 drift baseline without introducing any new drift entry. Because
+  `serde_json` 1.0.157 moved `Number::from_string_unchecked` out of the public
+  API (`serde_json::number` is crate-private), `JsonInteger` in
+  `crates/fastmcp-protocol/src/common_types.rs` now stores validated
+  `Box<serde_json::value::RawValue>` (matching `ExactNonNegativeJsonNumber`) to
+  preserve exact source lexemes (`-326e2`, `-2147483648e0`) verbatim across
+  `FromStr`, `as_str()`, `Display`, and `Serialize`, while `Value::Number`
+  call sites across `fastmcp-protocol`, `fastmcp-transport`, `fastmcp-client`,
+  `fastmcp-rust`, and `fastmcp-cli` were migrated to public
+  `str::parse::<serde_json::Number>()` (commits `2e73a35d` and `0abfda15`).
+- **`console = "=0.16.8"`** (replaces `=0.16.7`; checksum
+  `dd750a4de70c5061be919fd94fc5a79d6edb134ca5c1b18e0826c8de9e4f72f3`).
+- **`getrandom = "=0.4.3"`** was intentionally **held** (vs `0.4.4`):
+  `ROOT-GETRANDOM` is FND-01 policy-bound (not in `KNOWN_DRIFTS`) with zero
+  advisories, matching the v0.12/v0.13/v0.14 retention precedent.
+- **`asupersync = "=0.7.0"`**, **`url = "=2.5.9"`**, **`notify = "=9.0.0"`**,
+  **`sha2 = "=0.11.3"`**, **`trybuild = "=1.0.126"`**, and all other direct
+  exact pins remain current.
+
+Compatible transitive lockfile updates (`cargo update`):
+
+- Root `Cargo.lock` (22 crates): `android_system_properties` 0.1.7, `anstream`
+  1.0.1, `anstyle` 1.0.15, `anstyle-parse` 1.0.1, `anstyle-query` 1.1.6,
+  `anstyle-wincon` 3.0.12, `bincode-next` 3.2.1, `bincode_derive-next` 3.2.1,
+  `block-buffer` 0.12.2, `cc` 1.13.0, `colorchoice` 1.0.6, `ctutils` 0.4.9,
+  `find-msvc-tools` 0.1.17, `futures-lite` 2.7.0, `hybrid-array` 0.4.16,
+  `memchr` 2.8.4, `os_pipe` 1.2.4, `polling` 3.12.0, `rustls` 0.23.48,
+  `schannel` 0.1.31, `signal-hook-registry` 1.4.9, `unicode-segmentation`
+  1.14.0.
+- `consumer-closure-probe/Cargo.lock` (37 crates): synced with the refreshed
+  workspace pins, `serde 1.0.230`, `serde_json 1.0.157`, `windows-sys 0.101.0`,
+  `windows-link 0.101.0`, and compatible transitives.
+
+Security audit (`cargo audit` against `0abfda15`):
+
+- Vulnerabilities reduced from **4 to 1**: all three `serde_json` advisories
+  (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`) are cleared.
+  The sole remaining vulnerability is upstream `RUSTSEC-2026-0620`
+  (`curve25519-dalek` 4.1.3 via `asupersync =0.7.0` -> `nkeys` ->
+  `ed25519-dalek`; fix `>=5.1.0`), which stays owned by `asupersync`.
+- Yanked warnings reduced from **3 to 0** (`serde`/`serde_core`/`serde_derive`
+  1.0.229 replaced by 1.0.230). Four pre-existing unmaintained warnings remain
+  (`bincode`, `chrono`, `unsafe-libyaml`, `yaml-rust`).
+
+Validation against `0abfda15` on `nightly-2026-12-02` (RCH offloaded except
+std-only fence):
+
+- `banned_dependency_fence`: **8/8 passed** against the refreshed `Cargo.lock`.
+- `cargo check --locked --workspace --all-targets --all-features`: **passed**
+  (0 errors, 0 warnings).
+- `cargo check --locked --workspace --all-targets --no-default-features`:
+  **passed** (0 errors, 0 warnings).
+- `cargo check --locked --manifest-path consumer-closure-probe/Cargo.toml --all-targets`:
+  **passed** (0 errors, 0 warnings).
+- `cargo test --locked -p fastmcp-xtask --tests`: **all passed** (153 unit +
+  `fnd_01_declaration_drift`, `fnd_02_a/b/i`, `optional_dependency_usage` 4/4,
+  `readme_mechanical_claims` 32/32, `rel_071` 2/2,
+  `transfer_excluded_compile_time_reads` 2/2).
+- Crate unit suites (`--locked --lib`): `fastmcp-core` **639/639**,
+  `fastmcp-protocol` **849/849**, `fastmcp-console` **357/357**,
+  `fastmcp-derive` **64/64**, `fastmcp-transport` **722/722**.
+- Targeted `serde_json 1.0.157` lexeme/number regressions: `fastmcp-client`
+  `executor_progress_*` **5/5**, `fastmcp-cli`
+  `modern_inspect_retains_number_lexemes_in_open_fields_and_resource_size`
+  **1/1**.
+- Facade integration suites (`-p fastmcp-rust --features testing`):
+  `prt_01_integration` **4/4**, `prt_02_integration` **4/4**,
+  `public_reexport_closure` **12/12**, `readme_examples` **13/13**,
+  `sch_02_a` **2/2**.
+- Not executed in this pass: exhaustive full-workspace `fastmcp-server` /
+  `fastmcp-client` integration matrices, `trybuild` UI suite, or live official
+  `@modelcontextprotocol/conformance` runs.
 
 ## 2026-12-02 nightly pin and registry patches
 
