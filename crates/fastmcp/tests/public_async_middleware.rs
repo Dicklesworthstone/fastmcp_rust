@@ -3,6 +3,7 @@
 #![recursion_limit = "512"]
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,10 +14,10 @@ use asupersync::runtime::RuntimeBuilder;
 use fastmcp_rust::memory::{MemoryTransport, create_memory_transport_pair_with_capacity};
 use fastmcp_rust::{
     BoxFuture, CompleteResult, Content, Cx, FINAL_CLIENT_CAPABILITIES_META_KEY,
-    FINAL_PROTOCOL_VERSION_META_KEY, FinalCallToolResult, FinalToolOutcome, JsonRpcMessage,
-    JsonRpcRequest, JsonRpcResponse, JsonValue, McpContext, McpError, McpErrorCode, McpOutcome,
-    McpResult, Middleware, MiddlewareDecision, OpenMetadata, Outcome, RequestId, ResultMeta, Tool,
-    ToolExecutionMode, ToolHandler, TransportError, json, modern,
+    FINAL_PROTOCOL_VERSION_META_KEY, FinalCallToolResult, FinalToolOutcome, Implementation,
+    JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, JsonValue, McpContext, McpError,
+    McpErrorCode, McpOutcome, McpResult, Middleware, MiddlewareDecision, OpenMetadata, Outcome,
+    RequestId, ResultMeta, Tool, ToolExecutionMode, ToolHandler, TransportError, json, modern,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -265,7 +266,16 @@ impl ToolHandler for ProbeTool {
                     is_error: false,
                     structured_content: None,
                 },
-                ResultMeta::empty().with_metadata(metadata),
+                ResultMeta::server_generated(Implementation {
+                    name: "public-async-middleware".to_owned(),
+                    version: "1".to_owned(),
+                    title: None,
+                    description: None,
+                    website_url: None,
+                    icons: Vec::new(),
+                    additional: BTreeMap::new(),
+                })
+                .with_metadata(metadata),
             )))
         })
     }
@@ -392,6 +402,10 @@ fn run(scenario: Scenario) {
                 assert_eq!(
                     result["_meta"]["example.test/source"],
                     json!({"approved": true})
+                );
+                assert_eq!(
+                    result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+                    "public-async-middleware"
                 );
             } else {
                 assert!(terminal.result.is_none());
