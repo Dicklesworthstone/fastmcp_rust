@@ -1101,16 +1101,17 @@ where
     /// Declares one typed server notification emitted during this extension's requests.
     ///
     /// Install at least one request handler and call [`ExtensionContext::notify`]
-    /// from that handler. Modern stdio, memory and owned HTTP dispatch retain
-    /// the admitted bilateral settings and request owner; callers cannot supply
-    /// a method or destination. Stdio and memory stamp the declared correlation
-    /// key; HTTP uses its response body without adding metadata. Parameters must
-    /// be an object satisfying `Notification`'s schema and must not contain `_meta`.
+    /// from that handler. Modern stdio, memory, WebSocket, and owned HTTP
+    /// dispatch retain the admitted bilateral settings and request owner;
+    /// callers cannot supply a method or destination. Stdio, memory, and
+    /// WebSocket stamp the declared correlation key; HTTP uses its response
+    /// body without adding metadata. Parameters must be an object satisfying
+    /// `Notification`'s schema and must not contain `_meta`.
     ///
     /// The registry currently supports one notification per extension, so this
     /// declaration is mutually exclusive with a client-to-server notification.
     /// HTTP requires an owned SSE response; a JSON-only Accept header is refused.
-    /// WebSocket and subscription publication are not enabled by it.
+    /// Subscription publication is not enabled by it.
     pub fn typed_request_notification<Notification>(
         mut self,
         method: impl Into<String>,

@@ -19569,7 +19569,9 @@ impl Server {
     ) -> McpContext {
         if !matches!(
             transport,
-            InboundRequestTransport::Stdio | InboundRequestTransport::Memory
+            InboundRequestTransport::Stdio
+                | InboundRequestTransport::Memory
+                | InboundRequestTransport::WebSocket
         ) && (transport != InboundRequestTransport::Http || modern_http_owner.is_none())
         {
             return context;
