@@ -53,7 +53,9 @@ use std::future::Future;
 use std::io::{Read, Write};
 #[cfg(feature = "legacy-2024-11-05")]
 use std::net::TcpStream as StdTcpStream;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
+#[cfg(feature = "tls")]
+use std::net::{Ipv4Addr, Ipv6Addr};
 // Not #[cfg(test)]: `GuardedHttpResolver` is a shipped public trait whose
 // method returns `Pin<Box<dyn Future<..>>>`, so `Pin` must be in scope in
 // ordinary builds too. It was test-gated while that trait was test-only.
@@ -62,22 +64,26 @@ use std::sync::{
     Arc, Mutex, TryLockError,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+#[cfg(feature = "tls")]
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use asupersync::{
-    Cx,
-    channel::mpsc,
-    http::h1::{Http1Client as NativeHttp1Client, Request as NativeHttpRequest},
-    net::{
-        TcpStream as NativeTcpStream,
-        dns::{Resolver as NativeDnsResolver, ResolverConfig},
-    },
+    Cx, channel::mpsc, http::h1::Request as NativeHttpRequest,
+    net::dns::Resolver as NativeDnsResolver,
+};
+// The guarded HTTPS fetcher's connection stack exists only with `tls`.
+#[cfg(feature = "tls")]
+use asupersync::{
+    http::h1::Http1Client as NativeHttp1Client,
+    net::{TcpStream as NativeTcpStream, dns::ResolverConfig},
     time,
     tls::TlsConnector,
     types::{CancelKind, CancelReason},
 };
-use fastmcp_core::{McpRequestCancellation, draw_security_identifier, sha256_bounded};
+#[cfg(feature = "tls")]
+use fastmcp_core::sha256_bounded;
+use fastmcp_core::{McpRequestCancellation, draw_security_identifier};
 #[cfg(feature = "legacy-2024-11-05")]
 use fastmcp_protocol::methods::{
     Legacy2024Direction, Legacy2024Envelope, decode_legacy_2024_11_05_envelope_classified,
@@ -1277,12 +1283,12 @@ impl GuardedHttpResolver for NativeGuardedResolver {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tls"))]
 struct StaticGuardedResolverForLoopback {
     address: IpAddr,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tls"))]
 impl GuardedHttpResolver for StaticGuardedResolverForLoopback {
     fn resolve_all(
         &self,
@@ -1707,6 +1713,11 @@ impl std::fmt::Display for GuardedHttpFetchError {
 impl std::error::Error for GuardedHttpFetchError {}
 
 /// A fresh-connection, WebPKI-rooted HTTPS fetcher with resolver-answer fencing.
+///
+/// Requires the `tls` feature; without it this crate links no TLS stack, so
+/// the fetcher (and [`GuardedRootSet`]) are absent rather than able to fall
+/// back to plaintext.
+#[cfg(feature = "tls")]
 pub struct GuardedHttpFetcher {
     resolver: Arc<dyn GuardedHttpResolver>,
     policy: GuardedHttpFetchPolicy,
@@ -1719,7 +1730,7 @@ pub struct GuardedHttpFetcher {
 
 /// Test-only lower wire seam. Production construction never accepts a custom
 /// exchange, so it cannot weaken selected-address TCP or WebPKI TLS custody.
-#[cfg(test)]
+#[cfg(all(test, feature = "tls"))]
 trait GuardedHttpTestExchange: Send + Sync {
     fn exchange(
         &self,
@@ -1734,7 +1745,7 @@ trait GuardedHttpTestExchange: Send + Sync {
     >;
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tls"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GuardedHttpTestRequest {
     host: String,
@@ -1743,7 +1754,7 @@ struct GuardedHttpTestRequest {
     selected_address: SocketAddr,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tls"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GuardedHttpTestWireResponse {
     status: u16,
@@ -1752,6 +1763,7 @@ struct GuardedHttpTestWireResponse {
     provenance: GuardedHttpPeerProvenance,
 }
 
+#[cfg(feature = "tls")]
 impl std::fmt::Debug for GuardedHttpFetcher {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -1761,6 +1773,7 @@ impl std::fmt::Debug for GuardedHttpFetcher {
     }
 }
 
+#[cfg(feature = "tls")]
 impl GuardedHttpFetcher {
     /// Build a fetcher that uses WebPKI roots, SNI, certificate validation, and
     /// a finite handshake timeout. It never accepts a caller-supplied connector
@@ -2026,12 +2039,15 @@ impl GuardedHttpFetcher {
 
 /// Domain separator for the root-set identity preimage. Changing it changes
 /// every custom-root identity, so it is versioned.
+#[cfg(feature = "tls")]
 const GUARDED_ROOT_SET_IDENTITY_DOMAIN: &[u8] = b"FND05ROOTSETv1\0";
 /// Prefix of the root identity a [`GuardedRootSet`] fetcher reports.
+#[cfg(feature = "tls")]
 const GUARDED_ROOT_SET_IDENTITY_PREFIX: &str = "custom-roots.sha256.";
 /// Upper bound of the identity preimage: domain, length-prefixed caller
 /// revision, certificate count, and every length-prefixed certificate at its
 /// maximum size.
+#[cfg(feature = "tls")]
 const MAX_GUARDED_ROOT_SET_IDENTITY_PREIMAGE_BYTES: usize = GUARDED_ROOT_SET_IDENTITY_DOMAIN.len()
     + 4
     + MAX_GUARDED_ROOT_POLICY_REVISION_BYTES
@@ -2221,11 +2237,15 @@ fn guarded_compose_post_request(
 /// drops a non-CA certificate without reporting it, which would let the
 /// reported identity name an anchor that is not trusted. A caller that
 /// supplies a leaf certificate here is pinning it deliberately.
+///
+/// Requires the `tls` feature, like [`GuardedHttpFetcher`].
+#[cfg(feature = "tls")]
 #[derive(Clone)]
 pub struct GuardedRootSet {
     certificates: Vec<asupersync::tls::Certificate>,
 }
 
+#[cfg(feature = "tls")]
 impl GuardedRootSet {
     /// Build a non-empty root set from DER certificates.
     pub fn new(
@@ -2269,6 +2289,7 @@ impl GuardedRootSet {
     }
 }
 
+#[cfg(feature = "tls")]
 impl std::fmt::Debug for GuardedRootSet {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -2278,6 +2299,7 @@ impl std::fmt::Debug for GuardedRootSet {
     }
 }
 
+#[cfg(feature = "tls")]
 impl GuardedHttpFetcher {
     /// Build a fetcher that trusts exactly `roots` instead of WebPKI.
     ///
@@ -2528,6 +2550,7 @@ impl GuardedHttpFetcher {
 }
 
 /// The production resolver configuration [`GuardedHttpFetcher::new`] uses.
+#[cfg(feature = "tls")]
 fn guarded_native_resolver(policy: &GuardedHttpFetchPolicy) -> Arc<dyn GuardedHttpResolver> {
     Arc::new(NativeGuardedResolver::new(Arc::new(
         NativeDnsResolver::with_config(ResolverConfig {
@@ -2543,6 +2566,7 @@ fn guarded_native_resolver(policy: &GuardedHttpFetchPolicy) -> Arc<dyn GuardedHt
 /// calls `with_webpki_roots` or `with_native_roots`, so trust is replaced,
 /// never widened. ALPN, early data, and the handshake timeout match
 /// [`GuardedHttpFetcher::new`].
+#[cfg(feature = "tls")]
 fn guarded_root_set_connector(
     roots: &GuardedRootSet,
     tls_handshake_timeout: Duration,
@@ -2559,6 +2583,7 @@ fn guarded_root_set_connector(
 /// The caller policy with its revision replaced by the folded root identity.
 /// It goes back through [`GuardedHttpFetchPolicy::new`], so every policy
 /// invariant is re-checked on the value the fetcher stores.
+#[cfg(feature = "tls")]
 fn guarded_root_set_policy(
     policy: &GuardedHttpFetchPolicy,
     roots: &GuardedRootSet,
@@ -2571,6 +2596,7 @@ fn guarded_root_set_policy(
     )
 }
 
+#[cfg(feature = "tls")]
 fn guarded_root_set_identity(
     caller_revision: &str,
     roots: &GuardedRootSet,
@@ -2649,6 +2675,7 @@ pub fn guarded_admit_native_response(
         .map(GuardedHttpConfidentialResponse::into_response)
 }
 
+#[cfg(feature = "tls")]
 fn guarded_admit_completed_native_response(
     mut response: asupersync::http::h1::Response,
     body_limit: usize,
@@ -2732,6 +2759,7 @@ fn guarded_admit_owned_response(
     Ok(response)
 }
 
+#[cfg(feature = "tls")]
 fn redact_guarded_confidential_error(mut error: GuardedHttpFetchError) -> GuardedHttpFetchError {
     match &mut error {
         GuardedHttpFetchError::Resolution(message)
@@ -2749,6 +2777,7 @@ fn redact_guarded_confidential_error(mut error: GuardedHttpFetchError) -> Guarde
     error
 }
 
+#[cfg(feature = "tls")]
 fn guarded_peer_provenance(
     tls: &asupersync::tls::TlsStream<NativeTcpStream>,
     host: String,
@@ -2766,6 +2795,7 @@ fn guarded_peer_provenance(
     })
 }
 
+#[cfg(feature = "tls")]
 fn guarded_leaf_certificate_sha256(
     leaf_der: Option<Vec<u8>>,
 ) -> Result<[u8; 32], GuardedHttpFetchError> {
@@ -2775,6 +2805,7 @@ fn guarded_leaf_certificate_sha256(
         .map(|digest| digest.into_bytes())
 }
 
+#[cfg(feature = "tls")]
 async fn guarded_await_phase<F, Fut, T>(
     cx: &Cx,
     deadline: asupersync::Time,
@@ -2824,6 +2855,7 @@ where
     }
 }
 
+#[cfg(feature = "tls")]
 fn guarded_join_error(
     error: asupersync::runtime::JoinError,
     cx: &Cx,
@@ -2855,6 +2887,7 @@ fn guarded_fetch_checkpoint(cx: &Cx) -> Result<(), GuardedHttpFetchError> {
         .map_err(|_| GuardedHttpFetchError::Cancelled)
 }
 
+#[cfg(feature = "tls")]
 fn guarded_phase_checkpoint(cx: &Cx) -> Result<(), GuardedHttpFetchError> {
     cx.checkpoint().map_err(|_| {
         if cx
@@ -2901,6 +2934,7 @@ fn is_guarded_dns_label(label: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
+#[cfg(feature = "tls")]
 fn guarded_admit_addresses(
     answers: Vec<IpAddr>,
     port: u16,
@@ -2908,7 +2942,7 @@ fn guarded_admit_addresses(
     guarded_admit_addresses_inner(answers, port, None)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tls"))]
 fn guarded_admit_addresses_with_test_loopback(
     answers: Vec<IpAddr>,
     port: u16,
@@ -2917,6 +2951,7 @@ fn guarded_admit_addresses_with_test_loopback(
     guarded_admit_addresses_inner(answers, port, allowed_loopback)
 }
 
+#[cfg(feature = "tls")]
 fn guarded_admit_addresses_inner(
     answers: Vec<IpAddr>,
     port: u16,
@@ -2954,6 +2989,7 @@ fn guarded_admit_addresses_inner(
 ///
 /// The private connector parameter lets tests hold a TCP attempt pending and
 /// observe its destruction without relying on an external blackholed network.
+#[cfg(feature = "tls")]
 async fn guarded_connect_addresses<F, Fut, T>(
     cx: &Cx,
     addresses: Vec<SocketAddr>,
@@ -3000,6 +3036,7 @@ where
     Err(last_error)
 }
 
+#[cfg(feature = "tls")]
 fn canonical_guarded_ip(address: IpAddr) -> IpAddr {
     match address {
         IpAddr::V6(address) => address
@@ -3009,6 +3046,7 @@ fn canonical_guarded_ip(address: IpAddr) -> IpAddr {
     }
 }
 
+#[cfg(feature = "tls")]
 fn is_public_guarded_ip(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => is_public_guarded_ipv4(address),
@@ -3016,6 +3054,7 @@ fn is_public_guarded_ip(address: IpAddr) -> bool {
     }
 }
 
+#[cfg(feature = "tls")]
 fn is_public_guarded_ipv4(address: Ipv4Addr) -> bool {
     let [a, b, c, _] = address.octets();
     !matches!(
@@ -3032,6 +3071,7 @@ fn is_public_guarded_ipv4(address: Ipv4Addr) -> bool {
     )
 }
 
+#[cfg(feature = "tls")]
 fn is_public_guarded_ipv6(address: Ipv6Addr) -> bool {
     if address.is_unspecified() || address.is_loopback() || address.is_multicast() {
         return false;
@@ -8192,6 +8232,7 @@ fn generate_session_id() -> Result<String, HttpSessionError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "tls")]
     use asupersync::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -8199,11 +8240,13 @@ mod tests {
     };
     use std::io::Cursor;
 
+    #[cfg(feature = "tls")]
     #[derive(Clone)]
     struct StaticGuardedResolver {
         answers: Vec<IpAddr>,
     }
 
+    #[cfg(feature = "tls")]
     const GUARDED_LOOPBACK_ROOT_PEM: &[u8] = br"-----BEGIN CERTIFICATE-----
 MIIBgDCCASegAwIBAgIUPHDUu9WL36yvTmFeNFZVe/qhClcwCgYIKoZIzj0EAwIw
 HTEbMBkGA1UEAwwSUnVzdGxzIFJvYnVzdCBSb290MCAXDTc1MDEwMTAwMDAwMFoY
@@ -8215,6 +8258,7 @@ BgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIEUbrmSUjANju9nNpFop
 PAl9Wh8tBxI5IY+BPh466+aUAiA1/9+prypt6s3Doo0GDsnoFGJi1UBivUg1qdik
 cy4eNw==
 -----END CERTIFICATE-----";
+    #[cfg(feature = "tls")]
     const GUARDED_LOOPBACK_CHAIN_PEM: &[u8] = br"-----BEGIN CERTIFICATE-----
 MIIBszCCAVmgAwIBAgIUUg3keFcU1xXWK8BNVb1KynPulV8wCgYIKoZIzj0EAwIw
 JjEkMCIGA1UEAwwbUnVzdGxzIFJvYnVzdCBSb290IC0gUnVuZyAyMCAXDTc1MDEw
@@ -8238,12 +8282,14 @@ Nn/wL/N+jTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIFmZrXeK
 hnfkahocvkhhNT3cDv1LWf6WBoFaCiBwZXFPAiARaKRiSCMG7PCHmSqFe82TBVmL
 odHGogAVax1Dh/aYAA==
 -----END CERTIFICATE-----";
+    #[cfg(feature = "tls")]
     const GUARDED_LOOPBACK_KEY_PEM: &[u8] = br"-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgTbAQpfjAT46fgF4B
 mP15n37woNG5ZNJmwcqsred/7tmhRANCAAS53rDiC1nTFvAncTr1JIzLlNl90iJ+
 X0vllj6GAR7hSJSwFZLfZ/pjk1HkmjwU7V/qjXdvf4W9UdEQcIZ2+mkv
 -----END PRIVATE KEY-----";
 
+    #[cfg(feature = "tls")]
     fn guarded_loopback_acceptor() -> TlsAcceptor {
         let chain = CertificateChain::from_pem(GUARDED_LOOPBACK_CHAIN_PEM)
             .expect("bounded loopback certificate chain");
@@ -8256,6 +8302,7 @@ X0vllj6GAR7hSJSwFZLfZ/pjk1HkmjwU7V/qjXdvf4W9UdEQcIZ2+mkv
             .expect("bounded loopback TLS acceptor")
     }
 
+    #[cfg(feature = "tls")]
     fn guarded_loopback_root() -> Certificate {
         Certificate::from_pem(GUARDED_LOOPBACK_ROOT_PEM)
             .expect("bounded loopback fixture CA")
@@ -8264,6 +8311,7 @@ X0vllj6GAR7hSJSwFZLfZ/pjk1HkmjwU7V/qjXdvf4W9UdEQcIZ2+mkv
             .expect("one loopback fixture CA")
     }
 
+    #[cfg(feature = "tls")]
     async fn guarded_loopback_read_request(
         tls: &mut asupersync::tls::TlsStream<NativeTcpStream>,
     ) -> Result<Vec<u8>, String> {
@@ -8298,6 +8346,7 @@ X0vllj6GAR7hSJSwFZLfZ/pjk1HkmjwU7V/qjXdvf4W9UdEQcIZ2+mkv
     ///
     /// Total runtime stays finite (phases x budget), so the anti-hang guarantee
     /// is preserved exactly; only the false-red mode is removed.
+    #[cfg(feature = "tls")]
     async fn guarded_loopback_serve(
         cx: Cx,
         phase_budget: Duration,
@@ -8342,6 +8391,7 @@ X0vllj6GAR7hSJSwFZLfZ/pjk1HkmjwU7V/qjXdvf4W9UdEQcIZ2+mkv
         Ok(())
     }
 
+    #[cfg(feature = "tls")]
     fn guarded_loopback_fetches(
         hosts: &[&str],
         responses: Vec<Vec<u8>>,
@@ -8431,6 +8481,7 @@ X0vllj6GAR7hSJSwFZLfZ/pjk1HkmjwU7V/qjXdvf4W9UdEQcIZ2+mkv
     /// An independent self-signed CA (`FastMCP OAuth TEST ONLY Root`), copied
     /// from the fastmcp-client OAuth fixture. The loopback chain does not
     /// chain to it, so it is the "CA outside the root set" for X7(ii).
+    #[cfg(feature = "tls")]
     const GUARDED_OUTSIDE_ROOT_PEM: &[u8] = br"-----BEGIN CERTIFICATE-----
 MIIBgzCCASmgAwIBAgICA+kwCgYIKoZIzj0EAwIwJzElMCMGA1UEAwwcRmFzdE1D
 UCBPQXV0aCBURVNUIE9OTFkgUm9vdDAeFw0yMDAxMDEwMDAwMDBaFw00OTEyMzEw
@@ -8443,6 +8494,7 @@ vQUTdqGFhy0zEHj4ITFLvXPz1X8CIQCLKD4EKCvS/zkBSu/6uee1WV9d97UpK3yW
 X/aCEJ5+hA==
 -----END CERTIFICATE-----";
 
+    #[cfg(feature = "tls")]
     fn guarded_outside_root() -> Certificate {
         Certificate::from_pem(GUARDED_OUTSIDE_ROOT_PEM)
             .expect("outside fixture CA")
@@ -8454,6 +8506,7 @@ X/aCEJ5+hA==
     /// Reads one complete request: the header block, then exactly
     /// `Content-Length` body bytes. The header-only reader above cannot see a
     /// POST body, which X7(i) compares byte for byte.
+    #[cfg(feature = "tls")]
     async fn guarded_loopback_read_full_request(
         tls: &mut asupersync::tls::TlsStream<NativeTcpStream>,
     ) -> Result<Vec<u8>, String> {
@@ -8506,6 +8559,7 @@ X/aCEJ5+hA==
     }
 
     /// What the POST loopback server observed.
+    #[cfg(feature = "tls")]
     #[derive(Debug, Default)]
     struct GuardedLoopbackPostObservation {
         /// TCP connections accepted, including refused TLS handshakes and any
@@ -8525,6 +8579,7 @@ X/aCEJ5+hA==
     /// Each response is written, flushed, and closed with close_notify. A
     /// write alone can leave encrypted bytes buffered in the TLS session when
     /// the socket is not writable, and dropping the stream then loses them.
+    #[cfg(feature = "tls")]
     async fn guarded_loopback_serve_posts(
         cx: Cx,
         phase_budget: Duration,
@@ -8585,6 +8640,7 @@ X/aCEJ5+hA==
 
     /// One root-set POST attempt: the set the fetcher trusts, the request, and
     /// the host used in the URL.
+    #[cfg(feature = "tls")]
     struct GuardedLoopbackPostAttempt {
         roots: GuardedRootSet,
         request: GuardedHttpRequest,
@@ -8593,6 +8649,7 @@ X/aCEJ5+hA==
 
     /// The results of a POST loopback run, with each attempt's URL and the
     /// root identity its fetcher reported before posting.
+    #[cfg(feature = "tls")]
     struct GuardedLoopbackPostRun {
         results: Vec<Result<GuardedHttpFetchResponse, GuardedHttpFetchError>>,
         confidential_results: Vec<Result<GuardedHttpConfidentialResponse, GuardedHttpFetchError>>,
@@ -8601,6 +8658,7 @@ X/aCEJ5+hA==
         observation: GuardedLoopbackPostObservation,
     }
 
+    #[cfg(feature = "tls")]
     fn guarded_loopback_posts(
         attempts: Vec<GuardedLoopbackPostAttempt>,
         responses: Vec<Vec<u8>>,
@@ -8608,6 +8666,7 @@ X/aCEJ5+hA==
         guarded_loopback_posts_retaining(attempts, responses, None)
     }
 
+    #[cfg(feature = "tls")]
     fn guarded_loopback_posts_retaining(
         attempts: Vec<GuardedLoopbackPostAttempt>,
         responses: Vec<Vec<u8>>,
@@ -8616,6 +8675,7 @@ X/aCEJ5+hA==
         guarded_loopback_posts_with_custody(attempts, responses, lifetime, false)
     }
 
+    #[cfg(feature = "tls")]
     fn guarded_loopback_posts_with_custody(
         attempts: Vec<GuardedLoopbackPostAttempt>,
         responses: Vec<Vec<u8>>,
@@ -8733,6 +8793,7 @@ X/aCEJ5+hA==
         })
     }
 
+    #[cfg(feature = "tls")]
     fn guarded_loopback_member_roots() -> GuardedRootSet {
         GuardedRootSet::new([guarded_loopback_root()]).expect("member root set")
     }
@@ -8859,6 +8920,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_confidential_response_admission_preserves_bounds_and_redacts_errors() {
         let body = b"response-secret".to_vec();
         let good = guarded_admit_owned_response(
@@ -8944,6 +9006,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_confidential_post_delivers_real_tls_response_and_exact_request() {
         for retain in [false, true] {
             let dropped = Arc::new(AtomicUsize::new(0));
@@ -9004,6 +9067,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_confidential_post_refuses_untrusted_tls_without_sending_credentials() {
         let request = GuardedHttpRequest::new(
             "application/x-www-form-urlencoded",
@@ -9031,6 +9095,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_confidential_post_rejects_secret_coding_and_never_follows_redirects() {
         let request = GuardedHttpRequest::new("application/json", b"{}".to_vec()).unwrap();
         let run = guarded_loopback_posts_with_custody(
@@ -9065,6 +9130,7 @@ X/aCEJ5+hA==
     /// X7(i), lower proof class (cfg(test) loopback, PL-3): the bytes the
     /// server receives equal `guarded_encode_post_request`'s output.
     #[test]
+    #[cfg(feature = "tls")]
     fn fnd_05_guarded_post_wire_bytes_match_encoder() {
         let request = GuardedHttpRequest::new(
             "application/x-www-form-urlencoded",
@@ -9114,6 +9180,7 @@ X/aCEJ5+hA==
     /// holds its CA and refused, with a typed TLS error and no HTTP bytes,
     /// under a set that holds only an unrelated CA.
     #[test]
+    #[cfg(feature = "tls")]
     fn fnd_05_guarded_root_set_wire_admits_member_refuses_nonmember() {
         let request =
             GuardedHttpRequest::new("application/json", b"{}".to_vec()).expect("admissible body");
@@ -9175,6 +9242,7 @@ X/aCEJ5+hA==
     /// and the server sees exactly one connection and one request, including
     /// during a quiet window after the response.
     #[test]
+    #[cfg(feature = "tls")]
     fn fnd_05_guarded_post_redirect_is_reported_not_followed() {
         let request =
             GuardedHttpRequest::new("application/json", b"{\"a\":1}".to_vec()).expect("body");
@@ -9211,6 +9279,7 @@ X/aCEJ5+hA==
         );
     }
 
+    #[cfg(feature = "tls")]
     impl GuardedHttpResolver for StaticGuardedResolver {
         fn resolve_all(
             &self,
@@ -9227,10 +9296,12 @@ X/aCEJ5+hA==
         }
     }
 
+    #[cfg(feature = "tls")]
     struct ScriptedGuardedResolver {
         answers: Arc<Mutex<VecDeque<Vec<IpAddr>>>>,
     }
 
+    #[cfg(feature = "tls")]
     impl GuardedHttpResolver for ScriptedGuardedResolver {
         fn resolve_all(
             &self,
@@ -9252,11 +9323,13 @@ X/aCEJ5+hA==
         }
     }
 
+    #[cfg(feature = "tls")]
     struct DelayedGuardedResolver {
         delay: Duration,
         answers: Vec<IpAddr>,
     }
 
+    #[cfg(feature = "tls")]
     impl GuardedHttpResolver for DelayedGuardedResolver {
         fn resolve_all(
             &self,
@@ -9275,16 +9348,19 @@ X/aCEJ5+hA==
         }
     }
 
+    #[cfg(feature = "tls")]
     struct GuardedLifetimeProbe {
         dropped: Arc<AtomicUsize>,
     }
 
+    #[cfg(feature = "tls")]
     impl Drop for GuardedLifetimeProbe {
         fn drop(&mut self) {
             self.dropped.fetch_add(1, Ordering::AcqRel);
         }
     }
 
+    #[cfg(feature = "tls")]
     struct LifetimeObservingResolver {
         lifetime: std::sync::Weak<GuardedLifetimeProbe>,
         started: Arc<AtomicUsize>,
@@ -9292,6 +9368,7 @@ X/aCEJ5+hA==
         alive_at_drop: Arc<AtomicUsize>,
     }
 
+    #[cfg(feature = "tls")]
     struct LifetimeObservingResolverFuture {
         lifetime: std::sync::Weak<GuardedLifetimeProbe>,
         started: Arc<AtomicUsize>,
@@ -9299,6 +9376,7 @@ X/aCEJ5+hA==
         alive_at_drop: Arc<AtomicUsize>,
     }
 
+    #[cfg(feature = "tls")]
     impl GuardedHttpResolver for LifetimeObservingResolver {
         fn resolve_all(
             &self,
@@ -9316,6 +9394,7 @@ X/aCEJ5+hA==
         }
     }
 
+    #[cfg(feature = "tls")]
     impl Future for LifetimeObservingResolverFuture {
         type Output = Result<Vec<IpAddr>, GuardedHttpFetchError>;
         fn poll(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<Self::Output> {
@@ -9324,6 +9403,7 @@ X/aCEJ5+hA==
         }
     }
 
+    #[cfg(feature = "tls")]
     impl Drop for LifetimeObservingResolverFuture {
         fn drop(&mut self) {
             if self.lifetime.upgrade().is_some() {
@@ -9334,15 +9414,18 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_post_lifetime_outlives_cancelled_resolver_after_parent_drop() {
         assert_guarded_post_lifetime_after_parent_drop(false);
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_confidential_post_lifetime_outlives_cancelled_resolver_after_parent_drop() {
         assert_guarded_post_lifetime_after_parent_drop(true);
     }
 
+    #[cfg(feature = "tls")]
     fn assert_guarded_post_lifetime_after_parent_drop(confidential: bool) {
         let started = Arc::new(AtomicUsize::new(0));
         let resolver_dropped = Arc::new(AtomicUsize::new(0));
@@ -9428,6 +9511,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_get_lifetime_outlives_cancelled_resolver_after_parent_drop() {
         let started = Arc::new(AtomicUsize::new(0));
         let resolver_dropped = Arc::new(AtomicUsize::new(0));
@@ -9490,6 +9574,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_post_lifetime_preserves_real_tls_and_exact_request_bytes() {
         for trusted in [true, false] {
             let dropped = Arc::new(AtomicUsize::new(0));
@@ -9537,11 +9622,13 @@ X/aCEJ5+hA==
         }
     }
 
+    #[cfg(feature = "tls")]
     struct PendingGuardedResolver {
         dropped: Arc<AtomicUsize>,
         cancel_on_first_poll: bool,
     }
 
+    #[cfg(feature = "tls")]
     impl GuardedHttpResolver for PendingGuardedResolver {
         fn resolve_all(
             &self,
@@ -9558,12 +9645,14 @@ X/aCEJ5+hA==
         }
     }
 
+    #[cfg(feature = "tls")]
     struct PendingGuardedResolverFuture {
         dropped: Arc<AtomicUsize>,
         cx: Cx,
         cancel_on_first_poll: bool,
     }
 
+    #[cfg(feature = "tls")]
     impl Future for PendingGuardedResolverFuture {
         type Output = Result<Vec<IpAddr>, GuardedHttpFetchError>;
 
@@ -9580,17 +9669,20 @@ X/aCEJ5+hA==
         }
     }
 
+    #[cfg(feature = "tls")]
     impl Drop for PendingGuardedResolverFuture {
         fn drop(&mut self) {
             self.dropped.fetch_add(1, Ordering::AcqRel);
         }
     }
 
+    #[cfg(feature = "tls")]
     struct RecordingGuardedExchange {
         requests: Arc<Mutex<Vec<GuardedHttpTestRequest>>>,
         responses: Arc<Mutex<VecDeque<Result<GuardedHttpTestWireResponse, GuardedHttpFetchError>>>>,
     }
 
+    #[cfg(feature = "tls")]
     impl GuardedHttpTestExchange for RecordingGuardedExchange {
         fn exchange(
             &self,
@@ -9623,11 +9715,13 @@ X/aCEJ5+hA==
         }
     }
 
+    #[cfg(feature = "tls")]
     struct PendingGuardedExchange {
         dropped: Arc<AtomicUsize>,
         started: Arc<AtomicUsize>,
     }
 
+    #[cfg(feature = "tls")]
     impl GuardedHttpTestExchange for PendingGuardedExchange {
         fn exchange(
             &self,
@@ -9647,10 +9741,12 @@ X/aCEJ5+hA==
         }
     }
 
+    #[cfg(feature = "tls")]
     struct PendingGuardedExchangeFuture {
         dropped: Arc<AtomicUsize>,
     }
 
+    #[cfg(feature = "tls")]
     impl Future for PendingGuardedExchangeFuture {
         type Output = Result<GuardedHttpTestWireResponse, GuardedHttpFetchError>;
 
@@ -9659,18 +9755,21 @@ X/aCEJ5+hA==
         }
     }
 
+    #[cfg(feature = "tls")]
     impl Drop for PendingGuardedExchangeFuture {
         fn drop(&mut self) {
             self.dropped.fetch_add(1, Ordering::AcqRel);
         }
     }
 
+    #[cfg(feature = "tls")]
     struct DelayedGuardedExchange {
         delay: Duration,
         response: GuardedHttpTestWireResponse,
         started: Arc<AtomicUsize>,
     }
 
+    #[cfg(feature = "tls")]
     impl GuardedHttpTestExchange for DelayedGuardedExchange {
         fn exchange(
             &self,
@@ -9695,10 +9794,12 @@ X/aCEJ5+hA==
         }
     }
 
+    #[cfg(feature = "tls")]
     fn guarded_test_policy(body_limit: usize, deadline: Duration) -> GuardedHttpFetchPolicy {
         guarded_test_policy_with_handshake(body_limit, deadline, Duration::from_millis(50))
     }
 
+    #[cfg(feature = "tls")]
     fn guarded_test_policy_with_handshake(
         body_limit: usize,
         deadline: Duration,
@@ -9708,6 +9809,7 @@ X/aCEJ5+hA==
             .expect("finite guarded test policy")
     }
 
+    #[cfg(feature = "tls")]
     fn guarded_test_wire_response(
         status: u16,
         headers: Vec<(String, String)>,
@@ -9721,6 +9823,7 @@ X/aCEJ5+hA==
         }
     }
 
+    #[cfg(feature = "tls")]
     fn guarded_test_fetcher(
         answers: Vec<IpAddr>,
         body_limit: usize,
@@ -9740,6 +9843,7 @@ X/aCEJ5+hA==
         (fetcher, requests)
     }
 
+    #[cfg(feature = "tls")]
     fn guarded_fetch_for_test(
         fetcher: &GuardedHttpFetcher,
         url: &GuardedHttpsUrl,
@@ -9762,6 +9866,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_fetch_public_path_fences_all_answers_and_records_selected_route() {
         let url =
             GuardedHttpsUrl::parse("https://PUBLIC.example:8443/a?b=c").expect("bounded HTTPS URL");
@@ -9797,6 +9902,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn rh5_guarded_fetch_private_answer_fences_connect_then_valid_retry_uses_same_fetcher() {
         let public = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
         let private = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7));
@@ -9845,6 +9951,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_fetch_redirect_is_typed_and_never_follows_a_second_request() {
         let (fetcher, requests) = guarded_test_fetcher(
             vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
@@ -9876,6 +9983,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_fetch_two_public_calls_open_two_fresh_exchanges() {
         let (fetcher, requests) = guarded_test_fetcher(
             vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
@@ -9902,6 +10010,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn rh5_guarded_fetch_body_n_and_n_plus_one_and_content_encoding_retry() {
         let body = vec![0xA5; 8];
         let body_snapshot = body.clone();
@@ -9961,6 +10070,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_fetch_pending_resolver_cancellation_settles_and_drops_phase() {
         let dropped = Arc::new(AtomicUsize::new(0));
         let exchange = Arc::new(PendingGuardedExchange {
@@ -9986,6 +10096,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_fetch_pending_resolver_deadline_settles_and_drops_phase() {
         let dropped = Arc::new(AtomicUsize::new(0));
         let exchange_started = Arc::new(AtomicUsize::new(0));
@@ -10016,6 +10127,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_fetch_resolver_delay_consumes_the_single_exchange_budget() {
         let exchange_started = Arc::new(AtomicUsize::new(0));
         let deadline = Duration::from_millis(500);
@@ -10045,6 +10157,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_loopback_real_wire_200_records_request_body_and_leaf_provenance() {
         let (results, requests) = guarded_loopback_fetches(
             &["foobar.com"],
@@ -10126,6 +10239,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn rh5_guarded_loopback_wrong_host_has_zero_http_bytes_then_valid_retry() {
         let (results, requests) = guarded_loopback_fetches(
             &["wrong.example", "foobar.com"],
@@ -10180,6 +10294,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn rh5_guarded_loopback_real_wire_redirect_is_typed_without_follow_up() {
         let (results, requests) = guarded_loopback_fetches(
             &["foobar.com"],
@@ -10251,6 +10366,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn rh5_guarded_leaf_provenance_requires_admitted_certificate_and_valid_retry() {
         let leaf = vec![0xA5; MAX_GUARDED_LEAF_CERTIFICATE_BYTES];
         let oversized = vec![0xA5; MAX_GUARDED_LEAF_CERTIFICATE_BYTES + 1];
@@ -10272,6 +10388,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_https_url_public_address_selects_deterministically() {
         let url =
             GuardedHttpsUrl::parse("https://PUBLIC.example:8443/a?b=c").expect("bounded HTTPS URL");
@@ -10297,6 +10414,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn rh5_guarded_private_or_mapped_answer_rejects_before_any_connect_selection() {
         let public = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
         let private = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7));
@@ -10324,6 +10442,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn rh5_guarded_loopback_exception_is_exact_socket_only() {
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let allowed = SocketAddr::from((Ipv4Addr::LOCALHOST, 9443));
@@ -10339,6 +10458,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_connect_live_failure_falls_through_to_a_working_socket() {
         fastmcp_core::block_on(async {
             let cx = Cx::current().expect("runtime context");
@@ -10384,6 +10504,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_connect_live_success_never_opens_a_second_socket() {
         fastmcp_core::block_on(async {
             let cx = Cx::current().expect("runtime context");
@@ -10432,6 +10553,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_connect_timed_out_attempt_drops_before_next_candidate() {
         struct PendingSocket(Arc<AtomicUsize>);
         impl Drop for PendingSocket {
@@ -10476,6 +10598,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_connect_cancellation_and_expired_deadline_stop_candidate_attempts() {
         fastmcp_core::block_on(async {
             let addresses = vec![
@@ -10516,6 +10639,7 @@ X/aCEJ5+hA==
     }
 
     #[test]
+    #[cfg(feature = "tls")]
     fn guarded_connect_exhaustion_keeps_only_the_final_failure() {
         fastmcp_core::block_on(async {
             let cx = Cx::current().expect("runtime context");
@@ -15965,7 +16089,7 @@ Content-Length: {}\r\n\
         session.close();
         assert!(matches!(
             receive.as_mut().poll(&mut task),
-            Poll::Ready(Err(DualEraHttpEndpointError::Transport(
+            std::task::Poll::Ready(Err(DualEraHttpEndpointError::Transport(
                 TransportError::Closed
             )))
         ));

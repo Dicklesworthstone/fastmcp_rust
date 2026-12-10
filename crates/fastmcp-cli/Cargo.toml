@@ -112,8 +112,10 @@ fastmcp-client = { workspace = true, default-features = false }
 fastmcp-core = { workspace = true }
 fastmcp-protocol = { workspace = true }
 fastmcp-console = { workspace = true }
-fastmcp-transport = { workspace = true }
-fastmcp-server = { workspace = true, optional = true }
+# HTTPS/`wss://` commands need TLS, and the optional server keeps its native
+# HTTPS listener whenever the CLI pulls it in, as before TLS became optional.
+fastmcp-transport = { workspace = true, features = ["tls"] }
+fastmcp-server = { workspace = true, optional = true, features = ["tls"] }
 fastmcp-rust = { workspace = true, optional = true }
 
 # Runtime

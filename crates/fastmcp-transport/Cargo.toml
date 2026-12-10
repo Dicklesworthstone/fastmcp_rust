@@ -12,6 +12,15 @@ keywords = ["mcp", "transport", "stdio", "sse", "websocket"]
 categories = ["network-programming"]
 
 [features]
+default = ["tls"]
+# Native TLS: `wss://` WebSocket clients and the guarded `https://` fetcher,
+# on asupersync's Rustls/ring stack with an explicit bundled WebPKI root path
+# (`tls-webpki-roots`); callers can instead pass their own `TlsConnector`.
+# Without it this crate links no TLS implementation and no C-compiled crypto:
+# plain `ws://` and `http://` keep working, while a `wss://` connect is refused
+# with `TlsFeatureDisabled` rather than downgraded to plaintext. The workspace
+# dependency disables defaults, so every member that needs TLS names it.
+tls = ["asupersync/tls", "asupersync/tls-webpki-roots"]
 # Exact MCP 2024-11-05 adapters remain opt-in so an embedding that ships only
 # final transport surfaces does not retain the legacy SSE/HTTP route family.
 legacy-2024-11-05 = ["fastmcp-protocol/legacy-2024-11-05"]
@@ -24,10 +33,9 @@ websocket-experimental = []
 [dependencies]
 fastmcp-core.workspace = true
 fastmcp-protocol.workspace = true
-# WebSocket transport uses asupersync's native TCP, RFC 6455, and Rustls
-# stream surfaces. `tls-webpki-roots` supplies an explicit public trust-root
-# path for `wss://`; callers can instead pass their own `TlsConnector`.
-asupersync = { workspace = true, features = ["tls", "tls-webpki-roots"] }
+# WebSocket transport uses asupersync's native TCP and RFC 6455 surfaces. Its
+# Rustls stream surface (and the WebPKI roots) is selected by the `tls` feature.
+asupersync.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
@@ -64,6 +72,30 @@ required-features = ["legacy-2024-11-05"]
 name = "sse_close_budget"
 path = "tests/sse_close_budget.rs"
 required-features = ["legacy-2024-11-05"]
+
+# These four drive `GuardedHttpFetcher`/`GuardedRootSet`, which exist only with
+# `tls`. They carry no file-scope cfg (they cannot compile without TLS at all),
+# so the stanza is what keeps a TLS-free run from failing to build them, and
+# naming one explicitly without `tls` refuses loudly instead of passing empty.
+[[test]]
+name = "fnd_05_destination_classifier"
+path = "tests/fnd_05_destination_classifier.rs"
+required-features = ["tls"]
+
+[[test]]
+name = "fnd_05_guarded_fetch_request"
+path = "tests/fnd_05_guarded_fetch_request.rs"
+required-features = ["tls"]
+
+[[test]]
+name = "fnd_05_guarded_resolver_seam"
+path = "tests/fnd_05_guarded_resolver_seam.rs"
+required-features = ["tls"]
+
+[[test]]
+name = "fnd_05_iana_fence_sweep"
+path = "tests/fnd_05_iana_fence_sweep.rs"
+required-features = ["tls"]
 
 [lints]
 workspace = true

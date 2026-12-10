@@ -9,6 +9,14 @@
 //! - **HTTP**: Request/response and streamable-HTTP building blocks
 //! - **Memory**: In-process transport for tests and embedding
 //!
+//! # TLS
+//!
+//! `wss://` and the guarded `https://` fetcher need the default `tls` feature
+//! (asupersync's Rustls/ring stack plus bundled WebPKI roots). With it
+//! disabled the crate links no TLS implementation: plain `ws://` and
+//! `http://` work unchanged, the TLS-only APIs are absent, and a `wss://` URL
+//! is refused with [`TlsFeatureDisabled`] rather than downgraded.
+//!
 //! MCP 2026-07-28 support is under implementation and remains unverified. The
 //! public protocol constant is still `2024-11-05`; the transport inventory is
 //! not aggregate conformance or release evidence.
@@ -87,13 +95,16 @@ pub use codec::{Codec, CodecError, InvalidMessageKind};
 /// or qualify turnkey HTTP serving.
 pub use http::{
     GuardedHttpConfidentialResponse, GuardedHttpFetchError, GuardedHttpFetchPolicy,
-    GuardedHttpFetchResponse, GuardedHttpFetcher, GuardedHttpPeerProvenance, GuardedHttpRedirect,
-    GuardedHttpResolver, GuardedHttpsUrl, guarded_admit_native_response,
+    GuardedHttpFetchResponse, GuardedHttpPeerProvenance, GuardedHttpRedirect, GuardedHttpResolver,
+    GuardedHttpsUrl, guarded_admit_native_response,
 };
+/// The guarded HTTPS client. It holds a Rustls connector, so it exists only
+/// with the `tls` feature; see [`TlsFeatureDisabled`] for TLS-free builds.
+#[cfg(feature = "tls")]
+pub use http::{GuardedHttpFetcher, GuardedRootSet};
 pub use http::{
-    GuardedHttpRequest, GuardedRootSet, MAX_GUARDED_REQUEST_BODY_BYTES,
-    MAX_GUARDED_REQUEST_HEADER_VALUE_BYTES, MAX_GUARDED_ROOT_SET_CERTIFICATES,
-    guarded_encode_post_request,
+    GuardedHttpRequest, MAX_GUARDED_REQUEST_BODY_BYTES, MAX_GUARDED_REQUEST_HEADER_VALUE_BYTES,
+    MAX_GUARDED_ROOT_SET_CERTIFICATES, guarded_encode_post_request,
 };
 pub use http::{
     HttpError, HttpHandlerConfig, HttpMethod, HttpRequest, HttpRequestHandler, HttpResponse,
@@ -418,6 +429,20 @@ impl TransportError {
     pub fn is_closed(&self) -> bool {
         matches!(self, TransportError::Closed)
     }
+
+    /// Returns the refusal if this error reports a TLS endpoint requested from
+    /// a build without the `tls` feature.
+    ///
+    /// Such a refusal travels as [`TransportError::Io`] with
+    /// [`std::io::ErrorKind::Unsupported`], so callers that only match the
+    /// error kind keep working; this accessor recovers the typed value.
+    #[must_use]
+    pub fn tls_feature_disabled(&self) -> Option<&TlsFeatureDisabled> {
+        match self {
+            TransportError::Io(error) => error.get_ref()?.downcast_ref::<TlsFeatureDisabled>(),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for TransportError {
@@ -460,6 +485,56 @@ impl From<std::io::Error> for TransportError {
 impl From<CodecError> for TransportError {
     fn from(err: CodecError) -> Self {
         TransportError::Codec(err)
+    }
+}
+
+/// A `wss://` (or other TLS) endpoint was requested from a build of this crate
+/// without its `tls` feature.
+///
+/// Without `tls`, fastmcp-transport links no TLS implementation (no rustls,
+/// ring, or WebPKI roots), so it refuses the request with this error instead
+/// of connecting in plaintext. Plain `ws://` and `http://` are unaffected.
+/// Enable `fastmcp-transport/tls` (or `fastmcp-server/tls`, which implies it)
+/// to restore TLS.
+///
+/// The type exists in every build so code naming it compiles whichever way
+/// the feature resolves; a TLS-enabled build never produces it. Converted
+/// into [`TransportError::Io`] with [`std::io::ErrorKind::Unsupported`] and
+/// recoverable through [`TransportError::tls_feature_disabled`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlsFeatureDisabled {
+    scheme: &'static str,
+}
+
+impl TlsFeatureDisabled {
+    #[cfg(not(feature = "tls"))]
+    pub(crate) const fn new(scheme: &'static str) -> Self {
+        Self { scheme }
+    }
+
+    /// The URL scheme that was refused, such as `"wss"`.
+    #[must_use]
+    pub const fn scheme(&self) -> &'static str {
+        self.scheme
+    }
+}
+
+impl std::fmt::Display for TlsFeatureDisabled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:// requires TLS, but fastmcp-transport was built without its `tls` \
+             feature; enable `fastmcp-transport/tls` (or `fastmcp-server/tls`)",
+            self.scheme
+        )
+    }
+}
+
+impl std::error::Error for TlsFeatureDisabled {}
+
+impl From<TlsFeatureDisabled> for TransportError {
+    fn from(err: TlsFeatureDisabled) -> Self {
+        TransportError::Io(std::io::Error::new(std::io::ErrorKind::Unsupported, err))
     }
 }
 

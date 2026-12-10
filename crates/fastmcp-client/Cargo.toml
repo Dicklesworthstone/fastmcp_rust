@@ -35,7 +35,9 @@ websocket-experimental = ["fastmcp-transport/websocket-experimental"]
 [dependencies]
 fastmcp-core.workspace = true
 fastmcp-protocol.workspace = true
-fastmcp-transport.workspace = true
+# The client's HTTPS, OAuth and `wss://` paths require the transport's TLS
+# unconditionally; only server/transport stdio embeddings may omit it.
+fastmcp-transport = { workspace = true, features = ["tls"] }
 asupersync.workspace = true
 serde.workspace = true
 serde_json.workspace = true

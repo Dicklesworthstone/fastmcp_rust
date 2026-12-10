@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::io::AsyncWriteExt;
+#[cfg(feature = "tls")]
 use asupersync::tls::TlsAcceptor;
 use fastmcp_core::{CanonicalHttpUrl, McpError, McpResult, OperatorLifecycle};
 use fastmcp_protocol::protocol_policy::ProtocolPolicy;
@@ -114,7 +115,7 @@ pub struct BoundSecuredHttpServer {
     inner: BoundHttpServer,
     policy: Arc<HttpSecurityPolicy>,
     io: SecuredHttpIoLimits,
-    tls: Option<TlsAcceptor>,
+    tls: Option<tls::ListenerTls>,
 }
 
 impl Server {
@@ -126,7 +127,8 @@ impl Server {
     /// of the existing server body limit and policy body limit always wins.
     /// Host validation uses the configured public authority, never Forwarded.
     /// This API is plaintext, for example behind a trusted TLS terminator.
-    /// Use `bind_secured_https` for native TLS on the accepted sockets.
+    /// Use `bind_secured_https` (`tls` feature) for native TLS on the accepted
+    /// sockets.
     ///
     /// Unsupported protocol policies, route mismatches and co-hosted OAuth routes
     /// fail before a socket is bound or any startup hook runs.
@@ -144,7 +146,7 @@ impl Server {
         cx: &Cx,
         addr: impl Into<String>,
         policy: HttpSecurityPolicy,
-        tls: Option<TlsAcceptor>,
+        tls: Option<tls::ListenerTls>,
     ) -> McpResult<BoundSecuredHttpServer> {
         if cx.checkpoint().is_err() {
             return Err(McpError::request_cancelled());
@@ -240,6 +242,9 @@ impl Server {
     /// The caller must install a blocking pool for synchronous issuer policy;
     /// missing, stopped or saturated pool admission returns HTTP 503 without
     /// executing issuer work on the network executor.
+    ///
+    /// Requires the `tls` feature (on by default).
+    #[cfg(feature = "tls")]
     pub async fn bind_secured_https(
         self,
         cx: &Cx,
@@ -274,6 +279,9 @@ impl Server {
     }
 
     /// Binds and serves native HTTPS on the caller's runtime and shutdown scope.
+    ///
+    /// Requires the `tls` feature (on by default).
+    #[cfg(feature = "tls")]
     pub async fn serve_secured_https(
         self,
         cx: &Cx,
@@ -395,6 +403,9 @@ impl BoundSecuredHttpServer {
                     // control slot, but may never become protocol work later.
                     let mut admission = Some(admission);
                     let stream = match acceptor {
+                        #[cfg(not(feature = "tls"))]
+                        Some(never) => match never {},
+                        #[cfg(feature = "tls")]
                         Some(acceptor) => match tls::accept(
                             &connection_cx,
                             &stopping,

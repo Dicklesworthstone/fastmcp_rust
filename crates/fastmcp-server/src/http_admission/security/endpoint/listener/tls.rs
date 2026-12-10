@@ -4,24 +4,45 @@
 //! refusal. Timeout polling retains ONE handshake future; it never retries a
 //! partially completed handshake or falls back to plaintext. Established TLS
 //! enters the same HTTP authentication, dispatch and response owners as TCP.
+//!
+//! Without the `tls` feature only the plain-TCP half exists: there is no TLS
+//! variant to construct, so the listener cannot be bound for HTTPS at all.
 
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
 
-use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use asupersync::net::{OwnedReadHalf, OwnedWriteHalf, TcpStream};
+
+#[cfg(feature = "tls")]
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "tls")]
+use std::time::Duration;
+
+#[cfg(feature = "tls")]
+use asupersync::Cx;
+#[cfg(feature = "tls")]
 use asupersync::tls::{TlsAcceptor, TlsStream};
+#[cfg(feature = "tls")]
 use asupersync::types::Time;
+#[cfg(feature = "tls")]
 use fastmcp_core::{McpError, McpResult};
 
+#[cfg(feature = "tls")]
 use crate::{HTTP_ACCEPT_CANCEL_POLL, HttpListenerShutdown};
+
+/// The secured listener's TLS acceptor.
+#[cfg(feature = "tls")]
+pub(super) type ListenerTls = TlsAcceptor;
+/// Without the `tls` feature the acceptor type is uninhabited, so no TLS
+/// listener value can exist in a TLS-free build.
+#[cfg(not(feature = "tls"))]
+pub(super) type ListenerTls = std::convert::Infallible;
 
 /// This listener speaks only HTTP/1.1, and MCP POST effects are not replay-safe.
 /// Validate the actual immutable TLS configuration before binding a socket.
+#[cfg(feature = "tls")]
 pub(super) fn validate_acceptor(acceptor: &TlsAcceptor) -> McpResult<()> {
     let config = acceptor.config();
     if config.alpn_protocols.len() != 1 || config.alpn_protocols[0].as_slice() != b"http/1.1" {
@@ -37,6 +58,7 @@ pub(super) fn validate_acceptor(acceptor: &TlsAcceptor) -> McpResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "tls")]
 pub(super) async fn accept(
     cx: &Cx,
     shutdown: &HttpListenerShutdown,
@@ -88,6 +110,7 @@ pub(super) async fn accept(
     }
 }
 
+#[cfg(feature = "tls")]
 type SharedTls = Arc<Mutex<TlsStream<TcpStream>>>;
 
 /// Plain TCP keeps its native owned halves. TLS halves must share the TLS
@@ -95,6 +118,7 @@ type SharedTls = Arc<Mutex<TlsStream<TcpStream>>>;
 /// No I/O worker, forwarding socket or private runtime is created.
 pub(super) enum ConnectionIo {
     Plain(TcpStream),
+    #[cfg(feature = "tls")]
     Tls(SharedTls),
 }
 
@@ -108,6 +132,7 @@ impl ConnectionIo {
                     ConnectionWrite::Plain(writer),
                 )
             }
+            #[cfg(feature = "tls")]
             Self::Tls(stream) => (
                 ConnectionRead::Tls(Arc::clone(&stream)),
                 ConnectionWrite::Tls(stream),
@@ -121,6 +146,7 @@ impl ConnectionIo {
     pub(super) fn tls_close_handle(&self) -> Option<ConnectionWrite> {
         match self {
             Self::Plain(_) => None,
+            #[cfg(feature = "tls")]
             Self::Tls(stream) => Some(ConnectionWrite::Tls(Arc::clone(stream))),
         }
     }
@@ -128,11 +154,13 @@ impl ConnectionIo {
 
 pub(super) enum ConnectionRead {
     Plain(OwnedReadHalf),
+    #[cfg(feature = "tls")]
     Tls(SharedTls),
 }
 
 pub(super) enum ConnectionWrite {
     Plain(OwnedWriteHalf),
+    #[cfg(feature = "tls")]
     Tls(SharedTls),
 }
 
@@ -141,6 +169,7 @@ pub(super) enum ConnectionWrite {
 // await, so a pending peer read cannot block the response writer. Mutex, rather
 // than the runtime's RefCell-based borrowing split, keeps that task Send.
 // Poisoned TLS state is refused, never recovered and reused for cryptography.
+#[cfg(feature = "tls")]
 fn poll_tls<T>(
     stream: &SharedTls,
     poll: impl FnOnce(Pin<&mut TlsStream<TcpStream>>) -> Poll<io::Result<T>>,
@@ -159,6 +188,7 @@ impl AsyncRead for ConnectionIo {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            #[cfg(feature = "tls")]
             Self::Tls(stream) => poll_tls(stream, |stream| stream.poll_read(cx, buf)),
         }
     }
@@ -172,6 +202,7 @@ impl AsyncRead for ConnectionRead {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            #[cfg(feature = "tls")]
             Self::Tls(stream) => poll_tls(stream, |stream| stream.poll_read(cx, buf)),
         }
     }
@@ -185,6 +216,7 @@ impl AsyncWrite for ConnectionIo {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            #[cfg(feature = "tls")]
             Self::Tls(stream) => poll_tls(stream, |stream| stream.poll_write(cx, buf)),
         }
     }
@@ -192,6 +224,7 @@ impl AsyncWrite for ConnectionIo {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            #[cfg(feature = "tls")]
             Self::Tls(stream) => poll_tls(stream, |stream| stream.poll_flush(cx)),
         }
     }
@@ -199,6 +232,7 @@ impl AsyncWrite for ConnectionIo {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            #[cfg(feature = "tls")]
             Self::Tls(stream) => poll_tls(stream, |stream| stream.poll_shutdown(cx)),
         }
     }
@@ -212,6 +246,7 @@ impl AsyncWrite for ConnectionWrite {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            #[cfg(feature = "tls")]
             Self::Tls(stream) => poll_tls(stream, |stream| stream.poll_write(cx, buf)),
         }
     }
@@ -219,6 +254,7 @@ impl AsyncWrite for ConnectionWrite {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            #[cfg(feature = "tls")]
             Self::Tls(stream) => poll_tls(stream, |stream| stream.poll_flush(cx)),
         }
     }
@@ -226,12 +262,13 @@ impl AsyncWrite for ConnectionWrite {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            #[cfg(feature = "tls")]
             Self::Tls(stream) => poll_tls(stream, |stream| stream.poll_shutdown(cx)),
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tls"))]
 mod tests {
     use super::*;
     use asupersync::tls::{CertificateChain, PrivateKey, TlsAcceptorBuilder};

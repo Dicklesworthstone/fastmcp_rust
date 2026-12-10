@@ -513,7 +513,13 @@ jwt-resource-auth = [...]            # Inbound JWT/JWKS/introspection resource v
 oauth-client-credentials = [...]     # OAuth 2.1 client_credentials & private_key_jwt server paths
 enterprise-auth = [...]              # Enterprise-managed OIDC + SAML 2.0 client/resource policy
 websocket-experimental = [...]       # Native async WebSocket client & server (fastmcp-server/websocket)
-native-tls-roots = [...]             # Platform trust roots for outbound HTTPS
+native-tls-roots = [...]             # Platform trust roots for outbound HTTPS (implies tls)
+
+# fastmcp-transport / fastmcp-server (default-on; client, facade and CLI always enable it)
+tls = [...]                          # Rustls + WebPKI roots: native HTTPS listener, wss://,
+                                     # guarded HTTPS fetcher. Disable for a TLS-free (no ring/cc)
+                                     # stdio embedding; wss:// then fails typed (TlsFeatureDisabled).
+                                     # proxy, jwt-resource-auth (so enterprise-auth) imply it.
 extension-authoring = [...]          # Typed extension handler authoring
 testing = [...]                      # In-process Memory test client/server helpers (also testing-lab)
 
