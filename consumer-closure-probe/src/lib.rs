@@ -2020,17 +2020,51 @@ pub async fn probe_auto_websocket_facade_closure(
 }
 
 /// POSITIVE (all profiles, including `--no-default-features`) — proves
-/// `modern::ServerBuilder::{log_level, log_level_filter}` and
-/// `modern::Server::{logging_config, console_config}` are usable through
-/// `fastmcp_rust::modern` alone.
+/// `modern::ServerBuilder::{log_level, log_level_filter}`,
+/// `modern::Server::{logging_config, console_config, has_tools, has_resources,
+/// has_prompts, extension_handler_registry, extension_registry_receipt,
+/// display_stats}`, and module-local `modern::` signature types are usable
+/// through `fastmcp_rust::modern` alone.
 pub fn probe_modern_server_logging_and_config_facade_closure()
 -> (fastmcp_rust::modern::LoggingConfig, fastmcp_rust::modern::ConsoleConfig) {
-    use fastmcp_rust::modern::{ServerBuilder, logging};
+    use fastmcp_rust::modern::{
+        BoundBearerCredential, BoundStdioServer, FinalSubscriptionPublisher, HttpOperatorHandle,
+        HttpServerConfig, JsonRpcRequest, ListPromptsParams, ListResourceTemplatesParams,
+        ListResourcesParams, ListToolsParams, MemoryTransport, OAuthHttpRoutes, ServerBuilder,
+        SubscriptionListenHandle, Transport, logging,
+    };
+
+    let _: Option<(
+        BoundBearerCredential,
+        BoundStdioServer<std::io::Cursor<Vec<u8>>, Vec<u8>>,
+        FinalSubscriptionPublisher,
+        HttpOperatorHandle,
+        HttpServerConfig,
+        JsonRpcRequest,
+        ListPromptsParams,
+        ListResourceTemplatesParams,
+        ListResourcesParams,
+        ListToolsParams,
+        MemoryTransport,
+        OAuthHttpRoutes,
+        SubscriptionListenHandle,
+    )> = None;
+    fn assert_transport_trait<T: Transport>() {}
+    assert_transport_trait::<MemoryTransport>();
 
     let server = ServerBuilder::new("modern-log-probe", "1.0.0")
+        .without_stats()
         .log_level(logging::Level::Debug)
         .log_level_filter(logging::LevelFilter::Warn)
         .build();
+    let _ = (
+        server.has_tools(),
+        server.has_resources(),
+        server.has_prompts(),
+        server.extension_handler_registry(),
+        server.extension_registry_receipt(),
+    );
+    server.display_stats();
     (
         server.logging_config().clone(),
         server.console_config().clone(),
@@ -2039,9 +2073,11 @@ pub fn probe_modern_server_logging_and_config_facade_closure()
 
 /// POSITIVE (`readme-default`) — proves `auto::ServerBuilder`,
 /// `legacy_2024::ServerBuilder`, `auto::Server`, `legacy_2024::Server` expose
-/// `log_level`, `log_level_filter`, `logging_config`, and `console_config`, and
-/// (on Unix) `auto::ClientBuilder::connect_supervised_stdio_with_cx` resolves
-/// through `fastmcp_rust::auto` alone.
+/// `log_level`, `log_level_filter`, `logging_config`, `console_config`,
+/// `info`, `capabilities`, `has_tools`, `has_resources`, `has_prompts`,
+/// `display_stats`, extension inspection (on `auto`), module-local signature
+/// re-exports, and (on Unix) `auto::ClientBuilder::connect_supervised_stdio_with_cx`
+/// through `fastmcp_rust::auto` / `fastmcp_rust::legacy_2024` alone.
 #[cfg(feature = "readme-default")]
 pub async fn probe_auto_and_legacy_logging_and_supervised_stdio_closure(
     cx: &fastmcp_rust::Cx,
@@ -2049,17 +2085,55 @@ pub async fn probe_auto_and_legacy_logging_and_supervised_stdio_closure(
     fastmcp_rust::auto::LoggingConfig,
     fastmcp_rust::legacy_2024::LoggingConfig,
 ) {
+    let _: Option<(
+        fastmcp_rust::auto::BoundBearerCredential,
+        fastmcp_rust::auto::ConsoleConfig,
+        fastmcp_rust::auto::ExtensionId,
+        fastmcp_rust::auto::ExtensionRegistryReceipt,
+        fastmcp_rust::auto::ModernHttpExecutorError,
+        fastmcp_rust::auto::ServerStats,
+        fastmcp_rust::auto::StatsSnapshot,
+        fastmcp_rust::auto::SubscriptionListenHandle,
+        fastmcp_rust::legacy_2024::BoundedListPage<()>,
+        fastmcp_rust::legacy_2024::ListPageLimits,
+        fastmcp_rust::legacy_2024::RateLimitingMiddleware,
+        fastmcp_rust::legacy_2024::ResponseCachingMiddleware,
+        fastmcp_rust::legacy_2024::ServerHttpEndpoint,
+        fastmcp_rust::legacy_2024::StatsSnapshot,
+        fastmcp_rust::legacy_2024::TransformedTool,
+    )> = None;
+
     let auto_server = fastmcp_rust::auto::ServerBuilder::new("auto-log-probe", "1.0.0")
+        .without_stats()
         .log_level(fastmcp_rust::auto::logging::Level::Info)
         .log_level_filter(fastmcp_rust::auto::logging::LevelFilter::Error)
         .build();
-    let _auto_console = auto_server.console_config();
+    let _auto_console: &fastmcp_rust::auto::ConsoleConfig = auto_server.console_config();
+    let _auto_info: &fastmcp_rust::auto::ServerInfo = auto_server.info();
+    let _auto_caps: &fastmcp_rust::auto::ServerCapabilities = auto_server.capabilities();
+    let _ = (
+        auto_server.has_tools(),
+        auto_server.has_resources(),
+        auto_server.has_prompts(),
+        auto_server.extension_handler_registry(),
+        auto_server.extension_registry_receipt(),
+    );
+    auto_server.display_stats();
 
     let legacy_server = fastmcp_rust::legacy_2024::ServerBuilder::new("legacy-log-probe", "1.0.0")
+        .without_stats()
         .log_level(fastmcp_rust::legacy_2024::logging::Level::Info)
         .log_level_filter(fastmcp_rust::legacy_2024::logging::LevelFilter::Off)
         .build();
-    let _legacy_console = legacy_server.console_config();
+    let _legacy_console: &fastmcp_rust::legacy_2024::ConsoleConfig = legacy_server.console_config();
+    let _legacy_info: &fastmcp_rust::legacy_2024::ServerInfo = legacy_server.info();
+    let _legacy_caps: &fastmcp_rust::legacy_2024::ServerCapabilities = legacy_server.capabilities();
+    let _ = (
+        legacy_server.has_tools(),
+        legacy_server.has_resources(),
+        legacy_server.has_prompts(),
+    );
+    legacy_server.display_stats();
 
     #[cfg(unix)]
     if let Ok(policy) = fastmcp_rust::auto::StdioRestartPolicy::new(
@@ -2084,8 +2158,9 @@ pub async fn probe_auto_and_legacy_logging_and_supervised_stdio_closure(
 }
 
 /// POSITIVE (`websocket` + `readme-default` + `proxy` + `apps`) — proves the
-/// newly wired `auto::WebSocketClient` task-handle/driver, log-level, proxy,
-/// and MCP Apps methods resolve through `fastmcp_rust::auto` alone.
+/// newly wired `auto::WebSocketClient`, `modern::WebSocketClient`, and
+/// `legacy_2024::WebSocketClient` operational/task/Apps/log-level/proxy
+/// surfaces resolve through their respective era modules alone.
 #[cfg(all(
     feature = "websocket",
     feature = "readme-default",
@@ -2095,22 +2170,46 @@ pub async fn probe_auto_and_legacy_logging_and_supervised_stdio_closure(
 #[allow(clippy::too_many_arguments)]
 pub async fn probe_auto_websocket_full_parity_facade_closure(
     mut ws: fastmcp_rust::auto::WebSocketClient<std::io::Cursor<Vec<u8>>>,
-    cx: &fastmcp_rust::Cx,
+    modern_ws: &fastmcp_rust::modern::WebSocketClient<std::io::Cursor<Vec<u8>>>,
+    legacy_ws: &fastmcp_rust::legacy_2024::WebSocketClient<std::io::Cursor<Vec<u8>>>,
+    cx: &fastmcp_rust::auto::Cx,
     cancellation: &fastmcp_rust::auto::McpRequestCancellation,
     task_id: fastmcp_rust::auto::FinalTaskId,
     driver: &mut fastmcp_rust::auto::FinalTaskDriver,
     wait_policy: fastmcp_rust::auto::FinalTaskWaitPolicy,
     responses: fastmcp_rust::auto::FinalTaskInputResponses,
-    progress_marker: fastmcp_rust::ProgressMarker,
+    progress_marker: fastmcp_rust::auto::ProgressMarker,
     apps_transport: fastmcp_rust::auto::McpAppsInMemoryWireHostTransport,
     apps_config: fastmcp_rust::auto::McpAppsWireHostConfiguration,
-) -> Result<fastmcp_rust::ProxyClient, fastmcp_rust::McpError> {
-    let _: Option<fastmcp_rust::auto::McpAppsWebSocketClientWirePolicy<'_, std::io::Cursor<Vec<u8>>>> =
-        None;
-    let _ = ws.set_log_level(fastmcp_rust::LoggingLevel::Info);
+) -> Result<fastmcp_rust::auto::ProxyClient, fastmcp_rust::auto::McpError> {
+    let _: Option<(
+        fastmcp_rust::auto::McpAppsWebSocketClientWirePolicy<'_, std::io::Cursor<Vec<u8>>>,
+        fastmcp_rust::auto::WebSocketResponse,
+        fastmcp_rust::modern::WebSocketResponse,
+        fastmcp_rust::modern::ProxyClient,
+        fastmcp_rust::legacy_2024::WebSocketResponse,
+        fastmcp_rust::legacy_2024::ProxyClient,
+    )> = None;
+    let _ = (
+        ws.is_closed(),
+        ws.has_pending_protocol_work(),
+        modern_ws.is_closed(),
+        modern_ws.has_pending_protocol_work(),
+        legacy_ws.is_closed(),
+        legacy_ws.has_pending_protocol_work(),
+    );
+    let _ = ws.set_log_level(fastmcp_rust::auto::LoggingLevel::Info);
     let _ = ws
-        .set_legacy_log_level(cx, fastmcp_rust::LogLevel::Warning)
+        .set_legacy_log_level(cx, fastmcp_rust::auto::LogLevel::Warning)
         .await;
+    let _ = ws
+        .request_final_core_with_cancellation(
+            cx,
+            cancellation,
+            "tools/list",
+            fastmcp_rust::json!({}),
+        )
+        .await?;
     let _ = ws
         .call_tool_outcome(cx, "probe", fastmcp_rust::json!({}))
         .await?;

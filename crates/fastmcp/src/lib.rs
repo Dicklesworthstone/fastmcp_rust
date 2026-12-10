@@ -543,7 +543,8 @@ pub mod server {
         Router, ServerExtensionConfigurationError, ServerHttpEndpoint, ServerHttpEndpointError,
         ServerHttpEndpointResponse, ServerHttpRequestCancellation, ServerHttpSession,
         ServerHttpSseResponse, ServerLaunchPolicyError, ServerStats, Session, StaticTokenVerifier,
-        StatsSnapshot, StdioOperatorHandle, TagFilters, TokenAuthProvider, TokenVerifier,
+        StatsSnapshot, StdioOperatorHandle, SubscriptionListenHandle, TagFilters,
+        TokenAuthProvider, TokenVerifier,
         ToolErrorKind, ToolExecutionMode, ToolHandler, TrafficVerbosity,
         TransportElicitationSender, TransportRootsProvider, TransportSamplingSender, UriParams,
         caching, create_context_with_progress, create_context_with_progress_and_senders, oauth,
@@ -1369,43 +1370,51 @@ pub mod auto {
     #[cfg(feature = "tasks")]
     pub use fastmcp_client::StdioTaskSubscriptionEvent;
     pub use fastmcp_client::http_executor::{
-        ModernHttpExtensionEvent, ModernHttpExtensionExecution, ModernHttpFinalCoreEvent,
-        ModernHttpFinalCoreListenError, ModernHttpRequestControl, ModernHttpRequestExecution,
-        ModernHttpSubscriptionListenCollector, ModernHttpSubscriptionListenError,
-        ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionListener,
-        ModernHttpSubscriptionTermination,
+        ModernHttpExecutorError, ModernHttpExtensionEvent, ModernHttpExtensionExecution,
+        ModernHttpFinalCoreEvent, ModernHttpFinalCoreListenError, ModernHttpRequestControl,
+        ModernHttpRequestExecution, ModernHttpSubscriptionListenCollector,
+        ModernHttpSubscriptionListenError, ModernHttpSubscriptionListenEvent,
+        ModernHttpSubscriptionListener, ModernHttpSubscriptionTermination,
     };
     pub use fastmcp_client::http_executor::parameter_headers::{
         GatewayToolHeaders, MAX_TOOL_HEADER_REQUEST_BYTES, ReviewedToolHeaders,
         ToolHeaderDispatchError,
     };
+    pub use fastmcp_client::http_auth::BoundBearerCredential;
     pub use fastmcp_client::sse::{SseEndOfStream, SseLimits, SseParseError};
     pub use fastmcp_client::{
         Client, ClientHttpConnection, ClientHttpConnectionError, ClientHttpNegotiation,
         ClientHttpNegotiationDecision, ClientHttpNegotiationError, ClientHttpNegotiationState,
         ClientHttpResponse, ClientProtocolPlan, ClientProtocolPlanError, ClientSession,
-        CollectedCatalog, CompletionContext, CompletionParams, CompletionReference, HttpClient,
-        HttpClientError, HttpSubscriptionListener, HttpSubscriptionRecoveryError,
-        HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatch, HttpSubscriptionWatchEvent,
-        MAX_HTTP_EXECUTION_REQUEST_BYTES,
+        CollectedCatalog, CompletionContext, CompletionParams, CompletionReference,
+        FinalCacheStats, HttpClient, HttpClientError, HttpSubscriptionListener,
+        HttpSubscriptionRecoveryError, HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatch,
+        HttpSubscriptionWatchEvent, MAX_HTTP_EXECUTION_REQUEST_BYTES,
         MAX_HTTP_IN_FLIGHT_EXECUTIONS, MAX_HTTP_RETAINED_EXECUTION_BYTES,
         ModernElicitationRequestHandler, ModernRootsRequestHandler, ModernSamplingRequestHandler,
         MrtrInputResponses, MrtrResponderFuture, Request, RequestExecution, RequestExecutor,
-        ReverseRequest, ReverseRequestCancellation, ReverseRequestFuture, ReverseRequestHandlers,
-        RootsRequestHandler, SamplingRequestHandler, StdioRequestExecution, StdioRequestExecutor,
-        StdioSubscriptionEvent, SubscriptionFilter, SubscriptionListenCollector,
+        RequestTimeoutPolicy, ReverseRequest, ReverseRequestCancellation, ReverseRequestFuture,
+        ReverseRequestHandlers, RootsRequestHandler, SamplingRequestHandler,
+        StdioRequestExecution, StdioRequestExecutor, StdioSubscriptionEvent, SubscriptionFilter,
+        SubscriptionListenCollector, SubscriptionTimeoutPolicy,
     };
+    #[cfg(feature = "websocket-experimental")]
+    pub use fastmcp_client::WebSocketResponse;
     #[cfg(unix)]
     pub use fastmcp_client::{
         StdioInterruptedRequest, StdioProcessExit, StdioRecovery, StdioRestartError,
         StdioRestartPolicy, StdioSubscriptionRecovery, SupervisedStdioClient,
     };
-    pub use fastmcp_core::{CanonicalHttpUrl, Cx, McpError, McpRequestCancellation, McpResult, logging};
-    pub use fastmcp_server::LoggingConfig;
+    pub use fastmcp_core::trace::OutboundTraceDecision;
+    pub use fastmcp_core::{
+        CanonicalHttpUrl, Cx, McpContext, McpError, McpRequestCancellation, McpResult, logging,
+    };
+    pub use fastmcp_protocol::common_types::{LoggingLevel, RawIcon};
     pub use fastmcp_protocol::extensions::{
-        ClientExtensionDiscovery, ExtensionDescriptor, ExtensionDescriptorRegistry,
-        ExtensionNegotiationError, ExtensionSettings, ExtensionSettingsCompatibilityResolver,
-        ExtensionSettingsResolution, RejectingExtensionNegotiationResolver,
+        ClientExtensionDiscovery, ExtensionDescriptor, ExtensionDescriptorRegistry, ExtensionId,
+        ExtensionNegotiationError, ExtensionRegistryReceipt, ExtensionSettings,
+        ExtensionSettingsCompatibilityResolver, ExtensionSettingsResolution,
+        NegotiatedExtensionSet, RejectingExtensionNegotiationResolver, ServerExtensionDiscovery,
     };
     pub use fastmcp_protocol::protocol_policy::{
         HttpEndpointBundle, HttpEndpointBundleError, ProtocolEra, ProtocolPolicy, ProtocolVersion,
@@ -1419,14 +1428,48 @@ pub mod auto {
         ElicitRequestedSchema, ElicitResult, ElicitationCapability, ElicitationRequiredErrorData,
         FinalCallToolResult, FinalCoreResult, FinalCoreResultType, FinalCreateMessageParams,
         FinalCreateMessageResult, FinalEmbeddedRootsListParams, FinalEmbeddedRootsListResult,
-        FinalGetPromptResult, FinalReadResourceResult, FinalRequestMeta, FormElicitationCapability,
-        JsonRpcRequest, JsonRpcResponse, RequestId, ReversibleResourceTemplate, Role, Root,
-        RootsCapability, SamplingCapability, SchemaAdmissionError, SchemaRegistryError,
-        SchemaRegistryLimits, SchemaResourceRegistry, TemplateValue, TemplateValues, UriTemplate,
-        UriTemplateError, UriTemplateExpansionLimits, UrlElicitationCapability, ValidationError,
-        ValidationResult, admit_final_form_schema, admit_final_schema, validate_final_core_result,
+        FinalGetPromptResult, FinalProgressNotificationParams, FinalReadResourceResult,
+        FinalRequestMeta, FinalResourceTemplate, FormElicitationCapability, InputRequiredResult,
+        JsonRpcRequest, JsonRpcResponse, ListPromptsParams, ListResourceTemplatesParams,
+        ListResourcesParams, ListToolsParams, LogLevel, ProgressMarker, RequestId,
+        ReversibleResourceTemplate, Role, Root, RootsCapability, SamplingCapability,
+        SchemaAdmissionError, SchemaRegistryError, SchemaRegistryLimits, SchemaResourceRegistry,
+        ServerCapabilities, ServerDiscoverResult, ServerInfo, ServerNotification, TemplateValue,
+        TemplateValues, UriTemplate, UriTemplateError, UriTemplateExpansionLimits,
+        UrlElicitationCapability, ValidationError, ValidationResult, admit_final_form_schema,
+        admit_final_schema, validate_final_core_result,
     };
+    pub use fastmcp_server::caching::ResponseCachingMiddleware;
+    #[cfg(feature = "extension-authoring")]
+    pub use fastmcp_server::extensions::authoring::ExtensionRegistration;
+    pub use fastmcp_server::http_admission::security::scope_policy::request::ScopeRequestPolicy;
+    pub use fastmcp_server::http_admission::security::scope_policy::request::operation::OperationScopePolicy;
+    pub use fastmcp_server::oauth::OAuthHttpRoutes;
+    #[cfg(feature = "apps")]
+    pub use fastmcp_server::providers::McpAppsUiResource;
+    pub use fastmcp_server::rate_limiting::RateLimitingMiddleware;
+    pub use fastmcp_server::transform::TransformedTool;
+    pub use fastmcp_server::{
+        AuthProvider, BannerStyle, BoundStdioServer, CompletionHandler, ConsoleConfig,
+        DuplicateBehavior, ExtensionHandlerRegistry, FinalSubscriptionPublisher,
+        HttpOperatorHandle, HttpServerConfig, HttpServerShutdown, LoggingConfig, Middleware,
+        NotificationSender, PromptHandler, ResourceHandler, ServerExtensionConfigurationError,
+        ServerHttpEndpoint, ServerHttpEndpointError, ServerStats, StatsSnapshot,
+        SubscriptionListenHandle, ToolHandler, TrafficVerbosity,
+    };
+    #[cfg(feature = "tasks")]
+    pub use fastmcp_server::{
+        ApplicationTaskSupervisor, FileFinalTaskStore, FinalTaskRuntime, FinalTaskSnapshot,
+        TaskAccessAuthorizer, TaskExecutionAuthorizer,
+    };
+    #[cfg(feature = "proxy")]
+    pub use fastmcp_server::{ProxyCatalog, ProxyClient, ProxyTypedCatalog};
+    #[cfg(all(feature = "proxy", feature = "tasks"))]
+    pub use fastmcp_server::ProxyTaskRetentionPolicy;
+    #[cfg(feature = "websocket-experimental")]
+    pub use fastmcp_server::{BoundWebSocketServer, WebSocketServerShutdown};
     pub use fastmcp_transport::Transport;
+    pub use fastmcp_transport::memory::MemoryTransport;
     pub use serde_json::{Map as JsonMap, Value as JsonValue};
 
     #[cfg(feature = "tasks")]
@@ -1573,6 +1616,22 @@ pub mod auto {
             self.inner.selected_protocol_era()
         }
 
+        /// Whether the connection has entered terminal shutdown.
+        #[must_use]
+        pub const fn is_closed(&self) -> bool {
+            self.inner.is_closed()
+        }
+
+        /// Whether request, subscription, retirement, or callback ownership remains.
+        ///
+        /// Callers transferring an idle connection via [`Self::into_proxy`] can
+        /// check this predicate first; `false` indicates no local protocol work
+        /// remains bound to this owner.
+        #[must_use]
+        pub fn has_pending_protocol_work(&self) -> bool {
+            self.inner.has_pending_protocol_work()
+        }
+
         /// Reports whether complete-result caching is enabled on this connection.
         /// Only the modern era uses the cache; exact-2024 calls remain uncached.
         #[must_use]
@@ -1612,6 +1671,23 @@ pub mod auto {
             IO: Send + 'static,
         {
             self.inner.request_with_raw_result(cx, method, params).await
+        }
+
+        /// Sends one modern core request under a caller-owned cancellation domain
+        /// on an Auto-selected MCP 2026-07-28 WebSocket session.
+        pub async fn request_final_core_with_cancellation(
+            &mut self,
+            cx: &Cx,
+            cancellation: &McpRequestCancellation,
+            method: &str,
+            parameters: JsonValue,
+        ) -> McpResult<FinalCoreResult>
+        where
+            IO: Send + 'static,
+        {
+            self.inner
+                .request_final_core_with_cancellation(cx, cancellation, method, parameters)
+                .await
         }
 
         /// Proves the peer is answering in the era Auto negotiation selected:
@@ -3088,8 +3164,13 @@ pub mod auto {
             Self::from_inner(self.inner.capabilities(capabilities))
         }
 
-        /// Configures exact-2024 reverse request handlers for a selected or
-        /// Auto-fallback legacy connection.
+        /// Configures modern and/or exact-2024 reverse request handlers for an
+        /// Auto-negotiated connection.
+        ///
+        /// Use [`ReverseRequestHandlers::with_modern_sampling_create_message`],
+        /// [`ReverseRequestHandlers::with_modern_roots_list`], or
+        /// [`ReverseRequestHandlers::with_modern_elicitation_create`] for modern
+        /// sessions, and the legacy setters for exact-2024 fallback sessions.
         #[must_use]
         pub fn reverse_request_handlers(self, handlers: ReverseRequestHandlers) -> Self {
             Self::from_inner(self.inner.reverse_request_handlers(handlers))
@@ -4092,6 +4173,53 @@ pub mod auto {
             self.inner.stats_collector()
         }
 
+        /// Returns the configured server identity metadata.
+        #[must_use]
+        pub fn info(&self) -> &ServerInfo {
+            self.inner.info()
+        }
+
+        /// Returns the configured server capabilities.
+        #[must_use]
+        pub fn capabilities(&self) -> &ServerCapabilities {
+            self.inner.capabilities()
+        }
+
+        /// Returns whether this server has registered tools.
+        #[must_use]
+        pub fn has_tools(&self) -> bool {
+            self.inner.has_tools()
+        }
+
+        /// Returns whether this server has registered resources or templates.
+        #[must_use]
+        pub fn has_resources(&self) -> bool {
+            self.inner.has_resources()
+        }
+
+        /// Returns whether this server has registered prompts.
+        #[must_use]
+        pub fn has_prompts(&self) -> bool {
+            self.inner.has_prompts()
+        }
+
+        /// Returns the installed frozen extension handler registry, if configured.
+        #[must_use]
+        pub fn extension_handler_registry(&self) -> Option<&ExtensionHandlerRegistry> {
+            self.inner.extension_handler_registry()
+        }
+
+        /// Returns the canonical descriptor receipt for the installed extension registry.
+        #[must_use]
+        pub fn extension_registry_receipt(&self) -> Option<&ExtensionRegistryReceipt> {
+            self.inner.extension_registry_receipt()
+        }
+
+        /// Renders a Rich server statistics panel to stderr when stats are enabled.
+        pub fn display_stats(&self) {
+            self.inner.display_stats();
+        }
+
         /// Returns the active server logging configuration.
         #[must_use]
         pub fn logging_config(&self) -> &crate::LoggingConfig {
@@ -4461,7 +4589,8 @@ pub mod modern {
         FinalSubscriptionsListenParams, FinalSubscriptionsListenResult, FinalTool,
         FinalToolAnnotations, FinalToolChoice, FinalToolChoiceMode, FormElicitationCapability,
         HEADER_MISMATCH_ERROR_CODE, HeaderMismatchError, HeaderMismatchReason, IncludeContext,
-        InputRequiredResult, MAX_RESULT_CONTAINER_MEMBERS, MAX_RESULT_DEPTH,
+        InputRequiredResult, JsonRpcRequest, ListPromptsParams, ListResourceTemplatesParams,
+        ListResourcesParams, ListToolsParams, MAX_RESULT_CONTAINER_MEMBERS, MAX_RESULT_DEPTH,
         MAX_RESULT_ENCODED_BYTES, MAX_RESULT_NUMBER_BYTES, MAX_RESULT_STRING_BYTES,
         MCP_METHOD_HEADER, MCP_NAME_HEADER, MCP_PROTOCOL_VERSION_HEADER,
         MISSING_REQUIRED_CLIENT_CAPABILITY_ERROR_CODE, MetadataView,
@@ -4579,26 +4708,31 @@ pub mod modern {
         ENTERPRISE_AUTHORIZATION_EXTENSION_ID, EnterpriseAuthProvider,
         EnterpriseResourceConfiguration, EnterpriseResourceError, EnterpriseResourcePolicy,
     };
+    pub use fastmcp_client::http_auth::BoundBearerCredential;
+    #[cfg(feature = "websocket-experimental")]
+    pub use fastmcp_client::WebSocketResponse;
     pub use fastmcp_server::caching::ResponseCachingMiddleware;
+    pub use fastmcp_server::oauth::OAuthHttpRoutes;
     pub use fastmcp_server::providers;
     pub use fastmcp_server::rate_limiting::{
         RateLimitingMiddleware, SlidingWindowRateLimitingMiddleware,
     };
     pub use fastmcp_server::transform::{ArgTransform, TransformedTool, TransformedToolBuilder};
     pub use fastmcp_server::{
-        AuthProvider, AuthRequest, BannerStyle, BoxFuture, CompletionHandler, ConsoleConfig,
-        DuplicateBehavior, ExtensionHandler, ExtensionHandlerInvocationError, ExtensionHandlerKey,
-        ExtensionHandlerLookupError, ExtensionHandlerRegistrationError, ExtensionHandlerRegistry,
-        FinalElicitation, FinalElicitationContextExt, FinalMethodOutcome,
-        FinalResourceReadCacheHintProvenance, FinalRoots, FinalRootsContextExt, FinalSampling,
-        FinalSamplingContextExt, FinalToolOutcome, FinalToolSchemaAuthority,
-        HttpNonquiescentShutdown, HttpServerShutdown, HttpShutdownSettlement, LifespanHooks,
-        LoggingConfig, Middleware, MiddlewareDecision, MountResult, PendingRequests,
-        ProgressNotificationSender, PromptHandler, RequestSender, ResourceHandler,
-        ServerExtensionConfigurationError, ServerHttpEndpoint, ServerHttpEndpointError,
-        ServerStats, ShutdownHook, StartupHook, StatsSnapshot, TagFilters, ToolErrorKind,
-        ToolExecutionMode, ToolHandler, TrafficVerbosity, TransportElicitationSender,
-        TransportRootsProvider, TransportSamplingSender, UriParams, create_context_with_progress,
+        AuthProvider, AuthRequest, BannerStyle, BoundStdioServer, BoxFuture, CompletionHandler,
+        ConsoleConfig, DuplicateBehavior, ExtensionHandler, ExtensionHandlerInvocationError,
+        ExtensionHandlerKey, ExtensionHandlerLookupError, ExtensionHandlerRegistrationError,
+        ExtensionHandlerRegistry, FinalElicitation, FinalElicitationContextExt,
+        FinalMethodOutcome, FinalResourceReadCacheHintProvenance, FinalRoots, FinalRootsContextExt,
+        FinalSampling, FinalSamplingContextExt, FinalSubscriptionPublisher, FinalToolOutcome,
+        FinalToolSchemaAuthority, HttpNonquiescentShutdown, HttpOperatorHandle, HttpServerConfig,
+        HttpServerShutdown, HttpShutdownSettlement, LifespanHooks, LoggingConfig, Middleware,
+        MiddlewareDecision, MountResult, PendingRequests, ProgressNotificationSender,
+        PromptHandler, RequestSender, ResourceHandler, ServerExtensionConfigurationError,
+        ServerHttpEndpoint, ServerHttpEndpointError, ServerStats, ShutdownHook, StartupHook,
+        StatsSnapshot, SubscriptionListenHandle, TagFilters, ToolErrorKind, ToolExecutionMode,
+        ToolHandler, TrafficVerbosity, TransportElicitationSender, TransportRootsProvider,
+        TransportSamplingSender, UriParams, create_context_with_progress,
     };
     #[cfg(feature = "websocket-experimental")]
     pub use fastmcp_server::{
@@ -4608,9 +4742,10 @@ pub mod modern {
         StreamableHttpRequestIngress, StreamableHttpRequestResponseMessage,
         StreamableHttpRequestResponseSender,
     };
+    pub use fastmcp_transport::memory::MemoryTransport;
     pub use fastmcp_transport::{
         ModernHttpRequestAdmission, SendPermit, StreamableHttpRequestResponseStream,
-        StreamableHttpResponseStream, StreamableHttpTransport, TransportError,
+        StreamableHttpResponseStream, StreamableHttpTransport, Transport, TransportError,
     };
     pub use serde_json::{Map as JsonMap, Value as JsonValue};
 
@@ -4731,8 +4866,9 @@ pub mod modern {
     pub use fastmcp_server::ProxyWebSocketClient;
     #[cfg(feature = "proxy")]
     pub use fastmcp_server::{
-        FinalProgressCallback, ProxyHttpUpstreamConfig, ProxyMemoryClient, ProxyUpstreamAdapter,
-        ProxyUpstreamBinding, ProxyUpstreamBindingRegistry,
+        FinalProgressCallback, ProxyCatalog, ProxyClient, ProxyHttpUpstreamConfig,
+        ProxyMemoryClient, ProxyTypedCatalog, ProxyUpstreamAdapter, ProxyUpstreamBinding,
+        ProxyUpstreamBindingRegistry,
     };
     #[cfg(all(feature = "proxy", feature = "tasks"))]
     pub use fastmcp_server::{
@@ -5310,6 +5446,22 @@ pub mod modern {
             &self,
         ) -> fastmcp_protocol::protocol_policy::ProtocolEra {
             self.inner.selected_protocol_era()
+        }
+
+        /// Whether the connection has entered terminal shutdown.
+        #[must_use]
+        pub const fn is_closed(&self) -> bool {
+            self.inner.is_closed()
+        }
+
+        /// Whether request, subscription, retirement, or callback ownership remains.
+        ///
+        /// Callers transferring an idle connection via [`Self::into_proxy`] can
+        /// check this predicate first; `false` indicates no local protocol work
+        /// remains bound to this owner.
+        #[must_use]
+        pub fn has_pending_protocol_work(&self) -> bool {
+            self.inner.has_pending_protocol_work()
         }
 
         /// Reports whether complete catalog/resource results are cached locally.
@@ -12144,6 +12296,41 @@ pub mod modern {
             self.inner.stats_collector()
         }
 
+        /// Returns whether this server has registered tools.
+        #[must_use]
+        pub fn has_tools(&self) -> bool {
+            self.inner.has_tools()
+        }
+
+        /// Returns whether this server has registered resources or templates.
+        #[must_use]
+        pub fn has_resources(&self) -> bool {
+            self.inner.has_resources()
+        }
+
+        /// Returns whether this server has registered prompts.
+        #[must_use]
+        pub fn has_prompts(&self) -> bool {
+            self.inner.has_prompts()
+        }
+
+        /// Returns the installed frozen extension handler registry, if configured.
+        #[must_use]
+        pub fn extension_handler_registry(&self) -> Option<&ExtensionHandlerRegistry> {
+            self.inner.extension_handler_registry()
+        }
+
+        /// Returns the canonical descriptor receipt for the installed extension registry.
+        #[must_use]
+        pub fn extension_registry_receipt(&self) -> Option<&ExtensionRegistryReceipt> {
+            self.inner.extension_registry_receipt()
+        }
+
+        /// Renders a Rich server statistics panel to stderr when stats are enabled.
+        pub fn display_stats(&self) {
+            self.inner.display_stats();
+        }
+
         /// Returns the active server logging configuration.
         #[must_use]
         pub fn logging_config(&self) -> &LoggingConfig {
@@ -12376,14 +12563,16 @@ pub mod modern {
 #[cfg(feature = "legacy-2024-11-05")]
 pub mod legacy_2024 {
     pub use fastmcp_client::{
-        CreateMessageParams as LegacyCreateMessageParams,
-        CreateMessageResult as LegacyCreateMessageResult, HttpClientError,
+        BoundedListPage, CreateMessageParams as LegacyCreateMessageParams,
+        CreateMessageResult as LegacyCreateMessageResult, HttpClientError, ListPageLimits,
         ListRootsParams as LegacyListRootsParams, ListRootsResult as LegacyListRootsResult,
         RequestTimeoutPolicy, RequestTimeoutSource, ReverseRequest, ReverseRequestCancellation,
         ReverseRequestFuture, ReverseRequestHandlers as LegacyReverseRequestHandlers,
         RootsRequestHandler as LegacyRootsRequestHandler,
         SamplingRequestHandler as LegacySamplingRequestHandler,
     };
+    #[cfg(feature = "websocket-experimental")]
+    pub use fastmcp_client::WebSocketResponse;
     pub use fastmcp_core::{
         CanonicalHttpUrl, ClientRoot, Cx, McpContext, McpError, McpOutcome, McpRequestCancellation,
         McpResult, RootsProvider, logging,
@@ -12423,16 +12612,28 @@ pub mod legacy_2024 {
         LegacyServerAdapterInstalledReceipt as ServerAdapterInstalledReceipt,
         legacy_2024_a_digest_preimage, legacy_2024_b_digest_preimage,
     };
+    pub use fastmcp_server::caching::ResponseCachingMiddleware;
+    pub use fastmcp_server::http_admission::security::scope_policy::request::ScopeRequestPolicy;
+    pub use fastmcp_server::http_admission::security::scope_policy::request::operation::OperationScopePolicy;
+    pub use fastmcp_server::oauth::OAuthHttpRoutes;
+    pub use fastmcp_server::rate_limiting::RateLimitingMiddleware;
+    pub use fastmcp_server::transform::TransformedTool;
     pub use fastmcp_server::{
-        AuthProvider, BannerStyle, CompletionHandler, ConsoleConfig, DuplicateBehavior,
-        HttpNonquiescentShutdown, HttpServerShutdown, HttpShutdownSettlement, LoggingConfig,
-        Middleware, PromptHandler, ResourceHandler, ServerLaunchPolicyError, ToolErrorKind,
-        ToolExecutionMode, ToolHandler, TrafficVerbosity, UriParams,
+        AuthProvider, BannerStyle, BoundStdioServer, CompletionHandler, ConsoleConfig,
+        DuplicateBehavior, HttpNonquiescentShutdown, HttpOperatorHandle, HttpServerConfig,
+        HttpServerShutdown, HttpShutdownSettlement, LoggingConfig, Middleware, PromptHandler,
+        ResourceHandler, ServerHttpEndpoint, ServerHttpEndpointError, ServerLaunchPolicyError,
+        ServerStats, StatsSnapshot, ToolErrorKind, ToolExecutionMode, ToolHandler,
+        TrafficVerbosity, UriParams,
     };
+    #[cfg(feature = "proxy")]
+    pub use fastmcp_server::{ProxyCatalog, ProxyClient, ProxyTypedCatalog};
     #[cfg(feature = "websocket-experimental")]
     pub use fastmcp_server::{
         BoundWebSocketServer, WebSocketNonquiescentShutdown, WebSocketServerShutdown,
     };
+    pub use fastmcp_transport::Transport;
+    pub use fastmcp_transport::memory::MemoryTransport;
     pub use fastmcp_transport::sse::{
         LegacySseClientTransport, LegacySseMessagePost, LegacySsePostSink, LegacySseServerTransport,
     };
@@ -13321,6 +13522,41 @@ pub mod legacy_2024 {
         #[must_use]
         pub fn stats_collector(&self) -> Option<&crate::ServerStats> {
             self.inner.stats_collector()
+        }
+
+        /// Returns the configured server identity metadata.
+        #[must_use]
+        pub fn info(&self) -> &ServerInfo {
+            self.inner.info()
+        }
+
+        /// Returns the configured server capabilities.
+        #[must_use]
+        pub fn capabilities(&self) -> &ServerCapabilities {
+            self.inner.capabilities()
+        }
+
+        /// Returns whether this server has registered tools.
+        #[must_use]
+        pub fn has_tools(&self) -> bool {
+            self.inner.has_tools()
+        }
+
+        /// Returns whether this server has registered resources or templates.
+        #[must_use]
+        pub fn has_resources(&self) -> bool {
+            self.inner.has_resources()
+        }
+
+        /// Returns whether this server has registered prompts.
+        #[must_use]
+        pub fn has_prompts(&self) -> bool {
+            self.inner.has_prompts()
+        }
+
+        /// Renders a Rich server statistics panel to stderr when stats are enabled.
+        pub fn display_stats(&self) {
+            self.inner.display_stats();
         }
 
         /// Returns the active server logging configuration.
@@ -14999,6 +15235,18 @@ pub mod legacy_2024 {
             self.inner.session().instructions()
         }
 
+        /// Whether the connection has entered terminal shutdown.
+        #[must_use]
+        pub const fn is_closed(&self) -> bool {
+            self.inner.is_closed()
+        }
+
+        /// Whether request, subscription, retirement, or callback ownership remains.
+        #[must_use]
+        pub fn has_pending_protocol_work(&self) -> bool {
+            self.inner.has_pending_protocol_work()
+        }
+
         /// Structurally closes the connection through the caller Cx.
         pub async fn close(&mut self, cx: &Cx) -> McpResult<()> {
             self.inner.close(cx).await
@@ -16556,9 +16804,9 @@ pub mod prelude {
     pub use crate::{
         // Context and errors
         AccessToken,
+        AdmittedFinalFormSchema,
         AdmittedSchema,
         ArgTransform,
-        AdmittedFinalFormSchema,
         AsyncStdioClient,
         AsyncStdioClientBuilder,
         AsyncStdioExtensionEvent,

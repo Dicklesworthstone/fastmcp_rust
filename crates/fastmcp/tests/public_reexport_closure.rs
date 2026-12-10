@@ -3838,6 +3838,10 @@ fn facade_server_log_level_config_inspection_and_mount_uri_preservation_closure(
             auto_off.logging_config().level,
             fastmcp_rust::auto::logging::LevelFilter::Off
         );
+        assert_eq!(
+            auto_off.console_config().log_level,
+            fastmcp_rust::auto::logging::LevelFilter::Off
+        );
 
         let legacy_err =
             fastmcp_rust::legacy_2024::ServerBuilder::new("legacy-log-error", "1.0.0")
@@ -3858,6 +3862,10 @@ fn facade_server_log_level_config_inspection_and_mount_uri_preservation_closure(
                 .build();
         assert_eq!(
             legacy_off.logging_config().level,
+            fastmcp_rust::legacy_2024::logging::LevelFilter::Off
+        );
+        assert_eq!(
+            legacy_off.console_config().log_level,
             fastmcp_rust::legacy_2024::logging::LevelFilter::Off
         );
     }
@@ -4000,4 +4008,295 @@ fn facade_server_log_level_config_inspection_and_mount_uri_preservation_closure(
             .expect("join mount server")
             .expect("mount server settled cleanly");
     });
+}
+
+/// Live consumer-position proof for `Server::{has_tools, has_resources,
+/// has_prompts, display_stats, extension_handler_registry,
+/// extension_registry_receipt}` (plus `info` and `capabilities` on `auto` and
+/// `legacy_2024`), exercising both positive registrations and RH-5 empty/uninstalled
+/// negatives using module-local imports across `modern`, `auto`, and `legacy_2024`.
+#[test]
+fn facade_server_capability_inspection_extension_receipt_and_display_stats_closure() {
+    use std::collections::{BTreeMap, HashMap};
+
+    use fastmcp_rust::modern::{
+        ExtensionDescriptor, ExtensionDescriptorRegistry, ExtensionDirection,
+        ExtensionFallbackPolicy, ExtensionHandlerRegistry, ExtensionHttpEraDisposition,
+        ExtensionId, ExtensionMethodDescriptor, ExtensionNegotiationResolver,
+        ExtensionSettingsSchema, McpContext, McpResult, PromptHandler,
+        RejectingExtensionNegotiationResolver, ResourceHandler, ServerBuilder,
+        ServerExtensionDiscovery, ToolHandler,
+    };
+    use fastmcp_rust::{Content, Prompt, PromptMessage, Resource, ResourceContent, Role, Tool, json};
+
+    let build_inspect_descriptors = || {
+        let id = ExtensionId::parse("com.example/inspect").expect("inspect extension ID is valid");
+        let mut registry = ExtensionDescriptorRegistry::new();
+        registry
+            .register(ExtensionDescriptor {
+                id,
+                client_settings: ExtensionSettingsSchema {
+                    schema_id: "inspect-client-settings-v1".to_owned(),
+                    codec_id: "inspect-client-codec-v1".to_owned(),
+                },
+                server_settings: ExtensionSettingsSchema {
+                    schema_id: "inspect-server-settings-v1".to_owned(),
+                    codec_id: "inspect-server-codec-v1".to_owned(),
+                },
+                resolver: ExtensionNegotiationResolver {
+                    id: "inspect-settings-v1".to_owned(),
+                    version: 1,
+                    fallback: ExtensionFallbackPolicy::RejectOneSided,
+                },
+                method: Some(ExtensionMethodDescriptor {
+                    name: "example/inspectEcho".to_owned(),
+                    direction: ExtensionDirection::ClientToServer,
+                    http_era_disposition: Some(ExtensionHttpEraDisposition::ModernExclusive),
+                    legacy_fallback: false,
+                }),
+                notification: None,
+                result_discriminator: None,
+                routing_headers: Vec::new(),
+                stdio_correlation: None,
+            })
+            .expect("inspect extension descriptor registers cleanly");
+        registry
+    };
+
+    struct InspectTool;
+    impl ToolHandler for InspectTool {
+        fn definition(&self) -> Tool {
+            Tool {
+                name: "inspect_ping".to_owned(),
+                description: Some("inspection tool".to_owned()),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                icon: None,
+                version: None,
+                tags: vec![],
+                annotations: None,
+            }
+        }
+
+        fn call(&self, _ctx: &McpContext, _arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+            Ok(vec![Content::Text {
+                text: "ok".to_owned(),
+            }])
+        }
+    }
+
+    struct InspectResource;
+    impl ResourceHandler for InspectResource {
+        fn definition(&self) -> Resource {
+            Resource {
+                uri: "mcp://inspect/doc".to_owned(),
+                name: "doc".to_owned(),
+                description: None,
+                mime_type: Some("text/plain".to_owned()),
+                icon: None,
+                version: None,
+                tags: vec![],
+            }
+        }
+
+        fn read(&self, _ctx: &McpContext) -> McpResult<Vec<ResourceContent>> {
+            Ok(vec![ResourceContent {
+                uri: "mcp://inspect/doc".to_owned(),
+                mime_type: Some("text/plain".to_owned()),
+                text: Some("doc".to_owned()),
+                blob: None,
+            }])
+        }
+    }
+
+    struct InspectPrompt;
+    impl PromptHandler for InspectPrompt {
+        fn definition(&self) -> Prompt {
+            Prompt {
+                name: "inspect_prompt".to_owned(),
+                description: Some("inspection prompt".to_owned()),
+                arguments: vec![],
+                icon: None,
+                version: None,
+                tags: vec![],
+            }
+        }
+
+        fn get(
+            &self,
+            _ctx: &McpContext,
+            _arguments: HashMap<String, String>,
+        ) -> McpResult<Vec<PromptMessage>> {
+            Ok(vec![PromptMessage {
+                role: Role::User,
+                content: Content::Text {
+                    text: "hello".to_owned(),
+                },
+            }])
+        }
+    }
+
+    // RH-5 NEGATIVE (modern): empty server reports all capability flags false
+    // and only the profile's default extension state (0 / None without `tasks`,
+    // or 1 default official Tasks descriptor with `tasks`); `display_stats` is
+    // a clean no-op when stats collection is disabled.
+    let empty_modern = ServerBuilder::new("modern-empty", "0.1.0")
+        .without_stats()
+        .build();
+    assert!(!empty_modern.has_tools());
+    assert!(!empty_modern.has_resources());
+    assert!(!empty_modern.has_prompts());
+    #[cfg(feature = "tasks")]
+    let empty_modern_receipt = {
+        assert!(empty_modern.extension_handler_registry().is_some());
+        let receipt = empty_modern
+            .extension_registry_receipt()
+            .expect("default Tasks runtime freezes its extension receipt");
+        assert_eq!(receipt.descriptor_count(), 1);
+        receipt.clone()
+    };
+    #[cfg(not(feature = "tasks"))]
+    {
+        assert!(empty_modern.extension_handler_registry().is_none());
+        assert!(empty_modern.extension_registry_receipt().is_none());
+    }
+    assert!(empty_modern.stats().is_none());
+    empty_modern.display_stats();
+
+    // POSITIVE (modern): registered tool/resource/prompt and custom extension
+    // descriptor surface true flags plus frozen handler registry & receipt with
+    // strictly incremented descriptor count and distinct digest.
+    let handlers = ExtensionHandlerRegistry::new(build_inspect_descriptors());
+    let full_modern = ServerBuilder::new("modern-full", "1.2.3")
+        .tool(InspectTool)
+        .resource(InspectResource)
+        .prompt(InspectPrompt)
+        .extension_registry(
+            handlers,
+            ServerExtensionDiscovery {
+                extensions: BTreeMap::new(),
+            },
+            RejectingExtensionNegotiationResolver,
+        )
+        .expect("modern extension_registry installs cleanly")
+        .build();
+    assert!(full_modern.has_tools());
+    assert!(full_modern.has_resources());
+    assert!(full_modern.has_prompts());
+    assert!(full_modern.extension_handler_registry().is_some());
+    let modern_receipt = full_modern
+        .extension_registry_receipt()
+        .expect("installed extension registry must expose a frozen receipt");
+    #[cfg(feature = "tasks")]
+    {
+        assert_eq!(modern_receipt.descriptor_count(), 2);
+        assert_ne!(
+            modern_receipt.digest(),
+            empty_modern_receipt.digest(),
+            "adding a custom extension descriptor must change the frozen receipt digest"
+        );
+    }
+    #[cfg(not(feature = "tasks"))]
+    assert_eq!(modern_receipt.descriptor_count(), 1);
+    assert_ne!(modern_receipt.digest(), &[0_u8; 32]);
+    assert!(full_modern.stats().is_some());
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    {
+        // Pure `fastmcp_rust::auto` consumer path (module-local closure proof).
+        use fastmcp_rust::auto::{
+            ExtensionHandlerRegistry as AutoHandlers,
+            RejectingExtensionNegotiationResolver as AutoResolver,
+            ServerBuilder as AutoServerBuilder, ServerCapabilities as AutoCapabilities,
+            ServerExtensionDiscovery as AutoDiscovery, ServerInfo as AutoInfo,
+        };
+
+        let empty_auto = AutoServerBuilder::new("auto-empty", "0.2.0")
+            .without_stats()
+            .build();
+        let info: &AutoInfo = empty_auto.info();
+        let caps: &AutoCapabilities = empty_auto.capabilities();
+        assert_eq!(info.name, "auto-empty");
+        assert_eq!(info.version, "0.2.0");
+        assert!(caps.tools.is_none());
+        assert!(!empty_auto.has_tools());
+        assert!(!empty_auto.has_resources());
+        assert!(!empty_auto.has_prompts());
+        #[cfg(feature = "tasks")]
+        assert_eq!(
+            empty_auto
+                .extension_registry_receipt()
+                .expect("auto default Tasks receipt")
+                .descriptor_count(),
+            1
+        );
+        #[cfg(not(feature = "tasks"))]
+        {
+            assert!(empty_auto.extension_handler_registry().is_none());
+            assert!(empty_auto.extension_registry_receipt().is_none());
+        }
+        empty_auto.display_stats();
+
+        let full_auto = AutoServerBuilder::new("auto-full", "2.0.0")
+            .tool(InspectTool)
+            .resource(InspectResource)
+            .prompt(InspectPrompt)
+            .extension_registry(
+                AutoHandlers::new(build_inspect_descriptors()),
+                AutoDiscovery {
+                    extensions: BTreeMap::new(),
+                },
+                AutoResolver,
+            )
+            .expect("auto extension_registry installs cleanly")
+            .build();
+        assert_eq!(full_auto.info().name, "auto-full");
+        assert!(full_auto.capabilities().tools.is_some());
+        assert!(full_auto.has_tools());
+        assert!(full_auto.has_resources());
+        assert!(full_auto.has_prompts());
+        assert!(full_auto.extension_handler_registry().is_some());
+        let auto_receipt = full_auto
+            .extension_registry_receipt()
+            .expect("auto extension registry must expose a frozen receipt");
+        assert_eq!(
+            auto_receipt.descriptor_count(),
+            modern_receipt.descriptor_count()
+        );
+        assert_eq!(
+            auto_receipt.digest(),
+            modern_receipt.digest(),
+            "identical descriptor sets must freeze to identical deterministic digests"
+        );
+
+        // Pure `fastmcp_rust::legacy_2024` consumer path.
+        use fastmcp_rust::legacy_2024::{
+            ServerBuilder as LegacyServerBuilder, ServerCapabilities as LegacyCapabilities,
+            ServerInfo as LegacyInfo,
+        };
+
+        let empty_legacy = LegacyServerBuilder::new("legacy-empty", "0.3.0")
+            .without_stats()
+            .build();
+        let legacy_info: &LegacyInfo = empty_legacy.info();
+        let legacy_caps: &LegacyCapabilities = empty_legacy.capabilities();
+        assert_eq!(legacy_info.name, "legacy-empty");
+        assert_eq!(legacy_info.version, "0.3.0");
+        assert!(legacy_caps.tools.is_none());
+        assert!(!empty_legacy.has_tools());
+        assert!(!empty_legacy.has_resources());
+        assert!(!empty_legacy.has_prompts());
+        empty_legacy.display_stats();
+
+        let full_legacy = LegacyServerBuilder::new("legacy-full", "3.0.0")
+            .tool(InspectTool)
+            .resource(InspectResource)
+            .prompt(InspectPrompt)
+            .build();
+        assert_eq!(full_legacy.info().name, "legacy-full");
+        assert!(full_legacy.capabilities().tools.is_some());
+        assert!(full_legacy.has_tools());
+        assert!(full_legacy.has_resources());
+        assert!(full_legacy.has_prompts());
+    }
 }
