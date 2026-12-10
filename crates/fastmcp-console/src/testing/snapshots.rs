@@ -338,17 +338,17 @@ impl SnapshotTest {
 /// Truncates a string for display in error messages.
 fn truncate_for_display(s: &str, max_len: usize) -> &str {
     if s.len() <= max_len {
-        s
-    } else {
-        // Find a safe truncation point (don't split UTF-8)
-        let truncate_at = s
-            .char_indices()
-            .take_while(|(i, _)| *i < max_len - 3)
-            .last()
-            .map(|(i, c)| i + c.len_utf8())
-            .unwrap_or(max_len - 3);
-        &s[..truncate_at]
+        return s;
     }
+    // Find a safe truncation point that preserves UTF-8 boundaries and leaves
+    // room for the caller's trailing "..." ellipsis.
+    let budget = max_len.saturating_sub(3);
+    let truncate_at = s
+        .char_indices()
+        .take_while(|(i, c)| i + c.len_utf8() <= budget)
+        .last()
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    &s[..truncate_at]
 }
 
 /// Convenience macro for snapshot tests.
@@ -554,6 +554,27 @@ mod tests {
             truncate_for_display("a longer string that needs truncation", 20).len(),
             17
         );
+    }
+
+    #[test]
+    fn test_truncate_for_display_handles_small_limits_and_multibyte_boundaries() {
+        // Small limits below the 3-byte ellipsis reserve must not underflow.
+        assert_eq!(truncate_for_display("abcd", 0), "");
+        assert_eq!(truncate_for_display("abcd", 1), "");
+        assert_eq!(truncate_for_display("abcd", 2), "");
+        assert_eq!(truncate_for_display("abcd", 3), "");
+        assert_eq!(truncate_for_display("abcd", 4), "a");
+
+        // Exact fit returns the original string unchanged even for multibyte UTF-8.
+        assert_eq!(truncate_for_display("🦀", 4), "🦀");
+
+        // Multibyte characters whose end exceeds `max_len - 3` must not be included.
+        assert_eq!(truncate_for_display("a🦀b", 5), "a");
+        assert_eq!(truncate_for_display("🦀abc", 4), "");
+        assert_eq!(truncate_for_display("🦀abc", 6), "");
+        assert_eq!(truncate_for_display("🦀abc", 7), "🦀");
+        assert_eq!(truncate_for_display("aé!", 5), "a");
+        assert_eq!(truncate_for_display("aé!!", 6), "aé");
     }
 
     #[test]
