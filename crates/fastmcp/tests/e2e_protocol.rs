@@ -71,6 +71,8 @@
 //! path, a different mechanism entirely. A later green on this target is NOT evidence that
 //! the connect problem is solved, and the must-run-alone rule above still stands.
 
+#![recursion_limit = "256"]
+
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;

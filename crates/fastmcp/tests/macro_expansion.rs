@@ -7764,10 +7764,20 @@ mod qualified_schema_types {
         schema.validate(&omitted).unwrap();
         serde_json::from_value::<Arguments>(omitted).unwrap();
 
+        // A 1-element JSON array is rejected by the object schema of `domain::Vec<u8>`,
+        // even though Serde's derived struct `Deserialize` accepts a 1-element sequence
+        // positionally.
+        let mut single_element_array = valid.clone();
+        *single_element_array.pointer_mut("/vector").unwrap() = json!([255]);
+        assert!(
+            schema.validate(&single_element_array).is_err(),
+            "/vector single-element array: {single_element_array}"
+        );
+
         for (path, wrong) in [
             ("/choice", json!("Denied")),
             ("/recursive/next/count", json!(256)),
-            ("/vector", json!([255])),
+            ("/vector", json!([255, 1])),
             ("/vector/item", json!(256)),
             ("/required", json!(7)),
             ("/nullable", json!("Denied")),
@@ -9908,4 +9918,242 @@ fn resource_vec_resource_content_binary() {
     assert_eq!(contents.len(), 1);
     assert!(contents[0].text.is_none());
     assert_eq!(contents[0].blob.as_deref(), Some("AQID"));
+}
+
+// ============================================================================
+// Raw identifier support across #[tool], #[resource], and #[prompt]
+// ============================================================================
+
+#[tool(defaults(type = "json", r#match = "exact"))]
+fn r#type(r#type: String, r#match: Option<String>, r#in: i32) -> String {
+    format!("{}:{}:{}", r#type, r#match.unwrap_or_default(), r#in)
+}
+
+#[resource(uri = "items://{type}/{match}")]
+fn r#match(r#type: String, r#match: String) -> String {
+    format!("{}/{}", r#type, r#match)
+}
+
+#[prompt(defaults(type = "brief"))]
+fn r#in(r#type: String, r#ref: String) -> Vec<PromptMessage> {
+    vec![PromptMessage {
+        role: Role::User,
+        content: Content::Text {
+            text: format!("{}:{}", r#type, r#ref),
+        },
+    }]
+}
+
+#[test]
+fn raw_identifier_tool_resource_and_prompt_use_unraw_wire_names() {
+    // Tool: function name `r#type` -> handler `Type`, tool name `"type"`,
+    // schema properties `"type"`, `"match"`, `"in"`, required `["in"]`.
+    let tool = Type;
+    let tool_def = tool.definition();
+    assert_eq!(tool_def.name, "type");
+    let props = tool_def.input_schema["properties"]
+        .as_object()
+        .expect("tool input schema has properties");
+    assert!(props.contains_key("type"));
+    assert!(props.contains_key("match"));
+    assert!(props.contains_key("in"));
+    assert!(!props.contains_key("r#type"));
+    assert!(!props.contains_key("r#match"));
+    assert!(!props.contains_key("r#in"));
+    assert_eq!(tool_def.input_schema["required"], json!(["in"]));
+
+    let ctx = McpContext::new(Cx::for_testing(), 1);
+    let defaulted = tool.call(&ctx, json!({ "in": 7 })).unwrap();
+    assert!(
+        matches!(defaulted.as_slice(), [Content::Text { text }] if text == "json:exact:7"),
+        "unexpected defaulted tool content: {defaulted:?}"
+    );
+    let explicit = tool
+        .call(&ctx, json!({ "type": "yaml", "match": "prefix", "in": 9 }))
+        .unwrap();
+    assert!(
+        matches!(explicit.as_slice(), [Content::Text { text }] if text == "yaml:prefix:9"),
+        "unexpected explicit tool content: {explicit:?}"
+    );
+    let missing = tool
+        .call(&ctx, json!({ "type": "yaml" }))
+        .expect_err("missing required raw-ident parameter must fail");
+    assert!(
+        missing.message.contains("missing required parameter: in"),
+        "{}",
+        missing.message
+    );
+    assert!(!missing.message.contains("r#in"), "{}", missing.message);
+
+    // Resource: `fn r#match` -> `MatchResource`, name `"match"`, template binds `{type}` and `{match}`.
+    let resource = MatchResource;
+    let resource_def = resource.definition();
+    assert_eq!(resource_def.name, "match");
+    assert_eq!(
+        resource.template().expect("template resource").uri_template,
+        "items://{type}/{match}"
+    );
+    let mut uri_params = std::collections::HashMap::new();
+    uri_params.insert("type".to_string(), "book".to_string());
+    uri_params.insert("match".to_string(), "42".to_string());
+    let contents = resource
+        .read_with_uri(&ctx, "items://book/42", &uri_params)
+        .unwrap();
+    assert_eq!(contents[0].text.as_deref(), Some("book/42"));
+    let missing_uri = resource
+        .read_with_uri(&ctx, "items://book/42", &std::collections::HashMap::new())
+        .expect_err("missing raw-ident uri param must fail");
+    assert!(
+        missing_uri.message.contains("missing uri parameter: type"),
+        "{}",
+        missing_uri.message
+    );
+    assert!(
+        !missing_uri.message.contains("r#type"),
+        "{}",
+        missing_uri.message
+    );
+
+    // Prompt: `fn r#in` -> `InPrompt`, name `"in"`, args `"type"` (defaulted) and `"ref"` (required).
+    let prompt = InPrompt;
+    let prompt_def = prompt.definition();
+    assert_eq!(prompt_def.name, "in");
+    assert_eq!(prompt_def.arguments.len(), 2);
+    assert_eq!(prompt_def.arguments[0].name, "type");
+    assert!(!prompt_def.arguments[0].required);
+    assert_eq!(prompt_def.arguments[1].name, "ref");
+    assert!(prompt_def.arguments[1].required);
+
+    let mut prompt_args = std::collections::HashMap::new();
+    prompt_args.insert("ref".to_string(), "main".to_string());
+    let messages = prompt.get(&ctx, prompt_args).unwrap();
+    assert!(
+        matches!(&messages[0].content, Content::Text { text } if text == "brief:main"),
+        "unexpected prompt content: {:?}",
+        messages[0].content
+    );
+    let missing_prompt = prompt
+        .get(&ctx, std::collections::HashMap::new())
+        .expect_err("missing required raw-ident prompt arg must fail");
+    assert!(
+        missing_prompt
+            .message
+            .contains("missing required argument: ref"),
+        "{}",
+        missing_prompt.message
+    );
+    assert!(
+        !missing_prompt.message.contains("r#ref"),
+        "{}",
+        missing_prompt.message
+    );
+}
+
+// ============================================================================
+// Relative self:: / super:: paths in #[tool(output_schema = ...)]
+// ============================================================================
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    JsonSchema,
+)]
+struct RelativeParentOutput {
+    parent_value: String,
+}
+
+fn relative_parent_error_mapper(_kind: fastmcp_rust::ToolErrorKind) -> Option<serde_json::Value> {
+    Some(json!({ "parent_value": "mapped-error" }))
+}
+
+mod relative_output_schema_nested {
+    use super::*;
+
+    #[derive(
+        Debug,
+        Clone,
+        PartialEq,
+        Eq,
+        serde::Serialize,
+        serde::Deserialize,
+        JsonSchema,
+    )]
+    pub struct LocalNestedOutput {
+        pub local_count: u32,
+    }
+
+    pub fn local_inline_output_schema() -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "inline_ok": { "type": "boolean" }
+            },
+            "required": ["inline_ok"]
+        })
+    }
+
+    #[tool(
+        output_schema = super::RelativeParentOutput,
+        error_mapper = super::relative_parent_error_mapper
+    )]
+    pub fn with_parent_output() -> McpResult<super::RelativeParentOutput> {
+        Ok(super::RelativeParentOutput {
+            parent_value: "from-parent".to_string(),
+        })
+    }
+
+    #[tool(output_schema = self::LocalNestedOutput)]
+    pub fn with_self_output() -> McpResult<self::LocalNestedOutput> {
+        Ok(self::LocalNestedOutput { local_count: 3 })
+    }
+
+    #[tool(output_schema = self::local_inline_output_schema())]
+    pub fn with_self_inline_output() -> serde_json::Value {
+        json!({ "inline_ok": true })
+    }
+}
+
+#[test]
+fn tool_output_schema_resolves_self_and_super_paths_at_declaration_site() {
+    let parent_handler = relative_output_schema_nested::WithParentOutput;
+    let parent_schema = parent_handler
+        .output_schema()
+        .expect("super:: typed output schema resolves");
+    assert_eq!(parent_handler.definition().output_schema, Some(parent_schema.clone()));
+    assert!(parent_schema["properties"].get("parent_value").is_some());
+    assert_eq!(
+        parent_handler.final_tool_error_structured_content(fastmcp_rust::ToolErrorKind::Handler),
+        Some(json!({ "parent_value": "mapped-error" }))
+    );
+
+    let self_handler = relative_output_schema_nested::WithSelfOutput;
+    let self_schema = self_handler
+        .output_schema()
+        .expect("self:: typed output schema resolves");
+    assert_eq!(self_handler.definition().output_schema, Some(self_schema.clone()));
+    assert!(self_schema["properties"].get("local_count").is_some());
+
+    let inline_handler = relative_output_schema_nested::WithSelfInlineOutput;
+    let inline_schema = inline_handler
+        .output_schema()
+        .expect("self:: inline output schema resolves");
+    assert_eq!(
+        inline_handler.definition().output_schema,
+        Some(inline_schema.clone())
+    );
+    assert!(inline_schema["properties"].get("inline_ok").is_some());
+
+    let ctx = McpContext::new(Cx::for_testing(), 1);
+    let content = parent_handler.call(&ctx, json!({})).unwrap();
+    assert!(
+        matches!(
+            content.as_slice(),
+            [Content::Text { text }] if text == r#"{"parent_value":"from-parent"}"#
+        ),
+        "unexpected relative parent output content: {content:?}"
+    );
 }

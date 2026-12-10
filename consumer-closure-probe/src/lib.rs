@@ -106,6 +106,78 @@ async fn notes() -> String {
     "notes".to_string()
 }
 
+/// Facade-only consumer proof for `#[derive(JsonSchema)]` (with native
+/// integers, `Option`, `Vec`, and raw identifiers), relative `self::` typed
+/// `output_schema` + `error_mapper`, inline `serde_json::json!` `output_schema`
+/// without a direct `serde_json` dependency, and raw-identifier handler/arg
+/// names across `#[tool]`, `#[resource]`, and `#[prompt]`.
+#[derive(JsonSchema)]
+pub struct ProbeSchemaOutput {
+    pub count: i32,
+    pub total: u64,
+    pub note: Option<String>,
+    pub items: Vec<u32>,
+    pub r#type: String,
+}
+
+impl fastmcp_rust::serde::Serialize for ProbeSchemaOutput {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: fastmcp_rust::serde::Serializer,
+    {
+        use fastmcp_rust::serde::ser::SerializeStruct as _;
+
+        let mut state = serializer.serialize_struct("ProbeSchemaOutput", 5)?;
+        state.serialize_field("count", &self.count)?;
+        state.serialize_field("total", &self.total)?;
+        state.serialize_field("note", &self.note)?;
+        state.serialize_field("items", &self.items)?;
+        state.serialize_field("type", &self.r#type)?;
+        state.end()
+    }
+}
+
+fn probe_schema_error_mapper(_kind: fastmcp_rust::ToolErrorKind) -> Option<JsonValue> {
+    None
+}
+
+#[tool(
+    defaults(type = "json"),
+    output_schema = self::ProbeSchemaOutput,
+    error_mapper = self::probe_schema_error_mapper
+)]
+fn r#type(r#type: String) -> McpResult<self::ProbeSchemaOutput> {
+    Ok(self::ProbeSchemaOutput {
+        count: 1,
+        total: 1,
+        note: None,
+        items: vec![1],
+        r#type,
+    })
+}
+
+#[tool(output_schema = serde_json::json!({
+    "type": "object",
+    "properties": { "ok": { "type": "boolean" } },
+    "required": ["ok"]
+}))]
+fn probe_inline_output_schema() -> JsonValue {
+    fastmcp_rust::json!({ "ok": true })
+}
+
+#[resource(uri = "probe://items/{type}")]
+fn r#match(r#type: String) -> String {
+    r#type
+}
+
+#[prompt(defaults(type = "brief"))]
+fn r#in(r#type: String) -> Vec<PromptMessage> {
+    vec![PromptMessage {
+        role: Role::User,
+        content: Content::Text { text: r#type },
+    }]
+}
+
 // ---------------------------------------------------------------------------
 // 2. The builder path the README documents, with all three handlers attached.
 // ---------------------------------------------------------------------------
@@ -126,10 +198,15 @@ pub fn build_server() -> fastmcp_rust::auto::Server {
 /// ModernOnly counterpart, compiled unconditionally — including under
 /// `--no-default-features` where `legacy-2024-11-05` and `tasks` are both off.
 pub fn build_modern_server() -> fastmcp_rust::modern::Server {
+    let _ = ProbeSchemaOutput::json_schema();
     fastmcp_rust::modern::ServerBuilder::new("consumer-closure-probe-modern", "0.13.0")
         .tool(Echo)
+        .tool(Type)
+        .tool(ProbeInlineOutputSchema)
         .prompt(ReviewPrompt)
+        .prompt(InPrompt)
         .resource(NotesResource)
+        .resource(MatchResource)
         .instructions("ModernOnly consumer-closure probe; not a shipped server.")
         .build()
 }

@@ -72,6 +72,7 @@ use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
+use syn::ext::IdentExt as _;
 use syn::spanned::Spanned as _;
 use syn::{
     Attribute, FnArg, Ident, ItemFn, Lit, LitStr, Meta, Pat, Token, Type, parse::Parse,
@@ -471,10 +472,14 @@ fn parse_duration_to_millis(s: &str) -> Result<u64, String> {
 
     let mut total_millis: u64 = 0;
     let mut current_num = String::new();
+    let mut number_has_separator = false;
     let mut chars = s.chars().peekable();
 
     while let Some(c) = chars.next() {
         if c.is_ascii_digit() {
+            if number_has_separator {
+                return Err("whitespace cannot split the digits of a duration number".to_string());
+            }
             current_num.push(c);
         } else if c.is_ascii_alphabetic() {
             if current_num.is_empty() {
@@ -519,8 +524,9 @@ fn parse_duration_to_millis(s: &str) -> Result<u64, String> {
                 .checked_add(millis)
                 .ok_or_else(|| "duration overflow".to_string())?;
             current_num.clear();
+            number_has_separator = false;
         } else if c.is_whitespace() {
-            continue;
+            number_has_separator |= !current_num.is_empty();
         } else {
             return Err(format!("unexpected character '{c}'"));
         }
@@ -620,6 +626,19 @@ mod duration_parse_tests {
     #[test]
     fn parse_trimmed_input() {
         assert_eq!(parse_duration_to_millis("  10s  "), Ok(10_000));
+    }
+
+    #[test]
+    fn parse_duration_rejects_whitespace_inside_numeric_tokens() {
+        assert_eq!(parse_duration_to_millis("1 h 30 m"), Ok(5_400_000));
+        for split in ["1 0s", "5 00ms", "1h 3 0m", "1\t0s"] {
+            let err = parse_duration_to_millis(split)
+                .expect_err("whitespace inside numeric digits must fail");
+            assert_eq!(
+                err,
+                "whitespace cannot split the digits of a duration number"
+            );
+        }
     }
 }
 
@@ -4600,10 +4619,17 @@ impl Parse for ToolAttrs {
                     let content;
                     syn::parenthesized!(content in input);
                     while !content.is_empty() {
-                        let key: Ident = content.parse()?;
+                        let key = content.call(Ident::parse_any)?;
+                        let key_name = unraw_schema_name(&key);
+                        if defaults.contains_key(&key_name) {
+                            return Err(syn::Error::new(
+                                key.span(),
+                                format!("duplicate default for parameter `{key_name}`"),
+                            ));
+                        }
                         content.parse::<Token![=]>()?;
                         let lit: Lit = content.parse()?;
-                        defaults.insert(key.to_string(), lit);
+                        defaults.insert(key_name, lit);
                         if !content.is_empty() {
                             content.parse::<Token![,]>()?;
                         }
@@ -4929,7 +4955,7 @@ fn generate_tool_input_schema_override(
 ) -> (TokenStream2, TokenStream2) {
     // Relative paths belong to the declaration site, not the generated child
     // module. Keep the exact value for admission by the existing router.
-    let helper = format_ident!("__fastmcp_tool_input_schema_{}", fn_name);
+    let helper = format_ident!("__fastmcp_tool_input_schema_{}", unraw_schema_name(fn_name));
     (
         quote! {
             #[doc(hidden)]
@@ -4958,7 +4984,7 @@ fn generate_tool_input_schema(
     let property_entries: Vec<TokenStream2> = params
         .iter()
         .map(|(name, ty, doc, default_expr)| {
-            let name_str = name.to_string();
+            let name_str = unraw_schema_name(name);
             // Handler parameters name concrete types rather than generic
             // parameters belonging to a deriving item.
             let schema = type_to_json_schema(ty, &[]);
@@ -5341,6 +5367,67 @@ mod tool_input_schema_override_tests {
             );
         }
     }
+
+    #[test]
+    fn raw_identifier_defaults_and_input_schema_strip_raw_prefix() {
+        let attrs = syn::parse_str::<ToolAttrs>(r#"defaults(type = "json", r#match = "exact")"#)
+            .expect("keyword and raw-identifier default names parse");
+        assert!(attrs.defaults.contains_key("type"));
+        assert!(attrs.defaults.contains_key("match"));
+
+        let dup_err = syn::parse_str::<ToolAttrs>(r#"defaults(type = "a", r#type = "b")"#)
+            .expect_err("duplicate normalized default name must be rejected");
+        assert!(
+            dup_err
+                .to_string()
+                .contains("duplicate default for parameter `type`")
+        );
+
+        let prompt_attrs =
+            syn::parse_str::<super::PromptAttrs>(r#"defaults(type = "short", r#ref = "main")"#)
+                .expect("prompt keyword and raw-identifier default names parse");
+        assert!(prompt_attrs.defaults.contains_key("type"));
+        assert!(prompt_attrs.defaults.contains_key("ref"));
+
+        let prompt_dup_err =
+            syn::parse_str::<super::PromptAttrs>(r#"defaults(type = "a", r#type = "b")"#)
+                .expect_err("duplicate prompt default name must be rejected");
+        assert!(
+            prompt_dup_err
+                .to_string()
+                .contains("duplicate default for parameter `type`")
+        );
+
+        let function: syn::Ident = syn::parse_quote!(r#type);
+        let parameter: syn::Ident = syn::parse_quote!(r#type);
+        let ty: syn::Type = syn::parse_quote!(String);
+        let expr: syn::Expr = syn::parse_quote!(self::arguments_schema());
+        let (helper, definition) = generate_tool_input_schema(
+            &function,
+            Some(&expr),
+            &[(&parameter, &ty, None, None)],
+            &["type".to_owned()],
+            &quote!(::serde_json),
+        );
+        let helper_str = helper.to_string();
+        assert!(helper_str.contains("__fastmcp_tool_input_schema_type"));
+        assert!(!helper_str.contains("r#type"));
+        assert_eq!(
+            definition.to_string(),
+            quote!(super::__fastmcp_tool_input_schema_type()).to_string(),
+        );
+
+        let (_, inferred) = generate_tool_input_schema(
+            &function,
+            None,
+            &[(&parameter, &ty, None, None)],
+            &["type".to_owned()],
+            &quote!(::serde_json),
+        );
+        let inferred_str = inferred.to_string();
+        assert!(inferred_str.contains("\"type\""));
+        assert!(!inferred_str.contains("r#type"));
+    }
 }
 
 /// Defines a tool handler.
@@ -5475,11 +5562,11 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
     };
 
     let fn_name = &input_fn.sig.ident;
-    let fn_name_str = fn_name.to_string();
+    let fn_name_str = unraw_schema_name(fn_name);
 
     // Generate handler struct name (PascalCase)
     let handler_name = format_ident!("{}", to_pascal_case(&fn_name_str));
-    let impl_module = format_ident!("__fastmcp_tool_{}", fn_name);
+    let impl_module = format_ident!("__fastmcp_tool_{}", fn_name_str);
 
     // Get tool name (from attr or function name)
     let tool_name = attrs.name.unwrap_or_else(|| fn_name_str.clone());
@@ -5516,23 +5603,32 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
         quote! {}
     };
 
-    // Parse output_schema attribute
-    let (output_schema_field, output_schema_method) =
+    // Parse output_schema attribute beside the user's function so relative
+    // `self::` and `super::` paths resolve at the declaration site rather than
+    // inside the generated implementation module.
+    let (output_schema_helper, output_schema_field, output_schema_method) =
         if let Some(ref schema_expr) = attrs.output_schema {
-            let definition_schema =
+            let schema_value =
                 output_schema_value(output_schema_source(schema_expr, &input_fn.sig.output));
-            let handler_schema =
-                output_schema_value(output_schema_source(schema_expr, &input_fn.sig.output));
+            let helper = format_ident!("__fastmcp_tool_output_schema_{}", fn_name_str);
             (
-                quote! { Some(#definition_schema) },
+                quote! {
+                    #[doc(hidden)]
+                    fn #helper() -> #serde_json::Value {
+                        #[allow(unused_imports)]
+                        use #serde_json as serde_json;
+                        #schema_value
+                    }
+                },
+                quote! { Some(super::#helper()) },
                 quote! {
                     fn output_schema(&self) -> Option<serde_json::Value> {
-                        Some(#handler_schema)
+                        Some(super::#helper())
                     }
                 },
             )
         } else {
-            (quote! { None }, quote! {})
+            (TokenStream2::new(), quote! { None }, quote! {})
         };
 
     // Resolve relative mapper paths beside the user's function, before entering
@@ -5540,7 +5636,7 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
     let (error_mapper_helper, error_mapper_method) = attrs.error_mapper.as_ref().map_or_else(
         || (TokenStream2::new(), TokenStream2::new()),
         |mapper| {
-            let helper = format_ident!("__fastmcp_tool_error_mapper_{}", fn_name);
+            let helper = format_ident!("__fastmcp_tool_error_mapper_{}", fn_name_str);
             (
                 quote! {
                     #[doc(hidden)]
@@ -5614,62 +5710,72 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut expects_context = false;
 
     for (i, arg) in input_fn.sig.inputs.iter().enumerate() {
-        if let FnArg::Typed(pat_type) = arg {
-            // Skip the first parameter if it looks like a context
-            if i == 0 && is_mcp_context_ref(pat_type.ty.as_ref()) {
-                expects_context = true;
-                continue;
-            }
-
-            if is_mrtr_completed_inputs_option_ref(pat_type.ty.as_ref()) {
-                let Pat::Ident(pat_ident) = pat_type.pat.as_ref() else {
-                    return syn::Error::new_spanned(
-                        &pat_type.pat,
-                        "MRTR resume input must use an identifier pattern",
-                    )
-                    .to_compile_error()
-                    .into();
-                };
-                if mrtr_resume_param.is_some() {
-                    return syn::Error::new_spanned(
-                        &pat_type.ty,
-                        "a handler may have only one MRTR resume input",
-                    )
-                    .to_compile_error()
-                    .into();
-                }
-                let param_name = &pat_ident.ident;
-                mrtr_resume_param = Some((param_name, pat_type.ty.as_ref()));
-                call_param_names.push(mrtr_binding.clone());
-                continue;
-            }
-            if contains_mrtr_completed_inputs(pat_type.ty.as_ref()) {
-                return invalid_mrtr_resume_parameter_error(pat_type.ty.as_ref())
-                    .to_compile_error()
-                    .into();
-            }
-
-            if let Pat::Ident(pat_ident) = pat_type.pat.as_ref() {
-                let param_name = &pat_ident.ident;
-                let param_type = pat_type.ty.as_ref();
-                let param_doc = extract_doc_comments(&pat_type.attrs);
-                let param_default = attrs.defaults.get(&param_name.to_string()).cloned();
-
-                // Check if parameter is required (not Option<T> and no default)
-                let is_optional = is_option_type(param_type);
-
-                if !is_optional && param_default.is_none() {
-                    required_params.push(param_name.to_string());
-                }
-
-                call_param_names.push(format_ident!(
-                    "__fastmcp_tool_arg_{}",
-                    params.len(),
-                    span = Span::mixed_site()
-                ));
-                params.push((param_name, param_type, param_doc, param_default));
-            }
+        let FnArg::Typed(pat_type) = arg else {
+            return syn::Error::new_spanned(arg, "#[tool] handlers cannot have a self receiver")
+                .to_compile_error()
+                .into();
+        };
+        // Skip the first parameter if it looks like a context
+        if i == 0 && is_mcp_context_ref(pat_type.ty.as_ref()) {
+            expects_context = true;
+            continue;
         }
+
+        if is_mrtr_completed_inputs_option_ref(pat_type.ty.as_ref()) {
+            let Pat::Ident(pat_ident) = pat_type.pat.as_ref() else {
+                return syn::Error::new_spanned(
+                    &pat_type.pat,
+                    "MRTR resume input must use an identifier pattern",
+                )
+                .to_compile_error()
+                .into();
+            };
+            if mrtr_resume_param.is_some() {
+                return syn::Error::new_spanned(
+                    &pat_type.ty,
+                    "a handler may have only one MRTR resume input",
+                )
+                .to_compile_error()
+                .into();
+            }
+            let param_name = &pat_ident.ident;
+            mrtr_resume_param = Some((param_name, pat_type.ty.as_ref()));
+            call_param_names.push(mrtr_binding.clone());
+            continue;
+        }
+        if contains_mrtr_completed_inputs(pat_type.ty.as_ref()) {
+            return invalid_mrtr_resume_parameter_error(pat_type.ty.as_ref())
+                .to_compile_error()
+                .into();
+        }
+
+        let Pat::Ident(pat_ident) = pat_type.pat.as_ref() else {
+            return syn::Error::new_spanned(
+                &pat_type.pat,
+                "#[tool] parameters must use simple identifier patterns",
+            )
+            .to_compile_error()
+            .into();
+        };
+        let param_name = &pat_ident.ident;
+        let param_name_str = unraw_schema_name(param_name);
+        let param_type = pat_type.ty.as_ref();
+        let param_doc = extract_doc_comments(&pat_type.attrs);
+        let param_default = attrs.defaults.get(&param_name_str).cloned();
+
+        // Check if parameter is required (not Option<T> and no default)
+        let is_optional = is_option_type(param_type);
+
+        if !is_optional && param_default.is_none() {
+            required_params.push(param_name_str);
+        }
+
+        call_param_names.push(format_ident!(
+            "__fastmcp_tool_arg_{}",
+            params.len(),
+            span = Span::mixed_site()
+        ));
+        params.push((param_name, param_type, param_doc, param_default));
     }
 
     let (input_schema_helper, input_schema_value) = generate_tool_input_schema(
@@ -5684,7 +5790,7 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
     // `arguments` and `ctx` must not replace the source map or request context.
     let mut param_extractions: Vec<TokenStream2> = Vec::new();
     for (index, (name, ty, _, default_lit)) in params.iter().enumerate() {
-        let name_str = name.to_string();
+        let name_str = unraw_schema_name(name);
         let binding = format_ident!("__fastmcp_tool_arg_{index}", span = Span::mixed_site());
         let is_optional = is_option_type(ty);
 
@@ -5826,6 +5932,8 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
         #input_fn
 
         #input_schema_helper
+
+        #output_schema_helper
 
         #error_mapper_helper
 
@@ -6022,11 +6130,11 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 
     let fn_name = &input_fn.sig.ident;
-    let fn_name_str = fn_name.to_string();
+    let fn_name_str = unraw_schema_name(fn_name);
 
     // Generate handler struct name
     let handler_name = format_ident!("{}Resource", to_pascal_case(&fn_name_str));
-    let impl_module = format_ident!("__fastmcp_resource_{}", fn_name);
+    let impl_module = format_ident!("__fastmcp_resource_{}", fn_name_str);
 
     // Get resource URI (required)
     let Some(uri) = attrs.uri else {
@@ -6105,51 +6213,63 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut expects_context = false;
 
     for (i, arg) in input_fn.sig.inputs.iter().enumerate() {
-        if let FnArg::Typed(pat_type) = arg {
-            if i == 0 && is_mcp_context_ref(pat_type.ty.as_ref()) {
-                expects_context = true;
-                continue;
-            }
-
-            if is_mrtr_completed_inputs_option_ref(pat_type.ty.as_ref()) {
-                let Pat::Ident(pat_ident) = pat_type.pat.as_ref() else {
-                    return syn::Error::new_spanned(
-                        &pat_type.pat,
-                        "MRTR resume input must use an identifier pattern",
-                    )
-                    .to_compile_error()
-                    .into();
-                };
-                if mrtr_resume_param.is_some() {
-                    return syn::Error::new_spanned(
-                        &pat_type.ty,
-                        "a handler may have only one MRTR resume input",
-                    )
-                    .to_compile_error()
-                    .into();
-                }
-                let param_name = &pat_ident.ident;
-                mrtr_resume_param = Some((param_name, pat_type.ty.as_ref()));
-                call_param_names.push(mrtr_binding.clone());
-                continue;
-            }
-            if contains_mrtr_completed_inputs(pat_type.ty.as_ref()) {
-                return invalid_mrtr_resume_parameter_error(pat_type.ty.as_ref())
-                    .to_compile_error()
-                    .into();
-            }
-
-            if let Pat::Ident(pat_ident) = pat_type.pat.as_ref() {
-                let param_name = &pat_ident.ident;
-                let param_type = pat_type.ty.as_ref();
-                call_param_names.push(format_ident!(
-                    "__fastmcp_resource_arg_{}",
-                    params.len(),
-                    span = Span::mixed_site()
-                ));
-                params.push((param_name, param_type));
-            }
+        let FnArg::Typed(pat_type) = arg else {
+            return syn::Error::new_spanned(
+                arg,
+                "#[resource] handlers cannot have a self receiver",
+            )
+            .to_compile_error()
+            .into();
+        };
+        if i == 0 && is_mcp_context_ref(pat_type.ty.as_ref()) {
+            expects_context = true;
+            continue;
         }
+
+        if is_mrtr_completed_inputs_option_ref(pat_type.ty.as_ref()) {
+            let Pat::Ident(pat_ident) = pat_type.pat.as_ref() else {
+                return syn::Error::new_spanned(
+                    &pat_type.pat,
+                    "MRTR resume input must use an identifier pattern",
+                )
+                .to_compile_error()
+                .into();
+            };
+            if mrtr_resume_param.is_some() {
+                return syn::Error::new_spanned(
+                    &pat_type.ty,
+                    "a handler may have only one MRTR resume input",
+                )
+                .to_compile_error()
+                .into();
+            }
+            let param_name = &pat_ident.ident;
+            mrtr_resume_param = Some((param_name, pat_type.ty.as_ref()));
+            call_param_names.push(mrtr_binding.clone());
+            continue;
+        }
+        if contains_mrtr_completed_inputs(pat_type.ty.as_ref()) {
+            return invalid_mrtr_resume_parameter_error(pat_type.ty.as_ref())
+                .to_compile_error()
+                .into();
+        }
+
+        let Pat::Ident(pat_ident) = pat_type.pat.as_ref() else {
+            return syn::Error::new_spanned(
+                &pat_type.pat,
+                "#[resource] parameters must use simple identifier patterns",
+            )
+            .to_compile_error()
+            .into();
+        };
+        let param_name = &pat_ident.ident;
+        let param_type = pat_type.ty.as_ref();
+        call_param_names.push(format_ident!(
+            "__fastmcp_resource_arg_{}",
+            params.len(),
+            span = Span::mixed_site()
+        ));
+        params.push((param_name, param_type));
     }
 
     if template_params.is_empty() && !params.is_empty() {
@@ -6163,7 +6283,7 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let missing_params: Vec<String> = params
         .iter()
-        .map(|(name, _)| name.to_string())
+        .map(|(name, _)| unraw_schema_name(name))
         .filter(|name| !template_params.contains(name))
         .collect();
 
@@ -6185,7 +6305,7 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
         .iter()
         .enumerate()
         .map(|(index, (name, ty))| {
-            let name_str = name.to_string();
+            let name_str = unraw_schema_name(name);
             // A template variable named `uri` must not replace the full routed
             // URI used by result conversion; `uri_params` and `ctx` are owners.
             let binding = format_ident!("__fastmcp_resource_arg_{index}", span = Span::mixed_site());
@@ -6366,6 +6486,7 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
 // ============================================================================
 
 /// Parsed attributes for #[prompt].
+#[derive(Debug)]
 struct PromptAttrs {
     name: Option<String>,
     description: Option<String>,
@@ -6435,10 +6556,17 @@ impl Parse for PromptAttrs {
                     let content;
                     syn::parenthesized!(content in input);
                     while !content.is_empty() {
-                        let key: Ident = content.parse()?;
+                        let key = content.call(Ident::parse_any)?;
+                        let key_name = unraw_schema_name(&key);
+                        if defaults.contains_key(&key_name) {
+                            return Err(syn::Error::new(
+                                key.span(),
+                                format!("duplicate default for parameter `{key_name}`"),
+                            ));
+                        }
                         content.parse::<Token![=]>()?;
                         let lit: Lit = content.parse()?;
-                        defaults.insert(key.to_string(), lit);
+                        defaults.insert(key_name, lit);
                         if !content.is_empty() {
                             content.parse::<Token![,]>()?;
                         }
@@ -6514,11 +6642,11 @@ pub fn prompt(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 
     let fn_name = &input_fn.sig.ident;
-    let fn_name_str = fn_name.to_string();
+    let fn_name_str = unraw_schema_name(fn_name);
 
     // Generate handler struct name
     let handler_name = format_ident!("{}Prompt", to_pascal_case(&fn_name_str));
-    let impl_module = format_ident!("__fastmcp_prompt_{}", fn_name);
+    let impl_module = format_ident!("__fastmcp_prompt_{}", fn_name_str);
 
     // Get prompt name
     let prompt_name = attrs.name.unwrap_or_else(|| fn_name_str.clone());
@@ -6561,59 +6689,68 @@ pub fn prompt(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut mrtr_resume_param: Option<(&Ident, &Type)> = None;
 
     for (i, arg) in input_fn.sig.inputs.iter().enumerate() {
-        if let FnArg::Typed(pat_type) = arg {
-            // Skip the context parameter
-            if i == 0 && is_mcp_context_ref(pat_type.ty.as_ref()) {
-                expects_context = true;
-                continue;
-            }
-
-            if is_mrtr_completed_inputs_option_ref(pat_type.ty.as_ref()) {
-                let Pat::Ident(pat_ident) = pat_type.pat.as_ref() else {
-                    return syn::Error::new_spanned(
-                        &pat_type.pat,
-                        "MRTR resume input must use an identifier pattern",
-                    )
-                    .to_compile_error()
-                    .into();
-                };
-                if mrtr_resume_param.is_some() {
-                    return syn::Error::new_spanned(
-                        &pat_type.ty,
-                        "a handler may have only one MRTR resume input",
-                    )
-                    .to_compile_error()
-                    .into();
-                }
-                mrtr_resume_param = Some((&pat_ident.ident, pat_type.ty.as_ref()));
-                continue;
-            }
-            if contains_mrtr_completed_inputs(pat_type.ty.as_ref()) {
-                return invalid_mrtr_resume_parameter_error(pat_type.ty.as_ref())
-                    .to_compile_error()
-                    .into();
-            }
-
-            if let Pat::Ident(pat_ident) = pat_type.pat.as_ref() {
-                let param_name = pat_ident.ident.to_string();
-                let param_doc = extract_doc_comments(&pat_type.attrs);
-                let is_optional = is_option_type(pat_type.ty.as_ref());
-                let has_default = attrs.defaults.contains_key(&param_name);
-                let required = !(is_optional || has_default);
-
-                let desc_tokens = param_doc
-                    .as_ref()
-                    .map_or_else(|| quote! { None }, |d| quote! { Some(#d.to_string()) });
-
-                prompt_args.push(quote! {
-                    fastmcp_protocol::PromptArgument {
-                        name: #param_name.to_string(),
-                        description: #desc_tokens,
-                        required: #required,
-                    }
-                });
-            }
+        let FnArg::Typed(pat_type) = arg else {
+            return syn::Error::new_spanned(arg, "#[prompt] handlers cannot have a self receiver")
+                .to_compile_error()
+                .into();
+        };
+        // Skip the context parameter
+        if i == 0 && is_mcp_context_ref(pat_type.ty.as_ref()) {
+            expects_context = true;
+            continue;
         }
+
+        if is_mrtr_completed_inputs_option_ref(pat_type.ty.as_ref()) {
+            let Pat::Ident(pat_ident) = pat_type.pat.as_ref() else {
+                return syn::Error::new_spanned(
+                    &pat_type.pat,
+                    "MRTR resume input must use an identifier pattern",
+                )
+                .to_compile_error()
+                .into();
+            };
+            if mrtr_resume_param.is_some() {
+                return syn::Error::new_spanned(
+                    &pat_type.ty,
+                    "a handler may have only one MRTR resume input",
+                )
+                .to_compile_error()
+                .into();
+            }
+            mrtr_resume_param = Some((&pat_ident.ident, pat_type.ty.as_ref()));
+            continue;
+        }
+        if contains_mrtr_completed_inputs(pat_type.ty.as_ref()) {
+            return invalid_mrtr_resume_parameter_error(pat_type.ty.as_ref())
+                .to_compile_error()
+                .into();
+        }
+
+        let Pat::Ident(pat_ident) = pat_type.pat.as_ref() else {
+            return syn::Error::new_spanned(
+                &pat_type.pat,
+                "#[prompt] parameters must use simple identifier patterns",
+            )
+            .to_compile_error()
+            .into();
+        };
+        let param_name = unraw_schema_name(&pat_ident.ident);
+        let param_doc = extract_doc_comments(&pat_type.attrs);
+        let is_optional = is_option_type(pat_type.ty.as_ref());
+        let has_default = attrs.defaults.contains_key(&param_name);
+        let required = !(is_optional || has_default);
+
+        let desc_tokens = param_doc
+            .as_ref()
+            .map_or_else(|| quote! { None }, |d| quote! { Some(#d.to_string()) });
+
+        prompt_args.push(quote! {
+            fastmcp_protocol::PromptArgument {
+                name: #param_name.to_string(),
+                description: #desc_tokens,
+                required: #required,
+            }
+        });
     }
 
     // Generate parameter extraction for the get method
@@ -6622,62 +6759,64 @@ pub fn prompt(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mrtr_binding = format_ident!("__fastmcp_prompt_resume_inputs", span = Span::mixed_site());
 
     for (i, arg) in input_fn.sig.inputs.iter().enumerate() {
-        if let FnArg::Typed(pat_type) = arg {
-            // Skip context
-            if i == 0 && is_mcp_context_ref(pat_type.ty.as_ref()) {
-                continue;
-            }
-
-            if is_mrtr_completed_inputs_option_ref(pat_type.ty.as_ref()) {
-                let Pat::Ident(_) = pat_type.pat.as_ref() else {
-                    unreachable!("the first prompt parameter pass validated the pattern")
-                };
-                param_names.push(mrtr_binding.clone());
-                continue;
-            }
-
-            if let Pat::Ident(pat_ident) = pat_type.pat.as_ref() {
-                let param_name = &pat_ident.ident;
-                let param_name_str = param_name.to_string();
-                let param_ty = pat_type.ty.as_ref();
-                let inner_ty = option_inner_type(param_ty);
-                let default_lit = attrs.defaults.get(&param_name_str).cloned();
-
-                let ty = inner_ty.unwrap_or(param_ty);
-                let parsed = quote! {
-                    value.parse::<#ty>().map_err(|_| fastmcp_core::McpError::invalid_params(
-                        format!("invalid prompt argument: {}", #param_name_str)
-                    ))?
-                };
-                let supplied = if inner_ty.is_some() {
-                    quote! { Some(#parsed) }
-                } else {
-                    parsed
-                };
-                let missing = match default_lit {
-                    Some(lit) => match default_lit_expr_for_type(&lit, param_ty) {
-                        Ok(default) => default,
-                        Err(error) => return error.to_compile_error().into(),
-                    },
-                    None if inner_ty.is_some() => quote! { None },
-                    None => quote! {
-                        return Err(fastmcp_core::McpError::invalid_params(
-                            format!("missing required argument: {}", #param_name_str)
-                        ))
-                    },
-                };
-                // Keep wire names such as "arguments" and "ctx" from shadowing
-                // the map or the request context while binding later parameters.
-                let binding = format_ident!("__fastmcp_prompt_arg_{i}", span = Span::mixed_site());
-                param_extractions.push(quote! {
-                    let #binding: #param_ty = match arguments.get(#param_name_str) {
-                        Some(value) => #supplied,
-                        None => #missing,
-                    };
-                });
-                param_names.push(binding);
-            }
+        let FnArg::Typed(pat_type) = arg else {
+            unreachable!("the first prompt parameter pass validated typed arguments");
+        };
+        // Skip context
+        if i == 0 && is_mcp_context_ref(pat_type.ty.as_ref()) {
+            continue;
         }
+
+        if is_mrtr_completed_inputs_option_ref(pat_type.ty.as_ref()) {
+            let Pat::Ident(_) = pat_type.pat.as_ref() else {
+                unreachable!("the first prompt parameter pass validated the pattern")
+            };
+            param_names.push(mrtr_binding.clone());
+            continue;
+        }
+
+        let Pat::Ident(pat_ident) = pat_type.pat.as_ref() else {
+            unreachable!("the first prompt parameter pass validated the pattern");
+        };
+        let param_name = &pat_ident.ident;
+        let param_name_str = unraw_schema_name(param_name);
+        let param_ty = pat_type.ty.as_ref();
+        let inner_ty = option_inner_type(param_ty);
+        let default_lit = attrs.defaults.get(&param_name_str).cloned();
+
+        let ty = inner_ty.unwrap_or(param_ty);
+        let parsed = quote! {
+            value.parse::<#ty>().map_err(|_| fastmcp_core::McpError::invalid_params(
+                format!("invalid prompt argument: {}", #param_name_str)
+            ))?
+        };
+        let supplied = if inner_ty.is_some() {
+            quote! { Some(#parsed) }
+        } else {
+            parsed
+        };
+        let missing = match default_lit {
+            Some(lit) => match default_lit_expr_for_type(&lit, param_ty) {
+                Ok(default) => default,
+                Err(error) => return error.to_compile_error().into(),
+            },
+            None if inner_ty.is_some() => quote! { None },
+            None => quote! {
+                return Err(fastmcp_core::McpError::invalid_params(
+                    format!("missing required argument: {}", #param_name_str)
+                ))
+            },
+        };
+        // Keep wire names such as "arguments" and "ctx" from shadowing
+        // the map or the request context while binding later parameters.
+        let binding = format_ident!("__fastmcp_prompt_arg_{i}", span = Span::mixed_site());
+        param_extractions.push(quote! {
+            let #binding: #param_ty = match arguments.get(#param_name_str) {
+                Some(value) => #supplied,
+                None => #missing,
+            };
+        });
+        param_names.push(binding);
     }
 
     let mrtr_param_extractions = param_extractions.clone();
