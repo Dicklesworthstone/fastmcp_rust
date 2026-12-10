@@ -2250,7 +2250,7 @@ pub trait ResourceHandler: Send + Sync {
         params: &'a UriParams,
     ) -> BoxFuture<'a, McpOutcome<Vec<ResourceContent>>> {
         Box::pin(async move {
-            if params.is_empty() {
+            if params.is_empty() && self.template().is_none() {
                 self.read_async(ctx).await
             } else {
                 match self.read_with_uri(ctx, uri, params) {
@@ -2332,7 +2332,7 @@ pub trait ResourceHandler: Send + Sync {
         uri: &str,
         params: &UriParams,
     ) -> McpResult<FinalMethodOutcome<FinalReadResourceResult>> {
-        if params.is_empty() {
+        if params.is_empty() && self.template().is_none() {
             self.read_final_outcome(ctx)
         } else {
             self.read_final_with_uri(ctx, uri, params)
@@ -2361,7 +2361,7 @@ pub trait ResourceHandler: Send + Sync {
         params: &'a UriParams,
     ) -> BoxFuture<'a, McpOutcome<CompleteResult<FinalReadResourceResult>>> {
         Box::pin(async move {
-            if params.is_empty() {
+            if params.is_empty() && self.template().is_none() {
                 self.read_final_async(ctx).await
             } else {
                 match self.read_final_with_uri(ctx, uri, params) {
@@ -2395,7 +2395,7 @@ pub trait ResourceHandler: Send + Sync {
         params: &'a UriParams,
     ) -> BoxFuture<'a, McpOutcome<FinalMethodOutcome<FinalReadResourceResult>>> {
         Box::pin(async move {
-            if params.is_empty() {
+            if params.is_empty() && self.template().is_none() {
                 self.read_final_outcome_async(ctx).await
             } else {
                 match self.read_final_outcome_with_uri(ctx, uri, params) {
