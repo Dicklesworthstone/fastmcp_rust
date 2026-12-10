@@ -1632,7 +1632,8 @@ mod tests {
                 .await;
                 assert_eq!(
                     response["result"],
-                    json!({"content": [{"type": "text", "text": "Task completed"}]})
+                    json!({"content": [{"type": "text", "text": "Task completed"}]}),
+                    "unexpected Apps response: {response}",
                 );
                 for private in [
                     "private-server-task",
