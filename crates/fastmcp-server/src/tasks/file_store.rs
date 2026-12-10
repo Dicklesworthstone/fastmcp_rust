@@ -39,6 +39,10 @@
 //!   fenced by advancing generation, and `working` tasks with pending
 //!   cancellation intent from a crashed worker are atomically retired to
 //!   `cancelled`.
+//! - **Conservative restart clocks:** recovery refuses a wall clock earlier
+//!   than the committed snapshot, and later commits cannot move that timestamp
+//!   backwards. Clock sampling latency consumes retention, execution, and audit
+//!   lifetimes instead of adding time during the monotonic/wall-clock bridge.
 //! - **Restart authorization:** persisted original tool names recover as
 //!   unavailable registrations. Wire access and worker execution remain denied
 //!   until the embedding explicitly reviews and reauthorizes the exact Task
@@ -395,6 +399,9 @@ pub struct FileFinalTaskStore {
     // (since live `FinalTaskOperation` holds a process-local `Weak<()>`).
     persisted_tool_names: Mutex<BTreeMap<FinalTaskId, String>>,
     unix_ms_clock: Arc<dyn Fn() -> McpResult<u64> + Send + Sync>,
+    // Updated only after a durable commit or loading the committed snapshot.
+    // The transaction lock serializes every comparison and update.
+    last_committed_unix_ms: AtomicU64,
     max_state_file_bytes: usize,
     write_seq: AtomicU64,
     recovered_stale_tmp_files_cleaned: std::sync::atomic::AtomicUsize,
@@ -506,6 +513,7 @@ impl FileFinalTaskStore {
             tx_lock: Mutex::new(false),
             persisted_tool_names: Mutex::new(BTreeMap::new()),
             unix_ms_clock,
+            last_committed_unix_ms: AtomicU64::new(0),
             max_state_file_bytes,
             write_seq: AtomicU64::new(0),
             recovered_stale_tmp_files_cleaned: std::sync::atomic::AtomicUsize::new(0),
@@ -855,8 +863,11 @@ impl FileFinalTaskStore {
             Ok(if after_fp == before_fp {
                 None
             } else {
-                let now = self.inner.sample_clock()?;
                 let saved_at_unix_ms = (self.unix_ms_clock)()?;
+                // Pair the earlier wall stamp with the later remaining-time
+                // sample. A slow application clock must not extend lifetimes.
+                // sample_clock also rechecks process custody after that callback.
+                let now = self.inner.sample_clock()?;
                 let tool_names = self
                     .persisted_tool_names
                     .lock()
@@ -935,6 +946,13 @@ impl FileFinalTaskStore {
         &self,
         state: &DurableStoreStateV1,
     ) -> Result<(), SnapshotCommitFailure> {
+        if state.saved_at_unix_ms < self.last_committed_unix_ms.load(AtomicOrdering::Relaxed) {
+            return Err(McpError::internal_error(
+                "Durable task store wall clock precedes its committed snapshot",
+            )
+            .into());
+        }
+
         #[cfg(test)]
         let fault = self.persist_fault.lock().unwrap().take();
         #[cfg(test)]
@@ -1029,6 +1047,8 @@ impl FileFinalTaskStore {
         }
         sync_directory(&self.dir)
             .map_err(|_| SnapshotCommitFailure::Indeterminate(quarantined_store_error()))?;
+        self.last_committed_unix_ms
+            .store(state.saved_at_unix_ms, AtomicOrdering::Relaxed);
         Ok(())
     }
 
@@ -1157,9 +1177,6 @@ impl FileFinalTaskStore {
                 McpError::invalid_request("Durable task store payload failed typed decoding")
             })?;
 
-        let now_unix_ms = (self.unix_ms_clock)()?;
-        let elapsed_ms = now_unix_ms.saturating_sub(persisted.saved_at_unix_ms);
-
         let mut needs_rewrite = false;
         let mut recovered_tool_names = BTreeMap::new();
 
@@ -1170,6 +1187,20 @@ impl FileFinalTaskStore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (now, timestamp) = self.inner.sample_clocks()?;
+            // Anchor reconstructed deadlines before measuring elapsed wall time.
+            // Work in the clock callback and later recovery consumes the saved
+            // durations; it cannot become fresh time after restart.
+            let now_unix_ms = (self.unix_ms_clock)()?;
+            self.inner.process.verify()?;
+            let elapsed_ms = now_unix_ms
+                .checked_sub(persisted.saved_at_unix_ms)
+                .ok_or_else(|| {
+                    McpError::invalid_request(
+                        "Durable task store wall clock precedes its committed snapshot",
+                    )
+                })?;
+            self.last_committed_unix_ms
+                .store(persisted.saved_at_unix_ms, AtomicOrdering::Relaxed);
 
             state.next_generation = persisted.next_generation;
             state.next_dispatch_fence = persisted.next_dispatch_fence;
@@ -1541,8 +1572,8 @@ impl FileFinalTaskStore {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let now = self.inner.sample_clock()?;
                 let saved_at_unix_ms = (self.unix_ms_clock)()?;
+                let now = self.inner.sample_clock()?;
                 let tool_names = self
                     .persisted_tool_names
                     .lock()
@@ -3865,6 +3896,311 @@ mod tests {
         let audit = reopened.task_retention_audit(&cx, None, 10).unwrap();
         assert_eq!(audit.records().len(), 1);
         assert_eq!(audit.records()[0].sequence(), reclaimed_receipt.sequence());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn open_with_test_clocks(
+        dir: &Path,
+        now: &Arc<Mutex<Instant>>,
+        unix_ms: &Arc<AtomicU64>,
+    ) -> McpResult<FileFinalTaskStore> {
+        let now = Arc::clone(now);
+        let unix_ms = Arc::clone(unix_ms);
+        FileFinalTaskStore::open_with_clocks(
+            dir,
+            FileFinalTaskStoreConfig::default(),
+            Arc::new(move || *now.lock().unwrap()),
+            Arc::new(final_task_timestamp),
+            Arc::new(move || Ok(unix_ms.load(AtomicOrdering::SeqCst))),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_refuses_backwards_wall_time_without_changing_durable_state() {
+        let dir = temp_store_dir("recovery-clock-regression");
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let unix_ms = Arc::new(AtomicU64::new(1_000));
+        let id = FinalTaskId::parse("clock-bound-task").unwrap();
+        {
+            let store = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+            let (task, notification) = make_working_task(id.as_str(), Some(5_000));
+            store.create_task(task, notification).unwrap();
+        }
+        let committed = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        let orphan = dir.join(format!("{STATE_TMP_PREFIX}99999.clock"));
+        std::fs::write(&orphan, b"preserve-on-clock-refusal").unwrap();
+
+        unix_ms.store(999, AtomicOrdering::SeqCst);
+        let error = open_with_test_clocks(&dir, &now, &unix_ms)
+            .err()
+            .expect("a future-dated snapshot must not regain its saved lifetimes");
+        assert!(error.message.contains("wall clock"));
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), committed);
+        assert_eq!(std::fs::read(&orphan).unwrap(), b"preserve-on-clock-refusal");
+
+        // Equality is valid, and the rejected attempt neither rewrites the
+        // timestamp nor retains the exclusive lock.
+        unix_ms.store(1_000, AtomicOrdering::SeqCst);
+        let reopened = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+        assert!(reopened.get_task(&id).unwrap().is_some());
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), committed);
+        drop(reopened);
+
+        unix_ms.store(6_000, AtomicOrdering::SeqCst);
+        let expired = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+        assert!(expired.get_task(&id).unwrap().is_none());
+        drop(expired);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_clock_floor_tracks_commits_and_survives_unchanged_recovery() {
+        let dir = temp_store_dir("snapshot-clock-floor");
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let unix_ms = Arc::new(AtomicU64::new(1_000));
+        let store = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+        let (first, notification) = make_working_task("clock-first", None);
+        store.create_task(first, notification).unwrap();
+        let committed = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        let (second, notification) = make_working_task("clock-second", None);
+        let second_id = second.base().task_id.clone();
+
+        unix_ms.store(999, AtomicOrdering::SeqCst);
+        assert!(
+            store
+                .create_task(second.clone(), notification.clone())
+                .is_err()
+        );
+        assert!(store.get_task(&second_id).unwrap().is_none());
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), committed);
+        assert_eq!(
+            store.last_committed_unix_ms.load(AtomicOrdering::Relaxed),
+            1_000
+        );
+
+        // A failed attempt at a later timestamp must not poison the commit floor.
+        unix_ms.store(2_000, AtomicOrdering::SeqCst);
+        *store.persist_fault.lock().unwrap() = Some(SnapshotCommitFault::BeforeRename);
+        assert!(
+            store
+                .create_task(second.clone(), notification.clone())
+                .is_err()
+        );
+        assert!(store.get_task(&second_id).unwrap().is_none());
+        assert_eq!(
+            store.last_committed_unix_ms.load(AtomicOrdering::Relaxed),
+            1_000
+        );
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), committed);
+        unix_ms.store(1_500, AtomicOrdering::SeqCst);
+        store.create_task(second, notification).unwrap();
+        drop(store);
+
+        let committed = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        let reopened = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), committed);
+        let (third, notification) = make_working_task("clock-third", None);
+        let third_id = third.base().task_id.clone();
+        unix_ms.store(1_499, AtomicOrdering::SeqCst);
+        assert!(
+            reopened
+                .create_task(third.clone(), notification.clone())
+                .is_err()
+        );
+        assert!(reopened.get_task(&third_id).unwrap().is_none());
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), committed);
+
+        // An uncertain rename does not advance live authority, but reopening
+        // must honor the timestamp of the replacement that actually reached disk.
+        unix_ms.store(2_500, AtomicOrdering::SeqCst);
+        *reopened.persist_fault.lock().unwrap() = Some(SnapshotCommitFault::AfterRename);
+        assert!(reopened.create_task(third, notification).is_err());
+        assert!(reopened.get_task(&third_id).is_err());
+        drop(reopened);
+        let uncertain = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        unix_ms.store(2_499, AtomicOrdering::SeqCst);
+        assert!(open_with_test_clocks(&dir, &now, &unix_ms).is_err());
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), uncertain);
+        unix_ms.store(2_500, AtomicOrdering::SeqCst);
+        let recovered = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+        assert!(recovered.get_task(&third_id).unwrap().is_some());
+        drop(recovered);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_persistence_clocks_cannot_extend_task_execution_or_audit_deadlines() {
+        let dir = temp_store_dir("slow-persistence-clocks");
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let unix_ms = Arc::new(AtomicU64::new(10_000));
+        let delay_ms = Arc::new(AtomicU64::new(0));
+        let return_early_sample = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let open = || {
+            let monotonic = Arc::clone(&now);
+            let delayed_monotonic = Arc::clone(&now);
+            let unix_ms = Arc::clone(&unix_ms);
+            let delay_ms = Arc::clone(&delay_ms);
+            let return_early_sample = Arc::clone(&return_early_sample);
+            FileFinalTaskStore::open_with_clocks(
+                &dir,
+                FileFinalTaskStoreConfig::default(),
+                Arc::new(move || *monotonic.lock().unwrap()),
+                Arc::new(final_task_timestamp),
+                Arc::new(move || {
+                    let delay = delay_ms.swap(0, AtomicOrdering::SeqCst);
+                    let early_sample = unix_ms.fetch_add(delay, AtomicOrdering::SeqCst);
+                    *delayed_monotonic.lock().unwrap() += StdDuration::from_millis(delay);
+                    Ok(if return_early_sample.load(AtomicOrdering::SeqCst) {
+                        early_sample
+                    } else {
+                        early_sample + delay
+                    })
+                }),
+            )
+            .unwrap()
+        };
+        let id = FinalTaskId::parse("slow-clock-work").unwrap();
+        let store = open();
+        let (task, notification) = make_working_task(id.as_str(), Some(10_000));
+        store.create_task(task, notification).unwrap();
+        let (task, _) = make_working_task("slow-clock-audit", None);
+        let mut base = task.base().clone();
+        base.status = FinalTaskStatus::Cancelled;
+        let terminal = FinalTask::Cancelled(base);
+        let audit_id = terminal.base().task_id.clone();
+        store
+            .create_task(terminal.clone(), final_task_notification(&terminal))
+            .unwrap();
+        let terminal = store.get_task_snapshot(&audit_id).unwrap().unwrap();
+        let cx = Cx::for_testing();
+        assert!(matches!(
+            store
+                .reclaim_terminal_task_if_current(
+                    &cx,
+                    &audit_id,
+                    terminal.generation(),
+                    TaskRetentionReason::OperatorRequest,
+                )
+                .unwrap(),
+            TaskRetentionReclamation::Reclaimed(_)
+        ));
+
+        let deadlines = |store: &FileFinalTaskStore| {
+            let state = store.inner.state.lock().unwrap();
+            (
+                state.expires_at[&id],
+                state.execution_budgets[&id].total_deadline(),
+                state
+                    .retention_journal
+                    .entries
+                    .values()
+                    .next()
+                    .unwrap()
+                    .expires_at,
+            )
+        };
+        let original_deadlines = deadlines(&store);
+        let before = store.get_task_snapshot(&id).unwrap().unwrap();
+        let mut updated = before.task().clone();
+        let FinalTask::Working(base) = &mut updated else {
+            panic!("working task expected");
+        };
+        base.status_message = Some("persist with a slow clock".to_owned());
+        delay_ms.store(750, AtomicOrdering::SeqCst);
+        assert!(
+            store
+                .replace_task_if_current(
+                    &before,
+                    updated.clone(),
+                    final_task_notification(&updated),
+                )
+                .unwrap()
+        );
+        assert_eq!(deadlines(&store), original_deadlines);
+        drop(store);
+
+        let reopened = open();
+        assert_eq!(deadlines(&reopened), original_deadlines);
+        drop(reopened);
+
+        // The clock may read wall time, then be descheduled before returning.
+        // Reconstructing from a monotonic sample taken after that delay would
+        // grant fresh time that the wall sample did not measure.
+        return_early_sample.store(true, AtomicOrdering::SeqCst);
+        delay_ms.store(500, AtomicOrdering::SeqCst);
+        let recovered = open();
+        let recovered_deadlines = deadlines(&recovered);
+        assert!(recovered_deadlines.0 <= original_deadlines.0);
+        assert!(recovered_deadlines.1 <= original_deadlines.1);
+        assert!(recovered_deadlines.2 <= original_deadlines.2);
+        drop(recovered);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_fence_rewrite_cannot_replenish_saved_deadlines() {
+        let dir = temp_store_dir("recovery-rewrite-clocks");
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let unix_ms = Arc::new(AtomicU64::new(10_000));
+        let id = FinalTaskId::parse("crashed-clock-work").unwrap();
+        let (original_generation, original_retention, original_execution) = {
+            let store = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+            let (task, notification) = make_working_task(id.as_str(), Some(10_000));
+            let work = FinalTaskWorkDescriptor::new(json!({"job":"restart"})).unwrap();
+            let snapshot = store.create_task_with_work(task, notification, work).unwrap();
+            let _claim = store
+                .take_initial_work_handoff_for_owner_if_current(&snapshot, "crashed-worker")
+                .unwrap()
+                .unwrap();
+            let state = store.inner.state.lock().unwrap();
+            (
+                snapshot.generation(),
+                state.expires_at[&id],
+                state.execution_budgets[&id].total_deadline(),
+            )
+        };
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let clock_calls = Arc::clone(&calls);
+        let monotonic = Arc::clone(&now);
+        let delayed_monotonic = Arc::clone(&now);
+        let delayed_wall = Arc::clone(&unix_ms);
+        let recovered = FileFinalTaskStore::open_with_clocks(
+            &dir,
+            FileFinalTaskStoreConfig::default(),
+            Arc::new(move || *monotonic.lock().unwrap()),
+            Arc::new(final_task_timestamp),
+            Arc::new(move || {
+                // First sample computes offline time; the second prepares the
+                // mandatory generation-fencing rewrite for the crashed lease.
+                if clock_calls.fetch_add(1, AtomicOrdering::SeqCst) == 1 {
+                    *delayed_monotonic.lock().unwrap() += StdDuration::from_millis(750);
+                    delayed_wall.fetch_add(750, AtomicOrdering::SeqCst);
+                }
+                Ok(delayed_wall.load(AtomicOrdering::SeqCst))
+            }),
+        )
+        .unwrap();
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+        let snapshot = recovered.get_task_snapshot(&id).unwrap().unwrap();
+        assert!(snapshot.generation() > original_generation);
+        drop(recovered);
+
+        let reopened = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+        {
+            let state = reopened.inner.state.lock().unwrap();
+            assert_eq!(state.expires_at[&id], original_retention);
+            assert_eq!(state.execution_budgets[&id].total_deadline(), original_execution);
+            assert_eq!(state.execution_budgets[&id].attempts(), 1);
+            assert_eq!(state.generations[&id], snapshot.generation());
+        }
+        assert!(reopened.next_initial_work_snapshot().unwrap().is_some());
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
