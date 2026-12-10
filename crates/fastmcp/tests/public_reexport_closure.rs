@@ -3302,13 +3302,12 @@ fn facade_modern_reverse_handlers_elicitation_and_form_schema_end_to_end_closure
         ContentBlock, Cx, ElicitAction, ElicitContentValue, ElicitRequestParams, ElicitResult,
         ElicitationCapability, ExtensionSettings, ExtensionSettingsCompatibilityResolver,
         FinalCallToolResult, FinalElicitationContextExt, FinalEmbeddedRootsListParams,
-        FinalEmbeddedRootsListResult, FinalRootsContextExt, FinalToolOutcome,
-        MISSING_REQUIRED_CLIENT_CAPABILITY_ERROR_CODE, McpContext, McpOutcome, McpResult,
-        MrtrCompletedInputs, Outcome, RejectingExtensionNegotiationResolver, ResultMeta,
-        ReverseRequestCancellation, ReverseRequestFuture, ReverseRequestHandlers, Root,
-        RootsCapability, SamplingCapability, SchemaAdmissionError, SchemaRegistryError,
-        SchemaRegistryLimits, SchemaResourceRegistry, ServerBuilder, ToolHandler,
-        admit_final_form_schema,
+        FinalEmbeddedRootsListResult, FinalRootsContextExt, FinalToolOutcome, McpContext,
+        McpOutcome, McpResult, MrtrCompletedInputs, Outcome,
+        RejectingExtensionNegotiationResolver, ResultMeta, ReverseRequestCancellation,
+        ReverseRequestFuture, ReverseRequestHandlers, Root, RootsCapability, SamplingCapability,
+        SchemaAdmissionError, SchemaRegistryError, SchemaRegistryLimits, SchemaResourceRegistry,
+        ServerBuilder, ToolHandler, admit_final_form_schema,
     };
     use fastmcp_rust::{
         Content, HttpServerConfig, OperatorLifecycle, OperatorSnapshotSource, Tool, json,
@@ -3721,13 +3720,17 @@ fn facade_modern_reverse_handlers_elicitation_and_form_schema_end_to_end_closure
             "declined"
         );
 
-        // RH-5 PLANTED NEGATIVE 4 (missing client elicitation capability):
-        // server refuses with MISSING_REQUIRED_CLIENT_CAPABILITY_ERROR_CODE and
-        // the client's elicitation handler is never invoked (0 calls).
+        // RH-5 PLANTED NEGATIVE 4 (explicit URL-only elicitation restriction):
+        // restricting `ClientCapabilities.elicitation` to `ElicitationCapability::url()`
+        // is preserved even with an installed modern elicitation handler, so calling
+        // the form-elicitation tool fails closed with 0 client handler invocations.
         let unadvertised_calls = Arc::new(AtomicUsize::new(0));
         let unadvertised_calls_h = Arc::clone(&unadvertised_calls);
-        let mut no_cap_client = ClientBuilder::new()
-            .capabilities(ClientCapabilities::default())
+        let mut url_only_client = ClientBuilder::new()
+            .capabilities(ClientCapabilities {
+                elicitation: Some(ElicitationCapability::url()),
+                ..ClientCapabilities::default()
+            })
             .modern_reverse_request_handlers(
                 ReverseRequestHandlers::new().with_modern_elicitation_create(
                     move |_cx, _cancel, _params| {
@@ -3741,22 +3744,28 @@ fn facade_modern_reverse_handlers_elicitation_and_form_schema_end_to_end_closure
             )
             .connect_http_with_cx(&cx, endpoint)
             .await
-            .expect("connect modern::HttpClient without elicitation capability");
-        let cap_err = no_cap_client
+            .expect("connect modern::HttpClient with URL-only elicitation capability");
+        let cap_res = url_only_client
             .call_tool(&cx, "confirm_deploy", json!({}))
             .await
-            .expect_err("calling confirm_deploy without elicitation capability must fail closed");
-        let err_str = cap_err.to_string();
+            .expect("form-mode refusal returns a tool-level MCP error result");
         assert!(
-            err_str.contains(&MISSING_REQUIRED_CLIENT_CAPABILITY_ERROR_CODE.to_string())
-                || err_str.to_ascii_lowercase().contains("capability")
-                || err_str.to_ascii_lowercase().contains("elicitation"),
-            "expected missing client capability rejection, got: {err_str}"
+            cap_res.is_error,
+            "calling form-mode confirm_deploy with URL-only capability must return is_error=true"
+        );
+        let err_text = serde_json::to_value(&cap_res).expect("serialize tool error")["content"][0]
+            ["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            err_text.contains("Final elicitation mode is not advertised by the client"),
+            "expected explicit form-mode capability rejection, got: {err_text}"
         );
         assert_eq!(
             unadvertised_calls.load(Ordering::SeqCst),
             0,
-            "unadvertised elicitation handler must never be invoked"
+            "unadvertised form elicitation handler must never be invoked"
         );
     });
 
