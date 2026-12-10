@@ -255,6 +255,9 @@ impl AsyncLifespanOwner {
             let task_signal = Arc::clone(&signal);
             let custodian = caller
                 .spawn(move |custodian_cx| async move {
+                    if custodian_cx.checkpoint().is_err() {
+                        return Err(McpError::request_cancelled());
+                    }
                     let outcome = run_region(
                         &custodian_cx,
                         Arc::clone(&task_signal),

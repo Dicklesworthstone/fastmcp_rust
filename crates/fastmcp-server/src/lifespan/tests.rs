@@ -434,6 +434,9 @@ fn async_lifespan_cancelled_admission_never_invokes_callbacks() {
             .await
             .unwrap();
         region
+            .cx()
+            .cancel_with(CancelKind::User, Some("refuse before lifecycle admission"));
+        region
             .cancel(CancelReason::user("refuse before lifecycle admission"))
             .unwrap();
         assert!(
