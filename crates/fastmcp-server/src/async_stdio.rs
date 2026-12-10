@@ -2245,6 +2245,8 @@ impl Legacy2024Handler for NativeLegacyHandler {
             }));
             let cancellation = current.owner.reservation.cancellation();
             let mut interrupted = false;
+            let mut region_cancelled = false;
+            let mut region_cancel_failed = false;
             let dispatch = {
                 let mut cancelled = pin!(cancellation.cancelled());
                 let mut deadline = budget
@@ -2263,28 +2265,53 @@ impl Legacy2024Handler for NativeLegacyHandler {
                         None,
                     ),
                 ));
-                poll_fn(|task| with_caller_context(&request_cx, || {
-                    if self.cx.checkpoint().is_err()
-                        || cancellation.is_cancel_requested()
-                        || cancelled.as_mut().poll(task).is_ready()
-                    {
-                        cancellation.cancel();
-                        interrupted = true;
-                        return Poll::Ready(Err(McpError::request_cancelled()));
-                    }
-                    if deadline
-                        .as_mut()
-                        .is_some_and(|deadline| deadline.as_mut().poll(task).is_ready())
-                    {
-                        cancellation.cancel();
-                        interrupted = true;
-                        return Poll::Ready(Err(McpError::new(
-                            McpErrorCode::RequestCancelled,
-                            "Request timeout exceeded",
-                        )));
-                    }
-                    dispatch.as_mut().poll(task)
-                }))
+                let mut dispatch_polled = false;
+                poll_fn(|task| {
+                    with_caller_context(&request_cx, || {
+                        let interrupt_error = if self.cx.checkpoint().is_err()
+                            || cancellation.is_cancel_requested()
+                            || cancelled.as_mut().poll(task).is_ready()
+                        {
+                            Some(McpError::request_cancelled())
+                        } else if deadline
+                            .as_mut()
+                            .is_some_and(|deadline| deadline.as_mut().poll(task).is_ready())
+                        {
+                            Some(McpError::new(
+                                McpErrorCode::RequestCancelled,
+                                "Request timeout exceeded",
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some(error) = interrupt_error {
+                            cancellation.cancel();
+                            request_cx.set_cancel_requested(true);
+                            interrupted = true;
+                            if dispatch_polled {
+                                if !region_cancelled {
+                                    region_cancelled = true;
+                                    if region
+                                        .cancel(asupersync::CancelReason::new(
+                                            asupersync::CancelKind::User,
+                                        ))
+                                        .is_err()
+                                    {
+                                        region_cancel_failed = true;
+                                    }
+                                }
+                                // Give an already-entered handler one cooperative
+                                // settlement poll after publishing cancellation
+                                // into its request context and region, matching
+                                // modern dispatch.
+                                let _ = dispatch.as_mut().poll(task);
+                            }
+                            return Poll::Ready(Err(error));
+                        }
+                        dispatch_polled = true;
+                        dispatch.as_mut().poll(task)
+                    })
+                })
                 .await
             };
             // The dispatch future and its reverse-request guards were dropped
@@ -2292,7 +2319,13 @@ impl Legacy2024Handler for NativeLegacyHandler {
             if cancellation.is_cancel_requested() {
                 self.output.discard_cancelled();
             }
-            if interrupted || cancellation.is_cancel_requested() || self.cx.checkpoint().is_err() {
+            if region_cancel_failed {
+                self.fail_region("region_cancel", "Legacy request region cancellation failed");
+            } else if !region_cancelled
+                && (interrupted
+                    || cancellation.is_cancel_requested()
+                    || self.cx.checkpoint().is_err())
+            {
                 if region
                     .cancel(asupersync::CancelReason::new(asupersync::CancelKind::User))
                     .is_err()
