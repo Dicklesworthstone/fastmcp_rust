@@ -10,7 +10,9 @@
 //! - **Capability-relative filesystem access:** all reads, temporary-file
 //!   creates, renames, and lock opens execute strictly beneath a retained
 //!   [`cap_std::fs::Dir`] handle opened for the store directory, refusing
-//!   symlink store roots and regular-file paths.
+//!   symlink store roots and nonregular state/lock files. State and lock opens
+//!   refuse final-component symlinks and use nonblocking descriptors so a FIFO
+//!   cannot wait for a peer before its descriptor type is checked.
 //! - **Exclusive single-owner lock:** opening a store acquires a non-blocking
 //!   exclusive advisory file lock (`tasks.lock`) via [`std::fs::File::try_lock`]
 //!   for the lifetime of the store, failing closed if another live instance owns
@@ -57,7 +59,9 @@
 //! NFS/FUSE mounts), cross-host distributed consensus, or cryptographic
 //! confidentiality of task payloads on disk (payload integrity is verified with
 //! SHA-256; encryption at rest belongs to an envelope-encryption layer or
-//! encrypted volume).
+//! encrypted volume). The store directory must remain under trusted ownership:
+//! advisory locking and no-follow opens do not prevent another writer from
+//! replacing directory entries or modifying an inode through a hard-link alias.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File as StdFile;
@@ -69,6 +73,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH};
 
 use asupersync::Cx;
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use fastmcp_core::crypto::{SHA256_DIGEST_BYTES, Sha256Digest, sha256_bounded};
@@ -1084,7 +1089,11 @@ impl FileFinalTaskStore {
     fn recover_from_disk(&self) -> McpResult<()> {
         let _transaction = self.healthy_transaction()?;
         let stale_names = self.collect_stale_tmp_files()?;
-        let mut file = match self.dir.open(STATE_FILE_NAME) {
+        // Validate the opened object, not a path checked before open. A FIFO
+        // must not block this open before the regular-file check below runs.
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No).nonblock(true);
+        let mut file = match self.dir.open_with(STATE_FILE_NAME, &options) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.remove_stale_tmp_files(&stale_names)?;
@@ -2187,7 +2196,11 @@ fn ensure_non_symlink_directory(path: &Path) -> McpResult<()> {
 
 fn acquire_exclusive_lock(dir: &Dir) -> McpResult<StdFile> {
     let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true);
+    opts.read(true)
+        .write(true)
+        .create(true)
+        .follow(FollowSymlinks::No)
+        .nonblock(true);
     #[cfg(unix)]
     {
         use cap_std::fs::OpenOptionsExt as _;
@@ -4144,6 +4157,179 @@ mod tests {
         drop(runtime_store);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_state_and_lock_files_reopen_with_exclusive_ownership() {
+        let dir = temp_store_dir("regular-file-admission");
+        let id = FinalTaskId::parse("regular-file-task").unwrap();
+        let generation = {
+            let store = FileFinalTaskStore::open(&dir).unwrap();
+            let (task, notification) = make_working_task(id.as_str(), None);
+            store.create_task(task, notification).unwrap();
+            assert!(FileFinalTaskStore::open(&dir).is_err());
+            store.get_task_snapshot(&id).unwrap().unwrap().generation()
+        };
+        let committed = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        {
+            let cap_dir = Dir::open_ambient_dir(&dir, ambient_authority()).unwrap();
+            let reopened =
+                FileFinalTaskStore::open_in_dir(cap_dir, FileFinalTaskStoreConfig::default())
+                    .unwrap();
+            assert_eq!(reopened.task_count(), 1);
+            assert_eq!(
+                reopened.get_task_snapshot(&id).unwrap().unwrap().generation(),
+                generation
+            );
+            assert!(FileFinalTaskStore::open(&dir).is_err());
+            assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), committed);
+        }
+        let reopened = FileFinalTaskStore::open(&dir).unwrap();
+        assert!(reopened.get_task(&id).unwrap().is_some());
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_and_lock_symlinks_are_refused_before_recovery() {
+        for file_name in [STATE_FILE_NAME, LOCK_FILE_NAME] {
+            for dangling in [false, true] {
+                let dir = temp_store_dir("symlink-file-admission");
+                {
+                    let store = FileFinalTaskStore::open(&dir).unwrap();
+                    let (task, notification) = make_working_task("symlink-task", None);
+                    store.create_task(task, notification).unwrap();
+                }
+                let state_before = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+                let saved_name = format!("saved-{file_name}");
+                let saved_path = dir.join(&saved_name);
+                std::fs::rename(dir.join(file_name), &saved_path).unwrap();
+                let target_before = std::fs::read(&saved_path).unwrap();
+                let target = if dangling { "absent-target" } else { &saved_name };
+                std::os::unix::fs::symlink(target, dir.join(file_name)).unwrap();
+                let orphan = dir.join(format!("{STATE_TMP_PREFIX}99999.keep"));
+                std::fs::write(&orphan, b"retain-on-refusal").unwrap();
+
+                assert!(
+                    FileFinalTaskStore::open(&dir).is_err(),
+                    "{file_name} must not follow a symlink, including an in-directory target"
+                );
+                assert_eq!(
+                    std::fs::read_link(dir.join(file_name)).unwrap(),
+                    Path::new(target)
+                );
+                assert_eq!(std::fs::read(&saved_path).unwrap(), target_before);
+                let state_path = if file_name == STATE_FILE_NAME {
+                    saved_path
+                } else {
+                    dir.join(STATE_FILE_NAME)
+                };
+                assert_eq!(std::fs::read(state_path).unwrap(), state_before);
+                assert_eq!(std::fs::read(&orphan).unwrap(), b"retain-on-refusal");
+                assert!(!dir.join("absent-target").exists());
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_and_lock_fifos_are_refused_without_waiting_for_a_peer() {
+        use std::os::unix::fs::FileTypeExt as _;
+        use std::process::{Command, Stdio};
+
+        const CHILD_DIR: &str = "FASTMCP_FILE_TASK_STORE_FIFO_PROBE_DIR";
+        const CHILD_TEST: &str =
+            "tasks::file_store::tests::state_and_lock_fifos_are_refused_without_waiting_for_a_peer";
+        const COMPLETED_MARKER: &str = "fifo-refusal-completed";
+
+        // Run the potentially blocking open in a subprocess so removing the
+        // nonblocking flag produces a bounded test failure, not a hung suite.
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let dir = std::path::PathBuf::from(dir);
+            assert!(FileFinalTaskStore::open(&dir).is_err());
+            std::fs::write(dir.join(COMPLETED_MARKER), b"refused").unwrap();
+            return;
+        }
+
+        for file_name in [STATE_FILE_NAME, LOCK_FILE_NAME] {
+            let dir = temp_store_dir("fifo-file-admission");
+            {
+                let store = FileFinalTaskStore::open(&dir).unwrap();
+                let (task, notification) = make_working_task("fifo-task", None);
+                store.create_task(task, notification).unwrap();
+            }
+            let state_before = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+            let saved_path = dir.join(format!("saved-{file_name}"));
+            std::fs::rename(dir.join(file_name), &saved_path).unwrap();
+            let target_before = std::fs::read(&saved_path).unwrap();
+            assert!(
+                Command::new("mkfifo")
+                    .arg(dir.join(file_name))
+                    .status()
+                    .expect("Unix FIFO regression requires mkfifo")
+                    .success()
+            );
+            let orphan = dir.join(format!("{STATE_TMP_PREFIX}99999.keep"));
+            std::fs::write(&orphan, b"retain-on-refusal").unwrap();
+
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CHILD_TEST, "--nocapture"])
+                .env(CHILD_DIR, &dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + StdDuration::from_secs(5);
+            let mut timed_out = false;
+            let mut wait_failed = false;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {}
+                    Err(_) => {
+                        wait_failed = true;
+                        let _ = child.kill();
+                        break;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(StdDuration::from_millis(10));
+            }
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                !timed_out && !wait_failed && output.status.success(),
+                "{file_name} refusal must finish without a FIFO peer: timed_out={timed_out}, \
+                 wait_failed={wait_failed}, stdout={}, stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // The marker proves the selected test ran; a zero-test child
+            // process exiting successfully is not evidence of refusal.
+            assert_eq!(std::fs::read(dir.join(COMPLETED_MARKER)).unwrap(), b"refused");
+            assert!(
+                std::fs::symlink_metadata(dir.join(file_name))
+                    .unwrap()
+                    .file_type()
+                    .is_fifo()
+            );
+            assert_eq!(std::fs::read(&saved_path).unwrap(), target_before);
+            let state_path = if file_name == STATE_FILE_NAME {
+                saved_path
+            } else {
+                dir.join(STATE_FILE_NAME)
+            };
+            assert_eq!(std::fs::read(state_path).unwrap(), state_before);
+            assert_eq!(std::fs::read(&orphan).unwrap(), b"retain-on-refusal");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
