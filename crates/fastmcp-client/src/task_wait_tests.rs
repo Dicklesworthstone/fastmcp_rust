@@ -1996,12 +1996,12 @@ fn public_http_wait_cancels_sleep_and_inflight_read_without_cancelling_task() {
 
 #[test]
 fn public_http_wait_deadline_includes_pending_response_without_reset() {
-    let mut reply = Reply::new(task("completed", None), 5);
-    reply.hold = Duration::from_millis(90);
+    let mut reply = Reply::new(task("completed", None), 20);
+    reply.hold = Duration::from_millis(350);
     let (retained, _) = run(
-        task("working", Some(5)),
+        task("working", Some(20)),
         vec![reply],
-        policy(35, 8, 1),
+        policy(150, 8, 1),
         McpRequestCancellation::new(),
         None,
         Ok(FinalTaskWaitOutcome::DeadlineElapsed),

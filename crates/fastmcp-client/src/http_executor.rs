@@ -6733,6 +6733,23 @@ impl LegacyHttpRequest {
         .await;
         match result {
             Ok(Ok(())) => Ok(()),
+            Ok(Err(error))
+                if error.request_may_have_reached_peer
+                    && matches!(error.error, LegacySseHttpClientError::StreamGenerationEnded)
+                    && {
+                        let state = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.stopped && state.failure.is_none()
+                    } =>
+            {
+                // The peer may receive the cancellation POST and close the SSE
+                // stream cleanly before its HTTP 202 finishes reading on the
+                // POST socket; a clean generation end after submission means
+                // the cancelled request can never deliver a further response.
+                Ok(())
+            }
             Ok(Err(error)) => Err(ClientHttpConnectionError::Legacy(error.error)),
             Err(()) => Err(ClientHttpConnectionError::Legacy(
                 LegacySseHttpClientError::Executor(ModernHttpExecutorError::Transport(
