@@ -2,7 +2,7 @@
 //! native secured server/MRTR/replay middleware. The bridge does not synthesize
 //! MCP challenges, replies or errors: it only forwards native endpoint results
 //! or deliberately loses their bytes after server dispatch has settled.
-//! Run with proxy,native-tls-roots. The issuer is a local authorization-code
+//! Run with proxy-native-tls-roots. The issuer is a local authorization-code
 //! fixture, not external-provider qualification. No durable-restart claim.
 #![cfg(all(feature = "proxy", feature = "native-tls-roots"))]
 #![recursion_limit = "256"]

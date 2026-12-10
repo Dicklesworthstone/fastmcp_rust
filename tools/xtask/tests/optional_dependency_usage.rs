@@ -894,3 +894,260 @@ websocket-experimental = ["fastmcp-server?/websocket"]
         "forwarding active fastmcp-server?/websocket must pass"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Weak dependency features, and fastmcp-server's proxy-client lockstep.
+//
+// Cargo writes the dependency named by a weak `dep?/feature` reference into the
+// consumer's Cargo.lock even when nothing enables it (rust-lang/cargo#10801).
+// fastmcp-server's `fastmcp-client?/` and `fastmcp-console?/` references put
+// both crates, and the client's rustls/ring/cc stack, into the lockfile of a
+// TLS-free headless `legacy-2024-11-05` consumer that compiles none of them.
+// The server now pairs the client's features with `proxy` through explicit
+// `proxy-*` features. These checks keep the weak references out and keep each
+// pairing complete.
+// ---------------------------------------------------------------------------
+
+/// Pure evaluator: every weak dependency-feature reference in a member's
+/// `[features]` table, as `(feature, entry)`.
+fn weak_dependency_feature_references(manifest_toml: &str) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    for (feature, entries) in feature_table(manifest_toml) {
+        for entry in entries {
+            if entry
+                .split_once('/')
+                .is_some_and(|(dep, _)| dep.ends_with('?'))
+            {
+                out.insert((feature.clone(), entry));
+            }
+        }
+    }
+    out
+}
+
+/// Members allowed to keep weak references, by `(member, dependency)`.
+/// - `crates/fastmcp-cli` (`fastmcp-server`, `fastmcp-rust`): the CLI has no
+///   library target, so no crate can depend on it and its weak references reach
+///   no consumer's Cargo.lock.
+///
+/// Checked two-way, so an entry must go once its references do.
+const WEAK_REFERENCE_ALLOWANCE: &[(&str, &str)] = &[
+    ("crates/fastmcp-cli", "fastmcp-rust"),
+    ("crates/fastmcp-cli", "fastmcp-server"),
+];
+
+/// fastmcp-server's measured client pairings, as
+/// `(composite, server base feature, client feature)`. Without the client's
+/// feature, `proxy` plus the base feature fails to compile: E0432/E0599 in the
+/// server's proxy for legacy, E0004 inside fastmcp-client for tasks,
+/// E0425/E0432 for websocket, and the server's `fastmcp_client::NATIVE_TLS_ROOTS`
+/// const assertion for native roots (root selection is internal to the client,
+/// so nothing else would fail).
+const SERVER_PROXY_LOCKSTEP: &[(&str, &str, &str)] = &[
+    (
+        "proxy-legacy",
+        "legacy-2024-11-05",
+        "fastmcp-client/legacy-2024-11-05",
+    ),
+    ("proxy-tasks", "tasks", "fastmcp-client/tasks"),
+    (
+        "proxy-native-tls-roots",
+        "native-tls-roots",
+        "fastmcp-client/native-tls-roots",
+    ),
+    (
+        "proxy-websocket",
+        "websocket",
+        "fastmcp-client/websocket-experimental",
+    ),
+];
+
+/// Pure evaluator for fastmcp-server's proxy lockstep. Reports a feature that
+/// names `fastmcp-client/` outside a `proxy` closure (it would add the client
+/// to a non-proxy graph), a `proxy-*` feature that is not a declared pairing,
+/// and a declared pairing that is missing or does not enable `proxy`, its base
+/// feature, and the client's feature.
+fn server_proxy_lockstep_violations(
+    manifest_toml: &str,
+    pairings: &[(&str, &str, &str)],
+) -> Vec<String> {
+    let features = feature_table(manifest_toml);
+    let mut violations = Vec::new();
+    for (feature, entries) in &features {
+        let names_client = entries.iter().any(|e| e.starts_with("fastmcp-client/"));
+        if names_client && !local_feature_closure(&features, feature).contains("proxy") {
+            violations.push(format!(
+                "`{feature}` names fastmcp-client without implying `proxy`"
+            ));
+        }
+        if feature.starts_with("proxy-") && !pairings.iter().any(|(c, _, _)| c == feature) {
+            violations.push(format!(
+                "`{feature}` is not a declared proxy pairing; add it to SERVER_PROXY_LOCKSTEP"
+            ));
+        }
+    }
+    for (composite, base, client) in pairings {
+        if !features.contains_key(*composite) {
+            violations.push(format!("declared pairing `{composite}` is missing"));
+            continue;
+        }
+        let closure = local_feature_closure(&features, composite);
+        let enabled: BTreeSet<&str> = closure
+            .iter()
+            .filter_map(|f| features.get(f))
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        for needed in ["proxy", *base] {
+            if !closure.contains(needed) {
+                violations.push(format!("`{composite}` does not imply `{needed}`"));
+            }
+        }
+        if !enabled.contains(client) {
+            violations.push(format!("`{composite}` does not enable `{client}`"));
+        }
+    }
+    violations
+}
+
+#[test]
+fn no_member_uses_weak_dependency_features_and_server_proxy_pairings_are_complete() {
+    let root = repo_root();
+    let mut seen_allowed: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut violations = Vec::new();
+    let mut members_checked = 0usize;
+
+    for member in workspace_members(&root) {
+        let manifest_path = root.join(&member).join("Cargo.toml");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        members_checked += 1;
+        for (feature, entry) in weak_dependency_feature_references(&read(&manifest_path)) {
+            let dep = entry.split_once('?').map_or("", |(dep, _)| dep);
+            if WEAK_REFERENCE_ALLOWANCE.contains(&(member.as_str(), dep)) {
+                seen_allowed.insert((member.clone(), dep.to_owned()));
+            } else {
+                violations.push(format!("{member}: `{feature}` uses weak `{entry}`"));
+            }
+        }
+    }
+    for (member, dep) in WEAK_REFERENCE_ALLOWANCE {
+        if !seen_allowed.contains(&((*member).to_owned(), (*dep).to_owned())) {
+            violations.push(format!(
+                "stale WEAK_REFERENCE_ALLOWANCE entry: {member} no longer weakly references {dep}"
+            ));
+        }
+    }
+
+    let server = read(&root.join("crates/fastmcp-server/Cargo.toml"));
+    for violation in server_proxy_lockstep_violations(&server, SERVER_PROXY_LOCKSTEP) {
+        violations.push(format!("crates/fastmcp-server: {violation}"));
+    }
+    // Only this assertion stops `proxy` + `native-tls-roots` from building with
+    // an upstream client on WebPKI roots; nothing else would fail without it.
+    // src/proxy.rs is compiled only under `proxy`, so its own cfg names the
+    // other half of the pairing.
+    let proxy_src = read(&root.join("crates/fastmcp-server/src/proxy.rs"));
+    let guard_cfg = "#[cfg(feature = \"native-tls-roots\")]";
+    let guarded = proxy_src.match_indices(guard_cfg).any(|(at, _)| {
+        proxy_src[at + guard_cfg.len()..]
+            .trim_start()
+            .starts_with("const _: () = assert!(\n    fastmcp_client::NATIVE_TLS_ROOTS,")
+    });
+    if !guarded {
+        violations.push(
+            "crates/fastmcp-server/src/proxy.rs: the `fastmcp_client::NATIVE_TLS_ROOTS` \
+             const assertion for proxy + native-tls-roots is missing"
+                .to_owned(),
+        );
+    }
+
+    assert!(
+        members_checked >= 9,
+        "expected >= 9 workspace member manifests, read {members_checked}"
+    );
+    assert!(
+        violations.is_empty(),
+        "weak dependency features / proxy lockstep:\n  {}",
+        violations.join("\n  ")
+    );
+}
+
+#[test]
+fn planted_weak_reference_and_broken_proxy_pairings_are_detected() {
+    // Planted negative 1: the pre-change fastmcp-server shape.
+    let weak = r#"
+[package]
+name = "synthetic-server"
+version = "0.1.0"
+
+[features]
+tasks = ["fastmcp-protocol/tasks", "fastmcp-client?/tasks"]
+"#;
+    assert_eq!(
+        weak_dependency_feature_references(weak),
+        BTreeSet::from([("tasks".to_owned(), "fastmcp-client?/tasks".to_owned())]),
+        "a weak `fastmcp-client?/` reference must be flagged"
+    );
+
+    let pairings: &[(&str, &str, &str)] = &[("proxy-tasks", "tasks", "fastmcp-client/tasks")];
+
+    // Planted negative 2: replacing the weak reference with a strong one in the
+    // base feature would add the client to every Tasks server.
+    let strong_in_base = r#"
+[package]
+name = "synthetic-server"
+version = "0.1.0"
+
+[features]
+proxy = ["dep:fastmcp-client"]
+tasks = ["fastmcp-protocol/tasks", "fastmcp-client/tasks"]
+proxy-tasks = ["proxy", "tasks"]
+"#;
+    assert_eq!(
+        server_proxy_lockstep_violations(strong_in_base, pairings),
+        vec!["`tasks` names fastmcp-client without implying `proxy`".to_owned()],
+        "a base feature naming the client must be flagged"
+    );
+
+    // Planted negative 3: the composite drops the client's feature, and an
+    // undeclared composite appears.
+    let incomplete = r#"
+[package]
+name = "synthetic-server"
+version = "0.1.0"
+
+[features]
+proxy = ["dep:fastmcp-client"]
+tasks = ["fastmcp-protocol/tasks"]
+proxy-tasks = ["proxy", "tasks"]
+proxy-apps = ["proxy", "fastmcp-client/apps"]
+"#;
+    assert_eq!(
+        server_proxy_lockstep_violations(incomplete, pairings),
+        vec![
+            "`proxy-apps` is not a declared proxy pairing; add it to SERVER_PROXY_LOCKSTEP"
+                .to_owned(),
+            "`proxy-tasks` does not enable `fastmcp-client/tasks`".to_owned(),
+        ],
+        "an incomplete or undeclared pairing must be flagged"
+    );
+
+    // Near-identical positive: the shape fastmcp-server now has.
+    let fixed = r#"
+[package]
+name = "synthetic-server"
+version = "0.1.0"
+
+[features]
+proxy = ["dep:fastmcp-client"]
+tasks = ["fastmcp-protocol/tasks"]
+proxy-tasks = ["proxy", "tasks", "fastmcp-client/tasks"]
+"#;
+    assert!(weak_dependency_feature_references(fixed).is_empty());
+    assert!(
+        server_proxy_lockstep_violations(fixed, pairings).is_empty(),
+        "a complete explicit pairing must pass"
+    );
+}
