@@ -2,7 +2,7 @@
 # `scripts/run_official_conformance.sh --baseline <this file>`, which forwards
 # it to the suite's own `--expected-failures`.
 #
-# Measured 2026-11-20 at 65d2247d on local arm64 Darwin (macOS) with
+# Measured 2026-12-09 at 416f49a3 on csd (x86_64-unknown-linux-gnu) with
 # `@modelcontextprotocol/conformance@0.2.0-alpha.10`,
 # `--spec-version 2026-07-28 --suite all`:
 #
@@ -18,6 +18,21 @@
 #   e2a0ac5c  2026-10-12   40 scenarios, 115 checks, 110 SUCCESS,  0 FAILURE
 #   1c2dc896  2026-10-12   40 scenarios, 115 checks, 112 SUCCESS,  0 FAILURE
 #   65d2247d  2026-11-20   40 scenarios, 115 checks, 112 SUCCESS,  0 FAILURE
+#   416f49a3  2026-12-09   40 scenarios, 115 checks, 112 SUCCESS,  0 FAILURE
+#
+# 416f49a3 re-measures both server mode and client mode across >400 commits
+# after 65d2247d (including v0.15.0, asupersync =0.7.0, nightly-2026-12-02 /
+# rustc 1.102.0-nightly (852931e6d 2026-12-01), and serde_json 1.0.157), bound
+# to: conformance_server blob a2d1f906889039b7d5935464b2fa934adc585630 (source
+# sha256 2278497d4caa55adbd98ad103f53f59fd4d1bdb8c868126d5bb02631308ca052,
+# binary sha256 ad01aa4859dca949161ffc4574d3152df1abf427864fc4054869635a82c254ec,
+# 99 unique pairs sha256 87d02883a3d45df0b06eff5d3583d0b76524cc8fbfe348388967c44b9fcb7f34),
+# suite rc 0; client mode reproduced 65d2247d and 2b6c519e (32 scenarios,
+# 155 checks: 55 SUCCESS, 46 FAILURE, 2 SKIPPED, 1 WARNING, 51 INFO; 0 non-auth
+# FAILUREs; suite rc 1) with conformance_client blob
+# fcf1296f971c60ce778bfd63dc5cdd7dcd610b22 (source sha256
+# 46ab899233557ce3bbc347f0088fd76ae748e589722bd8e9c6d762d8cc5853e2, binary
+# sha256 d7682427212db95d303403309ae6af79ea0ead74a49615b21535f208891ff37f).
 #
 # 65d2247d re-measures both server mode and client mode across >1,000 commits
 # after 1c2dc896 (including v0.13.0 and asupersync =0.6.2) on pinned
