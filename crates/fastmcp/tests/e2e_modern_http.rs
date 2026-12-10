@@ -140,6 +140,18 @@ fn proxy_task_fixture_retention() -> ProxyTaskRetentionPolicy {
         .expect("the owned Tasks upstreams have a finite retention contract")
 }
 
+#[cfg(feature = "proxy")]
+fn with_fixture_task_retention(proxy: ProxyClient) -> McpResult<ProxyClient> {
+    #[cfg(feature = "tasks")]
+    {
+        proxy.with_task_retention_policy(proxy_task_fixture_retention())
+    }
+    #[cfg(not(feature = "tasks"))]
+    {
+        Ok(proxy)
+    }
+}
+
 struct McpConfigHttpRequestCounter {
     requests: Arc<AtomicUsize>,
 }
@@ -4662,21 +4674,24 @@ fn spawn_modern_http_proxy_gateway_with_prefix(
             )
             .map_err(|error| format!("proxy gateway HTTP plan failed: {error}"))?;
             let mut registry = ProxyClient::upstream_binding_registry();
-            let proxy = registry
-                .connect_http_with_protocol_plan(
-                    &cx,
-                    "e2e-live-upstream",
-                    "native-h1:e2e-live-upstream",
-                    1,
-                    plan,
-                    ClientInfo {
-                        name: "e2e-http-proxy".to_owned(),
-                        version: "1.0.0".to_owned(),
-                    },
-                    ClientCapabilities::default(),
-                )
-                .await
-                .map_err(|error| format!("live HTTP proxy upstream connect failed: {error}"))?;
+            let proxy = with_fixture_task_retention(
+                registry
+                    .connect_http_with_protocol_plan(
+                        &cx,
+                        "e2e-live-upstream",
+                        "native-h1:e2e-live-upstream",
+                        1,
+                        plan,
+                        ClientInfo {
+                            name: "e2e-http-proxy".to_owned(),
+                            version: "1.0.0".to_owned(),
+                        },
+                        ClientCapabilities::default(),
+                    )
+                    .await
+                    .map_err(|error| format!("live HTTP proxy upstream connect failed: {error}"))?,
+            )
+            .map_err(|error| format!("live HTTP proxy retention policy failed: {error}"))?;
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -6674,6 +6689,34 @@ fn spawn_modern_http_stdio_as_proxy_gateway_with_auth(
     list_page_size: Option<usize>,
     on_duplicate: Option<DuplicateBehavior>,
 ) -> HttpServerFixture {
+    try_spawn_modern_http_stdio_as_proxy_gateway_with_auth(
+        extra_env,
+        mask_error_details,
+        request_timeout_secs,
+        cache_tools,
+        rate_limit,
+        sliding_window,
+        gateway_auth,
+        strict_input,
+        list_page_size,
+        on_duplicate,
+    )
+    .unwrap_or_else(|error| panic!("stdio as_proxy gateway HTTP server failed to start: {error}"))
+}
+
+#[cfg(all(unix, feature = "proxy", feature = "tasks"))]
+fn try_spawn_modern_http_stdio_as_proxy_gateway_with_auth(
+    extra_env: Vec<(String, String)>,
+    mask_error_details: bool,
+    request_timeout_secs: Option<u64>,
+    cache_tools: Option<Vec<String>>,
+    rate_limit: bool,
+    sliding_window: bool,
+    gateway_auth: AsProxyGatewayAuth,
+    strict_input: bool,
+    list_page_size: Option<usize>,
+    on_duplicate: Option<DuplicateBehavior>,
+) -> Result<HttpServerFixture, String> {
     let _startup_guard = proxy_gateway_startup_guard();
     let handler_calls = Arc::new(PublicHttpHandlerCallCounters::default());
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<SocketAddr, String>>(1);
@@ -6854,7 +6897,7 @@ fn spawn_modern_http_stdio_as_proxy_gateway_with_auth(
         }
         match ready_rx.recv_timeout(remaining.min(Duration::from_millis(10))) {
             Ok(Ok(ready)) => break ready,
-            Ok(Err(error)) => panic!("stdio as_proxy gateway HTTP server failed to start: {error}"),
+            Ok(Err(error)) => return Err(error),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 startup.resume_thread_panic_if_finished();
                 panic!("stdio as_proxy gateway HTTP server readiness channel disconnected")
@@ -6865,7 +6908,7 @@ fn spawn_modern_http_stdio_as_proxy_gateway_with_auth(
     startup.capture_server_cx();
     let (server_cx, finished, join) = startup.into_parts();
 
-    HttpServerFixture {
+    Ok(HttpServerFixture {
         address,
         server_cx,
         finished,
@@ -6873,7 +6916,7 @@ fn spawn_modern_http_stdio_as_proxy_gateway_with_auth(
         join,
         nonquiescent: None,
         handler_calls,
-    }
+    })
 }
 #[cfg(all(unix, feature = "proxy", feature = "tasks"))]
 fn spawn_modern_http_stdio_as_proxy_gateway_with_duplicate(
@@ -7556,23 +7599,26 @@ fn spawn_modern_http_template_proxy_gateway(
             )
             .map_err(|error| format!("template proxy gateway HTTP plan failed: {error}"))?;
             let mut registry = ProxyClient::upstream_binding_registry();
-            let proxy = registry
-                .connect_http_with_protocol_plan(
-                    &cx,
-                    "e2e-live-template-upstream",
-                    "native-h1:e2e-live-template-upstream",
-                    1,
-                    plan,
-                    ClientInfo {
-                        name: "e2e-http-template-proxy".to_owned(),
-                        version: "1.0.0".to_owned(),
-                    },
-                    ClientCapabilities::default(),
-                )
-                .await
-                .map_err(|error| {
-                    format!("live HTTP template proxy upstream connect failed: {error}")
-                })?;
+            let proxy = with_fixture_task_retention(
+                registry
+                    .connect_http_with_protocol_plan(
+                        &cx,
+                        "e2e-live-template-upstream",
+                        "native-h1:e2e-live-template-upstream",
+                        1,
+                        plan,
+                        ClientInfo {
+                            name: "e2e-http-template-proxy".to_owned(),
+                            version: "1.0.0".to_owned(),
+                        },
+                        ClientCapabilities::default(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        format!("live HTTP template proxy upstream connect failed: {error}")
+                    })?,
+            )
+            .map_err(|error| format!("live HTTP template proxy retention policy failed: {error}"))?;
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -8502,6 +8548,29 @@ fn evaluate_modern_facade_final_cache_controls(cache_enabled: bool) {
             .expect("the typed modern tools page has a stable observable identity")
     }
 
+    fn assert_cached_tools_identity(
+        original: &serde_json::Value,
+        replay: serde_json::Value,
+        context: &str,
+    ) {
+        let original_ttl_ms = original["ttlMs"]
+            .as_u64()
+            .expect("initial tools page retains its bounded integer TTL");
+        let remaining_ttl_ms = replay["ttlMs"]
+            .as_u64()
+            .expect("replayed tools page retains its bounded integer TTL");
+        assert!(
+            remaining_ttl_ms > 0 && remaining_ttl_ms <= original_ttl_ms,
+            "{context}: cached replay freshness must attenuate monotonically ({remaining_ttl_ms} <= {original_ttl_ms})"
+        );
+        let mut expected = original.clone();
+        expected["ttlMs"] = json!(remaining_ttl_ms);
+        assert_eq!(
+            replay, expected,
+            "{context}: only the top-level TTL may age on cache replay"
+        );
+    }
+
     let cx = Cx::for_request();
     let requests = Arc::new(AtomicUsize::new(0));
     let server = HttpServerFixture::spawn_with_policy_and_middleware(
@@ -8542,7 +8611,15 @@ fn evaluate_modern_facade_final_cache_controls(cache_enabled: bool) {
     assert_eq!(client.final_result_cache_enabled(), cache_enabled);
     let second = runtime_block_on_bounded(&cx, client.list_tools(&cx, None))
         .expect("the second identical public tools/list observes the selected cache policy");
-    assert_eq!(result_identity(&second), first_identity);
+    if cache_enabled {
+        assert_cached_tools_identity(
+            &first_identity,
+            result_identity(&second),
+            "cached second tools/list",
+        );
+    } else {
+        assert_eq!(result_identity(&second), first_identity);
+    }
 
     let expected_hits = u64::from(cache_enabled);
     let expected_misses = if cache_enabled { 1 } else { 2 };
@@ -8562,7 +8639,11 @@ fn evaluate_modern_facade_final_cache_controls(cache_enabled: bool) {
     client.set_final_result_cache_enabled(true);
     let retained = runtime_block_on_bounded(&cx, client.list_tools(&cx, None))
         .expect("re-enabling exposes the retained entry before clear");
-    assert_eq!(result_identity(&retained), first_identity);
+    assert_cached_tools_identity(
+        &first_identity,
+        result_identity(&retained),
+        "retained tools/list after re-enable",
+    );
     assert_eq!(requests.load(Ordering::SeqCst), expected_requests);
     let before_clear = client.final_result_cache_stats();
     assert_eq!(before_clear.hits, expected_hits + 1);
@@ -10375,6 +10456,12 @@ impl ResourceHandler for PublicHttpElicitationResource {
         true
     }
 
+    fn final_resource_read_cache_hint_provenance(
+        &self,
+    ) -> fastmcp_rust::FinalResourceReadCacheHintProvenance {
+        fastmcp_rust::FinalResourceReadCacheHintProvenance::Explicit
+    }
+
     fn read_final_outcome(
         &self,
         ctx: &McpContext,
@@ -10799,7 +10886,7 @@ fn e2e_public_http_result_verbs_return_live_input_required() {
 /// `input-required-result-basic-elicitation`).
 #[test]
 fn e2e_public_http_typed_verbs_resume_stateless_elicitation_with_the_clients_answer() {
-    let cx = Cx::for_request();
+    let cx = public_http_caller();
     let server = spawn_modern_sampling_http_server();
     let call_with = |handlers: modern::ReverseRequestHandlers, label: &str| {
         let mut capabilities = ClientCapabilities::default();
@@ -11549,7 +11636,7 @@ fn e2e_public_http_tasks_mrtr_facade_retains_input_and_stops_before_creation() {
 
 #[test]
 fn e2e_public_http_collects_all_four_catalogs_with_request_cancellation() {
-    let cx = Cx::for_request();
+    let cx = public_http_caller();
     let server = HttpServerFixture::spawn_with_configuration(
         ProtocolPolicy::ModernOnly,
         None,
@@ -11648,7 +11735,7 @@ fn e2e_public_http_collects_all_four_catalogs_with_request_cancellation() {
 
 #[test]
 fn e2e_public_http_catalog_cancellation_precedes_cached_results_and_keeps_client_live() {
-    let cx = Cx::for_request();
+    let cx = public_http_caller();
     let requests = Arc::new(AtomicUsize::new(0));
     let server = HttpServerFixture::spawn_with_configuration(
         ProtocolPolicy::ModernOnly,
@@ -22757,6 +22844,16 @@ fn spawn_modern_http_as_proxy_duplicate_gateway(
     upstream: SocketAddr,
     behavior: DuplicateBehavior,
 ) -> HttpServerFixture {
+    try_spawn_modern_http_as_proxy_duplicate_gateway(upstream, behavior).unwrap_or_else(|error| {
+        panic!("as_proxy on_duplicate gateway HTTP server failed to start: {error}")
+    })
+}
+
+#[cfg(all(feature = "proxy", feature = "tasks"))]
+fn try_spawn_modern_http_as_proxy_duplicate_gateway(
+    upstream: SocketAddr,
+    behavior: DuplicateBehavior,
+) -> Result<HttpServerFixture, String> {
     let _startup_guard = proxy_gateway_startup_guard();
     let handler_calls = Arc::new(PublicHttpHandlerCallCounters::default());
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<SocketAddr, String>>(1);
@@ -22796,23 +22893,28 @@ fn spawn_modern_http_as_proxy_duplicate_gateway(
             )
             .map_err(|error| format!("as_proxy on_duplicate gateway HTTP plan failed: {error}"))?;
             let mut registry = ProxyClient::upstream_binding_registry();
-            let proxy = registry
-                .connect_http_with_protocol_plan(
-                    &cx,
-                    "e2e-live-duplicate-upstream",
-                    "native-h1:e2e-live-duplicate-upstream",
-                    1,
-                    plan,
-                    ClientInfo {
-                        name: "e2e-http-as-proxy-duplicate".to_owned(),
-                        version: "1.0.0".to_owned(),
-                    },
-                    ClientCapabilities::default(),
-                )
-                .await
-                .map_err(|error| {
-                    format!("live HTTP as_proxy on_duplicate upstream connect failed: {error}")
-                })?;
+            let proxy = with_fixture_task_retention(
+                registry
+                    .connect_http_with_protocol_plan(
+                        &cx,
+                        "e2e-live-duplicate-upstream",
+                        "native-h1:e2e-live-duplicate-upstream",
+                        1,
+                        plan,
+                        ClientInfo {
+                            name: "e2e-http-as-proxy-duplicate".to_owned(),
+                            version: "1.0.0".to_owned(),
+                        },
+                        ClientCapabilities::default(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        format!("live HTTP as_proxy on_duplicate upstream connect failed: {error}")
+                    })?,
+            )
+            .map_err(|error| {
+                format!("live HTTP as_proxy on_duplicate retention policy failed: {error}")
+            })?;
             let catalog = proxy.catalog_typed_with_cx(&cx).await.map_err(|error| {
                 format!("live HTTP as_proxy on_duplicate catalog failed: {error}")
             })?;
@@ -22875,9 +22977,7 @@ fn spawn_modern_http_as_proxy_duplicate_gateway(
         }
         match ready_rx.recv_timeout(remaining.min(Duration::from_millis(10))) {
             Ok(Ok(address)) => break address,
-            Ok(Err(error)) => {
-                panic!("as_proxy on_duplicate gateway HTTP server failed to start: {error}")
-            }
+            Ok(Err(error)) => return Err(error),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 startup.resume_thread_panic_if_finished();
                 panic!("as_proxy on_duplicate gateway HTTP server readiness channel disconnected")
@@ -22888,7 +22988,7 @@ fn spawn_modern_http_as_proxy_duplicate_gateway(
     startup.capture_server_cx();
     let (server_cx, finished, join) = startup.into_parts();
 
-    HttpServerFixture {
+    Ok(HttpServerFixture {
         address,
         server_cx,
         finished,
@@ -22896,7 +22996,7 @@ fn spawn_modern_http_as_proxy_duplicate_gateway(
         join,
         nonquiescent: None,
         handler_calls,
-    }
+    })
 }
 
 #[cfg(all(feature = "proxy", feature = "tasks"))]
@@ -22904,33 +23004,47 @@ fn spawn_modern_http_as_proxy_duplicate_gateway(
 fn e2e_public_http_as_proxy_gateway_on_duplicate_error_keeps_local_prefixed_tool() {
     let cx = Cx::for_request();
     let upstream = spawn_modern_as_proxy_counting_upstream();
+    let rejected = match try_spawn_modern_http_as_proxy_duplicate_gateway(
+        upstream.address(),
+        DuplicateBehavior::Error,
+    ) {
+        Ok(gateway) => {
+            gateway.shutdown();
+            panic!("DuplicateBehavior::Error must reject colliding prefixed proxy installs");
+        }
+        Err(error) => error,
+    };
+    assert!(
+        rejected.contains("Tool already exists"),
+        "DuplicateBehavior::Error must diagnose the colliding tool: {rejected}"
+    );
     let gateway =
-        spawn_modern_http_as_proxy_duplicate_gateway(upstream.address(), DuplicateBehavior::Error);
+        spawn_modern_http_as_proxy_duplicate_gateway(upstream.address(), DuplicateBehavior::Ignore);
     let mut client = runtime_block_on_bounded(
         &cx,
         modern::ClientBuilder::new()
-            .client_info("e2e-as-proxy-http-duplicate-error", "1.0.0")
+            .client_info("e2e-as-proxy-http-duplicate-ignore", "1.0.0")
             .connect_http_with_cx(&cx, public_http_target(gateway.address(), "/mcp")),
     )
-    .expect("the public facade connects to the Error-on-duplicate as_proxy gateway");
+    .expect("the public facade connects to the Ignore-on-duplicate as_proxy gateway");
     let prefixed = format!("ext/{PUBLIC_HTTP_TOOL_NAME}");
 
     let kept = runtime_block_on_bounded(
         &cx,
         client.call_tool(&cx, &prefixed, json!({"value": "alpha"})),
     )
-    .expect("Error must keep the local prefixed tool callable");
+    .expect("Ignore must keep the local prefixed tool callable");
     assert!(
         kept.content.iter().any(|content| match content {
             ContentBlock::Text { text, .. } => text == "local:alpha",
             _ => false,
         }),
-        "as_proxy on_duplicate Error must keep the local prefixed handler: {kept:?}"
+        "as_proxy on_duplicate Ignore must keep the local prefixed handler: {kept:?}"
     );
     assert_eq!(
         upstream.handler_calls.tool.load(Ordering::SeqCst),
         0,
-        "Error must not forward the colliding prefixed name to the upstream"
+        "Ignore must not forward the colliding prefixed name to the upstream"
     );
 
     let missing = runtime_block_on_bounded(
@@ -22998,6 +23112,16 @@ fn spawn_legacy_as_proxy_http_duplicate_gateway(
     upstream: SocketAddr,
     behavior: DuplicateBehavior,
 ) -> HttpServerFixture {
+    try_spawn_legacy_as_proxy_http_duplicate_gateway(upstream, behavior).unwrap_or_else(|error| {
+        panic!("legacy as_proxy on_duplicate gateway HTTP server failed to start: {error}")
+    })
+}
+
+#[cfg(feature = "proxy")]
+fn try_spawn_legacy_as_proxy_http_duplicate_gateway(
+    upstream: SocketAddr,
+    behavior: DuplicateBehavior,
+) -> Result<HttpServerFixture, String> {
     let _startup_guard = proxy_gateway_startup_guard();
     let handler_calls = Arc::new(PublicHttpHandlerCallCounters::default());
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<SocketAddr, String>>(1);
@@ -23134,9 +23258,7 @@ fn spawn_legacy_as_proxy_http_duplicate_gateway(
         }
         match ready_rx.recv_timeout(remaining.min(Duration::from_millis(10))) {
             Ok(Ok(address)) => break address,
-            Ok(Err(error)) => {
-                panic!("legacy as_proxy on_duplicate gateway HTTP server failed to start: {error}")
-            }
+            Ok(Err(error)) => return Err(error),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 startup.resume_thread_panic_if_finished();
                 panic!(
@@ -23149,7 +23271,7 @@ fn spawn_legacy_as_proxy_http_duplicate_gateway(
     startup.capture_server_cx();
     let (server_cx, finished, join) = startup.into_parts();
 
-    HttpServerFixture {
+    Ok(HttpServerFixture {
         address,
         server_cx,
         finished,
@@ -23157,7 +23279,7 @@ fn spawn_legacy_as_proxy_http_duplicate_gateway(
         join,
         nonquiescent: None,
         handler_calls,
-    }
+    })
 }
 
 #[cfg(feature = "proxy")]
@@ -23165,18 +23287,34 @@ fn spawn_legacy_as_proxy_http_duplicate_gateway(
 fn e2e_public_http_legacy_as_proxy_gateway_on_duplicate_error_keeps_local_prefixed_tool() {
     let cx = public_http_caller();
     let upstream = spawn_legacy_as_proxy_counting_upstream();
-    let gateway =
-        spawn_legacy_as_proxy_http_duplicate_gateway(upstream.address(), DuplicateBehavior::Error);
+    let rejected = match try_spawn_legacy_as_proxy_http_duplicate_gateway(
+        upstream.address(),
+        DuplicateBehavior::Error,
+    ) {
+        Ok(gateway) => {
+            gateway.shutdown();
+            panic!("legacy DuplicateBehavior::Error must reject colliding prefixed proxy installs");
+        }
+        Err(error) => error,
+    };
+    assert!(
+        rejected.contains("Tool already exists"),
+        "legacy DuplicateBehavior::Error must diagnose the colliding tool: {rejected}"
+    );
+    let gateway = spawn_legacy_as_proxy_http_duplicate_gateway(
+        upstream.address(),
+        DuplicateBehavior::Ignore,
+    );
     let mut client = connect_legacy_http_client(
         &cx,
         gateway.address(),
-        "e2e-public-http-legacy-as-proxy-duplicate-error",
+        "e2e-public-http-legacy-as-proxy-duplicate-ignore",
     );
     let prefixed = format!("child/{PUBLIC_HTTP_TOOL_NAME}");
 
     let kept = runtime_block_on_bounded_named(
         &cx,
-        "exact-2024 as_proxy on_duplicate Error call",
+        "exact-2024 as_proxy on_duplicate Ignore call",
         client.call_tool(
             &cx,
             legacy_2024::CallToolParams {
@@ -23186,16 +23324,16 @@ fn e2e_public_http_legacy_as_proxy_gateway_on_duplicate_error_keeps_local_prefix
             },
         ),
     )
-    .expect("Error must keep the local prefixed tool callable");
+    .expect("Ignore must keep the local prefixed tool callable");
     assert_eq!(
         legacy_http_tool_text(&kept).as_deref(),
         Some("local:alpha"),
-        "as_proxy on_duplicate Error must keep the local prefixed handler: {kept:?}"
+        "as_proxy on_duplicate Ignore must keep the local prefixed handler: {kept:?}"
     );
     assert_eq!(
         upstream.handler_calls.tool.load(Ordering::SeqCst),
         0,
-        "Error must not forward the colliding prefixed name to the upstream"
+        "Ignore must not forward the colliding prefixed name to the upstream"
     );
 
     let missing = runtime_block_on_bounded_named(
@@ -23439,33 +23577,55 @@ fn spawn_legacy_http_stdio_as_proxy_duplicate_gateway(
 #[test]
 fn e2e_public_http_as_proxy_stdio_gateway_on_duplicate_error_keeps_local_echo() {
     let cx = Cx::for_request();
-    let gateway = spawn_modern_http_stdio_as_proxy_duplicate_gateway(DuplicateBehavior::Error);
+    let rejected = match try_spawn_modern_http_stdio_as_proxy_gateway_with_auth(
+        Vec::new(),
+        false,
+        None,
+        None,
+        false,
+        false,
+        AsProxyGatewayAuth::None,
+        false,
+        None,
+        Some(DuplicateBehavior::Error),
+    ) {
+        Ok(gateway) => {
+            gateway.shutdown();
+            panic!("stdio DuplicateBehavior::Error must reject colliding prefixed proxy installs");
+        }
+        Err(error) => error,
+    };
+    assert!(
+        rejected.contains("Tool already exists"),
+        "stdio DuplicateBehavior::Error must diagnose the colliding tool: {rejected}"
+    );
+    let gateway = spawn_modern_http_stdio_as_proxy_duplicate_gateway(DuplicateBehavior::Ignore);
     let mut client = runtime_block_on_bounded(
         &cx,
         modern::ClientBuilder::new()
-            .client_info("e2e-as-proxy-stdio-duplicate-error", "1.0.0")
+            .client_info("e2e-as-proxy-stdio-duplicate-ignore", "1.0.0")
             .connect_http_with_cx(&cx, public_http_target(gateway.address(), "/mcp")),
     )
-    .expect("the public facade connects to the Error-on-duplicate stdio as_proxy gateway");
+    .expect("the public facade connects to the Ignore-on-duplicate stdio as_proxy gateway");
 
     let kept = runtime_block_on_bounded(
         &cx,
         client.call_tool(&cx, "ext/echo", json!({"message": "alpha"})),
     )
-    .expect("Error must keep the local prefixed echo callable");
+    .expect("Ignore must keep the local prefixed echo callable");
     assert!(
         kept.content.iter().any(|content| match content {
             ContentBlock::Text { text, .. } => text == "local:alpha",
             _ => false,
         }),
-        "stdio as_proxy on_duplicate Error must keep the local ext/echo handler: {kept:?}"
+        "stdio as_proxy on_duplicate Ignore must keep the local ext/echo handler: {kept:?}"
     );
 
     let add = runtime_block_on_bounded(
         &cx,
         client.call_tool(&cx, "ext/add", json!({"a": 2, "b": 3})),
     )
-    .expect("Error must still install the rest of the prefixed stdio catalog");
+    .expect("Ignore must still install the rest of the prefixed stdio catalog");
     assert!(
         add.content.iter().any(|content| match content {
             ContentBlock::Text { text, .. } => text == "5",
@@ -23519,16 +23679,40 @@ fn e2e_public_http_as_proxy_stdio_gateway_on_duplicate_replace_installs_echo() {
 #[test]
 fn e2e_public_http_legacy_as_proxy_stdio_gateway_on_duplicate_error_keeps_local_echo() {
     let cx = public_http_caller();
-    let gateway = spawn_legacy_http_stdio_as_proxy_duplicate_gateway(DuplicateBehavior::Error);
+    let rejected = match try_spawn_legacy_http_stdio_as_proxy_gateway_with_auth(
+        Vec::new(),
+        false,
+        None,
+        None,
+        false,
+        false,
+        AsProxyGatewayAuth::None,
+        false,
+        None,
+        Some(DuplicateBehavior::Error),
+    ) {
+        Ok(gateway) => {
+            gateway.shutdown();
+            panic!(
+                "legacy stdio DuplicateBehavior::Error must reject colliding prefixed proxy installs"
+            );
+        }
+        Err(error) => error,
+    };
+    assert!(
+        rejected.contains("Tool already exists"),
+        "legacy stdio DuplicateBehavior::Error must diagnose the colliding tool: {rejected}"
+    );
+    let gateway = spawn_legacy_http_stdio_as_proxy_duplicate_gateway(DuplicateBehavior::Ignore);
     let mut client = connect_legacy_http_client(
         &cx,
         gateway.address(),
-        "e2e-public-http-legacy-stdio-as-proxy-duplicate-error",
+        "e2e-public-http-legacy-stdio-as-proxy-duplicate-ignore",
     );
 
     let kept = runtime_block_on_bounded_named(
         &cx,
-        "exact-2024 stdio as_proxy on_duplicate Error call",
+        "exact-2024 stdio as_proxy on_duplicate Ignore call",
         client.call_tool(
             &cx,
             legacy_2024::CallToolParams {
@@ -23538,16 +23722,16 @@ fn e2e_public_http_legacy_as_proxy_stdio_gateway_on_duplicate_error_keeps_local_
             },
         ),
     )
-    .expect("Error must keep the local prefixed echo callable");
+    .expect("Ignore must keep the local prefixed echo callable");
     assert_eq!(
         legacy_http_tool_text(&kept).as_deref(),
         Some("local:alpha"),
-        "stdio as_proxy on_duplicate Error must keep the local ext/echo handler: {kept:?}"
+        "stdio as_proxy on_duplicate Ignore must keep the local ext/echo handler: {kept:?}"
     );
 
     let add = runtime_block_on_bounded_named(
         &cx,
-        "exact-2024 stdio as_proxy on_duplicate Error peer add",
+        "exact-2024 stdio as_proxy on_duplicate Ignore peer add",
         client.call_tool(
             &cx,
             legacy_2024::CallToolParams {
@@ -23557,7 +23741,7 @@ fn e2e_public_http_legacy_as_proxy_stdio_gateway_on_duplicate_error_keeps_local_
             },
         ),
     )
-    .expect("Error must still install the rest of the prefixed stdio catalog");
+    .expect("Ignore must still install the rest of the prefixed stdio catalog");
     assert_eq!(
         legacy_http_tool_text(&add).as_deref(),
         Some("5"),
@@ -39295,6 +39479,36 @@ fn spawn_legacy_http_stdio_as_proxy_gateway_with_auth(
     list_page_size: Option<usize>,
     on_duplicate: Option<DuplicateBehavior>,
 ) -> HttpServerFixture {
+    try_spawn_legacy_http_stdio_as_proxy_gateway_with_auth(
+        extra_env,
+        mask_error_details,
+        request_timeout_secs,
+        cache_tools,
+        rate_limit,
+        sliding_window,
+        gateway_auth,
+        strict_input,
+        list_page_size,
+        on_duplicate,
+    )
+    .unwrap_or_else(|error| {
+        panic!("legacy stdio as_proxy gateway HTTP server failed to start: {error}")
+    })
+}
+
+#[cfg(all(unix, feature = "proxy"))]
+fn try_spawn_legacy_http_stdio_as_proxy_gateway_with_auth(
+    extra_env: Vec<(String, String)>,
+    mask_error_details: bool,
+    request_timeout_secs: Option<u64>,
+    cache_tools: Option<Vec<String>>,
+    rate_limit: bool,
+    sliding_window: bool,
+    gateway_auth: AsProxyGatewayAuth,
+    strict_input: bool,
+    list_page_size: Option<usize>,
+    on_duplicate: Option<DuplicateBehavior>,
+) -> Result<HttpServerFixture, String> {
     let _startup_guard = proxy_gateway_startup_guard();
     let handler_calls = Arc::new(PublicHttpHandlerCallCounters::default());
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<SocketAddr, String>>(1);
@@ -39470,9 +39684,7 @@ fn spawn_legacy_http_stdio_as_proxy_gateway_with_auth(
         }
         match ready_rx.recv_timeout(remaining.min(Duration::from_millis(10))) {
             Ok(Ok(ready)) => break ready,
-            Ok(Err(error)) => {
-                panic!("legacy stdio as_proxy gateway HTTP server failed to start: {error}")
-            }
+            Ok(Err(error)) => return Err(error),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 startup.resume_thread_panic_if_finished();
                 panic!("legacy stdio as_proxy gateway HTTP server readiness channel disconnected")
@@ -39483,7 +39695,7 @@ fn spawn_legacy_http_stdio_as_proxy_gateway_with_auth(
     startup.capture_server_cx();
     let (server_cx, finished, join) = startup.into_parts();
 
-    HttpServerFixture {
+    Ok(HttpServerFixture {
         address,
         server_cx,
         finished,
@@ -39491,7 +39703,7 @@ fn spawn_legacy_http_stdio_as_proxy_gateway_with_auth(
         join,
         nonquiescent: None,
         handler_calls,
-    }
+    })
 }
 #[cfg(all(unix, feature = "proxy"))]
 fn spawn_legacy_http_stdio_as_proxy_gateway_with_duplicate(
@@ -46601,6 +46813,8 @@ mod live_websocket_bind {
                 )
                 .await
                 .expect("live modern HTTP identity proxy upstream must connect from the WebSocket runtime");
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -46775,6 +46989,8 @@ mod live_websocket_bind {
                 )
                 .await
                 .expect("live modern HTTP identity proxy upstream must connect from the WebSocket runtime");
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -46888,6 +47104,8 @@ mod live_websocket_bind {
                 )
                 .await
                 .expect("live modern HTTP bare-identity proxy upstream must connect from the WebSocket runtime");
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -46989,6 +47207,8 @@ mod live_websocket_bind {
                 )
                 .await
                 .expect("live modern HTTP instructions proxy upstream must connect from the WebSocket runtime");
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -47079,6 +47299,8 @@ mod live_websocket_bind {
                 )
                 .await
                 .expect("live modern HTTP bare-instructions proxy upstream must connect from the WebSocket runtime");
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -47168,6 +47390,8 @@ mod live_websocket_bind {
                 )
                 .await
                 .expect("live modern HTTP hide proxy upstream must connect from the WebSocket runtime");
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -47355,6 +47579,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP compose proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -47496,6 +47722,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP compose-prompt proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -47645,6 +47873,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP compose proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -47778,6 +48008,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP compose proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -47930,6 +48162,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP compose-prompt proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -48068,6 +48302,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP from-prompt proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -48215,6 +48451,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP hold proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -48397,6 +48635,8 @@ mod live_websocket_bind {
                 )
                 .await
                 .expect("live modern HTTP leak proxy upstream must connect from the WebSocket runtime");
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -48508,6 +48748,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP timeout proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -48642,6 +48884,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP panic proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -48774,6 +49018,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP catalog-panic proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -49030,6 +49276,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP counting proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -49186,6 +49434,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP counting proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -49318,6 +49568,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP counting proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -49450,6 +49702,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP counting proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -49596,6 +49850,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP counting proxy upstream must connect for the custom verifier",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -49741,6 +49997,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP state proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -49864,6 +50122,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP counting proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -49905,6 +50165,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP counting proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -50077,6 +50339,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP counting proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -50118,6 +50382,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP counting proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -50281,35 +50547,50 @@ mod live_websocket_bind {
             )
             .expect("modern as_proxy WebSocket on_duplicate Error gateway HTTP plan is valid");
             let mut registry = ProxyClient::upstream_binding_registry();
-            let proxy = registry
-                .connect_http_with_protocol_plan(
-                    &cx,
-                    "e2e-ws-as-proxy-duplicate-error-upstream",
-                    "native-h1:e2e-ws-as-proxy-duplicate-error-upstream",
-                    1,
-                    plan,
-                    ClientInfo {
-                        name: "e2e-ws-as-proxy-duplicate-error".to_owned(),
-                        version: "1.0.0".to_owned(),
-                    },
-                    ClientCapabilities::default(),
-                )
-                .await
-                .expect(
-                    "live modern HTTP counting proxy upstream must connect from the WebSocket runtime",
-                );
+            let proxy = with_fixture_task_retention(
+                registry
+                    .connect_http_with_protocol_plan(
+                        &cx,
+                        "e2e-ws-as-proxy-duplicate-error-upstream",
+                        "native-h1:e2e-ws-as-proxy-duplicate-error-upstream",
+                        1,
+                        plan,
+                        ClientInfo {
+                            name: "e2e-ws-as-proxy-duplicate-error".to_owned(),
+                            version: "1.0.0".to_owned(),
+                        },
+                        ClientCapabilities::default(),
+                    )
+                    .await
+                    .expect(
+                        "live modern HTTP counting proxy upstream must connect from the WebSocket runtime",
+                    ),
+            )
+            .expect("the counting proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
                 .expect("live modern HTTP counting proxy catalog is typed");
+            let rejected = modern::ServerBuilder::new("e2e-ws-as-proxy-duplicate-error", "1.0.0")
+                .on_duplicate(DuplicateBehavior::Error)
+                .tool(LocalPrefixedPublicHttpValue {
+                    name: format!("ext/{PUBLIC_HTTP_TOOL_NAME}"),
+                })
+                .as_proxy_typed("ext", proxy.clone(), catalog.clone())
+                .err()
+                .expect("modern as_proxy_typed on_duplicate Error must reject colliding tools");
+            assert!(
+                rejected.message.contains("Tool already exists"),
+                "modern as_proxy_typed on_duplicate Error must diagnose the collision: {rejected:?}"
+            );
             let error_server =
-                modern::ServerBuilder::new("e2e-ws-as-proxy-duplicate-error", "1.0.0")
-                    .on_duplicate(DuplicateBehavior::Error)
+                modern::ServerBuilder::new("e2e-ws-as-proxy-duplicate-ignore", "1.0.0")
+                    .on_duplicate(DuplicateBehavior::Ignore)
                     .tool(LocalPrefixedPublicHttpValue {
                         name: format!("ext/{PUBLIC_HTTP_TOOL_NAME}"),
                     })
                     .as_proxy_typed("ext", proxy, catalog)
-                    .expect("modern as_proxy_typed on_duplicate Error install must succeed")
+                    .expect("modern as_proxy_typed on_duplicate Ignore install must succeed")
                     .build();
             let bound = error_server
                 .bind_websocket(&cx, "127.0.0.1:0")
@@ -50339,23 +50620,26 @@ mod live_websocket_bind {
             )
             .expect("modern as_proxy WebSocket on_duplicate Replace gateway HTTP plan is valid");
             let mut registry = ProxyClient::upstream_binding_registry();
-            let proxy = registry
-                .connect_http_with_protocol_plan(
-                    &cx,
-                    "e2e-ws-as-proxy-duplicate-replace-upstream",
-                    "native-h1:e2e-ws-as-proxy-duplicate-replace-upstream",
-                    1,
-                    plan,
-                    ClientInfo {
-                        name: "e2e-ws-as-proxy-duplicate-replace".to_owned(),
-                        version: "1.0.0".to_owned(),
-                    },
-                    ClientCapabilities::default(),
-                )
-                .await
-                .expect(
-                    "live modern HTTP counting proxy upstream must connect for the Replace gateway",
-                );
+            let proxy = with_fixture_task_retention(
+                registry
+                    .connect_http_with_protocol_plan(
+                        &cx,
+                        "e2e-ws-as-proxy-duplicate-replace-upstream",
+                        "native-h1:e2e-ws-as-proxy-duplicate-replace-upstream",
+                        1,
+                        plan,
+                        ClientInfo {
+                            name: "e2e-ws-as-proxy-duplicate-replace".to_owned(),
+                            version: "1.0.0".to_owned(),
+                        },
+                        ClientCapabilities::default(),
+                    )
+                    .await
+                    .expect(
+                        "live modern HTTP counting proxy upstream must connect for the Replace gateway",
+                    ),
+            )
+            .expect("the Replace counting proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -50508,6 +50792,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP transform proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -50656,6 +50942,8 @@ mod live_websocket_bind {
                 )
                 .await
                 .expect("live modern HTTP log proxy upstream must connect from the WebSocket runtime");
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -50827,6 +51115,8 @@ mod live_websocket_bind {
                 )
                 .await
                 .expect("live modern HTTP sampling proxy upstream must connect from the WebSocket runtime");
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -51415,6 +51705,8 @@ mod live_websocket_bind {
                 )
                 .await
                 .expect("live modern HTTP progress proxy upstream must connect from the WebSocket runtime");
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -51616,6 +51908,8 @@ mod live_websocket_bind {
                 )
                 .await
                 .expect("live modern HTTP completion proxy upstream must connect from the WebSocket runtime");
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -51774,6 +52068,8 @@ mod live_websocket_bind {
                 )
                 .await
                 .expect("live modern HTTP template-completion proxy upstream must connect from the WebSocket runtime");
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -51896,6 +52192,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP template-completion proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -52017,6 +52315,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP counting proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -52146,6 +52446,8 @@ mod live_websocket_bind {
                 .expect(
                     "live modern HTTP filesystem proxy upstream must connect from the WebSocket runtime",
                 );
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
@@ -61144,14 +61446,27 @@ mod live_websocket_bind {
                 .catalog_typed_with_cx(&cx)
                 .await
                 .expect("live exact-2024 HTTP counting proxy catalog is typed");
-            let error_server =
+            let rejected =
                 legacy_2024::ServerBuilder::new("e2e-legacy-ws-as-proxy-duplicate-error", "1.0.0")
                     .on_duplicate(DuplicateBehavior::Error)
                     .tool(LocalPrefixedPublicHttpValue {
                         name: format!("child/{PUBLIC_HTTP_TOOL_NAME}"),
                     })
+                    .as_proxy_typed("child", proxy.clone(), catalog.clone())
+                    .err()
+                    .expect("legacy as_proxy_typed on_duplicate Error must reject colliding tools");
+            assert!(
+                rejected.message.contains("Tool already exists"),
+                "legacy as_proxy_typed on_duplicate Error must diagnose the collision: {rejected:?}"
+            );
+            let error_server =
+                legacy_2024::ServerBuilder::new("e2e-legacy-ws-as-proxy-duplicate-ignore", "1.0.0")
+                    .on_duplicate(DuplicateBehavior::Ignore)
+                    .tool(LocalPrefixedPublicHttpValue {
+                        name: format!("child/{PUBLIC_HTTP_TOOL_NAME}"),
+                    })
                     .as_proxy_typed("child", proxy, catalog)
-                    .expect("legacy as_proxy_typed on_duplicate Error install must succeed")
+                    .expect("legacy as_proxy_typed on_duplicate Ignore install must succeed")
                     .build();
             let bound = error_server
                 .bind_websocket(&cx, "127.0.0.1:0")
@@ -63754,6 +64069,8 @@ mod live_websocket_bind {
                 )
                 .await
                 .expect("live modern HTTP proxy upstream must connect from the WebSocket runtime");
+            let proxy = with_fixture_task_retention(proxy)
+                .expect("the WebSocket proxy gateway has a trusted retention contract");
             let catalog = proxy
                 .catalog_typed_with_cx(&cx)
                 .await
