@@ -1871,7 +1871,7 @@ pub fn probe_modern_reverse_handlers_and_elicitation_facade_closure()
                     let result = match params {
                         ElicitRequestParams::Form(_) => {
                             let mut content = std::collections::HashMap::new();
-                            content.insert("confirm".to_owned(), ElicitContentValue::Boolean(true));
+                            content.insert("confirm".to_owned(), ElicitContentValue::Bool(true));
                             ElicitResult::accept(content)
                         }
                         ElicitRequestParams::Url(_) => ElicitResult::accept_url(),
