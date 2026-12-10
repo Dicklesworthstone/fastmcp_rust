@@ -10671,7 +10671,7 @@ mod router_tests {
         },
         {
             "type": "resource_link",
-            "uri": "https://example.test/linked-report", "name": "report",
+            "uri": "mcp://example.test/linked-report", "name": "report",
             "title": "Linked report", "description": "Open the complete report",
             "mimeType": "text/plain", "size": 17,
             "icons": [{
@@ -10685,7 +10685,7 @@ mod router_tests {
         {
             "type": "resource",
             "resource": {
-                "uri": "https://example.test/embedded-text",
+                "uri": "mcp://example.test/embedded-text",
                 "mimeType": "text/plain", "text": "embedded text",
                 "_meta": {"com.example/inner": "text metadata"},
                 "com.example/inner-sequence": 9007199254740993123456789
@@ -10697,7 +10697,7 @@ mod router_tests {
         {
             "type": "resource",
             "resource": {
-                "uri": "https://example.test/embedded-blob",
+                "uri": "mcp://example.test/embedded-blob",
                 "mimeType": "application/octet-stream", "blob": "aGk=",
                 "_meta": {"com.example/inner": "blob metadata"},
                 "com.example/inner-exponent": 1.234567890123456789e+100
