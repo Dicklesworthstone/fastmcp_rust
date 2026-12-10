@@ -837,7 +837,13 @@ impl ReservedIdentityAssertion {
         (EnterpriseIdentityAssertion, IdentityAssertionExchangeGuard),
         IdentityAssertionReplayError,
     > {
-        self.assertion.check_assertion_binding()
+        if let Some(origin) = self.assertion.authorization_code_evidence() {
+            origin
+                .check()
+                .map_err(|_| IdentityAssertionReplayError::RestoreUnavailable)?;
+        }
+        self.assertion
+            .check_assertion_binding()
             .map_err(|_| IdentityAssertionReplayError::InvalidAssertion)?;
         let guard = IdentityAssertionExchangeGuard {
             process: self.process,
@@ -913,7 +919,9 @@ impl IdentityAssertionExchangeGuard {
             return Err(IdentityAssertionReplayError::RestoreUnavailable);
         }
         if let Some(origin) = &self.authorization_code_evidence {
-            origin.check().map_err(|_| IdentityAssertionReplayError::InvalidAssertion)?;
+            origin
+                .check()
+                .map_err(|_| IdentityAssertionReplayError::RestoreUnavailable)?;
         }
         Ok(())
     }

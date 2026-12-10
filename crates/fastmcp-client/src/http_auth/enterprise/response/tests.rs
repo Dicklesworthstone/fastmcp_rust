@@ -5854,7 +5854,18 @@ fn enterprise_protected_origin_store_fences_follow_bearer_and_policy_credential_
                     ).unwrap()
                 };
                 let sibling = credential.clone();
-                let owned = credential.for_owner(&fastmcp_core::McpRequestCancellation::new()).unwrap();
+                let owned = credential.for_owner(&fastmcp_core::McpRequestCancellation::new());
+                if policy_bound {
+                    assert!(
+                        owned.is_none(),
+                        "policy-bound HTTP credentials already hold their policy owner and must refuse re-binding"
+                    );
+                } else {
+                    assert!(
+                        owned.is_some(),
+                        "unbound bearer credentials must allow attaching one request owner"
+                    );
+                }
                 let request = enterprise_raw_request(
                     resource.as_str(), enterprise_http_request_body(json!({})), &credential,
                 );
@@ -5885,7 +5896,7 @@ fn enterprise_protected_origin_store_fences_follow_bearer_and_policy_credential_
                 } else {
                     chain.origin.quarantine(&cx).await;
                 }
-                for stale in [&sibling, &owned] {
+                for stale in std::iter::once(&sibling).chain(owned.as_ref()) {
                     assert!(stale.is_revoked());
                     assert!(stale.authorization_for_target(&resource).is_none());
                     assert!(!format!("{stale:?}").contains("final-opaque-token"));

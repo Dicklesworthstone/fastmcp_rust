@@ -904,7 +904,7 @@ impl PersistentBlobStore {
         let stored = self
             .within(&caller, deadline, future)
             .await?
-            .map_err(backend_error)?;
+            .map_err(read_backend_error)?;
         observation.check(cx)?;
         self.admit_blob_receipt(&stored.receipt, id, request_digest)?;
         if stored.envelope.as_bytes().len() > self.configuration.limits.envelope_bytes
@@ -1306,6 +1306,17 @@ fn backend_error(failure: PersistentBackendFailure) -> PersistentEnvelopeError {
     } else {
         // A conflict string is not a durable noncommit proof. Only the verified
         // FencedConflict result above can release a live write intent normally.
+        PersistentEnvelopeError::ProviderUnavailable
+    }
+}
+fn read_backend_error(failure: PersistentBackendFailure) -> PersistentEnvelopeError {
+    // Blob read is nonmutating record access. A completed conflict response
+    // proves the expected revision or fence is stale without mutating state.
+    if failure.dispatch == RestoreDispatch::Unknown {
+        PersistentEnvelopeError::Uncertain
+    } else if failure.kind == PersistentBackendFailureKind::Conflict {
+        PersistentEnvelopeError::Conflict
+    } else {
         PersistentEnvelopeError::ProviderUnavailable
     }
 }

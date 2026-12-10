@@ -632,7 +632,7 @@ fn native_oauth_reviewed_task_calls_keep_headers_through_public_continuation_and
                                 let review = Arc::new(ReviewedToolHeaders::new(resource.clone(), "echo", json!({
                                     "type":"object", "properties":{
                                         "region":{"type":"string","x-mcp-header":"Region"},
-                                        "count":{"type":"number","x-mcp-header":"Count"},
+                                        "count":{"type":"integer","x-mcp-header":"Count"},
                                         "enabled":{"type":"boolean","x-mcp-header":"Enabled"},
                                         "secret":{"type":"string","writeOnly":true}
                                     }

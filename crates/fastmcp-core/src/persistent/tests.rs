@@ -1933,3 +1933,34 @@ fn a_narrower_poll_ceiling_survives_across_seal_cas_and_authority_completion() {
         );
     });
 }
+
+#[test]
+fn stale_revision_read_returns_conflict_without_quarantine() {
+    block_on(async {
+        let cx = Cx::current().unwrap();
+        let f = Fixture::new(&cx).await;
+        let first = f
+            .store
+            .create(&cx, plaintext(b"initial protected value"), Time::MAX)
+            .await
+            .unwrap();
+        let second = f
+            .store
+            .replace(&cx, &first, plaintext(b"replaced protected value"), Time::MAX)
+            .await
+            .unwrap();
+        refused(
+            f.store.read(&cx, &first, Time::MAX).await,
+            PersistentEnvelopeError::Conflict,
+        );
+        assert!(!f.store.is_quarantined());
+        assert_eq!(
+            f.store
+                .read(&cx, &second, Time::MAX)
+                .await
+                .unwrap()
+                .as_bytes(),
+            b"replaced protected value"
+        );
+    });
+}
