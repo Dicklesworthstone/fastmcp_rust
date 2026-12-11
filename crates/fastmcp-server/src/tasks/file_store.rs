@@ -32,6 +32,11 @@
 //!   with writes, so they cannot observe a staged transition before its commit
 //!   outcome. Aggregate operator gauges remain last-known process observations,
 //!   including during quarantine; they prove neither availability nor durability.
+//! - **Read-side maintenance:** reads that retire an expired lease, cancellation,
+//!   Task, or audit entry commit that change before returning. Unchanged reads
+//!   need no full-state rollback copy or snapshot write. A maintenance commit
+//!   failure quarantines the store even when replacement was not attempted:
+//!   read maintenance has no rollback copy from which to restore live state.
 //! - **Fail-closed recovery:** reopening validates magic, format version,
 //!   bounded size, SHA-256 digest, task shapes, matching notifications,
 //!   execution budgets, and quota limits. Tasks whose TTL elapsed while offline
@@ -382,6 +387,30 @@ impl DurableMutationFingerprint {
     }
 }
 
+/// Read operations only mutate persisted state through expiry maintenance.
+/// Generation allocation fences lease/cancellation transitions; the three
+/// counts cover removals that do not allocate a generation. Lease heartbeat
+/// deadlines are process-local and are intentionally absent from the snapshot.
+/// Keep the maintenance check constant-time without cloning retained payloads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DurableMaintenanceFingerprint {
+    next_generation: u64,
+    task_count: usize,
+    lease_count: usize,
+    retention_entry_count: usize,
+}
+
+impl DurableMaintenanceFingerprint {
+    fn capture(state: &InMemoryFinalTaskState) -> Self {
+        Self {
+            next_generation: state.next_generation,
+            task_count: state.tasks.len(),
+            lease_count: state.handoff_leases.len(),
+            retention_entry_count: state.retention_journal.entries.len(),
+        }
+    }
+}
+
 /// Crash-safe, capability-relative filesystem-backed [`FinalTaskStore`].
 ///
 /// Wraps the full [`InMemoryFinalTaskStore`] state machine and persists every
@@ -608,8 +637,17 @@ impl FileFinalTaskStore {
         &self,
         task_id: &FinalTaskId,
     ) -> Option<FinalTaskStatusNotification> {
-        let _transaction = self.healthy_transaction().ok()?;
-        self.inner.latest_notification(task_id)
+        self.read_healthy(|inner| {
+            let mut state = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (now, timestamp) = inner.sample_clocks()?;
+            reclaim_expired_in_memory_final_tasks(&mut state, now, &timestamp);
+            Ok(state.latest_notifications.get(task_id).cloned())
+        })
+        .ok()
+        .flatten()
     }
 
     /// Returns the persisted original tool name recorded for a task (including
@@ -810,8 +848,81 @@ impl FileFinalTaskStore {
         &self,
         read: impl FnOnce(&InMemoryFinalTaskStore) -> McpResult<T>,
     ) -> McpResult<T> {
-        let _transaction = self.healthy_transaction()?;
-        read(&self.inner)
+        let mut transaction = self.healthy_transaction()?;
+        let before = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            DurableMaintenanceFingerprint::capture(&state)
+        };
+        // A read may perform expiry maintenance before discovering that its
+        // requested Task is absent. Inspect and commit maintenance on both
+        // success and error paths; no result may expose an uncommitted version.
+        let result = read(&self.inner);
+        // Application clocks can change process identity. An inherited store
+        // must not reacquire state even when the inner read returned an error.
+        self.inner.process.verify()?;
+        let prepared = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if DurableMaintenanceFingerprint::capture(&state) == before {
+                return result;
+            }
+            self.prepare_durable_snapshot(&state)
+        };
+        let (snapshot, live_tool_names) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                *transaction = true;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.write_snapshot_atomically(&snapshot) {
+            // Unlike explicit mutations, polling retains no full-state backup.
+            // Even a known pre-rename failure must hide the uncommitted state
+            // until reopen reconstructs the last durable snapshot.
+            *transaction = true;
+            return Err(error.into_error());
+        }
+        *self
+            .persisted_tool_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = live_tool_names;
+        result
+    }
+
+    fn prepare_durable_snapshot(
+        &self,
+        state: &InMemoryFinalTaskState,
+    ) -> McpResult<(DurableStoreStateV1, BTreeMap<FinalTaskId, String>)> {
+        let saved_at_unix_ms = (self.unix_ms_clock)()?;
+        // Pair the earlier wall stamp with the later remaining-time sample.
+        // sample_clock also rechecks process custody after that callback.
+        let now = self.inner.sample_clock()?;
+        let tool_names = self
+            .persisted_tool_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = encode_durable_state(state, &tool_names, now, saved_at_unix_ms)?;
+        // Prepare surviving metadata before the file commit. The published map
+        // comes from the same records as the snapshot, including removals made
+        // by read-side retention maintenance.
+        let live_tool_names = snapshot
+            .tasks
+            .iter()
+            .filter_map(|record| {
+                record
+                    .original_operation_tool_name
+                    .as_ref()
+                    .map(|name| (record.task.base().task_id.clone(), name.clone()))
+            })
+            .collect();
+        Ok((snapshot, live_tool_names))
     }
 
     fn restore_uncommitted_state(&self, backup: InMemoryFinalTaskState) {
@@ -853,32 +964,18 @@ impl FileFinalTaskStore {
             }
         };
 
-        let prepared = (|| -> McpResult<Option<DurableStoreStateV1>> {
+        let prepared = (|| {
             let state = self
                 .inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let after_fp = DurableMutationFingerprint::capture(&state);
-            Ok(if after_fp == before_fp {
-                None
+            if after_fp == before_fp {
+                Ok(None)
             } else {
-                let saved_at_unix_ms = (self.unix_ms_clock)()?;
-                // Pair the earlier wall stamp with the later remaining-time
-                // sample. A slow application clock must not extend lifetimes.
-                // sample_clock also rechecks process custody after that callback.
-                let now = self.inner.sample_clock()?;
-                let tool_names = self
-                    .persisted_tool_names
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                Some(encode_durable_state(
-                    &state,
-                    &tool_names,
-                    now,
-                    saved_at_unix_ms,
-                )?)
-            })
+                self.prepare_durable_snapshot(&state).map(Some)
+            }
         })();
         let maybe_snapshot = match prepared {
             Ok(snapshot) => snapshot,
@@ -888,7 +985,7 @@ impl FileFinalTaskStore {
             }
         };
 
-        if let Some(snapshot) = maybe_snapshot {
+        if let Some((snapshot, live_tool_names)) = maybe_snapshot {
             if let Err(persist_error) = self.write_snapshot_atomically(&snapshot) {
                 return match persist_error {
                     SnapshotCommitFailure::Uncommitted(error) => {
@@ -904,33 +1001,6 @@ impl FileFinalTaskStore {
                     }
                 };
             }
-            // Keep persisted tool names in sync with surviving tasks.
-            let live_tool_names: BTreeMap<FinalTaskId, String> = {
-                let state = self
-                    .inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let existing = self
-                    .persisted_tool_names
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state
-                    .tasks
-                    .keys()
-                    .filter_map(|task_id| {
-                        state
-                            .original_operations
-                            .get(task_id)
-                            .map(|op| (task_id.clone(), op.tool_name().to_owned()))
-                            .or_else(|| {
-                                existing
-                                    .get(task_id)
-                                    .map(|name| (task_id.clone(), name.clone()))
-                            })
-                    })
-                    .collect()
-            };
             *self
                 .persisted_tool_names
                 .lock()
@@ -3914,6 +3984,423 @@ mod tests {
             Arc::new(final_task_timestamp),
             Arc::new(move || Ok(unix_ms.load(AtomicOrdering::SeqCst))),
         )
+    }
+
+    #[cfg(unix)]
+    fn read_persisted_state(dir: &Path) -> DurableStoreStateV1 {
+        let bytes = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        let envelope: DurableStoreEnvelopeV1 = serde_json::from_slice(&bytes).unwrap();
+        serde_json::from_str(&envelope.payload_json).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_reads_and_heartbeats_do_not_write_snapshots() {
+        let dir = temp_store_dir("unchanged-reads");
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let unix_ms = Arc::new(AtomicU64::new(1_000));
+        let store = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+        let id = FinalTaskId::parse("read-without-maintenance").unwrap();
+        let (task, notification) = make_working_task(id.as_str(), None);
+        let descriptor = FinalTaskWorkDescriptor::new(json!({"job":"poll"})).unwrap();
+        let snapshot = store
+            .create_task_with_work(task, notification, descriptor)
+            .unwrap();
+        let _claim = store
+            .take_initial_work_handoff_for_owner_if_current(&snapshot, "runner")
+            .unwrap()
+            .unwrap();
+        let fence = store
+            .begin_handoff_dispatch_for_owner_if_current(&id, snapshot.generation(), "runner")
+            .unwrap()
+            .unwrap();
+        let committed = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        let writes = store.write_seq.load(AtomicOrdering::Relaxed);
+        store.set_fail_next_persist(true);
+
+        *now.lock().unwrap() += StdDuration::from_secs(1);
+        unix_ms.fetch_add(1_000, AtomicOrdering::SeqCst);
+        for _ in 0..3 {
+            assert!(store.get_task(&id).unwrap().is_some());
+            assert_eq!(
+                store.get_task_snapshot(&id).unwrap().unwrap().generation(),
+                snapshot.generation()
+            );
+            assert!(store.latest_notification(&id).is_some());
+            assert!(store.work_descriptor_if_current(&snapshot).unwrap().is_some());
+            assert!(
+                store
+                    .task_execution_budget_if_current(&snapshot)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(!store.is_cancellation_requested(&id).unwrap());
+            assert!(
+                store
+                    .renew_handoff_dispatch_if_current(&id, snapshot.generation(), "runner", fence)
+                    .unwrap()
+            );
+        }
+        assert_eq!(store.write_seq.load(AtomicOrdering::Relaxed), writes);
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), committed);
+        assert!(
+            *store.persist_fault.lock().unwrap() == Some(SnapshotCommitFault::BeforeStage),
+            "an unchanged read must not even attempt snapshot persistence"
+        );
+        assert!(!*store.tx_lock.lock().unwrap());
+
+        // The still-pending fault is consumed by a real write, whose existing
+        // pre-rename rollback contract remains independently usable.
+        assert!(store.request_cancellation(&id).is_err());
+        assert!(!store.is_cancellation_requested(&id).unwrap());
+        assert!(!*store.tx_lock.lock().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_maintenance_commits_lease_fences_and_exact_cancellation_state() {
+        for (cancel, notification_first) in [(false, false), (true, false), (true, true)] {
+            let dir = temp_store_dir("read-fence-restart");
+            let now = Arc::new(Mutex::new(Instant::now()));
+            let unix_ms = Arc::new(AtomicU64::new(1_000));
+            let timestamp = Arc::new(Mutex::new(
+                FinalTaskTimestamp::parse("2090-07-28T12:00:00.000Z").unwrap(),
+            ));
+            let open = || {
+                let now = Arc::clone(&now);
+                let unix_ms = Arc::clone(&unix_ms);
+                let timestamp = Arc::clone(&timestamp);
+                FileFinalTaskStore::open_with_clocks(
+                    &dir,
+                    FileFinalTaskStoreConfig::default(),
+                    Arc::new(move || *now.lock().unwrap()),
+                    Arc::new(move || Ok(timestamp.lock().unwrap().clone())),
+                    Arc::new(move || Ok(unix_ms.load(AtomicOrdering::SeqCst))),
+                )
+                .unwrap()
+            };
+            let store = open();
+            let id = FinalTaskId::parse("read-fenced-work").unwrap();
+            let (task, notification) = make_working_task(id.as_str(), None);
+            let descriptor = FinalTaskWorkDescriptor::new(json!({"job":"recover"})).unwrap();
+            let snapshot = store
+                .create_task_with_work(task, notification, descriptor)
+                .unwrap();
+            let _claim = store
+                .take_initial_work_handoff_for_owner_if_current(&snapshot, "runner")
+                .unwrap()
+                .unwrap();
+            let fence = store
+                .begin_handoff_dispatch_for_owner_if_current(&id, snapshot.generation(), "runner")
+                .unwrap()
+                .unwrap();
+            let before_generation = if cancel {
+                let mut base = snapshot.task().base().clone();
+                base.status = FinalTaskStatus::Cancelled;
+                let cancelled = FinalTask::Cancelled(base);
+                store
+                    .request_cancellation_and_clear_input_if_current(
+                        &snapshot,
+                        cancelled.clone(),
+                        final_task_notification(&cancelled),
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .generation()
+            } else {
+                snapshot.generation()
+            };
+            let before_bytes = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+            *now.lock().unwrap() += super::super::IN_MEMORY_FINAL_TASK_HANDOFF_LEASE;
+            unix_ms.fetch_add(30_000, AtomicOrdering::SeqCst);
+            *timestamp.lock().unwrap() =
+                FinalTaskTimestamp::parse("2090-07-28T12:00:30.000Z").unwrap();
+
+            if notification_first {
+                let notification = store.latest_notification(&id).unwrap();
+                assert!(matches!(notification.params.task, FinalTask::Cancelled(_)));
+                assert_ne!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), before_bytes);
+            }
+            let observed = store.get_task_snapshot(&id).unwrap().unwrap();
+            assert!(observed.generation() > before_generation);
+            assert_eq!(matches!(observed.task(), FinalTask::Cancelled(_)), cancel);
+            let persisted = read_persisted_state(&dir);
+            let record = &persisted.tasks[0];
+            assert_eq!(record.generation, observed.generation());
+            assert!(!record.had_active_lease);
+            assert!(!record.cancellation_requested);
+            assert!(
+                super::super::final_tasks_match_exactly(&record.task, observed.task()).unwrap()
+            );
+            assert!(
+                !store
+                    .finish_handoff_dispatch_for_owner_if_current(
+                        &id,
+                        snapshot.generation(),
+                        "runner",
+                        fence,
+                    )
+                    .unwrap()
+            );
+            let committed = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+            drop(store);
+
+            // A restart must not re-run already-observed cancellation at a new
+            // timestamp under the same generation, or allocate a second fence.
+            *timestamp.lock().unwrap() =
+                FinalTaskTimestamp::parse("2090-07-28T12:01:00.000Z").unwrap();
+            let reopened = open();
+            let recovered = reopened.get_task_snapshot(&id).unwrap().unwrap();
+            assert_eq!(recovered.generation(), observed.generation());
+            assert!(
+                super::super::final_tasks_match_exactly(recovered.task(), observed.task()).unwrap()
+            );
+            assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), committed);
+            assert_eq!(
+                reopened.next_initial_work_snapshot().unwrap().is_some(),
+                !cancel
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_lookup_still_commits_expired_task_removal() {
+        let dir = temp_store_dir("failed-read-maintenance");
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let unix_ms = Arc::new(AtomicU64::new(1_000));
+        let store = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+        let id = FinalTaskId::parse("expired-read-target").unwrap();
+        let (task, notification) = make_working_task(id.as_str(), Some(1_000));
+        let registration = Arc::new(());
+        store
+            .create_task_with_operation(
+                task,
+                notification,
+                FinalTaskWorkDescriptor::new(json!({"job":"expire"})).unwrap(),
+                None,
+                FinalTaskOperation::for_tool("expired-tool", &registration).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            store
+                .persisted_original_operation_tool_name(&id)
+                .unwrap()
+                .is_some()
+        );
+        *now.lock().unwrap() += StdDuration::from_secs(1);
+        unix_ms.fetch_add(1_000, AtomicOrdering::SeqCst);
+
+        let error = store.is_cancellation_requested(&id).unwrap_err();
+        assert!(error.message.contains("Task not found"));
+        assert!(read_persisted_state(&dir).tasks.is_empty());
+        assert!(store.persisted_tool_names.lock().unwrap().is_empty());
+        assert_eq!(store.retained_payload_bytes(), 0);
+        assert!(!*store.tx_lock.lock().unwrap());
+        drop(store);
+        let reopened = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+        assert!(reopened.get_task(&id).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_reads_commit_expired_receipt_pruning() {
+        let dir = temp_store_dir("audit-read-maintenance");
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let unix_ms = Arc::new(AtomicU64::new(1_000));
+        let store = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+        let id = FinalTaskId::parse("expired-audit-target").unwrap();
+        let (task, _) = make_working_task(id.as_str(), None);
+        let mut base = task.base().clone();
+        base.status = FinalTaskStatus::Cancelled;
+        let terminal = FinalTask::Cancelled(base);
+        store
+            .create_task(terminal.clone(), final_task_notification(&terminal))
+            .unwrap();
+        let snapshot = store.get_task_snapshot(&id).unwrap().unwrap();
+        let cx = Cx::for_testing();
+        let receipt = store
+            .reclaim_terminal_task_if_current(
+                &cx,
+                &id,
+                snapshot.generation(),
+                TaskRetentionReason::OperatorRequest,
+            )
+            .unwrap();
+        assert!(matches!(receipt, TaskRetentionReclamation::Reclaimed(_)));
+        assert_eq!(read_persisted_state(&dir).retention_entries.len(), 1);
+        let lifetime = store.retention_administration_policy().unwrap().lifetime();
+        *now.lock().unwrap() += lifetime;
+        unix_ms.fetch_add(duration_to_ms_u64(lifetime), AtomicOrdering::SeqCst);
+
+        assert!(
+            store
+                .task_retention_audit(&cx, None, 10)
+                .unwrap()
+                .records()
+                .is_empty()
+        );
+        assert!(read_persisted_state(&dir).retention_entries.is_empty());
+        drop(store);
+        let reopened = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+        assert!(
+            reopened
+                .task_retention_audit(&cx, None, 10)
+                .unwrap()
+                .records()
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_maintenance_persistence_failures_quarantine_until_reopen() {
+        for fault in [
+            SnapshotCommitFault::BeforeStage,
+            SnapshotCommitFault::BeforeRename,
+            SnapshotCommitFault::AfterRename,
+        ] {
+            let dir = temp_store_dir("read-maintenance-quarantine");
+            let now = Arc::new(Mutex::new(Instant::now()));
+            let unix_ms = Arc::new(AtomicU64::new(1_000));
+            let store = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+            let id = FinalTaskId::parse("quarantined-read-target").unwrap();
+            let (task, notification) = make_working_task(id.as_str(), None);
+            let descriptor = FinalTaskWorkDescriptor::new(json!({"job":"cancel"})).unwrap();
+            let snapshot = store
+                .create_task_with_work(task, notification, descriptor)
+                .unwrap();
+            let _claim = store
+                .take_initial_work_handoff_for_owner_if_current(&snapshot, "runner")
+                .unwrap()
+                .unwrap();
+            store
+                .begin_handoff_dispatch_for_owner_if_current(&id, snapshot.generation(), "runner")
+                .unwrap()
+                .unwrap();
+            let mut base = snapshot.task().base().clone();
+            base.status = FinalTaskStatus::Cancelled;
+            let cancelled = FinalTask::Cancelled(base);
+            store
+                .request_cancellation_and_clear_input_if_current(
+                    &snapshot,
+                    cancelled.clone(),
+                    final_task_notification(&cancelled),
+                )
+                .unwrap()
+                .unwrap();
+            let committed = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+            *store.persist_fault.lock().unwrap() = Some(fault);
+            *now.lock().unwrap() += super::super::IN_MEMORY_FINAL_TASK_HANDOFF_LEASE;
+            unix_ms.fetch_add(30_000, AtomicOrdering::SeqCst);
+
+            assert!(store.get_task_snapshot(&id).is_err());
+            assert!(*store.tx_lock.lock().unwrap());
+            assert!(store.get_task(&id).is_err());
+            assert!(store.get_task_access_metadata(&id).is_err());
+            assert!(store.next_initial_work_snapshot().is_err());
+            assert!(store.request_cancellation(&id).is_err());
+            assert!(store.latest_notification(&id).is_none());
+            let after = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+            if fault == SnapshotCommitFault::AfterRename {
+                assert_ne!(after, committed);
+                assert!(matches!(
+                    read_persisted_state(&dir).tasks[0].task,
+                    FinalTask::Cancelled(_)
+                ));
+            } else {
+                assert_eq!(after, committed);
+            }
+            drop(store);
+
+            let reopened = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+            assert!(matches!(
+                reopened.get_task(&id).unwrap(),
+                Some(FinalTask::Cancelled(_))
+            ));
+            assert!(!*reopened.tx_lock.lock().unwrap());
+            assert!(!read_persisted_state(&dir).tasks[0].had_active_lease);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_maintenance_snapshot_preparation_failure_quarantines_without_write() {
+        let dir = temp_store_dir("read-preparation-quarantine");
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let unix_ms = Arc::new(AtomicU64::new(1_000));
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let monotonic = Arc::clone(&now);
+        let wall = Arc::clone(&unix_ms);
+        let fail_clock = Arc::clone(&fail);
+        let store = FileFinalTaskStore::open_with_clocks(
+            &dir,
+            FileFinalTaskStoreConfig::default(),
+            Arc::new(move || *monotonic.lock().unwrap()),
+            Arc::new(final_task_timestamp),
+            Arc::new(move || {
+                if fail_clock.swap(false, AtomicOrdering::SeqCst) {
+                    Err(McpError::internal_error(
+                        "Injected maintenance snapshot clock failure",
+                    ))
+                } else {
+                    Ok(wall.load(AtomicOrdering::SeqCst))
+                }
+            }),
+        )
+        .unwrap();
+        let id = FinalTaskId::parse("read-preparation-target").unwrap();
+        let (task, notification) = make_working_task(id.as_str(), Some(1_000));
+        store.create_task(task, notification).unwrap();
+        let committed = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        *now.lock().unwrap() += StdDuration::from_secs(1);
+        unix_ms.fetch_add(1_000, AtomicOrdering::SeqCst);
+        fail.store(true, AtomicOrdering::SeqCst);
+
+        let error = store.get_task(&id).unwrap_err();
+        assert!(error.message.contains("snapshot clock failure"));
+        assert!(*store.tx_lock.lock().unwrap());
+        assert!(store.get_task(&id).is_err());
+        assert!(store.latest_notification(&id).is_none());
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), committed);
+        drop(store);
+        let reopened = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+        assert!(reopened.get_task(&id).unwrap().is_none());
+        assert!(read_persisted_state(&dir).tasks.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notification_clock_failure_returns_none_without_mutation_or_quarantine() {
+        let dir = temp_store_dir("notification-clock-failure");
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_clock = Arc::clone(&fail);
+        let store = FileFinalTaskStore::open_with_clocks(
+            &dir,
+            FileFinalTaskStoreConfig::default(),
+            Arc::new(Instant::now),
+            Arc::new(move || {
+                if fail_clock.swap(false, AtomicOrdering::SeqCst) {
+                    Err(McpError::internal_error(
+                        "Injected notification clock failure",
+                    ))
+                } else {
+                    final_task_timestamp()
+                }
+            }),
+            Arc::new(system_unix_ms),
+        )
+        .unwrap();
+        let id = FinalTaskId::parse("notification-clock-target").unwrap();
+        let (task, notification) = make_working_task(id.as_str(), None);
+        store.create_task(task, notification).unwrap();
+        let committed = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        fail.store(true, AtomicOrdering::SeqCst);
+
+        assert!(store.latest_notification(&id).is_none());
+        assert!(!*store.tx_lock.lock().unwrap());
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), committed);
+        assert!(store.latest_notification(&id).is_some());
     }
 
     #[cfg(unix)]
