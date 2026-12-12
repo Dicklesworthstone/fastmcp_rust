@@ -745,9 +745,8 @@ impl Codec {
     ///
     /// Returns an error if serialization fails.
     pub fn encode_request(&self, request: &JsonRpcRequest) -> Result<Vec<u8>, CodecError> {
-        request.validate().map_err(|message| {
-            CodecError::Json(<serde_json::Error as serde::ser::Error>::custom(message))
-        })?;
+        // The protocol serializer validates the entire current payload
+        // before writing its first byte. Do not walk the payload twice.
         self.encode_value(request)
     }
 
@@ -759,9 +758,6 @@ impl Codec {
     ///
     /// Returns an error if serialization fails.
     pub fn encode_response(&self, response: &JsonRpcResponse) -> Result<Vec<u8>, CodecError> {
-        response.validate().map_err(|message| {
-            CodecError::Json(<serde_json::Error as serde::ser::Error>::custom(message))
-        })?;
         self.encode_value(response)
     }
 
@@ -1127,6 +1123,50 @@ mod tests {
         let mut codec2 = Codec::new();
         let messages = codec2.decode(&encoded).unwrap();
         assert_eq!(messages.len(), 1);
+    }
+
+    #[test]
+    fn typed_value_markers_never_reach_wire() {
+        let mut codec = Codec::new();
+        let literal = serde_json::json!([{"label":"$serde_json::private::Number"}]);
+        let valid =
+            JsonRpcRequest::new("m", Some(literal.clone()), RequestId::Integer("7E0".into()));
+        let before = codec.encode_ndjson_request(&valid).unwrap();
+        assert!(before.ends_with(b"\"id\":7E0}\n"));
+        for key in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {
+            let mut payload = literal.clone();
+            payload[0][key] = serde_json::json!("7");
+            let mut request = valid.clone();
+            request.params = Some(payload.clone());
+            let result = JsonRpcResponse::success(RequestId::Number(7), payload.clone());
+            let error = JsonRpcResponse::error(
+                Some(RequestId::Number(7)),
+                fastmcp_protocol::JsonRpcError {
+                    code: (-1).into(),
+                    message: "m".to_owned(),
+                    data: Some(payload),
+                },
+            );
+            for encoded in [
+                codec.encode_request(&request),
+                codec.encode_ndjson_request(&request),
+                codec.encode_response(&result),
+                codec.encode_ndjson_response(&result),
+                codec.encode_response(&error),
+                codec.encode_ndjson_response(&error),
+            ] {
+                let refusal = encoded.unwrap_err();
+                assert!(matches!(refusal, CodecError::Json(_)));
+                assert!(refusal.to_string().contains("reserved by the value decoder"));
+            }
+            assert_eq!(codec.encode_ndjson_request(&valid).unwrap(), before);
+            let messages = codec.decode(&before).unwrap();
+            assert!(matches!(
+                messages.as_slice(),
+                [JsonRpcMessage::Request(decoded)]
+                    if decoded.params.as_ref() == Some(&literal) && decoded.id == valid.id
+            ));
+        }
     }
 
     #[test]
