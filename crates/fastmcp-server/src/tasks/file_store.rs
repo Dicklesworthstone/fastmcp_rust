@@ -42,9 +42,8 @@
 //!   bounded size, SHA-256 digest, task shapes, matching notifications,
 //!   execution budgets, and quota limits. Tasks whose TTL elapsed while offline
 //!   are immediately reclaimed; active worker leases from a crashed process are
-//!   fenced by advancing generation, and `working` tasks with pending
-//!   cancellation intent from a crashed worker are atomically retired to
-//!   `cancelled`.
+//!   fenced by advancing generation. Pending cancellation atomically retires
+//!   both `working` and `input_required` tasks to `cancelled`.
 //! - **Conservative restart clocks:** recovery refuses a wall clock earlier
 //!   than the committed snapshot, and later commits cannot move that timestamp
 //!   backwards. Clock sampling latency consumes retention, execution, and audit
@@ -1443,15 +1442,15 @@ impl FileFinalTaskStore {
                     ));
                 }
 
-                // Crash recovery for live worker leases:
-                // 1. If a working task had pending cancellation intent, retire it
-                //    atomically to Cancelled (never leave working + cancel intent
-                //    without a live owner).
+                // Crash recovery:
+                // 1. Both nonterminal states accept cancellation intent. A task
+                //    waiting for input has no worker to finish that transition.
+                //    Terminal records with pending intent were rejected above.
                 // 2. Otherwise, if a worker held an active lease when the previous
                 //    process exited, advance the task generation so stale fences from
                 //    the dead worker can never match, keeping initial_work / accepted_inputs
                 //    intact for immediate recovery.
-                if matches!(task, FinalTask::Working(_)) && cancellation_requested {
+                if cancellation_requested {
                     let mut base = task.base().clone();
                     base.status = FinalTaskStatus::Cancelled;
                     base.status_message = None;
@@ -4099,6 +4098,53 @@ mod tests {
             };
             let result = FileFinalTaskStore::open_with_config(private_store_dir("micros"), config);
             assert_eq!(result.is_ok(), total == 1_000 && attempt == 1_000);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_applies_cancellation_while_waiting_for_input() {
+        let dir = private_store_dir("waiting");
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let wall = Arc::new(AtomicU64::new(1_000));
+        let store = open_with_test_clocks(&dir, &now, &wall).unwrap();
+        for name in ["stop", "keep"] {
+            let (task, _) = make_working_task(name, Some(60_000));
+            let mut base = task.base().clone();
+            base.status = FinalTaskStatus::InputRequired;
+            let waiting = FinalTask::InputRequired {
+                base,
+                input_requests: serde_json::from_value(json!({
+                    "confirm": {"method": "roots/list"}
+                }))
+                .unwrap(),
+            };
+            let notification = final_task_notification(&waiting);
+            store.create_task(waiting, notification).unwrap();
+        }
+        let stop = FinalTaskId::parse("stop").unwrap();
+        let keep = FinalTaskId::parse("keep").unwrap();
+        store.request_cancellation(&stop).unwrap();
+        let pending = store.get_task_snapshot(&stop).unwrap().unwrap();
+        let sibling = store.get_task_snapshot(&keep).unwrap().unwrap();
+        assert!(matches!(pending.task(), FinalTask::InputRequired { .. }));
+        assert!(store.is_cancellation_requested(&stop).unwrap());
+        drop(store);
+
+        for _ in 0..2 {
+            let reopened = open_with_test_clocks(&dir, &now, &wall).unwrap();
+            let retired = reopened.get_task_snapshot(&stop).unwrap().unwrap();
+            assert!(matches!(retired.task(), FinalTask::Cancelled(_)));
+            assert_eq!(retired.generation(), pending.generation() + 1);
+            assert_eq!(retired.creation_generation(), pending.creation_generation());
+            assert!(!reopened.is_cancellation_requested(&stop).unwrap());
+            let notification = reopened.latest_notification(&stop).unwrap();
+            ensure_final_task_notification_matches_task(retired.task(), &notification).unwrap();
+            let untouched = reopened.get_task_snapshot(&keep).unwrap().unwrap();
+            assert_eq!(untouched.generation(), sibling.generation());
+            assert!(
+                super::super::final_tasks_match_exactly(untouched.task(), sibling.task()).unwrap()
+            );
         }
     }
 
