@@ -19,7 +19,7 @@ schema = "fnd-02-authoritative-sources-v1"
 [[source]]
 id = "campaign-plan"
 path = "COMPREHENSIVE_PLAN_TO_SUPPORT_MCP_2026-07-28_SPEC_IN_FASTMCP_RUST.md"
-blob_sha1 = "226a1e0e04fe31acb6be6aafa2d85c1deaf8d1a9"
+blob_sha1 = "34496acacdaa7a184fc190ddf65804f3cb03e44d"
 role = "canonical package corpus and work-package ownership"
 
 [[source]]

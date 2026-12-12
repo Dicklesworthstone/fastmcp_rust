@@ -5026,6 +5026,305 @@ without changing the peer, and a corrected peer may change the count without
 improving the tally. Require fresh positive observations and planted negatives
 on the same revision (RH-2, RH-5, PL-1 through PL-6).
 
+#### 7.29.1 Complete workflow and package audit
+
+The follow-up uses `0151dd06`. It changed the inventory and tracker, leaving
+the Rust subjects at `52839d30`. The first pass established individual CLI
+paths. It did **not** establish any of the 15 broad goals across its full
+promised scope. In particular, the WORKING observation for goal 1 is confined
+to the specified macOS arm64 invocations. Use the following finer distinctions
+when deciding what can be recommended to a user.
+
+The README and AGENTS rules were last edited on December 10. The early port
+and architecture documents, Python parity inventory, console README and Rich
+plan supply the developer and operator workflows. The dated Tasks source,
+§0 and §§2–6 determine their protocol boundaries. The closed parity, Rich,
+test-coverage and prior campaign epics are history. The open campaign epic
+is `bd-mcp-2026-07-28-support-ahet`. Its child records and the current
+entrypoints take precedence over a historical completion marker.
+
+**Public command coverage.** DSR exercised all eleven visible commands in
+the same 0.15.0 macOS arm64 program, SHA-256
+`8ba30ea7c4db70c44385a9a174415d82c3308c3df294cc6dbc4b270b13d8f38e`.
+`fastmcp-cli/src/main.rs::run_cli` dispatches each to executable code.
+These observations supplement the earlier table. Other platforms, profiles
+and hosts remain separate subjects.
+
+| Command and source entrypoint | Positive observation | Limit or paired refusal |
+|---|---|---|
+| run, `cmd_run` | Child observed the selected legacy-only policy | Conflicting explicit environment override failed before child output |
+| inspect, `cmd_inspect` and `cmd_inspect_http` | Both stdio eras reported the negotiated identity and catalogs | The independent peer measures inspection. Atomic file publication still needs its own OS checks |
+| call, read, prompt and complete, `cmd_operation` | Tool result, resource body, prompt message and ordered completion values matched the peers | Unknown tool-result discriminator failed once. No inference about every responder or Task continuation |
+| watch, `cmd_watch` | For two selected notifications over interrupted HTTP the event order was acknowledged, notification, observation-gap, recovered, notification, ended. Request IDs changed from 2 to 3 with the same tools filter | Changing only the replacement ACK owner failed after the gap. With zero retries only one listen occurred. The overview incorrectly denies reconnection even though both recovery flags exist |
+| install, `cmd_install` | Fresh private homes for Cursor, Claude and Cline. Dry-run left each home empty. First install recorded modern-only. Repeat preserved bytes, inode and modification time with one file | Unknown target refused. The first probe wrongly expected Cline's environment on the outer entry. The corrected check followed its nested transport and reran all three |
+| list, `cmd_list` | Each new home listed exactly its installed server. Verbose custom input concealed both planted argument and environment values | Malformed JSON exited 1 without an empty success catalog. No real client configuration was read or changed |
+| dev, `cmd_dev_supported` | No-reload propagated 0 and 1. An unrelated change did not restart a live peer. A selected change produced a second PID with the same policy. Both observed launchers and child PIDs were gone after interrupt | An initial cat process exited before the change and proved only relaunch. The replacement probe used a live sleeper. Cargo rebuild and descendant containment remain distinct |
+| tasks, `cmd_tasks` | Default binary refused with `FeatureUnavailable` | This is a negative control only. The enabled build must complete the Task lifecycle |
+
+**Measure what the tests cover.** At tracker blob `9e6c04ab`, 594 rows carry
+`work-package-child` (305 implementation, 144 integration, 145 verification).
+There are 556 open, 17 closed, 13 review, six blocked and two in progress.
+The embedded package text matched literally in 543. The 36 differences are
+the four roles for each of the nine parent differences above. Of 15 without
+an embedded package heading, 14 are staged or historical FND-01 rows and
+one is the closed HTTP configuration child. This screen is deliberately
+stricter than semantic equivalence and weaker than executable evidence.
+
+| Conventional pair in child acceptance | Packages naming both IDs | Both literal Rust function names found | Neither literal name found |
+|---|---:|---:|---:|
+| A positive and planted negative | 145 | 33 | 112 |
+| B positive and planted negative | 145 | 31 | 114 |
+| I positive and planted negative using the short `_i_` form | 144 | 20 | 124 |
+| V positive and planted negative | 145 | 0 | 145 |
+
+This is a name search in tracked Rust under `crates/` and `tools/`. A
+verification role can consume a receipt without defining a Rust test. Some
+integration records also name long-form tests, some criteria were explicitly
+superseded, and generated tests can only be resolved by discovery. Never
+add empty functions to improve these counts. Match the active obligation
+to the actual target, full name, feature set and observable before credit.
+
+**Three critical discrepancies.**
+
+1. The labels for enterprise auth, enterprise plus built-in, and official
+   Draft credentials occur on **85, 92, 86** formal parents. §25.9 requires
+   **87, 93, 88**. The other eleven parent label counts match their stated
+   sizes. The direct EMA gate requires AUTHX-04 which also requires FND-09.
+   The built-in composition requires AUTHX-04. The Draft gate requires
+   AUTHX-05 which also requires AUTH-06. Those five memberships are absent
+   on the four parents and their respective A/B/I/V roles. Correct edges can
+   coexist with incomplete profile selections. Check each role independently
+   because the union in `plan_tracker/projection.rs` can mask a missing label.
+2. FND-01 integration record `.1.1` still exists under
+   `criteria-superseded`. Verification `.1.15` points directly to A and B.
+   The closed `bd-mcp-http-03-integration-vx7y.1` has a native parent edge
+   and lacks a package-parent label. The 593 labelled children with a
+   package-parent label include 14 staged or historical FND-01 children
+   outside the normal profile projection. Treat the resulting 196
+   comparisons separately from the 25 missing authorization assignments.
+   Resolve the special cases against §11 and recorded supersession.
+   Preserve historical evidence and status.
+3. At `scripts/verify_batch.sh` blob `f2cb4a5a`, DSR drove the unmodified
+   `listed_tests` and `observe_tests` functions on synthetic libtest events.
+   A short `cli_02_a_positive` filter accepted the intended
+   `task_commands::cli_02_a_positive`, a suffixed lookalike and a different
+   module's same leaf. An unrelated name failed. The counters agree with
+   what the filter selected. They cannot independently establish the intended
+   test. The CLI-02 A issue's bare exact runner also lacks the Unix Tasks and
+   fixture selection in `fastmcp-cli/tests/e2e_cli.rs`. The positive is
+   `task_commands::cli_02_a_positive`, the negative is the top-level
+   `cli_02_a_planted_negative`. Tasks alone selects only the negative.
+   The installed configuration self-test under both DSR aliases still
+   passed 26 named checks each, with 16 DSR operations per alias. Those
+   checks omit the substitution. No actual batch verdict or historical
+   false close is inferred from this control.
+
+#### 7.29.2 Bridge for all fifteen goals
+
+Priority reflects consequences for the named user. Critical means a wrong
+result, lost work, misleading qualification or authority crossing. Major
+means a missing or unproved supported workflow. Optional designates an
+independent endpoint. M is a bounded consumer or one package, L crosses
+components and XL requires independent hosts, upstream work or a long run.
+The last column answers whether the pre-follow-up scope suffices, with the
+first necessary dependency and a concrete existing consumer. Each positive
+and its near-identical negative belong to one implementation issue. Preserve
+the additional independent integration and verification obligations.
+
+| # and severity | What must change and why | Required demonstration | Prior coverage and dependency |
+|---|---|---|---|
+| 1 Major L | Align CLI watch overview, validation and recovery behavior. Preserve distinct HTTP, stdio and legacy semantics. Run installation on actual hosts | One disconnected stream recovers with fresh ownership. Wrong ACK never produces recovered or ended. Verify no-op reinstall and live replacement on macOS | Partial. CLI-01 `bd-cli-01-integration-integration-14dn`, `bd-safnw` after artifact verification |
+| 2 Critical L | In protocol policy and client executor, bind classification to the endpoint and protect non-idempotent calls from fallback | Same legacy-only peer selects 2024 in Auto. A timeout, denial or unrelated discovery error cannot trigger an initialize or second tool effect | Yes for the protocol. FND-03 then `bd-mcp-leg-neg-01-integration-cnao`, with independent legacy SDK proof |
+| 3 Critical L | Join macro output and direct handlers to the same schema and final wire oracle. Resolve conflicting metadata before handler entry | Round-trip exact numbers, open extensions, recursive schema and tool errors. Reject a mismatched header, invalid schema or extra result arm without dispatch or network reference lookup | Yes. PRT-05 `bd-mcp-2026-07-28-support-ahet.14.3` and SCH-01 `bd-mcp-sch-01-integration-yfiz` before API-01 |
+| 4 Critical XL | Replace source-shape assumptions in the process stdio proof with observable read, write and shutdown behavior | Cancel silent read and saturated write at a barrier on all three systems. Observe one terminal outcome, child retirement and no late response. A blocked worker cannot count as quiescent | Partial. Runtime support before STD-01. `bd-mcp-fnd-04-integration-ymje` and `bd-mcp-2026-07-28-support-ahet.68.3` |
+| 5 Critical L | Join HTTP response streams, request ownership, protected continuation and subscription lifetime. Keep proxy terminal loss distinct from opt-in client recovery | Complete a valid continuation with fresh request ID. Vary owner or response kind and preserve original state. Disconnect at an event boundary and mid-frame. Only the admitted branch recovers | Partial. HTTP-03 `bd-mcp-http-03-integration-vx7y`, MRTR-01 `bd-mrtr-01-i-4ah8`, SUB-03 and CONF-01 |
+| 6 Critical XL | Separate modern request visibility from connection state. Bind reusable stateful proxy upstreams to authorized owners. Verify all invalidations with a warm cache | Same owner retains explicitly authorized state. A second owner cannot read or alter it. Rotate generation and prove no reuse of the previous decision or notification mapping | Partial. AUTH-00, SRV-03 `bd-mcp-2026-07-28-support-ahet.18.3`, PXY-01 and CACHE-03 `bd-cache-03-integration-ci34` |
+| 7 Critical L | Couple Tasks discovery to executable service readiness and apply the same permissions to creation, observation and controls | With a real supervisor create, abandon the response, retrieve, update and cancel. A wrong-kind update must leave the original input available. A missing supervisor admits no work | Yes for service behavior. TASK-02 then TASK-03 `bd-mcp-task-03-integration-sbgk` and CLI-02 `.85.3` |
+| 8 Critical XL | Carry durable generation, cancellation intent and time budgets through the file store, then prove the separate protected journal | Use both writer versions after process death. Test read-side expiry, ambiguous commit, denial of an old lease and a real protected restart with one corrupted record | Partial. `bd-8xawn` for Unix. FND-07/08 before `bd-mcp-taskp-01-integration-j901` |
+| 9 Optional XL | Admit a distributed backend only under the separate Tasks profile with the approved runtime and explicit supported topology | Two writers contend for one lease. Exactly one acquires it. Reconnect cannot restore lost authority. Prove absent backend on the default graph | Yes in TASKR-01, `bd-mcp-taskr-01-integration-niqt` after Tasks and custody. The separate Redis endpoint can stay open at aggregate release |
+| 10 Critical XL | Configure the real HTTPS client driver and validate resource, challenge, grant, refresh and retry together | Correlate each auth occurrence to authorized effects and clean refusal. One changed audience sends no credential. Isolated harness behavior never clears the ordinary HTTPS obligation | Partial. AUTH-02 through 07, `bd-conformance-oauth-driver-unconfigured-97rnu` and `bd-mcp-conf-01-integration-7pcz` |
+| 11 Critical XL | Prove SAML and OIDC independently before combining with the built-in issuer. Require the Draft client, resource and optional issuer cases | Exercise both identities, a replay refusal, correct issuance and the absent-advertisement positive. No successful path can inherit proof from the other branch | Partial. FND-09 and AUTH-06 then `bd-mcp-authx-04-integration-4hpk` and `bd-mcp-authx-05-integration-4pd1` |
+| 12 Major L | Drive a real App resource and host bridge with explicit policy. Preserve host and Task ownership through multi-round interaction | Negotiate a view, read an allowed catalog and settle its input. Change only origin or granted scope and observe zero host action | Yes in EXT-SRC-01, APP-01 through 04 and `bd-mcp-app-04-integration-lizb` after Tasks and MRTR |
+| 13 Major L | Exercise README examples in clean applications, stderr rendering, default features and provider docs as installed | Real tool output remains valid JSON-RPC with redirected streams and NO_COLOR. A planted terminal escape on stdout fails. Every page opens the intended public item | Partial. `bd-60ubh`, `bd-mcp-doc-01-integration-xodl`, `bd-mcp-dx-test-01-integration-2rtk` |
+| 14 Major XL | Join readiness, load, cancellation, queue limits and memory growth on the reference worker | At N accept within limits. At N+1 shed according to policy and recover without restart. Include cold, warm, overload, drain and eight-hour phases | Partial until the runner is qualified. OPS-01 `bd-mcp-ops-01-integration-wjaz` then PERF-01 `bd-mcp-perf-01-integration-v8gd` |
+| 15 Critical XL | Bind the exact release inputs to test identity, independent SDK transcripts and cross-profile composition | Substitute one role, version, target or same-count test and fail the join. A clean join still cannot publish without authority | Partial. FND-01/02, CONF-02/03, `bd-mcp-interop-01-integration-3m9h`, LEG-INTEROP-01, `bd-mcp-comp-all-01-integration-eb0b` before REL-01 |
+
+#### 7.29.3 Cross-component cases that change the work order
+
+**First, distinguish request, connection and upstream ownership.** In
+`fastmcp/examples/echo_server.rs`, `hide_echo` uses `ctx.disable_tool`.
+The public stdio cases in `fastmcp/tests/e2e_protocol.rs` at 3022 and 5502
+expect a later call to be refused and a subsequent show to restore it in
+both eras. In contrast §2.2 and SRV-03 require modern visibility independent
+of connection-local disabled sets. A catalog notification alone does not
+establish the authorization scope of the change. Preserve deliberate
+legacy session behavior. For modern behavior, exercise a second request
+with identical authority on both the old and a fresh transport. Compare
+catalog entries, invocation, cached page, cursor and notifications. Then
+change only the verified visibility revision and require the legitimate
+change on both transports. Keep the original test results visible while
+the contract owner reviews any expected-behavior change (RH-1 and PL-6).
+
+The proxy adds a separate lifetime. In `fastmcp/tests/e2e_modern_http.rs`,
+the modern HTTP upstream case at 21918 expects request-local state. The
+exact-2024 HTTP case at 22293, stdio cases at 23406 and 23484 and WebSocket
+case at 60813 exercise upstream-bound state. The explicit second-session
+read at 22371 expects the first session's marker. This proves the test
+requires sharing. It says nothing about two distinct authenticated owners.
+Require the host to declare sharing scope and exercise the owner change
+with an otherwise identical request (`bd-msado`). A reusable upstream
+must never silently grant another principal access to private state.
+
+The same distinction matters for events. A direct `ProxyClient` test at
+14271 observes catalog changes. The `as_proxy` gateway test at 15016
+observes resource updates. `FEATURE_PARITY.md` explicitly excludes
+`list_changed` relay there. Prove the registered gateway's actual catalog
+mutation, cache invalidation and downstream signal together, or document
+and enforce the narrower catalog binding. Preserve PXY-03's terminal
+upstream loss. A standalone watch client's opt-in reconnection cannot
+silently reconnect a gateway subscription.
+
+**Delivery sequence.** Run `bd-6mqfp` before accepting filtered test proofs
+and `bd-u3ts2` before selecting a profile for credit. They address different
+selection errors. In parallel, the CLI team can correct watch help
+(`bd-tahuf`), exercise live process replacement (`bd-lj456`) and test
+idempotent installation (`bd-izxf5`). The existing dev and install E2E
+targets both start with a Linux-only file condition. A Darwin host must
+discover and pass the applicable cases on its own. Keep Linux-specific
+checks intact. A successful CLI launch cannot replace the separate
+application-runtime case in `bd-safnw`.
+
+#### 7.29.4 Quantified performance and release boundaries
+
+The 0.15.0 measurements below used nine registry bodies with verified
+checksums and two digest-verified Linux release archives. Count regular
+files only. Unpacked totals include tests, examples and package metadata.
+The two CLI sizes are in-archive ELF byte lengths. No Linux execution or
+reproduction of the stripping recipe is implied.
+
+| Subject | Observed bytes | PERF-01 upper bound in bytes |
+|---|---:|---:|
+| Nine compressed packages, 908 files unpacking to 58,080,528 bytes | 10,488,291 | 20,971,520 |
+| Largest compressed package, fastmcp-client | 3,741,238 | 8,388,608 |
+| Linux x86-64 CLI | 15,230,272 | 31,457,280 |
+| Linux arm64 CLI | 12,851,128 | 31,457,280 |
+
+**Cold process observation.** DSR launched the published macOS CLI and a
+fresh controlled Python stdio peer per request. Three groups of 16 serial
+calls used seed `6197365461021214558` and peer SHA-256
+`22f8f1503311c3ff6c614198c427904a9514218abe44030f4313489b114a96c8`.
+Each of 48 responses doubled the supplied integer and preserved the extension
+integer 9007199254740993. End-to-end median / maximum milliseconds were
+49.472 / **333.466**, 49.253 / 50.171 and 49.287 / 49.799. Keep the first
+sample. The measurement includes process creation, peer startup and exit.
+It cannot decide a steady-state p99 or explain the first-sample delay.
+
+On the qualified Linux worker, hold the release artifact, features, limits,
+CPU placement, runtime and request bytes fixed. Time process readiness,
+first call and warmed dispatch separately. PERF-01 requires at least three
+repetitions at concurrency 32 with 1 KiB no-op p99 ceilings of 10/50/100 ms
+and throughput floors of 1,000/250/250 responses per second for memory,
+child stdio and HTTP JSON. Preserve the other concurrency, error, streaming,
+overload and soak cases. Compare admission and completion counters, cancellation,
+rejections and work still in flight at each measurement boundary. After
+drain, outstanding work must be zero and every admitted ID must have one
+terminal disposition. Retain the eight-hour resource series, subgroup tails,
+2 s readiness and 5 s shutdown bounds and 256/512 MiB minimal/soak RSS caps.
+Do not average away a failed cell, infer causality from a second run or
+substitute the example `bench.rs` microbenchmarks for this workload.
+
+#### 7.29.5 What pairwise qualification misses
+
+An independent enumeration using the 15 ordered COMP-ALL-01 axes reproduced
+24,576 modern vectors with client credentials off, 3,072 each for absent
+advertisement and advertised, and 768 legacy vectors. That gives 31,488
+legal vectors and 602 axis-value pairs, of which 567 are legal. This
+calculation exercises the documented predicate only. It does not execute
+FastMCP, certify the generator or supply the required denominator digest.
+
+Taking the first legal completion in declared order gives 190 distinct full
+vectors for those 567 positive pair obligations. **Zero** of those witnesses
+turn on Apps, Tasks and MRTR together. Zero turn on subscriptions, cache
+hints and cancellation together. For each triple there are 3,840 legal
+vectors with all three enabled, including 480 with both triples enabled.
+An unconstrained member of either triple defaults off. Preserve every pair
+ID even when the completed vectors coincide. Do not merge test executions.
+
+Keep the 614 formal IDs intact. The five existing higher-order pairs each
+need their own independent observable. Run additional timing variations
+within the affected integration work, outside the frozen denominator.
+
+| Existing higher-order case | Required positive effect | Single change and invariant |
+|---|---|---|
+| `apps_tasks_mrtr` | A host-authorized input advances the same Task once and the view receives its own result | Substitute view ownership. Neither Task generation nor notification count advances |
+| `dual_era_proxy_auth` | Both route legs preserve their negotiated era and the authorized result | Change downstream owner. No private state crosses the route |
+| `subscription_cache_cancel` | A catalog mutation invalidates a warmed entry and cancellation retires the mapping | Change notification ownership. No sibling eviction or delivery |
+| `ema_oauth_cc_absent_advertisement` | Complete the required valid absent-advertisement path with current-request registration | Change registration binding. Refuse before a protected effect |
+| `ema_oauth_cc_advertised` | Complete the explicitly advertised path for the selected resource | Change the resource binding. No credential goes to the replacement |
+
+For the subscription case, order the final notification, invalidation
+and cancellation by actual commit boundaries. Exercise cancellation just
+before and after event admission. Pause the replacement after gap detection,
+read the catalog, then admit the fresh ACK. Assert the intervening entry
+cannot survive the recovery fence. Existing client tests in
+`fastmcp-client/src/http_subscription.rs` cover the direct cache boundary.
+Repeat at the registered gateway and check both clients. Never infer gateway
+behavior from the direct listener. For Tasks, exercise cancellation on both
+sides of input admission and of durable acknowledgement. Preserve the seed
+and partial order of the first failing schedule for deterministic replay.
+
+#### 7.29.6 Who can act on the findings
+
+**Resolve the actual foundation blocker.** The superseding acceptance on
+`bd-mcp-2026-07-28-support-ahet.1.1` requires the public Produce transaction
+and exact sets T, C, N and O. The two generated integration aliases were
+retired. T retains 183 test IDs. Its observed static inventory has changed
+again. Count standalone `#[test]` attributes in
+`crates/fastmcp/tests/fnd_01_dependency_evidence.rs` using the same
+textual rule at each ancestor (PL-6).
+
+| Revision | File blob prefix | Declarations | Interpretation |
+|---|---|---:|---|
+| `0e9e913` | `8a56f9b1` | 184 | The historical retained execution in the issue reports 173/183. A textual count cannot recover that executed set |
+| `4e48b86a` | `c0fa2d73` | 201 | Earlier comparison to the retained inventory |
+| `ed785279` | `96037120` | 204 | Three additions for envelope, continuations and default refusal |
+| `fbf1c6d3` | `0d7c5579` | 206 | Two additions for Tasks and Apps standard-reuse closure recomputation |
+| `0151dd06` | `22097c03` | 206 | Current source observation. C independently requires 206 producer commands |
+
+The structure owner needs the **actual qualified IDs** discovered on Linux
+x86-64, a two-way comparison with the frozen set and a semantic decision
+on every change. Never infer 23 new eligible tests from the count difference.
+Keep the independent verification blocked on the integration output even
+when the A and B edges are clear. The detailed observation is on the
+original integration issue, comment 7151.
+
+**Select work by its consumer.** Independently extracting package dependency
+lists reproduced all 784 individual parent edges, both seeds, both sinks and
+the longest path of 33 packages. Deriving the 14 endpoint sets from those
+edges located the five parent omissions in §7.29.1. No other parent
+membership differed. The ordinary four-role checks identified 20 matching
+child omissions. Only the structure owner can change the formal graph,
+authorize a new test inventory or decide a staged exception.
+
+| Consumer | Implementation and tests to pick up | Dependencies and independent check |
+|---|---|---|
+| Batch verifier and official suite | `bd-6mqfp` binds qualified test identities. `bd-a79rp` isolates attempts and inspects repeated check occurrences | Preserve both DSR aliases, prove the changed verifier rejects the recorded lookalikes, then rerun the actual adapters with an independently selected inventory |
+| Profile qualification | `bd-u3ts2` checks exact role membership. `bd-ci4nb` checks retired names in active instructions | One projection owner, separate changes. Hold names fixed for the membership test and memberships fixed for the name test. Exercise both together through FND-02 (7152) |
+| Multi-user gateway | `bd-msado` defines sharing and exercises same and different owners on a real upstream | Coordinate with SRV-03 (7153), PXY-03 (7156) and CACHE-03 (7157). Require actual arrival, authorization, mutation, cancellation and retirement order |
+| CLI and operator | `bd-tahuf` corrects watch guidance, `bd-lj456` proves live replacement and `bd-izxf5` proves installation and listing | Serialize shared CLI file edits. Require native Linux and macOS evidence for the two process and filesystem targets |
+| Application author | `bd-xbna1` supplies verified bytes to `bd-safnw`. The new `bd-1ym4z` consumes both `bd-safnw` and `bd-izxf5` | Run the exact persisted Quick Start executable with the stored arguments and policy. Echo a fresh UTF-8 value, reject an object, drain and repeat. A same-count command substitution must be refused before execution |
+| Library and Task users | `bd-60ubh` supplies version-matched references. `bd-8xawn` proves old and current writer recovery | Hosted rendering, independent consumer compilation and process death are separate proofs. Compare with the full composition (7154) and performance (7155) obligations |
+
+The 13 additional issues across both assessments are outside the formal
+package graph. Eleven were selectable via `br ready` at handoff. The two
+blocked by data dependencies were `bd-safnw` and `bd-1ym4z`. The latter
+needs two distinct inputs. The advisory comments above preserve the
+original owners and acceptance. Each new implementation carries its own
+unit, planted-negative and public exercise under RH-8. Only the central
+batch verifier can award execution credit. A fresh `bv --robot-triage`
+and `br ready` govern dispatch. Independent release quarantine and the
+foundation blockers still take precedence over easy client work.
+
 #### Historical bridge baseline
 
 The rest of this document is the executable bridge plan. Its major
