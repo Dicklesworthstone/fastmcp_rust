@@ -30,8 +30,7 @@
 # USAGE
 #
 #   scripts/run_official_conformance.sh [--mode server|client] [--bin PATH]
-#                                       [--port N]
-#                                       [--suite all|active|core|draft|pending]
+#                                       [--port N] [--suite NAME]
 #                                       [--baseline PATH] [--scenario NAME]
 #                                       [--out PARENT] [--suite-js PATH]
 #
@@ -49,6 +48,7 @@
 # consequence worth knowing: in client mode a stale binary CANNOT hide behind an
 # already-running server, which it can in server mode.
 #
+# Server-mode suites are all, active, core, draft and pending.
 # Client-mode suites with a pinned inventory are all, core, auth, metadata,
 # draft and sep-835. In client mode the authorization scenarios
 # measure whether the ADAPTER supplies an OAuth driver, not whether the library
@@ -97,7 +97,7 @@ while [ $# -gt 0 ]; do
         --baseline) BASELINE="${2:?--baseline needs a path}"; shift 2 ;;
         --scenario) SCENARIO="${2:?--scenario needs a name}"; shift 2 ;;
         --out)      OUT="${2:?--out needs a directory}"; shift 2 ;;
-        -h|--help)  sed -n '2,50p' "$0"; exit 0 ;;
+        -h|--help)  sed -n '2,/^set -u -o pipefail$/{ /^#/p; }' "$0"; exit 0 ;;
         *)          die "unknown argument: $1" ;;
     esac
 done
@@ -122,15 +122,19 @@ TALLY="$(dirname "$0")/conformance_tally.py"
 
 ADAPTER=""
 cleanup_all() {
-    if [ -n "$ADAPTER" ] && kill -0 "$ADAPTER" 2>/dev/null; then
-        kill -TERM "$ADAPTER" 2>/dev/null
+    [ -n "$ADAPTER" ] || return 0
+    if jobs -p | grep -Fxq "$ADAPTER" && kill -TERM "$ADAPTER" 2>/dev/null; then
         for _ in 1 2 3 4 5 6 7 8 9 10; do
             kill -0 "$ADAPTER" 2>/dev/null || break
             sleep 0.2
         done
-        kill -KILL "$ADAPTER" 2>/dev/null || true
-        wait "$ADAPTER" 2>/dev/null || true
+        # Bash may already have reaped the child. Escalate only for a job
+        # still owned by this shell, then collect its exit status either way.
+        if jobs -p | grep -Fxq "$ADAPTER"; then
+            kill -KILL "$ADAPTER" 2>/dev/null || true
+        fi
     fi
+    wait "$ADAPTER" 2>/dev/null || true
     ADAPTER=''
 }
 trap 'cleanup_all' EXIT
@@ -162,8 +166,11 @@ if [ -z "$BIN" ]; then
     rch exec -- cargo build --locked -p fastmcp-rust --features tasks --bin "$TARGET_BIN" \
         || die 'adapter build failed'
     export FASTMCP_ADAPTER_FEATURES=default,tasks
-    BIN="$(cargo metadata --format-version 1 --no-deps 2>/dev/null \
-        | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')/debug/$TARGET_BIN"
+    target_dir="$(cargo metadata --locked --format-version 1 --no-deps \
+        | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')" \
+        || die 'cannot resolve adapter build directory'
+    [[ "$target_dir" = /* ]] || die 'adapter build directory must be absolute'
+    BIN="$target_dir/debug/$TARGET_BIN"
 fi
 
 [ -f "$BIN" ] && [ -x "$BIN" ] || die "adapter binary is not executable: $BIN"

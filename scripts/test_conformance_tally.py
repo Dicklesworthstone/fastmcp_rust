@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -189,7 +190,25 @@ def tally_stale_or_corrupt_refused(parent):
         assert {p: p.read_bytes() for p in first.rglob("*") if p.is_file()} == prior
 
 
+def live_exit_code(attempts):
+    """Check the wrapper's accounting without masking an actual failure."""
+    first_failure = 0
+    seen = False
+    for code, attempt, status, output in attempts:
+        seen = True
+        print(attempt, status, flush=True)
+        assert status["log"] == status["adapter_exited"] == 0
+        report = load_report(attempt / "tally.json")
+        failed = report["counts"].get("FAILURE", 0)
+        assert bool(code) == bool(status["suite"] or failed), output
+        assert status["tally"] == 0 and bool(status["unexpected_failure"]) == bool(failed)
+        first_failure = first_failure or code
+    assert seen, "no conformance attempts ran"
+    return first_failure
+
+
 def tally_wrapper_propagates_failure(parent):
+    valid_reports = []
     for role in ("server", "client"):
         for defect, expected in [("log", 19), ("suite", 23), ("corrupt", 1), ("failure", 1)]:
             code, attempt, status, output = wrapper(parent, role, defect)
@@ -202,6 +221,15 @@ def tally_wrapper_propagates_failure(parent):
                 assert f"for the {role} role" in output and "FAILURE=1" in output
             if defect == "corrupt":
                 assert not (attempt / "tally.json").exists()
+            if defect in ("suite", "failure"):
+                valid_reports.append((code, attempt, status, output))
+    success = wrapper(parent, "client")
+    assert live_exit_code([success]) == 0
+    assert live_exit_code([*valid_reports, success]) == 23
+    assert live_exit_code([success, *reversed(valid_reports)]) == 1
+    code, attempt, status, output = wrapper(parent, "server", "defer-term")
+    assert code == 0 and not any(status.values()), output
+    assert (attempt / "adapter.log").read_text(encoding="utf-8") == "deferred shutdown\n"
 
 
 def verify_selection(suite_js):
@@ -225,9 +253,13 @@ def main():
         status = subprocess.run(["/usr/bin/tee", *sys.argv[1:]], timeout=30, check=False).returncode
         return 19 if os.environ["PLANTED_DEFECT"] == "log" else status
     if executable == "adapter":
+        if os.environ.get("PLANTED_DEFECT") == "defer-term":
+            signal.signal(signal.SIGTERM, lambda *_: print("deferred shutdown", flush=True))
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", int(sys.argv[1].split(":")[1])))
             listener.listen()
+            if os.environ.get("PLANTED_DEFECT") == "defer-term":
+                listener.settimeout(12)
             while True:
                 listener.accept()[0].close()
     controls = {f.__name__: f for f in (tally_fresh_both_roles, tally_stale_or_corrupt_refused,
@@ -249,19 +281,14 @@ def main():
         if args.controls or not directory.is_dir():
             parser.error("live verification requires both adapters and the pinned suite")
         verify_selection(suite_js)
-        for role in ("server", "client"):
-            binary = directory / f"conformance_{role}"
+        adapters = {role: directory / f"conformance_{role}" for role in ("server", "client")}
+        for binary in adapters.values():
             if not binary.is_file() or binary.is_symlink() or not os.access(binary, os.X_OK):
                 parser.error(f"missing regular executable {binary}")
-            for full in (True, False):
-                code, attempt, status, output = wrapper(parent, role, full=full, live=binary, suite_js=suite_js)
-                print(attempt, status, flush=True)
-                assert status["log"] == status["adapter_exited"] == 0
-                report = load_report(attempt / "tally.json")
-                failed = report["counts"].get("FAILURE", 0)
-                assert bool(code) == bool(status["suite"] or failed), output
-                assert status["tally"] == 0 and bool(status["unexpected_failure"]) == bool(failed)
-        return 0
+        return live_exit_code(
+            wrapper(parent, role, full=full, live=binary, suite_js=suite_js)
+            for role, binary in adapters.items() for full in (True, False)
+        )
     (parent / "bin").mkdir()
     for entry in ("npx", "tee", "adapter"):
         (parent / "bin" / entry).symlink_to(SCRIPT)
