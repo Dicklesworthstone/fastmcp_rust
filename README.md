@@ -813,6 +813,55 @@ qualification of every in-tree feature.
 fastmcp-rust = "0.15.0"
 ```
 
+### Published API sources and CLI guide (0.15.0)
+
+Start with the facade for a new server or client. The links below open the
+published source, including the Rust documentation comments. On 2026-12-10
+docs.rs reported `SandboxOOM` for all eight library builds, including the
+[facade build](https://docs.rs/crate/fastmcp-rust/0.15.0/builds/5744688).
+The [CLI build](https://docs.rs/crate/fastmcp-cli/0.15.0/builds/5744697)
+has a separate explanation. Cargo found no library target for that package.
+
+| Package | Target | Start here |
+|---|---|---|
+| [fastmcp-rust](https://docs.rs/crate/fastmcp-rust/0.15.0/source/src/lib.rs) | Library | `prelude` and `modern` re-exports |
+| [fastmcp-server](https://docs.rs/crate/fastmcp-server/0.15.0/source/src/lib.rs) | Library | `Server` and handler registration |
+| [fastmcp-client](https://docs.rs/crate/fastmcp-client/0.15.0/source/src/lib.rs) | Library | `Client` and session methods |
+| [fastmcp-core](https://docs.rs/crate/fastmcp-core/0.15.0/source/src/lib.rs) | Library | `McpContext` and cancellation |
+| [fastmcp-protocol](https://docs.rs/crate/fastmcp-protocol/0.15.0/source/src/lib.rs) | Library | `methods` and protocol types |
+| [fastmcp-transport](https://docs.rs/crate/fastmcp-transport/0.15.0/source/src/lib.rs) | Library | `StdioTransport` and framing |
+| [fastmcp-derive](https://docs.rs/crate/fastmcp-derive/0.15.0/source/src/lib.rs) | Library | `#[tool]`, `#[resource]` and `#[prompt]` |
+| [fastmcp-console](https://docs.rs/crate/fastmcp-console/0.15.0/source/src/lib.rs) | Library | `ConsoleConfig` and output handling |
+| [fastmcp-cli](https://github.com/Dicklesworthstone/fastmcp_rust/blob/v0.15.0/README.md#cli-via-cargo-optional) | Binary | Install `fastmcp` and try the commands below |
+
+**Current source tree only** — the optional `tls` feature on
+`fastmcp-server` and `fastmcp-transport`. Neither 0.15.0 package exposes that switch.
+
+For local HTML, download the [0.15.0 facade archive](https://static.crates.io/crates/fastmcp-rust/fastmcp-rust-0.15.0.crate)
+into an empty directory. With `nightly-2026-12-02` installed, the following
+recipe uses the packaged lockfile, default features and one build job.
+Local rendering of this release still awaits verification.
+
+```bash
+tar -xzf fastmcp-rust-0.15.0.crate
+cd fastmcp-rust-0.15.0
+cargo +nightly-2026-12-02 doc --locked --lib --no-deps --jobs 1 --open
+```
+
+For a component library, substitute its package name in the archive URL,
+filename and directory. Each library ships its own lockfile.
+
+With the 0.15.0 CLI installed, replace `./my-server` with a trusted stdio
+server executable that supports MCP 2026-07-28. Each command launches it.
+
+```bash
+fastmcp inspect --protocol-policy modern-only --format json -- ./my-server
+fastmcp test --protocol-policy modern-only --json -- ./my-server
+```
+
+Check `protocol.version` for `2026-07-28` and inspect the tool catalog.
+The second command reports `success` and individual checks in `tests`.
+
 ### As a Git Dependency
 
 ```toml

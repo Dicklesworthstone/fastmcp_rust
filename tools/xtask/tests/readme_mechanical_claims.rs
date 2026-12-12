@@ -465,6 +465,123 @@ fn workspace_members(root: &Path) -> Vec<String> {
         .collect()
 }
 
+// The published subjects come from the normalized 0.15.0 package manifests.
+// Keep them independent of future workspace versions and feature additions.
+// In particular, the macro package is fastmcp-derive, and the CLI has no lib.
+fn check_published_docs(readme: &str, parity: &str) -> Result<(), String> {
+    const LIBRARIES: [&str; 8] = [
+        "fastmcp-client",
+        "fastmcp-console",
+        "fastmcp-core",
+        "fastmcp-derive",
+        "fastmcp-protocol",
+        "fastmcp-rust",
+        "fastmcp-server",
+        "fastmcp-transport",
+    ];
+    let manifest: toml::Value =
+        toml::from_str(&read(&repo_root().join("Cargo.toml"))).expect("workspace manifest");
+    let version = manifest["workspace"]["package"]["version"]
+        .as_str()
+        .expect("workspace package version");
+    let expected = format!("The workspace version is `{version}`.");
+    if !parity.contains(&expected) {
+        return Err(format!("FEATURE_PARITY.md must report {expected}"));
+    }
+
+    let section = readme
+        .split_once("### Published API sources and CLI guide (0.15.0)\n")
+        .ok_or("missing published 0.15.0 guide")?
+        .1
+        .split("\n### ")
+        .next()
+        .expect("split yields at least one section");
+    let mut packages = BTreeSet::new();
+    for row in section.lines().filter_map(|line| line.strip_prefix("| [")) {
+        let (name, fields) = row.split_once("](").ok_or("malformed package link")?;
+        let (url, fields) = fields.split_once(") | ").ok_or("missing link target")?;
+        let (kind, _) = fields.split_once(" | ").ok_or("missing package type")?;
+        if !packages.insert(name) {
+            return Err(format!("{name} has duplicate destinations"));
+        }
+        let (target, destination) = if name == "fastmcp-cli" {
+            (
+                "Binary",
+                "https://github.com/Dicklesworthstone/fastmcp_rust/blob/v0.15.0/README.md#cli-via-cargo-optional".to_owned(),
+            )
+        } else if LIBRARIES.contains(&name) {
+            (
+                "Library",
+                format!("https://docs.rs/crate/{name}/0.15.0/source/src/lib.rs"),
+            )
+        } else {
+            return Err(format!("unknown 0.15.0 package {name}"));
+        };
+        if kind != target {
+            return Err(format!("{name} target {kind}, expected {target}"));
+        }
+        if url != destination {
+            return Err(format!("{name} URL {url}, expected {destination}"));
+        }
+    }
+    for name in LIBRARIES.into_iter().chain(["fastmcp-cli"]) {
+        if !packages.contains(name) {
+            return Err(format!("missing 0.15.0 reference for {name}"));
+        }
+    }
+    let prose = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !prose.contains(concat!(
+        "**Current source tree only** — the optional `tls` feature on ",
+        "`fastmcp-server` and `fastmcp-transport`. Neither 0.15.0 package exposes that switch."
+    )) {
+        return Err("0.15.0 lacks an optional tls switch on server and transport".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn published_docs_match_actual_subjects() {
+    let root = repo_root();
+    let readme = read(&root.join("README.md"));
+    let parity = read(&root.join("FEATURE_PARITY.md"));
+    check_published_docs(&readme, &parity).expect("published references match the release");
+}
+
+#[test]
+fn planted_docs_subject_mismatch_fails() {
+    let root = repo_root();
+    let readme = read(&root.join("README.md"));
+    let parity = read(&root.join("FEATURE_PARITY.md"));
+    check_published_docs(&readme, &parity).expect("unchanged references must pass first");
+    for (from, to, diagnostic) in [
+        (
+            "fastmcp-core/0.15.0/source",
+            "fastmcp-core/0.14.0/source",
+            "fastmcp-core URL",
+        ),
+        (
+            "optional) | Binary |",
+            "optional) | Library |",
+            "fastmcp-cli target",
+        ),
+        (
+            "fastmcp-rust/0.15.0/source",
+            "fastmcp-core/0.15.0/source",
+            "fastmcp-rust URL",
+        ),
+        ("Neither 0.15.0 package", "Each 0.15.0 package", "tls switch"),
+    ] {
+        let changed = readme.replacen(from, to, 1);
+        let error = check_published_docs(&changed, &parity).unwrap_err();
+        assert!(error.contains(diagnostic), "{from}: {error}");
+    }
+    let stale = parity.replacen("The workspace version is", "The previous version was", 1);
+    let error = check_published_docs(&readme, &stale).unwrap_err();
+    assert!(error.contains("workspace version"), "{error}");
+    assert_eq!(read(&root.join("README.md")), readme);
+    assert_eq!(read(&root.join("FEATURE_PARITY.md")), parity);
+}
+
 #[test]
 fn every_feature_gated_test_target_declares_required_features() {
     let root = repo_root();
