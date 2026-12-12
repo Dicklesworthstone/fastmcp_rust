@@ -3369,6 +3369,34 @@ fn read_bounded_config(path: &Path, source_name: &str) -> McpResult<String> {
     })
 }
 
+fn parse_config_json(
+    bytes: &[u8],
+    path: &Path,
+    source_name: &str,
+) -> McpResult<serde_json::Value> {
+    use fastmcp_protocol::RawJsonAdmissionError;
+
+    if let Err(failure) = fastmcp_protocol::admit_raw_json_for_value(bytes, CONFIG_INPUT_MAX_BYTES) {
+        // Keep line and column diagnostics for malformed JSON without ever
+        // interpreting raw-value markers or printing user-controlled keys.
+        if matches!(
+            failure.error(),
+            RawJsonAdmissionError::InvalidSyntax
+                | RawJsonAdmissionError::InvalidUtf8
+                | RawJsonAdmissionError::TopLevelNotObject
+        ) && let Err(error) = serde_json::from_slice::<serde::de::IgnoredAny>(bytes)
+        {
+            return Err(json_parse_error(path, source_name, &error));
+        }
+        return Err(invalid_config_document(
+            path,
+            source_name,
+            &failure.error().to_string(),
+        ));
+    }
+    serde_json::from_slice(bytes).map_err(|error| json_parse_error(path, source_name, &error))
+}
+
 fn json_parse_error(
     path: &Path,
     source_name: &str,
@@ -4522,8 +4550,7 @@ fn load_servers_from_client_config(
         return Ok(());
     };
 
-    let json: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|error| json_parse_error(path, source_name, &error))?;
+    let json = parse_config_json(content.as_bytes(), path, source_name)?;
     let root = json
         .as_object()
         .ok_or_else(|| invalid_config_document(path, source_name, "root must be a JSON object"))?;
@@ -4558,7 +4585,16 @@ fn load_servers_from_path(
     servers: &mut Vec<ServerEntry>,
 ) -> McpResult<()> {
     let content = read_bounded_config(path, source_name)?;
+    parse_server_config(&content, path, source_name, client_target, servers)
+}
 
+fn parse_server_config(
+    content: &str,
+    path: &Path,
+    source_name: &str,
+    client_target: Option<InstallTarget>,
+    servers: &mut Vec<ServerEntry>,
+) -> McpResult<()> {
     // Try to detect format by extension
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
@@ -4566,7 +4602,7 @@ fn load_servers_from_path(
         "toml" => {
             // Parse as TOML
             let toml_value: toml::Value =
-                toml::from_str(&content).map_err(|_| toml_parse_error(path, source_name))?;
+                toml::from_str(content).map_err(|_| toml_parse_error(path, source_name))?;
             let root = toml_value.as_table().ok_or_else(|| {
                 invalid_config_document(path, source_name, "root must be a TOML table")
             })?;
@@ -4609,18 +4645,19 @@ fn load_servers_from_path(
         }
         _ => {
             // Default to JSON
-            let json: serde_json::Value = serde_json::from_str(&content)
-                .map_err(|error| json_parse_error(path, source_name, &error))?;
+            let json = parse_config_json(content.as_bytes(), path, source_name)?;
             let root = json.as_object().ok_or_else(|| {
                 invalid_config_document(path, source_name, "root must be a JSON object")
             })?;
 
-            let registry = root
-                .get("servers")
-                .map(|value| ("servers", value))
-                .or_else(|| root.get("mcpServers").map(|value| ("mcpServers", value)));
-
-            let (_registry_name, registry) = registry.ok_or_else(|| {
+            // Respect the requested client's registry even if the same file
+            // also contains a project-local server table.
+            let registry = if client_target.is_some() {
+                root.get("mcpServers").or_else(|| root.get("servers"))
+            } else {
+                root.get("servers").or_else(|| root.get("mcpServers"))
+            };
+            let registry = registry.ok_or_else(|| {
                 invalid_config_document(
                     path,
                     source_name,
@@ -4644,24 +4681,18 @@ fn load_servers_from_path(
 
 /// Load servers from project-local config files.
 fn load_project_local_servers(servers: &mut Vec<ServerEntry>) {
-    // Check for ./mcp.json
-    let mcp_json = PathBuf::from("./mcp.json");
-    if mcp_json.exists() {
-        if let Err(e) = load_servers_from_path(&mcp_json, "Project (mcp.json)", None, servers) {
+    for (path, source) in [
+        (Path::new("./mcp.json"), "Project (mcp.json)"),
+        (Path::new("./mcp.toml"), "Project (mcp.toml)"),
+    ] {
+        let result = read_optional_config(path, source).and_then(|content| match content {
+            Some(content) => parse_server_config(&content, path, source, None, servers),
+            None => Ok(()),
+        });
+        if let Err(e) = result {
             write_cli_warning(&format!(
                 "failed to load project config at {}: {e}",
-                sanitize_config_path(&mcp_json)
-            ));
-        }
-    }
-
-    // Check for ./mcp.toml
-    let mcp_toml = PathBuf::from("./mcp.toml");
-    if mcp_toml.exists() {
-        if let Err(e) = load_servers_from_path(&mcp_toml, "Project (mcp.toml)", None, servers) {
-            write_cli_warning(&format!(
-                "failed to load project config at {}: {e}",
-                sanitize_config_path(&mcp_toml)
+                sanitize_config_path(path)
             ));
         }
     }
@@ -13199,8 +13230,9 @@ fn read_json_config_or_empty_at(
     )?;
     let value = match &snapshot {
         DestinationSnapshot::Missing => serde_json::json!({}),
-        DestinationSnapshot::Existing(existing) => serde_json::from_slice(&existing.bytes)
-            .map_err(|error| json_parse_error(config_path, "installation target", &error))?,
+        DestinationSnapshot::Existing(existing) => {
+            parse_config_json(&existing.bytes, config_path, "installation target")?
+        }
     };
     Ok((value, snapshot))
 }
@@ -13215,6 +13247,16 @@ fn prepare_json_config(value: &serde_json::Value) -> McpResult<Vec<u8>> {
             contents.len()
         )));
     }
+    // An inserted server name or a newly added entry can make a previously
+    // admissible document unreadable. Check before creating a backup.
+    fastmcp_protocol::admit_raw_json_for_value(&contents, CONFIG_INPUT_MAX_BYTES).map_err(
+        |failure| {
+            fastmcp_core::McpError::invalid_params(format!(
+                "Refusing to write installation config: {}",
+                failure.error()
+            ))
+        },
+    )?;
     Ok(contents)
 }
 
@@ -16791,7 +16833,7 @@ mod portable_install {
 
     use super::{
         AtomicReplaceOutcome, CONFIG_INPUT_MAX_BYTES, InstallDocumentChange, InstallTarget,
-        McpServerConfig, PEER_FIELD_LIMIT, apply_install_entry, json_parse_error,
+        McpServerConfig, PEER_FIELD_LIMIT, apply_install_entry, parse_config_json,
         prepare_json_config, sanitize_config_path, sanitize_peer_text, usable_parent,
         validate_atomic_destination_name, write_cli_warning, write_install_stdout,
     };
@@ -16850,8 +16892,7 @@ mod portable_install {
         let original = read_bounded(config_path, CONFIG_INPUT_MAX_BYTES)?;
         let mut document = match &original {
             None => serde_json::json!({}),
-            Some(bytes) => serde_json::from_slice(bytes)
-                .map_err(|error| json_parse_error(config_path, "installation target", &error))?,
+            Some(bytes) => parse_config_json(bytes, config_path, "installation target")?,
         };
         let name = sanitize_peer_text(&config.0, PEER_FIELD_LIMIT);
         let display = sanitize_config_path(config_path);

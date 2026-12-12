@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use crate::common_types::JsonInteger;
+use crate::common_types::{JsonInteger, SERDE_JSON_NUMBER_TOKEN, SERDE_JSON_RAW_VALUE_TOKEN};
 
 /// The JSON-RPC version string. Used as a static reference to avoid allocations.
 pub const JSONRPC_VERSION: &str = "2.0";
@@ -39,6 +39,7 @@ pub enum RawJsonAdmissionError {
     TopLevelBatch,
     TopLevelNotObject,
     DuplicateObjectMember,
+    ReservedObjectMember,
     NestingTooDeep,
     TooManyContainerEntries,
     NumberTooLong,
@@ -57,6 +58,7 @@ impl std::fmt::Display for RawJsonAdmissionError {
             Self::TopLevelBatch => "JSON-RPC batch arrays are not supported",
             Self::TopLevelNotObject => "JSON-RPC top-level value must be an object",
             Self::DuplicateObjectMember => "duplicate JSON object member",
+            Self::ReservedObjectMember => "JSON object member is reserved by the value decoder",
             Self::NestingTooDeep => "JSON nesting limit exceeded",
             Self::TooManyContainerEntries => "JSON container-entry limit exceeded",
             Self::NumberTooLong => "JSON number-token limit exceeded",
@@ -258,14 +260,14 @@ pub fn admit_raw_jsonrpc_envelope(
     bytes: &[u8],
     document_byte_limit: usize,
 ) -> Result<Vec<RawJsonRpcEnvelopeMember>, RawJsonAdmissionError> {
+    let mut members = Vec::new();
     scan_raw_json_document(
         bytes,
         document_byte_limit,
         RawJsonTopLevel::JsonRpcObject,
-        Some(Vec::new()),
-    )
-    .map(Option::unwrap_or_default)
-    .map_err(RawJsonAdmissionFailure::into)
+        ScanMode::Envelope(&mut members),
+    )?;
+    Ok(members)
 }
 
 /// Whether the UTF-8 byte-order mark occurs anywhere in `bytes`. This is the
@@ -304,18 +306,37 @@ pub fn admit_raw_json_document(
     document_byte_limit: usize,
     top_level: RawJsonTopLevel,
 ) -> Result<(), RawJsonAdmissionFailure> {
-    scan_raw_json_document(bytes, document_byte_limit, top_level, None)?;
-    Ok(())
+    scan_raw_json_document(bytes, document_byte_limit, top_level, ScanMode::Document)
 }
 
-/// The admission pass itself. When `top_level_members` is present, the root
-/// object's members are appended to it as they are admitted.
+/// Apply raw admission before editing a document through `serde_json::Value`.
+/// With arbitrary precision and raw values enabled, the decoder can interpret
+/// an object with a private member name as a number or another JSON value.
+/// Reject these names in any position because rewriting may reorder members.
+pub fn admit_raw_json_for_value(
+    bytes: &[u8],
+    document_byte_limit: usize,
+) -> Result<(), RawJsonAdmissionFailure> {
+    scan_raw_json_document(
+        bytes,
+        document_byte_limit,
+        RawJsonTopLevel::AnyValue,
+        ScanMode::SerdeValue,
+    )
+}
+
+enum ScanMode<'a> {
+    Document,
+    Envelope(&'a mut Vec<RawJsonRpcEnvelopeMember>),
+    SerdeValue,
+}
+
 fn scan_raw_json_document(
     bytes: &[u8],
     document_byte_limit: usize,
     top_level: RawJsonTopLevel,
-    top_level_members: Option<Vec<RawJsonRpcEnvelopeMember>>,
-) -> Result<Option<Vec<RawJsonRpcEnvelopeMember>>, RawJsonAdmissionFailure> {
+    mode: ScanMode<'_>,
+) -> Result<(), RawJsonAdmissionFailure> {
     if bytes.len() > document_byte_limit {
         return Err(RawJsonAdmissionFailure::at_root(
             RawJsonAdmissionError::DocumentTooLarge,
@@ -331,8 +352,7 @@ fn scan_raw_json_document(
             RawJsonAdmissionError::InvalidUtf8,
         ));
     };
-    let mut scanner = RawJsonScanner::new(input, document_byte_limit);
-    scanner.top_level_members = top_level_members;
+    let mut scanner = RawJsonScanner::new(input, document_byte_limit, mode);
     scanner.skip_whitespace();
     let scanned = match (scanner.peek(), top_level) {
         (Some(b'{'), _) => scanner.parse_object(0),
@@ -362,7 +382,7 @@ fn scan_raw_json_document(
             RawJsonAdmissionError::InvalidSyntax,
         ));
     }
-    Ok(scanner.top_level_members)
+    Ok(())
 }
 
 /// Decode a complete JSON-RPC message only after raw-document admission.
@@ -503,7 +523,7 @@ pub fn decode_strict_jsonrpc_response(
     })
 }
 
-struct RawJsonScanner<'a> {
+struct RawJsonScanner<'a, 'm> {
     input: &'a str,
     bytes: &'a [u8],
     position: usize,
@@ -512,11 +532,11 @@ struct RawJsonScanner<'a> {
     decoded_string_bytes: usize,
     decoded_string_byte_limit: usize,
     path: Vec<RawJsonPathSegment>,
-    top_level_members: Option<Vec<RawJsonRpcEnvelopeMember>>,
+    mode: ScanMode<'m>,
 }
 
-impl<'a> RawJsonScanner<'a> {
-    fn new(input: &'a str, decoded_string_byte_limit: usize) -> Self {
+impl<'a, 'm> RawJsonScanner<'a, 'm> {
+    fn new(input: &'a str, decoded_string_byte_limit: usize, mode: ScanMode<'m>) -> Self {
         Self {
             input,
             bytes: input.as_bytes(),
@@ -526,7 +546,7 @@ impl<'a> RawJsonScanner<'a> {
             decoded_string_bytes: 0,
             decoded_string_byte_limit,
             path: Vec::new(),
-            top_level_members: None,
+            mode,
         }
     }
 
@@ -572,6 +592,14 @@ impl<'a> RawJsonScanner<'a> {
             // refusal names the member it refused, and stays on the path for
             // the whole member value so a nested refusal is located exactly.
             self.path.push(RawJsonPathSegment::Member(name.clone()));
+            if matches!(self.mode, ScanMode::SerdeValue)
+                && matches!(
+                    name.as_str(),
+                    SERDE_JSON_NUMBER_TOKEN | SERDE_JSON_RAW_VALUE_TOKEN
+                )
+            {
+                return Err(RawJsonAdmissionError::ReservedObjectMember);
+            }
             if !names.insert(name) {
                 return Err(RawJsonAdmissionError::DuplicateObjectMember);
             }
@@ -584,8 +612,8 @@ impl<'a> RawJsonScanner<'a> {
             self.parse_value(nested_depth)?;
             let member = self.path.pop();
             if depth == 0
-                && let (Some(members), Some(RawJsonPathSegment::Member(name))) =
-                    (self.top_level_members.as_mut(), member)
+                && let (ScanMode::Envelope(members), Some(RawJsonPathSegment::Member(name))) =
+                    (&mut self.mode, member)
             {
                 members.push(RawJsonRpcEnvelopeMember {
                     name,
@@ -2066,6 +2094,25 @@ mod tests {
             ),
             RawJsonRpcDisposition::ClientOwningFailure
         ));
+    }
+
+    #[test]
+    fn value_admission_distinguishes_reserved_keys_from_strings() {
+        let valid = br#"{"items":[{"label":"$serde_json::private::Number","value":1.2e+3}]}"#;
+        admit_raw_json_for_value(valid, valid.len()).unwrap();
+        for input in [
+            br#"{"items":[{"$serde_json::private::Number":"32"}]}"#.as_slice(),
+            br#"{"items":[{"\u0024serde_json::private::RawValue":"32"}]}"#,
+            br#"{"items":[{"label":"ok","$serde_json::private::Number":"32"}]}"#,
+        ] {
+            admit_raw_json_document(input, input.len(), RawJsonTopLevel::AnyValue).unwrap();
+            assert_eq!(
+                admit_raw_json_for_value(input, input.len())
+                    .unwrap_err()
+                    .error(),
+                RawJsonAdmissionError::ReservedObjectMember
+            );
+        }
     }
 
     #[test]

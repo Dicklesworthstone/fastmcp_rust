@@ -314,6 +314,7 @@ fn result_raw_admission_error(error: RawJsonAdmissionError) -> ResultDecodeError
         RawJsonAdmissionError::InvalidUtf8
         | RawJsonAdmissionError::ByteOrderMark
         | RawJsonAdmissionError::InvalidSyntax
+        | RawJsonAdmissionError::ReservedObjectMember
         | RawJsonAdmissionError::TopLevelBatch
         | RawJsonAdmissionError::TopLevelNotObject => ResultDecodeErrorKind::InvalidJson,
     };

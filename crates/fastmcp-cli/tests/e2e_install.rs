@@ -908,6 +908,117 @@ fn install_list_malformed_preserves_state() {
 }
 
 #[test]
+fn install_list_ambiguous_json_preserves_state() {
+    let cases = [
+        r#"{"mcpServers":{"old":{"command":"private-canary"}},"mcp\u0053ervers":{}}"#,
+        r#"{"mcpServers":{"private-canary":{},"private-canary":{}}}"#,
+        r#"{"mcpServers":{"probe":{"command":"/old","env":{"X":"private-canary","\u0058":"b"}}}}"#,
+        r#"{"mcpServers":{},"extra":[{"private-canary":1,"private-canary":2}]}"#,
+        r#"{"mcpServers":{},"private-canary":{"$serde_json::private::Number":"32"}}"#,
+        r#"{"mcpServers":{},"private-canary":{"\u0024serde_json::private::RawValue":"32"}}"#,
+    ];
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        for (index, input) in cases.iter().enumerate() {
+            write_secure_config_fixture(&path, *input);
+            let before = registry_snapshot(&path);
+            let list = ["list", "--target", target, "--format", "json", "-v"];
+            let mut custom = list.to_vec();
+            custom.extend(["--config", path.to_str().unwrap()]);
+            for args in [&list[..], &custom, &install_args(target)] {
+                let output = run_cli_with_home(&home, args);
+                assert!(!output.status.success(), "{target} case {index}");
+                assert!(output.stdout.is_empty(), "{target} case {index}");
+                let error = stderr_str(&output);
+                assert!(!error.contains("private-canary"));
+                assert!(
+                    error.contains("duplicate JSON object member")
+                        || error.contains("reserved by the value decoder"),
+                    "{target} case {index} failed for an unrelated reason"
+                );
+                assert!(registry_snapshot(&path) == before, "{target} case {index}");
+            }
+        }
+    }
+}
+
+#[test]
+fn install_list_preserves_unambiguous_json() {
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        let input = r#"{
+            "mcp\u0053ervers":{},
+            "servers":{"local":{"command":"/bin/echo"}},
+            "extra":[{"X":"$serde_json::private::Number"},{"X":"$serde_json::private::RawValue"}]
+        }"#;
+        write_secure_config_fixture(&path, input);
+        let install = run_cli_with_home(&home, &install_args(target));
+        assert!(install.status.success(), "{target}");
+        let saved: serde_json::Value = serde_json::from_str(&read_to_string(&path)).unwrap();
+        let original: serde_json::Value = serde_json::from_str(input).unwrap();
+        assert_eq!(saved["extra"], original["extra"]);
+        assert_eq!(saved["servers"], original["servers"]);
+        assert!(saved["mcpServers"]["probe"].is_object());
+        let list = ["list", "--target", target, "--format", "json", "-v"];
+        let mut custom = list.to_vec();
+        custom.extend(["--config", path.to_str().unwrap()]);
+        for args in [&list[..], &custom] {
+            let output = run_cli_with_home(&home, args);
+            assert!(output.status.success(), "{target}");
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["servers"][0]["name"], "probe");
+        }
+        let project = run_cli_with_home(
+            &home,
+            &["list", "--config", path.to_str().unwrap(), "--format", "json"],
+        );
+        assert!(project.status.success(), "{target}");
+        let result: serde_json::Value = serde_json::from_slice(&project.stdout).unwrap();
+        assert_eq!(result["servers"][0]["name"], "local");
+    }
+}
+
+#[test]
+fn install_rejects_unreadable_output() {
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        write_secure_config_fixture(&path, r#"{"mcpServers":{}}"#);
+        let before = registry_snapshot(&path);
+        for name in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {
+            let mut args = install_args(target);
+            args[5] = name;
+            let output = run_cli_with_home(&home, &args);
+            assert!(!output.status.success(), "{target}");
+            assert!(stderr_str(&output).contains("reserved by the value decoder"));
+            assert!(registry_snapshot(&path) == before, "{target}");
+        }
+    }
+}
+
+#[test]
+fn list_warns_only_for_present_but_unreadable_project_configs() {
+    let home = mktemp_home("project-config");
+    let args = ["list", "--format", "json"];
+    let absent = run_cli_with_home(&home, &args);
+    assert!(absent.status.success());
+    assert!(!stderr_str(&absent).contains("failed to load project config"));
+    std::os::unix::fs::symlink(home.join("missing.json"), home.join("mcp.json")).unwrap();
+    write_secure_config_fixture(
+        &home.join("mcp.toml"),
+        "[servers.local]\ncommand='/bin/echo'",
+    );
+    let output = run_cli_with_home(&home, &args);
+    assert!(output.status.success());
+    assert!(stderr_str(&output).contains("failed to load project config"));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["servers"][0]["name"], "local");
+    assert!(home.join("mcp.json").is_symlink());
+}
+
+#[test]
 fn install_list_preserves_unrelated_environment_without_printing_values() {
     for (target, client_path) in CLIENTS {
         let (home, path) = private_registry(target, client_path);
