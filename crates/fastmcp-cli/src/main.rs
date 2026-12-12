@@ -799,12 +799,20 @@ enum Commands {
 
     /// Watch catalog and resource changes.
     ///
-    /// Opens one modern subscriptions/listen request and emits the accepted
-    /// filter before notifications. A clean terminal result or --max-events
-    /// ends successfully. Timeout, cancellation, and broken streams fail
-    /// nonzero. There is no reconnect or replay; start a new watch after a gap.
-    /// Unix is required for bounded stdout and owned transport settlement.
-    /// Ctrl+C or SIGTERM stops observation and performs bounded cleanup.
+    /// Opens one stream by default. Modern servers acknowledge the accepted
+    /// filter before notifications. MCP 2024-11-05 reports local readiness.
+    ///
+    /// After acknowledgement, use --reconnect-attempts for interrupted HTTP
+    /// streams or --restart-attempts for exited modern-only stdio servers.
+    /// Each replacement must acknowledge its own filter. All attempts share
+    /// the original --timeout and --max-events. After an observation-gap,
+    /// refresh the affected catalogs or resources. Missed events are never replayed.
+    ///
+    /// Clean completion or reaching --max-events succeeds. Timeout, cancellation
+    /// and failed recovery exit nonzero. Requires Unix for bounded output and
+    /// cleanup, including on Ctrl+C or SIGTERM.
+    #[command(after_long_help = "Example\n  fastmcp watch --http-url https://mcp.example/mcp \
+        --tools --resource file:///notes.md --reconnect-attempts 2 --max-events 2 --json")]
     Watch {
         #[command(flatten)]
         watch: WatchArguments,
@@ -1238,16 +1246,14 @@ struct WatchArguments {
     #[arg(long, default_value_t = 100,
         value_parser = clap::value_parser!(u64).range(1..=10_000))]
     max_events: u64,
-    /// Reopen an interrupted, acknowledged HTTP subscription at most this many
-    /// times. Each recovery emits an observation-gap record; missed events are
-    /// not replayed. Requires --http-url and shares the original --timeout.
+    /// Reopen an acknowledged HTTP stream after an interruption between events
+    /// (0 to 8 times). Requires --http-url.
     #[arg(long, default_value_t = 0,
         value_parser = clap::value_parser!(u32).range(0..=8))]
     reconnect_attempts: u32,
-    /// Restart an exited stdio server at most this many times across the whole
-    /// watch. Requires --server and a previously acknowledged subscription.
-    /// Recovery reports an observation gap and shares the original --timeout;
-    /// missed notifications and ordinary requests are never replayed.
+    /// Restart an exited stdio server after acknowledgement (0 to 8 times).
+    /// Requires --server and --protocol-policy modern-only (the default).
+    /// Ordinary requests are never replayed.
     #[arg(long, default_value_t = 0,
         value_parser = clap::value_parser!(u32).range(0..=8))]
     restart_attempts: u32,
@@ -17766,6 +17772,83 @@ fn get_cline_config_path() -> McpResult<PathBuf> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    fn watch_help_text() -> String {
+        let error = Cli::try_parse_from(["fastmcp", "watch", "--help"])
+            .err()
+            .expect("watch help exits before opening a transport");
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+        normalize_cli_help_whitespace(error.to_string().as_bytes())
+    }
+
+    fn describes_watch_recovery(help: &str) -> bool {
+        help.contains("one stream by default")
+            && help.contains("--reconnect-attempts for interrupted HTTP")
+            && help.contains("--restart-attempts for exited modern-only stdio")
+            && help.contains("local readiness")
+            && help.contains("original --timeout and --max-events")
+            && help.contains("refresh the affected catalogs or resources")
+            && help.contains("Missed events are never replayed")
+            && !help.contains("There is no reconnect")
+    }
+
+    #[test]
+    fn watch_help_matches_recovery_policy() {
+        let help = watch_help_text();
+        assert!(describes_watch_recovery(&help), "{help}");
+        let accepts = |transport, address, option, attempts, policy| {
+            let Ok(Cli {
+                command: Commands::Watch { watch },
+            }) = Cli::try_parse_from([
+                "fastmcp",
+                "watch",
+                "--tools",
+                transport,
+                address,
+                option,
+                attempts,
+                "--protocol-policy",
+                policy,
+            ]) else {
+                return false;
+            };
+            watch.filter().is_ok()
+        };
+        for (transport, address, allowed, forbidden) in [
+            (
+                "--http-url",
+                "https://mcp.example/mcp",
+                "--reconnect-attempts",
+                "--restart-attempts",
+            ),
+            (
+                "--server",
+                "example",
+                "--restart-attempts",
+                "--reconnect-attempts",
+            ),
+        ] {
+            for value in ["0", "1", "8", "9"] {
+                assert_eq!(
+                    accepts(transport, address, allowed, value, "modern-only"),
+                    value != "9",
+                    "{transport} {allowed} {value}"
+                );
+            }
+            assert!(!accepts(transport, address, forbidden, "1", "modern-only"));
+            for policy in ["auto", "legacy-only"] {
+                assert!(!accepts(transport, address, allowed, "1", policy));
+            }
+        }
+    }
+
+    #[test]
+    fn watch_help_rejects_stale_no_reconnect_claim() {
+        let help = watch_help_text();
+        assert!(describes_watch_recovery(&help));
+        let stale = format!("{help} There is no reconnect or replay.");
+        assert!(!describes_watch_recovery(&stale));
+    }
 
     #[test]
     fn inspect_http_budget_preserves_caller_ceiling_on_poll_and_drop() {

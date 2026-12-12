@@ -7237,7 +7237,8 @@ def stream(request, attempt=1):
     elif mode == 'widened':
         accepted = dict(accepted)
         accepted['resourceSubscriptions'] = [resource_uri + '-foreign']
-    wrong_ack = mode == 'foreign_ack' or (mode in ['recovery_wrong_ack', 'restart_wrong_ack'] and attempt > 1)
+    wrong_ack = mode == 'foreign_ack' or (attempt > 1 and mode in [
+        'recovery_wrong_ack', 'recovery_foreign_owner', 'restart_wrong_ack'])
     owner = request_id + 100 if wrong_ack else request_id
     acknowledgement = {'jsonrpc': '2.0',
         'method': 'notifications/subscriptions/acknowledged',
@@ -8045,6 +8046,59 @@ else:
         assert_eq!(records[4]["data"]["params"]["uri"], peer.uri);
         assert_eq!(records[5]["data"], json!({"reason": "max_events", "events": 2}));
         peer.assert_closed();
+    }
+
+    #[test]
+    fn watch_help_example_rejects_foreign_replacement_ack() {
+        let help = run_cli(&["watch", "--help"]);
+        assert!(help.status.success(), "{}", stderr_str(&help));
+        let text = stdout_str(&help);
+        let (_, example) = text.rsplit_once("fastmcp watch ").expect("watch example");
+        let arguments: Vec<_> = example.split_whitespace().collect();
+        // Only substitute the example endpoint and the peer's selected resource.
+        // Keep the second notification even when only the ACK owner changes.
+        assert_eq!(
+            arguments,
+            [
+                "--http-url", "https://mcp.example/mcp", "--tools", "--resource",
+                "file:///notes.md", "--reconnect-attempts", "2", "--max-events", "2", "--json",
+            ]
+        );
+        for (mode, accepted) in [("recovery_success", true), ("recovery_foreign_owner", false)] {
+            let peer = Peer::start(mode, true);
+            let mut command = Command::new(get_binary_path());
+            command.arg("watch").env("FASTMCP_CHECK_FOR_UPDATES", "0");
+            for arg in &arguments {
+                command.arg(match *arg {
+                    "https://mcp.example/mcp" => peer.endpoint.as_deref().unwrap(),
+                    "file:///notes.md" => peer.uri.as_str(),
+                    other => other,
+                });
+            }
+            let output = run_with_deadline(command, Duration::from_secs(12))
+                .expect("bounded watch example");
+            assert_eq!(output.status.success(), accepted, "{mode}: {}", stderr_str(&output));
+            let observed = records(&output);
+            let events: Vec<_> = observed
+                .iter()
+                .map(|record| record["event"].as_str().unwrap())
+                .collect();
+            let requests = subscriptions(&peer, 2);
+            assert_eq!(observed[2]["data"]["previousRequestId"], requests[0]["id"]);
+            if accepted {
+                assert_eq!(
+                    events,
+                    ["acknowledged", "notification", "observation-gap", "recovered", "notification", "ended"]
+                );
+                assert_eq!(observed[3]["data"]["requestId"], requests[1]["id"]);
+                assert_eq!(observed[3]["data"]["resyncRequired"], true);
+                assert_eq!(observed[4]["data"]["params"]["uri"], peer.uri);
+            } else {
+                assert_eq!(events, ["acknowledged", "notification", "observation-gap"]);
+            }
+            assert!(!stderr_str(&output).contains("watch-peer-secret"));
+            peer.assert_closed();
+        }
     }
 
     #[test]
