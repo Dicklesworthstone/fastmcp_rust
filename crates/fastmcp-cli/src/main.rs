@@ -6248,6 +6248,47 @@ fn take_dev_watcher_error(wake: &DevReloadWake) -> Option<String> {
         .take()
 }
 
+struct DevReloadFilter {
+    root: PathBuf,
+    build_dir: Option<PathBuf>,
+    patterns: Vec<glob::Pattern>,
+}
+
+impl DevReloadFilter {
+    fn observe(
+        &self,
+        paths: &[PathBuf],
+        wake: &DevReloadWake,
+        sender: &std::sync::mpsc::SyncSender<()>,
+        now: std::time::Instant,
+    ) {
+        let selected = paths.iter().any(|path| {
+            // A source directory merely named target elsewhere is valid.
+            if self
+                .build_dir
+                .as_ref()
+                .is_some_and(|dir| path.starts_with(dir))
+            {
+                return false;
+            }
+            let rel = path.strip_prefix(&self.root).unwrap_or(path);
+            if self.patterns.is_empty() {
+                rel.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("rs") || ext.eq_ignore_ascii_case("toml")
+                    })
+            } else {
+                let normalized = rel.to_string_lossy().replace('\\', "/");
+                self.patterns.iter().any(|p| p.matches(&normalized))
+            }
+        });
+        if selected {
+            coalesce_dev_reload_wakeup(wake, sender, now);
+        }
+    }
+}
+
 fn coalesce_dev_reload_wakeup(
     wake: &DevReloadWake,
     sender: &std::sync::mpsc::SyncSender<()>,
@@ -6647,46 +6688,20 @@ fn cmd_dev_supported(config: DevConfig) -> McpResult<()> {
         );
         path.canonicalize().unwrap_or(path)
     });
-    let patterns_for_cb = patterns.clone();
+    let filter = DevReloadFilter {
+        root: target_root,
+        build_dir: ignored_build_dir,
+        patterns,
+    };
 
     let mut watcher = RecommendedWatcher::new(
         move |res: Result<notify::Event, notify::Error>| match res {
-            Ok(event) => {
-                // Check if any path matches our patterns
-                let should_rebuild = event.paths.iter().any(|path| {
-                    // Skip only this project's effective Cargo build directory;
-                    // a source directory merely named `target` elsewhere is valid.
-                    if ignored_build_dir
-                        .as_ref()
-                        .is_some_and(|build_dir| path.starts_with(build_dir))
-                    {
-                        return false;
-                    }
-
-                    // Match against user-specified reload patterns (relative to the target root).
-                    // Normalize to forward slashes to match common glob patterns.
-                    let rel = path.strip_prefix(&target_root).unwrap_or(path);
-                    let rel_str = rel.to_string_lossy().replace('\\', "/");
-
-                    if patterns_for_cb.is_empty() {
-                        rel.extension()
-                            .and_then(|ext| ext.to_str())
-                            .is_some_and(|ext| {
-                                ext.eq_ignore_ascii_case("rs") || ext.eq_ignore_ascii_case("toml")
-                            })
-                    } else {
-                        patterns_for_cb.iter().any(|p| p.matches(&rel_str))
-                    }
-                });
-
-                if should_rebuild {
-                    coalesce_dev_reload_wakeup(
-                        &callback_reload_wake,
-                        &tx,
-                        std::time::Instant::now(),
-                    );
-                }
-            }
+            Ok(event) => filter.observe(
+                &event.paths,
+                &callback_reload_wake,
+                &tx,
+                std::time::Instant::now(),
+            ),
             Err(error) => {
                 record_dev_watcher_error(&callback_reload_wake, &tx, &error);
             }
@@ -25746,6 +25761,39 @@ IFS= read -r end
                 "Invalid environment assignment at position 0; expected KEY=VALUE"
             );
             assert!(!error.message.contains(SECRET));
+        }
+
+        #[test]
+        fn dev_unrelated_change_preserves_generation() {
+            use std::sync::mpsc::TryRecvError;
+            use std::time::{Duration, Instant};
+
+            let filter = DevReloadFilter {
+                root: PathBuf::from("project"),
+                build_dir: Some(PathBuf::from("project/target")),
+                patterns: vec![glob::Pattern::new("**/*.txt").expect("valid pattern")],
+            };
+            let wake = DevReloadWake::new();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let now = Instant::now();
+            let quiet = Duration::from_secs(60);
+            let unrelated = filter.root.join("src/event.md");
+            let ignored = [unrelated.clone(), filter.root.join("target/event.txt")];
+            filter.observe(&ignored, &wake, &tx, now);
+            assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+            assert!(!take_due_dev_reload(&wake, Duration::ZERO));
+
+            // A rename may report both paths. Unrelated work after the rename
+            // must neither enqueue another generation nor postpone this one.
+            let rename = [unrelated, filter.root.join("src/target/event.txt")];
+            filter.observe(&rename, &wake, &tx, now - quiet);
+            for _ in 0..128 {
+                filter.observe(&ignored, &wake, &tx, now);
+            }
+            assert_eq!(rx.try_recv(), Ok(()));
+            assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+            assert!(take_due_dev_reload(&wake, quiet));
+            assert!(!take_due_dev_reload(&wake, Duration::ZERO));
         }
 
         #[test]

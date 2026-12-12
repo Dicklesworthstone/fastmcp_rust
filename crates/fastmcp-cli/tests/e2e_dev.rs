@@ -3,27 +3,40 @@
 //! These tests spin up `fastmcp dev` against tiny throwaway Cargo projects and
 //! executable fixtures, then validate reload and owned-process cleanup behavior.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+#[cfg(target_os = "linux")]
+use std::process::Output;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::mpsc;
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
 const CLI_DEADLINE: Duration = Duration::from_secs(120);
+#[cfg(target_os = "linux")]
 const CAPTURE_DRAIN_DEADLINE: Duration = Duration::from_secs(1);
 const HARNESS_ERROR_PREFIX: &str = "fastmcp-harness-error:";
+#[cfg(target_os = "linux")]
 const LIVE_OUTPUT_CHANNEL_CAPACITY: usize = 512;
+#[cfg(target_os = "linux")]
 const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LIVE_LINE_BYTES: usize = 16 * 1024;
+#[cfg(target_os = "linux")]
 const PROCESS_CLEANUP_DEADLINE: Duration = Duration::from_secs(2);
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
+#[cfg(target_os = "linux")]
 const PROCESS_TERM_GRACE: Duration = Duration::from_millis(500);
 static TEMP_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
 static CARGO_FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 
 fn fastmcp_bin() -> String {
@@ -49,7 +62,11 @@ impl TestTempDir {
             "fastmcp-cli-{prefix}-{}-{nanos}-{sequence}",
             std::process::id()
         ));
-        std::fs::create_dir(&path).expect("create temp dir");
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .expect("create private fixture");
         Self { path }
     }
 }
@@ -72,6 +89,7 @@ fn mktemp_dir(prefix: &str) -> TestTempDir {
     TestTempDir::new(prefix)
 }
 
+#[cfg(target_os = "linux")]
 fn cargo_fixture_lock() -> MutexGuard<'static, ()> {
     CARGO_FIXTURE_LOCK
         .lock()
@@ -85,6 +103,7 @@ fn write_file(path: &Path, content: &str) {
     std::fs::write(path, content).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 fn init_cargo_project(root: &Path, body: &str) {
     write_file(
         &root.join("Cargo.toml"),
@@ -112,6 +131,7 @@ fn make_executable(path: &Path) {
     std::fs::set_permissions(path, permissions).expect("set executable permissions");
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct DeadlineExceeded {
     timeout: Duration,
@@ -124,6 +144,7 @@ struct DeadlineExceeded {
     wait_channel: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
 struct ProcessGroupGuard {
     child: Option<Child>,
     process_group_id: u32,
@@ -131,6 +152,7 @@ struct ProcessGroupGuard {
     armed: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl ProcessGroupGuard {
     fn spawn(command: &mut Command) -> Self {
         command.process_group(0);
@@ -362,6 +384,7 @@ impl ProcessGroupGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         if let Err(error) = self.kill_and_reap() {
@@ -376,16 +399,19 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct PipeCapture {
     completion: mpsc::Receiver<CaptureOutcome>,
     retained: Arc<Mutex<Vec<u8>>>,
 }
 
+#[cfg(target_os = "linux")]
 struct CaptureOutcome {
     truncated: bool,
     read_error: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
 fn capture_pipe<R>(mut pipe: R) -> PipeCapture
 where
     R: Read + Send + 'static,
@@ -421,6 +447,7 @@ where
     }
 }
 
+#[cfg(target_os = "linux")]
 fn finish_capture(capture: PipeCapture, stream: &str, wait: Duration) -> (Vec<u8>, Option<String>) {
     let completion = capture.completion.recv_timeout(wait);
     let error = match completion {
@@ -451,6 +478,7 @@ fn finish_capture(capture: PipeCapture, stream: &str, wait: Duration) -> (Vec<u8
     (bytes, error)
 }
 
+#[cfg(target_os = "linux")]
 fn run_with_deadline(mut command: Command, timeout: Duration) -> Result<Output, DeadlineExceeded> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut process = ProcessGroupGuard::spawn(&mut command);
@@ -524,10 +552,12 @@ fn run_with_deadline(mut command: Command, timeout: Duration) -> Result<Output, 
     }
 }
 
+#[cfg(target_os = "linux")]
 fn remaining(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
+#[cfg(target_os = "linux")]
 fn run_cli_to_completion(mut command: Command, context: &str) -> Output {
     command
         .env("NO_COLOR", "1")
@@ -545,10 +575,12 @@ fn run_cli_to_completion(mut command: Command, context: &str) -> Output {
     })
 }
 
+#[cfg(target_os = "linux")]
 struct DevProcess {
     process: ProcessGroupGuard,
 }
 
+#[cfg(target_os = "linux")]
 impl DevProcess {
     fn is_running(&mut self) -> bool {
         let child_pid = self.process.child_mut().id();
@@ -626,6 +658,7 @@ impl DevProcess {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for DevProcess {
     fn drop(&mut self) {
         if let Err(error) = self.shutdown_inner() {
@@ -634,17 +667,20 @@ impl Drop for DevProcess {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn proc_process_disappeared(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::NotFound
         || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
 }
 
+#[cfg(target_os = "linux")]
 fn linux_process_is_zombie(pid: u32) -> Result<bool, String> {
     let (state, _) = read_linux_process_state_and_group(pid)?
         .ok_or_else(|| format!("process {pid} disappeared before it could be reaped"))?;
     Ok(matches!(state, 'Z' | 'X' | 'x'))
 }
 
+#[cfg(target_os = "linux")]
 fn linux_process_group_has_live_member(process_group_id: u32) -> Result<bool, String> {
     let processes = std::fs::read_dir("/proc")
         .map_err(|error| format!("failed to enumerate /proc: {error}"))?;
@@ -669,6 +705,7 @@ fn linux_process_group_has_live_member(process_group_id: u32) -> Result<bool, St
     Ok(false)
 }
 
+#[cfg(target_os = "linux")]
 fn read_linux_process_state_and_group(pid: u32) -> Result<Option<(char, u32)>, String> {
     const MAX_STAT_READ_ATTEMPTS: usize = 3;
 
@@ -700,6 +737,7 @@ fn read_linux_process_state_and_group(pid: u32) -> Result<Option<(char, u32)>, S
     }
 }
 
+#[cfg(target_os = "linux")]
 fn linux_process_state_and_group(stat: &str) -> Option<(char, u32)> {
     let (_, fields) = stat.rsplit_once(')')?;
     let mut fields = fields.split_ascii_whitespace();
@@ -709,6 +747,7 @@ fn linux_process_state_and_group(stat: &str) -> Option<(char, u32)> {
     Some((state, process_group_id))
 }
 
+#[cfg(target_os = "linux")]
 fn bounded_line_contains(line: &[u8], truncated: bool, needle: &str) -> bool {
     if truncated {
         return false;
@@ -717,6 +756,7 @@ fn bounded_line_contains(line: &[u8], truncated: bool, needle: &str) -> bool {
     std::str::from_utf8(line).is_ok_and(|line| line.contains(needle))
 }
 
+#[cfg(target_os = "linux")]
 fn forward_bounded_lines<R>(
     pipe: R,
     sender: mpsc::SyncSender<String>,
@@ -837,6 +877,7 @@ fn is_disallowed_terminal_character(character: char) -> bool {
         )
 }
 
+#[cfg(target_os = "linux")]
 fn spawn_dev(root: &Path, args: &[&str]) -> (DevProcess, mpsc::Receiver<String>) {
     let (subcommand, subcommand_args) = args
         .split_first()
@@ -874,6 +915,7 @@ fn spawn_dev(root: &Path, args: &[&str]) -> (DevProcess, mpsc::Receiver<String>)
     (DevProcess { process }, rx)
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for_contains(rx: &mpsc::Receiver<String>, needle: &str, timeout: Duration) -> String {
     let deadline = std::time::Instant::now() + timeout;
     let mut tail: VecDeque<String> = VecDeque::with_capacity(50);
@@ -901,6 +943,7 @@ fn wait_for_contains(rx: &mpsc::Receiver<String>, needle: &str, timeout: Duratio
     unreachable!("timeout assertion always fails")
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for_all_contains(
     rx: &mpsc::Receiver<String>,
     needles: &[&str],
@@ -944,6 +987,7 @@ fn wait_for_all_contains(
     );
 }
 
+#[cfg(target_os = "linux")]
 fn assert_not_contains_for(
     process: &mut DevProcess,
     rx: &mpsc::Receiver<String>,
@@ -975,6 +1019,7 @@ fn assert_not_contains_for(
     );
 }
 
+#[cfg(target_os = "linux")]
 fn assert_valid_live_output(line: &str) {
     assert!(
         !line.starts_with(HARNESS_ERROR_PREFIX),
@@ -999,6 +1044,7 @@ fn live_output_tail_metadata(lines: &VecDeque<String>) -> String {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn fixture_pid(line: &str) -> u32 {
     line.split_once("dev-test-server-start pid=")
         .and_then(|(_, pid)| pid.parse().ok())
@@ -1035,6 +1081,7 @@ fn live_output_tail_metadata_never_echoes_retained_lines() {
     assert!(!metadata.contains("ordinary"));
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for_linux_process_exit(pid: u32, timeout: Duration) {
     let path = PathBuf::from(format!("/proc/{pid}"));
     let deadline = Instant::now() + timeout;
@@ -1047,6 +1094,7 @@ fn wait_for_linux_process_exit(pid: u32, timeout: Duration) {
     );
 }
 
+#[cfg(target_os = "linux")]
 fn linux_process_path_exists(path: &Path) -> bool {
     match std::fs::metadata(path) {
         Ok(_) => true,
@@ -1055,6 +1103,7 @@ fn linux_process_path_exists(path: &Path) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for_process_marker(path: &Path, timeout: Duration) -> (u32, u32) {
     let deadline = Instant::now() + timeout;
     loop {
@@ -1092,6 +1141,7 @@ fn wait_for_process_marker(path: &Path, timeout: Duration) -> (u32, u32) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for_marker_file(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
@@ -1110,6 +1160,7 @@ fn wait_for_marker_file(path: &Path, timeout: Duration) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn assert_live_process_in_group(pid: u32, process_group_id: u32, context: &str) {
     let (state, observed_group_id) = read_linux_process_state_and_group(pid)
         .unwrap_or_else(|error| panic!("{context}: {error}"))
@@ -1124,6 +1175,7 @@ fn assert_live_process_in_group(pid: u32, process_group_id: u32, context: &str) 
     );
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for_linux_process_group_exit(process_group_id: u32, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
@@ -1140,6 +1192,7 @@ fn wait_for_linux_process_group_exit(process_group_id: u32, timeout: Duration) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for_dev_exit(process: &mut DevProcess, timeout: Duration, context: &str) -> ExitStatus {
     process
         .process
@@ -1169,6 +1222,268 @@ fn live_output_capture_rejects_invalid_utf8() {
             .expect("invalid UTF-8 must emit a harness diagnostic"),
         format!("{HARNESS_ERROR_PREFIX} output line was not valid UTF-8")
     );
+}
+
+// The managed command gets /dev/null on stdin. Use a challenge outside the
+// watched directory to prove this particular generation is still serving.
+const LIVE_PEER: &str = r#"#!/bin/sh
+set -eu
+if test -f exit-now; then exit 23; fi
+generation=1
+if test -f starts; then
+    while IFS= read -r line; do generation=$((generation + 1)); done < starts
+fi
+printf '%s %s %s\n' "$$" "$generation" "$FASTMCP_PROTOCOL_POLICY" >> starts
+last=0
+while :; do
+    if test -f challenge && IFS= read -r token < challenge && test "$last" != "$token"; then
+        printf '%s %s\n' "$$" "$token" >> replies
+        last=$token
+    fi
+    if test -f early && test "$generation" = 1; then exit 0; fi
+    sleep 0.05
+done
+"#;
+
+const PEER_BOUND: Duration = Duration::from_secs(15);
+
+struct OwnedDevCli(Child);
+
+impl OwnedDevCli {
+    fn start(root: &Path, reload: bool) -> Self {
+        let peer = root.join("peer");
+        let status = root.join("status");
+        write_file(&peer, LIVE_PEER);
+        make_executable(&peer);
+        let mut command = Command::new(fastmcp_bin());
+        command
+            .current_dir(root)
+            .process_group(0)
+            .args(["dev", "--protocol-policy", "legacy-only"])
+            .env("NO_COLOR", "1")
+            .env("CLICOLOR_FORCE", "0")
+            .env("FASTMCP_PLAIN", "1")
+            .stdin(Stdio::null())
+            .stderr(std::fs::File::create_new(root.join("diagnostics")).expect("private stderr"));
+        if reload {
+            std::fs::create_dir(root.join("src")).expect("watch directory");
+            command
+                .args([
+                    "--reload-dir",
+                    "src",
+                    "--reload-pattern",
+                    "**/*.txt",
+                    "--debounce",
+                    "100",
+                ])
+                .stdout(std::fs::File::create_new(&status).expect("private stdout"));
+        } else {
+            write_file(&root.join("exit-now"), "23");
+            command.stdout(Stdio::null());
+        }
+        let mut cli = Self(command.arg(peer).spawn().expect("start owned dev CLI"));
+        if reload {
+            await_peer("watcher readiness", || {
+                assert!(cli.0.try_wait().expect("poll dev during startup").is_none());
+                peer_lines(&status)
+                    .iter()
+                    .any(|line| line.contains("Watching for changes"))
+            });
+        }
+        cli
+    }
+
+    fn wait(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + PEER_BOUND;
+        loop {
+            if let Some(status) = self.0.try_wait().expect("poll owned dev CLI") {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "dev CLI did not settle");
+            std::thread::sleep(PROCESS_POLL_INTERVAL);
+        }
+    }
+
+    fn interrupt(&mut self) {
+        assert!(self.0.try_wait().expect("inspect owned CLI").is_none());
+        // The retained, unreaped child pins this PID. Never signal a peer
+        // identifier read from a file or a process group on the test host.
+        let pid = peer_pid(self.0.id());
+        rustix::process::kill_process(pid, rustix::process::Signal::INT).expect("interrupt CLI");
+        assert!(self.wait().success(), "dev shutdown failed");
+    }
+}
+
+impl Drop for OwnedDevCli {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            // If a readiness assertion unwinds, closing the owner's private
+            // control pipe activates the real dev watchdog.
+            if self.0.kill().is_ok() {
+                let _ = self.0.wait();
+            }
+        }
+    }
+}
+
+fn peer_pid(pid: u32) -> rustix::process::Pid {
+    assert!(pid > 1);
+    rustix::process::Pid::from_raw(i32::try_from(pid).expect("PID range")).expect("positive PID")
+}
+
+fn retired(pid: u32) -> bool {
+    matches!(
+        rustix::process::test_kill_process(peer_pid(pid)),
+        Err(rustix::io::Errno::SRCH)
+    )
+}
+
+fn await_peer(stage: &str, mut observed: impl FnMut() -> bool) {
+    let deadline = Instant::now() + PEER_BOUND;
+    while !observed() {
+        assert!(Instant::now() < deadline, "dev peer timed out at {stage}");
+        std::thread::sleep(PROCESS_POLL_INTERVAL);
+    }
+}
+
+fn peer_lines(path: &Path) -> Vec<String> {
+    let mut text = String::new();
+    let file = std::fs::File::open(path);
+    if matches!(&file, Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+        return Vec::new();
+    }
+    file.expect("open peer records")
+        .take(64 * 1024)
+        .read_to_string(&mut text)
+        .expect("peer records");
+    assert!(text.len() < 64 * 1024, "unexpected peer output volume");
+    // A short read can end in the middle of the peer's latest append.
+    text.split_inclusive('\n')
+        .filter_map(|line| line.strip_suffix('\n').map(str::to_owned))
+        .collect()
+}
+
+fn wait_for_generation(root: &Path, generation: usize) -> u32 {
+    let path = root.join("starts");
+    await_peer("generation start", || peer_lines(&path).len() >= generation);
+    let lines = peer_lines(&path);
+    assert_eq!(lines.len(), generation);
+    let mut fields = lines.last().expect("peer ready").split_ascii_whitespace();
+    let pid = fields
+        .next()
+        .expect("pid")
+        .parse::<u32>()
+        .expect("numeric pid");
+    assert_eq!(
+        fields.next().expect("generation").parse::<usize>(),
+        Ok(generation)
+    );
+    assert_eq!(fields.next(), Some("legacy-only"));
+    assert!(fields.next().is_none());
+    eprintln!("dev ready pid={pid} generation={generation} policy=legacy-only");
+    pid
+}
+
+fn challenge_peer(root: &Path, pid: u32, token: u32) {
+    write_file(&root.join("challenge"), &format!("{token}\n"));
+    let reply = format!("{pid} {token}");
+    await_peer("fresh reply", || {
+        assert!(
+            !retired(pid),
+            "peer {pid} exited before answering challenge {token}"
+        );
+        peer_lines(&root.join("replies")).contains(&reply)
+    });
+}
+
+fn observed_replacement(
+    live_at_change: bool,
+    first: u32,
+    second: u32,
+    first_retired: bool,
+) -> bool {
+    live_at_change && first != second && first_retired
+}
+
+fn exercise_dev_event(filename: &str, expect_reload: bool, early_exit: bool) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let root = mktemp_dir("dev-event");
+    let build = std::fs::metadata(fastmcp_bin()).expect("dev executable identity");
+    let mut cli = OwnedDevCli::start(&root, true);
+    let first = wait_for_generation(&root, 1);
+    challenge_peer(&root, first, 1);
+    if early_exit {
+        write_file(&root.join("early"), "exit\n");
+        await_peer("planted early exit", || {
+            retired(first)
+                && peer_lines(&root.join("status"))
+                    .iter()
+                    .any(|line| line.contains("Server exited normally"))
+        });
+    }
+    let live = rustix::process::test_kill_process(peer_pid(first)).is_ok();
+    assert_eq!(live, !early_exit, "unexpected peer state before trigger");
+    write_file(&root.join("src").join(filename), "changed\n");
+    eprintln!(
+        "dev {} build={}/{}/{} os={} owner={} pattern=**/*.txt live={live} event={filename}",
+        env!("CARGO_PKG_VERSION"),
+        build.dev(),
+        build.ino(),
+        build.len(),
+        std::env::consts::OS,
+        cli.0.id()
+    );
+    let generation = if expect_reload { 2 } else { 1 };
+    let current = wait_for_generation(&root, generation);
+    if expect_reload {
+        await_peer("first peer retirement", || retired(first));
+        assert_ne!(first, current);
+        // The early-exit control also starts two generations and shuts
+        // down cleanly. It must fail the same replacement predicate.
+        assert_eq!(
+            observed_replacement(live, first, current, retired(first)),
+            !early_exit
+        );
+    } else {
+        assert_eq!(current, first);
+    }
+
+    // Prove continued service across multiple debounce periods. Neither
+    // silence on the status pipe nor a fixed delay proves liveness.
+    let start = Instant::now();
+    let mut token = 2;
+    while start.elapsed() < Duration::from_millis(1500) || token < 4 {
+        challenge_peer(&root, current, token);
+        assert_eq!(peer_lines(&root.join("starts")).len(), generation);
+        token += 1;
+    }
+    let shutdown = Instant::now();
+    cli.interrupt();
+    await_peer("shutdown", || retired(first) && retired(current));
+    assert_eq!(peer_lines(&root.join("starts")).len(), generation);
+    eprintln!(
+        "dev retired generations={generation} cleanup={:?}",
+        shutdown.elapsed()
+    );
+}
+
+#[test]
+fn dev_matching_change_replaces_live_child() {
+    exercise_dev_event("event.txt", true, false);
+    exercise_dev_event("event.txt", true, true);
+}
+
+#[test]
+fn dev_unmatched_change_keeps_live_child() {
+    exercise_dev_event("event.md", false, false);
+}
+
+#[test]
+fn dev_shutdown_after_reload_retires_both_generations() {
+    exercise_dev_event("shutdown.txt", true, false);
+    let root = mktemp_dir("dev-direct-exit");
+    assert_eq!(OwnedDevCli::start(&root, false).wait().code(), Some(23));
 }
 
 #[cfg(target_os = "linux")]
