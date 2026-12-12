@@ -193,6 +193,180 @@ fn slices(fixture: &Fixture) -> (plan_tracker::manifest::AManifest, b_eval::BMan
     (a.manifest, b.manifest)
 }
 
+const GATE: &str = "GATE-ALL-MCP-READY";
+const CI: &str = "CI-ALL-MCP-01";
+const GATE_DRAFT: &str = "GATE-OAUTH-CLIENT-CREDENTIALS-DRAFT-READY";
+const CI_DRAFT: &str = "CI-OAUTH-CLIENT-CREDENTIALS-DRAFT-01";
+const RETIRED_GATE: &str = "GATE-EXPERIMENTAL-AUTH-BUILD";
+const RETIRED_CI: &str = "CI-EXPERIMENTAL-AUTH-01";
+
+fn aggregate_fixture(name: &str) -> (Fixture, Vec<serde_json::Value>) {
+    let fixture = Fixture::new(name);
+    let mut plan = String::new();
+    let mut rows = Vec::new();
+    for (package, prerequisite) in [
+        ("FND-01", "None"),
+        (GATE_DRAFT, "FND-01"),
+        (CI_DRAFT, GATE_DRAFT),
+        (GATE, GATE_DRAFT),
+        (CI, CI_DRAFT),
+    ] {
+        let section = format!("Dependencies:\n\n- {prerequisite}.\n");
+        plan.push_str(&format!("### {package} — Qualification\n\n{section}\n"));
+        for (role, suffix) in [
+            ("parent", ""),
+            ("A", " implementation A"),
+            ("B", " implementation B"),
+            ("I", " integration"),
+            ("V", " verification"),
+        ] {
+            let key = package.to_ascii_lowercase();
+            let mut labels = if role == "parent" {
+                vec!["work-package".to_owned(), format!("wp-{key}")]
+            } else {
+                let label = if package == GATE_DRAFT {
+                    "wp-parent-gate-oauth-cc-draft-ready".to_owned()
+                } else {
+                    format!("wp-parent-{key}")
+                };
+                vec!["work-package-child".to_owned(), label]
+            };
+            if !matches!(package, GATE | CI) {
+                labels.push("profile-oauth-client-credentials-draft".to_owned());
+            }
+            let targets = match role {
+                "I" | "V" => vec![format!("{package}-A"), format!("{package}-B")],
+                _ if prerequisite == "None" => vec![],
+                _ => vec![format!("{prerequisite}-parent")],
+            };
+            let edges: Vec<_> = targets
+                .into_iter()
+                .map(|id| serde_json::json!({"type": "blocks", "depends_on_id": id}))
+                .collect();
+            rows.push(serde_json::json!({
+                "id": format!("{package}-{role}"),
+                "title": format!("{package}{suffix}: qualification"),
+                "labels": labels,
+                "status": "open",
+                "description": section,
+                "dependencies": edges,
+            }));
+        }
+    }
+    plan.push_str("## 24. Dependency graph and critical path\n");
+    fs::write(fixture.root.join(PLAN_PATH), plan).unwrap();
+    (fixture, rows)
+}
+
+fn run_aggregate(
+    fixture: &Fixture,
+    rows: &[serde_json::Value],
+) -> (b_eval::BRun, integration::IntegrationRun) {
+    let path = fixture.root.join(BEADS_EXPORT_PATH);
+    let export = rows
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, &export).unwrap();
+    let plan = fs::read(fixture.root.join(PLAN_PATH)).unwrap();
+    let a = plan_tracker::run_all(&repo_root()).unwrap();
+    let b = b_eval::run(&fixture.root, &reservation_inputs()).unwrap();
+    let joined = integration::join(
+        &ManifestInput::from_a(&a.manifest),
+        &ManifestInput::from_b(&b.manifest),
+        &a.manifest,
+        &b.manifest,
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), export);
+    assert_eq!(fs::read(fixture.root.join(PLAN_PATH)).unwrap(), plan);
+    assert!(b.ledger.is_read_only());
+    (b, joined)
+}
+
+#[test]
+fn active_aggregate_prerequisites_resolve() {
+    let (fixture, mut rows) = aggregate_fixture("active");
+    let issue = format!("{GATE}-I");
+    let row = rows.iter_mut().find(|r| r["id"] == issue).unwrap();
+    row["description"] = serde_json::json!(format!(
+        "> Dependencies:\n> - {RETIRED_GATE}.\n\n~~~\nDependencies:\n\n- {RETIRED_GATE}.\n~~~\n\n\
+         Dependencies:\n\n- {GATE_DRAFT}.\n\n- Formal prerequisite IDs: {GATE_DRAFT}"
+    ));
+    let issue = format!("{CI}-V");
+    let closed = rows.iter_mut().find(|r| r["id"] == issue).unwrap();
+    closed["status"] = serde_json::json!("closed");
+    closed["description"] = serde_json::json!(format!("Dependencies:\n\n- {RETIRED_CI}."));
+    rows.push(serde_json::json!({
+        "id": "unrelated",
+        "title": "Historical notes",
+        "description": format!("Dependencies:\n\n- {RETIRED_GATE}."),
+    }));
+    let (b, joined) = run_aggregate(&fixture, &rows);
+    assert!(b.passed(), "{}", b.report.render());
+    assert!(joined.passed(), "{}", joined.report.render());
+}
+
+#[test]
+fn retired_aggregate_prerequisite_refused() {
+    for (package, retired, expected) in [
+        (GATE, RETIRED_GATE, GATE_DRAFT),
+        (CI, RETIRED_CI, CI_DRAFT),
+    ] {
+        let (fixture, mut rows) = aggregate_fixture("retired");
+        let issue = format!("{package}-A");
+        let row = rows.iter_mut().find(|r| r["id"] == issue).unwrap();
+        row["description"] = serde_json::json!(format!("Dependencies:\n\n- {retired}."));
+        let (b, joined) = run_aggregate(&fixture, &rows);
+        assert!(!b.passed() && !joined.passed());
+        assert_eq!(b.report.diagnostics().len(), 1);
+        let error = &b.report.diagnostics()[0];
+        assert_eq!(error.code, Code::DependencyUnresolved);
+        assert_eq!(error.subject, issue);
+        assert_eq!(error.field, "description.Dependencies");
+        assert!(error.detail.contains(expected));
+        assert!(error.detail.contains(retired));
+    }
+}
+
+#[test]
+fn aggregate_reports_profile_and_instruction_drift_together() {
+    let (fixture, mut rows) = aggregate_fixture("combined");
+    let issue = format!("{GATE}-I");
+    let row = rows.iter_mut().find(|r| r["id"] == issue).unwrap();
+    row["labels"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!("profile-apps"));
+    row["description"] = serde_json::json!(format!(
+        "Dependencies:\n\n- {GATE_DRAFT}.\n\n- Formal prerequisite IDs: {RETIRED_GATE}"
+    ));
+    let (b, joined) = run_aggregate(&fixture, &rows);
+    assert!(!b.passed() && !joined.passed());
+    for field in ["description.prerequisites", "profiles"] {
+        assert!(b.report.diagnostics().iter().any(|error| {
+            error.field == field && error.subject == issue
+        }));
+    }
+}
+
+#[test]
+fn misdirected_aggregate_edge_refused() {
+    for (role, target) in [("parent", CI_DRAFT), ("B", CI_DRAFT), ("V", CI)] {
+        let (fixture, mut rows) = aggregate_fixture("misdirected");
+        let issue = format!("{CI}-{role}");
+        let row = rows.iter_mut().find(|r| r["id"] == issue).unwrap();
+        row["dependencies"][0]["depends_on_id"] = serde_json::json!("FND-01-parent");
+        let (b, joined) = run_aggregate(&fixture, &rows);
+        assert!(!b.passed() && !joined.passed());
+        assert_eq!(b.report.diagnostics().len(), 1);
+        let error = &b.report.diagnostics()[0];
+        assert_eq!(error.subject, issue);
+        assert_eq!(error.field, "dependencies.blocks");
+        assert!(error.detail.contains(&format!("expected={target} ")));
+    }
+}
+
 // ----------------------------------------------------------------- positive
 
 #[test]

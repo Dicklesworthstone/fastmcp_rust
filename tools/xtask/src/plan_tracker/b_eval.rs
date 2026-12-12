@@ -368,13 +368,7 @@ pub fn run(root: &Path, reservations_input: &ReservationInputs) -> Result<BRun, 
 
     // B-15 generated-inventory-closure: canonical package/label mapping
     // parity, generated from the parsed graph and the tracker export.
-    let mut b15 = Report::new();
-    b15.extend(projection::check_package_label_parity(
-        &parsed.ids(),
-        &projected,
-    ));
-    b15.extend(projection::check_profile_membership(&parsed, &projected));
-    reports.push(b15);
+    reports.push(super::check_projection(&parsed, &projected));
 
     let subcases: Vec<SubcaseOutcome> = B_SUBCASES
         .iter()

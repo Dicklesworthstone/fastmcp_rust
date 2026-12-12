@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 
 use super::diagnostics::{Code, Diagnostic, Report};
-use super::plan::Plan;
+use super::plan::{self, FenceScanner, Limits, Plan};
 
 /// The label prefix that binds a Bead to its owning work package.
 pub const WP_PARENT_PREFIX: &str = "wp-parent-";
@@ -92,9 +92,20 @@ pub struct BeadRow {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
+    description: String,
+    #[serde(default)]
+    dependencies: Vec<BeadDependency>,
+    #[serde(default)]
     pub status: String,
     #[serde(default)]
     pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct BeadDependency {
+    depends_on_id: String,
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 impl BeadRow {
@@ -178,6 +189,15 @@ pub struct Projection {
     /// Preserve individual issues before siblings' profile labels are combined.
     roles: BTreeMap<String, BTreeMap<&'static str, Vec<BeadRow>>>,
     pub row_count: usize,
+}
+
+impl Projection {
+    fn unique_role(&self, package: &str, role: &str) -> Option<&BeadRow> {
+        match self.roles.get(package)?.get(role)?.as_slice() {
+            [row] => Some(row),
+            _ => None,
+        }
+    }
 }
 
 /// Parse the exported JSONL. One object per nonblank line.
@@ -300,6 +320,116 @@ pub fn check_profile_membership(plan: &Plan, projection: &Projection) -> Report 
                              observed={observed:?}"
                         ),
                     ));
+                }
+            }
+        }
+    }
+    report
+}
+
+/// Read the formal dependency section with the plan's fence and bullet rules.
+/// Notes, comments, quoted history and surrounding prose are not instructions.
+fn check_instructions(row: &BeadRow, package: &str, expected: &BTreeSet<&str>) -> Report {
+    let mut report = Report::new();
+    let lines: Vec<_> = row.description.lines().collect();
+    let mut scanner = FenceScanner::new();
+    let mut sections = 0;
+    let compare = |report: &mut Report, field: &str, names: Vec<&str>| {
+        let observed: BTreeSet<_> = names.iter().copied().collect();
+        if observed != *expected || observed.len() != names.len() {
+            let missing: Vec<_> = expected.difference(&observed).collect();
+            let unknown: Vec<_> = observed.difference(expected).collect();
+            report.push(Diagnostic::new(
+                Code::DependencyUnresolved,
+                &row.id,
+                field,
+                format!(
+                    "package={package} missing={missing:?} unexpected={unknown:?} \
+                     duplicate_count={}",
+                    names.len() - observed.len()
+                ),
+            ));
+        }
+    };
+    for (index, &line) in lines.iter().enumerate() {
+        if !scanner.accept(line) {
+            continue;
+        }
+        if line == "Dependencies:" {
+            sections += 1;
+            let rest = &lines[index + 1..];
+            match plan::dependency_bullets(rest, &row.id, &Limits::default()) {
+                Ok((names, _)) => compare(
+                    &mut report,
+                    "description.Dependencies",
+                    names.iter().map(String::as_str).collect(),
+                ),
+                Err(error) => report.push(error),
+            }
+        } else if let Some(ids) = line.strip_prefix("- Formal prerequisite IDs: ") {
+            compare(
+                &mut report,
+                "description.prerequisites",
+                ids.split(',').map(str::trim).collect(),
+            );
+        }
+    }
+    if sections != 1 {
+        report.push(Diagnostic::new(
+            Code::DependencySectionInvalid,
+            &row.id,
+            "description.Dependencies",
+            format!("package={package} expected one prerequisite section, observed {sections}"),
+        ));
+    }
+    report
+}
+
+/// Aggregate parents and implementation children depend on the named parents.
+/// Integration and verification consume both implementation children instead.
+/// Check the actual edge identities independently of the text on every row.
+pub(super) fn check_aggregate_prerequisites(plan: &Plan, projection: &Projection) -> Report {
+    let mut report = Report::new();
+    for package in &plan.packages {
+        let owner = package.id.as_str();
+        if !matches!(owner, "GATE-ALL-MCP-READY" | "CI-ALL-MCP-01") {
+            continue;
+        }
+        let expected: BTreeSet<_> = package.dependencies.iter().map(String::as_str).collect();
+        for role in ROLES {
+            let Some(row) = projection.unique_role(owner, role) else {
+                // The role cardinality diagnostic is owned by check_profile_membership.
+                continue;
+            };
+            if matches!(row.status.as_str(), "closed" | "tombstone") {
+                continue;
+            }
+            report.extend(check_instructions(row, owner, &expected));
+            let mut require_edge = |package: &str, target_role: &str| {
+                let Some(target) = projection.unique_role(package, target_role) else {
+                    return;
+                };
+                if !row.dependencies.iter().any(|dependency| {
+                    dependency.kind == "blocks" && dependency.depends_on_id == target.id
+                }) {
+                    report.push(Diagnostic::new(
+                        Code::DependencyUnresolved,
+                        &row.id,
+                        "dependencies.blocks",
+                        format!(
+                            "package={owner} role={role} expected={package} \
+                             target_role={target_role} issue={}",
+                            target.id
+                        ),
+                    ));
+                }
+            };
+            if matches!(role, "I" | "V") {
+                require_edge(owner, "A");
+                require_edge(owner, "B");
+            } else {
+                for prerequisite in &expected {
+                    require_edge(prerequisite, "parent");
                 }
             }
         }

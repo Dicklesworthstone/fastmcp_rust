@@ -35,6 +35,15 @@ use manifest::{AManifest, Outcome, SourceReceipt, SubcaseOutcome, source_tree_di
 use sources::{EffectLedger, ResolvedSources};
 use trace::{OBSERVED_FIELDS_PER_ROW, TraceTable};
 
+/// Evaluate the same parsed plan and export for every mode. Accumulate both
+/// kinds of drift even when one would already prevent admission.
+fn check_projection(plan: &plan::Plan, projection: &projection::Projection) -> Report {
+    let mut report = projection::check_package_label_parity(&plan.ids(), projection);
+    report.extend(projection::check_profile_membership(plan, projection));
+    report.extend(projection::check_aggregate_prerequisites(plan, projection));
+    report
+}
+
 /// Repository-relative path of the authoritative source registry.
 pub const SOURCES_PATH: &str = "evidence/fnd-02/authoritative-sources.toml";
 /// Repository-relative path of the requirement trace table.
