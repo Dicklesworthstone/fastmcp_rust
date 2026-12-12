@@ -70,6 +70,8 @@ use fastmcp_protocol::protocol_policy::{
 mod input;
 mod parse;
 
+pub use parse::jsonc_source_for_path;
+
 /// Default maximum serialized configuration file size, in bytes.
 ///
 /// Use [`McpConfig::from_file_with_limit`] to choose an explicit larger or

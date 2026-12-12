@@ -1025,6 +1025,127 @@ fn list_custom_toml_respects_client_registry_precedence() {
 }
 
 #[test]
+fn list_recognizes_client_file_dialects() {
+    let home = mktemp_home("list-dialects");
+    create_secure_fixture_directory(&home, &home.join(".vscode"));
+    for (file, source, target, transport) in [
+        (
+            "native.toml",
+            "[mcp_servers.probe]\ncommand='/bin/echo'\nenv={X='private-canary'}",
+            None,
+            "stdio",
+        ),
+        (
+            "native.TOML",
+            "[mcp_servers.probe]\ntype='http'\nurl='https://example.invalid/private-canary'",
+            None,
+            "streamable-http",
+        ),
+        (
+            "native.json",
+            r#"{"mcp_servers":{"probe":{"type":"stdio","command":"/bin/echo"}}}"#,
+            None,
+            "stdio",
+        ),
+        (
+            ".vscode/mcp.json",
+            r#"{"servers":{/*private-canary*/"probe":{"type":"stdio","command":"/bin/echo",},},}"#,
+            None,
+            "stdio",
+        ),
+        (
+            "editor.JSONC",
+            "\u{feff}{//comment\n\"servers\":{\"probe\":{\"type\":\"http\",\"url\":\"https://example.invalid/private-canary\",}}}",
+            None,
+            "streamable-http",
+        ),
+        (
+            "cursor.jsonc",
+            r#"{/*editor*/"mcpServers":{"probe":{"command":"/bin/echo","envFile":".env",}}}"#,
+            Some("cursor"),
+            "stdio",
+        ),
+    ] {
+        let path = home.join(file);
+        write_secure_config_fixture(&path, source);
+        let before = registry_snapshot(&path);
+        let mut args = vec!["list", "--config", path.to_str().unwrap(), "-f", "json"];
+        if let Some(target) = target {
+            args.extend(["--target", target]);
+        }
+        let output = run_cli_with_home(&home, &args);
+        assert!(output.status.success(), "{file}: {}", stderr_str(&output));
+        assert!(registry_snapshot(&path) == before);
+        assert!(!stdout_str(&output).contains("private-canary"));
+        assert!(!stderr_str(&output).contains("private-canary"));
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["servers"].as_array().unwrap().len(), 1);
+        let entry = &result["servers"][0];
+        assert_eq!(entry["name"], "probe");
+        assert_eq!(entry["transport"], transport);
+        if transport == "stdio" {
+            assert_eq!(entry["command"], "/bin/echo");
+        } else {
+            assert_eq!(entry["endpoint"], "https://example.invalid/<redacted-route>");
+        }
+    }
+}
+
+#[test]
+fn list_refuses_ambiguous_dialect_controls() {
+    let home = mktemp_home("list-invalid-dialects");
+    create_secure_fixture_directory(&home, &home.join(".vscode"));
+    for (file, source) in [
+        ("native.toml", "[mcp_servers]\n[mcpServers]"),
+        ("native.json", r#"{"mcp_servers":{},"mcpServers":{}}"#),
+        ("native.json", r#"{"servers":{/*comment*/"probe":{"command":"s"}}}"#),
+        ("native.jsonc", r#"{"servers":{}/*private-canary"#),
+        (
+            "native.jsonc",
+            r#"{"servers":{"probe":{"command":"s","env":{"KEY":"private-canary","K\u0045Y":"v"}}}}"#,
+        ),
+        (
+            "native.jsonc",
+            r#"{"servers":{"probe":{"command":"s","env":{"$serde_json::private::Number":"1"}}}}"#,
+        ),
+        (
+            ".vscode/mcp.json",
+            r#"{"servers":{"probe":{"command":"\u0024{input:private-canary}"}}}"#,
+        ),
+        (".vscode/mcp.json", r#"{"servers":{},"inputs":[{"id":"private-canary"}]}"#),
+    ] {
+        let path = home.join(file);
+        write_secure_config_fixture(&path, source);
+        let before = registry_snapshot(&path);
+        let output = run_cli_with_home(
+            &home,
+            &["list", "--config", path.to_str().unwrap(), "-f", "json"],
+        );
+        assert!(!output.status.success(), "{file}");
+        assert!(output.stdout.is_empty());
+        assert!(!stderr_str(&output).contains("private-canary"));
+        assert!(registry_snapshot(&path) == before, "{file}");
+    }
+
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        for source in [r#"{"mcp_servers":{}}"#, r#"{"mcp_servers":{},"mcpServers":{}}"#] {
+            write_secure_config_fixture(&path, source);
+            let before = registry_snapshot(&path);
+            let install = install_args(target);
+            let list = ["list", "--target", target, "-f", "json"];
+            for args in [&install[..], &list[..]] {
+                let output = run_cli_with_home(&home, args);
+                assert!(!output.status.success(), "{target}");
+                assert!(stderr_str(&output).contains("mcp_servers"));
+                assert!(registry_snapshot(&path) == before, "{target}");
+            }
+        }
+    }
+}
+
+#[test]
 fn list_targeted_toml_uses_the_selected_client_profile() {
     let home = mktemp_home("toml-target");
     let path = home.join("client.toml");

@@ -869,7 +869,7 @@ enum Commands {
         #[arg(long, short = 't')]
         target: Option<InstallTarget>,
 
-        /// Path to a custom configuration file.
+        /// Read JSON, TOML, or JSON with comments (.jsonc or .vscode/mcp.json).
         #[arg(long, short = 'c')]
         config: Option<PathBuf>,
 
@@ -4409,9 +4409,10 @@ fn parse_json_server_entry(
                 classify_client_server_field(target, field, value)
                     == ClientServerFieldClass::Unsupported
             }),
-            None => fields
-                .keys()
-                .any(|field| !is_supported_server_config_field(field)),
+            None => fields.iter().any(|(field, value)| match field.as_str() {
+                "type" => value.as_str() != Some("stdio"),
+                _ => !is_supported_server_config_field(field),
+            }),
         })
     {
         return Err(invalid_server_entry(
@@ -4474,41 +4475,32 @@ fn client_toml_is_json_compatible(value: &toml::Value) -> bool {
     }
 }
 
-fn parse_toml_server_entry(
-    path: &std::path::Path,
+fn select_server_registry<'a, T>(
+    path: &Path,
     source_name: &str,
-    name: &str,
-    config: &toml::Value,
-) -> McpResult<ServerEntry> {
-    if config.as_table().is_some_and(|fields| {
-        fields
-            .keys()
-            .any(|field| !is_supported_server_config_field(field))
-    }) {
-        return Err(invalid_server_entry(
+    client_target: Option<InstallTarget>,
+    get: impl Fn(&str) -> Option<&'a T>,
+) -> McpResult<&'a T> {
+    // A project and a client can share a file. The two spellings of the
+    // native registry, however, describe the very same field.
+    let native = get("mcpServers");
+    let alias = get("mcp_servers");
+    if native.is_some() && alias.is_some() {
+        return Err(invalid_config_document(
             path,
             source_name,
-            name,
-            "schema validation failed",
+            "both mcpServers and mcp_servers are present",
         ));
     }
-    let mcp_config: McpServerConfig = config
-        .clone()
-        .try_into()
-        .map_err(|_| invalid_server_entry(path, source_name, name, "schema validation failed"))?;
-    validate_server_entry_counts(path, source_name, name, &mcp_config)?;
-
-    Ok(ServerEntry {
-        name: name.to_owned(),
-        source: source_name.to_owned(),
-        transport: "stdio".to_owned(),
-        command: mcp_config.command,
-        args: mcp_config.args,
-        env: mcp_config.env,
-        cwd: mcp_config.cwd,
-        endpoint: None,
-        credentials_configured: None,
-        enabled: !mcp_config.disabled,
+    let native = native.or(alias);
+    let project = get("servers");
+    let selected = if client_target.is_some() {
+        native.or(project)
+    } else {
+        project.or(native)
+    };
+    selected.ok_or_else(|| {
+        invalid_config_document(path, source_name, "expected MCP server registry is missing")
     })
 }
 
@@ -4570,10 +4562,16 @@ fn load_servers_from_client_config(
         .as_object()
         .ok_or_else(|| invalid_config_document(path, source_name, "root must be a JSON object"))?;
 
-    // Extract servers based on client type.
-    let registry_name = "mcpServers";
-
-    let registry = root.get(registry_name).ok_or_else(|| {
+    // The installed clients only read the canonical spelling. Do not
+    // present one of two incompatible native registries as authoritative.
+    if root.contains_key("mcp_servers") {
+        return Err(invalid_config_document(
+            path,
+            source_name,
+            "installed client registries require mcpServers without mcp_servers",
+        ));
+    }
+    let registry = root.get("mcpServers").ok_or_else(|| {
         invalid_config_document(path, source_name, "expected MCP server registry is missing")
     })?;
     let map = registry.as_object().ok_or_else(|| {
@@ -4610,20 +4608,8 @@ fn parse_server_config(
     client_target: Option<InstallTarget>,
     servers: &mut Vec<ServerEntry>,
 ) -> McpResult<()> {
-    // Try to detect format by extension
-    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    // A client may share the file with a project-local server table.
-    let (primary, fallback) = if client_target.is_some() {
-        ("mcpServers", "servers")
-    } else {
-        ("servers", "mcpServers")
-    };
-    let missing = || {
-        invalid_config_document(path, source_name, "expected MCP server registry is missing")
-    };
-
-    match extension {
-        "toml" => {
+    match path.extension() {
+        Some(extension) if extension.eq_ignore_ascii_case("toml") => {
             // Parse as TOML
             let toml_value: toml::Value =
                 toml::from_str(content).map_err(|_| toml_parse_error(path, source_name))?;
@@ -4631,10 +4617,8 @@ fn parse_server_config(
                 invalid_config_document(path, source_name, "root must be a TOML table")
             })?;
 
-            let registry = root
-                .get(primary)
-                .or_else(|| root.get(fallback))
-                .ok_or_else(missing)?;
+            let registry =
+                select_server_registry(path, source_name, client_target, |key| root.get(key))?;
             let table = registry.as_table().ok_or_else(|| {
                 invalid_config_document(
                     path,
@@ -4652,43 +4636,42 @@ fn parse_server_config(
                     ),
                 ));
             }
-            let parsed = if let Some(target) = client_target {
-                // Convert only the selected registry. Other project settings
-                // can legitimately use TOML-specific types. Apply the same raw
-                // admission and per-client field rules as a JSON registry.
-                let invalid = || {
-                    invalid_config_document(
-                        path,
-                        source_name,
-                        "client registry must contain only JSON-compatible values",
-                    )
-                };
-                if !client_toml_is_json_compatible(registry) {
-                    return Err(invalid());
-                }
-                let bytes = serde_json::to_vec(registry).map_err(|_| invalid())?;
-                let registry = parse_config_json(&bytes, path, source_name)?;
-                let map = registry.as_object().ok_or_else(invalid)?;
-                parse_json_server_entries(path, source_name, map, Some(target))?
-            } else {
-                table
-                    .iter()
-                    .map(|(name, config)| parse_toml_server_entry(path, source_name, name, config))
-                    .collect::<McpResult<Vec<_>>>()?
+            // Only the registry must be JSON-compatible. Other project
+            // settings can legitimately use TOML-specific types.
+            let invalid = || {
+                invalid_config_document(
+                    path,
+                    source_name,
+                    "server registry must contain only JSON-compatible values",
+                )
             };
+            if !client_toml_is_json_compatible(registry) {
+                return Err(invalid());
+            }
+            let bytes = serde_json::to_vec(registry).map_err(|_| invalid())?;
+            let registry = parse_config_json(&bytes, path, source_name)?;
+            let map = registry.as_object().ok_or_else(invalid)?;
+            let parsed = parse_json_server_entries(path, source_name, map, client_target)?;
             servers.extend(parsed);
         }
         _ => {
-            // Default to JSON
-            let json = parse_config_json(content.as_bytes(), path, source_name)?;
+            let jsonc = fastmcp_client::mcp_config::jsonc_source_for_path(path, content)
+                .map_err(|_| invalid_config_document(path, source_name, "invalid JSONC"))?;
+            let bytes = jsonc.as_deref().unwrap_or_else(|| content.as_bytes());
+            let json = parse_config_json(bytes, path, source_name)?;
             let root = json.as_object().ok_or_else(|| {
                 invalid_config_document(path, source_name, "root must be a JSON object")
             })?;
 
-            let registry = root
-                .get(primary)
-                .or_else(|| root.get(fallback))
-                .ok_or_else(missing)?;
+            if jsonc.is_some() && client_target.is_none() && root.contains_key("servers") {
+                // Apply the client's VS Code import rules, including refusal
+                // of unresolved substitutions and unsupported input controls.
+                fastmcp_client::mcp_config::McpConfig::deserialize(&json).map_err(|_| {
+                    invalid_config_document(path, source_name, "unsupported VS Code configuration")
+                })?;
+            }
+            let registry =
+                select_server_registry(path, source_name, client_target, |key| root.get(key))?;
             let map = registry.as_object().ok_or_else(|| {
                 invalid_config_document(
                     path,
@@ -16777,6 +16760,15 @@ fn apply_install_entry(
             sanitize_config_path(config_path)
         ))
     })?;
+    // Creating the canonical key alongside its native alias would leave a
+    // file that neither the client loader nor custom list can read back.
+    if registry_name == "mcpServers" && root.contains_key("mcp_servers") {
+        return Err(invalid_config_document(
+            config_path,
+            "install",
+            "installed client registries require mcpServers without mcp_servers",
+        ));
+    }
     let registry = root
         .entry(registry_name.to_owned())
         .or_insert_with(|| serde_json::json!({}))
@@ -20837,10 +20829,18 @@ IFS= read -r end
                 assert!(!client_error.message.contains(SECRET));
             }
 
-            let toml_source = format!("command = \"server\"\ncredential_typo = [\"{SECRET}\"]\n");
-            let toml = toml::from_str::<toml::Value>(&toml_source).expect("valid TOML fixture");
-            let toml_error = parse_toml_server_entry(path, "test", "server", &toml)
-                .expect_err("unknown TOML entry fields must be rejected");
+            let toml_source =
+                format!("[servers.server]\ncommand = \"server\"\ncredential_typo = [\"{SECRET}\"]\n");
+            let mut servers = Vec::new();
+            let toml_error = parse_server_config(
+                &toml_source,
+                Path::new("config.toml"),
+                "test",
+                None,
+                &mut servers,
+            )
+            .expect_err("unknown TOML entry fields must be rejected");
+            assert!(servers.is_empty());
             assert!(toml_error.message.contains("schema validation failed"));
             assert!(!toml_error.message.contains(SECRET));
         }
