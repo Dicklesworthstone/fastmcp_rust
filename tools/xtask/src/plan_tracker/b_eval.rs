@@ -93,8 +93,7 @@ impl BManifest {
     }
 
     pub fn all_subcases_passed(&self) -> bool {
-        self.subcases.len() == B_SUBCASES.len()
-            && self.subcases.iter().all(|s| s.outcome == Outcome::Pass)
+        super::manifest::passed_exactly(&self.subcases, &B_SUBCASES)
     }
 }
 

@@ -208,7 +208,13 @@ pub fn run_all(root: &Path) -> Result<CheckRun, Diagnostic> {
         .filter_map(|id| resolved.get(id))
         .map(|source| SourceReceipt {
             id: source.id.clone(),
-            path: source.path.display().to_string(),
+            // Match the registry's portable paths used in the source-tree digest.
+            path: source
+                .path
+                .strip_prefix(root)
+                .unwrap_or(&source.path)
+                .display()
+                .to_string(),
             blob_sha1: source.observed_blob_sha1.clone(),
         })
         .collect();

@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fastmcp_xtask::plan_tracker::{
     self, Mode,
     b_eval::{self, ReservationInputs},
+    integration::{self, ManifestInput},
     reservations,
 };
 
@@ -71,6 +72,10 @@ fn main() -> ExitCode {
         eprintln!("{}", usage());
         return ExitCode::FAILURE;
     };
+    if positional.len() != 1 + usize::from(mode.issue_id().is_some()) {
+        eprintln!("{}", usage());
+        return ExitCode::FAILURE;
+    }
 
     let snapshot_source = argv
         .iter()
@@ -189,14 +194,27 @@ fn main() -> ExitCode {
     }
 
     println!("mode={}", mode.name());
+    let mut requested_issue_matches = true;
     if let Some(issue) = mode.issue_id() {
         println!("issue={issue}");
+        if !b_run.projection.contains_issue(issue) {
+            eprintln!("requested issue is absent from the tracker export");
+            requested_issue_matches = false;
+        }
+        if inputs.declaration.as_ref().is_none_or(|d| d.issue_id != issue) {
+            eprintln!("ownership declaration does not match the requested issue");
+            requested_issue_matches = false;
+        }
     }
+    let a = ManifestInput::from_a(&a_run.manifest);
+    let b = ManifestInput::from_b(&b_run.manifest);
+    let joined = integration::join(&a, &b, &a_run.manifest, &b_run.manifest);
     for subcase in a_run
         .manifest
         .subcases
         .iter()
         .chain(b_run.manifest.subcases.iter())
+        .chain(joined.manifest.subcases.iter())
     {
         println!(
             "{} {} {:?} diagnostics={}",
@@ -209,10 +227,14 @@ fn main() -> ExitCode {
     if !b_run.report.is_clean() {
         eprintln!("{}", b_run.report.render());
     }
-    println!("a_manifest_sha256={}", a_run.manifest.digest());
-    println!("b_manifest_sha256={}", b_run.manifest.digest());
+    if !joined.report.is_clean() {
+        eprintln!("{}", joined.report.render());
+    }
+    println!("a_manifest_sha256={}", a.declared_digest);
+    println!("b_manifest_sha256={}", b.declared_digest);
+    println!("integration_manifest_sha256={}", joined.manifest.digest());
 
-    if a_run.passed() && b_run.passed() {
+    if requested_issue_matches && a_run.passed() && b_run.passed() && joined.passed() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

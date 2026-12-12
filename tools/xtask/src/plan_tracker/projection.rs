@@ -182,6 +182,7 @@ impl BeadRow {
 /// The projected tracker state.
 #[derive(Debug, Clone, Default)]
 pub struct Projection {
+    issue_ids: BTreeSet<String>,
     /// Package identifier to the Beads that declare it as their parent.
     pub packages: BTreeMap<String, Vec<String>>,
     /// Profile label to the package identifiers carrying it.
@@ -192,6 +193,10 @@ pub struct Projection {
 }
 
 impl Projection {
+    pub fn contains_issue(&self, id: &str) -> bool {
+        self.issue_ids.contains(id)
+    }
+
     fn unique_role(&self, package: &str, role: &str) -> Option<&BeadRow> {
         match self.roles.get(package)?.get(role)?.as_slice() {
             [row] => Some(row),
@@ -216,6 +221,17 @@ pub fn parse_export(text: &str, subject: &str) -> Result<Projection, Diagnostic>
                 format!("line {}: {error}", number + 1),
             )
         })?;
+        if row.id.is_empty()
+            || row.id.chars().any(char::is_whitespace)
+            || !projection.issue_ids.insert(row.id.clone())
+        {
+            return Err(Diagnostic::new(
+                Code::SchemaInvalid,
+                subject,
+                "id",
+                format!("line {}: empty, whitespace-containing or duplicate issue ID", number + 1),
+            ));
+        }
         projection.row_count += 1;
 
         if let Some(package) = row.owning_package() {
