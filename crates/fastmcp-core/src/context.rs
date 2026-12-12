@@ -3160,7 +3160,10 @@ impl McpContext {
     /// Admission and delivery fence for request-owned capabilities. Keep this
     /// separate from cooperative cancellation: a mask may defer cancellation,
     /// but it cannot extend an expired or revoked authentication verdict.
-    fn ensure_capability_live(&self) -> crate::McpResult<()> {
+    /// Use after waiting for exclusive access and before starting a new
+    /// upstream effect. Cleanup of an existing effect must remain possible.
+    #[doc(hidden)]
+    pub fn ensure_capability_live(&self) -> crate::McpResult<()> {
         self.ensure_live()
             .map_err(|_| crate::McpError::request_cancelled())?;
         if !self

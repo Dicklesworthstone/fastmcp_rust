@@ -273,6 +273,7 @@ where
             })
             .await?;
             self.ensure_open()?;
+            ctx.ensure_capability_live()?;
             Ok(client)
         })
         .await

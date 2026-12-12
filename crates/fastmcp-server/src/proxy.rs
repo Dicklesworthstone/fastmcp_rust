@@ -14965,12 +14965,16 @@ impl ProxyClient {
             if let Some(request) = self
                 .with_backend(|backend| backend.start_final_task_listener(notifications.clone()))?
             {
+                ctx.ensure_capability_live()?;
                 return request.open(ctx).await;
             }
             if self.with_backend(|backend| backend.supports_incremental_final_task_listener())? {
                 let child_region = open_owned_proxy_listener_region(ctx.cx(), "final Tasks").await?;
                 let cx = child_region.cx().clone();
                 if !self.with_backend(|backend| {
+                    // Both child admission and backend contention can outlive
+                    // the authority checked at the start of the opening.
+                    ctx.ensure_capability_live()?;
                     backend.start_incremental_final_task_listener(notifications.clone())
                 })? {
                     return Err(McpError::internal_error(
@@ -14983,7 +14987,10 @@ impl ProxyClient {
                     _child_region: child_region,
                 }) as Box<dyn ProxyFinalTaskListener>);
             }
-            self.with_backend(|backend| backend.open_final_task_listener(notifications))
+            self.with_backend(|backend| {
+                ctx.ensure_capability_live()?;
+                backend.open_final_task_listener(notifications)
+            })
         })
         .await
     }
@@ -14998,23 +15005,27 @@ impl ProxyClient {
             if let Some(request) = self.with_backend(|backend| {
                 backend.start_catalog_listener_request(notifications.clone())
             })? {
+                ctx.ensure_capability_live()?;
                 return request.open(ctx).await;
             }
             if let Some(request) = self.with_backend(|backend| {
                 backend.prepare_native_memory_catalog_listener(notifications.clone())
             })? {
+                ctx.ensure_capability_live()?;
                 return Box::pin(request.open(ctx)).await;
             }
             #[cfg(feature = "websocket")]
             if let Some(request) = self.with_backend(|backend| {
                 backend.prepare_native_websocket_catalog_listener(notifications.clone())
             })? {
+                ctx.ensure_capability_live()?;
                 return request.open(ctx).await;
             }
             if self.with_backend(|backend| backend.supports_incremental_catalog_listener())? {
                 let child_region = open_owned_proxy_listener_region(ctx.cx(), "catalog").await?;
                 let cx = child_region.cx().clone();
                 if !self.with_backend(|backend| {
+                    ctx.ensure_capability_live()?;
                     backend.start_incremental_catalog_listener(notifications.clone())
                 })? {
                     return Err(McpError::internal_error(
@@ -17252,7 +17263,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tasks")]
     fn catalog_listener_filter() -> SubscriptionFilter {
         SubscriptionFilter {
             tools_list_changed: Some(true),
@@ -24600,6 +24610,92 @@ IFS= read -r end
         assert_eq!(state.incremental_catalog_listener_cancellations, 0);
         assert_eq!(state.incremental_final_task_listener_starts, 0);
         assert_eq!(state.incremental_final_task_listener_cancellations, 0);
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
+    fn private_listener_rechecks_authority_after_child_admission() {
+        async fn open<T>(
+            opening: impl Future<Output = fastmcp_core::McpResult<T>>,
+            retirement: &McpRequestCancellation,
+            revoke: bool,
+        ) {
+            let mut opening = std::pin::pin!(opening);
+            std::future::poll_fn(|task_cx| {
+                assert!(opening.as_mut().poll(task_cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            if revoke {
+                assert!(retirement.cancel());
+            }
+            match opening.await {
+                Ok(listener) => {
+                    assert!(!revoke, "retired registration started a listener");
+                    drop(listener);
+                }
+                Err(error) => {
+                    assert!(revoke, "live registration failed: {error}");
+                    assert_eq!(error.code, McpErrorCode::ResourceForbidden);
+                }
+            }
+        }
+
+        for revoke in [false, true] {
+            let state = Arc::new(Mutex::new(TestState::default()));
+            let observed = Arc::clone(&state);
+            let ((), report) = asupersync::lab::run_async_under_lab(0x63_17, move |cx| {
+                let state = Arc::clone(&observed);
+                async move {
+                    for catalog in [true, false] {
+                        let retirement = McpRequestCancellation::new();
+                        let owner = binding_owner(1)
+                            .with_verification_cancellation(retirement.clone());
+                        let binding = proxy_binding(ProtocolEra::Modern2026);
+                        let route = ProxyClient::from_backend_with_upstream_binding(
+                            TestBackend {
+                                state: Arc::clone(&state),
+                                incremental_catalog_listener: true,
+                                incremental_final_task_listener: true,
+                                ..TestBackend::default()
+                            },
+                            binding,
+                            binding.era().version().as_str(),
+                        )
+                        .unwrap()
+                        .bind_private_owner(owner, 41)
+                        .unwrap();
+                        let ctx = McpContext::new(cx.clone(), 883).with_auth(binding_owner(1));
+                        if catalog {
+                            open(
+                                route.open_catalog_listener_async(&ctx, catalog_listener_filter()),
+                                &retirement,
+                                revoke,
+                            )
+                            .await;
+                        } else {
+                            open(
+                                route.open_final_task_listener_async(
+                                    &ctx,
+                                    final_task_listener_filter(),
+                                ),
+                                &retirement,
+                                revoke,
+                            )
+                            .await;
+                        }
+                        assert!(ctx.ensure_live().is_ok());
+                    }
+                }
+            });
+            assert!(report.lab_test_passed(), "listener cleanup: {report:?}");
+            let state = state.lock().unwrap();
+            let expected = usize::from(!revoke);
+            assert_eq!(state.incremental_catalog_listener_starts, expected);
+            assert_eq!(state.incremental_catalog_listener_cancellations, expected);
+            assert_eq!(state.incremental_final_task_listener_starts, expected);
+            assert_eq!(state.incremental_final_task_listener_cancellations, expected);
+        }
     }
 
     #[cfg(feature = "tasks")]
@@ -38298,6 +38394,49 @@ printf '%s\n' '{discovery}'
     fn binding_owner(partition: u8) -> fastmcp_core::AuthContext {
         fastmcp_core::AuthContext::with_subject("same-label")
             .with_session_owner(fastmcp_core::Sha256Digest::from_bytes([partition; 32]))
+    }
+
+    // Queue behind the actual native client lock. Only the first caller
+    // retires. The next caller must still get the first post-discovery ID.
+    pub(super) async fn queued_private_listener<B: ProxyBackend + 'static, G>(
+        cx: &Cx,
+        backend: B,
+        adapter: ProxyUpstreamAdapter,
+        guard: G,
+    ) -> Box<dyn super::ProxyCatalogListener> {
+        let binding = ProxyUpstreamBinding {
+            adapter,
+            ..proxy_binding(ProtocolEra::Modern2026)
+        };
+        let route = ProxyClient::from_backend_with_upstream_binding(
+            backend,
+            binding,
+            binding.era().version().as_str(),
+        )
+        .unwrap()
+        .bind_private_owner(binding_owner(1), 41)
+        .unwrap();
+        let retirement = McpRequestCancellation::new();
+        let caller = binding_owner(1).with_verification_cancellation(retirement.clone());
+        let ctx = McpContext::new(cx.clone(), 884).with_auth(caller);
+        let mut opening =
+            Box::pin(route.open_catalog_listener_async(&ctx, catalog_listener_filter()));
+        std::future::poll_fn(|task_cx| {
+            assert!(opening.as_mut().poll(task_cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(retirement.cancel());
+        drop(guard);
+        match opening.await {
+            Ok(_) => panic!("revoked waiter opened a listener"),
+            Err(error) => assert_eq!(error.code, McpErrorCode::ResourceForbidden),
+        }
+        let next = McpContext::new(cx.clone(), 885).with_auth(binding_owner(1));
+        route
+            .open_catalog_listener_async(&next, catalog_listener_filter())
+            .await
+            .expect("the next live caller must still be able to subscribe")
     }
 
     fn binding_test_client(state: &Arc<Mutex<TestState>>) -> ProxyClient {

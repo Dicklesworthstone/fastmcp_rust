@@ -409,6 +409,27 @@ fn websocket_proxy_cancelled_catalog_queue_waiter_cannot_deliver_or_steal_replac
 }
 
 #[test]
+fn websocket_rechecks_queued_listener_authority() {
+    run(|cx| async move {
+        let (backend, mut peer) = close_fixture(&cx, Arc::new(ControlGate::default())).await;
+        let guard = OwnedMutexGuard::lock(backend.client.clone(), &cx)
+            .await
+            .unwrap();
+        let mut listener = crate::proxy::tests::queued_private_listener(
+            &cx,
+            backend.clone(),
+            crate::proxy::ProxyUpstreamAdapter::ModernWebSocket,
+            guard,
+        )
+        .await;
+        receive_request(&cx, &mut peer, "subscriptions/listen", Some(2)).await;
+        finish_proxy_catalog_listener(listener.as_mut()).await;
+        drop(listener);
+        backend.close(&cx).await.unwrap();
+    });
+}
+
+#[test]
 fn websocket_proxy_queued_listener_waits_for_partial_cancellation_cleanup_and_preserves_failure() {
     run(|cx| async move {
         for (fail_cleanup, cancelled_caller) in
