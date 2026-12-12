@@ -132,7 +132,7 @@ impl CheckRun {
 fn load_sources(
     root: &Path,
     ledger: &mut EffectLedger,
-) -> Result<(ResolvedSources, Report, String, TraceTable, String), Diagnostic> {
+) -> Result<(ResolvedSources, Report, Vec<SourceReceipt>, TraceTable, String), Diagnostic> {
     let registry_path = root.join(SOURCES_PATH);
     let registry_text = fs::read_to_string(&registry_path).map_err(|error| {
         Diagnostic::new(
@@ -169,9 +169,7 @@ fn load_sources(
             blob_sha1: binding.blob_sha1.clone(),
         })
         .collect();
-    let tree_digest = source_tree_digest(&receipts);
-
-    Ok((resolved, report, tree_digest, table, table_digest))
+    Ok((resolved, report, receipts, table, table_digest))
 }
 
 /// Run `plan-tracker-check all` against `root`.
@@ -181,7 +179,8 @@ fn load_sources(
 /// test-only path.
 pub fn run_all(root: &Path) -> Result<CheckRun, Diagnostic> {
     let mut ledger = EffectLedger::new();
-    let (resolved, mut report, tree_digest, table, table_digest) = load_sources(root, &mut ledger)?;
+    let (resolved, mut report, mut receipts, table, table_digest) = load_sources(root, &mut ledger)?;
+    let tree_digest = source_tree_digest(&receipts);
 
     // A binding that failed to resolve has already been reported. Continuing
     // with a partial source set would let a subcase pass by having nothing to
@@ -203,21 +202,14 @@ pub fn run_all(root: &Path) -> Result<CheckRun, Diagnostic> {
         }
     }
 
-    let receipts: Vec<SourceReceipt> = required_ids
-        .iter()
-        .filter_map(|id| resolved.get(id))
-        .map(|source| SourceReceipt {
-            id: source.id.clone(),
-            // Match the registry's portable paths used in the source-tree digest.
-            path: source
-                .path
-                .strip_prefix(root)
-                .unwrap_or(&source.path)
-                .display()
-                .to_string(),
-            blob_sha1: source.observed_blob_sha1.clone(),
+    // Preserve the registry order and repository-relative paths used in the
+    // digest. Only carry forward bindings verified against the observed bytes.
+    receipts.retain(|binding| {
+        resolved.get(&binding.id).is_some_and(|source| {
+            source.observed_blob_sha1 == binding.blob_sha1
+                && source.path == root.join(&binding.path)
         })
-        .collect();
+    });
 
     let plan_digest = resolved
         .get(SOURCE_ID_PLAN)
