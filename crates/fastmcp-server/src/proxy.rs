@@ -1500,12 +1500,7 @@ impl ProxyTypedCatalog {
     ) -> McpResult<Self> {
         // Builder discovery runs under the registration itself, before a
         // downstream request exists. Each component can involve upstream I/O.
-        let check = || {
-            if owner.is_some_and(|owner| !owner.verification_is_current()) {
-                return Err(ProxyClient::private_owner_denied());
-            }
-            Ok(())
-        };
+        let check = || ProxyClient::check_registration_owner(owner);
         check()?;
         let tools = backend.list_tool_catalog()?;
         check()?;
@@ -13054,6 +13049,13 @@ impl ProxyClient {
         McpError::new(McpErrorCode::ResourceForbidden, "Proxy route access denied")
     }
 
+    fn check_registration_owner(owner: Option<&fastmcp_core::AuthContext>) -> McpResult<()> {
+        if owner.is_some_and(|owner| !owner.verification_is_current()) {
+            return Err(Self::private_owner_denied());
+        }
+        Ok(())
+    }
+
     fn authorize_route(&self, ctx: &McpContext) -> McpResult<()> {
         let Some(owner) = &self.private_owner else {
             return Ok(());
@@ -13150,7 +13152,7 @@ impl ProxyClient {
         };
         if binding.era() != ProtocolEra::Modern2026
             || !native_catalog_adapter
-            || !self.with_backend(|backend| backend.supports_catalog_listener())?
+            || !self.with_discovery_backend(|backend| backend.supports_catalog_listener())?
         {
             return Ok(None);
         }
@@ -13184,7 +13186,7 @@ impl ProxyClient {
         {
             return Ok(None);
         }
-        if !self.with_backend(|backend| backend.supports_final_tasks_relay())? {
+        if !self.with_discovery_backend(|backend| backend.supports_final_tasks_relay())? {
             return Ok(None);
         }
         {
@@ -13440,7 +13442,7 @@ impl ProxyClient {
             ctx.ensure_live()?;
             self.admit_observed_era(catalog.era()?, "typed catalog")?;
             if let ProxyToolCatalog::Final(tools) = &catalog.tools {
-                self.with_backend(|backend| {
+                self.with_request_backend(&ctx, |backend| {
                     backend.admit_final_tool_catalog(&tools.entries);
                     Ok(())
                 })?;
@@ -13467,7 +13469,7 @@ impl ProxyClient {
     ) -> McpResult<ProxyFinalCatalog<T>> {
         Box::pin(async move {
             let mut catalog = ProxyFinalCatalog::new(Vec::new());
-            if !self.with_backend(|backend| backend.supports_catalog_method(method))? {
+            if !self.with_request_backend(ctx, |backend| backend.supports_catalog_method(method))? {
                 return Ok(catalog);
             }
             let mut cursor = None;
@@ -13524,7 +13526,7 @@ impl ProxyClient {
     /// Returns the upstream initialize/discover instructions when the peer
     /// advertised a nonempty string.
     pub fn upstream_instructions(&self) -> McpResult<Option<String>> {
-        self.with_backend(|backend| backend.upstream_instructions())
+        self.with_discovery_backend(|backend| backend.upstream_instructions())
     }
 
     /// Returns the upstream modern Implementation extras when the peer
@@ -13532,7 +13534,7 @@ impl ProxyClient {
     pub fn upstream_implementation(
         &self,
     ) -> McpResult<Option<fastmcp_protocol::common_types::Implementation>> {
-        self.with_backend(|backend| backend.upstream_implementation())
+        self.with_discovery_backend(|backend| backend.upstream_implementation())
     }
 
     /// Admits a caller-provided typed catalog only when this route already
@@ -13585,6 +13587,21 @@ impl ProxyClient {
             .lock()
             .map_err(|_| McpError::internal_error("Proxy backend lock poisoned"))?;
         f(&mut *guard)
+    }
+
+    /// Registration has no downstream context. Check the owner after waiting
+    /// for the lock and again before handing metadata back to the builder.
+    fn with_discovery_backend<R>(
+        &self,
+        read: impl FnOnce(&mut dyn ProxyBackend) -> McpResult<R>,
+    ) -> McpResult<R> {
+        self.with_backend(|backend| {
+            let owner = self.private_owner.as_deref();
+            Self::check_registration_owner(owner)?;
+            let value = read(backend)?;
+            Self::check_registration_owner(owner)?;
+            Ok(value)
+        })
     }
 
     /// A request can lose either its caller or its bound route while waiting
@@ -13854,7 +13871,7 @@ impl ProxyClient {
     /// Returns whether the selected upstream has an executable
     /// `completion/complete` route.
     pub fn supports_completion(&self) -> McpResult<bool> {
-        self.with_backend(|backend| backend.supports_completion())
+        self.with_discovery_backend(|backend| backend.supports_completion())
     }
 
     /// Subscribes to one exact upstream resource URI.
@@ -14054,7 +14071,8 @@ impl ProxyClient {
         prepared.poll(ctx).await?;
         ctx.ensure_live()?;
         self.authorize_route(ctx)?;
-        let drained = self.with_backend(|backend| backend.take_legacy_peer_notifications())?;
+        let drained =
+            self.with_request_backend(ctx, |backend| backend.take_legacy_peer_notifications())?;
         let targets = {
             let rewrites = self.subscription_rewrites.lock().map_err(|_| {
                 McpError::internal_error("Proxy subscription rewrite lock poisoned")
@@ -14086,7 +14104,8 @@ impl ProxyClient {
         // A provider may retire the route while the upstream is completing.
         // Check again before draining private notifications or returning data.
         self.authorize_route(ctx)?;
-        let drained = self.with_backend(|backend| backend.take_legacy_peer_notifications())?;
+        let drained =
+            self.with_request_backend(ctx, |backend| backend.take_legacy_peer_notifications())?;
         // User callbacks may change subscriptions or revoke the binding.
         // Snapshot the rewrites before delivery and hold no lock across calls.
         let targets: Vec<_> = {
@@ -15030,7 +15049,9 @@ impl ProxyClient {
                 ctx.ensure_capability_live()?;
                 return request.open(ctx).await;
             }
-            if self.with_backend(|backend| backend.supports_incremental_final_task_listener())? {
+            if self.with_request_backend(ctx, |backend| {
+                backend.supports_incremental_final_task_listener()
+            })? {
                 let child_region = open_owned_proxy_listener_region(ctx.cx(), "final Tasks").await?;
                 let cx = child_region.cx().clone();
                 if !self.with_request_backend(ctx, |backend| {
@@ -15079,7 +15100,9 @@ impl ProxyClient {
                 ctx.ensure_capability_live()?;
                 return request.open(ctx).await;
             }
-            if self.with_backend(|backend| backend.supports_incremental_catalog_listener())? {
+            if self.with_request_backend(ctx, |backend| {
+                backend.supports_incremental_catalog_listener()
+            })? {
                 let child_region = open_owned_proxy_listener_region(ctx.cx(), "catalog").await?;
                 let cx = child_region.cx().clone();
                 if !self.with_request_backend(ctx, |backend| {
@@ -15658,6 +15681,7 @@ impl ProxyClient {
                     "Proxy async backend era contradicts the selected route",
                 ));
             }
+            ctx.ensure_capability_live()?;
             if let Some(request) = backend.prepare_native_memory_request()? {
                 return Ok(Some((era, request.into_execution(), true)));
             }
@@ -15677,6 +15701,7 @@ impl ProxyClient {
         ctx.ensure_capability_live()?;
         if era == ProtocolEra::Modern2026 {
             let mut capabilities = execution.client_capabilities();
+            ctx.ensure_capability_live()?;
             if let Some(extensions) = &mut capabilities.extensions {
                 extensions.remove("io.modelcontextprotocol/tasks");
             }
@@ -18838,6 +18863,7 @@ IFS= read -r end
     struct OwnedAsyncState {
         prepared: usize,
         metadata_reads: usize,
+        implementation_reads: usize,
         revoke_during_metadata: Option<McpRequestCancellation>,
         constructed: usize,
         executed: usize,
@@ -18899,6 +18925,7 @@ IFS= read -r end
 
     impl super::ProxyAsyncRequest for OwnedAsyncExecution {
         fn client_implementation(&self) -> fastmcp_protocol::common_types::Implementation {
+            self.state.lock().unwrap().implementation_reads += 1;
             fastmcp_protocol::common_types::Implementation::try_new("configured-proxy", "1")
                 .unwrap()
         }
@@ -19561,6 +19588,7 @@ IFS= read -r end
                     let state = state.lock().unwrap();
                     assert_eq!((state.prepared, state.dropped), (1, 1));
                     assert_eq!(state.metadata_reads, usize::from(!at_prepare));
+                    assert_eq!(state.implementation_reads, usize::from(authorized));
                     assert_eq!(state.constructed, usize::from(authorized));
                     assert_eq!(state.executed, usize::from(authorized));
                     assert_eq!(state.observed.len(), usize::from(authorized));
@@ -31222,6 +31250,23 @@ IFS= read -r end
     }
 
     impl ProxyBackend for TestBackend {
+        fn upstream_instructions(&self) -> fastmcp_core::McpResult<Option<String>> {
+            self.record_catalog_component();
+            Ok(None)
+        }
+
+        fn upstream_implementation(
+            &self,
+        ) -> fastmcp_core::McpResult<Option<fastmcp_protocol::common_types::Implementation>> {
+            self.record_catalog_component();
+            Ok(None)
+        }
+
+        fn supports_completion(&mut self) -> fastmcp_core::McpResult<bool> {
+            self.record_catalog_component();
+            Ok(false)
+        }
+
         fn bind_inbound_legacy_reverse(
             &mut self,
             _ctx: &McpContext,
@@ -39095,6 +39140,40 @@ printf '%s\n' '{discovery}'
             assert_eq!((state.prepared, state.executed), (expected, expected));
         }
         assert!(runtime.shutdown_timeout(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn private_registration_stops_between_metadata_callbacks() {
+        // The four catalog reads precede owner binding. The builder then
+        // asks for instructions, implementation, and completion support.
+        for limit in 5..=8 {
+            let retirement = McpRequestCancellation::new();
+            let state = Arc::new(Mutex::new(TestState {
+                retire_after_component: Some((limit, retirement.clone())),
+                ..TestState::default()
+            }));
+            let route = binding_test_client(&state);
+            let catalog = route.catalog_typed().unwrap();
+            assert_eq!(state.lock().unwrap().catalog_calls, 4);
+            let result = crate::ServerBuilder::new("gateway", "1")
+                .auth_provider(BindingAuth)
+                .as_proxy_typed_for_owner(
+                    "ext",
+                    route,
+                    catalog,
+                    41,
+                    binding_owner(1).with_verification_cancellation(retirement),
+                );
+            if limit == 8 {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(error) if error.code == McpErrorCode::ResourceForbidden
+                ));
+            }
+            assert_eq!(state.lock().unwrap().catalog_calls, limit.min(7));
+        }
     }
 
     #[test]
