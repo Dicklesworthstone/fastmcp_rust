@@ -125,22 +125,40 @@ def admit_source_inputs(root, paths):
                        + changed + "\n" + untracked)
 
 
-def json_objects(text):
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise Rejected("duplicate JSON field in verification evidence")
+    return fields
+
+
+def json_objects(text, discriminator):
     # Product stderr can precede a libtest object without a newline. Decode
     # complete objects, advancing past each one so nested objects count once.
-    decoder = json.JSONDecoder()
+    # Only apply the duplicate-field rule to evidence. A test may legitimately
+    # print a malformed fixture alongside libtest's own JSON.
+    def fields(pairs):
+        nonlocal ambiguous
+        value = dict(pairs)
+        ambiguous |= len(value) != len(pairs)
+        return value
+
+    decoder = json.JSONDecoder(object_pairs_hook=fields)
     position = 0
     while True:
         start = text.find("{", position)
         if start < 0:
             return
+        ambiguous = False
         try:
             value, end = decoder.raw_decode(text, start)
         except ValueError:
             position = start + 1
             continue
         position = end
-        if isinstance(value, dict):
+        if isinstance(value, dict) and discriminator in value:
+            if ambiguous:
+                raise Rejected("duplicate JSON field in verification evidence")
             yield value
 
 
@@ -202,20 +220,23 @@ class Gates:
         if any(value != required for value in registrations.values()):
             reasons.append("alias registrations differ from the frozen required inventory")
         try:
-            response = json.loads((directory / "dsr.json").read_text())
+            response = json.loads((directory / "dsr.json").read_text(), object_pairs_hook=unique_fields)
             details = response["details"]
             observed = details["checks"]
             if details.get("tool") != self.alias:
                 reasons.append("DSR result names another alias")
             if [item["command"] for item in observed] != commands:
                 reasons.append("DSR command inventory differs from required commands")
-            if details.get("total") != len(commands) or details.get("passed") != len(commands):
+            if any(type(details.get(key)) is not int or details[key] != len(commands)
+                   for key in ("total", "passed")):
                 reasons.append("DSR did not execute and pass every required check")
-            if details.get("failed") != 0 or details.get("skipped") or details.get("dry_run"):
+            if (type(details.get("failed")) is not int or details["failed"] != 0
+                    or details.get("skipped") is not False or details.get("dry_run") is not False):
                 reasons.append("DSR failed, skipped, or only dry-ran checks")
-            if response.get("status") != "success" or any(
-                item.get("exit_code") != 0 or item.get("passed") is not True for item in observed
-            ):
+            if (response.get("status") != "success" or type(response.get("exit_code")) is not int
+                    or response["exit_code"] != 0 or any(
+                        type(item.get("exit_code")) is not int or item["exit_code"] != 0
+                        or item.get("passed") is not True for item in observed)):
                 reasons.append("DSR retained a failed check")
             if any(
                 item.get("exit_code") == CARGO_LOCK_WAIT_EXIT
@@ -223,7 +244,7 @@ class Gates:
                 for item in observed
             ):
                 reasons.append("checkout Cargo hit a startup file lock (see the retained command log)")
-        except (ValueError, KeyError, TypeError) as error:
+        except (Rejected, ValueError, KeyError, TypeError, AttributeError) as error:
             reasons.append(f"invalid DSR result: {error}")
         if process.returncode:
             reasons.append(f"DSR exited {process.returncode}")
@@ -775,7 +796,7 @@ def test_artifact(log, target, features, triple):
     """Cargo metadata can unify unrelated workspace features. Inspect the test build itself."""
     matches = []
     finished = []
-    for event in json_objects(log):
+    for event in json_objects(log, "reason"):
         if event.get("reason") == "build-finished":
             finished.append(event.get("success"))
         if event.get("reason") != "compiler-artifact" or not event.get("executable"):
@@ -821,7 +842,7 @@ def listed_tests(list_log, filters, exact=None):
 
 def observe_tests(list_log, run_log, filters, exact=None):
     listed, required = listed_tests(list_log, filters, exact)
-    events = [event for event in json_objects(run_log) if event.get("type") in ("suite", "test")]
+    events = [event for event in json_objects(run_log, "type") if event["type"] in ("suite", "test")]
     suites = [event for event in events if event["type"] == "suite"]
     expected = collections.Counter(required)
     reasons = []
@@ -930,6 +951,23 @@ def test_identity_self_test():
         else:
             raise Rejected(f"{label}: accepted planted substitution")
 
+    noisy = 'input: {"sample":1,"sample":2}' + execution(positive, negative)
+    if observe_tests(listed, noisy, [], exact) != observed:
+        raise Rejected("an unrelated fixture changed the observed test results")
+    print("PASS batch_interleaved_fixture_positive")
+
+    for label, field, duplicate in (
+        ("batch_duplicate_event_negative", '"event": "ok"', r'"event":"failed","ev\u0065nt": "ok"'),
+        ("batch_duplicate_count_negative", '"failed": 0', '"failed":1,"failed": 0'),
+        ("batch_duplicate_name_negative", '"name": "nested::positive"',
+         '"name":"other","name": "nested::positive"'),
+    ):
+        planted = execution(positive, negative).replace(field, duplicate, 1)
+        refuses(label, "duplicate JSON field", lambda: observe_tests(listed, planted, [], exact))
+    malformed = compiler_log().replace('"test": true', '"test":false,"test":true', 1)
+    refuses("batch_duplicate_artifact_negative", "duplicate JSON field",
+            lambda: test_artifact(malformed, target, obligation["features"], triple))
+
     for label, replacement in (("batch_wrong_module_negative", "other::positive"),
                                ("batch_suffix_negative", positive + "_other")):
         refuses(label, "missing=", lambda: listed_tests(listing(replacement, negative, "unrelated"), [], exact))
@@ -985,7 +1023,10 @@ def observe_compile(targets, log):
         if not line.startswith("{"):
             continue
         try:
-            message = json.loads(line)
+            message = json.loads(line, object_pairs_hook=unique_fields)
+        except Rejected:
+            malformed.append(line_number)
+            continue
         except ValueError:
             continue
         reason = message.get("reason")
@@ -1103,7 +1144,7 @@ def qualify(args, gates, receipt):
         metadata[name] = path
     gates.run("cargo-metadata", metadata_checks)
     for name, path in metadata.items():
-        inventories[name] = target_inventory(json.loads(path.read_text()))
+        inventories[name] = target_inventory(json.loads(path.read_text(), object_pairs_hook=unique_fields))
     write_json(gates.output / "target-inventories.json", inventories)
     if git("rev-parse", "HEAD") != head:
         raise Rejected("compilation inputs moved while freezing metadata")
@@ -1154,7 +1195,7 @@ def qualify(args, gates, receipt):
             if compile_targets is None:
                 raise
             gate_error = error
-        envelopes = [item for item in json_objects(stdout.read_text()) if "outcome" in item] if stdout.is_file() else []
+        envelopes = list(json_objects(stdout.read_text(), "outcome")) if stdout.is_file() else []
         if compile_targets is not None:
             if stderr.is_file():
                 with stderr.open(errors="replace") as log:
