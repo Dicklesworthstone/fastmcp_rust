@@ -9,7 +9,9 @@ set -euo pipefail
 exec python3 - "$0" "$@" <<'PY'
 import argparse
 import collections
+import contextlib
 import hashlib
+import io
 import json
 import math
 import os
@@ -380,6 +382,34 @@ def self_test(gates):
     for name in results:
         print(f"PASS {name}")
     # These are parser controls, separate from the installed-DSR cases above.
+    standalone = ["--self-test-dsr-contract", "--distribution-v015"]
+    scope = ["--scope", "-p fastmcp-protocol --lib"]
+    for mode in standalone:
+        parsed = parse_options([mode, "--alias", gates.alias, "--out", str(gates.output)])
+        if not (parsed.self_test_dsr_contract ^ parsed.distribution_v015) or parsed.scope is not None:
+            raise Rejected(f"wrong standalone selection for {mode}")
+    for mode in ("--check-only", "--clippy"):
+        parsed = parse_options([*scope, mode])
+        if not (parsed.check_only ^ parsed.clippy) or parsed.scope != scope[1]:
+            raise Rejected(f"wrong compiler selection for {mode}")
+    print("PASS verification_mode_positive")
+    conflicts = [[*scope, "--check-only", "--clippy"]]
+    for mode in standalone:
+        for extra in ([*scope, "--check-only"], ["--clippy"], ["--all-profiles"],
+                      ["--features", "tasks"], ["--target", "a-b-c"], ["--jobs", "1"],
+                      ["--test-threads", "1"], ["--beads", "bd-example"], ["--filter", "probe"]):
+            conflicts.append([mode, *extra])
+    for argv in conflicts:
+        errors = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(errors):
+                parse_options(argv)
+        except SystemExit as error:
+            if error.code != 2 or "conflicting verification modes" not in errors.getvalue():
+                raise Rejected(f"wrong selection failure for {argv}: {errors.getvalue()}") from error
+        else:
+            raise Rejected(f"accepted conflicting verification modes: {argv}")
+    print("PASS verification_mode_conflict_negative")
     library = {"package": "probe", "name": "probe", "kind": ["lib"], "test": True,
                "required_features": [], "enabled_features": [], "eligible": True}
     if len(select_targets([library], ["probe"], False, [("--lib", None)])) != 1:
@@ -1565,10 +1595,10 @@ def verify_distribution(gates, receipt):
         print(f"PASS {name}")
 
 
-def main():
+def parse_options(argv):
     parser = argparse.ArgumentParser(prog="scripts/verify_batch.sh", description="Fail-closed installed DSR → RCH qualification. Logs are retained; no Beads are closed.")
     parser.add_argument("--scope", help="e.g. '-p fastmcp-rust --lib' or '--workspace --all-targets'")
-    parser.add_argument("--features", default="")
+    parser.add_argument("--features")
     parser.add_argument("--all-features", action="store_true")
     parser.add_argument("--no-default-features", action="store_true")
     parser.add_argument("--filter", action="append", default=[],
@@ -1583,39 +1613,50 @@ def main():
     parser.add_argument("--worker", help="RCH worker ID; never an SSH hostname")
     parser.add_argument("--target", help="explicit Rust target triple")
     parser.add_argument("--toolchain", help="must match the repository pin")
-    parser.add_argument("--test-threads", type=int, default=1)
-    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--test-threads", type=int)
+    parser.add_argument("--jobs", type=int)
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--all-profiles", action="store_true",
                         help="check the whole workspace with default, no default, and all features")
     parser.add_argument("--clippy", action="store_true")
-    parser.add_argument("--beads", default="")
+    parser.add_argument("--beads")
     parser.add_argument("--out", help="parent directory for a fresh retained run directory")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--self-test-dsr-contract", action="store_true")
     mode.add_argument("--distribution-v015", action="store_true",
                       help="verify published CLI and crate bytes and dry-run packaging under DSR")
-    args = parser.parse_args(sys.argv[2:])
-    if args.distribution_v015 and (args.scope is not None or args.check_only or args.clippy
-            or args.all_profiles or args.all_features or args.no_default_features or args.features
-            or args.require_test or args.filter or args.beads or args.target or args.toolchain or args.worker):
-        parser.error("--distribution-v015 cannot supply Rust or Bead evidence")
-    if not (args.self_test_dsr_contract or args.distribution_v015 or args.scope):
+    args = parser.parse_args(argv)
+    if args.self_test_dsr_contract or args.distribution_v015:
+        if (args.check_only or args.clippy or args.all_profiles or args.all_features
+                or args.no_default_features or args.require_test or args.filter
+                or any(value is not None for value in (args.scope, args.features, args.beads,
+                       args.target, args.toolchain, args.worker, args.test_threads, args.jobs))):
+            parser.error("conflicting verification modes: standalone checks accept only --alias and --out")
+    elif not args.scope:
         parser.error("--scope is required")
+    if args.check_only and args.clippy:
+        parser.error("conflicting verification modes: choose --check-only or --clippy")
+    args.jobs = 1 if args.jobs is None else args.jobs
+    args.test_threads = 1 if args.test_threads is None else args.test_threads
+    args.beads = args.beads or ""
+    args.features = args.features or ""
     if args.jobs < 1 or args.test_threads < 1:
         parser.error("--jobs and --test-threads must be positive")
     if args.filter and (args.check_only or args.clippy):
         parser.error("--filter is only valid for test execution")
-    if args.filter and (args.beads or args.require_test or args.self_test_dsr_contract):
-        parser.error("--filter is exploratory and cannot select Bead evidence or self-tests")
-    if args.require_test and (not args.target or args.check_only or args.clippy or args.self_test_dsr_contract):
+    if args.filter and (args.beads or args.require_test):
+        parser.error("--filter is exploratory and cannot select Bead evidence")
+    if args.require_test and (not args.target or args.check_only or args.clippy):
         parser.error("--require-test needs test execution with an explicit --target triple")
     if args.require_test and not re.fullmatch(r"[A-Za-z0-9_]+(?:-[A-Za-z0-9_.]+){2,}", args.target):
         parser.error("--require-test needs a Rust target triple, not a target file")
-    if args.self_test_dsr_contract and args.beads:
-        parser.error("configuration self-tests cannot supply Bead evidence")
     if any(not value or value.startswith("-") for value in args.filter):
         parser.error("--filter requires a nonempty test substring, not a libtest option")
+    return args
+
+
+def main():
+    args = parse_options(sys.argv[2:])
     if args.out:
         Path(args.out).mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="fastmcp-verify-", dir=args.out)).resolve()
