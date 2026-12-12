@@ -2326,6 +2326,14 @@ fn e2e_cli_operations_resume_rejects_invalid_inputs_before_contact() {
             (OPERATION_INPUT_REQUIRED, "[]"),
             (
                 OPERATION_INPUT_REQUIRED,
+                r#"{"approval":{"action":"accept","content":{"approved":{"\u0024serde_json::private::RawValue":"true"}}}}"#,
+            ),
+            (
+                r#"{"resultType":"input_required","requestState":{"$serde_json::private::RawValue":"\"resume-private\""}}"#,
+                "{}",
+            ),
+            (
+                OPERATION_INPUT_REQUIRED,
                 r#"{"unrequested-private":{"roots":[]}}"#,
             ),
             (
@@ -2664,6 +2672,21 @@ fn e2e_cli_operations_refuse_invalid_arguments_and_resource_before_contact() {
         ),
         ("call", "echo", Some("[]")),
         ("call", "echo", Some("null")),
+        (
+            "call",
+            "echo",
+            Some(r#"{"nested":{"\u0024serde_json::private::Number":"123"}}"#),
+        ),
+        (
+            "call",
+            "echo",
+            Some(r#"{"nested":[{"$serde_json::private::RawValue":"\"opaque-first\""}]}"#),
+        ),
+        (
+            "prompt",
+            "greeting",
+            Some(r#"{"name":{"$serde_json::private::RawValue":"\"opaque-second\""}}"#),
+        ),
         ("prompt", "greeting", Some(r#"{"name":7}"#)),
         ("read", "relative/resource", None),
     ] {
@@ -2851,7 +2874,10 @@ fn e2e_cli_operations_argument_file_admission_preserves_input_and_refuses_duplic
         )
         .expect("anonymous regular argument file"),
     );
-    file.write_all(br#"{"message":"from-file"}"#).unwrap();
+    file.write_all(
+        br#"{"message":"from-file","label":"$serde_json::private::Number","amount":1.2300}"#,
+    )
+    .unwrap();
     let path = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
     let args = [
         "call",
@@ -2879,22 +2905,29 @@ fn e2e_cli_operations_argument_file_admission_preserves_input_and_refuses_duplic
     ];
     let output = run_cli(&args);
     assert!(output.status.success(), "{}", stderr_str(&output));
-    assert_eq!(
-        observed_protocol_wire(&output)[1]["params"]["arguments"]["message"],
-        "from-file"
-    );
-    file.set_len(0).unwrap();
-    file.rewind().unwrap();
-    file.write_all(br#"{"message":"from-file","message":"duplicate-private"}"#)
-        .unwrap();
-    let refused = run_cli(&args);
-    assert!(!refused.status.success());
-    assert!(
-        observed_protocol_wire(&refused).is_empty(),
-        "duplicate file input must be rejected before spawn/discovery"
-    );
-    assert!(!stdout_str(&refused).contains("duplicate-private"));
-    assert!(!stderr_str(&refused).contains("duplicate-private"));
+    let wire = observed_protocol_wire(&output);
+    assert_eq!(wire.len(), 2);
+    let arguments = &wire[1]["params"]["arguments"];
+    assert_eq!(arguments["message"], "from-file");
+    assert_eq!(arguments["label"], "$serde_json::private::Number");
+    assert_eq!(arguments["amount"].to_string(), "1.2300");
+    for invalid in [
+        r#"{"message":"from-file","message":"duplicate-private"}"#,
+        r#"{"message":{"\u0024serde_json::private::Number":"123"}}"#,
+        r#"{"message":{"$serde_json::private::RawValue":"\"duplicate-private\""}}"#,
+    ] {
+        file.set_len(0).unwrap();
+        file.rewind().unwrap();
+        file.write_all(invalid.as_bytes()).unwrap();
+        let refused = run_cli(&args);
+        assert!(!refused.status.success());
+        assert!(
+            observed_protocol_wire(&refused).is_empty(),
+            "ambiguous file input must be rejected before spawn/discovery"
+        );
+        assert!(!stdout_str(&refused).contains("duplicate-private"));
+        assert!(!stderr_str(&refused).contains("duplicate-private"));
+    }
     let refused = run_cli(&[
         "call",
         "echo",

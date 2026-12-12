@@ -3821,19 +3821,12 @@ exec "$@"
         assert_stdio_task_descendant_cleanup(true);
     }
 
-    fn assert_task_input_response_id_admission(duplicate: bool) {
+    fn assert_task_input_response_id_admission(responses: &str, accepted: bool) {
         let fixture = TaskFixture::new(true);
         let task_path = fixture.root.join("task.json");
         let task_bytes = std::fs::read(&task_path).unwrap();
         let changed_path = fixture.root.join("changed.json");
         let input = fixture.root.join("input.json");
-        // Change only duplicate membership; both copies contain the exact
-        // same valid response to the fixture's outstanding roots request.
-        let responses = if duplicate {
-            r#"{"roots":{"roots":[]},"roots":{"roots":[]}}"#
-        } else {
-            r#"{"roots":{"roots":[]}}"#
-        };
         std::fs::write(&input, responses).unwrap();
         let (mut process, endpoint) = fixture.http();
         let get_args = [
@@ -3859,11 +3852,8 @@ exec "$@"
         ]);
         let after = run_cli(&get_args);
         let after_task = document(&after)["data"].clone();
-        if duplicate {
-            assert!(
-                !output.status.success(),
-                "duplicate response ID was admitted"
-            );
+        if !accepted {
+            assert!(!output.status.success(), "ambiguous response was admitted");
             assert!(output.stdout.is_empty());
             assert!(stderr_str(&output).contains("--input-file must be a readable regular JSON"));
             assert!(!stderr_str(&output).contains(responses));
@@ -3886,12 +3876,23 @@ exec "$@"
 
     #[test]
     fn cli_02_b_update_unique_response_id_succeeds() {
-        assert_task_input_response_id_admission(false);
+        assert_task_input_response_id_admission(r#"{"roots":{"roots":[]}}"#, true);
     }
 
     #[test]
     fn cli_02_b_update_duplicate_response_id_rejects_without_mutation() {
-        assert_task_input_response_id_admission(true);
+        assert_task_input_response_id_admission(
+            r#"{"roots":{"roots":[]},"roots":{"roots":[]}}"#,
+            false,
+        );
+    }
+
+    #[test]
+    fn cli_02_b_update_reserved_response_rejects_without_mutation() {
+        assert_task_input_response_id_admission(
+            r#"{"roots":{"roots":{"\u0024serde_json::private::RawValue":"[]"}}}"#,
+            false,
+        );
     }
 
     #[cfg(target_os = "linux")]

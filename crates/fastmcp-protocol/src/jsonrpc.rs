@@ -316,13 +316,9 @@ pub fn admit_raw_json_document(
 pub fn admit_raw_json_for_value(
     bytes: &[u8],
     document_byte_limit: usize,
+    top_level: RawJsonTopLevel,
 ) -> Result<(), RawJsonAdmissionFailure> {
-    scan_raw_json_document(
-        bytes,
-        document_byte_limit,
-        RawJsonTopLevel::AnyValue,
-        ScanMode::SerdeValue,
-    )
+    scan_raw_json_document(bytes, document_byte_limit, top_level, ScanMode::SerdeValue)
 }
 
 enum ScanMode<'a> {
@@ -2099,7 +2095,14 @@ mod tests {
     #[test]
     fn value_admission_distinguishes_reserved_keys_from_strings() {
         let valid = br#"{"items":[{"label":"$serde_json::private::Number","value":1.2e+3}]}"#;
-        admit_raw_json_for_value(valid, valid.len()).unwrap();
+        admit_raw_json_for_value(valid, valid.len(), RawJsonTopLevel::JsonRpcObject).unwrap();
+        admit_raw_json_for_value(b"[]", 2, RawJsonTopLevel::AnyValue).unwrap();
+        assert_eq!(
+            admit_raw_json_for_value(b"[]", 2, RawJsonTopLevel::JsonRpcObject)
+                .unwrap_err()
+                .error(),
+            RawJsonAdmissionError::TopLevelBatch
+        );
         for input in [
             br#"{"items":[{"$serde_json::private::Number":"32"}]}"#.as_slice(),
             br#"{"items":[{"\u0024serde_json::private::RawValue":"32"}]}"#,
@@ -2107,7 +2110,7 @@ mod tests {
         ] {
             admit_raw_json_document(input, input.len(), RawJsonTopLevel::AnyValue).unwrap();
             assert_eq!(
-                admit_raw_json_for_value(input, input.len())
+                admit_raw_json_for_value(input, input.len(), RawJsonTopLevel::AnyValue)
                     .unwrap_err()
                     .error(),
                 RawJsonAdmissionError::ReservedObjectMember

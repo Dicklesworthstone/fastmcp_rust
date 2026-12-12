@@ -63,6 +63,7 @@ use fastmcp_client::{
 use fastmcp_console::console::{is_credential_key, redact_free_text_credentials_with};
 use fastmcp_core::McpResult;
 use fastmcp_protocol::protocol_policy::{ProtocolEra, ProtocolPolicy, ProtocolVersion};
+use fastmcp_protocol::{RawJsonTopLevel, admit_raw_json_for_value};
 
 const MAX_TEST_IDLE_TIMEOUT_SECS: u64 = 5 * 60;
 const MAX_TEST_ABSOLUTE_TIMEOUT_SECS: u64 = 15 * 60;
@@ -3376,7 +3377,9 @@ fn parse_config_json(
 ) -> McpResult<serde_json::Value> {
     use fastmcp_protocol::RawJsonAdmissionError;
 
-    if let Err(failure) = fastmcp_protocol::admit_raw_json_for_value(bytes, CONFIG_INPUT_MAX_BYTES) {
+    if let Err(failure) =
+        admit_raw_json_for_value(bytes, CONFIG_INPUT_MAX_BYTES, RawJsonTopLevel::AnyValue)
+    {
         // Keep line and column diagnostics for malformed JSON without ever
         // interpreting raw-value markers or printing user-controlled keys.
         if matches!(
@@ -7110,6 +7113,12 @@ fn completion_parameters(completion: &CompletionArguments) -> McpResult<serde_js
     let context = match (&completion.context, &completion.context_file) {
         (None, None) => None,
         (Some(document), None) if document.len() <= MAX_INPUT_BYTES => {
+            admit_raw_json_for_value(
+                document.as_bytes(),
+                MAX_INPUT_BYTES,
+                RawJsonTopLevel::JsonRpcObject,
+            )
+            .map_err(|_| invalid())?;
             Some(document.as_bytes().to_vec())
         }
         (None, Some(path)) => Some(read_operation_resume_file(
@@ -7196,7 +7205,7 @@ fn read_operation_arguments(
             bytes
         }
     };
-    fastmcp_protocol::admit_raw_jsonrpc_document(&bytes, MAX_ARGUMENT_BYTES)
+    admit_raw_json_for_value(&bytes, MAX_ARGUMENT_BYTES, RawJsonTopLevel::JsonRpcObject)
         .map_err(|_| invalid())?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     match value {
@@ -7296,7 +7305,8 @@ fn read_operation_resume_file(
     file.take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| invalid())?;
-    fastmcp_protocol::admit_raw_jsonrpc_document(&bytes, max_bytes).map_err(|_| invalid())?;
+    admit_raw_json_for_value(&bytes, max_bytes, RawJsonTopLevel::JsonRpcObject)
+        .map_err(|_| invalid())?;
     Ok(bytes)
 }
 
@@ -9484,8 +9494,12 @@ fn read_task_inputs(path: &Path) -> McpResult<fastmcp_protocol::TaskInputRespons
     }
     // Validate the original object before map deserialization can collapse
     // duplicate response IDs or nested members into a different task update.
-    fastmcp_protocol::admit_raw_jsonrpc_document(&bytes, MAX_INPUT_BYTES as usize)
-        .map_err(|_| invalid())?;
+    admit_raw_json_for_value(
+        &bytes,
+        MAX_INPUT_BYTES as usize,
+        RawJsonTopLevel::JsonRpcObject,
+    )
+    .map_err(|_| invalid())?;
     // Do not echo parser errors: embedded input responses can contain secrets.
     serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
@@ -13224,14 +13238,13 @@ fn prepare_json_config(value: &serde_json::Value) -> McpResult<Vec<u8>> {
     }
     // An inserted server name or a newly added entry can make a previously
     // admissible document unreadable. Check before creating a backup.
-    fastmcp_protocol::admit_raw_json_for_value(&contents, CONFIG_INPUT_MAX_BYTES).map_err(
-        |failure| {
+    admit_raw_json_for_value(&contents, CONFIG_INPUT_MAX_BYTES, RawJsonTopLevel::AnyValue)
+        .map_err(|failure| {
             fastmcp_core::McpError::invalid_params(format!(
                 "Refusing to write installation config: {}",
                 failure.error()
             ))
-        },
-    )?;
+        })?;
     Ok(contents)
 }
 
