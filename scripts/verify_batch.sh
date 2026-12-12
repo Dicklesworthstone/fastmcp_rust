@@ -366,6 +366,7 @@ def self_test(gates):
     if not uses_libtest(positive, target) or uses_libtest(negative, target):
         raise Rejected("manifest harness declaration was ignored")
     print("PASS custom_harness_manifest_negative")
+    test_identity_self_test()
     source_admission_self_test(gates.output)
     sdk_batch_handoff_self_test(gates.output)
     compile_profiles_self_test(gates)
@@ -743,14 +744,82 @@ def select_targets(inventory, packages, workspace, selectors, compile_only=False
     return sorted(selected, key=lambda target: target["id"])
 
 
-def listed_tests(list_log, filters):
+def test_obligations(rows, beads):
+    """Freeze the caller's full identities before Cargo discovery (bd-6mqfp).
+
+    A filter matched a different module and a suffixed test. The batch owner
+    supplies the approved names independently. Retire this check only when
+    installed DSR itself enforces the same target, feature and name binding.
+    """
+    obligations = {}
+    for bead, target, enabled, name in rows:
+        features = sorted(enabled.split(",")) if enabled else []
+        if (not bead or not target or not name.strip() or name.startswith("-")
+                or any(c in name for c in "\r\n") or len(set(features)) != len(features)
+                or any(not feature or feature.strip() != feature for feature in features)):
+            raise Rejected("invalid --require-test identity or feature list")
+        entry = obligations.setdefault(target, {"features": features, "tests": {}})
+        if features != entry["features"]:
+            raise Rejected(f"{target}: conflicting feature requirements")
+        owners = entry["tests"].setdefault(name, [])
+        if bead in owners:
+            raise Rejected(f"{target}: duplicate obligation for {bead} and {name}")
+        owners.append(bead)
+    if sorted(beads) != sorted({row[0] for row in rows}):
+        raise Rejected("test evidence for --beads requires an exact --require-test mapping for every Bead")
+    return obligations
+
+
+def test_artifact(log, target, features, triple):
+    """Cargo metadata can unify unrelated workspace features. Inspect the test build itself."""
+    matches = []
+    finished = []
+    for event in json_objects(log):
+        if event.get("reason") == "build-finished":
+            finished.append(event.get("success"))
+        if event.get("reason") != "compiler-artifact" or not event.get("executable"):
+            continue
+        item = event.get("target")
+        if (not isinstance(item, dict) or not isinstance(item.get("kind"), list)
+                or not all(isinstance(kind, str) for kind in item["kind"])
+                or not isinstance(item.get("name"), str) or not isinstance(event.get("profile"), dict)
+                or not all(isinstance(event.get(key), str) for key in ("package_id", "manifest_path", "executable"))
+                or not isinstance(event.get("features"), list)
+                or not all(isinstance(feature, str) for feature in event["features"])):
+            raise Rejected(f"{target['id']}: malformed compiler artifact")
+        if (item["name"] == target["name"] and target_flag(item["kind"]) == target["flag"]
+                and event["package_id"].startswith(("path+file://", "file://"))
+                and event["package_id"].rpartition("#")[2] == target["package_id_fragment"]
+                and event["manifest_path"].endswith("/" + target["manifest"])
+                and event["profile"].get("test") is True):
+            matches.append(event)
+    if len(finished) != 1 or finished[0] is not True or len(matches) != 1:
+        raise Rejected(f"{target['id']}: expected one completed test build and one matching executable")
+    artifact = matches[0]
+    executable = Path(artifact["executable"])
+    if not executable.is_absolute() or executable.parts[-4:-1] != (triple, "debug", "deps"):
+        raise Rejected(f"{target['id']}: test executable does not match --target {triple} and test profile")
+    actual = sorted(artifact["features"])
+    if actual != features:
+        raise Rejected(f"{target['id']}: expected features {features}, compiled {actual}")
+    return {"executable": executable.name, "features": actual, "profile": artifact["profile"],
+            "target": triple, "id": target["id"]}
+
+
+def listed_tests(list_log, filters, exact=None):
     listed = re.findall(r"^(.+): test$", list_log, re.MULTILINE)
+    if exact is not None:
+        missing = sorted(set(exact) - set(listed))
+        duplicates = sorted(name for name, count in collections.Counter(listed).items() if count > 1)
+        if not exact or missing or duplicates:
+            raise Rejected(f"exact discovery mismatch: missing={missing}, duplicate={duplicates}")
+        return listed, sorted(exact)
     required = [name for name in listed if not filters or any(value in name for value in filters)]
     return listed, required
 
 
-def observe_tests(list_log, run_log, filters):
-    listed, required = listed_tests(list_log, filters)
+def observe_tests(list_log, run_log, filters, exact=None):
+    listed, required = listed_tests(list_log, filters, exact)
     events = list(json_objects(run_log))
     started = [event["name"] for event in events if event.get("type") == "test" and event.get("event") == "started"]
     passed = [event["name"] for event in events if event.get("type") == "test" and event.get("event") == "ok"]
@@ -768,8 +837,79 @@ def observe_tests(list_log, run_log, filters):
         or suite.get("filtered_out") != len(listed) - len(required) for suite in suites
     ):
         reasons.append("missing suite completion, failed/ignored test, or inconsistent suite totals")
-    return {"discovered": sorted(listed), "required": sorted(required), "started": sorted(started),
+    return {"discovered": sorted(listed), "required": sorted(required),
+            "nonselected": sorted((collections.Counter(listed) - expected).elements()),
+            "started": sorted(started),
             "passed": sorted(passed), "failed_or_ignored": failed, "suites": suites, "reasons": reasons}
+
+
+def test_identity_self_test():
+    """Keep cardinality fixed when planting the same-leaf and suffixed substitutions."""
+    bead, triple = "bd-example", "x86_64-unknown-linux-gnu"
+    target = {"id": "probe::--test::smoke", "flag": "--test", "name": "smoke",
+              "manifest": "crates/probe/Cargo.toml", "package_id_fragment": "probe@1.0.0"}
+    positive, negative = "nested::positive", "planted_negative"
+    rows = [(bead, target["id"], "tasks,fixture", name) for name in (positive, negative)]
+    obligation = test_obligations(rows, [bead])[target["id"]]
+    exact = obligation["tests"]
+    artifact = {"reason": "compiler-artifact", "profile": {"test": True},
+                "target": {"kind": ["test"], "name": "smoke"}, "features": ["tasks", "fixture"],
+                "package_id": "path+file:///worker/crates/probe#probe@1.0.0",
+                "manifest_path": "/worker/crates/probe/Cargo.toml",
+                "executable": f"/worker/target/{triple}/debug/deps/smoke-123"}
+
+    def compiler_log(**changes):
+        return json.dumps(artifact | changes) + '\n{"reason":"build-finished","success":true}'
+
+    def listing(*names):
+        return "".join(f"{name}: test\n" for name in names)
+
+    def execution(*names):
+        events = [{"type": "test", "event": event, "name": name}
+                  for name in names for event in ("started", "ok")]
+        events.append({"type": "suite", "event": "ok", "passed": len(names),
+                       "failed": 0, "ignored": 0, "filtered_out": 1})
+        return "\n".join(map(json.dumps, events))
+
+    required = json.dumps(obligation, sort_keys=True)
+    listed = listing(positive, negative, "unrelated")
+    test_artifact(compiler_log(), target, obligation["features"], triple)
+    observed = observe_tests(listed, execution(positive, negative), [], exact)
+    if observed["reasons"] or observed["nonselected"] != ["unrelated"]:
+        raise Rejected("exact identity baseline did not isolate the required pair")
+    print("PASS batch_exact_identity_positive")
+
+    def refuses(label, reason, operation):
+        try:
+            operation()
+        except Rejected as error:
+            if reason not in str(error) or json.dumps(obligation, sort_keys=True) != required:
+                raise Rejected(f"{label}: wrong refusal or modified requirement: {error}") from error
+            print(f"PASS {label}")
+        else:
+            raise Rejected(f"{label}: accepted planted substitution")
+
+    for label, replacement in (("batch_wrong_module_negative", "other::positive"),
+                               ("batch_suffix_negative", positive + "_other")):
+        refuses(label, "missing=", lambda: listed_tests(listing(replacement, negative, "unrelated"), [], exact))
+        if not observe_tests(listed, execution(replacement, negative), [], exact)["reasons"]:
+            raise Rejected(f"{label}: run substituted a name after correct discovery")
+    refuses("batch_target_swap_negative", "matching executable", lambda: test_artifact(
+        compiler_log(target={"kind": ["bin"], "name": "smoke"}), target, obligation["features"], triple))
+    refuses("batch_missing_feature_negative", "expected features", lambda: test_artifact(
+        compiler_log(features=["tasks"]), target, obligation["features"], triple))
+    refuses("batch_wrong_triple_negative", "does not match", lambda: test_artifact(
+        compiler_log(), target, obligation["features"], "aarch64-apple-darwin"))
+    refuses("batch_missing_pair_negative", "missing=", lambda: listed_tests(listing(negative), [], exact))
+    refuses("batch_zero_discovery_negative", "missing=", lambda: listed_tests("", [], exact))
+    refuses("batch_duplicate_id_negative", "duplicate=", lambda: listed_tests(
+        listing(positive, negative, negative), [], exact))
+    refuses("batch_unmapped_bead_negative", "every Bead", lambda: test_obligations(rows, [bead, "bd-other"]))
+    refuses("batch_duplicate_obligation_negative", "duplicate obligation",
+            lambda: test_obligations(rows + rows, [bead]))
+    if not observe_tests(listed, execution(positive, positive), [], exact)["reasons"]:
+        raise Rejected("duplicate passing event replaced a required ID")
+    print("PASS batch_duplicate_pass_negative")
 
 
 def run_compile_profiles(profiles, run):
@@ -874,6 +1014,12 @@ def observe_compile(targets, log):
 
 def qualify(args, gates, receipt):
     packages, workspace, selectors, scope_features = parse_scope(args.scope)
+    obligations = {}
+    if not (args.check_only or args.clippy):
+        obligations = test_obligations(args.require_test, receipt["beads"])
+        receipt["test_obligations"] = obligations
+        receipt["test_selection"] = ("exact" if obligations else
+                                     "diagnostic filter" if args.filter else "full target")
     feature_args = scope_features + (["--features", args.features] if args.features else [])
     if args.all_features:
         feature_args.append("--all-features")
@@ -933,6 +1079,9 @@ def qualify(args, gates, receipt):
         selected = select_targets(inventories["selected"], packages, workspace, selectors,
                                   compile_only=args.check_only or args.clippy)
         receipt["required_targets"] = [target["id"] for target in selected]
+        if obligations and sorted(obligations) != sorted(receipt["required_targets"]):
+            raise Rejected(f"required test targets {sorted(obligations)} differ from selected "
+                           f"{receipt['required_targets']}")
         write_json(gates.output / "required-targets.json", selected)
     receipt["metadata_scope"] = (
         "Cargo metadata resolves workspace feature unification. Eligibility describes the planned "
@@ -1116,17 +1265,27 @@ def qualify(args, gates, receipt):
             flags.append(target["name"])
         argv = cargo_base + ["test", *common, *flags]
         label = f"target-{index:03d}"
+        obligation = obligations.get(target["id"])
+        exact = obligation["tests"] if obligation else None
+        if exact:
+            argv.append("--message-format=json")
         # One runner per target, chosen by the declared partition. Compile,
         # discovery and execution all go to the SAME lane: compiling remotely
         # and running locally would bind a receipt to a binary this host never
         # produced.
         run = local if target["id"] in LOCAL_LANE else remote
-        run(label + "-compile", argv + ["--no-run"], [target["id"]])
+        compilation = run(label + "-compile", argv + ["--no-run"], [target["id"]])
+        if exact:
+            build = test_artifact(compilation, target, obligation["features"], args.target)
         listing = run(label + "-list", argv + ["--", "--list"], [target["id"]])
+        if exact and test_artifact(listing, target, obligation["features"], args.target) != build:
+            raise Rejected(f"{target['id']}: test build changed during discovery")
+        _, names = listed_tests(listing, args.filter, exact)
+        selection = ["--exact", *names] if exact else args.filter
         execution_argv = argv + ["--", "-Z", "unstable-options", "--format", "json",
-                                 "--test-threads", str(args.test_threads), *args.filter]
+                                 "--test-threads", str(args.test_threads), *selection]
         if target["id"] == FND01_POLICY_TARGET and any(
-            name.startswith("fnd_01_b_sdk_batch_") for name in listed_tests(listing, args.filter)[1]
+            name.startswith("fnd_01_b_sdk_batch_") for name in names
         ):
             # The example runs on the Git checkout host. RCH must build for
             # that host and return the executable to this run's new directory.
@@ -1150,7 +1309,14 @@ def qualify(args, gates, receipt):
                                               "sha256": hashlib.file_digest(binary, "sha256").hexdigest()}
             execution_argv = ["env", f"FASTMCP_FND01_SDK_BATCH_BIN={executable}", *execution_argv]
         execution = run(label + "-run", execution_argv, [target["id"]])
-        observed = observe_tests(listing, execution, args.filter)
+        observed = observe_tests(listing, execution, args.filter, exact)
+        if exact:
+            if test_artifact(execution, target, obligation["features"], args.target) != build:
+                raise Rejected(f"{target['id']}: test build changed during execution")
+            observed["test_artifact"] = build
+            observed["beads_by_test"] = exact
+            observed["output_sha256"] = {"compile": digest(compilation.encode()),
+                                         "list": digest(listing.encode()), "run": digest(execution.encode())}
         observed["lane"] = "local-policy" if target["id"] in LOCAL_LANE else "rch-remote"
         observed["lane_reason"] = LOCAL_LANE.get(target["id"])
         receipt.setdefault("test_targets", {})[target["id"]] = observed
@@ -1171,7 +1337,14 @@ def main():
     parser.add_argument("--features", default="")
     parser.add_argument("--all-features", action="store_true")
     parser.add_argument("--no-default-features", action="store_true")
-    parser.add_argument("--filter", action="append", default=[])
+    parser.add_argument("--filter", action="append", default=[],
+                        help="exploratory substring only, never Bead evidence")
+    parser.add_argument("--require-test", action="append", nargs=4, default=[],
+                        metavar=("BEAD", "PACKAGE::FLAG::TARGET", "FEATURES", "FULL_NAME"),
+                        help="repeat per approved test with --beads and --target. Example: "
+                             "--require-test bd-example fastmcp-cli::--test::e2e_cli "
+                             "default,legacy-2024-11-05,tasks,e2e-fixture task_commands::cli_02_a_positive. "
+                             "Use all compiled package features, including defaults, or '' for none.")
     parser.add_argument("--alias", choices=ALIASES, default="fastmcp_rust")
     parser.add_argument("--worker", help="RCH worker ID; never an SSH hostname")
     parser.add_argument("--target", help="explicit Rust target triple")
@@ -1192,6 +1365,16 @@ def main():
         parser.error("--jobs and --test-threads must be positive")
     if args.filter and (args.check_only or args.clippy):
         parser.error("--filter is only valid for test execution")
+    if args.filter and (args.beads or args.require_test or args.self_test_dsr_contract):
+        parser.error("--filter is exploratory and cannot select Bead evidence or self-tests")
+    if args.require_test and (not args.target or args.check_only or args.clippy or args.self_test_dsr_contract):
+        parser.error("--require-test needs test execution with an explicit --target triple")
+    if args.require_test and not re.fullmatch(r"[A-Za-z0-9_]+(?:-[A-Za-z0-9_.]+){2,}", args.target):
+        parser.error("--require-test needs a Rust target triple, not a target file")
+    if args.self_test_dsr_contract and args.beads:
+        parser.error("configuration self-tests cannot supply Bead evidence")
+    if any(not value or value.startswith("-") for value in args.filter):
+        parser.error("--filter requires a nonempty test substring, not a libtest option")
     if args.out:
         Path(args.out).mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="fastmcp-verify-", dir=args.out)).resolve()
@@ -1211,7 +1394,7 @@ def main():
             receipt["mode"] = "installed-DSR configuration self-test; no Rust or MCP proof"
         else:
             qualify(args, gates, receipt)
-        receipt["verdict"] = "GREEN"
+        receipt["verdict"] = "DIAGNOSTIC" if args.filter else "GREEN"
     except (Rejected, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         receipt["reason"] = str(error)
         print(f"INVALID: {error}", file=sys.stderr)
@@ -1222,7 +1405,7 @@ def main():
             receipt["subject"]["source_claim"] = "the frozen committed revision, not subsequent working-tree edits"
         write_json(output / "receipt.json", receipt)
         print(f"artifacts: {output}", flush=True)
-    return 0 if receipt["verdict"] == "GREEN" else 1
+    return 0 if receipt["verdict"] in ("GREEN", "DIAGNOSTIC") else 1
 
 
 if sys.argv[2:3] == [CHECKOUT_CARGO_MODE] and len(sys.argv) > 3:
