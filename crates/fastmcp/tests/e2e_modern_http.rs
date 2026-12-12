@@ -22187,6 +22187,7 @@ fn e2e_public_http_legacy_as_proxy_gateway_custom_verifier_refuses_missing_and_s
         AsProxyGatewayAuth::Custom,
         false,
         None,
+        None,
     );
     let prefixed = format!("child/{PUBLIC_HTTP_TOOL_NAME}");
 
@@ -22286,6 +22287,221 @@ fn e2e_public_http_legacy_as_proxy_gateway_custom_verifier_refuses_missing_and_s
     drop(sse);
     gateway.shutdown();
     upstream.shutdown();
+}
+
+#[cfg(feature = "proxy")]
+fn private_proxy_owner(partition: u8) -> AuthContext {
+    AuthContext::with_subject("same-label")
+        .with_session_owner(fastmcp_core::Sha256Digest::from_bytes([partition; 32]))
+}
+
+#[cfg(feature = "proxy")]
+fn private_proxy_provider() -> TokenAuthProvider {
+    let verifier = StaticTokenVerifier::new([
+        ("alpha", private_proxy_owner(1)),
+        ("beta", private_proxy_owner(2)),
+    ])
+    .expect("distinct credentials")
+    .with_allowed_schemes(["Bearer"])
+    .expect("bearer scheme");
+    TokenAuthProvider::new(verifier)
+}
+
+#[cfg(feature = "proxy")]
+struct PrivateStateProbe {
+    original: String,
+    replacement: String,
+    foreign: bool,
+}
+
+#[cfg(feature = "proxy")]
+impl PrivateStateProbe {
+    fn new(foreign: bool) -> Self {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let marker = |step: u8| {
+            let digest = fastmcp_core::sha256_bounded(format!("{seed}/{step}").as_bytes(), 64)
+                .expect("bounded marker");
+            u128::from_be_bytes(digest.as_bytes()[..16].try_into().expect("digest prefix"))
+        };
+        eprintln!("proxy state seed={seed} upstream=2024-11-05 downstream=2024-11-05");
+        Self {
+            original: format!("{:032x}", marker(1)),
+            replacement: format!("{:032x}", marker(2)),
+            foreign,
+        }
+    }
+
+    // Each request gets a new authenticated connection. Only the two middle
+    // credentials change between runs. After checking the committed state,
+    // revoke the original binding and reconnect with a still-valid credential.
+    fn steps<'a>(
+        &'a self,
+        retirement: &'a McpRequestCancellation,
+    ) -> impl Iterator<Item = (&'static str, serde_json::Value, Option<&'a str>)> + 'a {
+        let owner = "Bearer alpha";
+        let peer = if self.foreign { "Bearer beta" } else { owner };
+        let write = |value: &str| json!({"action": "write", "value": value});
+        let read = json!({"action": "read", "value": ""});
+        let committed = if self.foreign {
+            &self.original
+        } else {
+            &self.replacement
+        };
+        [
+            (owner, write(&self.original), Some(self.original.as_str())),
+            (
+                peer,
+                read.clone(),
+                (!self.foreign).then_some(self.original.as_str()),
+            ),
+            (
+                peer,
+                write(&self.replacement),
+                (!self.foreign).then_some(self.replacement.as_str()),
+            ),
+            (owner, read.clone(), Some(committed.as_str())),
+        ]
+        .into_iter()
+        .chain(std::iter::once_with(move || {
+            assert!(retirement.cancel());
+            (owner, read, None)
+        }))
+    }
+
+    fn check(&self, result: &legacy_2024::CallToolResult, expected: Option<&str>) {
+        assert_eq!(result.is_error, expected.is_none());
+        let text = legacy_http_tool_text(result).expect("text result");
+        if let Some(value) = expected {
+            assert!(text == format!("state:{value}"), "wrong retained state");
+        } else {
+            let wire = serde_json::to_string(result).expect("serialize refusal");
+            assert!(!wire.contains(&self.original) && !wire.contains(&self.replacement));
+            assert!(text == "Proxy route access denied", "unexpected tool refusal");
+        }
+    }
+
+    fn run_http(
+        &self,
+        address: SocketAddr,
+        name: &str,
+        retirement: &McpRequestCancellation,
+    ) -> std::io::Result<()> {
+        for (credential, arguments, expected) in self.steps(retirement) {
+            let (mut stream, mut bytes, messages) =
+                initialize_legacy_native_session(address, Some(credential), "state-probe");
+            let request = JsonRpcRequest::new(
+                "tools/call",
+                Some(json!({"name": name, "arguments": arguments})),
+                2_i64,
+            );
+            let (_post, response) = write_legacy_native_http(
+                address,
+                "POST",
+                &messages,
+                Some(credential),
+                &serde_json::to_vec(&request).expect("tool request"),
+                false,
+            );
+            assert!(response.starts_with(b"HTTP/1.1 202") || response.starts_with(b"HTTP/1.1 200"));
+            let deadline = Instant::now() + HTTP_OPERATION_BOUND;
+            let mut buffer = [0_u8; 8192];
+            loop {
+                // Wait for the whole correlated frame, including isError and metadata.
+                if let Some(frame) = String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data:"))
+                    .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+                    .find(|frame| frame["id"] == 2)
+                {
+                    let result = serde_json::from_value(frame["result"].clone())
+                        .expect("correlated tool result");
+                    self.check(&result, expected);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "missing correlated state result");
+                match stream.read(&mut buffer) {
+                    Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                    Ok(n) => {
+                        assert!(bytes.len() + n <= MAX_LEGACY_NATIVE_HTTP_RESPONSE_BYTES);
+                        bytes.extend_from_slice(&buffer[..n]);
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "proxy")]
+fn run_private_state_probe(foreign: bool) {
+    let probe = PrivateStateProbe::new(foreign);
+    let upstream = spawn_legacy_as_proxy_state_upstream();
+    let retirement = McpRequestCancellation::new();
+    let gateway = spawn_legacy_as_proxy_http_gateway_configured_with_auth(
+        upstream.address(),
+        None,
+        false,
+        PUBLIC_HTTP_STATE_TOOL_NAME,
+        false,
+        AsProxyGatewayAuth::None,
+        false,
+        None,
+        Some(private_proxy_owner(1).with_verification_cancellation(retirement.clone())),
+    );
+    probe.run_http(
+        gateway.address(),
+        &format!("child/{PUBLIC_HTTP_STATE_TOOL_NAME}"),
+        &retirement,
+    )
+    .expect("HTTP upstream state stream");
+    assert_eq!(upstream.handler_call_snapshot().tool, if foreign { 2 } else { 4 });
+    gateway.shutdown();
+    upstream.shutdown();
+    #[cfg(unix)]
+    {
+        let retirement = McpRequestCancellation::new();
+        let gateway = try_spawn_legacy_http_stdio_as_proxy_gateway_with_auth(
+            Vec::new(),
+            false,
+            None,
+            None,
+            false,
+            false,
+            AsProxyGatewayAuth::None,
+            false,
+            None,
+            None,
+            Some(private_proxy_owner(1).with_verification_cancellation(retirement.clone())),
+        )
+        .expect("private stdio proxy");
+        probe
+            .run_http(gateway.address(), "ext/state_probe", &retirement)
+            .expect("stdio upstream state stream");
+        gateway.shutdown();
+    }
+    #[cfg(feature = "websocket-experimental")]
+    live_websocket_bind::private_state_roundtrip(&probe);
+}
+
+#[cfg(feature = "proxy")]
+#[test]
+fn proxy_state_same_owner_roundtrip() {
+    run_private_state_probe(false);
+}
+
+#[cfg(feature = "proxy")]
+#[test]
+fn proxy_state_distinct_owner_isolation() {
+    run_private_state_probe(true);
 }
 
 #[cfg(feature = "proxy")]
@@ -23690,6 +23906,7 @@ fn e2e_public_http_legacy_as_proxy_stdio_gateway_on_duplicate_error_keeps_local_
         false,
         None,
         Some(DuplicateBehavior::Error),
+        None,
     ) {
         Ok(gateway) => {
             gateway.shutdown();
@@ -39277,20 +39494,39 @@ fn spawn_modern_as_proxy_state_upstream() -> HttpServerFixture {
     })
 }
 
+#[cfg(feature = "proxy")]
+struct CountingProxyStateTool(Arc<PublicHttpHandlerCallCounters>);
+
+#[cfg(feature = "proxy")]
+impl ToolHandler for CountingProxyStateTool {
+    fn definition(&self) -> Tool {
+        PublicHttpStateTool.definition()
+    }
+
+    fn call(&self, ctx: &McpContext, arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+        self.0.tool.fetch_add(1, Ordering::SeqCst);
+        PublicHttpStateTool.call(ctx, arguments)
+    }
+}
+
 /// Live exact-2024 session-state tool plus the catalog members required by
 /// `spawn_legacy_as_proxy_http_gateway_configured`.
 #[cfg(feature = "proxy")]
 fn spawn_legacy_as_proxy_state_upstream() -> HttpServerFixture {
-    spawn_legacy_http_server("legacy as_proxy state upstream", || {
+    let counters = Arc::new(PublicHttpHandlerCallCounters::default());
+    let calls = Arc::clone(&counters);
+    let mut upstream = spawn_legacy_http_server("legacy as_proxy state upstream", move || {
         ServerBuilder::new("facade-http-legacy-proxy-state", "1.0.0")
             .protocol_policy(ProtocolPolicy::LegacyOnly)
             .expect("LegacyOnly is available")
-            .tool(PublicHttpStateTool)
+            .tool(CountingProxyStateTool(calls))
             .tool(PublicHttpFastTool)
             .prompt(PublicHttpInstructionPrompt)
             .resource(PublicHttpSnapshotResource)
             .build()
-    })
+    });
+    upstream.handler_calls = counters;
+    upstream
 }
 
 /// Live transformed tool plus the catalog members required by as_proxy prefix proofs.
@@ -39490,6 +39726,7 @@ fn spawn_legacy_http_stdio_as_proxy_gateway_with_auth(
         strict_input,
         list_page_size,
         on_duplicate,
+        None,
     )
     .unwrap_or_else(|error| {
         panic!("legacy stdio as_proxy gateway HTTP server failed to start: {error}")
@@ -39508,6 +39745,7 @@ fn try_spawn_legacy_http_stdio_as_proxy_gateway_with_auth(
     strict_input: bool,
     list_page_size: Option<usize>,
     on_duplicate: Option<DuplicateBehavior>,
+    private_owner: Option<AuthContext>,
 ) -> Result<HttpServerFixture, String> {
     let _startup_guard = proxy_gateway_startup_guard();
     let handler_calls = Arc::new(PublicHttpHandlerCallCounters::default());
@@ -39630,10 +39868,15 @@ fn try_spawn_legacy_http_stdio_as_proxy_gateway_with_auth(
             if let Some(behavior) = on_duplicate {
                 builder = builder.on_duplicate(behavior).tool(LocalPrefixedEcho);
             }
-            let server = builder
-                .as_proxy("ext", stdio)
-                .map_err(|error| format!("legacy as_proxy stdio install failed: {error}"))?
-                .build();
+            let server = if let Some(owner) = private_owner {
+                builder
+                    .auth_provider(private_proxy_provider())
+                    .as_proxy_for_owner("ext", stdio, owner)
+            } else {
+                builder.as_proxy("ext", stdio)
+            }
+            .map_err(|error| format!("legacy as_proxy stdio install failed: {error}"))?
+            .build();
             let bound = match server.bind_http(&cx, "127.0.0.1:0").await {
                 Ok(bound) => bound,
                 Err(error) => {
@@ -39760,6 +40003,7 @@ fn spawn_legacy_as_proxy_http_gateway_configured_with_auth(
     gateway_auth: AsProxyGatewayAuth,
     strict_input: bool,
     list_page_size: Option<usize>,
+    private_owner: Option<AuthContext>,
 ) -> HttpServerFixture {
     let _startup_guard = proxy_gateway_startup_guard();
     let handler_calls = Arc::new(PublicHttpHandlerCallCounters::default());
@@ -39899,10 +40143,15 @@ fn spawn_legacy_as_proxy_http_gateway_configured_with_auth(
             if let Some(page_size) = list_page_size {
                 builder = builder.list_page_size(page_size);
             }
-            let server = builder
-                .as_proxy_typed("child", proxy, catalog)
-                .map_err(|error| format!("legacy as_proxy_typed install failed: {error}"))?
-                .build();
+            let server = if let Some(owner) = private_owner {
+                builder
+                    .auth_provider(private_proxy_provider())
+                    .as_proxy_typed_for_owner("child", proxy, catalog, 1, owner)
+            } else {
+                builder.as_proxy_typed("child", proxy, catalog)
+            }
+            .map_err(|error| format!("legacy as_proxy_typed install failed: {error}"))?
+            .build();
             let bound = match server.bind_http(&cx, "127.0.0.1:0").await {
                 Ok(bound) => bound,
                 Err(error) => {
@@ -39998,6 +40247,7 @@ fn spawn_legacy_as_proxy_http_gateway_configured(
         },
         strict_input,
         list_page_size,
+        None,
     )
 }
 
@@ -60802,6 +61052,93 @@ mod live_websocket_bind {
             );
 
             drop(client);
+            cx.set_cancel_requested(true);
+            listener.abort();
+            upstream.shutdown();
+        });
+    }
+
+    #[cfg(feature = "proxy")]
+    pub(super) fn private_state_roundtrip(probe: &PrivateStateProbe) {
+        let runtime = websocket_test_runtime();
+        runtime.block_on(async {
+            let cx = Cx::current().expect("owned websocket runtime");
+            let upstream = spawn_legacy_as_proxy_state_upstream();
+            let plan = ClientProtocolPlan::http(
+                ProtocolPolicy::LegacyOnly,
+                None,
+                Some(public_http_target(upstream.address(), "/sse")),
+                Some(public_http_target(upstream.address(), "/messages")),
+                "private-state".to_owned(),
+                "private-state".to_owned(),
+                "legacy-http-sse".to_owned(),
+                1,
+                1,
+                1,
+            )
+            .expect("upstream plan");
+            let retirement = McpRequestCancellation::new();
+            let install = |generation| {
+                let cx = cx.clone();
+                let plan = plan.clone();
+                let owner =
+                    private_proxy_owner(1).with_verification_cancellation(retirement.clone());
+                async move {
+                    let (client, catalog) =
+                        ProxyClient::connect_legacy_http_with_protocol_plan_and_catalog(
+                            cx,
+                            1,
+                            plan,
+                            ClientInfo {
+                                name: "private-state".to_owned(),
+                                version: "1.0.0".to_owned(),
+                            },
+                            ClientCapabilities::default(),
+                        )
+                        .await
+                        .expect("live state upstream");
+                    legacy_2024::ServerBuilder::new("private-state", "1.0.0")
+                        .auth_provider(private_proxy_provider())
+                        .as_proxy_typed_for_owner("child", client, catalog, generation, owner)
+                }
+            };
+            assert!(
+                matches!(install(2).await, Err(error) if error.code == McpErrorCode::InvalidParams),
+                "configuration change must reject the old upstream"
+            );
+            assert_eq!(upstream.handler_call_snapshot().tool, 0);
+            let gateway = install(1).await.expect("current generation").build();
+            let bound = gateway.bind_websocket(&cx, "127.0.0.1:0").await.expect("bind");
+            let address = bound.local_addr().expect("address");
+            let scope = cx.scope();
+            let listener = cx
+                .spawn_in(&scope, move |serve_cx| async move { bound.serve(&serve_cx).await })
+                .expect("serve");
+            let name = format!("child/{PUBLIC_HTTP_STATE_TOOL_NAME}");
+            for (credential, arguments, expected) in probe.steps(&retirement) {
+                let (response, stream) =
+                    websocket_upgrade_status(&cx, address, Some(credential)).await;
+                assert!(response.starts_with(b"HTTP/1.1 101"));
+                let transport = AsyncWsClientTransport::from_upgraded(stream);
+                let mut client = websocket_client_bounded(
+                    &cx,
+                    "private state initialize",
+                    legacy_2024::ClientBuilder::new()
+                        .client_info("state-probe", "1.0.0")
+                        .connect_websocket_with_cx(&cx, transport),
+                )
+                .await
+                .expect("authenticated exact-2024 peer");
+                let result = websocket_client_bounded(
+                    &cx,
+                    "private state call",
+                    client.call_tool(&cx, &name, arguments),
+                )
+                .await
+                .expect("tool result");
+                probe.check(&result, expected);
+            }
+            assert_eq!(upstream.handler_call_snapshot().tool, if probe.foreign { 2 } else { 4 });
             cx.set_cancel_requested(true);
             listener.abort();
             upstream.shutdown();

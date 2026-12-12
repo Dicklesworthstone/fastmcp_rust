@@ -1908,7 +1908,8 @@ impl ServerBuilder {
     /// to the server).
     ///
     /// All tools, resources, and prompts from the external server are registered
-    /// as proxy handlers with the specified prefix.
+    /// as proxy handlers with the specified prefix. All admitted callers share
+    /// that connection's state. For private state use [`Self::as_proxy_for_owner`].
     ///
     /// # Example
     ///
@@ -1942,6 +1943,26 @@ impl ServerBuilder {
         self.register_prefixed_typed_proxy_catalog(prefix, proxy_client, catalog)
     }
 
+    /// Discovers a fresh stdio client's catalog and limits forwarding to one
+    /// verified owner. Stdio clients use generation zero. Discovery is shared.
+    /// See [`Self::as_proxy_typed_for_owner`] for the owner lifetime contract.
+    ///
+    /// # Errors
+    ///
+    /// Rejects missing authentication, invalid bindings and discovery or
+    /// registration failures.
+    #[cfg(feature = "proxy")]
+    pub fn as_proxy_for_owner(
+        self,
+        prefix: &str,
+        client: fastmcp_client::Client,
+        owner: fastmcp_core::AuthContext,
+    ) -> Result<Self, fastmcp_core::McpError> {
+        let client = self.private_proxy_client(ProxyClient::from_client(client)?, owner, 0)?;
+        let catalog = client.catalog_typed()?;
+        self.register_prefixed_typed_proxy_catalog(prefix, client, catalog)
+    }
+
     /// Creates a prefixed proxy with an explicitly trusted finite Task lifetime
     /// contract for this upstream. Configure the contract before discovery can
     /// install a Tasks relay; it remains shared and immutable across clones.
@@ -1972,6 +1993,10 @@ impl ServerBuilder {
     /// carries a ModernHttp/LegacyHttpSse binding, so it must not be rebuilt
     /// through `from_client` (which labels the adapter as stdio).
     ///
+    /// All callers admitted to these handlers share the upstream connection
+    /// and any state retained by that connection. Use
+    /// [`Self::as_proxy_typed_for_owner`] for a private upstream.
+    ///
     /// # Errors
     ///
     /// Returns an error if the typed catalog is mixed-era or contradicts the
@@ -1986,6 +2011,51 @@ impl ServerBuilder {
         catalog: ProxyTypedCatalog,
     ) -> Result<Self, fastmcp_core::McpError> {
         self.register_prefixed_typed_proxy_catalog(prefix, proxy_client, catalog)
+    }
+
+    /// Registers a prefixed upstream for one authenticated owner.
+    ///
+    /// Configure [`Self::auth_provider`] first. Pass a fresh, exclusively held
+    /// client, its catalog and configuration generation, and a current verdict
+    /// from the same provider with a stable `session_owner`. Multiple downstream
+    /// sessions can then use the same upstream state. Replacing the owner or
+    /// the upstream generation requires a new binding. Expiry or revocation of
+    /// the original verdict retires access even if a later request is fresh.
+    ///
+    /// Registration publishes the catalog as usual. Only register definitions
+    /// suitable for discovery by the gateway's users. The owner check governs
+    /// forwarding and supplements normal request authentication and scope checks.
+    ///
+    /// # Errors
+    ///
+    /// Rejects missing authentication, stale or ownerless verdicts, aliased or
+    /// unbound clients, generation mismatches and ordinary typed catalog errors.
+    #[cfg(feature = "proxy")]
+    pub fn as_proxy_typed_for_owner(
+        self,
+        prefix: &str,
+        proxy_client: ProxyClient,
+        catalog: ProxyTypedCatalog,
+        generation: u64,
+        owner: fastmcp_core::AuthContext,
+    ) -> Result<Self, fastmcp_core::McpError> {
+        let client = self.private_proxy_client(proxy_client, owner, generation)?;
+        self.register_prefixed_typed_proxy_catalog(prefix, client, catalog)
+    }
+
+    #[cfg(feature = "proxy")]
+    fn private_proxy_client(
+        &self,
+        proxy_client: ProxyClient,
+        owner: fastmcp_core::AuthContext,
+        generation: u64,
+    ) -> Result<ProxyClient, fastmcp_core::McpError> {
+        if self.auth_provider.is_none() {
+            return Err(fastmcp_core::McpError::invalid_params(
+                "Private proxy requires a downstream authentication provider",
+            ));
+        }
+        proxy_client.bind_private_owner(owner, generation)
     }
 
     /// Copies nonempty upstream initialize/discover instructions onto this

@@ -1463,6 +1463,22 @@ and Tasks listeners require application-managed recovery.
 
 ### Proxy upstreams
 
+`as_proxy` and `as_proxy_typed` share a single upstream connection among
+admitted callers. Two inbound sessions can see the same state on a
+sessionful upstream. A prefix changes names only.
+
+For a private route, configure `auth_provider` first. Use
+`as_proxy_for_owner(prefix, stdio_client, owner)` or
+`as_proxy_typed_for_owner(prefix, proxy, catalog, generation, owner)`.
+Pass a fresh, exclusively held client and a verified `AuthContext` from
+the provider with its stable `session_owner` key. The generation must
+match the upstream binding. A changed owner or generation requires a fresh
+upstream. The original verdict's expiry and revocation still apply when the
+owner reconnects. Keep the catalog and server instructions suitable for all
+gateway users. The check governs forwarding, so exclude private results from
+any middleware cache that could answer before forwarding. Cross-transport
+verification of these opt-in methods is pending.
+
 A live modern `subscriptions/listen` can stay open on the same stdio
 `Client` while other requests complete. Call
 `Client::open_subscriptions_listener` and then
