@@ -6,7 +6,7 @@
 //! - Honors `--dry-run` by not touching the filesystem
 //! - Fails cleanly on invalid JSON configs
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::io::Read;
 #[cfg(unix)]
@@ -612,6 +612,7 @@ fn run_cli_with_home(home: &Path, args: &[&str]) -> Output {
     let mut command = Command::new(get_binary_path());
     command
         .args(args)
+        .current_dir(home)
         .env("FASTMCP_CHECK_FOR_UPDATES", "0")
         .env("HOME", home)
         .env("USERPROFILE", home) // used as fallback for cursor path on non-unix
@@ -757,19 +758,205 @@ fn claude_path(home: &Path) -> PathBuf {
     home.join(".config/Claude/claude_desktop_config.json")
 }
 
+#[cfg(target_os = "macos")]
+fn claude_path(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/Claude/claude_desktop_config.json")
+}
+
 #[cfg(target_os = "linux")]
 fn claude_path_in_config_home(config_home: &Path) -> PathBuf {
     config_home.join("Claude/claude_desktop_config.json")
 }
 
-#[cfg(target_os = "linux")]
 fn cursor_path(home: &Path) -> PathBuf {
     home.join(".cursor/mcp.json")
 }
 
-#[cfg(target_os = "linux")]
 fn cline_path(home: &Path) -> PathBuf {
     home.join(".cline/data/settings/cline_mcp_settings.json")
+}
+
+type ClientPath = fn(&Path) -> PathBuf;
+const CLIENTS: [(&str, ClientPath); 3] = [
+    ("claude", claude_path),
+    ("cursor", cursor_path),
+    ("cline", cline_path),
+];
+
+fn install_args(target: &str) -> [&str; 7] {
+    [
+        "install",
+        "--target",
+        target,
+        "--protocol-policy",
+        "modern-only",
+        "probe",
+        "/bin/echo",
+    ]
+}
+
+fn private_registry(target: &str, client_path: ClientPath) -> (TestTempDir, PathBuf) {
+    let home = mktemp_home(target);
+    let path = client_path(&home);
+    let mut args = install_args(target).to_vec();
+    args.push("--dry-run");
+    let preview = run_cli_with_home(&home, &args);
+    assert!(preview.status.success(), "{target} preview failed");
+    assert!(
+        stdout_str(&preview)
+            .lines()
+            .next()
+            .is_some_and(|line| line.ends_with(&format!("{}:", path.display()))),
+        "{target} preview did not select the private registry"
+    );
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+    (home, path)
+}
+
+fn registry_snapshot(path: &Path) -> (Vec<u8>, u64, SystemTime, Vec<std::ffi::OsString>) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = std::fs::symlink_metadata(path).unwrap();
+    assert!(metadata.is_file());
+    let mut names = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    names.sort();
+    (
+        std::fs::read(path).unwrap(),
+        metadata.ino(),
+        metadata.modified().unwrap(),
+        names,
+    )
+}
+
+#[test]
+fn install_list_roundtrip_three_targets() {
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        let install = run_cli_with_home(&home, &install_args(target));
+        assert!(install.status.success(), "{target}: {}", stderr_str(&install));
+        let document: serde_json::Value = serde_json::from_str(&read_to_string(&path)).unwrap();
+        let entry = &document["mcpServers"]["probe"];
+        let transport = if target == "cline" {
+            assert!(entry.get("env").is_none());
+            &entry["transport"]
+        } else {
+            entry
+        };
+        assert_eq!(transport["command"], "/bin/echo");
+        assert_eq!(transport["env"]["FASTMCP_PROTOCOL_POLICY"], "modern-only");
+
+        // The same working directory must yield different sets depending on
+        // whether the user explicitly requested one installed client.
+        write_secure_config_fixture(
+            &home.join("mcp.json"),
+            r#"{"servers":{"local":{"command":"/bin/echo"}}}"#,
+        );
+        for explicit in [true, false] {
+            let mut args = vec!["list", "--format", "json", "--verbose"];
+            if explicit {
+                args.extend(["--target", target]);
+            }
+            let output = run_cli_with_home(&home, &args);
+            assert!(output.status.success(), "{target}: {}", stderr_str(&output));
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let servers = result["servers"].as_array().unwrap();
+            assert_eq!(servers.len(), if explicit { 1 } else { 2 }, "{target}");
+            let installed = servers.iter().find(|s| s["name"] == "probe").unwrap();
+            assert!(installed["source"].as_str().unwrap().eq_ignore_ascii_case(target));
+            assert_eq!(installed["env"]["FASTMCP_PROTOCOL_POLICY"], "<redacted>");
+            assert_eq!(servers.iter().any(|s| s["name"] == "local"), !explicit);
+        }
+    }
+}
+
+#[test]
+fn install_list_repeat_is_an_exact_noop() {
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        let args = install_args(target);
+        assert!(run_cli_with_home(&home, &args).status.success());
+        let before = registry_snapshot(&path);
+        assert_eq!(before.3.len(), 1);
+        let repeat = run_cli_with_home(&home, &args);
+        assert!(repeat.status.success(), "{target}: {}", stderr_str(&repeat));
+        assert_eq!(registry_snapshot(&path), before, "{target}");
+    }
+}
+
+#[test]
+fn install_list_malformed_preserves_state() {
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        write_secure_config_fixture(&path, r#"{"mcpServers":{"probe":"private-canary""#);
+        let before = registry_snapshot(&path);
+        let install = run_cli_with_home(&home, &install_args(target));
+        let list = run_cli_with_home(
+            &home,
+            &["list", "--target", target, "--format", "json", "-v"],
+        );
+        for output in [install, list] {
+            assert!(!output.status.success(), "{target}");
+            assert!(output.stdout.is_empty(), "{target}");
+            assert!(!stderr_str(&output).contains("private-canary"));
+        }
+        assert!(registry_snapshot(&path) == before, "{target} registry changed");
+    }
+}
+
+#[test]
+fn install_list_preserves_unrelated_environment_without_printing_values() {
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        let transport = serde_json::json!({
+            "type": "stdio", "command": "/old", "env": {"KEEP": "private-value"}
+        });
+        let entry = if target == "cline" {
+            serde_json::json!({"transport": transport})
+        } else {
+            transport
+        };
+        let document = serde_json::json!({"mcpServers": {"probe": entry}});
+        write_secure_config_fixture(&path, document.to_string());
+        let install = run_cli_with_home(&home, &install_args(target));
+        assert!(install.status.success(), "{target} merge failed");
+        let saved: serde_json::Value = serde_json::from_str(&read_to_string(&path)).unwrap();
+        let entry = &saved["mcpServers"]["probe"];
+        let environment = &entry.get("transport").unwrap_or(entry)["env"];
+        assert_eq!(environment["KEEP"], "private-value");
+        assert_eq!(environment["FASTMCP_PROTOCOL_POLICY"], "modern-only");
+        let list = run_cli_with_home(
+            &home,
+            &["list", "--target", target, "--format", "json", "-v"],
+        );
+        assert!(list.status.success(), "{target} list failed");
+        let result: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+        assert_eq!(result["servers"][0]["env"]["KEEP"], "<redacted>");
+        for output in [install, list] {
+            assert!(!stdout_str(&output).contains("private-value"));
+            assert!(!stderr_str(&output).contains("private-value"));
+        }
+    }
+}
+
+#[test]
+fn list_distinguishes_an_absent_client_from_a_dangling_config() {
+    let (home, path) = private_registry("cursor", cursor_path);
+    let args = ["list", "--target", "cursor", "--format", "json"];
+    let absent = run_cli_with_home(&home, &args);
+    assert!(absent.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&absent.stdout).unwrap();
+    assert_eq!(result["servers"], serde_json::json!([]));
+    create_secure_fixture_directory(&home, path.parent().unwrap());
+    std::os::unix::fs::symlink(home.join("missing.json"), &path).unwrap();
+    let invalid = run_cli_with_home(&home, &args);
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    assert!(path.is_symlink());
 }
 
 #[cfg(target_os = "linux")]

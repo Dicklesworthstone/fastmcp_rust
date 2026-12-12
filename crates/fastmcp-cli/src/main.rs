@@ -860,11 +860,11 @@ enum Commands {
 
     /// List configured MCP servers.
     ///
-    /// Scans configuration files for known MCP clients (Claude Desktop, Cursor, Cline)
-    /// and lists all registered servers.
+    /// By default, scans Claude Desktop, Cursor, Cline and project-local
+    /// mcp.json and mcp.toml files. Use --target to list just one client.
     List {
-        /// Target client to list servers from (claude, cursor, cline).
-        /// If not specified, lists from all detected clients.
+        /// List only this client (claude, cursor, cline). With --config,
+        /// interpret the selected file using this client's format.
         #[arg(long, short = 't')]
         target: Option<InstallTarget>,
 
@@ -3352,18 +3352,21 @@ fn read_destination_snapshot_at(
     )))
 }
 
-fn read_bounded_config(path: &Path, source_name: &str) -> McpResult<String> {
+fn read_optional_config(path: &Path, source_name: &str) -> McpResult<Option<String>> {
     let context = format!("{} config", sanitize_terminal_text(source_name));
     let snapshot = read_destination_snapshot(path, &context, CONFIG_INPUT_MAX_BYTES)?;
     let DestinationSnapshot::Existing(snapshot) = snapshot else {
-        return Err(config_read_error(
-            path,
-            source_name,
-            &io::Error::from(io::ErrorKind::NotFound),
-        ));
+        return Ok(None);
     };
     String::from_utf8(snapshot.bytes)
+        .map(Some)
         .map_err(|_| invalid_config_document(path, source_name, "file must contain valid UTF-8"))
+}
+
+fn read_bounded_config(path: &Path, source_name: &str) -> McpResult<String> {
+    read_optional_config(path, source_name)?.ok_or_else(|| {
+        config_read_error(path, source_name, &io::Error::from(io::ErrorKind::NotFound))
+    })
 }
 
 fn json_parse_error(
@@ -3870,22 +3873,21 @@ fn cmd_list(
                     continue;
                 }
             };
-            if path.exists() {
-                let result = load_servers_from_client_config(&path, name, t, &mut servers);
-                if explicit_target {
-                    result?;
-                } else if let Err(error) = result {
-                    write_cli_warning(&format!(
-                        "failed to load {} config at {}: {error}",
-                        sanitize_terminal_text(name),
-                        sanitize_config_path(&path)
-                    ));
-                }
+            let result = load_servers_from_client_config(&path, name, t, &mut servers);
+            if explicit_target {
+                result?;
+            } else if let Err(error) = result {
+                write_cli_warning(&format!(
+                    "failed to load {} config at {}: {error}",
+                    sanitize_terminal_text(name),
+                    sanitize_config_path(&path)
+                ));
             }
         }
 
-        // Load from project-local configs
-        load_project_local_servers(&mut servers);
+        if !explicit_target {
+            load_project_local_servers(&mut servers);
+        }
     }
 
     // Output based on format
@@ -4514,7 +4516,11 @@ fn load_servers_from_client_config(
     target: InstallTarget,
     servers: &mut Vec<ServerEntry>,
 ) -> McpResult<()> {
-    let content = read_bounded_config(path, source_name)?;
+    // A client need not be installed. Use one bounded read so lookup errors
+    // and dangling links cannot masquerade as an absent registry.
+    let Some(content) = read_optional_config(path, source_name)? else {
+        return Ok(());
+    };
 
     let json: serde_json::Value = serde_json::from_str(&content)
         .map_err(|error| json_parse_error(path, source_name, &error))?;
