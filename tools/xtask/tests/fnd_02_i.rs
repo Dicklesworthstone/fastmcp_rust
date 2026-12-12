@@ -448,7 +448,7 @@ fn checker_binary_requires_the_claimed_issue_and_a_joined_plan() {
         .as_secs();
     let lease = fixture.root.join("lease.toml");
     let declaration = fixture.root.join("claim.toml");
-    let run = |mode: &str, issue: &str, declared: &str| {
+    let run = |mode: &str, issue: &str, declared: &str, claim: Option<u64>, extra: &[&str]| {
         fs::write(&declaration, format!(
             "schema = '{DECLARATION_SCHEMA}'\nproject_key = '/repo'\nagent_name = 'Agent'\n\
              issue_id = '{declared}'\npaths = ['tools/xtask/src/main.rs']\n"
@@ -461,35 +461,66 @@ fn checker_binary_requires_the_claimed_issue_and_a_joined_plan() {
              history = [{{ at = {now}, until = {until} }}]\n"
         )).unwrap();
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_fastmcp-xtask"));
-        command.current_dir(&fixture.root).args(["plan-tracker-check", mode]);
+        command
+            .current_dir(&fixture.root)
+            .args(["plan-tracker-check", mode]);
         if !issue.is_empty() {
             command.arg(issue);
         }
         command
-            .arg("--declaration-json").arg(&declaration)
-            .arg("--reservations-json").arg(&lease)
-            .arg("--claimed-at").arg(now.to_string())
-            .output()
-            .unwrap()
+            .arg("--declaration-json")
+            .arg(&declaration)
+            .arg("--reservations-json")
+            .arg(&lease);
+        if let Some(seconds) = claim {
+            command.arg("--claimed-at").arg(seconds.to_string());
+        }
+        command.args(extra).output().unwrap()
     };
     let export = fs::read(fixture.root.join(BEADS_EXPORT_PATH)).unwrap();
     for mode in ["all", "preclaim", "preclose"] {
         let issue = if mode == "all" { "" } else { "bd-a" };
-        let pass = run(mode, issue, "bd-a");
-        assert!(pass.status.success(), "{}", String::from_utf8_lossy(&pass.stderr));
+        let pass = run(mode, issue, "bd-a", Some(now), &[]);
+        assert!(
+            pass.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pass.stderr)
+        );
         let stdout = String::from_utf8(pass.stdout).unwrap();
         for (id, name) in I_SUBCASES {
             assert!(stdout.contains(&format!("{id} {name} Pass diagnostics=0")));
         }
         if mode != "all" {
-            let wrong = run(mode, "bd-b", "bd-a");
+            let wrong = run(mode, "bd-b", "bd-a", Some(now), &[]);
             assert!(!wrong.status.success());
             assert!(String::from_utf8_lossy(&wrong.stderr).contains("does not match"));
-            let missing = run(mode, "bd-absent", "bd-absent");
+            let missing = run(mode, "bd-absent", "bd-absent", Some(now), &[]);
             assert!(!missing.status.success());
             assert!(String::from_utf8_lossy(&missing.stderr).contains("absent from the tracker"));
         }
     }
+    for extra in [
+        &["--claimed-at", "0"][..],
+        &["--declaration-json", "missing.toml"],
+        &["--reservations-json", "missing.toml"],
+        &["--unknown", "anything"],
+        &["--claimed-at"],
+        &["bd-b"],
+    ] {
+        let bad = run("preclose", "bd-a", "bd-a", Some(now), extra);
+        assert!(!bad.status.success(), "{extra:?}");
+        assert!(bad.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("usage:"));
+    }
+    let absent = run("preclose", "bd-a", "bd-a", None, &[]);
+    assert!(!absent.status.success());
+    assert!(String::from_utf8_lossy(&absent.stderr).contains("--claimed-at is required"));
+    let future = run("preclose", "bd-a", "bd-a", Some(now + 1), &[]);
+    assert!(!future.status.success());
+    assert!(
+        String::from_utf8_lossy(&future.stdout)
+            .contains("FND-02-B-03 mode-golden-mutation-preclose Fail")
+    );
     // A still reads its exact, recorded bytes at a different location.
     // B alone sees a second plan. Neither independent slice detects the split.
     let registry = fixture.root.join(plan_tracker::SOURCES_PATH);
@@ -497,7 +528,7 @@ fn checker_binary_requires_the_claimed_issue_and_a_joined_plan() {
     fs::write(fixture.root.join("first.md"), FIXTURE_PLAN).unwrap();
     fs::write(&registry, text.replacen(PLAN_PATH, "first.md", 1)).unwrap();
     fs::write(fixture.root.join(PLAN_PATH), format!("{FIXTURE_PLAN}\n")).unwrap();
-    let mixed = run("all", "", "bd-a");
+    let mixed = run("all", "", "bd-a", Some(now), &[]);
     assert!(!mixed.status.success());
     assert!(String::from_utf8_lossy(&mixed.stdout)
         .contains("FND-02-I-03 all-mode-joined-projection Fail"));

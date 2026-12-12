@@ -159,6 +159,20 @@ pub fn validate(
 ) -> Report {
     let mut report = Report::new();
 
+    for (field, value) in [
+        ("project_key", &declaration.project_key),
+        ("agent_name", &declaration.agent_name),
+        ("issue_id", &declaration.issue_id),
+    ] {
+        if value.trim().is_empty() {
+            report.push(Diagnostic::new(
+                Code::ReservationDeclarationMismatch,
+                &declaration.issue_id,
+                field,
+                "reservation identity must be present",
+            ));
+        }
+    }
     if declaration.paths.is_empty() {
         report.push(Diagnostic::new(
             Code::ReservationDeclarationMismatch,
@@ -167,8 +181,17 @@ pub fn validate(
             "a declaration with no path cannot certify ownership",
         ));
     }
+    let mut declared = BTreeSet::new();
     for path in &declaration.paths {
-        if path == "**" || path == "." || path.is_empty() {
+        if !declared.insert(path.as_str()) {
+            report.push(Diagnostic::new(
+                Code::ReservationDuplicate,
+                &declaration.issue_id,
+                "paths",
+                format!("{path:?} is declared twice"),
+            ));
+        }
+        if path == "**" || path == "." || path.trim().is_empty() {
             report.push(Diagnostic::new(
                 Code::ReservationPathTooBroad,
                 &declaration.issue_id,
@@ -237,7 +260,14 @@ pub fn validate(
                 ),
             ));
         }
-        if !seen_leases.insert(lease.lease_id.as_str()) {
+        if lease.lease_id.trim().is_empty() {
+            report.push(Diagnostic::new(
+                Code::ReservationDeclarationMismatch,
+                &declaration.issue_id,
+                "lease_id",
+                "a reservation requires a lease id",
+            ));
+        } else if !seen_leases.insert(lease.lease_id.as_str()) {
             report.push(Diagnostic::new(
                 Code::ReservationDuplicate,
                 &lease.lease_id,
@@ -276,29 +306,25 @@ pub fn validate(
                 Code::ReservationExpired,
                 &lease.lease_id,
                 "expires_at",
-                format!("expired {}s ago", now - lease.expires_at),
+                format!("expired {}s ago", now.abs_diff(lease.expires_at)),
             ));
             continue;
         }
-        if pass == Pass::Claim && lease.expires_at - now < MIN_REMAINING_SECONDS_AT_CLAIM {
+        let remaining = lease.expires_at.saturating_sub(now);
+        if pass == Pass::Claim && remaining < MIN_REMAINING_SECONDS_AT_CLAIM {
             report.push(Diagnostic::new(
                 Code::ReservationInsufficientRemaining,
                 &lease.lease_id,
                 "expires_at",
-                format!(
-                    "{}s remaining is below {MIN_REMAINING_SECONDS_AT_CLAIM}",
-                    lease.expires_at - now
-                ),
+                format!("{remaining}s remaining is below {MIN_REMAINING_SECONDS_AT_CLAIM}"),
             ));
         }
     }
 
     // Exact set equality between declared paths and observed leases.
-    let declared: BTreeSet<&str> = declaration.paths.iter().map(String::as_str).collect();
-    let observed: BTreeSet<&str> = snapshot.leases.iter().map(|l| l.path.as_str()).collect();
-    if pass != Pass::DeclarationOnly && declared != observed {
-        let missing: Vec<&&str> = declared.difference(&observed).collect();
-        let extra: Vec<&&str> = observed.difference(&declared).collect();
+    if pass != Pass::DeclarationOnly && declared != seen_paths {
+        let missing: Vec<_> = declared.difference(&seen_paths).collect();
+        let extra: Vec<_> = seen_paths.difference(&declared).collect();
         report.push(Diagnostic::new(
             Code::ReservationDeclarationMismatch,
             &declaration.issue_id,
@@ -312,7 +338,9 @@ pub fn validate(
     // fabricated reacquisition history.
     if pass == Pass::Close {
         for lease in &snapshot.leases {
-            if let Some(gap) = first_history_gap(&lease.history, claimed_at, now) {
+            if let Some(gap) =
+                first_history_gap(&lease.history, claimed_at, now, snapshot.generated_at)
+            {
                 report.push(Diagnostic::new(
                     Code::ReservationRenewalGap,
                     &lease.lease_id,
@@ -327,7 +355,10 @@ pub fn validate(
 }
 
 /// Find the first discontinuity in a lease history covering `[from, to]`.
-fn first_history_gap(history: &[Renewal], from: i64, to: i64) -> Option<String> {
+fn first_history_gap(history: &[Renewal], from: i64, to: i64, observed: i64) -> Option<String> {
+    if from > observed || from > to {
+        return Some(format!("claim at {from} is later than the available evidence"));
+    }
     let Some(first) = history.first() else {
         return Some("no lease history covers the claim-to-close interval".to_owned());
     };
@@ -337,14 +368,22 @@ fn first_history_gap(history: &[Renewal], from: i64, to: i64) -> Option<String> 
             first.at
         ));
     }
-    let mut covered_until = first.until;
-    for renewal in history.iter().skip(1) {
+    let mut previous = first.at;
+    let mut covered_until = first.at;
+    for renewal in history {
+        if renewal.at < previous || renewal.at > observed || renewal.at >= renewal.until {
+            return Some(format!(
+                "invalid or out-of-order renewal {}..{} in snapshot at {observed}",
+                renewal.at, renewal.until
+            ));
+        }
         if renewal.at > covered_until {
             return Some(format!(
                 "coverage lapsed between {covered_until} and {}",
                 renewal.at
             ));
         }
+        previous = renewal.at;
         covered_until = covered_until.max(renewal.until);
     }
     if covered_until < to {
@@ -623,6 +662,58 @@ mod tests {
             },
         ];
         assert!(validate(&declaration(), Some(&contiguous), Pass::Close, NOW, CLAIMED).is_clean());
+    }
+
+    #[test]
+    fn close_requires_observable_ordered_intervals() {
+        let check = |s: &ReservationSnapshot, claim| {
+            validate(&declaration(), Some(s), Pass::Close, NOW, claim)
+        };
+        let mut s = snapshot();
+        let observed = s.generated_at;
+        assert!(check(&s, observed).is_clean());
+        for claim in [observed + 1, NOW + 1, i64::MAX] {
+            assert!(check(&s, claim).has(Code::ReservationRenewalGap));
+        }
+
+        // The first interval alone already covers the entire window. A bad
+        // second observation must still invalidate the supplied history.
+        s.leases[0].history.push(Renewal {
+            at: observed,
+            until: NOW + 7200,
+        });
+        assert!(check(&s, CLAIMED).is_clean());
+        for (at, until) in [
+            (CLAIMED - 11, NOW + 7200),
+            (observed + 1, NOW + 7200),
+            (observed, observed),
+            (observed, observed - 1),
+        ] {
+            s.leases[0].history[1] = Renewal { at, until };
+            assert!(check(&s, CLAIMED).has(Code::ReservationRenewalGap));
+        }
+    }
+
+    #[test]
+    fn reservation_identity_and_time_boundaries() {
+        let check = |d: &Declaration, s: &ReservationSnapshot| {
+            validate(d, Some(s), Pass::Claim, NOW, CLAIMED)
+        };
+        let mut d = declaration();
+        let mut s = snapshot();
+        assert!(check(&d, &s).is_clean());
+        d.paths.push(d.paths[0].clone());
+        assert!(check(&d, &s).has(Code::ReservationDuplicate));
+        d = declaration();
+        d.agent_name.clear();
+        s.agent_name.clear();
+        assert!(check(&d, &s).has(Code::ReservationDeclarationMismatch));
+        s = snapshot();
+        s.leases[0].lease_id = " ".to_owned();
+        assert!(check(&declaration(), &s).has(Code::ReservationDeclarationMismatch));
+        s = snapshot();
+        s.leases[0].expires_at = i64::MIN;
+        assert!(check(&declaration(), &s).has(Code::ReservationExpired));
     }
 
     #[test]
