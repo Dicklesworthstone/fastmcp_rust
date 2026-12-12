@@ -169,6 +169,27 @@ fn prt_01_security_admission_positive() {
 }
 
 #[test]
+fn prt_01_security_document_preserves_value_shape() {
+    let literal = br#"{"items":[{"label":"$serde_json::private::Number","value":123}]}"#;
+    for kind in SecurityDocumentKind::all() {
+        let members = admit_security_document_object(kind, literal).unwrap();
+        assert_eq!(members["items"][0]["label"], "$serde_json::private::Number");
+        assert_eq!(members["items"][0]["value"], 123);
+        for document in [
+            br#"{"items":[{"\u0024serde_json::private::Number":"123"}]}"#.as_slice(),
+            br#"{"items":[{"$serde_json::private::RawValue":"123"}]}"#,
+        ] {
+            let failure = admit_security_document(kind, document).unwrap_err();
+            assert_eq!(failure.error(), RawJsonAdmissionError::ReservedObjectMember);
+            assert_eq!(
+                admit_security_document_object(kind, document),
+                Err(SecurityAdmissionError::Document(failure))
+            );
+        }
+    }
+}
+
+#[test]
 fn prt_01_security_admission_planted_negative() {
     // Every class refuses a duplicate member, one variable off its own
     // admitted representative.

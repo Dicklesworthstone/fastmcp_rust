@@ -2655,6 +2655,39 @@ fn e2e_cli_operations_http_invoke_read_and_prompt_once() {
 }
 
 #[test]
+fn e2e_cli_operations_refuse_ambiguous_result_values() {
+    for (reading, accepted) in [
+        (r#"{"label":"$serde_json::private::Number","amount":1.2300}"#, true),
+        (r#"{"\u0024serde_json::private::Number":"123"}"#, false),
+        (r#"{"$serde_json::private::RawValue":"123"}"#, false),
+        (r#"{"a":1,"$serde_json::private::Number":"123"}"#, false),
+    ] {
+        let result = format!(
+            r#"{{"resultType":"complete","content":[],"structuredContent":{{"reading":{reading}}}}}"#
+        );
+        let stdio = run_stdio_operation_fixture("call", "echo", Some("{}"), "result", &result);
+        let stdio_wire = observed_protocol_wire(&stdio);
+        let (http, http_wire) =
+            run_http_operation_fixture("call", "echo", Some("{}"), "result", &result, true);
+        for (output, wire) in [(stdio, stdio_wire), (http, http_wire)] {
+            assert_eq!(wire.len(), 2, "one discovery and one call only");
+            assert_eq!(wire[1]["method"], "tools/call");
+            assert_eq!(output.status.success(), accepted, "{}", stderr_str(&output));
+            let rendered: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            if accepted {
+                let value = &rendered["structuredContent"]["reading"];
+                assert_eq!(value["label"], "$serde_json::private::Number");
+                assert_eq!(value["amount"].to_string(), "1.2300");
+            } else {
+                assert_eq!(rendered["exitCode"], 1);
+                assert!(rendered.get("structuredContent").is_none());
+                assert!(!stdout_str(&output).contains("$serde_json"));
+            }
+        }
+    }
+}
+
+#[test]
 fn e2e_cli_operations_refuse_invalid_arguments_and_resource_before_contact() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());

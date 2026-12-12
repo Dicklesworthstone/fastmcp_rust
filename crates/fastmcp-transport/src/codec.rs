@@ -599,6 +599,13 @@ fn decode_raw_request_id(
     let token = frame.get(start..end).ok_or_else(|| {
         <serde_json::Error as serde::de::Error>::custom("invalid JSON-RPC id token span")
     })?;
+    // This also runs during error recovery, when value admission may have
+    // refused the ID itself. Never reinterpret an object as an echoable ID.
+    if !matches!(token.first().copied(), Some(b'"' | b'-' | b'0'..=b'9')) {
+        return Err(<serde_json::Error as serde::de::Error>::custom(
+            "JSON-RPC id must be a string or mathematical integer",
+        ));
+    }
     if token.first() == Some(&b'"') && token.len() > MAX_JSONRPC_STRING_ID_ENCODED_BYTES {
         return Err(<serde_json::Error as serde::de::Error>::custom(
             "JSON-RPC string id exceeds raw encoded byte limit",
@@ -879,9 +886,9 @@ impl Codec {
             return Err(CodecError::MessageTooLarge(frame.len()));
         }
         // The protocol-owned admission is authoritative and runs first. Its
-        // grammar and limits equal the local scanner's, and it adds the BOM and
-        // top-level-object rules, so every frame it admits the local scanner
-        // would admit with the same top-level members. An admitted frame is
+        // grammar and limits equal the local scanner's, and it adds the BOM,
+        // reserved member and root object rules. The local scanner would
+        // admit the same top-level members. An admitted frame is
         // classified from the members that single pass recorded; only a refused
         // frame is scanned again, so its diagnostic stays direction-safe.
         match admit_raw_jsonrpc_envelope(frame, self.max_message_size) {
@@ -921,6 +928,11 @@ impl Codec {
         };
         match classify_envelope(frame, envelope, forced_kind) {
             Err(error) => error,
+            // The JSON syntax is valid. Preserve a recoverable request ID,
+            // but never answer a response with another response.
+            Ok(admission) if refusal == RawJsonAdmissionError::ReservedObjectMember => {
+                invalid_message_codec_error(admission.kind, admission.request_id, refusal)
+            }
             Ok(_) => CodecError::Json(<serde_json::Error as serde::de::Error>::custom(
                 refusal.to_string(),
             )),
@@ -2001,6 +2013,59 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn value_marker_refusals_keep_direction_and_reset_framing() {
+        let mut codec = Codec::new();
+        let request = br#"{"jsonrpc":"2.0","method":"m","params":{"\u0024serde_json::private::Number":"123"},"id":7}"#;
+        let response = br#"{"jsonrpc":"2.0","result":{"data":{"$serde_json::private::RawValue":"123"}},"id":7}"#;
+        for result in [
+            codec.decode_complete_request(request).unwrap_err(),
+            codec.decode_complete_message(request).unwrap_err(),
+        ] {
+            assert!(matches!(
+                result,
+                CodecError::InvalidMessage {
+                    kind: InvalidMessageKind::Request,
+                    request_id: Some(RequestId::Number(7)),
+                    ..
+                }
+            ));
+        }
+        for invalid in [
+            br#"{"jsonrpc":"2.0","method":"m","id":{"$serde_json::private::Number":"7"}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","method":"m","id":{"$serde_json::private::RawValue":"7"},"params":{"x":1,"x":1}}"#,
+        ] {
+            assert!(matches!(
+                codec.decode_complete_message(invalid),
+                Err(CodecError::InvalidMessage {
+                    kind: InvalidMessageKind::Request,
+                    request_id: None,
+                    ..
+                })
+            ));
+        }
+        assert!(codec.decode(response).unwrap().is_empty());
+        assert!(matches!(
+            codec.decode(b"\n"),
+            Err(CodecError::InvalidMessage {
+                kind: InvalidMessageKind::Response,
+                request_id: None,
+                ..
+            })
+        ));
+        let valid = br#"{"jsonrpc":"2.0","result":{"data":"$serde_json::private::RawValue"},"id":7}"#;
+        assert!(codec.decode(valid).unwrap().is_empty());
+        let messages = codec.decode(b"\n").unwrap();
+        let [JsonRpcMessage::Response(reply)] = messages.as_slice() else {
+            panic!("expected only the valid response");
+        };
+        assert_eq!(reply.id, Some(RequestId::Number(7)));
+        assert_eq!(
+            reply.result.as_ref().unwrap()["data"],
+            "$serde_json::private::RawValue"
+        );
     }
 
     #[test]

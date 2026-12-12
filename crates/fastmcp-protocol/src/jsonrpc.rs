@@ -232,12 +232,13 @@ pub(crate) fn encode_admitted_json<T: Serialize + ?Sized>(
 /// limits prevent duplicate-member ambiguity and bound recursive parsing,
 /// decoded string bytes, and numeric lexemes before `serde_json` receives the
 /// document. Only one top-level object is admitted; JSON-RPC batch arrays are
-/// rejected deliberately.
+/// rejected deliberately. Member names that would let the value decoder
+/// reinterpret an object as a scalar are refused before materialization.
 pub fn admit_raw_jsonrpc_document(
     bytes: &[u8],
     document_byte_limit: usize,
 ) -> Result<(), RawJsonAdmissionError> {
-    admit_raw_json_document(bytes, document_byte_limit, RawJsonTopLevel::JsonRpcObject)
+    admit_raw_json_for_value(bytes, document_byte_limit, RawJsonTopLevel::JsonRpcObject)
         .map_err(RawJsonAdmissionFailure::into)
 }
 
@@ -285,7 +286,10 @@ fn contains_byte_order_mark(bytes: &[u8]) -> bool {
     false
 }
 
-/// Admit one complete raw JSON document before any typed decoding.
+/// Admit one complete raw JSON document for structural consumers.
+///
+/// For decoding through `serde_json::Value`, use [`admit_raw_json_for_value`]
+/// so private decoder tokens cannot change the type of an object.
 ///
 /// This is the single bounded streaming pass every FastMCP JSON consumer
 /// shares. It is deliberately not a JSON-RPC-only serde hook: the caller
@@ -309,7 +313,7 @@ pub fn admit_raw_json_document(
     scan_raw_json_document(bytes, document_byte_limit, top_level, ScanMode::Document)
 }
 
-/// Apply raw admission before editing a document through `serde_json::Value`.
+/// Apply raw admission before materializing a document through `serde_json::Value`.
 /// With arbitrary precision and raw values enabled, the decoder can interpret
 /// an object with a private member name as a number or another JSON value.
 /// Reject these names in any position because rewriting may reorder members.
@@ -588,7 +592,7 @@ impl<'a, 'm> RawJsonScanner<'a, 'm> {
             // refusal names the member it refused, and stays on the path for
             // the whole member value so a nested refusal is located exactly.
             self.path.push(RawJsonPathSegment::Member(name.clone()));
-            if matches!(self.mode, ScanMode::SerdeValue)
+            if matches!(self.mode, ScanMode::SerdeValue | ScanMode::Envelope(_))
                 && matches!(
                     name.as_str(),
                     SERDE_JSON_NUMBER_TOKEN | SERDE_JSON_RAW_VALUE_TOKEN
@@ -1402,7 +1406,7 @@ impl JsonRpcRequest {
         params: String,
         document_byte_limit: usize,
     ) -> Result<Self, JsonRpcAdmissionError> {
-        admit_raw_json_document(
+        admit_raw_json_for_value(
             params.as_bytes(),
             document_byte_limit,
             RawJsonTopLevel::AnyValue,
@@ -1815,7 +1819,7 @@ impl JsonRpcResponse {
         result: String,
         document_byte_limit: usize,
     ) -> Result<Self, JsonRpcAdmissionError> {
-        admit_raw_json_document(
+        admit_raw_json_for_value(
             result.as_bytes(),
             document_byte_limit,
             RawJsonTopLevel::AnyValue,
@@ -2114,6 +2118,77 @@ mod tests {
                     .unwrap_err()
                     .error(),
                 RawJsonAdmissionError::ReservedObjectMember
+            );
+        }
+    }
+
+    #[test]
+    fn strict_rpc_rejects_value_markers_before_materialization() {
+        let mut frames = AdmittedFrames::default();
+        let good = br#"{"jsonrpc":"2.0","method":"m","params":{"a":["$serde_json::private::Number",1.2300]},"id":1}"#;
+        admit_frame(&mut frames, good).unwrap();
+        let before = frames.clone();
+        let reserved = RawJsonAdmissionError::ReservedObjectMember;
+        let request = br#"{"jsonrpc":"2.0","method":"m","params":{"a":[{"\u0024serde_json::private::Number":"123"},1.2300]},"id":1}"#;
+        let result = br#"{"jsonrpc":"2.0","result":{"reading":{"$serde_json::private::Number":"123"}},"id":1}"#;
+        let error = br#"{"jsonrpc":"2.0","error":{"code":-1,"message":"m","data":{"a":1,"$serde_json::private::Raw\u0056alue":"123"}},"id":1}"#;
+        for frame in [request.as_slice(), result, error] {
+            assert_eq!(admit_raw_jsonrpc_document(frame, frame.len()), Err(reserved));
+            assert_eq!(admit_raw_jsonrpc_envelope(frame, frame.len()), Err(reserved));
+            assert_eq!(
+                admit_frame(&mut frames, frame).unwrap_err(),
+                JsonRpcAdmissionError::Raw(reserved)
+            );
+            assert_eq!(frames, before);
+        }
+        assert_eq!(
+            JsonRpcRequest::decode_strict_with_raw_params(request, request.len()).unwrap_err(),
+            JsonRpcAdmissionError::Raw(reserved)
+        );
+        for frame in [result.as_slice(), error] {
+            assert_eq!(
+                decode_strict_jsonrpc_response(frame, frame.len()).unwrap_err(),
+                JsonRpcAdmissionError::Raw(reserved)
+            );
+        }
+        let (_, source) = JsonRpcRequest::decode_strict_with_raw_params(good, good.len()).unwrap();
+        assert_eq!(
+            source.as_deref(),
+            Some(r#"{"a":["$serde_json::private::Number",1.2300]}"#)
+        );
+    }
+
+    #[test]
+    fn raw_rpc_constructors_reject_value_markers() {
+        let valid = r#"{"reading":{"label":"$serde_json::private::RawValue","value":1.2300}}"#;
+        let request =
+            JsonRpcRequest::notification_with_raw_params("m", valid.into(), valid.len()).unwrap();
+        assert!(serde_json::to_string(&request).unwrap().contains(valid));
+        let response = JsonRpcResponse::success_with_raw_result(
+            RequestId::Number(1),
+            valid.into(),
+            valid.len(),
+        )
+        .unwrap();
+        assert_eq!(response.retained_result_source(), Some(valid));
+        for source in [
+            r#"{"reading":{"$serde_json::private::Number":"123"}}"#,
+            r#"{"reading":{"\u0024serde_json::private::RawValue":"123"}}"#,
+        ] {
+            let expected = JsonRpcAdmissionError::Raw(RawJsonAdmissionError::ReservedObjectMember);
+            assert_eq!(
+                JsonRpcRequest::notification_with_raw_params("m", source.into(), source.len())
+                    .unwrap_err(),
+                expected
+            );
+            assert_eq!(
+                JsonRpcResponse::success_with_raw_result(
+                    RequestId::Number(1),
+                    source.into(),
+                    source.len(),
+                )
+                .unwrap_err(),
+                expected
             );
         }
     }
