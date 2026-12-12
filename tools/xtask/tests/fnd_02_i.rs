@@ -15,6 +15,7 @@ use fastmcp_xtask::plan_tracker::{
     self,
     b_eval::{self, BEADS_EXPORT_PATH, PLAN_PATH, ReservationInputs},
     diagnostics::Code,
+    digest::git_blob_hex,
     integration::{self, I_CONSUMER, I_SUBCASES, ManifestInput},
     manifest::Outcome,
     reservations::{
@@ -71,13 +72,17 @@ struct Fixture {
 
 impl Fixture {
     fn new(label: &str) -> Self {
+        Self::with_plan(label, FIXTURE_PLAN)
+    }
+
+    fn with_plan(label: &str, plan: &str) -> Self {
         let unique = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
         let root =
             std::env::temp_dir().join(format!("fnd-02-i-{label}-{}-{unique}", std::process::id()));
         let source = repo_root();
 
         fs::create_dir_all(root.join(".beads")).expect("scratch is creatable");
-        fs::write(root.join(PLAN_PATH), FIXTURE_PLAN).expect("plan is writable");
+        fs::write(root.join(PLAN_PATH), plan).expect("plan is writable");
         fs::write(root.join(BEADS_EXPORT_PATH), FIXTURE_EXPORT).expect("export is writable");
 
         fs::create_dir_all(root.join(".cargo")).expect("scratch is creatable");
@@ -109,10 +114,9 @@ impl Fixture {
             }
         }
 
-        // The A evaluator reads the real FND-02 evidence and the sources it
-        // binds, so those are copied verbatim too.
+        // Use the real trace table and authorities. Only the miniature
+        // campaign plan has a different identity in this isolated fixture.
         for relative in [
-            plan_tracker::SOURCES_PATH,
             plan_tracker::TRACE_TABLE_PATH,
             "evidence/fnd-01/vendor/core/mcp-changelog-2026-07-28-5f5440bb.mdx",
             "evidence/fnd-01/core-conformance.toml",
@@ -122,9 +126,11 @@ impl Fixture {
             fs::create_dir_all(target.parent().expect("has a parent")).expect("scratch");
             fs::copy(source.join(relative), &target).expect("evidence is copyable");
         }
-        // The A registry binds the campaign plan; the fixture substitutes a
-        // small one, so the real plan is copied to that bound path instead.
-        fs::copy(source.join(PLAN_PATH), root.join("real-plan.md")).expect("plan is copyable");
+        let registry = fs::read_to_string(source.join(plan_tracker::SOURCES_PATH)).unwrap();
+        let original = git_blob_hex(&fs::read(source.join(PLAN_PATH)).unwrap());
+        assert_eq!(registry.matches(original.as_str()).count(), 1);
+        let bound = registry.replacen(&original, &git_blob_hex(plan.as_bytes()), 1);
+        fs::write(root.join(plan_tracker::SOURCES_PATH), bound).unwrap();
 
         // Every declared workspace member's manifest, because the unsafe-code
         // policy check reads each one. Only the manifests are needed; the
@@ -184,11 +190,9 @@ fn reservation_inputs() -> ReservationInputs {
 
 /// Produce both slice manifests from the shipped evaluators.
 ///
-/// A runs against the real repository, because its authoritative-source
-/// bindings are blob hashes of the real files; B runs against the fixture.
-/// Both are the public entrypoints the binary uses.
+/// Both must consume the same plan in the same checkout.
 fn slices(fixture: &Fixture) -> (plan_tracker::manifest::AManifest, b_eval::BManifest) {
-    let a = plan_tracker::run_all(&repo_root()).expect("the A evaluator loads");
+    let a = plan_tracker::run_all(&fixture.root).expect("the A evaluator loads");
     let b = b_eval::run(&fixture.root, &reservation_inputs()).expect("the B evaluator loads");
     (a.manifest, b.manifest)
 }
@@ -201,7 +205,6 @@ const RETIRED_GATE: &str = "GATE-EXPERIMENTAL-AUTH-BUILD";
 const RETIRED_CI: &str = "CI-EXPERIMENTAL-AUTH-01";
 
 fn aggregate_fixture(name: &str) -> (Fixture, Vec<serde_json::Value>) {
-    let fixture = Fixture::new(name);
     let mut plan = String::new();
     let mut rows = Vec::new();
     for (package, prerequisite) in [
@@ -254,8 +257,7 @@ fn aggregate_fixture(name: &str) -> (Fixture, Vec<serde_json::Value>) {
         }
     }
     plan.push_str("## 24. Dependency graph and critical path\n");
-    fs::write(fixture.root.join(PLAN_PATH), plan).unwrap();
-    (fixture, rows)
+    (Fixture::with_plan(name, &plan), rows)
 }
 
 fn run_aggregate(
@@ -270,7 +272,7 @@ fn run_aggregate(
         .join("\n");
     fs::write(&path, &export).unwrap();
     let plan = fs::read(fixture.root.join(PLAN_PATH)).unwrap();
-    let a = plan_tracker::run_all(&repo_root()).unwrap();
+    let a = plan_tracker::run_all(&fixture.root).unwrap();
     let b = b_eval::run(&fixture.root, &reservation_inputs()).unwrap();
     let joined = integration::join(
         &ManifestInput::from_a(&a.manifest),
