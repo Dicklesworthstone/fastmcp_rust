@@ -4462,6 +4462,18 @@ fn parse_json_server_entries(
         .collect()
 }
 
+/// Client profiles are defined over JSON. Reject TOML values that would be
+/// silently converted to null (nonfinite floats) or a different type (dates).
+fn client_toml_is_json_compatible(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Datetime(_) => false,
+        toml::Value::Float(number) => number.is_finite(),
+        toml::Value::Array(items) => items.iter().all(client_toml_is_json_compatible),
+        toml::Value::Table(table) => table.values().all(client_toml_is_json_compatible),
+        _ => true,
+    }
+}
+
 fn parse_toml_server_entry(
     path: &std::path::Path,
     source_name: &str,
@@ -4640,10 +4652,30 @@ fn parse_server_config(
                     ),
                 ));
             }
-            let parsed = table
-                .iter()
-                .map(|(name, config)| parse_toml_server_entry(path, source_name, name, config))
-                .collect::<McpResult<Vec<_>>>()?;
+            let parsed = if let Some(target) = client_target {
+                // Convert only the selected registry. Other project settings
+                // can legitimately use TOML-specific types. Apply the same raw
+                // admission and per-client field rules as a JSON registry.
+                let invalid = || {
+                    invalid_config_document(
+                        path,
+                        source_name,
+                        "client registry must contain only JSON-compatible values",
+                    )
+                };
+                if !client_toml_is_json_compatible(registry) {
+                    return Err(invalid());
+                }
+                let bytes = serde_json::to_vec(registry).map_err(|_| invalid())?;
+                let registry = parse_config_json(&bytes, path, source_name)?;
+                let map = registry.as_object().ok_or_else(invalid)?;
+                parse_json_server_entries(path, source_name, map, Some(target))?
+            } else {
+                table
+                    .iter()
+                    .map(|(name, config)| parse_toml_server_entry(path, source_name, name, config))
+                    .collect::<McpResult<Vec<_>>>()?
+            };
             servers.extend(parsed);
         }
         _ => {
@@ -13002,6 +13034,10 @@ fn has_valid_install_profile_fields(
         "args" => is_bounded_string_array(value),
         "cwd" => value.is_null() || value.is_string(),
         "disabled" => value.is_boolean(),
+        "url" => value.as_str().is_some_and(|url| !url.trim().is_empty()),
+        "headers" => is_bounded_string_map(value),
+        "auth" => is_bounded_optional_client_object(value),
+        "oauth" if target != InstallTarget::Cline => is_bounded_optional_client_object(value),
         _ => {
             classify_client_server_field(target, field, value) != ClientServerFieldClass::Unsupported
         }

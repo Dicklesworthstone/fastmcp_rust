@@ -1025,6 +1025,98 @@ fn list_custom_toml_respects_client_registry_precedence() {
 }
 
 #[test]
+fn list_targeted_toml_uses_the_selected_client_profile() {
+    let home = mktemp_home("toml-target");
+    let path = home.join("client.toml");
+    let json_path = home.join("client.json");
+    for (target, transport, entry) in [
+        (
+            "claude",
+            "stdio",
+            "type='stdio'\ncommand='/bin/echo'\nargs=['private-canary']",
+        ),
+        (
+            "cursor",
+            "stdio",
+            "command='/bin/echo'\nenvFile='.env'\nenv={X='private-canary'}",
+        ),
+        (
+            "cursor",
+            "streamable-http",
+            "type='http'\nurl='https://example.invalid/private-canary'\nheaders={X='private-canary'}",
+        ),
+        (
+            "cline",
+            "stdio",
+            "timeout=60\n[mcpServers.probe.transport]\ntype='stdio'\ncommand='/bin/echo'\nenv={X='private-canary'}",
+        ),
+        (
+            "cline",
+            "streamable-http",
+            "[mcpServers.probe.transport]\ntype='streamableHttp'\nurl='https://example.invalid/private-canary'",
+        ),
+    ] {
+        let table = format!("[mcpServers.probe]\n{entry}");
+        let value: toml::Value = toml::from_str(&table).unwrap();
+        write_secure_config_fixture(&json_path, serde_json::to_vec(&value).unwrap());
+        write_secure_config_fixture(&path, format!("release=2026-01-01\n{table}"));
+        let list = |file: &Path| {
+            let before = registry_snapshot(file);
+            let output = run_cli_with_home(
+                &home,
+                &["list", "--config", file.to_str().unwrap(), "--target", target, "-f", "json"],
+            );
+            assert!(registry_snapshot(file) == before);
+            assert!(!stdout_str(&output).contains("private-canary"));
+            assert!(!stderr_str(&output).contains("private-canary"));
+            assert!(output.status.success(), "{target}: {}", stderr_str(&output));
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+        };
+        let result = list(&path);
+        assert_eq!(result, list(&json_path));
+        assert_eq!(result["servers"][0]["name"], "probe");
+        assert_eq!(result["servers"][0]["transport"], transport);
+        if transport == "stdio" {
+            assert_eq!(result["servers"][0]["command"], "/bin/echo");
+        } else {
+            assert_eq!(
+                result["servers"][0]["endpoint"],
+                "https://example.invalid/<redacted-route>"
+            );
+        }
+    }
+}
+
+#[test]
+fn list_targeted_toml_rejects_lossy_or_invalid_entries() {
+    let home = mktemp_home("toml-invalid");
+    let path = home.join("client.toml");
+    for (target, extra) in [
+        ("cline", "metadata={value=nan}"),
+        ("cline", "metadata={value=inf}"),
+        ("cline", "metadata={value=2026-01-01}"),
+        ("cline", "metadata={'$serde_json::private::Number'='123'}"),
+        ("cline", "timeout=3601"),
+        ("cursor", "envFile=''"),
+        ("claude", "envFile='.env'"),
+    ] {
+        write_secure_config_fixture(
+            &path,
+            format!("[mcpServers.probe]\ncommand='/bin/echo'\nenv={{X='private-canary'}}\n{extra}"),
+        );
+        let before = registry_snapshot(&path);
+        let output = run_cli_with_home(
+            &home,
+            &["list", "--config", path.to_str().unwrap(), "--target", target, "-f", "json"],
+        );
+        assert!(!output.status.success(), "{target} accepted {extra}");
+        assert!(output.stdout.is_empty());
+        assert!(!stderr_str(&output).contains("private-canary"));
+        assert!(registry_snapshot(&path) == before);
+    }
+}
+
+#[test]
 fn install_environment_limit_is_checked_after_policy_merge() {
     for (target, client_path) in CLIENTS {
         for (count, replace_policy) in [(255, false), (255, true), (256, false)] {
@@ -1087,6 +1179,9 @@ fn install_rejects_malformed_environment_without_mutation() {
             serde_json::json!({"args":["private-value",1]}),
             serde_json::json!({"cwd":["private-value"]}),
             serde_json::json!({"command":["private-value"]}),
+            serde_json::json!({"url":["private-value"]}),
+            serde_json::json!({"headers":{"X":["private-value"]}}),
+            serde_json::json!({"auth":"private-value"}),
         ] {
             let mut entry = serde_json::json!({"command":"/bin/echo"});
             entry
