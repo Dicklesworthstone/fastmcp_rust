@@ -888,7 +888,11 @@ impl ProxyLegacyHttpRequest {
         Self { request, handle }
     }
 
-    async fn wait(&mut self, ctx: &McpContext) -> McpResult<JsonRpcResponse> {
+    async fn wait(
+        &mut self,
+        ctx: &McpContext,
+        route: &ProxyClient,
+    ) -> McpResult<JsonRpcResponse> {
         match self
             .handle
             .wait_with_progress(ctx.cx(), |notification| {
@@ -898,6 +902,9 @@ impl ProxyLegacyHttpRequest {
                 let Some(progress) = progress_from_legacy_notification(&notification) else {
                     return;
                 };
+                if route.authorize_route(ctx).is_err() {
+                    return;
+                }
                 if let Some(total) = progress.total {
                     ctx.report_progress_with_total(
                         progress.progress,
@@ -5152,9 +5159,30 @@ pub struct ProxyClient {
     final_task_registry: Arc<Mutex<ProxyFinalTaskRegistry>>,
 }
 
-/// Exclude prefixed operations before memoization. Exact handler dispatch
-/// still owns authorization, including nested calls and duplicate resolution.
-struct PrivateProxyCachePolicy(String);
+/// Exact-final resource URIs remain absolute when a proxy is mounted.
+/// The cache must recognize them before a hit can skip handler authorization.
+struct PrivateProxyCachePolicy {
+    prefix: String,
+    resource_uris: HashSet<String>,
+    resource_templates: Vec<fastmcp_protocol::uri_template::ReversibleResourceTemplate>,
+}
+
+fn compile_proxy_resource_templates(
+    templates: &[fastmcp_protocol::FinalResourceTemplate],
+) -> McpResult<Vec<fastmcp_protocol::uri_template::ReversibleResourceTemplate>> {
+    templates
+        .iter()
+        .map(|template| {
+            fastmcp_protocol::UriTemplate::parse(&template.uri_template)
+                .and_then(|template| template.compile_reversible())
+                .map_err(|_| {
+                    McpError::invalid_params(
+                        "Proxy resource template cannot be routed unambiguously",
+                    )
+                })
+        })
+        .collect()
+}
 
 impl crate::Middleware for PrivateProxyCachePolicy {
     fn on_request(
@@ -5172,7 +5200,15 @@ impl crate::Middleware for PrivateProxyCachePolicy {
             .as_ref()
             .and_then(|params| params.get(key))
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|value| value.starts_with(&self.0))
+            .is_some_and(|value| {
+                value.starts_with(&self.prefix)
+                    || (key == "uri"
+                        && (self.resource_uris.contains(value)
+                            || self.resource_templates.iter().any(|template| {
+                                // Leave malformed inputs to normal dispatch.
+                                !matches!(template.match_uri(value), Ok(None))
+                            })))
+            })
         {
             ctx.exclude_from_response_cache();
         }
@@ -11356,6 +11392,7 @@ fn legacy_progress_matches_marker(
 /// unavailable.
 #[cfg(feature = "legacy-2024-11-05")]
 fn relay_request_owned_legacy_progress(
+    route: &ProxyClient,
     ctx: &McpContext,
     notifications: impl IntoIterator<Item = JsonRpcRequest>,
 ) {
@@ -11366,6 +11403,9 @@ fn relay_request_owned_legacy_progress(
         };
         if !legacy_progress_matches_marker(expected.as_ref(), &progress) {
             continue;
+        }
+        if route.authorize_route(ctx).is_err() {
+            return;
         }
         if let Some(total) = progress.total {
             ctx.report_progress_with_total(progress.progress, total, progress.message.as_deref());
@@ -13036,9 +13076,26 @@ impl ProxyClient {
         Ok(self)
     }
 
-    pub(crate) fn private_cache_policy(&self, prefix: &str) -> Option<Box<dyn crate::Middleware>> {
-        self.private_owner.as_ref()?;
-        Some(Box::new(PrivateProxyCachePolicy(format!("{prefix}/"))))
+    pub(crate) fn private_cache_policy(
+        &self,
+        prefix: &str,
+        catalog: &ProxyTypedCatalog,
+    ) -> McpResult<Option<Box<dyn crate::Middleware>>> {
+        if self.private_owner.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(PrivateProxyCachePolicy {
+            prefix: format!("{prefix}/"),
+            resource_uris: catalog
+                .final_resources()
+                .unwrap_or_default()
+                .iter()
+                .map(|resource| resource.uri.as_str().to_owned())
+                .collect(),
+            resource_templates: compile_proxy_resource_templates(
+                catalog.final_resource_templates().unwrap_or_default(),
+            )?,
+        })))
     }
 
     fn private_owner_denied() -> McpError {
@@ -13061,6 +13118,15 @@ impl ProxyClient {
             return Err(Self::private_owner_denied());
         }
         Ok(())
+    }
+
+    fn relay_final_progress(
+        &self,
+        ctx: &McpContext,
+        progress: FinalProgressNotificationParams,
+    ) -> McpResult<()> {
+        self.authorize_route(ctx)?;
+        forward_final_progress_to_context(ctx, progress)
     }
 
     pub(crate) fn same_upstream_route(&self, other: &Self) -> bool {
@@ -13141,18 +13207,7 @@ impl ProxyClient {
         {
             return Ok(None);
         }
-        let resource_templates = templates
-            .iter()
-            .map(|template| {
-                fastmcp_protocol::UriTemplate::parse(&template.uri_template)
-                    .and_then(|template| template.compile_reversible())
-                    .map_err(|_| {
-                        McpError::invalid_params(
-                            "Proxy resource subscription template cannot be routed unambiguously",
-                        )
-                    })
-            })
-            .collect::<McpResult<Vec<_>>>()?;
+        let resource_templates = compile_proxy_resource_templates(templates)?;
         Ok(Some(Arc::new(ProxyCatalogRelay {
             routes: vec![ProxyCatalogRoute {
                 client: self.clone(),
@@ -13663,13 +13718,16 @@ impl ProxyClient {
         let response = await_proxy_operation_with_cancellation_priority(
             ctx.cx(),
             &cancellation,
-            request.wait(ctx),
+            request.wait(ctx, self),
             Some(ctx),
             Some(Result::is_ok),
         )
         .await;
         match response {
-            Ok(response) => request.decode_response(response, method),
+            Ok(response) => {
+                self.authorize_route(ctx)?;
+                request.decode_response(response, method)
+            }
             Err(error) if cancellation.is_cancel_requested() => {
                 request.cancel(ctx.cx()).await?;
                 Err(error)
@@ -13799,6 +13857,7 @@ impl ProxyClient {
                     return Err(McpError::request_cancelled());
                 }
                 relay_request_owned_legacy_progress(
+                    self,
                     ctx,
                     prepared.execution.take_stream_notifications()?,
                 );
@@ -14051,20 +14110,32 @@ impl ProxyClient {
         // Check again before draining private notifications or returning data.
         self.authorize_route(ctx)?;
         let drained = self.with_backend(|backend| backend.take_legacy_peer_notifications())?;
-        let rewrites = self
-            .subscription_rewrites
-            .lock()
-            .map_err(|_| McpError::internal_error("Proxy subscription rewrite lock poisoned"))?;
-        for uri in drained.updated_uris {
+        // User callbacks may change subscriptions or revoke the binding.
+        // Snapshot the rewrites before delivery and hold no lock across calls.
+        let targets: Vec<_> = {
+            let rewrites = self
+                .subscription_rewrites
+                .lock()
+                .map_err(|_| McpError::internal_error("Proxy subscription rewrite lock poisoned"))?;
+            drained
+                .updated_uris
+                .into_iter()
+                .map(|uri| {
+                    let downstream = rewrites.get(&uri).filter(|target| *target != &uri).cloned();
+                    (uri, downstream)
+                })
+                .collect()
+        };
+        for (uri, downstream) in targets {
+            self.authorize_route(ctx)?;
             let _ = ctx.notify_resource_updated(&uri);
-            if let Some(downstream) = rewrites.get(&uri)
-                && downstream != &uri
-            {
-                let _ = ctx.notify_resource_updated(downstream);
+            if let Some(downstream) = downstream {
+                self.authorize_route(ctx)?;
+                let _ = ctx.notify_resource_updated(&downstream);
             }
         }
-        drop(rewrites);
         for (level, data) in drained.log_messages {
+            self.authorize_route(ctx)?;
             ctx.log_data(mcp_log_level_from_logging(level), data);
         }
         let expected_progress = ctx_progress_marker(ctx);
@@ -14072,6 +14143,7 @@ impl ProxyClient {
             if !legacy_progress_matches_marker(expected_progress.as_ref(), &progress) {
                 continue;
             }
+            self.authorize_route(ctx)?;
             if let Some(total) = progress.total {
                 ctx.report_progress_with_total(
                     progress.progress,
@@ -14082,7 +14154,7 @@ impl ProxyClient {
                 ctx.report_progress(progress.progress, progress.message.as_deref());
             }
         }
-        Ok(())
+        self.authorize_route(ctx)
     }
 
     /// Completes one argument without erasing the exact selected-era result.
@@ -14116,7 +14188,7 @@ impl ProxyClient {
     ) -> McpResult<CoreResult> {
         let mut progress_error = None;
         let mut forward_progress = |progress: FinalProgressNotificationParams| {
-            if let Err(error) = forward_final_progress_to_context(ctx, progress) {
+            if let Err(error) = self.relay_final_progress(ctx, progress) {
                 progress_error = Some(error);
             }
         };
@@ -14428,12 +14500,17 @@ impl ProxyClient {
             self.relay_resource_updated_notifications(ctx)?;
             return self.admit_upstream_result("tools/call", result);
         }
+        let mut forward = |progress| {
+            if self.authorize_route(ctx).is_ok() {
+                on_progress(progress);
+            }
+        };
         let result = self.with_backend(|backend| {
             backend.call_tool_result_with_context_and_final_progress(
                 ctx,
                 name,
                 arguments,
-                on_progress,
+                &mut forward,
             )
         })?;
         ctx.checkpoint()?;
@@ -14528,6 +14605,7 @@ impl ProxyClient {
                     return Err(McpError::request_cancelled());
                 }
                 relay_request_owned_legacy_progress(
+                    self,
                     ctx,
                     prepared.execution.take_stream_notifications()?,
                 );
@@ -14595,7 +14673,7 @@ impl ProxyClient {
         };
         let mut progress_error = None;
         let mut forward_progress = |progress: FinalProgressNotificationParams| {
-            if let Err(error) = forward_final_progress_to_context(ctx, progress) {
+            if let Err(error) = self.relay_final_progress(ctx, progress) {
                 progress_error = Some(error);
             }
         };
@@ -14697,7 +14775,7 @@ impl ProxyClient {
         }
         let mut progress_error = None;
         let mut forward_progress = |progress: FinalProgressNotificationParams| {
-            if let Err(error) = forward_final_progress_to_context(ctx, progress) {
+            if let Err(error) = self.relay_final_progress(ctx, progress) {
                 progress_error = Some(error);
             }
         };
@@ -14778,7 +14856,7 @@ impl ProxyClient {
             .map_err(|error| McpError::invalid_params(format!("Invalid resumed proxy call: {error}")))?;
         let mut progress_error = None;
         let mut forward_progress = |progress| {
-            if let Err(error) = forward_final_progress_to_context(ctx, progress) {
+            if let Err(error) = self.relay_final_progress(ctx, progress) {
                 progress_error = Some(error);
             }
         };
@@ -15190,7 +15268,7 @@ impl ProxyClient {
         }
         let mut progress_error = None;
         let mut forward_progress = |progress: FinalProgressNotificationParams| {
-            if let Err(error) = forward_final_progress_to_context(ctx, progress) {
+            if let Err(error) = self.relay_final_progress(ctx, progress) {
                 progress_error = Some(error);
             }
         };
@@ -15285,7 +15363,7 @@ impl ProxyClient {
         }
         let mut progress_error = None;
         let mut forward_progress = |progress: FinalProgressNotificationParams| {
-            if let Err(error) = forward_final_progress_to_context(ctx, progress) {
+            if let Err(error) = self.relay_final_progress(ctx, progress) {
                 progress_error = Some(error);
             }
         };
@@ -15362,7 +15440,7 @@ impl ProxyClient {
     ) -> McpResult<CompleteResult<FinalCallToolResult>> {
         let mut progress_error = None;
         let mut forward_progress = |progress: FinalProgressNotificationParams| {
-            if let Err(error) = forward_final_progress_to_context(ctx, progress) {
+            if let Err(error) = self.relay_final_progress(ctx, progress) {
                 progress_error = Some(error);
             }
         };
@@ -15647,7 +15725,7 @@ impl ProxyClient {
                 return;
             }
             previous_progress = Some(progress.progress.clone());
-            if let Err(error) = forward_final_progress_to_context(ctx, progress) {
+            if let Err(error) = self.relay_final_progress(ctx, progress) {
                 *failure = Some(error);
             }
         };
@@ -15710,7 +15788,7 @@ impl ProxyClient {
         };
         let mut progress_error = None;
         let mut forward_progress = |progress| {
-            if let Err(error) = forward_final_progress_to_context(ctx, progress) {
+            if let Err(error) = self.relay_final_progress(ctx, progress) {
                 progress_error = Some(error);
             }
         };
@@ -38297,6 +38375,123 @@ printf '%s\n' '{discovery}'
     }
 
     #[test]
+    fn private_modern_resources_exclude_only_owned_uris() {
+        use crate::caching::ResponseCachingMiddleware;
+        use crate::{Middleware, MiddlewareDecision};
+        use fastmcp_protocol::JsonRpcRequest;
+
+        let binding = proxy_binding(ProtocolEra::Modern2026);
+        let route = ProxyClient::from_backend_with_upstream_binding(
+            TestBackend::default(),
+            binding,
+            binding.era().version().as_str(),
+        )
+        .unwrap()
+        .bind_private_owner(binding_owner(1), 41)
+        .unwrap();
+        let mut template = final_catalog_resource_template();
+        template.uri_template = "https://example.test/cities/{city}".to_owned();
+        let catalog = super::ProxyTypedCatalog {
+            tools: ProxyToolCatalog::Final(ProxyFinalCatalog::new(Vec::new())),
+            prompts: ProxyPromptCatalog::Final(ProxyFinalCatalog::new(Vec::new())),
+            resources: ProxyResourceCatalog::Final(ProxyFinalCatalog::new(vec![
+                final_catalog_resource(),
+            ])),
+            resource_templates: ProxyResourceTemplateCatalog::Final(ProxyFinalCatalog::new(vec![
+                template,
+            ])),
+        };
+        // No catalog listener is needed for cache isolation.
+        let policy = route.private_cache_policy("ext", &catalog).unwrap().unwrap();
+        let cache = ResponseCachingMiddleware::new();
+        let context = || McpContext::new(Cx::for_testing(), 1).with_auth(binding_owner(1));
+        for (uri, owned) in [
+            ("https://example.test/forecast/today", true),
+            ("https://example.test/forecast/tomorrow", false),
+            ("https://example.test/cities/Paris", true),
+            ("https://example.test/cities/Paris/details", false),
+        ] {
+            let request = JsonRpcRequest::new(
+                "resources/read",
+                Some(serde_json::json!({"uri": uri})),
+                1_i64,
+            );
+            let response = serde_json::json!({
+                "resultType":"complete", "contents":[], "cacheScope":"private", "ttlMs":30_000
+            });
+            let fill = context();
+            cache.on_request(&fill, &request).unwrap();
+            cache.on_response(&fill, &request, response.clone()).unwrap();
+            assert!(matches!(
+                cache.on_request(&context(), &request).unwrap(),
+                MiddlewareDecision::Respond(_)
+            ));
+            let lookup = context();
+            policy.on_request(&lookup, &request).unwrap();
+            let decision = cache.on_request(&lookup, &request).unwrap();
+            assert_eq!(matches!(decision, MiddlewareDecision::Continue), owned, "{uri}");
+            let result = policy.on_response(&lookup, &request, response).unwrap();
+            assert_eq!(result["ttlMs"], if owned { 0 } else { 30_000 });
+        }
+    }
+
+    #[test]
+    fn private_notification_batch_stops_when_delivery_revokes_owner() {
+        struct RetireOnUpdate {
+            seen: Mutex<Vec<String>>,
+            retirement: McpRequestCancellation,
+        }
+        impl NotificationSender for RetireOnUpdate {
+            fn send_progress(&self, _: f64, _: Option<f64>, _: Option<&str>) {}
+
+            fn send_resource_updated(&self, uri: &str) {
+                self.seen.lock().unwrap().push(uri.to_owned());
+                let _ = self.retirement.cancel();
+            }
+        }
+        let sink = Arc::new(RetireOnUpdate {
+            seen: Mutex::new(Vec::new()),
+            retirement: McpRequestCancellation::new(),
+        });
+        let binding = proxy_binding(ProtocolEra::Legacy2024);
+        let route = ProxyClient::from_backend_with_upstream_binding(
+            TestBackend {
+                pending_updated_uris: vec!["file://first".to_owned(), "file://second".to_owned()],
+                ..TestBackend::default()
+            },
+            binding,
+            binding.era().version().as_str(),
+        )
+        .unwrap()
+        .bind_private_owner(
+            binding_owner(1).with_verification_cancellation(sink.retirement.clone()),
+            41,
+        )
+        .unwrap();
+        let owner = McpContext::new(Cx::for_testing(), 1)
+            .with_auth(binding_owner(1))
+            .with_log_sender(sink.clone())
+            .with_resource_subscriptions(["file://first", "file://second"]);
+        let capture = Arc::new(ExactProgressCapture::default());
+        let progress_ctx = McpContext::with_progress(
+            Cx::for_testing(),
+            2,
+            ProgressReporter::with_marker(serde_json::json!(42), capture.clone()),
+        )
+        .with_auth(binding_owner(1));
+        let progress = final_progress_from_wire(
+            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":42,"progress":1}}"#,
+        );
+        route.relay_final_progress(&progress_ctx, progress.clone()).unwrap();
+        let denied = route.relay_resource_updated_notifications(&owner).unwrap_err();
+        assert_eq!(denied.code, McpErrorCode::ResourceForbidden);
+        assert_eq!(sink.seen.lock().unwrap().as_slice(), ["file://first"]);
+        let denied = route.relay_final_progress(&progress_ctx, progress).unwrap_err();
+        assert_eq!(denied.code, McpErrorCode::ResourceForbidden);
+        assert_eq!(capture.values.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn private_proxy_bypasses_preexisting_hits_and_cannot_lose_owner_notifications() {
         use crate::caching::ResponseCachingMiddleware;
         use crate::{Middleware, MiddlewareDecision};
@@ -38313,7 +38508,8 @@ printf '%s\n' '{discovery}'
             binding.era().version().as_str(),
         )
         .expect("route");
-        assert!(route.private_cache_policy("ext").is_none());
+        let catalog = route.catalog_typed().expect("legacy catalog");
+        assert!(route.private_cache_policy("ext", &catalog).unwrap().is_none());
         let cache = ResponseCachingMiddleware::new().include_tools(vec!["ext/state".to_owned()]);
         let request = JsonRpcRequest::new(
             "tools/call",
@@ -38335,7 +38531,10 @@ printf '%s\n' '{discovery}'
         ));
 
         let route = route.bind_private_owner(binding_owner(1), 41).expect("private");
-        let policy = route.private_cache_policy("ext").expect("private policy");
+        let policy = route
+            .private_cache_policy("ext", &catalog)
+            .unwrap()
+            .expect("private policy");
         let lookup = context();
         policy.on_request(&lookup, &request).expect("exclude");
         assert!(matches!(

@@ -2130,7 +2130,7 @@ impl ServerBuilder {
         catalog: ProxyTypedCatalog,
     ) -> Result<Self, fastmcp_core::McpError> {
         proxy_client.admit_typed_catalog(&catalog)?;
-        if let Some(policy) = proxy_client.private_cache_policy(prefix) {
+        if let Some(policy) = proxy_client.private_cache_policy(prefix, &catalog)? {
             // Even a cache registered before the proxy can hold an older
             // result for this key. Exclude reuse before the first lookup.
             self.middleware.insert(0, policy);
