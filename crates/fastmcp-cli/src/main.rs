@@ -4597,6 +4597,15 @@ fn parse_server_config(
 ) -> McpResult<()> {
     // Try to detect format by extension
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    // A client may share the file with a project-local server table.
+    let (primary, fallback) = if client_target.is_some() {
+        ("mcpServers", "servers")
+    } else {
+        ("servers", "mcpServers")
+    };
+    let missing = || {
+        invalid_config_document(path, source_name, "expected MCP server registry is missing")
+    };
 
     match extension {
         "toml" => {
@@ -4607,19 +4616,10 @@ fn parse_server_config(
                 invalid_config_document(path, source_name, "root must be a TOML table")
             })?;
 
-            // Look for [servers] or [mcpServers] table.
             let registry = root
-                .get("servers")
-                .map(|value| ("servers", value))
-                .or_else(|| root.get("mcpServers").map(|value| ("mcpServers", value)));
-
-            let (_registry_name, registry) = registry.ok_or_else(|| {
-                invalid_config_document(
-                    path,
-                    source_name,
-                    "expected MCP server registry is missing",
-                )
-            })?;
+                .get(primary)
+                .or_else(|| root.get(fallback))
+                .ok_or_else(missing)?;
             let table = registry.as_table().ok_or_else(|| {
                 invalid_config_document(
                     path,
@@ -4650,20 +4650,10 @@ fn parse_server_config(
                 invalid_config_document(path, source_name, "root must be a JSON object")
             })?;
 
-            // Respect the requested client's registry even if the same file
-            // also contains a project-local server table.
-            let registry = if client_target.is_some() {
-                root.get("mcpServers").or_else(|| root.get("servers"))
-            } else {
-                root.get("servers").or_else(|| root.get("mcpServers"))
-            };
-            let registry = registry.ok_or_else(|| {
-                invalid_config_document(
-                    path,
-                    source_name,
-                    "expected MCP server registry is missing",
-                )
-            })?;
+            let registry = root
+                .get(primary)
+                .or_else(|| root.get(fallback))
+                .ok_or_else(missing)?;
             let map = registry.as_object().ok_or_else(|| {
                 invalid_config_document(
                     path,
@@ -12885,28 +12875,49 @@ fn server_configs_semantically_equal(left: &McpServerConfig, right: &McpServerCo
         && left.disabled == right.disabled
 }
 
-/// Client-owned environment entries are retained across install updates. The
-/// generated policy always wins for its reserved key, so semantic no-op
-/// detection treats an existing retained environment as part of the desired
-/// installed state instead of rewriting the same entry on every invocation.
+/// Compute the environment once for both no-op detection and publication.
+/// A Cline migration may have both flat and nested entries. Only the policy
+/// belongs to FastMCP, so we cannot choose between conflicting client values.
 fn install_config_with_preserved_environment(
-    existing: &McpServerConfig,
+    target: InstallTarget,
+    existing: &serde_json::Map<String, serde_json::Value>,
     desired: &McpServerConfig,
-) -> McpServerConfig {
+) -> McpResult<McpServerConfig> {
     let mut merged = desired.clone();
-    let Some(existing_environment) = existing.env.as_ref() else {
-        return merged;
+    let nested = if target == InstallTarget::Cline {
+        existing
+            .get("transport")
+            .and_then(serde_json::Value::as_object)
+    } else {
+        None
     };
-    let Some(desired_environment) = merged.env.as_mut() else {
-        return merged;
+    let malformed = || {
+        fastmcp_core::McpError::invalid_params(
+            "Refusing to replace a malformed server environment (expected a string map)",
+        )
     };
-
-    for (key, value) in existing_environment {
-        desired_environment
-            .entry(key.clone())
-            .or_insert_with(|| value.clone());
+    for fields in std::iter::once(existing).chain(nested) {
+        let Some(env) = fields.get("env").filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let environment = merged.env.get_or_insert_with(HashMap::new);
+        for (key, value) in env.as_object().ok_or_else(malformed)? {
+            let value = value.as_str().ok_or_else(malformed)?;
+            if key == FASTMCP_PROTOCOL_POLICY_ENV {
+                continue;
+            }
+            if let Some(previous) = environment.get(key) {
+                if previous != value {
+                    return Err(fastmcp_core::McpError::invalid_params(
+                        "Refusing to merge conflicting flat and nested environment values",
+                    ));
+                }
+            } else {
+                environment.insert(key.clone(), value.to_owned());
+            }
+        }
     }
-    merged
+    Ok(merged)
 }
 
 fn serialize_server_config_object(
@@ -12970,8 +12981,16 @@ fn has_valid_install_profile_fields(
     target: InstallTarget,
     entry: &serde_json::Map<String, serde_json::Value>,
 ) -> bool {
-    entry.iter().all(|(field, value)| {
-        classify_client_server_field(target, field, value) != ClientServerFieldClass::Unsupported
+    entry.iter().all(|(field, value)| match field.as_str() {
+        "command" => value
+            .as_str()
+            .is_some_and(|command| !command.trim().is_empty()),
+        "args" => is_bounded_string_array(value),
+        "cwd" => value.is_null() || value.is_string(),
+        "disabled" => value.is_boolean(),
+        _ => {
+            classify_client_server_field(target, field, value) != ClientServerFieldClass::Unsupported
+        }
     })
 }
 
@@ -13034,10 +13053,8 @@ fn effective_installed_server_config(
 fn merge_install_server_entry(
     target: InstallTarget,
     existing: &mut serde_json::Map<String, serde_json::Value>,
-    mut desired: serde_json::Map<String, serde_json::Value>,
+    desired: serde_json::Map<String, serde_json::Value>,
 ) {
-    merge_existing_install_environment(target, existing, &mut desired);
-
     for owned_key in [
         "transport",
         "type",
@@ -13061,49 +13078,6 @@ fn merge_install_server_entry(
         existing.remove("envFile");
     }
     existing.extend(desired);
-}
-
-/// Preserve client-owned environment entries while making the selected
-/// FastMCP launch policy authoritative. Cline's current transport shape nests
-/// its environment, while the flat legacy shape is accepted so an update can
-/// migrate it without discarding environment entries.
-fn merge_existing_install_environment(
-    target: InstallTarget,
-    existing: &serde_json::Map<String, serde_json::Value>,
-    desired: &mut serde_json::Map<String, serde_json::Value>,
-) {
-    let existing_environment = if target == InstallTarget::Cline {
-        existing
-            .get("transport")
-            .and_then(serde_json::Value::as_object)
-            .and_then(|transport| transport.get("env"))
-            .or_else(|| existing.get("env"))
-    } else {
-        existing.get("env")
-    };
-    let Some(existing_environment) = existing_environment.and_then(serde_json::Value::as_object)
-    else {
-        return;
-    };
-
-    let desired_environment = if target == InstallTarget::Cline {
-        desired
-            .get_mut("transport")
-            .and_then(serde_json::Value::as_object_mut)
-            .and_then(|transport| transport.get_mut("env"))
-    } else {
-        desired.get_mut("env")
-    };
-    let Some(desired_environment) = desired_environment.and_then(serde_json::Value::as_object_mut)
-    else {
-        return;
-    };
-
-    for (key, value) in existing_environment {
-        desired_environment
-            .entry(key.clone())
-            .or_insert_with(|| value.clone());
-    }
 }
 
 fn generate_server_config(
@@ -13207,8 +13181,9 @@ fn redacted_install_config_snippet(
     let mut root = serde_json::Map::new();
     root.insert(registry_name.to_owned(), serde_json::Value::Object(servers));
 
-    serde_json::to_string_pretty(&serde_json::Value::Object(root)).map_err(|_| {
-        fastmcp_core::McpError::internal_error("Failed to serialize redacted install preview")
+    let preview = prepare_json_config(&serde_json::Value::Object(root))?;
+    String::from_utf8(preview).map_err(|_| {
+        fastmcp_core::McpError::internal_error("Redacted install preview is not valid UTF-8")
     })
 }
 
@@ -16765,38 +16740,32 @@ fn apply_install_entry(
         })?;
     let name = sanitize_peer_text(&config.0, PEER_FIELD_LIMIT);
     let config_path_display = sanitize_config_path(config_path);
-    let entry_existed = registry.contains_key(&config.0);
-    if registry
-        .get(&config.0)
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|entry| !has_valid_install_profile_fields(target, entry))
-    {
-        return Err(fastmcp_core::McpError::invalid_params(format!(
-            "Existing server entry '{name}' in {registry_name} at {config_path_display} contains unsupported or malformed per-server fields; refusing to preserve or discard them"
-        )));
-    }
-    let semantic_noop = registry
-        .get(&config.0)
-        .and_then(|existing| effective_installed_server_config(target, existing))
-        .is_some_and(|existing| {
-            let desired = install_config_with_preserved_environment(&existing, &config.1);
-            server_configs_semantically_equal(&existing, &desired)
-        });
-    if semantic_noop {
-        return Ok(InstallDocumentChange::AlreadyConfigured);
-    }
     validate_install_registry_counts(config_path, registry_name, registry, &config.0)?;
-    let server = shape_install_server_entry(target, serialize_server_config_object(&config.1)?);
-    if let Some(existing) = registry.get_mut(&config.0) {
-        let existing = existing.as_object_mut().ok_or_else(|| {
+    let entry_existed = if let Some(entry) = registry.get_mut(&config.0) {
+        let effective = effective_installed_server_config(target, entry);
+        let existing = entry.as_object_mut().ok_or_else(|| {
             fastmcp_core::McpError::invalid_params(format!(
                 "Existing server entry '{name}' in {registry_name} at {config_path_display} must be a JSON object; refusing to replace it"
             ))
         })?;
+        if !has_valid_install_profile_fields(target, existing) {
+            return Err(fastmcp_core::McpError::invalid_params(format!(
+                "Existing server entry '{name}' in {registry_name} at {config_path_display} contains unsupported or malformed per-server fields; refusing to preserve or discard them"
+            )));
+        }
+        let desired = install_config_with_preserved_environment(target, existing, &config.1)?;
+        validate_server_entry_counts(config_path, registry_name, &config.0, &desired)?;
+        if effective.is_some_and(|current| server_configs_semantically_equal(&current, &desired)) {
+            return Ok(InstallDocumentChange::AlreadyConfigured);
+        }
+        let server = shape_install_server_entry(target, serialize_server_config_object(&desired)?);
         merge_install_server_entry(target, existing, server);
+        true
     } else {
+        let server = shape_install_server_entry(target, serialize_server_config_object(&config.1)?);
         registry.insert(config.0.clone(), serde_json::Value::Object(server));
-    }
+        false
+    };
     Ok(InstallDocumentChange::Updated { entry_existed })
 }
 
@@ -20484,7 +20453,7 @@ IFS= read -r end
 
         #[test]
         fn install_merge_preserves_environment_in_flat_client_configs() {
-            let (_, config) = generate_server_config(
+            let config = generate_server_config(
                 "server",
                 "command",
                 &[],
@@ -20494,24 +20463,24 @@ IFS= read -r end
             .expect("install config accepts the selected policy");
 
             for target in [InstallTarget::Claude, InstallTarget::Cursor] {
-                let mut existing = serde_json::json!({
+                let existing = serde_json::json!({
                     "type": "stdio",
                     "command": "previous-command",
                     "env": {
                         "EXISTING_SETTING": "preserve-exactly",
                         "FASTMCP_PROTOCOL_POLICY": "legacy-only",
                     },
-                })
-                .as_object()
-                .expect("flat client fixture object")
-                .clone();
-                let desired = shape_install_server_entry(
+                });
+                let mut document = serde_json::json!({"mcpServers": {"server": existing}});
+                apply_install_entry(
+                    &mut document,
+                    Path::new("client.json"),
+                    "mcpServers",
+                    &config,
                     target,
-                    serialize_server_config_object(&config)
-                        .expect("install config serializes to a JSON object"),
-                );
-
-                merge_install_server_entry(target, &mut existing, desired);
+                )
+                .expect("valid flat environment");
+                let existing = &document["mcpServers"]["server"];
 
                 assert_eq!(existing["type"], "stdio");
                 assert_eq!(existing["env"]["EXISTING_SETTING"], "preserve-exactly");
@@ -20522,7 +20491,7 @@ IFS= read -r end
         #[cfg(feature = "legacy-2024-11-05")]
         #[test]
         fn install_merge_preserves_environment_in_cline_transport_shapes() {
-            let (_, config) = generate_server_config(
+            let config = generate_server_config(
                 "server",
                 "command",
                 &[],
@@ -20530,15 +20499,7 @@ IFS= read -r end
                 CliProtocolPolicy::LegacyOnly,
             )
             .expect("install config accepts the selected policy");
-            let desired = || {
-                shape_install_server_entry(
-                    InstallTarget::Cline,
-                    serialize_server_config_object(&config)
-                        .expect("install config serializes to a JSON object"),
-                )
-            };
-
-            for mut existing in [
+            for existing in [
                 serde_json::json!({
                     "transport": {
                         "type": "stdio",
@@ -20559,9 +20520,16 @@ IFS= read -r end
                     },
                 }),
             ] {
-                let existing = existing.as_object_mut().expect("Cline fixture object");
-
-                merge_install_server_entry(InstallTarget::Cline, existing, desired());
+                let mut document = serde_json::json!({"mcpServers": {"server": existing}});
+                apply_install_entry(
+                    &mut document,
+                    Path::new("client.json"),
+                    "mcpServers",
+                    &config,
+                    InstallTarget::Cline,
+                )
+                .expect("valid Cline environment");
+                let existing = &document["mcpServers"]["server"];
 
                 assert_eq!(existing["transport"]["type"], "stdio");
                 assert_eq!(
@@ -20598,8 +20566,12 @@ IFS= read -r end
                 cwd: None,
                 disabled: false,
             };
-            let semantic_desired =
-                install_config_with_preserved_environment(&existing_with_selected_policy, &desired);
+            let semantic_desired = install_config_with_preserved_environment(
+                InstallTarget::Cursor,
+                &serialize_server_config_object(&existing_with_selected_policy).unwrap(),
+                &desired,
+            )
+            .expect("current policy");
             assert!(server_configs_semantically_equal(
                 &existing_with_selected_policy,
                 &semantic_desired
@@ -20615,8 +20587,12 @@ IFS= read -r end
                 ])),
                 ..existing_with_selected_policy
             };
-            let semantic_desired =
-                install_config_with_preserved_environment(&existing_with_stale_policy, &desired);
+            let semantic_desired = install_config_with_preserved_environment(
+                InstallTarget::Cursor,
+                &serialize_server_config_object(&existing_with_stale_policy).unwrap(),
+                &desired,
+            )
+            .expect("stale policy");
             assert_eq!(
                 semantic_desired
                     .env

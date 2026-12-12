@@ -990,10 +990,153 @@ fn install_rejects_unreadable_output() {
         for name in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {
             let mut args = install_args(target);
             args[5] = name;
-            let output = run_cli_with_home(&home, &args);
+            let mut preview = args.to_vec();
+            preview.push("--dry-run");
+            for invocation in [&args[..], &preview] {
+                let output = run_cli_with_home(&home, invocation);
+                assert!(!output.status.success(), "{target}");
+                assert!(stderr_str(&output).contains("reserved by the value decoder"));
+                assert!(registry_snapshot(&path) == before, "{target}");
+            }
+        }
+    }
+}
+
+#[test]
+fn list_custom_toml_respects_client_registry_precedence() {
+    let home = mktemp_home("toml-precedence");
+    let path = home.join("both.toml");
+    write_secure_config_fixture(
+        &path,
+        "[servers.local]\ncommand='/bin/echo'\n[mcpServers.installed]\ncommand='/bin/echo'",
+    );
+    let base = ["list", "--config", path.to_str().unwrap(), "--format", "json"];
+    for expected in ["local", "installed"] {
+        let mut args = base.to_vec();
+        if expected == "installed" {
+            args.extend(["--target", "cursor"]);
+        }
+        let output = run_cli_with_home(&home, &args);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(result["servers"][0]["name"], expected);
+    }
+}
+
+#[test]
+fn install_environment_limit_is_checked_after_policy_merge() {
+    for (target, client_path) in CLIENTS {
+        for (count, replace_policy) in [(255, false), (255, true), (256, false)] {
+            let (home, path) = private_registry(target, client_path);
+            create_secure_fixture_directory(&home, path.parent().unwrap());
+            let mut env = serde_json::Map::new();
+            for index in 0..count {
+                env.insert(format!("K{index}"), serde_json::json!("private-value"));
+            }
+            if replace_policy {
+                env.insert("FASTMCP_PROTOCOL_POLICY".into(), serde_json::json!("auto"));
+            }
+            let transport = serde_json::json!({"type":"stdio","command":"/bin/echo","env":env});
+            let entry = if target == "cline" {
+                serde_json::json!({"transport": transport})
+            } else {
+                transport
+            };
+            let doc = serde_json::json!({"mcpServers":{"probe":entry}});
+            write_secure_config_fixture(&path, doc.to_string());
+            let list = ["list", "--target", target, "--format", "json"];
+            assert!(run_cli_with_home(&home, &list).status.success(), "{target}");
+            let before = registry_snapshot(&path);
+            let output = run_cli_with_home(&home, &install_args(target));
+            assert!(!stdout_str(&output).contains("private-value"));
+            assert!(!stderr_str(&output).contains("private-value"));
+            if count == 256 {
+                assert!(!output.status.success(), "{target}");
+                assert!(stderr_str(&output).contains("environment contains more than 256"));
+                assert!(registry_snapshot(&path) == before, "{target}");
+            } else {
+                assert!(output.status.success(), "{target}");
+                let saved: serde_json::Value =
+                    serde_json::from_str(&read_to_string(&path)).unwrap();
+                let entry = &saved["mcpServers"]["probe"];
+                let env = &entry.get("transport").unwrap_or(entry)["env"];
+                assert_eq!(env.as_object().unwrap().len(), 256);
+                assert_eq!(env["FASTMCP_PROTOCOL_POLICY"], "modern-only");
+                assert_eq!(env["K254"], "private-value");
+                let installed = registry_snapshot(&path);
+                let repeated = run_cli_with_home(&home, &install_args(target));
+                assert!(repeated.status.success(), "{target}");
+                assert!(registry_snapshot(&path) == installed, "{target}");
+            }
+            assert!(run_cli_with_home(&home, &list).status.success(), "{target}");
+        }
+    }
+}
+
+#[test]
+fn install_rejects_malformed_environment_without_mutation() {
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        for fields in [
+            serde_json::json!({"env":["private-value"]}),
+            serde_json::json!({"env":{"KEEP":"private-value","INVALID":123}}),
+            serde_json::json!({"env":{"FASTMCP_PROTOCOL_POLICY":["private-value"]}}),
+            serde_json::json!({"disabled":"private-value"}),
+            serde_json::json!({"args":["private-value",1]}),
+            serde_json::json!({"cwd":["private-value"]}),
+            serde_json::json!({"command":["private-value"]}),
+        ] {
+            let mut entry = serde_json::json!({"command":"/bin/echo"});
+            entry
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let doc = serde_json::json!({"mcpServers":{"probe":entry}});
+            write_secure_config_fixture(&path, doc.to_string());
+            let before = registry_snapshot(&path);
+            let output = run_cli_with_home(&home, &install_args(target));
             assert!(!output.status.success(), "{target}");
-            assert!(stderr_str(&output).contains("reserved by the value decoder"));
+            assert!(!stdout_str(&output).contains("private-value"));
+            assert!(!stderr_str(&output).contains("private-value"));
             assert!(registry_snapshot(&path) == before, "{target}");
+        }
+    }
+}
+
+#[test]
+fn install_cline_merges_disjoint_environment_and_refuses_conflicts() {
+    for shared in ["private-value", "private-conflict"] {
+        let (home, path) = private_registry("cline", cline_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        let doc = serde_json::json!({"mcpServers":{"probe":{
+            "env":{"FLAT":"a","SHARED":"private-value","FASTMCP_PROTOCOL_POLICY":"auto"},
+            "transport":{"type":"stdio","command":"/bin/echo",
+                "env":{"NESTED":"b","SHARED":shared,"FASTMCP_PROTOCOL_POLICY":"legacy-only"}}
+        }}});
+        write_secure_config_fixture(&path, doc.to_string());
+        let before = registry_snapshot(&path);
+        let output = run_cli_with_home(&home, &install_args("cline"));
+        assert!(!stdout_str(&output).contains("private-"));
+        assert!(!stderr_str(&output).contains("private-"));
+        if shared == "private-conflict" {
+            assert!(!output.status.success());
+            assert!(stderr_str(&output).contains("conflicting flat and nested"));
+            assert!(registry_snapshot(&path) == before);
+        } else {
+            assert!(output.status.success());
+            let saved: serde_json::Value = serde_json::from_str(&read_to_string(&path)).unwrap();
+            let entry = &saved["mcpServers"]["probe"];
+            assert!(entry.get("env").is_none());
+            assert_eq!(
+                entry["transport"]["env"],
+                serde_json::json!({"FLAT":"a","NESTED":"b","SHARED":"private-value",
+                    "FASTMCP_PROTOCOL_POLICY":"modern-only"})
+            );
+            let list =
+                run_cli_with_home(&home, &["list", "--target", "cline", "--format", "json"]);
+            assert!(list.status.success());
         }
     }
 }
