@@ -49,8 +49,8 @@
 # consequence worth knowing: in client mode a stale binary CANNOT hide behind an
 # already-running server, which it can in server mode.
 #
-# Client-mode suites are a different set: all, core, extensions, backcompat,
-# auth, metadata, draft, sep-835. In client mode the authorization scenarios
+# Client-mode suites with a pinned inventory are all, core, auth, metadata,
+# draft and sep-835. In client mode the authorization scenarios
 # measure whether the ADAPTER supplies an OAuth driver, not whether the library
 # conforms, so never quote a client-mode total without splitting auth out.
 #
@@ -173,7 +173,7 @@ BIN="$(python3 -c 'import os,sys;print(os.path.abspath(sys.argv[1]))' "$BIN")" |
 if [ "$MODE" = client ] && [[ ! "$BIN" =~ ^[a-zA-Z0-9_./+-]+$ ]]; then
     die 'the pinned client harness needs a shell-safe adapter path'
 fi
-attempt_tally prepare || die 'cannot freeze suite selection'
+selection_sha256="$(attempt_tally prepare)" || die 'cannot freeze suite selection'
 
 # CLIENT MODE. The suite owns every server here: it starts one scenario server
 # per scenario and runs our binary against it, passing the URL as the last
@@ -235,7 +235,7 @@ if [ -n "$ADAPTER" ] && ! kill -0 "$ADAPTER" 2>/dev/null; then
     adapter_status=1
 fi
 cleanup_all
-attempt_tally check
+FASTMCP_SELECTION_SHA256="$selection_sha256" attempt_tally check
 tally_status=$?
 check_failure=0
 if [ "$tally_status" = 3 ] && [ -s "$OUT/tally.json" ]; then

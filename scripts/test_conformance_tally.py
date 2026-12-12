@@ -39,6 +39,10 @@ def emit(root, role, scenario, records, defect=""):
         return
     if defect == "unknown":
         records[0]["status"] = "PASSED"
+    if defect == "stale-record":
+        records[0]["timestamp"] = "2001-01-01T00:00:00.000Z"
+    if defect == "future-record":
+        records[0]["timestamp"] = "2099-01-01T00:00:00.000Z"
     if defect == "replace":
         next(item for item in records if item["id"] == SINGLE)["id"] = DOUBLE
     if defect == "failure":
@@ -100,6 +104,11 @@ def planted_suite():
         emit(root, role, name, records, defect if not index else "")
     if defect == "sibling":
         emit(root, "server", "earlier", [record("stale")], "stale")
+    if defect == "moved-start":
+        path = root.parent / "selection.json"
+        data = load_report(path)
+        data["started_ms"] -= 1
+        path.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     print("private-suite-log-canary")
     return 23 if defect == "suite" else 0
 
@@ -164,12 +173,17 @@ def tally_stale_or_corrupt_refused(parent):
     prior = {p: p.read_bytes() for p in first.rglob("*") if p.is_file()}
     assert first / "tally.json" in prior
     for defect in ("sibling", "role", "stale", "corrupt", "empty", "omitted",
-                   "unknown", "bad-type", "missing", "replace"):
+                   "unknown", "bad-type", "missing", "replace", "stale-record",
+                   "future-record", "moved-start"):
         role = "server" if defect == "replace" else "client"
         code, attempt, status, output = wrapper(parent, role, defect, full=defect == "missing")
         assert code and status["suite"] == status["log"] == 0 and status["tally"], output
         assert first != attempt and not (attempt / "tally.json").exists()
         assert "baseline" not in output and role in output
+        if defect in {"stale-record", "future-record"}:
+            assert "client/tools_call stale or future check at occurrence 1" in output
+        if defect == "moved-start":
+            assert "selection or adapter changed" in output
         if defect == "replace":
             assert f"missing={{'{SINGLE}': 1}}" in output and f"extra={{'{DOUBLE}': 1}}" in output
         assert {p: p.read_bytes() for p in first.rglob("*") if p.is_file()} == prior

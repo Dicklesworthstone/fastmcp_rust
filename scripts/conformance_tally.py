@@ -230,7 +230,13 @@ def reject_constant(_):
     raise ValueError("non-finite JSON number")
 
 
-def parse_records(path, role, scenario):
+def utc_ms(timestamp, pattern):
+    parsed = datetime.datetime.strptime(timestamp, pattern)
+    delta = parsed - datetime.datetime(1970, 1, 1)
+    return delta // datetime.timedelta(milliseconds=1)
+
+
+def parse_records(path, role, scenario, started, finished):
     label = f"{role}/{scenario}"
     if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 16 * 1024 * 1024:
         raise ValueError(f"{label} missing, empty or invalid checks file")
@@ -253,13 +259,15 @@ def parse_records(path, role, scenario):
                 or record.get("scenario", scenario) != scenario):
             raise ValueError(f"{label} malformed check at occurrence {index}")
         try:
-            datetime.datetime.strptime(record["timestamp"], "%Y-%m-%dT%H:%M:%S.%fZ")
+            observed = utc_ms(record["timestamp"], "%Y-%m-%dT%H:%M:%S.%fZ")
         except ValueError as error:
             raise ValueError(f"{label} bad timestamp at occurrence {index}") from error
+        if not started <= observed <= finished:
+            raise ValueError(f"{label} stale or future check at occurrence {index}")
     return records, hashlib.sha256(raw).hexdigest()
 
 
-def scenario_files(results, role, expected, started):
+def scenario_files(results, role, expected, started, finished):
     # Ya() in the pinned suite prefixes only the server role. Client auth
     # scenarios use a real auth/ subdirectory. Accept no other nesting.
     if results.is_symlink() or not results.is_dir():
@@ -285,9 +293,8 @@ def scenario_files(results, role, expected, started):
         scenario, stamp = match.groups()
         if scenario not in expected or scenario in files:
             raise ValueError(f"{role}/{scenario} unexpected or duplicate scenario")
-        created = datetime.datetime.strptime(stamp, "%Y-%m-%dT%H-%M-%S-%fZ")
-        created_ms = int(round(created.replace(tzinfo=datetime.timezone.utc).timestamp() * 1000))
-        if not started <= created_ms <= time.time_ns() // 1_000_000:
+        created_ms = utc_ms(stamp, "%Y-%m-%dT%H-%M-%S-%fZ")
+        if not started <= created_ms <= finished:
             raise ValueError(f"{role}/{scenario} stale or future attempt")
         for entry in path.iterdir():
             if entry.is_symlink() or not entry.is_file():
@@ -306,8 +313,9 @@ def tally(results, role, expected, started):
     groups = collections.defaultdict(collections.Counter)
     observations = []
     digests = {}
-    for scenario, path in scenario_files(results, role, expected, started).items():
-        records, digests[scenario] = parse_records(path, role, scenario)
+    finished = time.time_ns() // 1_000_000
+    for scenario, path in scenario_files(results, role, expected, started, finished).items():
+        records, digests[scenario] = parse_records(path, role, scenario, started, finished)
         required = collections.Counter(expected[scenario])
         observed = collections.Counter(record["id"] for record in records)
         if required != observed:
@@ -322,7 +330,7 @@ def tally(results, role, expected, started):
             groups[group][status] += 1
             observations.append({"scenario": scenario, "group": group, "id": check,
                                  "occurrence": occurrences[check], "status": status})
-    return {"checks_sha256": digests, "counts": counts,
+    return {"checks_sha256": digests, "counts": counts, "finished_ms": finished,
             "partitions": dict(groups), "observations": observations}
 
 
@@ -339,15 +347,18 @@ def main():
     path = root / "selection.json"
     if action == "prepare":
         write_new(path, dict(plan, started_ms=time.time_ns() // 1_000_000))
+        print(sha256(path))
         return
     if action != "check":
         raise ValueError("unknown action")
     try:
-        selected = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+        raw = path.read_bytes()
+        selected = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
         started = selected.pop("started_ms")
     except (ValueError, AttributeError, KeyError) as error:
         raise ValueError("unreadable selection") from error
-    if selected != plan:
+    if (type(started) is not int or started <= 0 or selected != plan
+            or hashlib.sha256(raw).hexdigest() != os.environ.get("FASTMCP_SELECTION_SHA256")):
         raise ValueError("selection or adapter changed during the attempt")
     role = plan["role"]
     expected = plan["expected"]
