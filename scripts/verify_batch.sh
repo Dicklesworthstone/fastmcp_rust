@@ -11,6 +11,7 @@ import argparse
 import collections
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -136,6 +137,12 @@ def reject_constant(_):
     raise Rejected("non-finite JSON constant in verification evidence")
 
 
+def finite_float(raw, reject=reject_constant):
+    # JSON's exponent syntax can overflow float() without calling parse_constant.
+    value = float(raw)
+    return value if math.isfinite(value) else reject(raw)
+
+
 def json_objects(text, discriminator):
     # Product stderr can precede a libtest object without a newline. Decode
     # complete objects, advancing past each one so nested objects count once.
@@ -154,7 +161,8 @@ def json_objects(text, discriminator):
 
     # Consume arrays as whole values too. An array printed by the program
     # under test cannot supply a sequence of top-level libtest or Cargo events.
-    decoder = json.JSONDecoder(object_pairs_hook=fields, parse_constant=constant)
+    decoder = json.JSONDecoder(object_pairs_hook=fields, parse_constant=constant,
+                               parse_float=lambda raw: finite_float(raw, constant))
     container = re.compile(r"[\[{]")
     structured = re.compile(r'\{\s*"|\[\s*(?:[\[{"\]]|(?:true|false|null|[-+0-9.eE]+)\s*,)')
     flat_fixture = re.compile(r'\{[^{}\[\]\\\r\n]*\}')
@@ -253,7 +261,8 @@ class Gates:
             reasons.append("alias registrations differ from the frozen required inventory")
         try:
             response = json.loads((directory / "dsr.json").read_text(),
-                                  object_pairs_hook=unique_fields, parse_constant=reject_constant)
+                                  object_pairs_hook=unique_fields, parse_constant=reject_constant,
+                                  parse_float=finite_float)
             details = response["details"]
             observed = details["checks"]
             if not isinstance(observed, list) or not all(isinstance(item, dict) for item in observed):
@@ -554,6 +563,27 @@ def compiler_evidence_self_test(gates):
         raise Rejected("did not retain both fresh and cached target evidence")
     print(f"PASS {label}")
 
+    warning = dict(error, message={"level": "warning"})
+    rows = [json.dumps(row) for row in (cli, cli_test, integration, complete)]
+    if observe_compile(targets, [json.dumps(warning), *rows]) != observe_compile(targets, ["log", *rows]):
+        raise Rejected("a warning changed the compiler evidence")
+    print("PASS compile_warning_positive")
+    dependency = dict(error, package_id="registry+https://example.invalid/probe#0.14.0")
+    for label, events, expected in (
+        ("compile_sequence_negative", [rows[-1], *rows[:-1]], "invalid Cargo compiler records"),
+        ("compile_truncated_negative", [*rows, '{"reason":"build-finished","success":fals'],
+         "invalid Cargo compiler records"),
+        ("compile_indented_failure_negative", [*rows, '  {"reason":"build-finished","success":false}'],
+         "one successful completion"),
+        ("compile_dependency_error_negative", [json.dumps(dependency), *rows], "compiler errors"),
+        ("compile_exponent_negative", [*rows[:-1], rows[-1][:-1] + ',"elapsed":1e9999}'],
+         "invalid Cargo compiler records"),
+    ):
+        result = observe_compile(targets, events)
+        if not any(expected in reason for reason in result["reasons"]):
+            raise Rejected(f"{label}: did not retain the contradictory compiler evidence")
+        print(f"PASS {label}")
+
     label = "compile_target_evidence_wrong_member_negative"
     wrong_member = dict(cli_test, manifest_path=manifest.replace("/fastmcp-cli/", "/unrelated/"))
     negative = read_case(label, [cli, wrong_member, integration, complete])
@@ -827,14 +857,28 @@ def test_obligations(rows, beads):
     return obligations
 
 
+def compiler_error(event):
+    diagnostic = event.get("message")
+    level = diagnostic.get("level") if isinstance(diagnostic, dict) else None
+    if not isinstance(level, str) or not level:
+        raise Rejected("malformed compiler diagnostic")
+    return level in ("error", "fatal", "ice")
+
+
 def test_artifact(log, target, features, triple):
     """Cargo metadata can unify unrelated workspace features. Inspect the test build itself."""
     matches = []
     finished = []
     for event in json_objects(log, "reason"):
-        if event.get("reason") == "build-finished":
+        reason = event["reason"]
+        if reason == "build-finished":
             finished.append(event.get("success"))
-        if event.get("reason") != "compiler-artifact" or not event.get("executable"):
+            continue
+        if finished and reason in ("compiler-artifact", "compiler-message", "build-script-executed"):
+            raise Rejected(f"{target['id']}: Cargo event after build-finished")
+        if reason == "compiler-message" and compiler_error(event):
+            raise Rejected(f"{target['id']}: compiler error in test build")
+        if reason != "compiler-artifact" or not event.get("executable"):
             continue
         item = event.get("target")
         if (not isinstance(item, dict) or not isinstance(item.get("kind"), list)
@@ -1005,6 +1049,8 @@ def test_identity_self_test():
     nonfinite = execution(positive, negative).replace('"passed":', '"exec_time":NaN,"passed":', 1)
     refuses("batch_nonfinite_negative", "non-finite JSON constant",
             lambda: observe_tests(listed, nonfinite, [], exact))
+    refuses("batch_exponent_negative", "non-finite JSON constant",
+            lambda: observe_tests(listed, nonfinite.replace("NaN", "1e9999"), [], exact))
     remote = {"location": "remote", "outcome": "completed", "remote_exit_code": 0}
     if not remote_completed([remote]) or any(
             remote_completed([remote | {"remote_exit_code": code}]) for code in (False, 0.0, "0", 1)):
@@ -1023,6 +1069,16 @@ def test_identity_self_test():
     malformed = compiler_log().replace('"test": true', '"test":false,"test":true', 1)
     refuses("batch_duplicate_artifact_negative", "duplicate JSON field",
             lambda: test_artifact(malformed, target, obligation["features"], triple))
+    reversed_build = "\n".join(reversed(compiler_log().splitlines()))
+    refuses("batch_artifact_order_negative", "after build-finished",
+            lambda: test_artifact(reversed_build, target, obligation["features"], triple))
+    error = '{"reason":"compiler-message","message":{"level":"error"}}\n'
+    refuses("batch_compiler_error_negative", "compiler error in test build",
+            lambda: test_artifact(error + compiler_log(), target, obligation["features"], triple))
+    if test_artifact(error.replace("error", "warning") + compiler_log(), target, obligation["features"],
+                     triple) != test_artifact(compiler_log(), target, obligation["features"], triple):
+        raise Rejected("a warning changed the identified test build")
+    print("PASS batch_compiler_warning_positive")
 
     for label, replacement in (("batch_wrong_module_negative", "other::positive"),
                                ("batch_suffix_negative", positive + "_other")):
@@ -1073,21 +1129,29 @@ def observe_compile(targets, log):
         by_name[(target["name"], target["flag"], target["package_id_fragment"])].append(target)
     finished = []
     malformed = []
+    errors = []
     for line_number, line in enumerate(log, 1):
         # RCH keeps its envelope on stdout and interleaves worker Cargo stdout
         # and diagnostics on stderr. Only newline-framed Cargo objects count.
-        if not line.startswith("{"):
+        if not line.lstrip().startswith("{"):
             continue
         try:
-            message = json.loads(line, object_pairs_hook=unique_fields, parse_constant=reject_constant)
-        except Rejected:
+            message = json.loads(line, object_pairs_hook=unique_fields, parse_constant=reject_constant,
+                                 parse_float=finite_float)
+            reason = message.get("reason")
+            is_error = reason == "compiler-message" and compiler_error(message)
+            if is_error:
+                # Even an error in a dependency outside the selected workspace
+                # contradicts a successful completion of this compilation.
+                errors.append(line_number)
+        except (Rejected, ValueError, RecursionError):
             malformed.append(line_number)
             continue
-        except ValueError:
-            continue
-        reason = message.get("reason")
         if reason == "build-finished":
             finished.append(message.get("success"))
+            continue
+        if finished and reason in ("compiler-artifact", "compiler-message", "build-script-executed"):
+            malformed.append(line_number)
             continue
         if reason not in ("compiler-artifact", "compiler-message"):
             continue
@@ -1122,12 +1186,8 @@ def observe_compile(targets, log):
                                             "features": features})
             else:
                 malformed.append(line_number)
-        else:
-            diagnostic = message.get("message")
-            if not isinstance(diagnostic, dict):
-                malformed.append(line_number)
-            elif diagnostic.get("level") in ("error", "fatal", "ice"):
-                record["compiler_error_lines"].append(line_number)
+        elif is_error:
+            record["compiler_error_lines"].append(line_number)
 
     for record in required.values():
         observed = {artifact["mode"] for artifact in record["artifacts"]}
@@ -1144,6 +1204,8 @@ def observe_compile(targets, log):
         reasons.append("Cargo did not report one successful completion")
     if malformed:
         reasons.append(f"invalid Cargo compiler records at log lines {malformed}")
+    if errors:
+        reasons.append(f"compiler errors at log lines {errors}")
     incomplete = [name for name, record in required.items() if record["outcome"] != "checked"]
     if incomplete:
         reasons.append(f"missing or failed compile evidence for {len(incomplete)} target(s)")
@@ -1201,7 +1263,8 @@ def qualify(args, gates, receipt):
     gates.run("cargo-metadata", metadata_checks)
     for name, path in metadata.items():
         inventories[name] = target_inventory(json.loads(
-            path.read_text(), object_pairs_hook=unique_fields, parse_constant=reject_constant))
+            path.read_text(), object_pairs_hook=unique_fields, parse_constant=reject_constant,
+            parse_float=finite_float))
     write_json(gates.output / "target-inventories.json", inventories)
     if git("rev-parse", "HEAD") != head:
         raise Rejected("compilation inputs moved while freezing metadata")
