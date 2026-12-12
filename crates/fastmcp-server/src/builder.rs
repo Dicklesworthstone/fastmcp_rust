@@ -2130,11 +2130,6 @@ impl ServerBuilder {
         catalog: ProxyTypedCatalog,
     ) -> Result<Self, fastmcp_core::McpError> {
         proxy_client.admit_typed_catalog(&catalog)?;
-        if let Some(policy) = proxy_client.private_cache_policy(prefix, &catalog)? {
-            // Even a cache registered before the proxy can hold an older
-            // result for this key. Exclude reuse before the first lookup.
-            self.middleware.insert(0, policy);
-        }
         self.adopt_upstream_proxy_instructions(&proxy_client)?;
         self.adopt_upstream_proxy_implementation(&proxy_client)?;
         self.install_proxy_catalog_relay(proxy_client.typed_catalog_relay(&catalog)?)?;
@@ -3505,6 +3500,12 @@ impl ServerBuilder {
         let console = fastmcp_console::console::FastMcpConsole::with_enabled(
             self.console_config.should_use_rich(),
         );
+        // Mounts retain handlers but discard the source server's middleware.
+        // Use the final names and insert before even a previously warmed cache.
+        #[cfg(feature = "proxy")]
+        if let Some(policy) = self.router.private_proxy_cache_policy() {
+            self.middleware.insert(0, policy);
+        }
         let middleware = Arc::new(self.middleware);
         let final_subscriptions = Arc::new(
             FinalSubscriptionRegistry::with_capacity(

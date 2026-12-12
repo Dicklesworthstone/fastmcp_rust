@@ -5159,14 +5159,6 @@ pub struct ProxyClient {
     final_task_registry: Arc<Mutex<ProxyFinalTaskRegistry>>,
 }
 
-/// Exact-final resource URIs remain absolute when a proxy is mounted.
-/// The cache must recognize them before a hit can skip handler authorization.
-struct PrivateProxyCachePolicy {
-    prefix: String,
-    resource_uris: HashSet<String>,
-    resource_templates: Vec<fastmcp_protocol::uri_template::ReversibleResourceTemplate>,
-}
-
 fn compile_proxy_resource_templates(
     templates: &[fastmcp_protocol::FinalResourceTemplate],
 ) -> McpResult<Vec<fastmcp_protocol::uri_template::ReversibleResourceTemplate>> {
@@ -5182,50 +5174,6 @@ fn compile_proxy_resource_templates(
                 })
         })
         .collect()
-}
-
-impl crate::Middleware for PrivateProxyCachePolicy {
-    fn on_request(
-        &self,
-        ctx: &McpContext,
-        request: &JsonRpcRequest,
-    ) -> McpResult<crate::MiddlewareDecision> {
-        let key = match request.method.as_str() {
-            "tools/call" | "prompts/get" => "name",
-            "resources/read" => "uri",
-            _ => return Ok(crate::MiddlewareDecision::Continue),
-        };
-        if request
-            .params
-            .as_ref()
-            .and_then(|params| params.get(key))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|value| {
-                value.starts_with(&self.prefix)
-                    || (key == "uri"
-                        && (self.resource_uris.contains(value)
-                            || self.resource_templates.iter().any(|template| {
-                                // Leave malformed inputs to normal dispatch.
-                                !matches!(template.match_uri(value), Ok(None))
-                            })))
-            })
-        {
-            ctx.exclude_from_response_cache();
-        }
-        Ok(crate::MiddlewareDecision::Continue)
-    }
-
-    fn on_response(
-        &self,
-        ctx: &McpContext,
-        request: &JsonRpcRequest,
-        mut response: serde_json::Value,
-    ) -> McpResult<serde_json::Value> {
-        if ctx.response_cache_excluded() {
-            crate::caching::disable_response_cache_hints(&request.method, &mut response);
-        }
-        Ok(response)
-    }
 }
 
 impl std::fmt::Debug for ProxyClient {
@@ -13076,26 +13024,8 @@ impl ProxyClient {
         Ok(self)
     }
 
-    pub(crate) fn private_cache_policy(
-        &self,
-        prefix: &str,
-        catalog: &ProxyTypedCatalog,
-    ) -> McpResult<Option<Box<dyn crate::Middleware>>> {
-        if self.private_owner.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(Box::new(PrivateProxyCachePolicy {
-            prefix: format!("{prefix}/"),
-            resource_uris: catalog
-                .final_resources()
-                .unwrap_or_default()
-                .iter()
-                .map(|resource| resource.uri.as_str().to_owned())
-                .collect(),
-            resource_templates: compile_proxy_resource_templates(
-                catalog.final_resource_templates().unwrap_or_default(),
-            )?,
-        })))
+    pub(crate) fn has_private_owner(&self) -> bool {
+        self.private_owner.is_some()
     }
 
     fn private_owner_denied() -> McpError {
@@ -38374,6 +38304,83 @@ printf '%s\n' '{discovery}'
         .expect("selected route")
     }
 
+    struct BindingAuth;
+
+    impl crate::auth::AuthProvider for BindingAuth {
+        fn authenticate(
+            &self,
+            _: &McpContext,
+            _: crate::auth::AuthRequest<'_>,
+        ) -> fastmcp_core::McpResult<fastmcp_core::AuthContext> {
+            Ok(binding_owner(1))
+        }
+    }
+
+    #[test]
+    fn mounted_private_routes_bypass_warm_parent_cache() {
+        use crate::caching::ResponseCachingMiddleware;
+        use crate::{Middleware, MiddlewareDecision};
+        use fastmcp_protocol::JsonRpcRequest;
+
+        let binding = proxy_binding(ProtocolEra::Legacy2024);
+        let route = ProxyClient::from_backend_with_upstream_binding(
+            TestBackend {
+                tools: vec![proxy_test_tool()],
+                ..TestBackend::default()
+            },
+            binding,
+            binding.era().version().as_str(),
+        )
+        .unwrap();
+        let catalog = route.catalog_typed().unwrap();
+        let child = crate::ServerBuilder::new("child", "1")
+            .auth_provider(BindingAuth)
+            .as_proxy_typed_for_owner("ext", route, catalog, 41, binding_owner(1))
+            .unwrap()
+            .try_build()
+            .unwrap();
+        let names = ["parent/ext/exact-result", "parent/ext/exact-result-other"];
+        let cache = ResponseCachingMiddleware::new()
+            .include_tools(names.into_iter().map(str::to_owned).collect());
+        let context = || McpContext::new(Cx::for_testing(), 1).with_auth(binding_owner(1));
+        let requests = names.map(|name| {
+            JsonRpcRequest::new(
+                "tools/call",
+                Some(serde_json::json!({"name":name, "arguments":{}})),
+                1_i64,
+            )
+        });
+        for request in &requests {
+            let fill = context();
+            cache.on_request(&fill, request).unwrap();
+            cache
+                .on_response(&fill, request, serde_json::json!({"result": 2}))
+                .unwrap();
+            assert!(matches!(
+                cache.on_request(&context(), request).unwrap(),
+                MiddlewareDecision::Respond(_)
+            ));
+        }
+        let parent = crate::ServerBuilder::new("parent", "1")
+            .auth_provider(BindingAuth)
+            .response_caching(cache)
+            .mount_tools(child, Some("parent"))
+            .try_build()
+            .unwrap();
+        assert!(parent.router.get_tool(names[0]).is_some());
+        for (index, request) in requests.iter().enumerate() {
+            let lookup = context();
+            let hit = parent.middleware.iter().any(|entry| {
+                matches!(
+                    entry.on_request(&lookup, request).unwrap(),
+                    MiddlewareDecision::Respond(_)
+                )
+            });
+            assert_eq!(hit, index == 1);
+            assert_eq!(lookup.response_cache_excluded(), index == 0);
+        }
+    }
+
     #[test]
     fn private_modern_resources_exclude_only_owned_uris() {
         use crate::caching::ResponseCachingMiddleware;
@@ -38386,14 +38393,12 @@ printf '%s\n' '{discovery}'
             binding,
             binding.era().version().as_str(),
         )
-        .unwrap()
-        .bind_private_owner(binding_owner(1), 41)
         .unwrap();
         let mut template = final_catalog_resource_template();
         template.uri_template = "https://example.test/cities/{city}".to_owned();
         let catalog = super::ProxyTypedCatalog {
             tools: ProxyToolCatalog::Final(ProxyFinalCatalog::new(Vec::new())),
-            prompts: ProxyPromptCatalog::Final(ProxyFinalCatalog::new(Vec::new())),
+            prompts: ProxyPromptCatalog::Final(ProxyFinalCatalog::new(vec![final_catalog_prompt()])),
             resources: ProxyResourceCatalog::Final(ProxyFinalCatalog::new(vec![
                 final_catalog_resource(),
             ])),
@@ -38402,9 +38407,33 @@ printf '%s\n' '{discovery}'
             ])),
         };
         // No catalog listener is needed for cache isolation.
-        let policy = route.private_cache_policy("ext", &catalog).unwrap().unwrap();
+        let child = crate::ServerBuilder::new("child", "1")
+            .auth_provider(BindingAuth)
+            .as_proxy_typed_for_owner("ext", route, catalog, 41, binding_owner(1))
+            .unwrap()
+            .try_build()
+            .unwrap();
+        let parent = crate::ServerBuilder::new("parent", "1")
+            .auth_provider(BindingAuth)
+            .mount_preserving_resource_uris(child, Some("parent"))
+            .try_build()
+            .unwrap();
+        let policy = parent.middleware.first().expect("mounted resource policy");
         let cache = ResponseCachingMiddleware::new();
         let context = || McpContext::new(Cx::for_testing(), 1).with_auth(binding_owner(1));
+        for (name, owned) in [
+            ("parent/ext/forecast-summary", true),
+            ("parent/ext/forecast-summary-other", false),
+        ] {
+            let request = JsonRpcRequest::new(
+                "prompts/get",
+                Some(serde_json::json!({"name": name})),
+                1_i64,
+            );
+            let lookup = context();
+            policy.on_request(&lookup, &request).unwrap();
+            assert_eq!(lookup.response_cache_excluded(), owned, "{name}");
+        }
         for (uri, owned) in [
             ("https://example.test/forecast/today", true),
             ("https://example.test/forecast/tomorrow", false),
@@ -38508,8 +38537,16 @@ printf '%s\n' '{discovery}'
             binding.era().version().as_str(),
         )
         .expect("route");
-        let catalog = route.catalog_typed().expect("legacy catalog");
-        assert!(route.private_cache_policy("ext", &catalog).unwrap().is_none());
+        let registered = |route: &ProxyClient| {
+            let mut router = crate::Router::new();
+            let mut tool = proxy_test_tool();
+            tool.name = "state".to_owned();
+            router
+                .add_legacy_tool(ProxyToolHandler::with_prefix(tool, "ext", route.clone()))
+                .unwrap();
+            router.private_proxy_cache_policy()
+        };
+        assert!(registered(&route).is_none());
         let cache = ResponseCachingMiddleware::new().include_tools(vec!["ext/state".to_owned()]);
         let request = JsonRpcRequest::new(
             "tools/call",
@@ -38531,10 +38568,7 @@ printf '%s\n' '{discovery}'
         ));
 
         let route = route.bind_private_owner(binding_owner(1), 41).expect("private");
-        let policy = route
-            .private_cache_policy("ext", &catalog)
-            .unwrap()
-            .expect("private policy");
+        let policy = registered(&route).expect("private policy");
         let lookup = context();
         policy.on_request(&lookup, &request).expect("exclude");
         assert!(matches!(

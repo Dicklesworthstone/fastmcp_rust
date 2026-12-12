@@ -4239,6 +4239,50 @@ impl Router {
             .is_some_and(|owner| owner.same_upstream_route(client))
     }
 
+    /// Only surviving private handlers constrain caching. Names can change
+    /// on mount, while modern resource URIs can remain absolute.
+    #[cfg(feature = "proxy")]
+    pub(crate) fn private_proxy_cache_policy(&self) -> Option<Box<dyn crate::Middleware>> {
+        let private = |origin: Option<&crate::proxy::ProxyClient>| {
+            origin.is_some_and(crate::proxy::ProxyClient::has_private_owner)
+        };
+        let mut policy = PrivateProxyCachePolicy::default();
+        for (name, entry) in &self.tools {
+            if private(entry.handler.proxy_catalog_client()) {
+                policy.tools.insert(name.clone());
+            }
+        }
+        for (name, handler) in &self.prompts {
+            if private(handler.proxy_catalog_client()) {
+                policy.prompts.insert(name.clone());
+            }
+        }
+        for (uri, handler) in &self.resources {
+            if private(handler.proxy_catalog_client()) {
+                policy.uris.insert(uri.clone());
+            }
+        }
+        for entry in self.resource_templates.values() {
+            if let Some(handler) = &entry.handler
+                && private(handler.proxy_catalog_client())
+            {
+                policy.templates.extend(entry.matcher.iter().cloned());
+                policy
+                    .legacy_templates
+                    .extend(entry.legacy_matcher.iter().cloned());
+            }
+        }
+        if policy.tools.is_empty()
+            && policy.prompts.is_empty()
+            && policy.uris.is_empty()
+            && policy.templates.is_empty()
+            && policy.legacy_templates.is_empty()
+        {
+            return None;
+        }
+        Some(Box::new(policy))
+    }
+
     /// Returns only final component families with a surviving handler from
     /// this origin. Ignored or locally replaced registrations confer no relay.
     #[cfg(feature = "proxy")]
@@ -8706,6 +8750,59 @@ pub(crate) struct ResourceTemplateEntry {
     final_definition: Option<FinalResourceTemplate>,
     uri_use_policy: ResourceUriUsePolicy,
     legacy_enabled: bool,
+}
+
+#[cfg(feature = "proxy")]
+#[derive(Default)]
+struct PrivateProxyCachePolicy {
+    tools: HashSet<String>,
+    prompts: HashSet<String>,
+    uris: HashSet<String>,
+    templates: Vec<ReversibleResourceTemplate>,
+    legacy_templates: Vec<LegacyResourceTemplateMatcher>,
+}
+
+#[cfg(feature = "proxy")]
+impl crate::Middleware for PrivateProxyCachePolicy {
+    fn on_request(
+        &self,
+        ctx: &McpContext,
+        request: &JsonRpcRequest,
+    ) -> McpResult<crate::MiddlewareDecision> {
+        let field = |key: &str| request.params.as_ref()?.get(key)?.as_str();
+        let excluded = match request.method.as_str() {
+            "tools/call" => field("name").is_some_and(|name| self.tools.contains(name)),
+            "prompts/get" => field("name").is_some_and(|name| self.prompts.contains(name)),
+            "resources/read" => field("uri").is_some_and(|uri| {
+                self.uris.contains(uri)
+                    || self.templates.iter().any(|template| {
+                        // Leave malformed inputs to normal dispatch.
+                        !matches!(template.match_uri(uri), Ok(None))
+                    })
+                    || self
+                        .legacy_templates
+                        .iter()
+                        .any(|template| template.matches(uri).is_some())
+            }),
+            _ => false,
+        };
+        if excluded {
+            ctx.exclude_from_response_cache();
+        }
+        Ok(crate::MiddlewareDecision::Continue)
+    }
+
+    fn on_response(
+        &self,
+        ctx: &McpContext,
+        request: &JsonRpcRequest,
+        mut response: serde_json::Value,
+    ) -> McpResult<serde_json::Value> {
+        if ctx.response_cache_excluded() {
+            crate::caching::disable_response_cache_hints(&request.method, &mut response);
+        }
+        Ok(response)
+    }
 }
 
 /// The frozen, exact-2024 template matcher. Legacy registrations deliberately
