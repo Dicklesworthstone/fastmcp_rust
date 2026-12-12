@@ -3022,7 +3022,7 @@ pub trait FinalTaskStore: Send + Sync {
         ))
     }
 
-    /// Durably records cooperative cancellation intent for a known task.
+    /// Durably records cooperative cancellation intent for a nonterminal task.
     fn request_cancellation(&self, task_id: &FinalTaskId) -> McpResult<()>;
 
     /// Atomically records cancellation intent only when the task retains
@@ -6660,6 +6660,17 @@ fn record_in_memory_final_task_cancellation(
     state: &mut InMemoryFinalTaskState,
     task_id: &FinalTaskId,
 ) -> McpResult<()> {
+    // Recheck the stored task under the mutation lock, including for callers
+    // that supplied a snapshot. A terminal record with pending intent would
+    // be rejected on the next durable open, stranding every task in the store.
+    if !matches!(
+        state.tasks.get(task_id),
+        Some(FinalTask::Working(_) | FinalTask::InputRequired { .. })
+    ) {
+        return Err(McpError::invalid_params(
+            "Cancellation intent requires a nonterminal Task",
+        ));
+    }
     let generation = state.generations.get(task_id).copied().ok_or_else(|| {
         McpError::internal_error("In-memory final task store is missing a task generation")
     })?;

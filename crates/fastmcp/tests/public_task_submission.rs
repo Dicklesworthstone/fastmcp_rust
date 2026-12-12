@@ -4,21 +4,30 @@
 #![recursion_limit = "512"]
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use asupersync::runtime::{RuntimeBuilder, reactor::create_reactor};
 use fastmcp_rust::{
-    ApplicationTaskSupervisor, AsyncStdioClient, ClientInfo, Cx, FinalTask,
-    FinalTaskCallToolResult, FinalTaskId, FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskStore,
+    ApplicationTaskSupervisor, AsyncStdioClient, AuthContext, AuthProvider, AuthRequest, ClientInfo,
+    Cx, FileFinalTaskStore, FileFinalTaskStoreConfig, FinalTask, FinalTaskAccessMetadata,
+    FinalTaskCallToolResult, FinalTaskId, FinalTaskOperation, FinalTaskRetentionDeadline,
+    FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskStore,
     FinalTaskSubmissionError, FinalTaskSubmissionEvent, FinalTaskSubmissionState,
     FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff, FinalTaskTimestamp,
-    FinalTaskWorkDescriptor, FinalToolCallOutcome, FileFinalTaskStore, InMemoryFinalTaskStore,
+    FinalTaskWorkDescriptor, FinalToolCallOutcome, InMemoryFinalTaskStore,
     McpContext, McpError, McpErrorCode, McpRequestCancellation, McpResult,
-    MemorySubscriptionEvent, MemorySubscriptionExecution, SubscriptionFilter, create_native_pipe,
-    json, modern, tool,
+    MemorySubscriptionEvent, MemorySubscriptionExecution, Sha256Digest, SubscriptionFilter,
+    TaskAccessAction, TaskAccessAuthorizer, TaskExecutionAuthorizer, create_native_pipe, json,
+    modern, tool,
 };
+use sha2::{Digest, Sha256};
 
 #[tool(tasks)]
 async fn submitted_background(
@@ -681,4 +690,447 @@ fn public_file_final_task_store_survives_full_server_restart() {
 
     assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Use the same provider, subject, tool and access policy in both cases. Only
+// the verified session owner changes. Execution grants are independent of RPCs.
+#[derive(Clone, Copy)]
+struct RestartOwner(u8);
+
+impl RestartOwner {
+    fn auth(self) -> AuthContext {
+        AuthContext::with_subject("restart-test")
+            .with_session_owner(Sha256Digest::from_bytes([self.0; 32]))
+    }
+}
+
+const OWNER: RestartOwner = RestartOwner(31);
+const WRITER_ROOT: &str = "FASTMCP_TASK_WRITER_ROOT";
+
+impl AuthProvider for RestartOwner {
+    fn authenticate(&self, _: &McpContext, _: AuthRequest<'_>) -> McpResult<AuthContext> {
+        Ok(self.auth())
+    }
+}
+
+impl TaskAccessAuthorizer for RestartOwner {
+    fn authorize(
+        &self,
+        _: &McpContext,
+        _: TaskAccessAction,
+        operation: &FinalTaskOperation,
+    ) -> McpResult<()> {
+        assert_eq!(operation.tool_name(), "submitted_background");
+        Ok(())
+    }
+}
+
+impl TaskExecutionAuthorizer for RestartOwner {
+    fn authorize(&self, metadata: &FinalTaskAccessMetadata) -> McpResult<()> {
+        if metadata.authenticated_principal()
+            == Some(FinalTaskAccessMetadata::principal_for_auth(&self.auth())?)
+            && metadata
+                .original_operation()
+                .is_some_and(|op| op.tool_name() == "submitted_background")
+        {
+            return Ok(());
+        }
+        Err(McpError::invalid_request("unapproved restart owner"))
+    }
+}
+
+struct HoldUntilExit(AtomicUsize);
+
+impl ApplicationTaskSupervisor for HoldUntilExit {
+    fn resume<'a>(
+        &'a self,
+        _: &'a Cx,
+        handoff: FinalTaskSupervisorHandoff,
+    ) -> FinalTaskSupervisorFuture<'a> {
+        Box::pin(async move {
+            assert!(matches!(handoff, FinalTaskSupervisorHandoff::Initial(_)));
+            self.0.fetch_add(1, Ordering::Release);
+            std::future::pending::<()>().await;
+            drop(handoff);
+            Ok(())
+        })
+    }
+}
+
+fn restart_store(dir: &Path, base: Instant, elapsed_ms: u64) -> Arc<FileFinalTaskStore> {
+    let config = FileFinalTaskStoreConfig {
+        max_tasks_per_owner: Some(2),
+        max_payload_bytes_per_owner: Some(1_048_576),
+        ..FileFinalTaskStoreConfig::default()
+    };
+    Arc::new(
+        FileFinalTaskStore::open_with_clocks(
+            dir,
+            config,
+            Arc::new(move || base),
+            Arc::new(move || Ok(committed_time((elapsed_ms / 1_000) as usize))),
+            Arc::new(move || Ok(1_000 + elapsed_ms)),
+        )
+        .unwrap(),
+    )
+}
+
+fn restart_builder(store: &Arc<FileFinalTaskStore>, owner: RestartOwner) -> modern::ServerBuilder {
+    let tasks = FinalTaskRuntime::new(
+        store.clone(),
+        FinalTaskRuntimeConfig::new(60_000, Some(5)).unwrap(),
+        Arc::new(|_| {}),
+    );
+    modern::ServerBuilder::new("restart", "1")
+        .tool(SubmittedBackground)
+        .auth_provider(owner)
+        .final_tasks(tasks)
+        .unwrap()
+        .task_access_authorizer(Arc::new(OWNER))
+        .task_execution_authorizer(Arc::new(OWNER))
+}
+
+async fn write_acknowledged_tasks(cx: &Cx, root: &Path) {
+    let dir = root.join("store");
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let store = restart_store(&dir, Instant::now(), 0);
+    let hold = Arc::new(HoldUntilExit(AtomicUsize::new(0)));
+    let server = restart_builder(&store, OWNER)
+        .task_supervisor(hold.clone())
+        .task_concurrency(2)
+        .build();
+    let (input, tx) = create_native_pipe(cx).unwrap();
+    let (rx, output) = create_native_pipe(cx).unwrap();
+    let _serving = cx
+        .spawn(move |child| async move { server.serve_stdio_io(&child, input, output).await })
+        .unwrap();
+    let mut client = AsyncStdioClient::builder(ClientInfo {
+        name: "writer".to_owned(),
+        version: "1".to_owned(),
+    })
+    .with_tasks()
+    .connect_stdio_io(cx, rx, tx)
+    .await
+    .unwrap();
+    let mut ids = Vec::new();
+    for label in ["resume", "cancel"] {
+        let outcome = client
+            .call_tool_final_outcome(
+                cx,
+                &McpRequestCancellation::new(),
+                "submitted_background",
+                json!({"label":label}),
+            )
+            .await
+            .unwrap();
+        if let FinalToolCallOutcome::Task(created) = outcome {
+            ids.push(created.task.base().task_id.clone());
+        }
+    }
+    assert_eq!(ids.len(), 2);
+    while hold.0.load(Ordering::Acquire) < 2 {
+        asupersync::runtime::yield_now().await;
+    }
+    // No yield separates the cancellation commit, acknowledgement and exit.
+    // Both elected workers and the directory lock remain live until death.
+    store.request_cancellation(&ids[1]).unwrap();
+    let mut acknowledged = Vec::new();
+    for id in ids {
+        let task = store.get_task_snapshot(&id).unwrap().unwrap();
+        assert!(matches!(task.task(), FinalTask::Working(_)));
+        acknowledged.push((id.as_str().to_owned(), task.generation()));
+    }
+    let mut receipt = File::create_new(root.join("ack")).unwrap();
+    serde_json::to_writer(&mut receipt, &(env!("CARGO_PKG_NAME"), acknowledged)).unwrap();
+    receipt.sync_all().unwrap();
+    std::process::exit(74);
+}
+
+fn restart_digest(path: &Path) -> String {
+    let mut file = File::open(path).unwrap();
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let n = file.read(&mut buffer).unwrap();
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in hash.finalize() {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestartStep {
+    PendingReview,
+    Read,
+    Execute,
+}
+
+async fn check_restart_access(
+    cx: &Cx,
+    store: &Arc<FileFinalTaskStore>,
+    id: &FinalTaskId,
+    owner: RestartOwner,
+    step: RestartStep,
+    effects: &Arc<Mutex<Vec<FinalTaskId>>>,
+    path: &Path,
+) {
+    let mut builder = restart_builder(store, owner);
+    // Exercise background recovery before review. After review, isolate
+    // request authority from autonomous work by probing both owners on an
+    // idle server. Only the approved embedding then starts execution.
+    let execute = step == RestartStep::Execute;
+    if step != RestartStep::Read {
+        builder = builder.task_supervisor(Arc::new(CompleteSubmittedTask(Arc::clone(effects))));
+    }
+    let server = builder.build();
+    if step != RestartStep::PendingReview {
+        let snapshot = store.get_task_snapshot(id).unwrap().unwrap();
+        let rebound = server
+            .reauthorize_file_task(store, &snapshot)
+            .unwrap()
+            .unwrap();
+        assert!(rebound.generation() > snapshot.generation());
+        assert_eq!(rebound.creation_generation(), snapshot.creation_generation());
+        assert!(
+            server
+                .reauthorize_file_task(store, &snapshot)
+                .unwrap()
+                .is_none()
+        );
+    }
+    let before = std::fs::read(path).unwrap();
+    let (input, tx) = create_native_pipe(cx).unwrap();
+    let (rx, output) = create_native_pipe(cx).unwrap();
+    let mut serving = cx
+        .spawn(move |child| async move { server.serve_stdio_io(&child, input, output).await })
+        .unwrap();
+    let mut client = AsyncStdioClient::builder(ClientInfo {
+        name: "reader".to_owned(),
+        version: "1".to_owned(),
+    })
+    .with_tasks()
+    .connect_stdio_io(cx, rx, tx)
+    .await
+    .unwrap();
+    let live = McpRequestCancellation::new();
+    if execute {
+        loop {
+            let fetched = client.get_task_final(cx, &live, id.clone()).await.unwrap();
+            if let FinalTask::Completed { result, .. } = fetched.task {
+                let value = serde_json::to_value(result).unwrap();
+                assert_eq!(value["content"][0]["text"], "resume");
+                break;
+            }
+            asupersync::runtime::yield_now().await;
+        }
+    } else if step == RestartStep::Read && owner.0 == OWNER.0 {
+        let fetched = client.get_task_final(cx, &live, id.clone()).await.unwrap();
+        assert!(matches!(fetched.task, FinalTask::Working(_)));
+    } else {
+        let denied = client
+            .get_task_final(cx, &live, id.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, McpErrorCode::InvalidParams);
+        assert_eq!(denied.message, "Task not found");
+        let denied = client
+            .cancel_task_final(cx, &live, id.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, McpErrorCode::InvalidParams);
+        assert_eq!(denied.message, "Task not found");
+    }
+    client.close(cx).unwrap();
+    serving.join(cx).await.unwrap().unwrap();
+    if execute {
+        assert_eq!(effects.lock().unwrap().as_slice(), std::slice::from_ref(id));
+    } else {
+        assert!(effects.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+}
+
+fn run_exit_writer(root: &Path) -> std::io::Result<()> {
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "process_exit_recovery_preserves_acknowledged_work"])
+        .env(WRITER_ROOT, root)
+        .stdin(std::process::Stdio::null())
+        .stdout(File::create_new(root.join("stdout"))?)
+        .stderr(File::create_new(root.join("stderr"))?)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            assert_eq!(status.code(), Some(74), "writer failed in {root:?}");
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait()?;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("writer timed out in {root:?}"),
+            ));
+        }
+        std::thread::yield_now();
+    }
+}
+
+async fn read_after_exit(cx: &Cx, root: &Path, package: &str, owner: RestartOwner) {
+    let (source, [(resume, old), (cancel, cancelled)]): (String, [(String, u64); 2]) =
+        serde_json::from_reader(File::open(root.join("ack")).unwrap()).unwrap();
+    assert_eq!(source, package);
+    let id = FinalTaskId::parse(resume).unwrap();
+    let other = FinalTaskId::parse(cancel).unwrap();
+    assert_ne!(id, other);
+    let dir = root.join("store");
+    let path = dir.join("state.v1.json");
+    let digest = restart_digest(&path);
+    let start = Instant::now();
+    let store = restart_store(&dir, start, 7_000);
+    assert!(FileFinalTaskStore::open(&dir).is_err());
+    assert_eq!(store.task_count(), 2);
+    let saved = store.get_task_snapshot(&id).unwrap().unwrap();
+    assert_eq!(saved.creation_generation(), old);
+    assert!(saved.generation() > old);
+    assert_eq!(
+        saved.authenticated_principal(),
+        Some(FinalTaskAccessMetadata::principal_for_auth(&OWNER.auth()).unwrap()),
+    );
+    assert!(store.task_retention_deadline_if_current(&id, old).unwrap().is_none());
+    assert_eq!(
+        store.task_retention_deadline_if_current(&id, saved.generation()).unwrap(),
+        Some(FinalTaskRetentionDeadline::Finite(start + Duration::from_secs(53))),
+    );
+    let budget = store.task_execution_budget_if_current(&saved).unwrap().unwrap();
+    assert_eq!(budget.attempts(), 1);
+    assert_eq!(budget.total_deadline(), start + Duration::from_secs(86_393));
+    let retired = store.get_task_snapshot(&other).unwrap().unwrap();
+    assert!(retired.generation() > cancelled);
+    assert!(matches!(retired.task(), FinalTask::Cancelled(_)));
+    assert!(matches!(
+        store.latest_notification(&other).unwrap().params.task,
+        FinalTask::Cancelled(_)
+    ));
+    assert!(!store.is_cancellation_requested(&other).unwrap());
+
+    let effects = Arc::new(Mutex::new(Vec::new()));
+    for step in [
+        RestartStep::PendingReview,
+        RestartStep::Read,
+        RestartStep::Execute,
+    ] {
+        if step == RestartStep::Execute && owner.0 != OWNER.0 {
+            break;
+        }
+        check_restart_access(cx, &store, &id, owner, step, &effects, &path).await;
+    }
+    let count = effects.lock().unwrap().len();
+    assert_eq!(count, usize::from(owner.0 == OWNER.0));
+    let settled = store.get_task_snapshot(&id).unwrap().unwrap();
+    let charge = store.retained_payload_bytes();
+    drop(store);
+    let reopened = restart_store(&dir, start, 7_000);
+    assert_eq!(reopened.retained_payload_bytes(), charge);
+    assert_eq!(
+        reopened.get_task_snapshot(&id).unwrap().unwrap().generation(),
+        settled.generation()
+    );
+    assert_eq!(reopened.next_initial_work_snapshot().unwrap().is_some(), count == 0);
+    eprintln!(
+        "checkpoint=ack writer={package} snapshot={digest} wall_ms=8000 elapsed_ms=7000 ttl_left_ms=53000 generation={old}->{} effects={count}",
+        settled.generation(),
+    );
+}
+
+fn process_exit_recovery(owner: RestartOwner) -> std::io::Result<()> {
+    let runtime = RuntimeBuilder::current_thread()
+        .with_reactor(create_reactor().unwrap())
+        .blocking_threads(0, 0)
+        .build()
+        .unwrap();
+    if let Some(root) = std::env::var_os(WRITER_ROOT) {
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(
+                cx.now(),
+                Duration::from_secs(12),
+                Box::pin(write_acknowledged_tasks(&cx, Path::new(&root))),
+            )
+            .await
+            .expect("writer must reach both elected handoffs")
+        });
+        return Err(std::io::Error::other("writer returned without abrupt exit"));
+    }
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let archive = std::env::var_os("FASTMCP_V015_TASK_FIXTURE").map(std::path::PathBuf::from);
+    let package = env!("CARGO_PKG_NAME");
+    let hash = restart_digest(&std::env::current_exe()?);
+    eprintln!(
+        "seed={seed} target={}-{} features=tasks package={package} sha256={hash}",
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+    );
+    // The locked consumer runs the positive writer once. The current tests
+    // read identical copies for both principals. Never open a caller-supplied
+    // directory as a store or execute a path from the environment.
+    if package == "task-writer-v015" {
+        let root = archive.expect("standalone writer needs a fresh FASTMCP_V015_TASK_FIXTURE");
+        std::fs::DirBuilder::new().mode(0o700).create(&root)?;
+        run_exit_writer(&root)?;
+        eprintln!("snapshot={}", restart_digest(&root.join("store/state.v1.json")));
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+        return Ok(());
+    }
+    let scratch = std::env::temp_dir().join(format!("fastmcp-exit-{}-{seed}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+    let mut writers = vec![("fastmcp-rust", scratch.join("current"))];
+    if let Some(source) = archive {
+        let copy = scratch.join("published");
+        std::fs::DirBuilder::new().mode(0o700).create(&copy)?;
+        std::fs::DirBuilder::new().mode(0o700).create(copy.join("store"))?;
+        for name in ["ack", "store/state.v1.json"] {
+            assert!(std::fs::symlink_metadata(source.join(name))?.is_file());
+            let mut input = File::open(source.join(name))?.take(1_048_577);
+            let mut output = File::create_new(copy.join(name))?;
+            assert!(std::io::copy(&mut input, &mut output)? <= 1_048_576);
+        }
+        writers.push(("task-writer-v015", copy));
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(scratch.join("current"))?;
+    run_exit_writer(&scratch.join("current"))?;
+    for (package, root) in writers {
+        eprintln!("checkpoint=reader root={root:?} writer={package}");
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(
+                cx.now(),
+                Duration::from_secs(12),
+                Box::pin(read_after_exit(&cx, &root, package, owner)),
+            )
+            .await
+            .expect("reader must finish restart checks")
+        });
+    }
+    assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+    Ok(())
+}
+
+#[test]
+fn process_exit_recovery_preserves_acknowledged_work() -> std::io::Result<()> {
+    process_exit_recovery(OWNER)
+}
+
+#[test]
+fn process_exit_recovery_denies_stale_principal() -> std::io::Result<()> {
+    process_exit_recovery(RestartOwner(32))
 }

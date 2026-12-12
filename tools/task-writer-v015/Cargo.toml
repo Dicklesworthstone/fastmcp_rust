@@ -1,0 +1,31 @@
+# Compile the same public Task writer against the registry in isolation.
+# The current reader belongs to the root workspace and must never resolve here.
+# In a DSR batch, set FASTMCP_V015_TASK_FIXTURE to a fresh path and run only
+# process_exit_recovery_preserves_acknowledged_work in this locked consumer.
+# Pass that path to both current process_exit_recovery_* cases. They replay
+# independent copies and also run the current writer. Match the logged digest
+# to the producer on each target. A run without that path covers current only.
+[package]
+name = "task-writer-v015"
+version = "0.15.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[features]
+default = ["tasks"]
+tasks = ["fastmcp-rust/tasks", "fastmcp-server/tasks"]
+
+[[test]]
+name = "public_task_submission"
+path = "../../crates/fastmcp/tests/public_task_submission.rs"
+
+[dev-dependencies]
+fastmcp-rust = "=0.15.0"
+fastmcp-server = { version = "=0.15.0", default-features = false }
+asupersync = { version = "=0.7.0", default-features = false, features = ["test-internals"] }
+serde_json = { version = "=1.0.157", features = ["arbitrary_precision"] }
+sha2 = { version = "=0.11.3", default-features = false }

@@ -118,6 +118,12 @@ impl FinalTaskOperation {
         self.process.verify().is_ok() && self.registration.strong_count() != 0
     }
 
+    /// Only recovery constructs an empty Weak. A revoked registration still
+    /// has its original allocation even when its strong count reaches zero.
+    pub(super) fn awaits_restart_review(&self) -> bool {
+        Weak::ptr_eq(&self.registration, &Weak::new())
+    }
+
     pub(super) fn validate_completed_result(
         &self,
         result: &super::FinalTaskCallToolResult,

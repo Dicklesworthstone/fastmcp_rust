@@ -17,11 +17,12 @@
 //!   exclusive advisory file lock (`tasks.lock`) via [`std::fs::File::try_lock`]
 //!   for the lifetime of the store, failing closed if another live instance owns
 //!   the directory.
-//! - **Atomic authenticated commits:** every mutating transition serializes a
+//! - **Atomic checksummed commits:** every mutating transition serializes a
 //!   canonical JSON payload, computes its SHA-256 digest via `fastmcp-core`,
 //!   writes a sibling temp file (`state.v1.tmp.<pid>.<seq>`, mode `0o600` on
 //!   Unix, `create_new(true)`), calls `sync_all()`, atomically renames it onto
-//!   `state.v1.json`, and syncs the parent directory.
+//!   `state.v1.json`, and syncs the parent directory. The unkeyed checksum
+//!   detects corruption. It cannot authenticate the writer.
 //! - **Commit uncertainty:** a failure before attempting the rename restores the
 //!   prior in-memory state and permits another operation. Once replacement is
 //!   attempted, a rename or directory-sync failure may conceal a committed
@@ -149,7 +150,10 @@ fn quarantined_store_error() -> McpError {
 enum SnapshotCommitFault {
     BeforeStage,
     BeforeRename,
+    RenameUncertain,
     AfterRename,
+    ExitBeforeRename,
+    ExitAfterRename,
 }
 
 /// One bounded page of retained Tasks whose original registration is unavailable.
@@ -231,7 +235,8 @@ pub struct FileFinalTaskStoreConfig {
     pub max_active_tasks: Option<usize>,
     /// Optional per-principal active handoff concurrency limit.
     pub max_active_tasks_per_owner: Option<usize>,
-    /// Immutable finite execution policy for newly admitted tasks.
+    /// Immutable finite execution policy for newly admitted tasks. Both
+    /// limits must be at least one millisecond for the on-disk representation.
     pub execution_limits: FinalTaskExecutionLimits,
     /// Immutable retention administration journal policy.
     pub retention_policy: TaskRetentionPolicy,
@@ -289,7 +294,7 @@ struct DurableTaskRecordV1 {
     cancellation_requested: bool,
     had_active_lease: bool,
     remaining_retention_ms: Option<u64>,
-    execution_remaining_total_ms: Option<u64>,
+    execution_remaining_total_ms: u64,
     execution_attempts: u32,
     execution_total_limit_ms: u64,
     execution_attempt_limit_ms: u64,
@@ -496,6 +501,13 @@ impl FileFinalTaskStore {
     ) -> McpResult<Self> {
         ensure_supported_durability_platform()?;
 
+        if config.execution_limits.total_runtime().as_millis() == 0
+            || config.execution_limits.attempt_runtime().as_millis() == 0
+        {
+            return Err(McpError::invalid_params(
+                "Durable task execution limits must each be at least one millisecond",
+            ));
+        }
         let mut inner = InMemoryFinalTaskStore::with_clock_payload_and_execution_limits(
             config.max_tasks,
             config.max_payload_bytes,
@@ -1088,6 +1100,10 @@ impl FileFinalTaskStore {
         }
 
         #[cfg(test)]
+        if fault == Some(SnapshotCommitFault::ExitBeforeRename) {
+            std::process::exit(71);
+        }
+        #[cfg(test)]
         if fault == Some(SnapshotCommitFault::BeforeRename) {
             let _ = self.dir.remove_file(&tmp_name);
             return Err(McpError::internal_error(
@@ -1096,11 +1112,16 @@ impl FileFinalTaskStore {
             .into());
         }
 
-        if self
-            .dir
-            .rename(&tmp_name, &self.dir, STATE_FILE_NAME)
-            .is_err()
-        {
+        let replace = || self.dir.rename(&tmp_name, &self.dir, STATE_FILE_NAME);
+        #[cfg(test)]
+        let replace = || {
+            if fault == Some(SnapshotCommitFault::RenameUncertain) {
+                Err(std::io::Error::other("injected rename failure"))
+            } else {
+                replace()
+            }
+        };
+        if replace().is_err() {
             let _ = self.dir.remove_file(&tmp_name);
             // A failed replacement syscall can have an uncertain outcome.
             // The staging-file cleanup does not establish that no rename occurred.
@@ -1109,6 +1130,10 @@ impl FileFinalTaskStore {
             ));
         }
 
+        #[cfg(test)]
+        if fault == Some(SnapshotCommitFault::ExitAfterRename) {
+            std::process::exit(72);
+        }
         #[cfg(test)]
         if fault == Some(SnapshotCommitFault::AfterRename) {
             return Err(SnapshotCommitFailure::Indeterminate(
@@ -1297,6 +1322,23 @@ impl FileFinalTaskStore {
                 {
                     return Err(McpError::invalid_request(
                         "Durable task store contains invalid generation ordering",
+                    ));
+                }
+
+                // Validate the saved budgets before subtracting downtime. Otherwise
+                // a missing finite deadline becomes unlimited, and enough downtime
+                // can disguise a remaining lifetime larger than the original.
+                let valid_retention =
+                    match (&record.task.base().ttl_ms, record.remaining_retention_ms) {
+                        (Some(ttl), Some(left)) => ttl.try_as_millis().is_ok_and(|ms| left <= ms),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                if !valid_retention
+                    || record.execution_remaining_total_ms > record.execution_total_limit_ms
+                {
+                    return Err(McpError::invalid_request(
+                        "Durable task remaining lifetime conflicts with its original limits",
                     ));
                 }
 
@@ -1502,24 +1544,22 @@ impl FileFinalTaskStore {
                     state.set_retention_deadline(task_id.clone(), expires_at);
                 }
 
-                if let Some(rem_total_ms) = record.execution_remaining_total_ms {
-                    let left_total_ms = rem_total_ms.saturating_sub(elapsed_ms);
-                    let total_deadline = now
-                        .checked_add(StdDuration::from_millis(left_total_ms))
-                        .ok_or_else(|| {
+                let left_total_ms = record.execution_remaining_total_ms.saturating_sub(elapsed_ms);
+                let total_deadline = now
+                    .checked_add(StdDuration::from_millis(left_total_ms))
+                    .ok_or_else(|| {
                         McpError::invalid_request(
                             "Durable task execution deadline is not representable",
                         )
                     })?;
-                    let budget = FinalTaskExecutionBudget::new(
-                        total_deadline,
-                        None,
-                        record.execution_attempts,
-                        limits,
-                    )?;
-                    state.execution_budgets.insert(task_id.clone(), budget);
-                    state.refresh_execution_expiry(&task_id);
-                }
+                let budget = FinalTaskExecutionBudget::new(
+                    total_deadline,
+                    None,
+                    record.execution_attempts,
+                    limits,
+                )?;
+                state.execution_budgets.insert(task_id.clone(), budget);
+                state.refresh_execution_expiry(&task_id);
             }
 
             // Rehydrate retention audit / idempotency journal entries.
@@ -2176,33 +2216,10 @@ fn encode_durable_state(
             .get(task_id)
             .map(|deadline| duration_to_ms_u64(deadline.saturating_duration_since(now)));
 
-        let (
-            execution_remaining_total_ms,
-            execution_attempts,
-            execution_total_limit_ms,
-            execution_attempt_limit_ms,
-            execution_max_attempts,
-        ) = if let Some(budget) = state.execution_budgets.get(task_id) {
-            let limits = budget.limits();
-            (
-                Some(duration_to_ms_u64(
-                    budget.total_deadline().saturating_duration_since(now),
-                )),
-                budget.attempts(),
-                duration_to_ms_u64(limits.total_runtime()),
-                duration_to_ms_u64(limits.attempt_runtime()),
-                limits.max_attempts(),
-            )
-        } else {
-            let limits = FinalTaskExecutionLimits::default();
-            (
-                None,
-                0,
-                duration_to_ms_u64(limits.total_runtime()),
-                duration_to_ms_u64(limits.attempt_runtime()),
-                limits.max_attempts(),
-            )
-        };
+        let budget = state.execution_budgets.get(task_id).ok_or_else(|| {
+            McpError::internal_error("Durable task store record is missing its execution budget")
+        })?;
+        let limits = budget.limits();
 
         tasks.push(DurableTaskRecordV1 {
             task_id: task_id.as_str().to_owned(),
@@ -2219,11 +2236,13 @@ fn encode_durable_state(
             cancellation_requested,
             had_active_lease,
             remaining_retention_ms,
-            execution_remaining_total_ms,
-            execution_attempts,
-            execution_total_limit_ms,
-            execution_attempt_limit_ms,
-            execution_max_attempts,
+            execution_remaining_total_ms: duration_to_ms_u64(
+                budget.total_deadline().saturating_duration_since(now),
+            ),
+            execution_attempts: budget.attempts(),
+            execution_total_limit_ms: duration_to_ms_u64(limits.total_runtime()),
+            execution_attempt_limit_ms: duration_to_ms_u64(limits.attempt_runtime()),
+            execution_max_attempts: limits.max_attempts(),
         });
     }
 
@@ -3991,6 +4010,311 @@ mod tests {
         let bytes = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
         let envelope: DurableStoreEnvelopeV1 = serde_json::from_slice(&bytes).unwrap();
         serde_json::from_str(&envelope.payload_json).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn private_store_dir(label: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("task-{label}-{}-{seed}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_restart_refuses_invalid_lifetimes() {
+        let dir = private_store_dir("limits");
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let unix_ms = Arc::new(AtomicU64::new(1_000));
+        let store = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+        let (task, notification) = make_working_task("limited", Some(1_000));
+        store.create_task(task, notification).unwrap();
+        drop(store);
+        let original = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        unix_ms.store(999, AtomicOrdering::SeqCst);
+        assert!(open_with_test_clocks(&dir, &now, &unix_ms).is_err());
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), original);
+
+        // Even one ms of downtime would disguise a one-ms overrun if the
+        // reader applied elapsed time before checking the saved limits.
+        unix_ms.store(1_001, AtomicOrdering::SeqCst);
+        let good = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
+        assert_eq!(good.task_count(), 1);
+        drop(good);
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), original);
+        for defect in ["version", "checksum", "ttl", "unlimited", "total", "absent"] {
+            let mut envelope: DurableStoreEnvelopeV1 = serde_json::from_slice(&original).unwrap();
+            let mut state: serde_json::Value =
+                serde_json::from_str(&envelope.payload_json).unwrap();
+            let task = &mut state["tasks"][0];
+            match defect {
+                "version" => envelope.format_version += 1,
+                "checksum" | "ttl" => task["remaining_retention_ms"] = json!(1_001),
+                "unlimited" => task["remaining_retention_ms"] = json!(null),
+                "total" => {
+                    let limit = task["execution_total_limit_ms"].as_u64().unwrap();
+                    task["execution_remaining_total_ms"] = json!(limit + 1);
+                }
+                "absent" => task["execution_remaining_total_ms"] = json!(null),
+                _ => unreachable!(),
+            }
+            if defect != "version" {
+                envelope.payload_json = serde_json::to_string(&state).unwrap();
+                if defect != "checksum" {
+                    let digest =
+                        sha256_bounded(envelope.payload_json.as_bytes(), HARD_MAX_STATE_FILE_BYTES)
+                            .unwrap();
+                    envelope.payload_sha256_hex = encode_hex_lower(digest.as_bytes());
+                }
+            }
+            let damaged = private_store_dir(defect);
+            let path = damaged.join(STATE_FILE_NAME);
+            let bytes = serde_json::to_vec(&envelope).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let error = open_with_test_clocks(&damaged, &now, &unix_ms).err().unwrap();
+            let expected = match defect {
+                "version" => "unsupported",
+                "checksum" => "integrity check failed",
+                "absent" => "typed decoding",
+                _ => "remaining lifetime",
+            };
+            assert!(error.message.contains(expected), "{defect}: {error}");
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        for (total, attempt) in [(999, 1_000), (1_000, 999), (1_000, 1_000)] {
+            let execution_limits = FinalTaskExecutionLimits::new(
+                StdDuration::from_micros(total),
+                StdDuration::from_micros(attempt),
+                1,
+            )
+            .unwrap();
+            let config = FileFinalTaskStoreConfig {
+                execution_limits,
+                ..FileFinalTaskStoreConfig::default()
+            };
+            let result = FileFinalTaskStore::open_with_config(private_store_dir("micros"), config);
+            assert_eq!(result.is_ok(), total == 1_000 && attempt == 1_000);
+        }
+    }
+
+    // A reproducible transaction with an audit receipt, an expiring record
+    // and a dispatched worker that acknowledged cancellation before it died.
+    #[cfg(unix)]
+    fn maintenance_fixture(dir: &Path, elapsed: &Arc<AtomicU64>) -> FileFinalTaskStore {
+        let base = Instant::now();
+        let timer = Arc::clone(elapsed);
+        let wall = Arc::clone(elapsed);
+        let store = FileFinalTaskStore::open_with_clocks(
+            dir,
+            FileFinalTaskStoreConfig::default(),
+            Arc::new(move || base + StdDuration::from_millis(timer.load(AtomicOrdering::SeqCst))),
+            Arc::new(|| {
+                Ok(FinalTaskTimestamp::parse("2090-07-28T12:00:00.000Z").unwrap())
+            }),
+            Arc::new(move || Ok(1_000 + wall.load(AtomicOrdering::SeqCst))),
+        )
+        .unwrap();
+        let (task, _) = make_working_task("audit", None);
+        let mut base = task.base().clone();
+        base.status = FinalTaskStatus::Cancelled;
+        let terminal = FinalTask::Cancelled(base);
+        store
+            .create_task(terminal.clone(), final_task_notification(&terminal))
+            .unwrap();
+        let id = &terminal.base().task_id;
+        let retired = store.get_task_snapshot(id).unwrap().unwrap();
+        let receipt = store
+            .reclaim_terminal_task_if_current(
+                &Cx::for_testing(),
+                id,
+                retired.generation(),
+                TaskRetentionReason::OperatorRequest,
+            )
+            .unwrap();
+        assert!(matches!(receipt, TaskRetentionReclamation::Reclaimed(_)));
+        let (short, notification) = make_working_task("short", Some(30_000));
+        store.create_task(short, notification).unwrap();
+        let (task, notification) = make_working_task("worker", Some(60_000));
+        let work = FinalTaskWorkDescriptor::new(json!({"job":"restart"})).unwrap();
+        let snapshot = store.create_task_with_work(task, notification, work).unwrap();
+        let id = &snapshot.task().base().task_id;
+        let _claim = store
+            .take_initial_work_handoff_for_owner_if_current(&snapshot, "old")
+            .unwrap()
+            .unwrap();
+        store
+            .begin_handoff_dispatch_for_owner_if_current(id, snapshot.generation(), "old")
+            .unwrap()
+            .unwrap();
+        assert!(store.request_cancellation_if_current(&snapshot).unwrap());
+        assert!(store.is_cancellation_requested(id).unwrap());
+        store
+    }
+
+    #[cfg(unix)]
+    fn check_maintenance_restart(dir: &Path) {
+        let base = Instant::now();
+        let now = Arc::new(Mutex::new(base));
+        let wall = Arc::new(AtomicU64::new(31_001));
+        let store = open_with_test_clocks(dir, &now, &wall).unwrap();
+        let id = FinalTaskId::parse("worker").unwrap();
+        let snapshot = store.get_task_snapshot(&id).unwrap().unwrap();
+        assert!(matches!(snapshot.task(), FinalTask::Cancelled(_)));
+        assert_eq!(snapshot.creation_generation(), 3);
+        assert_eq!(snapshot.generation(), 4);
+        assert_eq!(store.task_count(), 1);
+        assert!(store.get_task(&FinalTaskId::parse("short").unwrap()).unwrap().is_none());
+        assert!(!store.is_cancellation_requested(&id).unwrap());
+        assert!(store.next_initial_work_snapshot().unwrap().is_none());
+        let notification = store.latest_notification(&id).unwrap();
+        ensure_final_task_notification_matches_task(snapshot.task(), &notification).unwrap();
+        assert_eq!(
+            store.task_retention_deadline_if_current(&id, snapshot.generation()).unwrap(),
+            Some(FinalTaskRetentionDeadline::Finite(base + StdDuration::from_millis(29_999))),
+        );
+        let budget = store.task_execution_budget_if_current(&snapshot).unwrap().unwrap();
+        assert_eq!(budget.attempts(), 1);
+        assert_eq!(budget.total_deadline(), base + StdDuration::from_millis(86_369_999));
+        let audit = store.task_retention_audit(&Cx::for_testing(), None, 2).unwrap();
+        assert_eq!(audit.records().len(), 1);
+        assert_eq!(audit.records()[0].sequence(), 1);
+        assert_eq!(audit.records()[0].reason(), TaskRetentionReason::OperatorRequest);
+        let bytes = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        let charge = store.retained_payload_bytes();
+        assert!(charge > 0);
+        assert!(store.request_cancellation(&id).is_err());
+        assert!(store.request_cancellation_if_current(&snapshot).is_err());
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), bytes);
+        drop(store);
+        let again = open_with_test_clocks(dir, &now, &wall).unwrap();
+        assert_eq!(again.retained_payload_bytes(), charge);
+        assert_eq!(again.get_task_snapshot(&id).unwrap().unwrap().generation(), 4);
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn maintenance_restart_preserves_authority_and_time() {
+        for fault in [
+            None,
+            Some(SnapshotCommitFault::BeforeRename),
+            Some(SnapshotCommitFault::RenameUncertain),
+            Some(SnapshotCommitFault::AfterRename),
+        ] {
+            let dir = private_store_dir("maintenance");
+            let elapsed = Arc::new(AtomicU64::new(0));
+            let store = maintenance_fixture(&dir, &elapsed);
+            let before = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+            let missing = FinalTaskId::parse("missing").unwrap();
+            elapsed.store(29_999, AtomicOrdering::SeqCst);
+            assert!(store.is_cancellation_requested(&missing).is_err());
+            assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), before);
+            *store.persist_fault.lock().unwrap() = fault;
+            elapsed.store(30_000, AtomicOrdering::SeqCst);
+            let error = store.is_cancellation_requested(&missing).unwrap_err();
+            assert_eq!(error.message.contains("Task not found"), fault.is_none());
+            let id = FinalTaskId::parse("worker").unwrap();
+            if fault.is_some() {
+                assert!(store.get_task_snapshot(&id).is_err());
+                assert!(store.latest_notification(&id).is_none());
+                assert!(store.next_initial_work_snapshot().is_err());
+                assert!(store.reauthorization_page(None, 1).is_err());
+            }
+            let after = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+            assert_eq!(
+                after != before,
+                matches!(fault, None | Some(SnapshotCommitFault::AfterRename))
+            );
+            drop(store);
+            check_maintenance_restart(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_process_death_boundaries() -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        const CHILD: &str = "FASTMCP_MAINTENANCE_CHILD_DIR";
+        const CHECKPOINT: &str = "FASTMCP_MAINTENANCE_CHECKPOINT";
+        let elapsed = Arc::new(AtomicU64::new(0));
+        let missing = FinalTaskId::parse("absent").unwrap();
+        if let Some(root) = std::env::var_os(CHILD) {
+            let dir = Path::new(&root).join("writer");
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let store = maintenance_fixture(&dir, &elapsed);
+            let checkpoint = std::env::var(CHECKPOINT).unwrap();
+            *store.persist_fault.lock().unwrap() = match checkpoint.as_str() {
+                "staged" => Some(SnapshotCommitFault::ExitBeforeRename),
+                "replaced" => Some(SnapshotCommitFault::ExitAfterRename),
+                "returned" => None,
+                _ => unreachable!(),
+            };
+            elapsed.store(30_000, AtomicOrdering::SeqCst);
+            let error = store.is_cancellation_requested(&missing).unwrap_err();
+            assert!(error.message.contains("Task not found"));
+            std::process::exit(73);
+        }
+
+        // Frozen clocks and identifiers make the *entire* envelope reproducible.
+        // No field from the interrupted writer supplies the expected state.
+        let reference = private_store_dir("reference");
+        let store = maintenance_fixture(&reference, &elapsed);
+        let before = std::fs::read(reference.join(STATE_FILE_NAME)).unwrap();
+        elapsed.store(30_000, AtomicOrdering::SeqCst);
+        assert!(store.is_cancellation_requested(&missing).is_err());
+        let after = std::fs::read(reference.join(STATE_FILE_NAME)).unwrap();
+        assert_ne!(before, after);
+        drop(store);
+        check_maintenance_restart(&reference);
+
+        for (checkpoint, code, expected) in [
+            ("staged", 71, &before),
+            ("replaced", 72, &after),
+            ("returned", 73, &after),
+        ] {
+            let root = private_store_dir(checkpoint);
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tasks::file_store::tests::task_process_death_boundaries"])
+                .env(CHILD, &root)
+                .env(CHECKPOINT, checkpoint)
+                .stdin(std::process::Stdio::null())
+                .stdout(StdFile::create_new(root.join("stdout")).unwrap())
+                .stderr(StdFile::create_new(root.join("stderr")).unwrap())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + StdDuration::from_secs(15);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("maintenance writer timed out at {checkpoint} in {root:?}"),
+                    ));
+                }
+                std::thread::yield_now();
+            };
+            assert_eq!(status.code(), Some(code), "{checkpoint} {root:?}");
+            let dir = root.join("writer");
+            let actual = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+            let hash = sha256_bounded(&actual, HARD_MAX_STATE_FILE_BYTES).unwrap();
+            eprintln!(
+                "checkpoint={checkpoint} root={root:?} exit={code} elapsed_ms=30000 wall_ms=31000 sha256={}",
+                encode_hex_lower(hash.as_bytes()),
+            );
+            assert_eq!(&actual, expected, "{checkpoint}");
+            check_maintenance_restart(&dir);
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
