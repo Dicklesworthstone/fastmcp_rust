@@ -1532,6 +1532,39 @@ def qualify(args, gates, receipt):
         raise Rejected(f"requested filters matched no discovered test: {unmatched}")
 
 
+def verify_distribution(gates, receipt):
+    checker = SCRIPT.with_name("verify_distribution.py")
+    checker_digest = digest(checker.read_bytes())
+    directory = gates.output / "distribution"
+    log = gates.output / "distribution.log"
+    required = ["distribution_v015_exact_set", "archive_member_exact",
+                "archive_member_duplicate_refused", "distribution_v015_substitution_refused",
+                "distribution_candidate_members"]
+    receipt["mode"] = "v0.15.0 distribution byte checks and dry packaging only"
+    command = redirected([sys.executable, "-I", checker, directory], log)
+    gates.run("distribution-v015", [("distribution", command)], required)
+    passed = re.findall(r"^PASS (\S+)$", log.read_text(), re.MULTILINE)
+    if passed != required:
+        raise Rejected(f"incomplete distribution controls: {passed}")
+    inputs = directory / "inputs.json"
+    data = inputs.read_bytes()
+    verified = json.loads(data, object_pairs_hook=unique_fields, parse_constant=reject_constant,
+                          parse_float=finite_float)
+    if (verified["verifier_sha256"] != checker_digest or digest(checker.read_bytes()) != checker_digest
+            or verified["installed_dsr_sha256"] != receipt["installed_dsr"]["sha256"]
+            or verified["version"] != "0.15.0" or len(verified["binaries"]) != 5
+            or len(verified["packages"]) != 9 or verified["release_authorized"] is not False):
+        raise Rejected("distribution checker, DSR or subject inventory changed")
+    for kind, field in (("binaries", "program_sha256"), ("packages", "sha256")):
+        for name, item in verified[kind].items():
+            path = Path(item["path"])
+            if not path.resolve().is_relative_to(directory) or digest(path.read_bytes()) != item[field]:
+                raise Rejected(f"{name}: clean-install input changed")
+    receipt["distribution"] = {"controls": passed, "inputs": str(inputs), "sha256": digest(data)}
+    for name in passed:
+        print(f"PASS {name}")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="scripts/verify_batch.sh", description="Fail-closed installed DSR → RCH qualification. Logs are retained; no Beads are closed.")
     parser.add_argument("--scope", help="e.g. '-p fastmcp-rust --lib' or '--workspace --all-targets'")
@@ -1558,9 +1591,16 @@ def main():
     parser.add_argument("--clippy", action="store_true")
     parser.add_argument("--beads", default="")
     parser.add_argument("--out", help="parent directory for a fresh retained run directory")
-    parser.add_argument("--self-test-dsr-contract", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--self-test-dsr-contract", action="store_true")
+    mode.add_argument("--distribution-v015", action="store_true",
+                      help="verify published CLI and crate bytes and dry-run packaging under DSR")
     args = parser.parse_args(sys.argv[2:])
-    if not args.self_test_dsr_contract and not args.scope:
+    if args.distribution_v015 and (args.scope is not None or args.check_only or args.clippy
+            or args.all_profiles or args.all_features or args.no_default_features or args.features
+            or args.require_test or args.filter or args.beads or args.target or args.toolchain or args.worker):
+        parser.error("--distribution-v015 cannot supply Rust or Bead evidence")
+    if not (args.self_test_dsr_contract or args.distribution_v015 or args.scope):
         parser.error("--scope is required")
     if args.jobs < 1 or args.test_threads < 1:
         parser.error("--jobs and --test-threads must be positive")
@@ -1590,7 +1630,9 @@ def main():
         quality_module = installed.parent / "src" / "quality_gates.sh"
         if quality_module.is_file():
             receipt["installed_dsr"]["quality_module_sha256"] = digest(quality_module.read_bytes())
-        if args.self_test_dsr_contract:
+        if args.distribution_v015:
+            verify_distribution(gates, receipt)
+        elif args.self_test_dsr_contract:
             self_test(gates)
             receipt["mode"] = "installed-DSR configuration self-test; no Rust or MCP proof"
         else:
