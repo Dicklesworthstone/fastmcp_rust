@@ -6312,14 +6312,21 @@ fn coalesce_dev_reload_wakeup(
     }
 }
 
-fn take_due_dev_reload(wake: &DevReloadWake, debounce: std::time::Duration) -> bool {
+fn take_due_dev_reload(
+    wake: &DevReloadWake,
+    debounce: std::time::Duration,
+    now: std::time::Instant,
+) -> bool {
     use std::sync::atomic::Ordering;
 
     let mut last_change = wake
         .last_change
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let due = last_change.is_some_and(|at| at.elapsed() >= debounce);
+    // The watcher can publish a newer event while this turn waits for the lock.
+    let due = last_change
+        .and_then(|at| now.checked_duration_since(at))
+        .is_some_and(|elapsed| elapsed >= debounce);
     if due
         && wake
             .pending
@@ -6801,7 +6808,7 @@ fn cmd_dev_supported(config: DevConfig) -> McpResult<()> {
             break;
         }
 
-        if take_due_dev_reload(&reload_wake, debounce_duration) {
+        if take_due_dev_reload(&reload_wake, debounce_duration, std::time::Instant::now()) {
             if config.clear && term.clear_screen().is_err() {
                 return return_dev_error_with_cleanup(
                     &mut child,
@@ -25781,19 +25788,20 @@ IFS= read -r end
             let ignored = [unrelated.clone(), filter.root.join("target/event.txt")];
             filter.observe(&ignored, &wake, &tx, now);
             assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
-            assert!(!take_due_dev_reload(&wake, Duration::ZERO));
+            assert!(!take_due_dev_reload(&wake, Duration::ZERO, now));
 
             // A rename may report both paths. Unrelated work after the rename
             // must neither enqueue another generation nor postpone this one.
             let rename = [unrelated, filter.root.join("src/target/event.txt")];
-            filter.observe(&rename, &wake, &tx, now - quiet);
+            filter.observe(&rename, &wake, &tx, now);
             for _ in 0..128 {
-                filter.observe(&ignored, &wake, &tx, now);
+                filter.observe(&ignored, &wake, &tx, now + quiet);
             }
             assert_eq!(rx.try_recv(), Ok(()));
             assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
-            assert!(take_due_dev_reload(&wake, quiet));
-            assert!(!take_due_dev_reload(&wake, Duration::ZERO));
+            assert!(!take_due_dev_reload(&wake, quiet, now + quiet - Duration::from_nanos(1)));
+            assert!(take_due_dev_reload(&wake, quiet, now + quiet));
+            assert!(!take_due_dev_reload(&wake, Duration::ZERO, now + quiet));
         }
 
         #[test]
@@ -25804,25 +25812,23 @@ IFS= read -r end
 
             let wake = DevReloadWake::new();
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-            coalesce_dev_reload_wakeup(&wake, &sender, Instant::now() - Duration::from_secs(120));
+            let now = Instant::now();
+            let quiet = Duration::from_secs(60);
+            let next = now + quiet;
+            coalesce_dev_reload_wakeup(&wake, &sender, now);
             // This event refreshes the quiet-period timestamp but does not
             // enqueue a second wake while the state is already pending.
-            coalesce_dev_reload_wakeup(&wake, &sender, Instant::now());
+            coalesce_dev_reload_wakeup(&wake, &sender, next);
 
             assert_eq!(receiver.try_recv(), Ok(()));
             assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
             assert!(wake.pending.load(Ordering::Acquire));
-            assert!(!take_due_dev_reload(&wake, Duration::from_secs(60)));
-
-            *wake
-                .last_change
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(Instant::now() - Duration::from_secs(120));
-            assert!(take_due_dev_reload(&wake, Duration::from_secs(60)));
+            assert!(!take_due_dev_reload(&wake, Duration::ZERO, now));
+            assert!(!take_due_dev_reload(&wake, quiet, next));
+            assert!(take_due_dev_reload(&wake, quiet, next + quiet));
             assert!(!wake.pending.load(Ordering::Acquire));
 
-            coalesce_dev_reload_wakeup(&wake, &sender, Instant::now());
+            coalesce_dev_reload_wakeup(&wake, &sender, next + quiet);
             assert_eq!(receiver.try_recv(), Ok(()));
         }
 

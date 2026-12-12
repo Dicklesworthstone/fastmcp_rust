@@ -1246,6 +1246,11 @@ done
 "#;
 
 const PEER_BOUND: Duration = Duration::from_secs(15);
+const PEER_POLICY: &str = if cfg!(feature = "legacy-2024-11-05") {
+    "legacy-only"
+} else {
+    "modern-only"
+};
 
 struct OwnedDevCli(Child);
 
@@ -1259,7 +1264,7 @@ impl OwnedDevCli {
         command
             .current_dir(root)
             .process_group(0)
-            .args(["dev", "--protocol-policy", "legacy-only"])
+            .args(["dev", "--protocol-policy", PEER_POLICY])
             .env("NO_COLOR", "1")
             .env("CLICOLOR_FORCE", "0")
             .env("FASTMCP_PLAIN", "1")
@@ -1279,7 +1284,7 @@ impl OwnedDevCli {
                 .stdout(std::fs::File::create_new(&status).expect("private stdout"));
         } else {
             write_file(&root.join("exit-now"), "23");
-            command.stdout(Stdio::null());
+            command.arg("--no-reload").stdout(Stdio::null());
         }
         let mut cli = Self(command.arg(peer).spawn().expect("start owned dev CLI"));
         if reload {
@@ -1347,20 +1352,38 @@ fn await_peer(stage: &str, mut observed: impl FnMut() -> bool) {
 }
 
 fn peer_lines(path: &Path) -> Vec<String> {
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     let file = std::fs::File::open(path);
     if matches!(&file, Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
         return Vec::new();
     }
     file.expect("open peer records")
         .take(64 * 1024)
-        .read_to_string(&mut text)
+        .read_to_end(&mut bytes)
         .expect("peer records");
-    assert!(text.len() < 64 * 1024, "unexpected peer output volume");
-    // A short read can end in the middle of the peer's latest append.
-    text.split_inclusive('\n')
-        .filter_map(|line| line.strip_suffix('\n').map(str::to_owned))
+    assert!(bytes.len() < 64 * 1024, "unexpected peer output volume");
+    // A short read can split a UTF-8 character in the latest status line.
+    let Some(end) = bytes.iter().rposition(|&byte| byte == b'\n') else {
+        return Vec::new();
+    };
+    std::str::from_utf8(&bytes[..=end])
+        .expect("complete peer records must be UTF-8")
+        .lines()
+        .map(str::to_owned)
         .collect()
+}
+
+#[test]
+fn dev_peer_records_wait_for_complete_status_lines() {
+    let root = mktemp_dir("dev-status");
+    let status = root.join("status");
+    let log = "ready\nwatching 🦀\n";
+    for cut in "ready\n".len()..log.len() {
+        std::fs::write(&status, &log.as_bytes()[..cut]).unwrap();
+        assert_eq!(peer_lines(&status), ["ready"]);
+    }
+    write_file(&status, log);
+    assert_eq!(peer_lines(&status), ["ready", "watching 🦀"]);
 }
 
 fn wait_for_generation(root: &Path, generation: usize) -> u32 {
@@ -1378,9 +1401,9 @@ fn wait_for_generation(root: &Path, generation: usize) -> u32 {
         fields.next().expect("generation").parse::<usize>(),
         Ok(generation)
     );
-    assert_eq!(fields.next(), Some("legacy-only"));
+    assert_eq!(fields.next(), Some(PEER_POLICY));
     assert!(fields.next().is_none());
-    eprintln!("dev ready pid={pid} generation={generation} policy=legacy-only");
+    eprintln!("dev ready pid={pid} generation={generation} policy={PEER_POLICY}");
     pid
 }
 
