@@ -337,7 +337,7 @@ def self_test(gates):
             raise Rejected("compile-only parser omitted a target from --all-targets")
         print(f"PASS {name}")
     listed = "alpha: test\nbeta: test\n"
-    positive_events = [
+    positive_events = [{"type": "suite", "event": "started", "test_count": 2}] + [
         {"type": "test", "event": event, "name": name}
         for name in ("alpha", "beta") for event in ("started", "ok")
     ] + [{"type": "suite", "event": "ok", "passed": 2, "failed": 0,
@@ -345,8 +345,8 @@ def self_test(gates):
     positive_log = "\n".join(json.dumps(event) for event in positive_events)
     if observe_tests(listed, positive_log, [])["reasons"]:
         raise Rejected("libtest parser refused exact positive inventories")
-    for name, omitted in (("required_started_missing_negative", 2),
-                          ("required_passed_missing_negative", 3)):
+    for name, omitted in (("required_started_missing_negative", 3),
+                          ("required_passed_missing_negative", 4)):
         negative_log = "\n".join(json.dumps(event) for index, event in enumerate(positive_events)
                                  if index != omitted)
         if not observe_tests(listed, negative_log, [])["reasons"]:
@@ -754,7 +754,8 @@ def test_obligations(rows, beads):
     obligations = {}
     for bead, target, enabled, name in rows:
         features = sorted(enabled.split(",")) if enabled else []
-        if (not bead or not target or not name.strip() or name.startswith("-")
+        if (not bead.strip() or bead.strip() != bead or not target.strip()
+                or not name.strip() or name.startswith("-")
                 or any(c in name for c in "\r\n") or len(set(features)) != len(features)
                 or any(not feature or feature.strip() != feature for feature in features)):
             raise Rejected("invalid --require-test identity or feature list")
@@ -820,27 +821,51 @@ def listed_tests(list_log, filters, exact=None):
 
 def observe_tests(list_log, run_log, filters, exact=None):
     listed, required = listed_tests(list_log, filters, exact)
-    events = list(json_objects(run_log))
-    started = [event["name"] for event in events if event.get("type") == "test" and event.get("event") == "started"]
-    passed = [event["name"] for event in events if event.get("type") == "test" and event.get("event") == "ok"]
-    failed = [event.get("name") for event in events if event.get("type") == "test" and event.get("event") in ("failed", "ignored")]
-    suites = [event for event in events if event.get("type") == "suite" and event.get("event") in ("ok", "failed")]
+    events = [event for event in json_objects(run_log) if event.get("type") in ("suite", "test")]
+    suites = [event for event in events if event["type"] == "suite"]
     expected = collections.Counter(required)
     reasons = []
+    if (len(suites) != 2 or events[0] is not suites[0] or events[-1] is not suites[1]
+            or suites[0].get("event") != "started" or type(suites[0].get("test_count")) is not int
+            or suites[0]["test_count"] != len(required)):
+        reasons.append("missing, misplaced, or inconsistent suite boundaries")
+
+    # Parallel tests may finish in any order, but each must have started first.
+    active = set()
+    started, passed, failed = [], [], []
+    for event in events:
+        if event["type"] != "test":
+            continue
+        name, action = event.get("name"), event.get("event")
+        if not isinstance(name, str) or not name:
+            reasons.append("malformed test identity")
+        elif action == "started":
+            started.append(name)
+            active.add(name)
+        elif action == "ok":
+            if name not in active:
+                reasons.append(f"test passed without a matching start: {name}")
+            active.discard(name)
+            passed.append(name)
+        elif action in ("failed", "ignored"):
+            failed.append(name)
+        elif action != "timeout" or name not in active:
+            reasons.append("unexpected test event")
     if not required or len(required) != len(set(required)):
         reasons.append("required test inventory is empty or contains duplicate IDs")
     if collections.Counter(started) != expected or collections.Counter(passed) != expected:
         reasons.append("required, started, and passed test inventories differ")
-    if failed or len(suites) != 1 or any(
-        suite.get("event") != "ok" or suite.get("failed") != 0 or suite.get("ignored") != 0
-        or suite.get("passed") != len(required)
-        or suite.get("filtered_out") != len(listed) - len(required) for suite in suites
-    ):
+    totals = {"passed": len(required), "failed": 0, "ignored": 0,
+              "filtered_out": len(listed) - len(required)}
+    if (failed or not suites or suites[-1].get("event") != "ok"
+            or any(type(suites[-1].get(key)) is not int or suites[-1][key] != count
+                   for key, count in totals.items())):
         reasons.append("missing suite completion, failed/ignored test, or inconsistent suite totals")
     return {"discovered": sorted(listed), "required": sorted(required),
             "nonselected": sorted((collections.Counter(listed) - expected).elements()),
             "started": sorted(started),
-            "passed": sorted(passed), "failed_or_ignored": failed, "suites": suites, "reasons": reasons}
+            "passed": sorted(passed), "failed_or_ignored": failed,
+            "suites": [suite for suite in suites if suite.get("event") != "started"], "reasons": reasons}
 
 
 def test_identity_self_test():
@@ -865,8 +890,9 @@ def test_identity_self_test():
         return "".join(f"{name}: test\n" for name in names)
 
     def execution(*names):
-        events = [{"type": "test", "event": event, "name": name}
-                  for name in names for event in ("started", "ok")]
+        events = [{"type": "suite", "event": "started", "test_count": len(names)}]
+        events.extend({"type": "test", "event": "started", "name": name} for name in names)
+        events.extend({"type": "test", "event": "ok", "name": name} for name in reversed(names))
         events.append({"type": "suite", "event": "ok", "passed": len(names),
                        "failed": 0, "ignored": 0, "filtered_out": 1})
         return "\n".join(map(json.dumps, events))
@@ -878,6 +904,21 @@ def test_identity_self_test():
     if observed["reasons"] or observed["nonselected"] != ["unrelated"]:
         raise Rejected("exact identity baseline did not isolate the required pair")
     print("PASS batch_exact_identity_positive")
+
+    begin, first, second, second_ok, first_ok, end = map(json.loads, execution(positive, negative).splitlines())
+    middle = [first, second, second_ok, first_ok]
+    for label, planted in (
+        ("batch_event_order_negative", [begin, first_ok, second, second_ok, first, end]),
+        ("batch_early_finish_negative", [begin, first, second, second_ok, end, first_ok]),
+        ("batch_missing_start_negative", [*middle, end]),
+        ("batch_suite_size_negative", [begin | {"test_count": 1}, *middle, end]),
+        ("batch_invalid_counts_negative", [begin, *middle, end | {"failed": False}]),
+        ("batch_float_count_negative", [begin, *middle, end | {"passed": 2.0}]),
+        ("batch_malformed_name_negative", [begin, first | {"name": []}, second, second_ok, first_ok, end]),
+    ):
+        if not observe_tests(listed, "\n".join(map(json.dumps, planted)), [], exact)["reasons"]:
+            raise Rejected(f"{label}: malformed execution received credit")
+        print(f"PASS {label}")
 
     def refuses(label, reason, operation):
         try:
