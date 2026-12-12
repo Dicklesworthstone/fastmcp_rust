@@ -132,6 +132,10 @@ def unique_fields(pairs):
     return fields
 
 
+def reject_constant(_):
+    raise Rejected("non-finite JSON constant in verification evidence")
+
+
 def json_objects(text, discriminator):
     # Product stderr can precede a libtest object without a newline. Decode
     # complete objects, advancing past each one so nested objects count once.
@@ -143,23 +147,51 @@ def json_objects(text, discriminator):
         ambiguous |= len(value) != len(pairs)
         return value
 
-    decoder = json.JSONDecoder(object_pairs_hook=fields)
+    def constant(_):
+        nonlocal nonfinite
+        nonfinite = True
+        return None
+
+    # Consume arrays as whole values too. An array printed by the program
+    # under test cannot supply a sequence of top-level libtest or Cargo events.
+    decoder = json.JSONDecoder(object_pairs_hook=fields, parse_constant=constant)
+    container = re.compile(r"[\[{]")
+    structured = re.compile(r'\{\s*"|\[\s*(?:[\[{"\]]|(?:true|false|null|[-+0-9.eE]+)\s*,)')
+    flat_fixture = re.compile(r'\{[^{}\[\]\\\r\n]*\}')
     position = 0
-    while True:
-        start = text.find("{", position)
-        if start < 0:
-            return
-        ambiguous = False
+    while match := container.search(text, position):
+        start = match.start()
+        ambiguous = nonfinite = False
         try:
             value, end = decoder.raw_decode(text, start)
-        except ValueError:
+        except (ValueError, RecursionError) as error:
+            # Tests may print an invalid input as a diagnostic. Skip a flat,
+            # closed sample only when it cannot hide a child or escaped key.
+            sample = flat_fixture.match(text, start)
+            if sample and f'"{discriminator}"' not in sample.group():
+                position = sample.end()
+                continue
+            # A truncated wrapper must not promote its children to top-level
+            # events. Ordinary prefixes such as [worker] still pass through.
+            if structured.match(text, start):
+                raise Rejected("malformed JSON container in verification log") from error
             position = start + 1
             continue
         position = end
         if isinstance(value, dict) and discriminator in value:
             if ambiguous:
                 raise Rejected("duplicate JSON field in verification evidence")
+            if nonfinite:
+                raise Rejected("non-finite JSON constant in verification evidence")
             yield value
+
+
+def remote_completed(envelopes):
+    if len(envelopes) != 1:
+        return False
+    event = envelopes[0]
+    return (event.get("location") == "remote" and event.get("outcome") == "completed"
+            and type(event.get("remote_exit_code")) is int and event["remote_exit_code"] == 0)
 
 
 def sdk_batch_executable(target_directory, target):
@@ -220,9 +252,12 @@ class Gates:
         if any(value != required for value in registrations.values()):
             reasons.append("alias registrations differ from the frozen required inventory")
         try:
-            response = json.loads((directory / "dsr.json").read_text(), object_pairs_hook=unique_fields)
+            response = json.loads((directory / "dsr.json").read_text(),
+                                  object_pairs_hook=unique_fields, parse_constant=reject_constant)
             details = response["details"]
             observed = details["checks"]
+            if not isinstance(observed, list) or not all(isinstance(item, dict) for item in observed):
+                raise Rejected("invalid DSR check inventory")
             if details.get("tool") != self.alias:
                 reasons.append("DSR result names another alias")
             if [item["command"] for item in observed] != commands:
@@ -244,7 +279,7 @@ class Gates:
                 for item in observed
             ):
                 reasons.append("checkout Cargo hit a startup file lock (see the retained command log)")
-        except (Rejected, ValueError, KeyError, TypeError, AttributeError) as error:
+        except (Rejected, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
             reasons.append(f"invalid DSR result: {error}")
         if process.returncode:
             reasons.append(f"DSR exited {process.returncode}")
@@ -878,6 +913,8 @@ def observe_tests(list_log, run_log, filters, exact=None):
         reasons.append("required, started, and passed test inventories differ")
     totals = {"passed": len(required), "failed": 0, "ignored": 0,
               "filtered_out": len(listed) - len(required)}
+    if suites and "measured" in suites[-1]:
+        totals["measured"] = 0
     if (failed or not suites or suites[-1].get("event") != "ok"
             or any(type(suites[-1].get(key)) is not int or suites[-1][key] != count
                    for key, count in totals.items())):
@@ -935,6 +972,7 @@ def test_identity_self_test():
         ("batch_suite_size_negative", [begin | {"test_count": 1}, *middle, end]),
         ("batch_invalid_counts_negative", [begin, *middle, end | {"failed": False}]),
         ("batch_float_count_negative", [begin, *middle, end | {"passed": 2.0}]),
+        ("batch_measured_negative", [begin, *middle, end | {"measured": 1}]),
         ("batch_malformed_name_negative", [begin, first | {"name": []}, second, second_ok, first_ok, end]),
     ):
         if not observe_tests(listed, "\n".join(map(json.dumps, planted)), [], exact)["reasons"]:
@@ -951,9 +989,27 @@ def test_identity_self_test():
         else:
             raise Rejected(f"{label}: accepted planted substitution")
 
-    noisy = 'input: {"sample":1,"sample":2}' + execution(positive, negative)
+    noisy = '[worker] {"sample":bad}\ninput: {"sample":1,"sample":2}' + execution(positive, negative)
     if observe_tests(listed, noisy, [], exact) != observed:
         raise Rejected("an unrelated fixture changed the observed test results")
+    print("PASS batch_noisy_prefix_positive")
+    wrapped = json.dumps([begin, *middle, end])
+    if not observe_tests(listed, wrapped, [], exact)["reasons"]:
+        raise Rejected("an array supplied top-level test events")
+    print("PASS batch_array_events_negative")
+    truncated = '{"type":"suite","event":"failed","sample":' + execution(positive, negative)
+    refuses("batch_nested_failure_negative", "malformed JSON container",
+            lambda: observe_tests(listed, truncated, [], exact))
+    refuses("batch_truncated_array_negative", "malformed JSON container",
+            lambda: observe_tests(listed, "[0," + wrapped[1:-1], [], exact))
+    nonfinite = execution(positive, negative).replace('"passed":', '"exec_time":NaN,"passed":', 1)
+    refuses("batch_nonfinite_negative", "non-finite JSON constant",
+            lambda: observe_tests(listed, nonfinite, [], exact))
+    remote = {"location": "remote", "outcome": "completed", "remote_exit_code": 0}
+    if not remote_completed([remote]) or any(
+            remote_completed([remote | {"remote_exit_code": code}]) for code in (False, 0.0, "0", 1)):
+        raise Rejected("remote completion must carry an integer zero exit code")
+    print("PASS batch_remote_exit_negative")
     print("PASS batch_interleaved_fixture_positive")
 
     for label, field, duplicate in (
@@ -1023,7 +1079,7 @@ def observe_compile(targets, log):
         if not line.startswith("{"):
             continue
         try:
-            message = json.loads(line, object_pairs_hook=unique_fields)
+            message = json.loads(line, object_pairs_hook=unique_fields, parse_constant=reject_constant)
         except Rejected:
             malformed.append(line_number)
             continue
@@ -1144,7 +1200,8 @@ def qualify(args, gates, receipt):
         metadata[name] = path
     gates.run("cargo-metadata", metadata_checks)
     for name, path in metadata.items():
-        inventories[name] = target_inventory(json.loads(path.read_text(), object_pairs_hook=unique_fields))
+        inventories[name] = target_inventory(json.loads(
+            path.read_text(), object_pairs_hook=unique_fields, parse_constant=reject_constant))
     write_json(gates.output / "target-inventories.json", inventories)
     if git("rev-parse", "HEAD") != head:
         raise Rejected("compilation inputs moved while freezing metadata")
@@ -1210,8 +1267,7 @@ def qualify(args, gates, receipt):
             write_json(gates.output / f"{label}-targets.json", observed)
         if gate_error is not None:
             raise gate_error
-        if len(envelopes) != 1 or any(item.get("location") != "remote" or item.get("outcome") != "completed"
-                                     or item.get("remote_exit_code") != 0 for item in envelopes):
+        if not remote_completed(envelopes):
             raise Rejected(f"{label}: RCH did not confirm completed remote execution")
         receipt.setdefault("remote_runs", []).append(envelopes[0])
         if compile_targets is not None:
