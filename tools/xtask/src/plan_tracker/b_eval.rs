@@ -373,6 +373,7 @@ pub fn run(root: &Path, reservations_input: &ReservationInputs) -> Result<BRun, 
         &parsed.ids(),
         &projected,
     ));
+    b15.extend(projection::check_profile_membership(&parsed, &projected));
     reports.push(b15);
 
     let subcases: Vec<SubcaseOutcome> = B_SUBCASES

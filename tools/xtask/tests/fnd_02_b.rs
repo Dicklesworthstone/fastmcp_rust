@@ -541,6 +541,180 @@ fn fnd_02_b_13_14_workspace_policy() {
     );
 }
 
+const PROFILE_PLAN: &str = "\
+### FND-01 — Root
+Dependencies:
+
+- None.
+
+### FND-09 — App input
+Dependencies:
+
+- FND-01.
+
+### AUTHX-04 — Enterprise input
+Dependencies:
+
+- FND-01.
+
+### CI-EMA-01 — Enterprise endpoint
+Dependencies:
+
+- AUTHX-04.
+
+### CI-APPS-01 — App endpoint
+Dependencies:
+
+- FND-09.
+
+## 24. Dependency graph and critical path
+";
+
+fn profile_fixture(name: &str) -> Fixture {
+    let fixture = Fixture::new(name);
+    fixture.write(PLAN_PATH, PROFILE_PLAN);
+    let enterprise = "profile-enterprise-auth";
+    let apps = "profile-apps";
+    let mut export = String::new();
+    for (package, profiles) in [
+        ("FND-01", &[enterprise, apps][..]),
+        ("FND-09", &[apps]),
+        ("AUTHX-04", &[enterprise]),
+        ("CI-EMA-01", &[enterprise]),
+        ("CI-APPS-01", &[apps]),
+    ] {
+        for (role, suffix) in [
+            ("parent", ""),
+            ("A", " implementation A"),
+            ("B", " implementation B"),
+            ("I", " integration"),
+            ("V", " verification"),
+        ] {
+            let key = package.to_ascii_lowercase();
+            let mut labels = match (package, role) {
+                ("FND-01", "I") => vec!["criteria-superseded".to_owned()],
+                (_, "parent") => vec!["work-package".to_owned(), format!("wp-{key}")],
+                _ => vec!["work-package-child".to_owned(), format!("wp-parent-{key}")],
+            };
+            labels.extend(profiles.iter().map(|label| (*label).to_owned()));
+            let row = serde_json::json!({
+                "id": format!("bd-{key}-{role}"),
+                "title": format!("{package}{suffix}: fixture"),
+                "status": "open",
+                "labels": labels,
+            });
+            export.push_str(&row.to_string());
+            export.push('\n');
+        }
+    }
+    fixture.write(BEADS_EXPORT_PATH, &export);
+    fixture
+}
+
+fn change_profile(fixture: &Fixture, issue: &str, old: &str, new: Option<&str>) {
+    let export = fixture.read(BEADS_EXPORT_PATH);
+    let line = export
+        .lines()
+        .find(|line| line.contains(&format!("\"{issue}\"")))
+        .unwrap();
+    let mut row: serde_json::Value = serde_json::from_str(line).unwrap();
+    let labels = row["labels"].as_array_mut().unwrap();
+    let index = labels.iter().position(|label| label == old).unwrap();
+    labels.remove(index);
+    if let Some(new) = new {
+        labels.push(serde_json::json!(new));
+    }
+    fixture.mutate_once(BEADS_EXPORT_PATH, line, &row.to_string());
+}
+
+fn evaluate_profiles(fixture: &Fixture) -> b_eval::BRun {
+    let plan = fixture.read(PLAN_PATH);
+    let export = fixture.read(BEADS_EXPORT_PATH);
+    let run = b_eval::run(&fixture.root, &inputs()).expect("fixture loads");
+    assert_eq!(fixture.read(PLAN_PATH), plan);
+    assert_eq!(fixture.read(BEADS_EXPORT_PATH), export);
+    assert!(run.ledger.is_read_only());
+    assert_eq!(run.manifest.beads_blob_sha1, git_blob_hex(export.as_bytes()));
+    run
+}
+
+fn assert_profile_refused(run: &b_eval::BRun, issue: &str, package: &str, role: &str) {
+    assert!(!run.passed());
+    assert_eq!(run.subcase("FND-02-B-15").unwrap().outcome, Outcome::Fail);
+    assert!(run.report.diagnostics().iter().any(|diagnostic| {
+        diagnostic.code == Code::PackageLabelMapping
+            && diagnostic.subject == issue
+            && diagnostic.field == "profiles"
+            && diagnostic
+                .detail
+                .contains(&format!("package={package} role={role} "))
+            && diagnostic.detail.contains("expected=")
+            && diagnostic.detail.contains("observed=")
+    }));
+}
+
+#[test]
+fn profile_membership_exact() {
+    let fixture = profile_fixture("profiles");
+    let run = evaluate_profiles(&fixture);
+    assert!(run.passed(), "{}", run.report.render());
+    assert_eq!(run.subcase("FND-02-B-15").unwrap().outcome, Outcome::Pass);
+    assert_eq!(run.projection.profiles["profile-enterprise-auth"].len(), 3);
+    assert_eq!(run.projection.profiles["profile-apps"].len(), 3);
+}
+
+#[test]
+fn profile_role_omission_refused() {
+    let fixture = profile_fixture("role-omission");
+    change_profile(&fixture, "bd-authx-04-B", "profile-enterprise-auth", None);
+    let run = evaluate_profiles(&fixture);
+    assert_profile_refused(&run, "bd-authx-04-B", "AUTHX-04", "B");
+    assert_eq!(run.report.diagnostics().len(), 1);
+    assert!(run.report.render().contains("expected={\"profile-enterprise-auth\"} observed={}"));
+    assert_eq!(run.projection.profiles["profile-enterprise-auth"].len(), 3);
+}
+
+#[test]
+fn profile_absent_staged_role_refused() {
+    let fixture = profile_fixture("missing-integration");
+    fixture.mutate_once(BEADS_EXPORT_PATH, "criteria-superseded", "unrelated");
+    let run = evaluate_profiles(&fixture);
+    assert!(!run.passed());
+    assert_eq!(run.subcase("FND-02-B-15").unwrap().outcome, Outcome::Fail);
+    let diagnostic = &run.report.diagnostics()[0];
+    assert_eq!(diagnostic.subject, "FND-01");
+    assert_eq!(diagnostic.field, "role");
+    assert!(diagnostic.detail.contains("role=I"));
+}
+
+#[test]
+fn profile_equal_count_swap_refused() {
+    let fixture = profile_fixture("role-swap");
+    let enterprise = "profile-enterprise-auth";
+    let apps = "profile-apps";
+    change_profile(&fixture, "bd-authx-04-parent", enterprise, Some(apps));
+    change_profile(&fixture, "bd-fnd-09-parent", apps, Some(enterprise));
+    let run = evaluate_profiles(&fixture);
+    assert_profile_refused(&run, "bd-authx-04-parent", "AUTHX-04", "parent");
+    assert_profile_refused(&run, "bd-fnd-09-parent", "FND-09", "parent");
+    assert_eq!(run.report.diagnostics().len(), 2);
+}
+
+#[test]
+fn profile_inherited_prerequisite_refused() {
+    let fixture = profile_fixture("inherited-prerequisite");
+    fixture.mutate_once(
+        PLAN_PATH,
+        "Enterprise input\nDependencies:\n\n- FND-01.",
+        "Enterprise input\nDependencies:\n\n- FND-09.",
+    );
+    let run = evaluate_profiles(&fixture);
+    for role in ["parent", "A", "B", "I", "V"] {
+        assert_profile_refused(&run, &format!("bd-fnd-09-{role}"), "FND-09", role);
+    }
+    assert_eq!(run.report.diagnostics().len(), 5);
+}
+
 /// B-15: package/label mapping parity is an exact set in both directions.
 #[test]
 fn fnd_02_b_15_generated_inventory_closure() {
