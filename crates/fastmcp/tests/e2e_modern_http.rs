@@ -22376,10 +22376,13 @@ impl PrivateStateProbe {
         let text = legacy_http_tool_text(result).expect("text result");
         if let Some(value) = expected {
             assert!(text == format!("state:{value}"), "wrong retained state");
+            let digest = fastmcp_core::sha256_bounded(text.as_bytes(), 64).expect("bounded state");
+            eprintln!("proxy state decision=allow sha256={:02x?}", digest.as_bytes());
         } else {
             let wire = serde_json::to_string(result).expect("serialize refusal");
             assert!(!wire.contains(&self.original) && !wire.contains(&self.replacement));
             assert!(text == "Proxy route access denied", "unexpected tool refusal");
+            eprintln!("proxy state decision=deny");
         }
     }
 
@@ -22445,10 +22448,11 @@ impl PrivateStateProbe {
 fn run_private_state_probe(foreign: bool) {
     let probe = PrivateStateProbe::new(foreign);
     let upstream = spawn_legacy_as_proxy_state_upstream();
+    let tool = format!("child/{PUBLIC_HTTP_STATE_TOOL_NAME}");
     let retirement = McpRequestCancellation::new();
     let gateway = spawn_legacy_as_proxy_http_gateway_configured_with_auth(
         upstream.address(),
-        None,
+        Some(vec![tool.clone()]),
         false,
         PUBLIC_HTTP_STATE_TOOL_NAME,
         false,
@@ -22457,15 +22461,14 @@ fn run_private_state_probe(foreign: bool) {
         None,
         Some(private_proxy_owner(1).with_verification_cancellation(retirement.clone())),
     );
-    probe.run_http(
-        gateway.address(),
-        &format!("child/{PUBLIC_HTTP_STATE_TOOL_NAME}"),
-        &retirement,
-    )
-    .expect("HTTP upstream state stream");
-    assert_eq!(upstream.handler_call_snapshot().tool, if foreign { 2 } else { 4 });
+    probe
+        .run_http(gateway.address(), &tool, &retirement)
+        .expect("HTTP upstream state stream");
+    let calls = upstream.handler_call_snapshot().tool;
+    assert_eq!(calls, if foreign { 2 } else { 4 });
     gateway.shutdown();
     upstream.shutdown();
+    eprintln!("proxy state http generation=1 forwarded={calls} settled");
     #[cfg(unix)]
     {
         let retirement = McpRequestCancellation::new();
@@ -22473,7 +22476,7 @@ fn run_private_state_probe(foreign: bool) {
             Vec::new(),
             false,
             None,
-            None,
+            Some(vec!["ext/state_probe".to_owned()]),
             false,
             false,
             AsProxyGatewayAuth::None,
@@ -22487,6 +22490,7 @@ fn run_private_state_probe(foreign: bool) {
             .run_http(gateway.address(), "ext/state_probe", &retirement)
             .expect("stdio upstream state stream");
         gateway.shutdown();
+        eprintln!("proxy state stdio generation=0 settled");
     }
     #[cfg(feature = "websocket-experimental")]
     live_websocket_bind::private_state_roundtrip(&probe);
@@ -61078,9 +61082,14 @@ mod live_websocket_bind {
             )
             .expect("upstream plan");
             let retirement = McpRequestCancellation::new();
+            let name = format!("child/{PUBLIC_HTTP_STATE_TOOL_NAME}");
+            let cache = Arc::new(
+                caching::ResponseCachingMiddleware::new().include_tools(vec![name.clone()]),
+            );
             let install = |generation| {
                 let cx = cx.clone();
                 let plan = plan.clone();
+                let cache = Arc::clone(&cache);
                 let owner =
                     private_proxy_owner(1).with_verification_cancellation(retirement.clone());
                 async move {
@@ -61098,6 +61107,7 @@ mod live_websocket_bind {
                         .await
                         .expect("live state upstream");
                     legacy_2024::ServerBuilder::new("private-state", "1.0.0")
+                        .middleware(cache)
                         .auth_provider(private_proxy_provider())
                         .as_proxy_typed_for_owner("child", client, catalog, generation, owner)
                 }
@@ -61114,7 +61124,6 @@ mod live_websocket_bind {
             let listener = cx
                 .spawn_in(&scope, move |serve_cx| async move { bound.serve(&serve_cx).await })
                 .expect("serve");
-            let name = format!("child/{PUBLIC_HTTP_STATE_TOOL_NAME}");
             for (credential, arguments, expected) in probe.steps(&retirement) {
                 let (response, stream) =
                     websocket_upgrade_status(&cx, address, Some(credential)).await;
@@ -61138,10 +61147,13 @@ mod live_websocket_bind {
                 .expect("tool result");
                 probe.check(&result, expected);
             }
-            assert_eq!(upstream.handler_call_snapshot().tool, if probe.foreign { 2 } else { 4 });
+            let calls = upstream.handler_call_snapshot().tool;
+            assert_eq!(calls, if probe.foreign { 2 } else { 4 });
+            assert_eq!(cache.stats().entries, 0);
             cx.set_cancel_requested(true);
             listener.abort();
             upstream.shutdown();
+            eprintln!("proxy state websocket generation=1 forwarded={calls} cache_entries=0");
         });
     }
 

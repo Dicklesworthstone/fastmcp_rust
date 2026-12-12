@@ -1475,9 +1475,10 @@ the provider with its stable `session_owner` key. The generation must
 match the upstream binding. A changed owner or generation requires a fresh
 upstream. The original verdict's expiry and revocation still apply when the
 owner reconnects. Keep the catalog and server instructions suitable for all
-gateway users. The check governs forwarding, so exclude private results from
-any middleware cache that could answer before forwarding. Cross-transport
-verification of these opt-in methods is pending.
+gateway users. The built-in cache bypasses private tool calls, resource
+reads and prompt requests. Custom middleware that can answer before
+forwarding must also honor `McpContext::response_cache_excluded()`.
+Cross-transport verification of these opt-in methods is pending.
 
 A live modern `subscriptions/listen` can stay open on the same stdio
 `Client` while other requests complete. Call

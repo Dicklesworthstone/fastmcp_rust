@@ -180,7 +180,7 @@ impl CacheEntry {
             && self
                 .notification_guard
                 .as_ref()
-                .is_none_or(|guard| !guard.has_notifications())
+                .is_none_or(ResponseCacheNotificationGuard::permits_reuse)
     }
 
     fn resource_contents_may_include(&self, digest: Sha256Digest) -> bool {
@@ -592,7 +592,10 @@ fn context_cache_commit_is_admissible(ctx: &McpContext) -> bool {
     // from being mistaken for a genuinely stateless request.
     let session_partition_is_current =
         !ctx.has_session_state() || ctx.complete_session_cache_partition().is_some();
-    session_partition_is_current && !ctx.response_has_notifications() && ctx.ensure_live().is_ok()
+    session_partition_is_current
+        && !ctx.response_has_notifications()
+        && !ctx.response_cache_excluded()
+        && ctx.ensure_live().is_ok()
 }
 
 /// Returns whether request parameters carry state from a multi-round-trip
@@ -623,7 +626,7 @@ fn request_has_uncacheable_trace(ctx: &McpContext, request: &JsonRpcRequest) -> 
     !ctx.trace_context().is_empty() || request.params.as_ref().is_some_and(carries_trace_metadata)
 }
 
-fn disable_trace_dependent_cache_hints(method: &str, response: &mut serde_json::Value) {
+pub(crate) fn disable_response_cache_hints(method: &str, response: &mut serde_json::Value) {
     let has_cacheable_shape = method_requires_protocol_cache_hints(method)
         && (response
             .get("resultType")
@@ -1681,7 +1684,7 @@ impl Middleware for ResponseCachingMiddleware {
         if self.instance_id == 0 {
             return Ok(MiddlewareDecision::Continue);
         }
-        if request_has_uncacheable_trace(ctx, request) {
+        if ctx.response_cache_excluded() || request_has_uncacheable_trace(ctx, request) {
             return Ok(MiddlewareDecision::Continue);
         }
         // Check if this method should be cached
@@ -1791,17 +1794,18 @@ impl Middleware for ResponseCachingMiddleware {
     ) -> McpResult<serde_json::Value> {
         let (response_trace, _) =
             fastmcp_protocol::common_types::recover_payload_trace_context(&mut response);
-        let trace_dependent =
-            request_has_uncacheable_trace(ctx, request) || !response_trace.is_empty();
+        let exclude = ctx.response_cache_excluded()
+            || request_has_uncacheable_trace(ctx, request)
+            || !response_trace.is_empty();
         if self.instance_id == 0 {
-            if trace_dependent {
-                disable_trace_dependent_cache_hints(&request.method, &mut response);
+            if exclude {
+                disable_response_cache_hints(&request.method, &mut response);
             }
             return Ok(response);
         }
         self.apply_protocol_cache_hints(&request.method, &mut response);
-        if trace_dependent {
-            disable_trace_dependent_cache_hints(&request.method, &mut response);
+        if exclude {
+            disable_response_cache_hints(&request.method, &mut response);
             return Ok(response);
         }
         let final_discovery_policy = (request.method == SERVER_DISCOVER_METHOD
@@ -2666,6 +2670,41 @@ mod tests {
             "resultType": "complete", "tools": [], "ttlMs": 30_000,
             "cacheScope": "private", "com.example/value": label,
         })
+    }
+
+    #[test]
+    fn private_result_retires_existing_fill_and_caps_wire_ttl() {
+        let middleware = ResponseCachingMiddleware::new();
+        let request = test_request("tools/list", None);
+        let fill = test_context();
+        let response = obs_01_catalog_response("retained");
+        assert!(matches!(
+            middleware.on_request(&fill, &request).expect("lookup"),
+            MiddlewareDecision::Continue
+        ));
+        middleware
+            .on_response(&fill, &request, response.clone())
+            .expect("initial fill");
+        assert!(matches!(
+            middleware.on_request(&test_context(), &request).expect("hit"),
+            MiddlewareDecision::Respond(_)
+        ));
+        // A later nested handler can exclude an already-filled response.
+        fill.clone().exclude_from_response_cache();
+        let next = test_context();
+        assert!(matches!(
+            middleware.on_request(&next, &request).expect("recheck"),
+            MiddlewareDecision::Continue
+        ));
+        next.exclude_from_response_cache();
+        let delivered = middleware
+            .on_response(&next, &request, response)
+            .expect("private delivery");
+        assert_eq!(delivered["ttlMs"], 0);
+        assert!(matches!(
+            middleware.on_request(&test_context(), &request).expect("retry"),
+            MiddlewareDecision::Continue
+        ));
     }
 
     #[test]

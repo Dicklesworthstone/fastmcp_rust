@@ -1897,9 +1897,8 @@ pub struct McpContext {
     /// Write-once middleware generation admissions shared by request clones.
     /// Each record is `(instance, fill generation, binding revision)`.
     response_cache_admissions: Arc<Mutex<Vec<(u64, u64, u64)>>>,
-    /// Sticky request-wide exclusion: memoization cannot replay streamed
-    /// notifications. Shared by every derived context, including nested calls.
-    response_cache_notifications: Arc<AtomicBool>,
+    /// Shared by every derived context, including nested calls.
+    response_cache_signals: Arc<ResponseCacheSignals>,
     /// Request-scoped authentication context.
     auth: Arc<Mutex<Option<AuthContext>>>,
     /// Write-once authentication admission state, including committed anonymous
@@ -2087,7 +2086,13 @@ struct FrameworkMaskGuard<'a> {
     depth: &'a AtomicU32,
 }
 
-/// Read-only notification history retained by a memoized response.
+#[derive(Debug, Default)]
+struct ResponseCacheSignals {
+    emitted: AtomicBool,
+    excluded: AtomicBool,
+}
+
+/// Read-only notification and reuse history retained by a memoized response.
 ///
 /// This guard carries no request capability and cannot clear the history.
 /// Later response middleware may emit after a cache fill, so cache entries
@@ -2095,13 +2100,19 @@ struct FrameworkMaskGuard<'a> {
 #[derive(Clone, Debug)]
 #[doc(hidden)]
 pub struct ResponseCacheNotificationGuard {
-    emitted: Arc<AtomicBool>,
+    signals: Arc<ResponseCacheSignals>,
 }
 
 impl ResponseCacheNotificationGuard {
     #[must_use]
     pub fn has_notifications(&self) -> bool {
-        self.emitted.load(Ordering::Acquire)
+        self.signals.emitted.load(Ordering::Acquire)
+    }
+
+    /// A later middleware or nested call can still invalidate an earlier fill.
+    #[must_use]
+    pub fn permits_reuse(&self) -> bool {
+        !self.has_notifications() && !self.signals.excluded.load(Ordering::Acquire)
     }
 }
 
@@ -2169,7 +2180,7 @@ impl McpContext {
             cache_admission_partition: Arc::new(Mutex::new(None)),
             response_cache_hits: Arc::new(Mutex::new(Vec::new())),
             response_cache_admissions: Arc::new(Mutex::new(Vec::new())),
-            response_cache_notifications: Arc::new(AtomicBool::new(false)),
+            response_cache_signals: Arc::default(),
             auth: Arc::new(Mutex::new(None)),
             auth_state: Arc::new(AtomicU8::new(REQUEST_AUTH_UNCOMMITTED)),
             sampling_sender: None,
@@ -2221,7 +2232,7 @@ impl McpContext {
             cache_admission_partition: Arc::new(Mutex::new(None)),
             response_cache_hits: Arc::new(Mutex::new(Vec::new())),
             response_cache_admissions: Arc::new(Mutex::new(Vec::new())),
-            response_cache_notifications: Arc::new(AtomicBool::new(false)),
+            response_cache_signals: Arc::default(),
             auth: Arc::new(Mutex::new(None)),
             auth_state: Arc::new(AtomicU8::new(REQUEST_AUTH_UNCOMMITTED)),
             sampling_sender: None,
@@ -2274,7 +2285,7 @@ impl McpContext {
             cache_admission_partition: Arc::new(Mutex::new(None)),
             response_cache_hits: Arc::new(Mutex::new(Vec::new())),
             response_cache_admissions: Arc::new(Mutex::new(Vec::new())),
-            response_cache_notifications: Arc::new(AtomicBool::new(false)),
+            response_cache_signals: Arc::default(),
             auth: Arc::new(Mutex::new(None)),
             auth_state: Arc::new(AtomicU8::new(REQUEST_AUTH_UNCOMMITTED)),
             sampling_sender: None,
@@ -2331,7 +2342,7 @@ impl McpContext {
             cache_admission_partition: Arc::new(Mutex::new(None)),
             response_cache_hits: Arc::new(Mutex::new(Vec::new())),
             response_cache_admissions: Arc::new(Mutex::new(Vec::new())),
-            response_cache_notifications: Arc::new(AtomicBool::new(false)),
+            response_cache_signals: Arc::default(),
             auth: Arc::new(Mutex::new(None)),
             auth_state: Arc::new(AtomicU8::new(REQUEST_AUTH_UNCOMMITTED)),
             sampling_sender: None,
@@ -3885,7 +3896,8 @@ impl McpContext {
     }
 
     fn note_notification_emission(&self) {
-        self.response_cache_notifications
+        self.response_cache_signals
+            .emitted
             .store(true, Ordering::Release);
     }
 
@@ -3898,7 +3910,24 @@ impl McpContext {
     #[doc(hidden)]
     #[must_use]
     pub fn response_has_notifications(&self) -> bool {
-        self.response_cache_notifications.load(Ordering::Acquire)
+        self.response_cache_signals.emitted.load(Ordering::Acquire)
+    }
+
+    /// Permanently excludes this response from built-in memoization, including
+    /// outer calls sharing this request. Use when a handler checks authority
+    /// or reads mutable state that the cache partition cannot represent.
+    #[doc(hidden)]
+    pub fn exclude_from_response_cache(&self) {
+        self.response_cache_signals
+            .excluded
+            .store(true, Ordering::Release);
+    }
+
+    /// Returns whether a handler explicitly excluded response reuse.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn response_cache_excluded(&self) -> bool {
+        self.response_cache_signals.excluded.load(Ordering::Acquire)
     }
 
     /// Retains notification history without retaining the request context.
@@ -3906,7 +3935,7 @@ impl McpContext {
     #[must_use]
     pub fn response_cache_notification_guard(&self) -> ResponseCacheNotificationGuard {
         ResponseCacheNotificationGuard {
-            emitted: Arc::clone(&self.response_cache_notifications),
+            signals: Arc::clone(&self.response_cache_signals),
         }
     }
 
@@ -3928,6 +3957,7 @@ impl McpContext {
         const MAX_CACHE_MIDDLEWARE_PER_REQUEST: usize = 64;
         if !self.request_scope_is_active()
             || self.response_has_notifications()
+            || self.response_cache_excluded()
             || cache_id == 0
             || generation == 0
         {
@@ -3958,7 +3988,11 @@ impl McpContext {
     #[doc(hidden)]
     #[must_use]
     pub fn response_cache_admission(&self, cache_id: u64) -> Option<(u64, u64)> {
-        if !self.request_scope_is_active() || self.response_has_notifications() || cache_id == 0 {
+        if !self.request_scope_is_active()
+            || self.response_has_notifications()
+            || self.response_cache_excluded()
+            || cache_id == 0
+        {
             return None;
         }
         self.response_cache_admissions
@@ -3974,7 +4008,11 @@ impl McpContext {
     #[doc(hidden)]
     pub fn mark_response_cache_hit(&self, cache_id: u64) -> bool {
         const MAX_CACHE_MIDDLEWARE_PER_REQUEST: usize = 64;
-        if !self.request_scope_is_active() || self.response_has_notifications() || cache_id == 0 {
+        if !self.request_scope_is_active()
+            || self.response_has_notifications()
+            || self.response_cache_excluded()
+            || cache_id == 0
+        {
             return false;
         }
         let mut hits = self
@@ -6523,6 +6561,26 @@ mod tests {
         assert_eq!(clone.response_cache_admission(1), None);
         assert!(!ctx.begin_response_cache_admission(1, 7, 9));
         assert!(!clone.begin_response_cache_admission(2, 7, 9));
+    }
+
+    #[test]
+    fn private_response_excludes_nested_and_late_cache_reuse_without_a_notification() {
+        let ctx = McpContext::new(Cx::for_testing(), 1);
+        let guard = ctx.response_cache_notification_guard();
+        assert!(guard.permits_reuse());
+        assert!(ctx.begin_response_cache_admission(1, 7, 9));
+        assert_eq!(ctx.response_cache_admission(1), Some((7, 9)));
+        ctx.clone().exclude_from_response_cache();
+        assert!(ctx.response_cache_excluded());
+        assert!(!ctx.response_has_notifications());
+        assert!(!guard.has_notifications());
+        assert!(!guard.permits_reuse());
+        assert_eq!(ctx.response_cache_admission(1), None);
+        assert!(!ctx.begin_response_cache_admission(2, 7, 9));
+        assert!(!ctx.mark_response_cache_hit(1));
+        let next = McpContext::new(Cx::for_testing(), 2);
+        assert!(next.begin_response_cache_admission(1, 7, 9));
+        assert!(next.response_cache_notification_guard().permits_reuse());
     }
 
     #[test]

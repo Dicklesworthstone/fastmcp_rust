@@ -5152,6 +5152,46 @@ pub struct ProxyClient {
     final_task_registry: Arc<Mutex<ProxyFinalTaskRegistry>>,
 }
 
+/// Exclude prefixed operations before memoization. Exact handler dispatch
+/// still owns authorization, including nested calls and duplicate resolution.
+struct PrivateProxyCachePolicy(String);
+
+impl crate::Middleware for PrivateProxyCachePolicy {
+    fn on_request(
+        &self,
+        ctx: &McpContext,
+        request: &JsonRpcRequest,
+    ) -> McpResult<crate::MiddlewareDecision> {
+        let key = match request.method.as_str() {
+            "tools/call" | "prompts/get" => "name",
+            "resources/read" => "uri",
+            _ => return Ok(crate::MiddlewareDecision::Continue),
+        };
+        if request
+            .params
+            .as_ref()
+            .and_then(|params| params.get(key))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| value.starts_with(&self.0))
+        {
+            ctx.exclude_from_response_cache();
+        }
+        Ok(crate::MiddlewareDecision::Continue)
+    }
+
+    fn on_response(
+        &self,
+        ctx: &McpContext,
+        request: &JsonRpcRequest,
+        mut response: serde_json::Value,
+    ) -> McpResult<serde_json::Value> {
+        if ctx.response_cache_excluded() {
+            crate::caching::disable_response_cache_hints(&request.method, &mut response);
+        }
+        Ok(response)
+    }
+}
+
 impl std::fmt::Debug for ProxyClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -12996,6 +13036,11 @@ impl ProxyClient {
         Ok(self)
     }
 
+    pub(crate) fn private_cache_policy(&self, prefix: &str) -> Option<Box<dyn crate::Middleware>> {
+        self.private_owner.as_ref()?;
+        Some(Box::new(PrivateProxyCachePolicy(format!("{prefix}/"))))
+    }
+
     fn private_owner_denied() -> McpError {
         McpError::new(McpErrorCode::ResourceForbidden, "Proxy route access denied")
     }
@@ -13004,6 +13049,9 @@ impl ProxyClient {
         let Some(owner) = &self.private_owner else {
             return Ok(());
         };
+        // A cache hit could skip this check after the registered verdict
+        // expires, or replay upstream state mutated by a different session.
+        ctx.exclude_from_response_cache();
         if !owner.verification_is_current()
             || !ctx.auth().is_some_and(|current| {
                 current.verification_is_current()
@@ -38246,6 +38294,86 @@ printf '%s\n' '{discovery}'
             binding.era().version().as_str(),
         )
         .expect("selected route")
+    }
+
+    #[test]
+    fn private_proxy_bypasses_preexisting_hits_and_cannot_lose_owner_notifications() {
+        use crate::caching::ResponseCachingMiddleware;
+        use crate::{Middleware, MiddlewareDecision};
+        use fastmcp_protocol::JsonRpcRequest;
+
+        let binding = proxy_binding(ProtocolEra::Legacy2024);
+        let backend = TestBackend {
+            pending_updated_uris: vec!["file://watched".to_owned()],
+            ..TestBackend::default()
+        };
+        let route = ProxyClient::from_backend_with_upstream_binding(
+            backend,
+            binding,
+            binding.era().version().as_str(),
+        )
+        .expect("route");
+        assert!(route.private_cache_policy("ext").is_none());
+        let cache = ResponseCachingMiddleware::new().include_tools(vec!["ext/state".to_owned()]);
+        let request = JsonRpcRequest::new(
+            "tools/call",
+            Some(serde_json::json!({"name": "ext/state", "arguments": {}})),
+            1_i64,
+        );
+        let context = || McpContext::new(Cx::for_testing(), 1).with_auth(binding_owner(1));
+        let fill = context();
+        assert!(matches!(
+            cache.on_request(&fill, &request).expect("cold"),
+            MiddlewareDecision::Continue
+        ));
+        cache
+            .on_response(&fill, &request, serde_json::json!({"result": 2}))
+            .expect("fill");
+        assert!(matches!(
+            cache.on_request(&context(), &request).expect("shared"),
+            MiddlewareDecision::Respond(_)
+        ));
+
+        let route = route.bind_private_owner(binding_owner(1), 41).expect("private");
+        let policy = route.private_cache_policy("ext").expect("private policy");
+        let lookup = context();
+        policy.on_request(&lookup, &request).expect("exclude");
+        assert!(matches!(
+            cache.on_request(&lookup, &request).expect("bypass"),
+            MiddlewareDecision::Continue
+        ));
+        let other = context();
+        let neighbor = JsonRpcRequest::new(
+            "tools/call",
+            Some(serde_json::json!({"name": "external/state", "arguments": {}})),
+            2_i64,
+        );
+        policy.on_request(&other, &neighbor).expect("unrelated");
+        assert!(!other.response_cache_excluded());
+
+        let observed = Arc::new(ResourceUpdateCapture(Mutex::new(Vec::new())));
+        let listener = |partition| {
+            McpContext::new(Cx::for_testing(), 3)
+                .with_auth(binding_owner(partition))
+                .with_log_sender(Arc::clone(&observed) as Arc<dyn NotificationSender>)
+                .with_resource_subscriptions(["file://watched"])
+        };
+        let owner = listener(1);
+        route.subscribe_resource(&owner, "file://watched").expect("subscribe");
+        assert!(owner.response_cache_excluded());
+        let foreign = listener(2);
+        assert!(route.relay_resource_updated_notifications(&foreign).is_err());
+        assert!(observed.0.lock().expect("updates").is_empty());
+        assert_eq!(route.subscription_rewrites_for_test().len(), 1);
+        let reconnected = listener(1);
+        route
+            .relay_resource_updated_notifications(&reconnected)
+            .expect("owner delivery");
+        assert_eq!(observed.0.lock().expect("updates").as_slice(), ["file://watched"]);
+        route
+            .unsubscribe_resource(&reconnected, "file://watched")
+            .expect("settle");
+        assert!(route.subscription_rewrites_for_test().is_empty());
     }
 
     #[test]
