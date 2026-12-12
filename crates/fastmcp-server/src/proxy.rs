@@ -13039,12 +13039,7 @@ impl ProxyClient {
         // A cache hit could skip this check after the registered verdict
         // expires, or replay upstream state mutated by a different session.
         ctx.exclude_from_response_cache();
-        if !owner.verification_is_current()
-            || !ctx.auth().is_some_and(|current| {
-                current.verification_is_current()
-                    && current.session_owner() == owner.session_owner()
-            })
-        {
+        if !ctx.bind_route_owner(owner) {
             return Err(Self::private_owner_denied());
         }
         Ok(())
@@ -15049,11 +15044,15 @@ impl ProxyClient {
     ///
     /// HTTP handshakes use the caller's runtime. Dropping an opening future
     /// releases its reservation; cancellation before polling changes no state.
+    /// Owner-bound routes require the authenticated gateway listener instead.
     pub async fn start_catalog_listener(
         &self,
         cx: &Cx,
         notifications: SubscriptionFilter,
     ) -> McpResult<bool> {
+        if self.has_private_owner() {
+            return Err(Self::private_owner_denied());
+        }
         cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
         if let Some(prepared) = self.with_backend(|backend| {
             backend.prepare_incremental_catalog_listener(notifications.clone())
@@ -15085,6 +15084,9 @@ impl ProxyClient {
         cx: &Cx,
         request_cancellation: &fastmcp_core::McpRequestCancellation,
     ) -> McpResult<fastmcp_client::StdioSubscriptionEvent> {
+        if self.has_private_owner() {
+            return Err(Self::private_owner_denied());
+        }
         loop {
             if let Some(event) = self.with_backend(|backend| {
                 backend.try_next_incremental_catalog_listener(cx, request_cancellation)
@@ -15112,12 +15114,16 @@ impl ProxyClient {
     /// Catalog [`Self::start_catalog_listener`] refuses `taskIds`. Returns
     /// `true` when this route now owns a live listener that
     /// [`Self::next_final_task_listener_event`] can poll.
+    /// Owner-bound routes require the authenticated gateway listener instead.
     #[cfg(feature = "tasks")]
     pub async fn start_final_task_listener(
         &self,
         cx: &Cx,
         notifications: SubscriptionFilter,
     ) -> McpResult<bool> {
+        if self.has_private_owner() {
+            return Err(Self::private_owner_denied());
+        }
         cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
         if let Some(prepared) = self.with_backend(|backend| {
             backend.prepare_incremental_final_task_listener(notifications.clone())
@@ -15146,6 +15152,9 @@ impl ProxyClient {
         cx: &Cx,
         request_cancellation: &fastmcp_core::McpRequestCancellation,
     ) -> McpResult<StdioTaskSubscriptionEvent> {
+        if self.has_private_owner() {
+            return Err(Self::private_owner_denied());
+        }
         let event = loop {
             if let Some(event) = self.with_backend(|backend| {
                 backend.try_next_incremental_final_task_listener(cx, request_cancellation)
@@ -38462,6 +38471,80 @@ printf '%s\n' '{discovery}'
             let result = policy.on_response(&lookup, &request, response).unwrap();
             assert_eq!(result["ttlMs"], if owned { 0 } else { 30_000 });
         }
+    }
+
+    #[test]
+    fn private_listeners_require_authenticated_context() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            let route = binding_test_client(&Arc::new(Mutex::new(TestState::default())))
+                .bind_private_owner(binding_owner(1), 41)
+                .unwrap();
+            let cancel = McpRequestCancellation::new();
+            let filter = SubscriptionFilter {
+                tools_list_changed: Some(true),
+                ..SubscriptionFilter::default()
+            };
+            let error = route
+                .start_catalog_listener(&cx, filter)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::ResourceForbidden);
+            let error = route.next_catalog_listener_event(&cx, &cancel).await.unwrap_err();
+            assert_eq!(error.code, McpErrorCode::ResourceForbidden);
+            #[cfg(feature = "tasks")]
+            {
+                let error = route
+                    .start_final_task_listener(&cx, SubscriptionFilter::default())
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::ResourceForbidden);
+                let error = route
+                    .next_final_task_listener_event(&cx, &cancel)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::ResourceForbidden);
+            }
+            assert!(!cancel.is_cancel_requested());
+        });
+    }
+
+    #[test]
+    fn private_registration_guards_backend_callbacks() {
+        let retirement = McpRequestCancellation::new();
+        let route = binding_test_client(&Arc::new(Mutex::new(TestState::default())))
+            .bind_private_owner(
+                binding_owner(1).with_verification_cancellation(retirement.clone()),
+                41,
+            )
+            .unwrap();
+        let capture = Arc::new(ExactProgressCapture::default());
+        let ctx = McpContext::with_progress(
+            Cx::for_testing(),
+            2,
+            ProgressReporter::with_marker(serde_json::json!(42), capture.clone()),
+        )
+        .with_auth(binding_owner(1));
+        let callback = ctx.clone();
+        route.authorize_route(&ctx).unwrap();
+        // Native stdio can emit directly through a retained context while
+        // polling, before control returns to the outer route.
+        let progress = final_progress_from_wire(
+            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":42,"progress":1}}"#,
+        );
+        super::forward_final_progress_to_context(&callback, progress.clone()).unwrap();
+        assert_eq!(capture.values.lock().unwrap().len(), 1);
+        assert!(retirement.cancel());
+        super::forward_final_progress_to_context(&callback, progress).unwrap();
+        assert_eq!(capture.values.lock().unwrap().len(), 1);
+        assert!(ctx.auth().unwrap().verification_is_current());
+        assert_eq!(
+            route.authorize_route(&ctx).unwrap_err().code,
+            McpErrorCode::ResourceForbidden
+        );
     }
 
     #[test]

@@ -1900,7 +1900,7 @@ pub struct McpContext {
     /// Shared by every derived context, including nested calls.
     response_cache_signals: Arc<ResponseCacheSignals>,
     /// Request-scoped authentication context.
-    auth: Arc<Mutex<Option<AuthContext>>>,
+    auth: Arc<Mutex<RequestAuth>>,
     /// Write-once authentication admission state, including committed anonymous
     /// requests whose handler-visible [`Self::auth`] value remains `None`.
     auth_state: Arc<AtomicU8>,
@@ -2006,6 +2006,7 @@ impl std::fmt::Debug for McpContext {
                     .auth
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .principal
                     .is_some(),
             )
             .field(
@@ -2084,6 +2085,26 @@ impl FrameworkBudgetState {
 
 struct FrameworkMaskGuard<'a> {
     depth: &'a AtomicU32,
+}
+
+#[derive(Default)]
+struct RequestAuth {
+    principal: Option<AuthContext>,
+    // Keep only the registrations actually admitted for this request. These
+    // constraints never become identity, cache keys or session credentials.
+    route_owners: Vec<Arc<AuthContext>>,
+}
+
+impl RequestAuth {
+    fn is_current(&self) -> bool {
+        self.principal
+            .as_ref()
+            .is_none_or(AuthContext::verification_is_current)
+            && self
+                .route_owners
+                .iter()
+                .all(|owner| owner.verification_is_current())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2181,7 +2202,7 @@ impl McpContext {
             response_cache_hits: Arc::new(Mutex::new(Vec::new())),
             response_cache_admissions: Arc::new(Mutex::new(Vec::new())),
             response_cache_signals: Arc::default(),
-            auth: Arc::new(Mutex::new(None)),
+            auth: Arc::default(),
             auth_state: Arc::new(AtomicU8::new(REQUEST_AUTH_UNCOMMITTED)),
             sampling_sender: None,
             elicitation_sender: None,
@@ -2233,7 +2254,7 @@ impl McpContext {
             response_cache_hits: Arc::new(Mutex::new(Vec::new())),
             response_cache_admissions: Arc::new(Mutex::new(Vec::new())),
             response_cache_signals: Arc::default(),
-            auth: Arc::new(Mutex::new(None)),
+            auth: Arc::default(),
             auth_state: Arc::new(AtomicU8::new(REQUEST_AUTH_UNCOMMITTED)),
             sampling_sender: None,
             elicitation_sender: None,
@@ -2286,7 +2307,7 @@ impl McpContext {
             response_cache_hits: Arc::new(Mutex::new(Vec::new())),
             response_cache_admissions: Arc::new(Mutex::new(Vec::new())),
             response_cache_signals: Arc::default(),
-            auth: Arc::new(Mutex::new(None)),
+            auth: Arc::default(),
             auth_state: Arc::new(AtomicU8::new(REQUEST_AUTH_UNCOMMITTED)),
             sampling_sender: None,
             elicitation_sender: None,
@@ -2343,7 +2364,7 @@ impl McpContext {
             response_cache_hits: Arc::new(Mutex::new(Vec::new())),
             response_cache_admissions: Arc::new(Mutex::new(Vec::new())),
             response_cache_signals: Arc::default(),
-            auth: Arc::new(Mutex::new(None)),
+            auth: Arc::default(),
             auth_state: Arc::new(AtomicU8::new(REQUEST_AUTH_UNCOMMITTED)),
             sampling_sender: None,
             elicitation_sender: None,
@@ -3142,12 +3163,11 @@ impl McpContext {
     fn ensure_capability_live(&self) -> crate::McpResult<()> {
         self.ensure_live()
             .map_err(|_| crate::McpError::request_cancelled())?;
-        if self
+        if !self
             .auth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|auth| !auth.verification_is_current())
+            .is_current()
         {
             return Err(crate::McpError::new(
                 crate::McpErrorCode::ResourceForbidden,
@@ -3659,7 +3679,36 @@ impl McpContext {
         self.auth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .principal
             .clone()
+    }
+
+    /// Restrict request capabilities to a private route's live registration.
+    /// The caller and the registration can be revoked independently. Even
+    /// callbacks holding an earlier context clone must observe both verdicts.
+    /// No authenticated facts are changed, and a rejected route adds no guard.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bind_route_owner(&self, owner: &Arc<AuthContext>) -> bool {
+        if !self.request_scope_is_active() || owner.session_owner().is_none() {
+            return false;
+        }
+        let mut auth = self
+            .auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if auth.principal.as_ref().and_then(AuthContext::session_owner) != owner.session_owner()
+            || !auth.is_current()
+        {
+            return false;
+        }
+        if !auth.route_owners.iter().any(|old| Arc::ptr_eq(old, owner)) {
+            if !owner.verification_is_current() {
+                return false;
+            }
+            auth.route_owners.push(Arc::clone(owner));
+        }
+        true
     }
 
     /// Commits authentication context for this request if the slot is empty.
@@ -3681,7 +3730,7 @@ impl McpContext {
         if self.auth_state.load(Ordering::Acquire) != REQUEST_AUTH_UNCOMMITTED {
             return false;
         }
-        *slot = Some(auth);
+        slot.principal = Some(auth);
         self.auth_state
             .store(REQUEST_AUTH_AUTHENTICATED, Ordering::Release);
         true
@@ -3703,7 +3752,9 @@ impl McpContext {
             .auth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.auth_state.load(Ordering::Acquire) != REQUEST_AUTH_UNCOMMITTED || slot.is_some() {
+        if self.auth_state.load(Ordering::Acquire) != REQUEST_AUTH_UNCOMMITTED
+            || slot.principal.is_some()
+        {
             return false;
         }
         self.auth_state
@@ -3728,7 +3779,7 @@ impl McpContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match self.auth_state.load(Ordering::Acquire) {
             REQUEST_AUTH_ANONYMOUS => Some(None),
-            REQUEST_AUTH_AUTHENTICATED => slot.clone().map(Some),
+            REQUEST_AUTH_AUTHENTICATED => slot.principal.clone().map(Some),
             _ => None,
         }
     }
@@ -3753,7 +3804,7 @@ impl McpContext {
         if already_committed {
             return self;
         }
-        self.auth = Arc::new(Mutex::new(None));
+        self.auth = Arc::default();
         self.auth_state = Arc::new(AtomicU8::new(REQUEST_AUTH_UNCOMMITTED));
         self.state = None;
         self.progress_reporter = None;
@@ -7833,6 +7884,43 @@ mod tests {
                     Some(serde_json::json!(true))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bound_route_rechecks_registration_between_notification_sinks() {
+        let identity = crate::Sha256Digest::from_bytes([31; 32]);
+        for retire in [false, true] {
+            let probe = notification_authority_probe(retire, false);
+            let caller = AuthContext::with_subject("caller").with_session_owner(identity);
+            let (ctx, _) = probe.context(Some(caller));
+            let callback = ctx.clone();
+            let registration = Arc::new(
+                AuthContext::with_subject("registration")
+                    .with_session_owner(identity)
+                    .with_verification_cancellation(probe.revocation.clone()),
+            );
+            let other = Arc::new(
+                AuthContext::with_subject("other")
+                    .with_session_owner(crate::Sha256Digest::from_bytes([32; 32])),
+            );
+            assert!(!ctx.bind_route_owner(&other));
+            assert!(ctx.bind_route_owner(&registration));
+            assert!(callback.bind_route_owner(&registration));
+            assert_eq!(ctx.auth.lock().unwrap().route_owners.len(), 1);
+            assert!(callback.notify_resource_updated("file:///private"));
+            ctx.info("after publisher");
+            let events = probe.events.lock().unwrap().clone();
+            if retire {
+                assert_eq!(events, ["resource_publisher"]);
+                assert!(!ctx.bind_route_owner(&registration));
+            } else {
+                assert_eq!(events, ["resource_publisher", "resource_sender", "log"]);
+            }
+            let principal = callback.auth().unwrap();
+            assert_eq!(principal.subject.as_deref(), Some("caller"));
+            assert!(principal.verification_is_current());
+            assert!(ctx.ensure_live().is_ok());
         }
     }
 
