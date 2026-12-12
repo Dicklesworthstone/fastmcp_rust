@@ -1,8 +1,8 @@
 # Comprehensive Plan to Support MCP 2026-07-28 in FastMCP Rust
 
 - Status: active implementation campaign; aggregate support remains unverified
-- Latest source/tracker reality check: 2026-12-05, section 7.28 (updating the
-  2026-11-20 anchor in section 7.27 across 397 commits through `020aea2a`).
+- Latest source/tracker reality check: 2026-12-11, section 7.29 (updating the
+  2026-12-05 anchor in section 7.28 across 175 commits through `52839d30`).
   Earlier dated implementation inventories are historical observations.
 - Required protocol eras: MCP `2026-07-28` final and MCP `2024-11-05`
 - Required default product policy: automatic, downgrade-resistant negotiation
@@ -4804,6 +4804,227 @@ Nine self-contained beads (with frozen `RH-5` positive + planted-negative proofs
    - Build real `PERF-01` HDR-histogram tail-latency, overload-recovery, and 8-hour Mann-Kendall/Theil-Sen RSS-slope soak harnesses; run differential cross-SDK interoperability (`INTEROP-01`, `LEG-INTEROP-01`) and higher-order authority-conservation composition matrices (`COMP-ALL-01`); reconcile all 14+ doc drifts (`bd-0bph1`) before promoting `GATE-ALL-MCP-READY`.
 
 *Ambition & refinement notes (`2026-12-05`)*: Three ambition passes elevated the bridge from immediate compile patches to (1) eliminating every silent facade/feature/non-Unix durability lie across `TestServerBuilder`, `consumer-closure-probe`, Cargo feature matrices, and `FileFinalTaskStore`, (2) breaking the 27-day zero-closure deadlock by coupling host/RCH disk hygiene, mandatory `verify_batch.sh` fmt enforcement, `RUSTSEC-2026-0620` / `pin-project-lite` remediation, and DSR release-contract alignment (`bd-dsr-release-contract-w8w3k`), and (3) closing the remaining concrete-backend/cryptographic-custody/linearizability gaps across `fastmcp_core::{persistent,replay,restore}`, `TASKP-01`, `TASKR-01`, `AUTHX-03`, `AUTHX-04`, `FND-04` P3, and `PERF-01`. Five plan-space refinement passes added orphan-tmp crash recovery to `bd-ofskn`, multi-profile E2E logging to `bd-k6uob`, `custody_tests.rs:880` triage to `bd-r8h2c`, verified zero cycles in `bv --robot-insights`, preserved all 145 formal work-package prerequisites, and re-bound `evidence/fnd-02/authoritative-sources.toml` verified against live `fnd_02_a`/`b`/`i`.
+
+### 7.29 Reality check and bridge update (2026-12-11)
+
+**Decision.** The published CLI can drive useful two-era stdio and modern
+HTTP workflows. A team evaluating a specific profile has working examples to
+start from. Keep aggregate support and release qualification open. The largest
+uncertainty for adopters is which combinations of artifact, features, host and
+peer actually work together. The highest leverage next step is a trustworthy
+measurement of the shipped configuration, followed by the same measurement
+on the candidate. Adding more handlers will not answer that question.
+
+This is a dated inventory under §0. The early Python port, architecture and
+Rich plans explain the design goals. Use the amended protocol contract when
+they disagree. For example, restoring legacy `tasks/list` or `tasks/submit`
+would violate the retirement rule. Use the official Tasks extension instead.
+The following observations confer no gate verdict, maturity change or release
+authority.
+
+#### Three different subjects
+
+| Subject | What the evidence measures | Limit |
+|---|---|---|
+| [v0.15.0](https://github.com/Dicklesworthstone/fastmcp_rust/releases/tag/v0.15.0), `8152c010` | Five downloadable archives matched the provider digests, sidecars and SHA256SUMS. Nine unyanked crates matched registry checksums. All nine original manifests and 587 packaged files under `src/` matched tag bytes. The server excludes `src/docket.rs`. | None of the nine supplied `.cargo_vcs_info.json`. Byte agreement alone cannot identify a builder or authorize a release. Only macOS arm64 was executed here. |
+| README measured standing, `416f49a3` | Linux x86-64, official suite `0.2.0-alpha.10`, July final, all scenarios. Server 40 scenarios, 115 check occurrences, 99 distinct scenario/check pairs, 112 successes, zero failures, two warnings and one info. Client 32 scenarios, 155 occurrences, 55 successes, 46 failures, two skips, one warning and 51 info. | Client non-auth had 52 successes and zero failures in 55 checks. Auth had three successes and 46 failures in 100. The adapter supplied no OAuth driver. Library conformance remains unresolved. The two server MRTR warnings remain visible. |
+| Source `52839d30887b41623c78ca7a28545c8c7a55f28a`, tree `423c0f7e5279dd5c1ac6402e55aec2869850aa5d` | 64 commits past the tag, 59 past the suite, 175 past §7.28. Since the measurement 145 files under `crates/` changed (+8,445 / −2,185). Server and client adapter blobs remain `a2d1f906` and `fcf1296f`. | Serialization, handler scheduling, cancellation, lifespan, WebSocket, TLS and durable recovery changed under those adapters. A fresh compile and both role runs are due. No current Rust test or official suite result is inferred here. |
+
+**Published CLI observations.** In DSR quality probes, the downloaded
+`fastmcp-darwin-aarch64.tar.xz` (SHA-256
+`4b4d5e823ba6afa261f15da2cdd5e78b69aec33e4e11d054b7e384c8430f47f7`)
+yielded CLI 0.15.0. The controlled peers below measure the client in that
+binary. They do not exercise a Rust server or independently demonstrate SDK
+interoperability.
+
+| Public path | Observed positive | Boundary or control |
+|---|---|---|
+| Auto stdio with `crates/fastmcp-cli/tests/fixtures/static_mcp_server.sh` | Selected legacy, listed 4 tools, 2 resources and 2 prompts. Auto and legacy-only each passed 7/7 checks. | Modern-only against the same peer exited 1 with −32601. |
+| Auto stdio with a modern peer | Discovery, 7/7 checks, `twice(37)` returned 74, extension integer 9007199254740993 survived exactly, resource read and prompt succeeded. | Child cleanup was observed in the test command. This leaves stalled native stdio and cross-platform cancellation unproved. |
+| Modern HTTP loopback | Catalog discovery, `double(43)` returned 86 and completion returned Albany and Alexandria. | First negative was misclassified. Omission of `resultType` succeeded as permitted by the client decoder (`fastmcp-protocol/src/result.rs`). On repeat, explicit complete and omission succeeded. An unknown value failed with −32603 after one application POST, without retry. |
+
+**Two user-visible distribution problems.** Three tarballs (both Darwin
+targets and Linux arm64) carried an extra `._fastmcp` member. The other
+two archives contained just the program. The [facade documentation build](https://docs.rs/crate/fastmcp-rust/0.15.0/builds/5744688)
+and seven other library logs end in WaitPID/EOF while checking
+`asupersync 0.7.0`. The logs establish neither memory exhaustion nor a
+Rust diagnostic. The [CLI build](https://docs.rs/crate/fastmcp-cli/0.15.0/builds/5744697)
+has no library target. Give CLI users a tested guide and library users a
+working source-matched API reference. `FEATURE_PARITY.md` still says 0.14.0.
+
+#### Vision checklist at the source anchor
+
+WORKING is limited to the observed end-to-end path. PARTIAL means concrete
+implementation with a remaining gap. UNPROVEN means the required proof is
+missing. NOT STARTED refers only to the named missing backend. Paths below
+are relative to `crates/` unless stated otherwise.
+
+| # | Goal and authority | Assessment | Evidence and remaining acceptance |
+|---|---|---|---|
+| 1 | Install and use the CLI, README installation and CLI-01 | WORKING for the probes above | Other archives, Cargo installation and optional commands need isolated consumers. CLI default help has no Tasks command. |
+| 2 | Negotiate exactly two eras without unsafe fallback, §0 and LEG | PARTIAL | `fastmcp-protocol/src/protocol_policy.rs` and the two stdio peers support selection. Prove refusal on ambiguous failures, cache isolation and cross-era reconnects with independent peers. |
+| 3 | Author tools, resources, prompts, completions and extensions, port plan and EXT-01 | PARTIAL | `fastmcp-macros/src/lib.rs`, `fastmcp-server/src/router.rs` and `fastmcp-protocol/src/schema.rs` implement generation, dispatch and bounded validation. Prove consumer compilation and malformed-input equivalence across macro and direct registration. |
+| 4 | Preserve cancellation, budgets and four-valued outcomes, README design and FND-04 | PARTIAL | `fastmcp-core/src/context.rs` and server stdio pump have real lifecycle paths. Unix opt-in native pipes do not settle process-owned stdio. `fastmcp/tests/fnd_04_runtime_conformance.rs` still sets `own_stdio_qualified = false`. Recheck B-12 and prove B-13 on Linux, macOS and Windows. |
+| 5 | HTTP, streaming, subscriptions, progress and continuations, HTTP and MRTR | PARTIAL | Server `live_http_modern_sse_post_dispatches_without_discovery_or_session_id` and the paired `auth_00_http_mrtr_cancelled_state_*` tests cover specific cases in source. Close both warnings with actual continuation and cancellation traces, including disconnects. |
+| 6 | Isolate sessions, middleware, caching and proxy authority, proxy and dual profiles | PARTIAL | Server `caching.rs`, `proxy.rs` and `session.rs` implement these paths. Prove no principal, era or upstream state leaks through retries, delegated calls or translated events. |
+| 7 | Operate Tasks through server, client and CLI, TASK-01/02 | PARTIAL | `fastmcp-server/src/tasks.rs`, `builder.rs` and `fastmcp/tests/public_task_submission.rs` cover store, supervisor and submission. Resolve profile defaults and prove accept, abandon, resume, update, cancel and cleanup with a real supervisor. |
+| 8 | Durable state and restart, FND-08 and TASKP-01 | PARTIAL | Unix `tasks/file_store.rs` has locks, atomic replacement, directory sync, deadline checks, read maintenance and quarantine. Plain JSON plus unkeyed SHA-256 detects corruption. It cannot authenticate a writer. Protected journal custody and process-death recovery remain separate obligations. |
+| 9 | Distributed Tasks, TASKR-01 | NOT STARTED for the compiled Redis backend | Docket source is excluded. The optional Redis endpoint is outside the aggregate release closure. Preserve that separation. |
+| 10 | Managed OAuth and resource validation, AUTH and CONF-01 | PARTIAL | `fastmcp/examples/conformance_client.rs` and `conformance_oauth.rs` distinguish HTTPS setup from a plain client. Exercise acquisition, protected requests, refresh and denied effects against a real HTTPS test issuer. |
+| 11 | Enterprise OIDC, SAML, built-in issuer and pinned Draft credentials, AUTHX-01 through 05 | PARTIAL | `fastmcp-client/src/http_auth/enterprise/saml.rs` has verification, reserved exchanges and provider paths. Prove both identity branches, replay denial, issuance, refresh and independent client/resource/issuer combinations. Keep caller-driven DPoP separate from automatic coverage. |
+| 12 | Apps and extension host behavior, APP-01 through 04 and EXT-DEV | PARTIAL | Apps builder and host bridge, typed extensions and opt-in consumers exist. Verify host isolation, rendering policy and real peer interoperability before promoting the profile. |
+| 13 | Developer experience, rich stderr and clean protocol stdout, Rich plan and DX-TEST-01 | PARTIAL | `fastmcp-console/tests/e2e/server_lifecycle.rs` includes `test_stdout_only_contains_jsonrpc` and `test_server_logs_to_stderr`. Check redirected streams, plain output, feature-disabled consumers and documentation examples outside the workspace. |
+| 14 | Deployment readiness, overload and performance, OPS-01 and PERF-01 | UNPROVEN | Native readiness, draining, metrics and timing examples exist. Run controlled tail-latency, overload recovery and eight-hour RSS trend qualification with retained failures. |
+| 15 | Cross-SDK, legacy, negative, composition and release proof, §25 | UNPROVEN | Core, dual, extension and aggregate endpoints have distinct closures. Require independent SDK runs, higher-order combinations and DSR evidence for the actual distribution. |
+
+#### Would completing the open and in-progress queue suffice?
+
+**No.** At tracker blob `177a250275afaff0ebb3730e10a61cace0b6a0e9`
+there were 735 open, 9 in progress, 162 in review, 15 blocked, 10 deferred
+and 492 closed (1,423 total). Even perfect delivery of the first two groups
+leaves **187** unresolved outside them. Of 162 in review, only 156 also had
+`batch-pending`. Another 26 open, two deferred and 77 closed carried the
+label. Neither filter alone defines outstanding verification (`bd-burne`).
+An implementation in review can still contain an unresolved failure.
+
+The export has all 145 formal parents, all open, and 784 between-parent
+prerequisites. That matches the cardinalities in §25.9. The literal embedded
+package body occurs in the plan for 136 parents. The other nine include
+whitespace in AUTH-01, six rewritten enterprise and Draft gate or CI bodies
+needing semantic comparison, and two aggregate prerequisites with obsolete
+names. The aggregate edges themselves correctly require `.96` and `.106`.
+Literal comparisons are a screen for drift. The sole graph authority remains
+`cargo xtask plan-tracker-check`. Even a perfect graph cannot prove behavior,
+supply upstream platform support or grant provider-side release authority.
+
+**A direct check on proof coverage.** The 24 rows of
+`evidence/fnd-02/trace-table.toml` (blob `656b099d`) name 40 distinct
+positive and negative test IDs across 20 packages. All 40 occur in tracker
+instructions. Only 14 appear as literal function definitions in tracked
+Rust under `crates/` and `tools/` at `52839d30`, covering both names for
+nine rows. The other 15 rows concern SUB-01, OBS-01/02, TASK-01, MRTR-01,
+HTTP-04, TOOL-01, HDR-01, AUTH-02/03/05 and AUTHX-01/02. Those IDs already
+have open work. Check the actual compiler-discovered and executed sets
+before classifying a missing name. Generated or differently named tests
+may exercise behavior. A matching function name alone proves no execution.
+
+**What changed since §7.28.** The old compile, CLI test registration and lint
+issues (`bd-6l28a`, `bd-f2i78`, `bd-4y2xc`) moved to review. The lock now
+selects `pin-project-lite 0.2.19`. Rechecking the current subject is more
+useful than repeating the old repair list. The last recorded `bd-r8h2c`
+results include 4,298 server, 640 core and 968 protocol library passes at
+`04981e12`. Client went from 4,223/4,223 at `ff69d693` to 4,221/4,223
+at `04981e12`. A later timing change (`6d96aef5`) needs a fresh execution.
+Keep the first failure and the rerun. A nested CLI run skipped a target.
+
+**Build scope.** The installed DSR configuration self-test passed. Its
+receipt records 16 DSR runs and no Rust or MCP proof. Locked
+Cargo metadata counted 186 targets across ten members, 50 with prerequisites.
+The calculated eligible counts were 158 default, 141 without defaults and
+186 with all features. The default gap includes five binaries and 23 test
+targets, including `fnd_01_dependency_evidence`, `readme_quick_start`,
+`e2e_oauth`, `http_continuation_recovery` and `proxy_websocket`.
+These are eligibility counts, never compiled or executed counts. FND-01's
+dependency snapshot still describes nine members and an older nightly.
+At lock blob `c3689b64` and toolchain blob `b3534cdf`, the native macOS
+headless server graph with only legacy enabled excluded cc, ring, rustls,
+rich_rust and chrono. Inverse all-feature trees for native macOS arm64 and
+Linux x86-64 showed no Tokio. The all-target tree does include it through
+wasm-bindgen-futures and asupersync. Keep the target boundary explicit in
+`fastmcp/tests/banned_dependency_fence.rs`. The curve25519-dalek 4.1.3
+path via asupersync, nkeys and ed25519-dalek remains. Assess
+[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+against actual target features and resolve the dependency gate separately.
+
+#### Bridge in execution order
+
+1. **Protect the next measurement.** Fix the role tally and prove scope on
+   planted inputs before accepting another result in the README
+   (`bd-conformance-row-unanchored-jw3pb`). At runner blob `ea125749`
+   the embedded tally alone counted two client checks. The same input with
+   an older server sibling yielded three. A malformed file alone exited zero.
+   Client failures suggested a server baseline. Both wrapper branches exit
+   with the suite status. This reproduces a defect in the instrument without
+   establishing contamination of any historical run.
+2. **In parallel, unblock qualification.** The structure owner reconciles
+   active acceptance text and resolves the §25.10 policy conflict. The batch
+   owner joins the review and label inventories (`bd-burne`), re-attests
+   FND-01 on the pinned stack (`bd-o590u`, `bd-3zzrz`), then drives DSR
+   through one serialized RCH lane. Compile all eligible targets per profile,
+   enforce fmt and strict Clippy, and compare required, discovered and passed
+   test IDs (`bd-hy8mq`, `bd-s46tx`, `bd-r8h2c`). Keep failures on their
+   original issues. Prioritize FND-01 and REL-QUAR-00 and the PRT-05/EXT-01
+   dependents over creating additional inventory.
+3. **Exercise adopters' paths.** Repair library documentation, verify
+   publication inputs, run the downloaded programs and independent consumers,
+   and exercise the Unix store across real process death. Do these in parallel
+   with the suite repair. Preserve the larger obligations on FND-06,
+   `bd-k6uob`, `bd-fbnoc`, `bd-ofskn`, FND-08 and TASKP-01.
+4. **Separate protocol and deployment proof.** Rerun both roles with exact
+   source, binary, lock, target, suite and feature identity. Bind each of the
+   46 failures to a check and outcome. CONF-01 specifies an isolated synthetic
+   loopback harness. The README rightly disallows treating its output as
+   shipped OAuth proof. Preserve normal HTTPS requirements, prove the permit
+   absent from all distributions and prove an ordinary HTTPS acquisition plus
+   refusal independently (`bd-conformance-oauth-driver-unconfigured-97rnu`).
+   Keep the mismatch open if isolation cannot be demonstrated.
+5. **Qualify distinct endpoints.** Resolve process-owned stdio upstream,
+   exercise legacy and modern independent SDKs, Tasks, Apps, both enterprise
+   branches, Draft credentials and proxy composition. Run PERF-01 and OPS-01
+   under load. Respect the separate core (82 packages), aggregate candidate
+   (141) and published (142) endpoints, the optional Redis sink and the DSR
+   contract work on `bd-dsr-release-contract-w8w3k`. A release requires its
+   own authorization.
+
+#### Previously uncovered acceptance and ownership
+
+The initial NO_BEAD findings below concern specific acceptance gaps inside
+existing goals. All formal packages have tracker records. Reuse their
+existing implementation and verification records wherever acceptance already
+exists. These six P1 issues add no formal package or release entitlement.
+
+| Issue | Concrete consumer and defect | Evidence required before handoff |
+|---|---|---|
+| `bd-a79rp` | CONF-01 and README tally admit unrelated attempts | Unit fixtures and both runner branches must reject stale, corrupt, empty, wrong-role and same-count substituted checks. Preserve each valid occurrence and the real suite exit. |
+| `bd-ci4nb` | Two aggregate parents and eight execution records still name retired authorization prerequisites | Structure owner repairs active text. The canonical checker must catch a single reintroduced name with unchanged edges and admit historical discussion. |
+| `bd-xbna1` | Installers lack version-specific input verification across the five archives and nine packages | Verify exact artifact and member sets before use. Refuse a one-byte substitution. Exercise candidate packaging without publishing. |
+| `bd-60ubh` | Eight unusable API references and a binary-only CLI need different remedies | Reproduce each library render, exercise a real public example, check the CLI guide and reject links to a failed or wrong-version build. |
+| `bd-safnw` | `consumer-closure-probe` explicitly selects legacy and Tasks with defaults off. That cannot detect a changed true default. | Consume `bd-xbna1` inputs and run pristine registry, installed CLI and path consumers independently. Plant an omitted default and prove the test detects it. |
+| `bd-8xawn` | Published and current Unix Task writers both use version 1, with different maintenance and restart code | Compare a current reader with both writers after abrupt process exit. Require fencing, accounting and reauthorization or explicit refusal before modifying an incompatible snapshot. |
+
+**Dispatch.** Only the artifact-to-consumer handoff requires a new blocking
+edge. The remaining links provide context. A packaging problem cannot block
+the suite fix, Unix recovery or source qualification. The release quarantine
+verification and FND-01 repairs remain independent priorities. Measure
+isolated defaults even when all-feature builds succeed. The facade enables
+legacy and Tasks by default, the CLI enables legacy, and native experimental
+WebSocket has connect and CLI paths. §25.10 still specifies legacy alone
+on the facade and diagnostics alone on the CLI for WebSocket. Preserve
+working paths while the structure owner resolves the conflict. Neither the
+manifest nor a successful probe silently amends that contract.
+
+After filing, export `9e6c04ab` has 1,429 records. `br ready` lists 22
+including the five independent additions. BV reports 29 actionable, with
+`bd-mcp-rel-quar-00-verification-x7km` first in triage, and no cycles.
+Use the tracker for claim eligibility and BV for prioritization. These are
+different queries. No implementation status or formal dependency changed.
+
+#### How to tell whether a repair worked
+
+| Work and relative size | First observable | Control that must fail |
+|---|---|---|
+| Tally and role isolation, M, goals 5/10/15 | For each fresh attempt compare the multiset of (role, scenario, check) with the pinned inventory for the selected branch. Keep per-occurrence outcomes and first-attempt order. | Replace one of two distinct checks with another copy of the other. Counts still agree. The missing and extra identities must both be reported. |
+| Active instruction resolution, M, goal 15 | The canonical checker resolves executable references to the exact same parents as the graph, including the Draft profile. | Change just one active instruction while preserving all labels and edges. Historical references must remain admissible. |
+| Distribution and reference, L, goals 1/13/15 | Identify the exact executable that handled the request and resolve each library link to an actual item at the documented version. | Keep the name or HTTP success code unchanged while substituting a different target or a build error page. |
+| Independent consumers, L, goals 1–7/13 | Compare true defaults, explicitly forwarded features and no defaults per host. The Quick Start application still needs its direct asupersync runtime. | Dropping a default must be visible even if a workspace dependency enables it elsewhere. |
+| Restart and authority, L, goals 7/8 | At each public acknowledgement, compare recovered state against a serial history including read-triggered expiry. Reopening cannot replenish a deadline or re-admit a fenced worker. | Change only the caller, the generation or one clock tick. Check unchanged protected state and effect counts. Allow unrelated mandatory expiry only in a separately timed case. |
+
+For each row keep the subject and instrument digests, target, features, seed,
+clock boundaries, expected and observed IDs, failures and retries. If a result
+improves, identify which input changed. A tally fix may alter a reported count
+without changing the peer, and a corrected peer may change the count without
+improving the tally. Require fresh positive observations and planted negatives
+on the same revision (RH-2, RH-5, PL-1 through PL-6).
 
 #### Historical bridge baseline
 
