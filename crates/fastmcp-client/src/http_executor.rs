@@ -9864,16 +9864,14 @@ impl ModernHttpClient {
             .read_to_end(cx, MAX_MODERN_HTTP_PROBE_BODY_BYTES)
             .await
             .map_err(ModernHttpClientError::Executor)?;
-        let probe_body_kind = classify_modern_probe_body(&probe_body);
-        // A JSON-RPC-shaped response is not enough to establish the modern
-        // era: its `server/discover` final-result algebra must be admitted
-        // before the negotiation classifier records modern selection.
-        let admitted_discovery = matches!(probe_body_kind, HttpProbeBody::RecognizedModernJsonRpc)
-            .then(|| decode_modern_discovery_response(&probe_body))
-            .transpose()?;
+        let admitted_discovery = decode_modern_discovery_response(&probe_body)?;
         let probe = HttpModernProbe {
             status: probe_status,
-            body: probe_body_kind,
+            body: match &admitted_discovery {
+                Some(_) => HttpProbeBody::RecognizedModernJsonRpc,
+                None if probe_body.is_empty() => HttpProbeBody::Empty,
+                None => HttpProbeBody::Unrecognized,
+            },
         };
 
         match negotiation
@@ -15906,23 +15904,17 @@ fn validate_final_method(method: &str, has_request_id: bool) -> Result<(), Moder
     }
 }
 
-fn classify_modern_probe_body(body: &[u8]) -> HttpProbeBody {
-    if body.is_empty() {
-        return HttpProbeBody::Empty;
-    }
-    match decode_strict_jsonrpc_message(body, MAX_MODERN_HTTP_PROBE_BODY_BYTES) {
-        Ok(JsonRpcMessage::Response(_)) => HttpProbeBody::RecognizedModernJsonRpc,
-        Ok(JsonRpcMessage::Request(_)) | Err(_) => HttpProbeBody::Unrecognized,
-    }
-}
-
+/// Only a probe without a strict JSON-RPC response can return `Ok(None)`.
+/// Once a response is recognized, a failed discovery is terminal and cannot
+/// authorize a fallback. Decode discovery from that same response's token.
 fn decode_modern_discovery_response(
     body: &[u8],
-) -> Result<ServerDiscoverResult, ModernHttpClientError> {
-    let (response, result_source) =
-        decode_strict_jsonrpc_response(body, MAX_MODERN_HTTP_PROBE_BODY_BYTES)
-            .map_err(|_| ModernHttpClientError::InvalidDiscoveryResponse)?
-            .into_parts();
+) -> Result<Option<ServerDiscoverResult>, ModernHttpClientError> {
+    let Ok((JsonRpcMessage::Response(response), result_source)) =
+        JsonRpcMessage::decode_strict_with_source(body, MAX_MODERN_HTTP_PROBE_BODY_BYTES)
+    else {
+        return Ok(None);
+    };
     if !response
         .id
         .as_ref()
@@ -15937,9 +15929,7 @@ fn decode_modern_discovery_response(
             data: error.data,
         });
     }
-    let result_source = result_source
-        .as_deref()
-        .ok_or(ModernHttpClientError::InvalidDiscoveryResponse)?;
+    let result_source = result_source.ok_or(ModernHttpClientError::InvalidDiscoveryResponse)?;
     let discovery: ServerDiscoverResult = serde_json::from_str(result_source)
         .map_err(|_| ModernHttpClientError::InvalidDiscoveryResponse)?;
     if !discovery
@@ -15949,7 +15939,7 @@ fn decode_modern_discovery_response(
     {
         return Err(ModernHttpClientError::DiscoveryDoesNotAdvertiseModernProtocol);
     }
-    Ok(discovery)
+    Ok(Some(discovery))
 }
 
 #[cfg(feature = "legacy-2024-11-05")]
@@ -23905,15 +23895,40 @@ mod tests {
     }
 
     #[test]
+    fn modern_discovery_distinguishes_unrecognized_probes_from_invalid_replies() {
+        let unrecognized: &[&[u8]] = &[
+            b"",
+            b"not found",
+            br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            br#"{"jsonrpc":"2.0","id":1,"result":null,"id":1}"#,
+        ];
+        for body in unrecognized {
+            assert!(matches!(decode_modern_discovery_response(body), Ok(None)));
+        }
+        // Removing only the duplicate ID produces a valid RPC response.
+        // Its explicit null result cannot establish discovery or fall back.
+        assert!(matches!(
+            decode_modern_discovery_response(br#"{"jsonrpc":"2.0","id":1,"result":null}"#),
+            Err(ModernHttpClientError::InvalidDiscoveryResponse)
+        ));
+        assert!(matches!(
+            decode_modern_discovery_response(modern_discovery_body()),
+            Ok(Some(_))
+        ));
+    }
+
+    #[test]
     fn modern_connect_applies_only_the_absent_result_type_compatibility_rule() {
         let exact = br#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{},"ttlMs":0,"cacheScope":"private"}}"#;
         let admitted = decode_modern_discovery_response(exact)
+            .expect("the peer supplied a valid discovery result")
             .expect("the exact final discovery result must be retained");
         assert_eq!(admitted.supported_versions(), ["2026-07-28"]);
         assert!(admitted.peer_diagnostic().is_none());
 
         let absent = br#"{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{},"ttlMs":0,"cacheScope":"private"}}"#;
         let compatibility = decode_modern_discovery_response(absent)
+            .expect("the missing discriminator is allowed")
             .expect("an otherwise-valid missing discriminator establishes the modern era");
         assert_eq!(compatibility.result_type(), "complete");
         assert_eq!(
@@ -24258,7 +24273,10 @@ mod tests {
     #[test]
     fn modern_discovery_response_correlates_numeric_aliases_and_rejects_foreign_ids() {
         let numeric_alias = br#"{"jsonrpc":"2.0","id":1e0,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{},"ttlMs":0,"cacheScope":"private"}}"#;
-        assert!(decode_modern_discovery_response(numeric_alias).is_ok());
+        assert!(matches!(
+            decode_modern_discovery_response(numeric_alias),
+            Ok(Some(_))
+        ));
 
         // This body differs only in its response ID, which must not be admitted
         // as the `server/discover` probe response for ID 1.
