@@ -676,11 +676,7 @@ impl ReverseRequestHandlers {
                     final_create_message_params_from_embedded(params),
                     checkpoint,
                 )?;
-                let value = serde_json::to_value(result).map_err(|error| {
-                    McpError::internal_error(format!(
-                        "MRTR sampling input response could not serialize: {error}"
-                    ))
-                })?;
+                let value = checked_mrtr_sampling_response(&result)?;
                 Ok((value, owner))
             }
             FinalEmbeddedInputRequest::Roots(params) => {
@@ -743,11 +739,7 @@ impl ReverseRequestHandlers {
                     checkpoint,
                 )
                 .await?;
-                let value = serde_json::to_value(result).map_err(|error| {
-                    McpError::internal_error(format!(
-                        "MRTR sampling input response could not serialize: {error}"
-                    ))
-                })?;
+                let value = checked_mrtr_sampling_response(&result)?;
                 Ok((value, owner))
             }
             FinalEmbeddedInputRequest::Roots(params) => {
@@ -1223,6 +1215,18 @@ fn elicit_request_params_from_embedded(
             })
         }
     }
+}
+
+// Validate while the callback owner is still live. Map conversion can erase
+// duplicate members supplied by a host through a flattened extension.
+fn checked_mrtr_sampling_response(
+    result: &FinalCreateMessageResult,
+) -> McpResult<serde_json::Value> {
+    result
+        .validate_for_input_responses()
+        .map_err(|error| McpError::invalid_params(error.to_string()))?;
+    serde_json::to_value(result)
+        .map_err(|_| McpError::internal_error("MRTR sampling response could not serialize"))
 }
 
 // Keep the callback owner live until its answer has passed the issued schema.
@@ -80465,6 +80469,129 @@ exec sleep 5
         assert_eq!(error.code, McpErrorCode::InternalError);
         assert_eq!(error.message, "Client reverse request handler failed");
         assert_eq!(label.as_deref(), Some("fnd04-sync-reverse-caller"));
+    }
+
+    #[cfg(unix)]
+    fn installed_sampling_reply_probe(asynchronous: bool) {
+        use fastmcp_protocol::FinalSamplingMessageContent;
+        use fastmcp_protocol::common_types::SamplingContentBlock;
+
+        let discovery = modern_discovery_response("sampling-peer", &[MODERN_PROTOCOL_VERSION]);
+        let challenge = serde_json::json!({"jsonrpc":"2.0","id":2,"result":{
+            "resultType":"input_required","requestState":"wait","inputRequests":{
+                "a":{"method":"sampling/createMessage","params":{
+                    "messages":[{"role":"user","content":{"type":"text","text":"listen"}}],
+                    "maxTokens":16
+                }},
+                "z":{"method":"roots/list"}
+            }
+        }});
+        let script = format!(
+            r#"IFS= read -r discovery || exit 1
+printf '%s\n' '{discovery}'
+IFS= read -r initial || exit 1
+printf '%s\n' '{challenge}'
+IFS= read -r retry || exit 0
+case "$retry" in
+  *'"inputResponses"'*'"example.org/data":"YQ=="'*'"z":{{"roots":[]}}'*) ;;
+  *) exit 1 ;;
+esac
+printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"resultType":"complete","content":[]}}}}'
+exec sleep 2"#
+        );
+        // Each negative changes only one field of the host's typed reply.
+        for (key, data) in [
+            ("example.org/data", "YQ=="),
+            ("example.org/data", "Y?=="),
+            ("data", "YQ=="),
+        ] {
+            let accepted = key == "example.org/data" && data == "YQ==";
+            let tokens = Arc::new(Mutex::new(Vec::new()));
+            let roots = Arc::new(AtomicUsize::new(0));
+            let handlers = ReverseRequestHandlers::new()
+                .with_modern_sampling_create_message({
+                    let tokens = Arc::clone(&tokens);
+                    move |_, token, _| {
+                        tokens.lock().unwrap().push(token);
+                        Box::pin(async move {
+                            let mut reply: FinalCreateMessageResult =
+                                serde_json::from_value(serde_json::json!({
+                                    "model":"local","role":"assistant",
+                                    "content":{"type":"audio","mimeType":"audio/wav","data":"YQ=="}
+                                }))
+                                .unwrap();
+                            if let FinalSamplingMessageContent::Block(SamplingContentBlock::Audio {
+                                data: payload,
+                                additional,
+                                ..
+                            }) = &mut reply.content
+                            {
+                                *payload = data.to_owned();
+                                additional.insert(key.to_owned(), serde_json::json!("YQ=="));
+                            }
+                            Ok(reply)
+                        })
+                    }
+                })
+                .with_modern_roots_list({
+                    let roots = Arc::clone(&roots);
+                    move |_, _, _| {
+                        roots.fetch_add(1, Ordering::SeqCst);
+                        Box::pin(async { Ok(FinalEmbeddedRootsListResult { roots: Vec::new() }) })
+                    }
+                });
+            let cx = timer_test_caller();
+            let mut client = http_test_runtime_block_on(
+                ClientBuilder::new()
+                    .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly))
+                    .reverse_request_handlers(handlers)
+                    .connect_stdio_with_cx(&cx, "sh", &["-c", &script]),
+            )
+            .unwrap();
+            let result = if asynchronous {
+                http_test_runtime_block_on(client.call_tool_with_cx(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    "retry-tool",
+                    serde_json::json!({}),
+                ))
+            } else {
+                client.call_tool_typed("retry-tool", serde_json::json!({}))
+            };
+            let next_id = client.next_id.load(Ordering::SeqCst);
+            http_test_runtime_block_on(client.close_with_cx(&cx)).unwrap();
+            assert!(client.child.is_none());
+            let tokens = tokens.lock().unwrap();
+            assert_eq!(tokens.len(), 1);
+            assert_eq!(tokens[0].is_cancel_requested(), !accepted);
+            assert_eq!(roots.load(Ordering::SeqCst), usize::from(accepted));
+            if accepted {
+                assert_eq!(next_id, 4);
+                assert!(matches!(
+                    result.unwrap(),
+                    CoreResult::Final(FinalCoreResult::ToolsCall { .. })
+                ));
+            } else {
+                assert_eq!(next_id, 3);
+                let error = result.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert_eq!(error.message, "invalid sampling response content");
+                assert!(error.data.is_none());
+            }
+            cx.checkpoint().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_installed_sampling_rejects_edited_answers_before_sibling_or_retry() {
+        installed_sampling_reply_probe(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn async_installed_sampling_rejects_edited_answers_before_sibling_or_retry() {
+        installed_sampling_reply_probe(true);
     }
 
     #[cfg(unix)]

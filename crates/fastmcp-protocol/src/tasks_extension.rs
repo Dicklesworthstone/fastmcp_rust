@@ -497,6 +497,9 @@ impl TaskInputLedger {
                 FinalInputResponseCorrelationError::InvalidFormContent => {
                     TaskWireError::Invalid("form response content")
                 }
+                FinalInputResponseCorrelationError::InvalidSamplingContent => {
+                    TaskWireError::Invalid("sampling response content")
+                }
                 _ => TaskWireError::InputResponseKind,
             })?;
         }
@@ -1843,6 +1846,42 @@ mod tests {
             TaskInputLedger::from_requests(&fields),
             Err(TaskWireError::Invalid("inputRequests"))
         );
+    }
+
+    #[test]
+    fn task_ledger_rejects_edited_sampling_content_without_changing_requests() {
+        use crate::FinalSamplingMessageContent;
+        use crate::common_types::SamplingContentBlock;
+        use serde_json::json;
+
+        let requests: TaskInputRequests = serde_json::from_value(json!({
+            "sample":{"method":"sampling/createMessage","params":{
+                "maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"go"}}]
+            }}
+        }))
+        .unwrap();
+        let ledger = TaskInputLedger::from_requests(&requests).unwrap();
+        let before = ledger.clone();
+        let valid: TaskInputResponses = serde_json::from_value(json!({
+            "sample":{"role":"assistant","model":"local","content":{
+                "type":"image","mimeType":"image/png","data":"YQ=="
+            }}
+        }))
+        .unwrap();
+        let mut edited = valid.clone();
+        if let Some(FinalEmbeddedInputResponse::Sampling(answer)) = edited.get_mut("sample")
+            && let FinalSamplingMessageContent::Block(SamplingContentBlock::Image { data, .. }) =
+                &mut answer.content
+        {
+            *data = "Y?==".to_owned();
+        }
+        assert_eq!(
+            ledger.validate_responses(&edited),
+            Err(TaskWireError::Invalid("sampling response content"))
+        );
+        assert_eq!(ledger, before);
+        ledger.validate_responses(&valid).unwrap();
+        assert_eq!(ledger, before);
     }
 
     #[test]

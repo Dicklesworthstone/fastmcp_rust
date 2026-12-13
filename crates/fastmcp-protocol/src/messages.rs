@@ -458,6 +458,8 @@ pub enum FinalInputResponseCorrelationError {
     MissingResponse,
     /// A response did not match its request descriptor's selected result kind.
     ResponseKindMismatch,
+    /// An embedded sampling answer cannot be represented as admitted input.
+    InvalidSamplingContent,
     /// Accepted form content violated the schema issued for that input.
     InvalidFormContent,
     /// A state-only input-required result was retried with a present
@@ -474,6 +476,9 @@ impl std::fmt::Display for FinalInputResponseCorrelationError {
             Self::MissingResponse => formatter.write_str("missing final input response"),
             Self::ResponseKindMismatch => {
                 formatter.write_str("final input response does not match request kind")
+            }
+            Self::InvalidSamplingContent => {
+                formatter.write_str("invalid sampling response content")
             }
             Self::InvalidFormContent => formatter.write_str("invalid form response content"),
             Self::StateOnlyInputResponses => formatter
@@ -2764,6 +2769,9 @@ impl FinalEmbeddedInputResponse {
     ) -> Result<(), FinalInputResponseCorrelationError> {
         if !self.matches_kind(kind) {
             return Err(FinalInputResponseCorrelationError::ResponseKindMismatch);
+        }
+        if let Self::Sampling(answer) = self {
+            return answer.validate_for_input_responses();
         }
         let Some(schema) = form else {
             return Ok(());
@@ -7664,6 +7672,47 @@ mod tests {
         let declined: FinalInputResponses =
             serde_json::from_str(r#"{"form":{"action":"decline"}}"#).unwrap();
         declined.validate_against(&requests).unwrap();
+    }
+
+    #[test]
+    fn sampling_retry_rechecks_edited_blocks_before_correlating() {
+        use crate::common_types::SamplingContentBlock;
+        use crate::types::FinalSamplingMessageContent;
+        use serde_json::json;
+
+        let wire = json!({"sample":{"method":"sampling/createMessage","params":{
+            "maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"go"}}]
+        }}});
+        let inputs = crate::result::parse_exact_result_object(&wire.to_string()).unwrap();
+        let request: FinalEmbeddedInputRequest =
+            serde_json::from_value(wire["sample"].clone()).unwrap();
+        let original: FinalCreateMessageResult = serde_json::from_value(json!({
+            "role":"assistant","model":"local","content":[
+                {"type":"text","text":"listen"},
+                {"type":"audio","mimeType":"audio/wav","data":"YQ=="}
+            ]
+        }))
+        .unwrap();
+        for mime in ["audio/wav", "image/png"] {
+            let mut answer = original.clone();
+            if let FinalSamplingMessageContent::Blocks(blocks) = &mut answer.content
+                && let SamplingContentBlock::Audio { mime_type, .. } = &mut blocks[1]
+            {
+                *mime_type = mime.to_owned();
+            }
+            let response = FinalEmbeddedInputResponse::Sampling(answer);
+            let entries =
+                FinalInputResponses::try_from_entries(vec![("sample".to_owned(), response.clone())])
+                    .unwrap();
+            let expected = if mime == "audio/wav" {
+                Ok(())
+            } else {
+                Err(FinalInputResponseCorrelationError::InvalidSamplingContent)
+            };
+            assert_eq!(request.validate_response(&response), expected);
+            assert_eq!(entries.validate_against(&inputs), expected);
+            assert_eq!(entries.get("sample"), Some(&response));
+        }
     }
 
     #[test]

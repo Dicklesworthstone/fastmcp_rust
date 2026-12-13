@@ -16,9 +16,9 @@ use crate::common_types::SamplingContentBlock;
 use crate::jsonrpc::RawJsonUsage;
 use crate::{
     AdmittedSchema, FinalCreateMessageResult, FinalEmbeddedCreateMessageParams,
-    FinalSamplingMessage, FinalSamplingMessageContent, FinalToolChoiceMode,
-    MAX_RAW_JSON_AGGREGATE_NUMBER_BYTES, MAX_RAW_JSON_CONTAINER_ENTRIES, RawJsonAdmissionError,
-    Role, admit_final_schema,
+    FinalInputResponseCorrelationError, FinalSamplingMessage, FinalSamplingMessageContent,
+    FinalToolChoiceMode, MAX_RAW_JSON_AGGREGATE_NUMBER_BYTES, MAX_RAW_JSON_CONTAINER_ENTRIES,
+    RawJsonAdmissionError, Role, admit_final_schema,
 };
 
 /// Immutable local work limits. These restrict orchestration, not model billing
@@ -544,6 +544,26 @@ fn blocks(content: &FinalSamplingMessageContent) -> &[SamplingContentBlock] {
     }
 }
 
+impl FinalCreateMessageResult {
+    /// Check a locally authored sampling answer before converting it into a
+    /// map. The enclosing JSON-RPC request, params and inputResponses object
+    /// already consume three levels of nesting. The caller still checks the
+    /// complete request against the transport's configured byte limit.
+    pub fn validate_for_input_responses(&self) -> Result<(), FinalInputResponseCorrelationError> {
+        let invalid = FinalInputResponseCorrelationError::InvalidSamplingContent;
+        crate::jsonrpc::measure_admitted_value(
+            self,
+            fastmcp_core::limits::HARD_JSON_RPC_MAX_BODY_BYTES,
+            3,
+        )
+        .map_err(|_| invalid)?;
+        for block in blocks(&self.content) {
+            block.validate_content().map_err(|_| invalid)?;
+        }
+        Ok(())
+    }
+}
+
 fn admit_calls(
     content: &FinalSamplingMessageContent,
     schemas: &BTreeMap<String, ToolSchemas>,
@@ -947,6 +967,38 @@ mod tests {
         let reply = response(media);
         run.accept_response(reply.clone()).unwrap();
         assert_eq!(run.result(), Some(&reply));
+    }
+
+    #[test]
+    fn embedded_reply_checks_duplicates_and_depth_before_map_conversion() {
+        let with_extra = |key: &str, value| {
+            let mut reply = response(json!({"type":"text","text":"ok"}));
+            if let FinalSamplingMessageContent::Block(SamplingContentBlock::Text {
+                additional, ..
+            }) = &mut reply.content
+            {
+                additional.insert(key.to_owned(), value);
+            }
+            reply
+        };
+        let invalid = Err(FinalInputResponseCorrelationError::InvalidSamplingContent);
+        // Converting the duplicate to a map would leave an ordinary text block.
+        let duplicate = with_extra("text", json!("ok"));
+        assert_eq!(duplicate.validate_for_input_responses(), invalid);
+        let valid = with_extra("example.org/text", json!("ok"));
+        assert_eq!(valid.validate_for_input_responses(), Ok(()));
+        let shadow = with_extra("_meta", json!({}));
+        assert_eq!(shadow.validate_for_input_responses(), invalid);
+
+        // Request, params, inputResponses, sampling answer and text block.
+        let mut value = Value::Null;
+        for _ in 5..crate::MAX_RAW_JSON_NESTING_DEPTH {
+            value = Value::Array(vec![value]);
+        }
+        let exact = with_extra("example.org/depth", value.clone());
+        let deeper = with_extra("example.org/depth", Value::Array(vec![value]));
+        assert_eq!(exact.validate_for_input_responses(), Ok(()));
+        assert_eq!(deeper.validate_for_input_responses(), invalid);
     }
 
     #[test]
