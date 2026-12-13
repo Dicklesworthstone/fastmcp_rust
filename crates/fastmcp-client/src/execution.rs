@@ -2347,6 +2347,7 @@ where
         }
         self.drain_abandoned_locked(cx, &mut state)?;
         self.expire_timeouts_locked(cx, &mut state, Instant::now())?;
+        self.flush_deferred_rejections_locked(cx, &mut state)?;
         checkpoint()?;
         if external_writes && state.deferred_control_count() != 0 {
             return Ok(false);
@@ -2767,6 +2768,7 @@ where
         // application work. Its fresh Cx is transport authority, not a way
         // to extend another execution's original lifetime.
         self.expire_timeouts_locked(cx, &mut state, Instant::now())?;
+        self.flush_deferred_rejections_locked(cx, &mut state)?;
         if state.external_writes && state.deferred_control_count() != 0 {
             return Ok(None);
         }
@@ -3133,6 +3135,10 @@ where
             }
             return Err(McpError::request_cancelled());
         }
+        // Service an unsent peer reply before another blocking read. A
+        // drive_frame caller already owns an admitted frame and must be
+        // allowed to route it even while this writer is backpressured.
+        self.flush_deferred_rejections_locked(cx, &mut state)?;
         // The mode election belongs to this admitted read, not to an
         // observation that returned above without touching the transport.
         self.claim_ingress_owner_locked(&mut state, IngressOwner::SelfReader)?;
@@ -3821,9 +3827,10 @@ where
             ));
         }
         let owned_request_id = active.request_id.clone();
+        self.flush_deferred_rejections_locked(&ExecutionTurn::new(cx), &mut state)?;
         state
             .transport
-            .send(
+            .send_with_commit_status(
                 cx,
                 &JsonRpcMessage::Response(JsonRpcResponse::success(
                     owned_request_id.clone(),
@@ -3993,13 +4000,15 @@ where
     /// request's originating lifetime or revives an elected terminal.
     /// The connection owner may also use this non-reading service turn with a
     /// live context to flush controls queued by dropped or cancelled request
-    /// owners. A stopped context preserves those controls for later service.
+    /// owners and peer rejections refused by a full queue. A stopped context
+    /// preserves those controls for later service.
     pub fn poll_timeouts_at(&self, cx: &Cx, observed_at: Instant) -> McpResult<()> {
         let turn = ExecutionTurn::new(cx);
         let cx = &turn;
         let mut state = self.state.borrow_mut();
         self.drain_abandoned_locked(cx, &mut state)?;
-        self.expire_timeouts_locked(cx, &mut state, observed_at)
+        self.expire_timeouts_locked(cx, &mut state, observed_at)?;
+        self.flush_deferred_rejections_locked(cx, &mut state)
     }
 
     /// Returns the earliest live request deadline for an external ingress
@@ -4092,6 +4101,7 @@ where
         }
         let mut cleanup_error = self
             .flush_deferred_cancellations_locked(cx, &mut state)
+            .and_then(|()| self.flush_deferred_rejections_locked(cx, &mut state))
             .err();
         state.shutdown = true;
         let request_ids = state
@@ -4154,21 +4164,28 @@ where
             TransportSendError::CancelledBeforeCommit if cx.checkpoint().is_err() => {
                 McpError::request_cancelled()
             }
-            TransportSendError::CancelledBeforeCommit => {
-                self.handle_send_error_locked(state, TransportError::Cancelled)
-            }
-            TransportSendError::Uncertain(error) => self.handle_send_error_locked(state, error),
+            error => self.handle_send_error_locked(state, error),
         }
     }
 
     fn handle_send_error_locked(
         &self,
         state: &mut ExecutorState<T>,
-        transport_error: TransportError,
+        error: TransportSendError,
     ) -> McpError {
-        if matches!(&transport_error, TransportError::Codec(_))
-            || matches!(&transport_error, TransportError::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock)
-        {
+        // A partial write or flush can return WouldBlock after publication.
+        // Only a transport that observed the atomic refusal can authorize retry.
+        let transport_error = match error {
+            TransportSendError::BackpressureBeforeCommit(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return transport_error_to_mcp(TransportError::Io(error));
+            }
+            TransportSendError::BackpressureBeforeCommit(error) => TransportError::Io(error),
+            TransportSendError::CancelledBeforeCommit => TransportError::Cancelled,
+            TransportSendError::Uncertain(error) => error,
+        };
+        if matches!(&transport_error, TransportError::Codec(_)) {
             return transport_error_to_mcp(transport_error);
         }
         #[cfg(unix)]
@@ -4216,13 +4233,37 @@ where
         let request_id = request.id.expect("reverse request has an ID");
         let rejection =
             JsonRpcMessage::Response(JsonRpcResponse::error(Some(request_id), error.into()));
-        if state.external_writes {
+        if state.external_writes || !state.deferred_rejections.is_empty() {
             return state.defer_rejection(rejection);
         }
-        state
-            .transport
-            .send(cx, &rejection)
-            .map_err(|error| self.handle_send_error_locked(state, error))
+        match state.transport.send_with_commit_status(cx, &rejection) {
+            Ok(()) => Ok(()),
+            Err(TransportSendError::BackpressureBeforeCommit(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                // Ingress consumed the peer request. Only we can retry its reply.
+                state.defer_rejection(rejection)
+            }
+            Err(error) => Err(self.handle_send_error_locked(state, error)),
+        }
+    }
+
+    fn flush_deferred_rejections_locked(
+        &self,
+        cx: &ExecutionTurn<'_>,
+        state: &mut ExecutorState<T>,
+    ) -> McpResult<()> {
+        if state.external_writes {
+            return Ok(());
+        }
+        while let Some(rejection) = state.deferred_rejections.front() {
+            cx.checkpoint()?;
+            if let Err(error) = state.transport.send_with_commit_status(cx, rejection) {
+                return Err(self.handle_send_error_locked(state, error));
+            }
+            state.deferred_rejections.pop_front();
+        }
+        Ok(())
     }
 
     fn wait_for_terminal(
@@ -6834,6 +6875,20 @@ mod tests {
             Ok(())
         }
 
+        fn send_with_commit_status(
+            &mut self,
+            cx: &Cx,
+            message: &JsonRpcMessage,
+        ) -> Result<(), TransportSendError> {
+            // The scripted refusal occurs before insertion into sent.
+            self.send(cx, message).map_err(|error| match error {
+                TransportError::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    TransportSendError::BackpressureBeforeCommit(error)
+                }
+                error => TransportSendError::Uncertain(error),
+            })
+        }
+
         fn recv(&mut self, _cx: &Cx) -> Result<JsonRpcMessage, TransportError> {
             self.io_calls[1] += 1;
             self.received
@@ -9396,6 +9451,115 @@ mod tests {
             );
         }
 
+        fn take_queued(peer: &mut MemoryTransport, cx: &Cx) -> JsonRpcMessage {
+            let mut receive = pin!(peer.recv_async(cx));
+            let std::task::Poll::Ready(Ok(message)) =
+                receive.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("a committed frame must be immediately available");
+            };
+            message
+        }
+
+        #[test]
+        fn full_memory_queue_preserves_siblings_and_allows_exact_retry() {
+            let cx = Cx::for_testing();
+            let (transport, mut peer) = create_memory_transport_pair_with_capacity(2);
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+            let mut first = executor.execute(&cx, request(1)).unwrap();
+            let mut second = executor.execute(&cx, request(2)).unwrap();
+            let before = pending(&executor);
+            for as_notification in [true, false] {
+                let error = application_send(&executor, &cx, as_notification).unwrap_err();
+                assert!(error.message.contains("memory transport queue is full"));
+                assert_uncommitted(&executor, &before);
+            }
+            for id in [1, 2] {
+                assert_request(take_queued(&mut peer, &cx), request(id));
+            }
+            assert_memory_empty(&mut peer, &cx);
+            executor.send_notification(&cx, notification()).unwrap();
+            let mut third = executor.execute(&cx, request(3)).unwrap();
+            assert_eq!(third.generation(), 3);
+            assert_request(take_queued(&mut peer, &cx), notification());
+            assert_request(take_queued(&mut peer, &cx), request(3));
+            assert_memory_empty(&mut peer, &cx);
+            for id in [2, 1] {
+                peer.send(&cx, &JsonRpcMessage::Response(complete(id))).unwrap();
+            }
+            assert_eq!(executor.wait(&cx, &mut first).unwrap(), complete(1));
+            assert_eq!(executor.wait(&cx, &mut second).unwrap(), complete(2));
+            peer.send(&cx, &JsonRpcMessage::Response(complete(3))).unwrap();
+            assert_eq!(executor.wait(&cx, &mut third).unwrap(), complete(3));
+        }
+
+        #[test]
+        fn legacy_reverse_reply_retries_only_proven_memory_backpressure() {
+            let cx = Cx::for_testing();
+            let (transport, mut peer) = create_memory_transport_pair_with_capacity(1);
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Legacy2024);
+            let _owner = executor.execute(&cx, request(1)).unwrap();
+            let before = pending(&executor);
+            peer.send(&cx, &legacy_reverse_request(700)).unwrap();
+            executor.drive(&cx).unwrap();
+            let reverse = executor.take_reverse_requests().pop().unwrap();
+            let respond = || {
+                executor.respond_to_reverse_request(&cx, &reverse, serde_json::json!({"ok": true}))
+            };
+            assert!(respond().is_err());
+            assert!(reverse.cancellation().is_open());
+            assert_eq!(pending(&executor), before);
+            assert!(executor.terminal_error().is_none());
+            assert_request(take_queued(&mut peer, &cx), request(1));
+            respond().unwrap();
+            assert!(!reverse.cancellation().is_open());
+            let JsonRpcMessage::Response(reply) = take_queued(&mut peer, &cx) else {
+                panic!("the retained callback must send its response");
+            };
+            assert_eq!(reply.id, Some(RequestId::Number(700)));
+            assert_eq!(reply.result, Some(serde_json::json!({"ok": true})));
+            assert!(respond().is_err());
+            assert_memory_empty(&mut peer, &cx);
+        }
+
+        fn admitted(message: &JsonRpcMessage) -> ReceivedTransportFrame {
+            ReceivedTransportFrame::admit(serde_json::to_vec(message).unwrap()).unwrap()
+        }
+
+        #[test]
+        fn deferred_memory_rejections_precede_new_requests_without_losing_ingress() {
+            let cx = Cx::for_testing();
+            let (transport, mut peer) = create_memory_transport_pair_with_capacity(1);
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+            let mut first = executor.execute(&cx, request(1)).unwrap();
+            for id in [700, 701] {
+                executor.drive_frame(&cx, admitted(&legacy_reverse_request(id))).unwrap();
+            }
+            assert_eq!(executor.state.borrow().deferred_rejections.len(), 2);
+            assert!(executor.execute(&cx, request(2)).is_err());
+            assert_eq!(executor.state.borrow().next_generation, 1);
+            executor
+                .drive_frame(&cx, admitted(&JsonRpcMessage::Response(complete(1))))
+                .unwrap();
+            assert_eq!(executor.try_take_response(&mut first).unwrap(), Some(complete(1)));
+            assert_request(take_queued(&mut peer, &cx), request(1));
+            for id in [700, 701] {
+                assert!(executor.execute(&cx, request(2)).is_err());
+                let JsonRpcMessage::Response(reply) = take_queued(&mut peer, &cx) else {
+                    panic!("a deferred rejection must precede the next request");
+                };
+                assert_eq!(reply.id, Some(RequestId::Number(id)));
+                assert!(reply.error.is_some());
+                assert!(executor.terminal_error().is_none());
+                assert_eq!(executor.state.borrow().next_generation, 1);
+            }
+            assert!(executor.state.borrow().deferred_rejections.is_empty());
+            let next = executor.execute(&cx, request(2)).unwrap();
+            assert_eq!(next.generation(), 2);
+            assert_request(take_queued(&mut peer, &cx), request(2));
+            assert_memory_empty(&mut peer, &cx);
+        }
+
         fn memory_admission_preserves_siblings(as_notification: bool, era: ProtocolEra) {
             let live = Cx::for_testing();
             let stopped = Cx::for_testing();
@@ -9461,6 +9625,8 @@ mod tests {
             bytes: Vec<u8>,
             partial_failure: Option<(usize, Cx)>,
             failed: bool,
+            block_at: Option<usize>,
+            block_flush: bool,
         }
 
         #[derive(Clone, Default)]
@@ -9471,6 +9637,14 @@ mod tests {
                 let mut observation = self.0.lock().unwrap();
                 if observation.failed {
                     return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                if let Some(limit) = observation.block_at {
+                    let count = limit.saturating_sub(observation.bytes.len()).min(bytes.len());
+                    if count == 0 {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    observation.bytes.extend_from_slice(&bytes[..count]);
+                    return Ok(count);
                 }
                 if let Some((prefix, cancel)) = observation.partial_failure.take() {
                     let written = prefix.min(bytes.len());
@@ -9484,7 +9658,10 @@ mod tests {
             }
 
             fn flush(&mut self) -> io::Result<()> {
-                if self.0.lock().unwrap().failed {
+                let observation = self.0.lock().unwrap();
+                if observation.block_flush {
+                    Err(io::ErrorKind::WouldBlock.into())
+                } else if observation.failed {
                     Err(io::ErrorKind::BrokenPipe.into())
                 } else {
                     Ok(())
@@ -9499,6 +9676,67 @@ mod tests {
                 bytes.push(b'\n');
             }
             Cursor::new(bytes)
+        }
+
+        #[test]
+        fn would_block_after_partial_stdio_write_or_flush_retires_every_waiter() {
+            for as_notification in [false, true] {
+                let message = if as_notification { notification() } else { request(3) };
+                let encoded = fastmcp_transport::Codec::new()
+                    .encode_ndjson_request(&message)
+                    .unwrap();
+                for accepted in [0, 7, encoded.len()] {
+                    let cx = Cx::for_testing();
+                    let writer = ObservedWriter::default();
+                    let transport = StdioTransport::new(stdio_responses(), writer.clone());
+                    let executor =
+                        RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+                    let mut first = executor.execute(&cx, request(1)).unwrap();
+                    let mut second = executor.execute(&cx, request(2)).unwrap();
+                    let mut expected = writer.0.lock().unwrap().bytes.clone();
+                    if accepted == encoded.len() {
+                        writer.0.lock().unwrap().block_flush = true;
+                    } else {
+                        writer.0.lock().unwrap().block_at = Some(expected.len() + accepted);
+                    }
+                    expected.extend_from_slice(&encoded[..accepted]);
+                    assert!(application_send(&executor, &cx, as_notification).is_err());
+                    assert_eq!(writer.0.lock().unwrap().bytes, expected);
+                    assert!(executor.state.borrow().transport.is_closed());
+                    assert_connection_failed(&executor);
+                    assert!(executor.try_take_response(&mut first).is_err());
+                    assert!(executor.try_take_response(&mut second).is_err());
+                    assert!(application_send(&executor, &cx, as_notification).is_err());
+                    assert_eq!(writer.0.lock().unwrap().bytes, expected);
+                }
+            }
+        }
+
+        #[test]
+        fn uncertain_reverse_writes_retire_waiters_and_reverse_owners() {
+            for era in [ProtocolEra::Legacy2024, ProtocolEra::Modern2026] {
+                let cx = Cx::for_testing();
+                let writer = ObservedWriter::default();
+                let transport = StdioTransport::new(stdio_responses(), writer.clone());
+                let executor = RequestExecutor::with_protocol_era(transport, era);
+                let _first = executor.execute(&cx, request(1)).unwrap();
+                let _second = executor.execute(&cx, request(2)).unwrap();
+                let original = writer.0.lock().unwrap().bytes.len();
+                writer.0.lock().unwrap().block_at = Some(original + 7);
+                let incoming = admitted(&legacy_reverse_request(700));
+                if era == ProtocolEra::Legacy2024 {
+                    executor.drive_frame(&cx, incoming).unwrap();
+                    let reverse = executor.take_reverse_requests().pop().unwrap();
+                    assert!(executor.respond_to_reverse_request(&cx, &reverse, Value::Null).is_err());
+                    assert!(reverse.cancellation().is_cancel_requested());
+                } else {
+                    assert!(executor.drive_frame(&cx, incoming).is_err());
+                }
+                assert_eq!(writer.0.lock().unwrap().bytes.len(), original + 7);
+                assert_connection_failed(&executor);
+                assert!(executor.state.borrow().pending_reverse_requests.is_empty());
+                assert!(executor.state.borrow().deferred_rejections.is_empty());
+            }
         }
 
         #[test]
@@ -9578,6 +9816,30 @@ mod tests {
             fn close(&mut self, cx: &Cx) -> Result<(), TransportError> {
                 self.inner.close(cx)
             }
+        }
+
+        #[test]
+        fn unclassified_would_block_cannot_authorize_a_retry() {
+            // Identical full queue, but this send-only wrapper provides no
+            // publication guarantee. The executor must use the default policy.
+            let cx = Cx::for_testing();
+            let (inner, mut peer) = create_memory_transport_pair_with_capacity(2);
+            let executor = RequestExecutor::with_protocol_era(
+                UnclassifiedCancellation {
+                    inner,
+                    next_failure: None,
+                },
+                ProtocolEra::Modern2026,
+            );
+            let _first = executor.execute(&cx, request(1)).unwrap();
+            let _second = executor.execute(&cx, request(2)).unwrap();
+            assert!(executor.execute(&cx, request(3)).is_err());
+            assert_connection_failed(&executor);
+            for id in [1, 2] {
+                assert_request(take_queued(&mut peer, &cx), request(id));
+            }
+            assert!(executor.execute(&cx, request(3)).is_err());
+            assert_memory_empty(&mut peer, &cx);
         }
 
         #[test]

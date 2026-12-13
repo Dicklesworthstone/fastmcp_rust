@@ -189,7 +189,7 @@ pub trait Transport {
     /// or the request has been cancelled.
     fn send(&mut self, cx: &Cx, message: &JsonRpcMessage) -> Result<(), TransportError>;
 
-    /// Sends one message while retaining any proven pre-commit cancellation.
+    /// Sends one message while retaining proven pre-commit refusals.
     ///
     /// The default makes no publication guarantee, including when `send`
     /// returns [`TransportError::Cancelled`] and the caller is stopped. An
@@ -198,6 +198,10 @@ pub trait Transport {
     /// cancellation left the transport reusable. A partial write, a failed
     /// flush, or cancellation observed after publication must remain
     /// [`TransportSendError::Uncertain`].
+    ///
+    /// Only an atomic refusal on a reusable transport may report
+    /// [`TransportSendError::BackpressureBeforeCommit`]. A writer returning
+    /// [`std::io::ErrorKind::WouldBlock`] may already have published bytes.
     fn send_with_commit_status(
         &mut self,
         cx: &Cx,
@@ -377,15 +381,17 @@ pub trait TransportSendHalf: Send {
 
 /// Publication provenance for one synchronous message send failure.
 ///
-/// Cancellation alone is not evidence that a message was unsent. Transports
-/// opt into the stronger variant only at their actual reservation or atomic
-/// publication boundary; ordinary and custom `Transport::send` implementations
-/// retain the conservative default.
+/// A cancellation or I/O error alone cannot prove that a message was unsent.
+/// Transports opt into a stronger guarantee at the actual reservation or
+/// atomic publication boundary. The default implementation is conservative.
 #[derive(Debug)]
 pub enum TransportSendError {
     /// Cancellation refused this message before any bytes or message were
     /// published, leaving the transport available to another live caller.
     CancelledBeforeCommit,
+    /// A full queue refused the entire message. The original error must be
+    /// [`std::io::ErrorKind::WouldBlock`] and the sender must remain reusable.
+    BackpressureBeforeCommit(std::io::Error),
     /// An ordinary transport failure with no additional publication guarantee.
     Uncertain(TransportError),
 }
@@ -394,6 +400,7 @@ impl std::fmt::Display for TransportSendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::CancelledBeforeCommit => write!(f, "Request cancelled before send commit"),
+            Self::BackpressureBeforeCommit(error) => std::fmt::Display::fmt(error, f),
             Self::Uncertain(error) => std::fmt::Display::fmt(error, f),
         }
     }
@@ -403,6 +410,7 @@ impl std::error::Error for TransportSendError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::CancelledBeforeCommit => None,
+            Self::BackpressureBeforeCommit(error) => Some(error),
             Self::Uncertain(error) => Some(error),
         }
     }

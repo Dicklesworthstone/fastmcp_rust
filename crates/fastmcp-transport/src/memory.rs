@@ -379,6 +379,11 @@ impl Transport for MemoryTransport {
         // publication has no later checkpoint and cannot become cancellation.
         match self.send(cx, message) {
             Err(TransportError::Cancelled) => Err(TransportSendError::CancelledBeforeCommit),
+            // The only I/O error on this send path is try_send(Full).
+            // No part of the queued frame can have reached the receiver.
+            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(TransportSendError::BackpressureBeforeCommit(error))
+            }
             result => result.map_err(TransportSendError::Uncertain),
         }
     }
@@ -1250,6 +1255,30 @@ mod tests {
         let result = server.recv(&cx);
         assert!(matches!(result, Err(TransportError::Closed)));
         assert!(server.is_closed());
+    }
+
+    #[test]
+    fn only_full_memory_send_proves_backpressure_before_commit() {
+        let (mut client, mut peer) = create_memory_transport_pair_with_capacity(1);
+        let cx = Cx::for_testing();
+        let first = JsonRpcMessage::Request(JsonRpcRequest::new("first", None, 1i64));
+        let next = JsonRpcMessage::Request(JsonRpcRequest::new("next", None, 2i64));
+        client.send_with_commit_status(&cx, &first).unwrap();
+        assert!(matches!(
+            client.send_with_commit_status(&cx, &next),
+            Err(TransportSendError::BackpressureBeforeCommit(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert!(!client.is_closed());
+        assert_eq!(json(&peer.recv(&cx).unwrap()), json(&first));
+        client.send_with_commit_status(&cx, &next).unwrap();
+        assert_eq!(json(&peer.recv(&cx).unwrap()), json(&next));
+        drop(peer);
+        assert!(matches!(
+            client.send_with_commit_status(&cx, &next),
+            Err(TransportSendError::Uncertain(TransportError::Closed))
+        ));
+        assert!(client.is_closed());
     }
 
     #[test]
