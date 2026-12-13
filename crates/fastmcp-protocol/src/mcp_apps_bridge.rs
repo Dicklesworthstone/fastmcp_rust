@@ -1178,8 +1178,8 @@ impl McpAppsJsonRpcEnvelope {
     /// Applies the pinned request-dependent sampling response shape before
     /// the Host commits a reply. A request without `tools` uses the stock
     /// single text/image/audio response. Providing `tools` enables arrays.
-    /// Assistant calls must name offered tools and respect a disabled tool
-    /// choice. This does not execute View tools.
+    /// Assistant calls must match the offered tools and their input schemas.
+    /// This does not execute View tools.
     pub fn validate_sampling_response_for(
         params: &McpAppsSamplingParams,
         result: &Value,
@@ -3130,6 +3130,32 @@ mod tests {
             let media = json!({"type":"audio","mimeType":mime,"data":"YQ=="});
             check_sampling_content(&json!([media]), &media, mime == "audio/wav");
         }
+    }
+
+    #[test]
+    fn apps_sampling_checks_schemas_before_dispatch_and_before_disclosure() {
+        let mut params = json!({
+            "messages":[{"role":"user","content":{"type":"text","text":"go"}}],
+            "maxTokens":16,"tools":[{"name":"lookup","inputSchema":{
+                "type":"object","properties":{"city":{"type":"string"}},"required":["city"]
+            }}]
+        });
+        validate_sampling_params(Some(&params)).unwrap();
+        let issued = serde_json::from_value(params.clone()).unwrap();
+        let mut answer = json!({"role":"assistant","model":"local","content":{
+            "type":"tool_use","name":"lookup","id":"a","input":{"city":"Paris"}
+        }});
+        McpAppsJsonRpcEnvelope::validate_sampling_response_for(&issued, &answer).unwrap();
+        answer["content"]["input"]["city"] = json!(7);
+        assert_eq!(
+            McpAppsJsonRpcEnvelope::validate_sampling_response_for(&issued, &answer),
+            Err(McpAppsBridgeError::InvalidParams)
+        );
+        params["tools"][0]["inputSchema"]["required"] = json!("city");
+        assert_eq!(
+            validate_sampling_params(Some(&params)),
+            Err(McpAppsBridgeError::InvalidParams)
+        );
     }
 
     #[test]

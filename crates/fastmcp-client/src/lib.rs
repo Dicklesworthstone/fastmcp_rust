@@ -35110,6 +35110,67 @@ mod tests {
         }
 
         #[test]
+        fn sampling_schema_is_checked_before_sibling_effects_and_on_return() {
+            let mut advertised = capabilities();
+            advertised["sampling"]["tools"] = serde_json::json!({});
+            for asynchronous in [false, true] {
+                for (valid_schema, valid_answer) in [(true, true), (false, true), (true, false)] {
+                    let mut batch = requests([0, 1, 2]);
+                    let required = if valid_schema {
+                        serde_json::json!(["city"])
+                    } else {
+                        serde_json::json!("city")
+                    };
+                    batch["input-1"]["params"]["tools"] = serde_json::json!([{
+                        "name":"weather","inputSchema":{"type":"object","required":required,
+                            "properties":{"city":{"type":"string"}}}
+                    }]);
+                    let input = peer_result(batch);
+                    let before = input.input_requests().cloned();
+                    let calls = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+                    let handlers = handlers(Some(1), &calls).with_modern_sampling_create_message({
+                        let calls = Arc::clone(&calls);
+                        move |_, _, _| {
+                            calls[1].fetch_add(1, Ordering::SeqCst);
+                            Box::pin(async move {
+                                let city = if valid_answer {
+                                    serde_json::json!("Paris")
+                                } else {
+                                    serde_json::json!(7)
+                                };
+                                Ok(serde_json::from_value(serde_json::json!({
+                                    "role":"assistant","model":"local",
+                                    "content":{"type":"tool_use","id":"w","name":"weather",
+                                        "input":{"city":city}}
+                                }))
+                                .unwrap())
+                            })
+                        }
+                    });
+                    let result = dispatch(asynchronous, &handlers, &advertised, &input);
+                    if !valid_schema {
+                        assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidRequest);
+                    } else if !valid_answer {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code, McpErrorCode::InvalidParams);
+                        assert_eq!(error.message, "invalid sampling response content");
+                    } else {
+                        let replies = result.unwrap();
+                        assert_eq!(replies["input-1"]["content"]["input"]["city"], "Paris");
+                        assert_eq!(replies.len(), 3);
+                    }
+                    assert_eq!(calls[0].load(Ordering::SeqCst), usize::from(valid_schema));
+                    assert_eq!(calls[1].load(Ordering::SeqCst), usize::from(valid_schema));
+                    assert_eq!(
+                        calls[2].load(Ordering::SeqCst),
+                        usize::from(valid_schema && valid_answer)
+                    );
+                    assert_eq!(input.input_requests(), before.as_ref());
+                }
+            }
+        }
+
+        #[test]
         fn ambiguous_sampling_tools_stop_the_whole_batch() {
             let mut advertised = capabilities();
             advertised["sampling"]["tools"] = serde_json::json!({});

@@ -341,7 +341,7 @@ impl FinalInputResponses {
     /// A retry must answer every requested key exactly once, and each reply
     /// must have the result shape selected by its corresponding descriptor.
     /// An accepted form must satisfy its issued schema. Sampling calls must
-    /// match the tool names offered by the corresponding request.
+    /// match the names and input schemas offered by the corresponding request.
     pub fn validate_against(
         &self,
         input_requests: &ExactJsonObject,
@@ -2548,7 +2548,7 @@ pub(crate) fn decode_embedded_sampling_params(
     let params: FinalEmbeddedCreateMessageParams =
         serde_json::from_value(params).map_err(|_| "invalid sampling parameters")?;
     params
-        .checked_tool_names()
+        .validate_tool_catalog()
         .map_err(|_| "invalid sampling tool catalog")?;
     Ok(params)
 }
@@ -7698,6 +7698,48 @@ mod tests {
         let declined: FinalInputResponses =
             serde_json::from_str(r#"{"form":{"action":"decline"}}"#).unwrap();
         declined.validate_against(&requests).unwrap();
+    }
+
+    #[test]
+    fn sampling_reply_checks_each_call_against_its_own_input_schema() {
+        use serde_json::json;
+
+        let wire = json!({"sample":{"method":"sampling/createMessage","params":{
+            "maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"go"}}],
+            "tools":[
+                {"name":"by_id","inputSchema":{"type":"object","required":["key"],
+                    "properties":{"key":{"type":"integer","minimum":9_007_199_254_740_993_u64}}}},
+                {"name":"by_name","inputSchema":{"type":"object","required":["key"],
+                    "properties":{"key":{"type":"string"}}}}
+            ]
+        }}});
+        let inputs = crate::result::parse_exact_result_object(&wire.to_string()).unwrap();
+        let request: FinalEmbeddedInputRequest =
+            serde_json::from_value(wire["sample"].clone()).unwrap();
+        for key in [
+            json!(9_007_199_254_740_993_u64),
+            json!(9_007_199_254_740_992_u64),
+            json!("Ada"),
+        ] {
+            let response: FinalEmbeddedInputResponse = serde_json::from_value(json!({
+                "role":"assistant","model":"local","content":[
+                    {"type":"tool_use","id":"a","name":"by_name","input":{"key":"Ada"}},
+                    {"type":"tool_use","id":"b","name":"by_id","input":{"key":key}}
+                ]
+            }))
+            .unwrap();
+            let map =
+                FinalInputResponses::try_from_entries(vec![("sample".to_owned(), response.clone())])
+                    .unwrap();
+            let expected = if key == json!(9_007_199_254_740_993_u64) {
+                Ok(())
+            } else {
+                Err(FinalInputResponseCorrelationError::InvalidSamplingContent)
+            };
+            assert_eq!(request.validate_response(&response), expected);
+            assert_eq!(map.validate_against(&inputs), expected);
+            assert_eq!(map.get("sample"), Some(&response));
+        }
     }
 
     #[test]

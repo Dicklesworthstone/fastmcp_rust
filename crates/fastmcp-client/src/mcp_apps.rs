@@ -13198,6 +13198,18 @@ exec sleep 10
                 json!({"jsonrpc":"2.0","id":"shape",
                     "error":{"code":-32_000,"message":"MCP Apps request rejected"}})
             );
+            let mut constrained = sampling_params(true);
+            constrained["tools"][0]["inputSchema"]["required"] = json!(["operand"]);
+            let missing_operand = stateful_wire_request(
+                &mut host,
+                &mut view,
+                &cx,
+                "shape",
+                "sampling/createMessage",
+                constrained,
+            )
+            .await;
+            assert_eq!(missing_operand, rejected);
             for tools in [false, true] {
                 // Reuse the same ID to prove a rejected response retires its
                 // correlation, while never leaking tool content to a plain request.

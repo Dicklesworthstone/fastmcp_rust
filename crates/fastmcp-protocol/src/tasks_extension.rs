@@ -466,7 +466,7 @@ impl TaskInputLedger {
         for request in requests.values() {
             if let FinalEmbeddedInputRequest::Sampling(params) = request {
                 params
-                    .checked_tool_names()
+                    .validate_tool_catalog()
                     .map_err(|_| TaskWireError::Invalid("inputRequests"))?;
             }
         }
@@ -480,8 +480,7 @@ impl TaskInputLedger {
         Ok(())
     }
 
-    /// Records the expected response kind, admitted form schema and offered
-    /// sampling tool names as applicable to each input.
+    /// Records the expected response kind and any form or sampling input validators.
     pub fn from_requests(requests: &TaskInputRequests) -> Result<Self, TaskWireError> {
         Self::check_count(requests)?;
         let mut contracts = BTreeMap::new();
@@ -1861,6 +1860,45 @@ mod tests {
             TaskInputLedger::from_requests(&fields),
             Err(TaskWireError::Invalid("inputRequests"))
         );
+    }
+
+    #[test]
+    fn task_sampling_ledger_binds_the_original_schema_for_each_key() {
+        use serde_json::json;
+
+        let mut wire = json!({"sample":{"method":"sampling/createMessage","params":{
+            "maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"go"}}],
+            "tools":[{"name":"lookup","inputSchema":{
+                "type":"object","properties":{"key":{"type":"string"}},"required":["key"]
+            }}]
+        }}});
+        let ledger = |value: &Value| {
+            let requests = serde_json::from_value(value.clone()).unwrap();
+            TaskInputLedger::from_requests(&requests).unwrap()
+        };
+        let original = ledger(&wire);
+        let schema = &mut wire["sample"]["params"]["tools"][0]["inputSchema"];
+        schema["properties"]["key"]["type"] = json!("integer");
+        let revised = ledger(&wire);
+        assert_ne!(original, revised);
+        let answer = |key: Value| {
+            serde_json::from_value::<TaskInputResponses>(json!({
+                "sample":{"role":"assistant","model":"local","content":{
+                    "type":"tool_use","name":"lookup","id":"a","input":{"key":key}
+                }}
+            }))
+            .unwrap()
+        };
+        let text = answer(json!("Ada"));
+        let number = answer(json!(7));
+        for (issued, valid, invalid) in [(&original, &text, &number), (&revised, &number, &text)] {
+            assert_eq!(
+                issued.validate_responses(invalid),
+                Err(TaskWireError::Invalid("sampling response content"))
+            );
+            issued.validate_responses(valid).unwrap();
+        }
+        assert_eq!(revised, ledger(&wire));
     }
 
     #[test]

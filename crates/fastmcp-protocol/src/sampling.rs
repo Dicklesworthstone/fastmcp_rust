@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -107,6 +108,49 @@ pub enum SamplingToolLoopStep {
 struct ToolSchemas {
     input: AdmittedSchema,
     output: Option<AdmittedSchema>,
+}
+
+// The execution loop and embedded reply consumers must agree on what each
+// declared tool accepts, including schemas edited after deserialization.
+fn admit_tool_catalog(
+    request: &FinalEmbeddedCreateMessageParams,
+) -> Result<BTreeMap<String, ToolSchemas>, SamplingToolLoopError> {
+    let mut schemas = BTreeMap::new();
+    for tool in request.tools.iter().flatten() {
+        if tool.name.is_empty() || schemas.contains_key(&tool.name) {
+            return Err(SamplingToolLoopError::InvalidRequest);
+        }
+        if tool.input_schema.get("type").and_then(Value::as_str) != Some("object")
+            || tool
+                .output_schema
+                .as_ref()
+                .is_some_and(|schema| !schema.is_object())
+        {
+            return Err(SamplingToolLoopError::InvalidSchema);
+        }
+        let input = admit_final_schema(tool.input_schema.clone())
+            .map_err(|_| SamplingToolLoopError::InvalidSchema)?;
+        let output = tool
+            .output_schema
+            .clone()
+            .map(admit_final_schema)
+            .transpose()
+            .map_err(|_| SamplingToolLoopError::InvalidSchema)?;
+        schemas.insert(tool.name.clone(), ToolSchemas { input, output });
+    }
+    if schemas.is_empty() && choice(request) == Some(FinalToolChoiceMode::Required) {
+        return Err(SamplingToolLoopError::ToolChoiceViolation);
+    }
+    Ok(schemas)
+}
+
+fn validate_call_input(
+    schema: &AdmittedSchema,
+    input: &serde_json::Map<String, Value>,
+) -> Result<(), SamplingToolLoopError> {
+    schema
+        .validate(&Value::Object(input.clone()))
+        .map_err(|_| SamplingToolLoopError::InvalidToolInput)
 }
 
 // A user message's result array is inside the request, messages array and message.
@@ -231,31 +275,9 @@ impl SamplingToolLoop {
         {
             return Err(SamplingToolLoopError::InvalidRequest);
         }
-        let mut schemas = BTreeMap::new();
-        for tool in request.tools.iter().flatten() {
-            if tool.name.is_empty() || schemas.contains_key(&tool.name) {
-                return Err(SamplingToolLoopError::InvalidRequest);
-            }
-            if tool.input_schema.get("type").and_then(Value::as_str) != Some("object")
-                || tool
-                    .output_schema
-                    .as_ref()
-                    .is_some_and(|schema| !schema.is_object())
-            {
-                return Err(SamplingToolLoopError::InvalidSchema);
-            }
-            let input = admit_final_schema(tool.input_schema.clone())
-                .map_err(|_| SamplingToolLoopError::InvalidSchema)?;
-            let output = tool
-                .output_schema
-                .clone()
-                .map(admit_final_schema)
-                .transpose()
-                .map_err(|_| SamplingToolLoopError::InvalidSchema)?;
-            schemas.insert(tool.name.clone(), ToolSchemas { input, output });
-        }
+        let schemas = admit_tool_catalog(&request)?;
         let required = choice(&request) == Some(FinalToolChoiceMode::Required);
-        if required && (schemas.is_empty() || limits.max_tool_calls == 0) {
+        if required && limits.max_tool_calls == 0 {
             return Err(SamplingToolLoopError::ToolChoiceViolation);
         }
         let mut used_ids = BTreeSet::new();
@@ -544,10 +566,24 @@ fn blocks(content: &FinalSamplingMessageContent) -> &[SamplingContentBlock] {
     }
 }
 
-/// Tool names a model may return in response to one sampling request.
-/// This retains no messages or schemas and grants no execution authority.
-#[derive(Clone, Eq, PartialEq)]
-pub struct SamplingToolOffer(BTreeSet<String>);
+/// The input validators for tool calls allowed by one sampling request.
+/// Clones share the issued schemas. An offer grants no execution authority.
+#[derive(Clone)]
+pub struct SamplingToolOffer(Arc<BTreeMap<String, AdmittedSchema>>);
+
+impl PartialEq for SamplingToolOffer {
+    fn eq(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return true;
+        }
+        self.0
+            .iter()
+            .map(|(name, input)| (name, input.schema()))
+            .eq(other.0.iter().map(|(name, input)| (name, input.schema())))
+    }
+}
+
+impl Eq for SamplingToolOffer {}
 
 impl fmt::Debug for SamplingToolOffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -558,33 +594,24 @@ impl fmt::Debug for SamplingToolOffer {
 }
 
 impl FinalEmbeddedCreateMessageParams {
-    // Borrow from the descriptor during preflight. Only retained response
-    // contracts need their own copy of the names.
-    pub(crate) fn checked_tool_names(
-        &self,
-    ) -> Result<BTreeSet<&str>, FinalInputResponseCorrelationError> {
-        let mut names = BTreeSet::new();
-        for tool in self.tools.iter().flatten() {
-            if tool.name.is_empty() || !names.insert(tool.name.as_str()) {
-                return Err(FinalInputResponseCorrelationError::InvalidInputRequest);
-            }
-        }
-        if names.is_empty() && choice(self) == Some(FinalToolChoiceMode::Required) {
-            return Err(FinalInputResponseCorrelationError::InvalidInputRequest);
-        }
-        if choice(self) == Some(FinalToolChoiceMode::None) {
-            names.clear();
-        }
-        Ok(names)
+    pub(crate) fn validate_tool_catalog(&self) -> Result<(), SamplingToolLoopError> {
+        admit_tool_catalog(self).map(drop)
     }
 
     /// Capture the effective tool offer before transferring the request to a host.
-    /// Reject empty or repeated names and required selection without tools.
+    /// Check both schemas, retaining only the inputs needed to validate calls.
     pub fn tool_offer(&self) -> Result<SamplingToolOffer, FinalInputResponseCorrelationError> {
-        let names = self.checked_tool_names()?;
-        Ok(SamplingToolOffer(
-            names.into_iter().map(str::to_owned).collect(),
-        ))
+        let schemas = admit_tool_catalog(self)
+            .map_err(|_| FinalInputResponseCorrelationError::InvalidInputRequest)?;
+        let inputs = if choice(self) == Some(FinalToolChoiceMode::None) {
+            BTreeMap::new()
+        } else {
+            schemas
+                .into_iter()
+                .map(|(name, schema)| (name, schema.input))
+                .collect()
+        };
+        Ok(SamplingToolOffer(Arc::new(inputs)))
     }
 }
 
@@ -610,20 +637,21 @@ impl FinalCreateMessageResult {
     ) -> Result<(), SamplingToolLoopError> {
         let mut ids = BTreeSet::new();
         for block in blocks(&self.content) {
-            let (id, name) = match block {
+            let (id, name, input) = match block {
                 SamplingContentBlock::ToolResult { .. } => {
                     return Err(SamplingToolLoopError::InvalidResponse);
                 }
-                SamplingContentBlock::ToolUse { id, name, .. } => (id, name),
+                SamplingContentBlock::ToolUse {
+                    id, name, input, ..
+                } => (id, name, input),
                 _ => continue,
             };
-            if self.role != Role::Assistant
-                || id.is_empty()
-                || name.is_empty()
-                || !ids.insert(id)
-                || offer.is_some_and(|tools| !tools.0.contains(name))
-            {
+            if self.role != Role::Assistant || id.is_empty() || name.is_empty() || !ids.insert(id) {
                 return Err(SamplingToolLoopError::InvalidResponse);
+            }
+            if let Some(offer) = offer {
+                let schema = offer.0.get(name).ok_or(SamplingToolLoopError::UnknownTool)?;
+                validate_call_input(schema, input)?;
             }
         }
         Ok(())
@@ -668,10 +696,7 @@ fn admit_calls(
         let schema = schemas
             .get(name)
             .ok_or(SamplingToolLoopError::UnknownTool)?;
-        schema
-            .input
-            .validate(&Value::Object(input.clone()))
-            .map_err(|_| SamplingToolLoopError::InvalidToolInput)?;
+        validate_call_input(&schema.input, input)?;
     }
     Ok(calls)
 }
@@ -1047,6 +1072,45 @@ mod tests {
         let reply = response(media);
         run.accept_response(reply.clone()).unwrap();
         assert_eq!(run.result(), Some(&reply));
+    }
+
+    #[test]
+    fn sampling_offer_pins_compiled_schemas_without_disclosing_them() {
+        let mut params = request();
+        let schema = json!({
+            "type":"object","required":["city"],
+            "$defs":{"place":{"type":"string","pattern":"^Paris$"}},
+            "properties":{"city":{"$ref":"#/$defs/place"}}
+        });
+        params.tools.as_mut().unwrap()[0].input_schema = schema;
+        let issued = params.tool_offer().unwrap();
+        assert_eq!(issued, params.tool_offer().unwrap());
+        let diagnostic = format!("{issued:?}");
+        assert!(!diagnostic.contains("Paris"));
+        assert!(!diagnostic.contains("weather"));
+        let answer = response(call("a"));
+        answer.validate_for_input_responses(&issued).unwrap();
+
+        let tool = &mut params.tools.as_mut().unwrap()[0];
+        tool.input_schema["$defs"]["place"]["pattern"] = json!("^Lyon$");
+        let changed = params.tool_offer().unwrap();
+        assert_ne!(issued, changed);
+        assert_eq!(
+            answer.validate_for_input_responses(&changed),
+            Err(FinalInputResponseCorrelationError::InvalidSamplingContent)
+        );
+        answer.validate_for_input_responses(&issued.clone()).unwrap();
+
+        params.tools.as_mut().unwrap()[0].output_schema =
+            Some(json!({"type":"object","required":"city"}));
+        assert_eq!(
+            params.tool_offer(),
+            Err(FinalInputResponseCorrelationError::InvalidInputRequest)
+        );
+        assert_eq!(
+            SamplingToolLoop::new(params, SamplingToolLoopLimits::default()).unwrap_err(),
+            SamplingToolLoopError::InvalidSchema
+        );
     }
 
     #[test]
