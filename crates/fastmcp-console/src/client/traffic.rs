@@ -351,36 +351,34 @@ impl RequestResponseRenderer {
         duration: Duration,
         console: &FastMcpConsole,
     ) {
-        if !self.should_use_rich(console) {
-            self.render_pair_plain(request, response, duration, console);
+        let rich = self.should_use_rich(console);
+        let method = peer_metadata_preview(&request.method, PEER_METHOD_MAX_CHARS);
+        let status = if response.is_error() { "FAIL" } else { "OK" };
+        let timing = if self.show_timing {
+            let elapsed = self.format_duration(duration);
+            if rich {
+                format!(" [{}]{elapsed}[/]", self.dim_color())
+            } else {
+                format!(" {elapsed}")
+            }
+        } else {
+            String::new()
+        };
+        if !rich {
+            console.print_plain(&format!("{method} [{status}]{timing}"));
             return;
         }
 
         let method_color = self.method_color(&request.method);
-        let dim_color = self.dim_color();
-        let method = escape_rich_text(&peer_metadata_preview(
-            &request.method,
-            PEER_METHOD_MAX_CHARS,
-        ));
-        let status = if response.error.is_some() {
-            "FAIL"
-        } else {
-            "OK"
-        };
-        let status_color = if response.error.is_some() {
+        let method = escape_rich_text(&method);
+        let status_color = if response.is_error() {
             self.error_color()
         } else {
             self.success_color()
         };
 
         console.print(&format!(
-            "[{}]{}[/] [{}]{}[/] [{}]{}[/]",
-            method_color,
-            method,
-            status_color,
-            status,
-            dim_color,
-            self.format_duration(duration)
+            "[{method_color}]{method}[/] [{status_color}]{status}[/]{timing}"
         ));
     }
 
@@ -567,27 +565,6 @@ impl RequestResponseRenderer {
         }
     }
 
-    fn render_pair_plain(
-        &self,
-        request: &JsonRpcRequest,
-        response: &JsonRpcResponse,
-        duration: Duration,
-        console: &FastMcpConsole,
-    ) {
-        let status = if response.error.is_some() {
-            "FAIL"
-        } else {
-            "OK"
-        };
-        let method = peer_metadata_preview(&request.method, PEER_METHOD_MAX_CHARS);
-        console.print_plain(&format!(
-            "{} [{}] {}",
-            method,
-            status,
-            self.format_duration(duration)
-        ));
-    }
-
     fn render_json_preview_plain(
         &self,
         label: &str,
@@ -672,6 +649,38 @@ mod tests {
         let output = console.output_string();
         assert!(output.contains("resources/list"));
         assert!(output.contains("OK"));
+    }
+
+    #[test]
+    fn pair_timing_preserves_method_and_status_in_each_display_mode() {
+        let request = JsonRpcRequest::new("tools/list", None, 1i64);
+        let ok = JsonRpcResponse::success(RequestId::Number(1), json!({}));
+        let error = JsonRpcResponse::error(
+            Some(RequestId::Number(1)),
+            JsonRpcError {
+                code: (-32603).into(),
+                message: "failed".to_owned(),
+                data: None,
+            },
+        );
+        for (context, console, success, failure) in [
+            (DisplayContext::Agent, TestConsole::new(), "[OK]", "[FAIL]"),
+            (DisplayContext::Human, TestConsole::new_rich(), "OK", "FAIL"),
+            (DisplayContext::Human, TestConsole::new(), "[OK]", "[FAIL]"),
+            (DisplayContext::Agent, TestConsole::new_rich(), "[OK]", "[FAIL]"),
+        ] {
+            for (response, label) in [(&ok, success), (&error, failure)] {
+                let mut renderer = RequestResponseRenderer::new(context);
+                let duration = Duration::from_micros(320);
+                renderer.render_pair(&request, response, duration, console.console());
+                assert_eq!(console.output_string(), format!("tools/list {label} 320us"));
+                console.clear();
+                renderer.show_timing = false;
+                renderer.render_pair(&request, response, duration, console.console());
+                assert_eq!(console.output_string(), format!("tools/list {label}"));
+                console.clear();
+            }
+        }
     }
 
     #[test]
@@ -1777,13 +1786,13 @@ mod tests {
     fn json_preview_fails_closed_before_cloning_oversized_values() {
         let mut renderer = RequestResponseRenderer::new(DisplayContext::new_agent());
         renderer.truncate_at = 200;
-        let secret = "oversized-preview-secret-canary";
-        let oversized = json!({"ordinary": format!("{secret}{}", "x".repeat(100_000))});
+        let marker = "oversized-preview-secret-canary";
+        let oversized = json!({"ordinary": format!("{marker}{}", "x".repeat(100_000))});
 
         let preview = renderer.json_preview(&oversized, true);
 
         assert!(preview.contains("payload omitted"));
-        assert!(!preview.contains(secret));
+        assert!(!preview.contains(marker));
     }
 
     #[test]

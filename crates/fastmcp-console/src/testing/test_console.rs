@@ -221,7 +221,9 @@ impl TestConsole {
     pub fn clear(&self) {
         if let Ok(mut buf) = self.buffer.lock() {
             buf.lines.clear();
+            buf.pending.clear();
             buf.raw_lines.clear();
+            buf.raw_pending.clear();
         }
     }
 
@@ -395,6 +397,22 @@ mod tests {
         assert_ne!(tc.output(), [] as [std::string::String; 0]);
         tc.clear();
         assert_eq!(tc.output(), [] as [std::string::String; 0]);
+    }
+
+    #[test]
+    fn clear_discards_partial_output_across_shared_captures() {
+        let tc = TestConsole::new_rich();
+        let shared = tc.clone();
+        let mut writer = BufferWriter(Arc::clone(&tc.buffer));
+        writer.write_all(b"line\n\x1b[31mpartial\x1b[0m").unwrap();
+        assert_eq!(shared.output(), ["line", "partial"]);
+        assert_eq!(shared.raw_output(), ["line", "\x1b[31mpartial\x1b[0m"]);
+        shared.clear();
+        assert!(tc.output().is_empty());
+        assert!(tc.raw_output().is_empty());
+        writer.write_all(b"next\n").unwrap();
+        assert_eq!(shared.output(), ["next"]);
+        assert_eq!(shared.raw_output(), ["next"]);
     }
 
     #[test]
