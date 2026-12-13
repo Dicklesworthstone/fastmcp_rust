@@ -25,17 +25,13 @@ use asupersync::types::Time;
 use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::common_types::ExactNonNegativeJsonNumber;
 use fastmcp_protocol::tasks_extension::{
-    CancelTaskParams, GetTaskParams, GetTaskResult, TASK_CANCEL, TASK_GET, TASK_UPDATE,
-    TASKS_EXTENSION, Task, TaskId, TaskInputLedger, TaskMethodRequest, TaskRequestMeta,
-    UpdateTaskParams,
+    CancelTaskParams, GetTaskParams, TASK_CANCEL, TASK_GET, TASK_UPDATE, TASKS_EXTENSION, Task,
+    TaskInputLedger, TaskMethodRequest, TaskRequestMeta, UpdateTaskParams,
 };
 use fastmcp_protocol::{
-    CoreRequest, CoreResult, ExtensionDirection, FINAL_CLIENT_CAPABILITIES_META_KEY,
-    FINAL_PROTOCOL_VERSION, FinalCoreResult, FinalRequestMeta, JsonRpcMessage, JsonRpcResponse,
-    ProgressMarker, RequestId, ServerDiscoverResult, ServerNotification,
-    decode_strict_jsonrpc_message, decode_strict_jsonrpc_response,
+    CoreRequest, ExtensionDirection, FINAL_CLIENT_CAPABILITIES_META_KEY, FINAL_PROTOCOL_VERSION,
+    FinalRequestMeta, ProgressMarker, RequestId, ServerDiscoverResult,
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::rpc::mcp_sse_limits;
@@ -44,9 +40,11 @@ use super::{
     ClientCredentialsSnapshot, active, admit_resource, authorize, discovery_deadline,
 };
 use crate::http_auth::managed::MAX_MANAGED_MCP_MESSAGE_BYTES;
-use crate::http_auth::managed::tasks::validate_task_input_shapes;
 pub use crate::http_auth::managed::tasks::{
     ManagedTaskEvent, ManagedTaskRequest, ManagedTasksError,
+};
+use crate::http_auth::managed::tasks::{
+    TaskDecoder as Decoder, decode_result, decode_stream_record as decode_record,
 };
 use crate::http_executor::{
     ModernHttpExecutorError, ModernHttpRequest, ModernHttpResponseKind, ModernHttpResponseStream,
@@ -338,12 +336,6 @@ fn require_success(response: &ModernHttpResponseStream) -> Result<(), ManagedTas
     }
 }
 
-enum Decoder {
-    Tool(Box<CoreRequest>),
-    Get(TaskId),
-    Update,
-    Cancel,
-}
 struct Prepared {
     wire: ModernHttpRequest,
     decoder: Decoder,
@@ -755,28 +747,20 @@ impl Write for BoundedBody {
     }
 }
 
-fn response_source(
-    bytes: &[u8],
+fn admit_task_resource(
+    discovery: &CoreRequest,
     id: &RequestId,
+    bytes: &[u8],
     maximum: usize,
-) -> Result<(JsonRpcResponse, String), ManagedTasksError> {
-    let (response, source) = decode_strict_jsonrpc_response(bytes, maximum)
-        .map_err(|_| ManagedTasksError::InvalidResponse)?
-        .into_parts();
-    if !response
-        .id
-        .as_ref()
-        .is_some_and(|actual| actual.correlates_with(id))
-    {
-        return Err(ManagedTasksError::ResponseIdMismatch);
+) -> Result<ServerDiscoverResult, ClientCredentialsTasksError> {
+    // Both task operations and listens may impose a tighter frame limit than
+    // the general machine client. Check it before decoding the shared reply.
+    if bytes.len() > maximum {
+        return Err(ManagedTasksError::InvalidResponse.into());
     }
-    if let Some(error) = &response.error {
-        return Err(ManagedTasksError::Remote {
-            code: error.code.clone(),
-        });
-    }
-    Ok((response, source.ok_or(ManagedTasksError::InvalidResponse)?))
+    Ok(admit_resource(discovery, id, bytes)?)
 }
+
 fn admit_composition(
     discovery: &CoreRequest,
     id: &RequestId,
@@ -784,14 +768,7 @@ fn admit_composition(
     decoder: &Decoder,
     maximum: usize,
 ) -> Result<(), ClientCredentialsTasksError> {
-    admit_resource(discovery, id, bytes)?;
-    let (response, source) = response_source(bytes, id, maximum)?;
-    let CoreResult::Final(FinalCoreResult::Discover(result)) = discovery
-        .decode_response_result(&response, &source)
-        .map_err(|_| ManagedTasksError::InvalidResponse)?
-    else {
-        return Err(ManagedTasksError::Negotiation.into());
-    };
+    let result = admit_task_resource(discovery, id, bytes, maximum)?;
     admit_tasks(&result, decoder)?;
     Ok(())
 }
@@ -819,110 +796,14 @@ fn admit_tasks(
     }
     .map_err(|_| ManagedTasksError::Negotiation)
 }
-fn decode_result(
-    decoder: &Decoder,
-    bytes: &[u8],
-    id: &RequestId,
-    maximum: usize,
-) -> Result<ManagedTaskEvent, ManagedTasksError> {
-    let (response, source) = response_source(bytes, id, maximum)?;
-    match decoder {
-        Decoder::Tool(request) => {
-            if response
-                .result
-                .as_ref()
-                .and_then(|result| result.get("resultType"))
-                .and_then(Value::as_str)
-                == Some("task")
-            {
-                validate_task_input_shapes(&response)?;
-            }
-            let CoreResult::Final(result) = request
-                .decode_response_result(&response, &source)
-                .map_err(|_| ManagedTasksError::InvalidResponse)?
-            else {
-                return Err(ManagedTasksError::InvalidResponse);
-            };
-            match result {
-                FinalCoreResult::ToolsCall { .. }
-                | FinalCoreResult::ToolsCallTask { .. }
-                | FinalCoreResult::ToolsCallInputRequired { .. } => {
-                    Ok(ManagedTaskEvent::ToolResult(Box::new(result)))
-                }
-                _ => Err(ManagedTasksError::InvalidResponse),
-            }
-        }
-        Decoder::Get(expected) => {
-            validate_task_input_shapes(&response)?;
-            let result: GetTaskResult =
-                serde_json::from_str(&source).map_err(|_| ManagedTasksError::InvalidResponse)?;
-            if &result.task.base().task_id != expected {
-                return Err(ManagedTasksError::TaskIdMismatch);
-            }
-            Ok(ManagedTaskEvent::Snapshot(Box::new(result)))
-        }
-        Decoder::Update => serde_json::from_str(&source)
-            .map(ManagedTaskEvent::Updated)
-            .map_err(|_| ManagedTasksError::InvalidResponse),
-        Decoder::Cancel => serde_json::from_str(&source)
-            .map(ManagedTaskEvent::Cancelled)
-            .map_err(|_| ManagedTasksError::InvalidResponse),
-    }
-}
-fn decode_record(
-    decoder: &Decoder,
-    bytes: &[u8],
-    id: &RequestId,
-    maximum: usize,
-    progress: Option<&ProgressMarker>,
-    last_progress: &mut Option<ExactNonNegativeJsonNumber>,
-) -> Result<ManagedTaskEvent, ManagedTasksError> {
-    match decode_strict_jsonrpc_message(bytes, maximum)
-        .map_err(|_| ManagedTasksError::InvalidResponse)?
-    {
-        JsonRpcMessage::Response(_) => decode_result(decoder, bytes, id, maximum),
-        JsonRpcMessage::Request(request) => {
-            if request.id.is_some() {
-                return Err(ManagedTasksError::InvalidResponse);
-            }
-            #[derive(Deserialize)]
-            struct Raw {
-                params: Option<Box<serde_json::value::RawValue>>,
-            }
-            let raw: Raw =
-                serde_json::from_slice(bytes).map_err(|_| ManagedTasksError::InvalidResponse)?;
-            let notification = match raw.params {
-                Some(params) => ServerNotification::decode_with_raw_params(&request, params.get()),
-                None => ServerNotification::decode(&request),
-            }
-            .map_err(|_| ManagedTasksError::InvalidResponse)?;
-            match &notification {
-                ServerNotification::Cancelled(_)
-                | ServerNotification::SubscriptionsAcknowledged(_) => {
-                    return Err(ManagedTasksError::InvalidResponse);
-                }
-                ServerNotification::Progress(update) => {
-                    if progress != Some(&update.progress_token)
-                        || last_progress
-                            .as_ref()
-                            .is_some_and(|last| update.progress.cmp(last).is_le())
-                    {
-                        return Err(ManagedTasksError::InvalidProgress);
-                    }
-                    *last_progress = Some(update.progress.clone());
-                }
-                _ => {}
-            }
-            Ok(ManagedTaskEvent::Notification(Box::new(notification)))
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::super::rpc::tests::{NativeEnd, native_response_for, runtime};
     use super::*;
-    use fastmcp_protocol::ClientCapabilities;
+    use crate::http_auth::managed::tasks::response_source;
+    use fastmcp_protocol::tasks_extension::TaskId;
+    use fastmcp_protocol::{ClientCapabilities, FinalCoreResult};
 
     fn metadata() -> Value {
         task_metadata(FinalRequestMeta::new(ClientCapabilities::default())).unwrap()
@@ -1184,6 +1065,34 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn composed_discovery_keeps_the_callers_exact_frame_limit() {
+        let discovery = CoreRequest::decode(
+            fastmcp_protocol::protocol_policy::ProtocolEra::Modern2026,
+            "server/discover",
+            Some(&json!({"_meta":metadata()})),
+        )
+        .unwrap();
+        let mut bytes = envelope(json!({
+            "resultType":"complete", "supportedVersions":[FINAL_PROTOCOL_VERSION],
+            "ttlMs":0, "cacheScope":"private", "capabilities":{"extensions":{TASKS_EXTENSION:{}}}
+        }));
+        let maximum = bytes.len();
+        let decoder = Decoder::Get(id());
+        let check = |wire: &[u8]| {
+            admit_composition(&discovery, &RequestId::Number(2), wire, &decoder, maximum)
+        };
+        check(&bytes).unwrap();
+        bytes.push(b' ');
+        assert!(matches!(
+            check(&bytes),
+            Err(ClientCredentialsTasksError::Protocol(
+                ManagedTasksError::InvalidResponse
+            ))
+        ));
+        check(&bytes[..maximum]).unwrap();
+    }
+
     #[test]
     fn discovery_requires_tasks_and_validates_optional_auth_and_response_owner() {
         let discovery = CoreRequest::decode(

@@ -23,18 +23,18 @@ use fastmcp_protocol::tasks_extension::{
     TaskMethodRequest, TaskRequestMeta, UpdateTaskParams, UpdateTaskResult,
 };
 use fastmcp_protocol::{
-    CoreRequest, CoreResult, ExtensionDirection, FINAL_CLIENT_CAPABILITIES_META_KEY,
-    FINAL_PROTOCOL_VERSION, FinalCoreResult, FinalRequestMeta, JsonInteger, JsonRpcMessage,
-    JsonRpcResponse, ProgressMarker, RequestId, ServerDiscoverResult, ServerNotification,
-    decode_strict_jsonrpc_message, decode_strict_jsonrpc_response,
+    AdmittedJsonRpcEnvelope, CoreRequest, CoreResult, ExtensionDirection,
+    FINAL_CLIENT_CAPABILITIES_META_KEY, FINAL_PROTOCOL_VERSION, FinalCoreResult, FinalRequestMeta,
+    JsonInteger, JsonRpcMessage, JsonRpcResponse, ProgressMarker, RequestId, ServerDiscoverResult,
+    ServerNotification,
 };
-use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
     MAX_MANAGED_MCP_MESSAGE_BYTES, ManagedOAuthResponse, ManagedOAuthSession,
     ManagedOAuthSseStream, OAuthCredentialSnapshot, OAuthSessionError, deadline_after,
 };
+use crate::http_auth::rpc::{ManagedCoreError, admit_http_notification};
 use crate::http_executor::parameter_headers::{ReviewedToolHeaders, ToolHeaderDispatchError};
 use crate::http_executor::{ModernHttpRequest, ModernHttpResponseKind};
 use crate::sse::SseLimits;
@@ -403,7 +403,7 @@ impl ManagedTasksClient {
             .await?;
         let (envelope, source) = response_source(&bytes, &ids.discovery, self.limits.frame_bytes)?;
         let CoreResult::Final(FinalCoreResult::Discover(discovered)) = discovery
-            .decode_response_result(&envelope, &source)
+            .decode_response_result(&envelope, source)
             .map_err(|_| ManagedTasksError::InvalidResponse)?
         else {
             return Err(ManagedTasksError::InvalidResponse);
@@ -468,8 +468,9 @@ impl ManagedTasksClient {
     }
 }
 
-// Keep large protocol vocabularies and body ownership off the async stack.
-enum TaskDecoder {
+// All authenticated Tasks clients select the decoder from the operation they
+// sent. A Get checks the task identity separately from JSON-RPC correlation.
+pub(in crate::http_auth) enum TaskDecoder {
     Tool(Box<CoreRequest>),
     Get(TaskId),
     Update,
@@ -968,14 +969,23 @@ fn require_json(response: &ManagedOAuthResponse) -> Result<(), ManagedTasksError
     }
 }
 
-fn response_source(
-    bytes: &[u8],
+pub(in crate::http_auth) fn response_source<'a>(
+    bytes: &'a [u8],
     id: &RequestId,
     maximum: usize,
-) -> Result<(JsonRpcResponse, String), ManagedTasksError> {
-    let admitted = decode_strict_jsonrpc_response(bytes, maximum)
+) -> Result<(JsonRpcResponse, &'a str), ManagedTasksError> {
+    let (response, source) = AdmittedJsonRpcEnvelope::new(bytes, maximum)
+        .map_err(|_| ManagedTasksError::InvalidResponse)?
+        .decode_response()
         .map_err(|_| ManagedTasksError::InvalidResponse)?;
-    let (response, source) = admitted.into_parts();
+    correlate_response(response, source, id)
+}
+
+fn correlate_response<'a>(
+    response: JsonRpcResponse,
+    source: Option<&'a str>,
+    id: &RequestId,
+) -> Result<(JsonRpcResponse, &'a str), ManagedTasksError> {
     if !response
         .id
         .as_ref()
@@ -996,9 +1006,7 @@ fn response_source(
 /// JSON admission and correlation checks. The exact result source remains the
 /// input to the existing Task decoder; no number or descriptor is rewritten.
 /// Capability authority is checked separately before host input resolution.
-pub(crate) fn validate_task_input_shapes(
-    response: &JsonRpcResponse,
-) -> Result<(), ManagedTasksError> {
+fn validate_task_input_shapes(response: &JsonRpcResponse) -> Result<(), ManagedTasksError> {
     let result = response
         .result
         .as_ref()
@@ -1017,13 +1025,33 @@ pub(crate) fn validate_task_input_shapes(
     Ok(())
 }
 
-fn decode_result(
+pub(in crate::http_auth) fn decode_result(
     decoder: &TaskDecoder,
     bytes: &[u8],
     id: &RequestId,
     maximum: usize,
 ) -> Result<ManagedTaskEvent, ManagedTasksError> {
     let (response, source) = response_source(bytes, id, maximum)?;
+    decode_correlated_result(decoder, &response, source)
+}
+
+// The SSE decoder already admitted this frame to distinguish a notification
+// from a response. Keep its token paired with the same envelope.
+pub(in crate::http_auth) fn decode_stream_result(
+    decoder: &TaskDecoder,
+    response: JsonRpcResponse,
+    source: Option<&str>,
+    id: &RequestId,
+) -> Result<ManagedTaskEvent, ManagedTasksError> {
+    let (response, source) = correlate_response(response, source, id)?;
+    decode_correlated_result(decoder, &response, source)
+}
+
+fn decode_correlated_result(
+    decoder: &TaskDecoder,
+    response: &JsonRpcResponse,
+    source: &str,
+) -> Result<ManagedTaskEvent, ManagedTasksError> {
     match decoder {
         TaskDecoder::Tool(core) => {
             if response
@@ -1033,10 +1061,10 @@ fn decode_result(
                 .and_then(Value::as_str)
                 == Some("task")
             {
-                validate_task_input_shapes(&response)?;
+                validate_task_input_shapes(response)?;
             }
             let CoreResult::Final(result) = core
-                .decode_response_result(&response, &source)
+                .decode_response_result(response, source)
                 .map_err(|_| ManagedTasksError::InvalidResponse)?
             else {
                 return Err(ManagedTasksError::InvalidResponse);
@@ -1044,24 +1072,24 @@ fn decode_result(
             tool_result(result)
         }
         TaskDecoder::Get(expected) => {
-            validate_task_input_shapes(&response)?;
+            validate_task_input_shapes(response)?;
             let result: GetTaskResult =
-                serde_json::from_str(&source).map_err(|_| ManagedTasksError::InvalidResponse)?;
+                serde_json::from_str(source).map_err(|_| ManagedTasksError::InvalidResponse)?;
             if &result.task.base().task_id != expected {
                 return Err(ManagedTasksError::TaskIdMismatch);
             }
             Ok(ManagedTaskEvent::Snapshot(Box::new(result)))
         }
-        TaskDecoder::Update => serde_json::from_str(&source)
+        TaskDecoder::Update => serde_json::from_str(source)
             .map(ManagedTaskEvent::Updated)
             .map_err(|_| ManagedTasksError::InvalidResponse),
-        TaskDecoder::Cancel => serde_json::from_str(&source)
+        TaskDecoder::Cancel => serde_json::from_str(source)
             .map(ManagedTaskEvent::Cancelled)
             .map_err(|_| ManagedTasksError::InvalidResponse),
     }
 }
 
-fn decode_stream_record(
+pub(in crate::http_auth) fn decode_stream_record(
     decoder: &TaskDecoder,
     bytes: &[u8],
     id: &RequestId,
@@ -1069,43 +1097,19 @@ fn decode_stream_record(
     progress: Option<&ProgressMarker>,
     last_progress: &mut Option<ExactNonNegativeJsonNumber>,
 ) -> Result<ManagedTaskEvent, ManagedTasksError> {
-    let message = decode_strict_jsonrpc_message(bytes, maximum)
+    let (message, source) = JsonRpcMessage::decode_strict_with_source(bytes, maximum)
         .map_err(|_| ManagedTasksError::InvalidResponse)?;
     match message {
-        JsonRpcMessage::Response(_) => decode_result(decoder, bytes, id, maximum),
+        JsonRpcMessage::Response(response) => decode_stream_result(decoder, response, source, id),
         JsonRpcMessage::Request(request) => {
-            if request.id.is_some() {
-                return Err(ManagedTasksError::InvalidResponse);
-            }
-            // The protocol's notification codec owns field/direction admission;
-            // pass the retained params substring to preserve exact progress.
-            #[derive(Deserialize)]
-            struct RawParams {
-                params: Option<Box<serde_json::value::RawValue>>,
-            }
-            let raw: RawParams =
-                serde_json::from_slice(bytes).map_err(|_| ManagedTasksError::InvalidResponse)?;
-            let notification = match raw.params {
-                Some(raw) => ServerNotification::decode_with_raw_params(&request, raw.get()),
-                None => ServerNotification::decode(&request),
-            }
-            .map_err(|_| ManagedTasksError::InvalidResponse)?;
-            match &notification {
-                ServerNotification::Cancelled(_)
-                | ServerNotification::SubscriptionsAcknowledged(_) => {
-                    return Err(ManagedTasksError::InvalidResponse);
-                }
-                ServerNotification::Progress(update) => {
-                    if progress != Some(&update.progress_token)
-                        || last_progress
-                            .as_ref()
-                            .is_some_and(|last| update.progress.cmp(last).is_le())
-                    {
-                        return Err(ManagedTasksError::InvalidProgress);
-                    }
-                    *last_progress = Some(update.progress.clone());
-                }
-                _ => {}
+            let notification =
+                admit_http_notification(source, &request, progress, last_progress.as_ref())
+                    .map_err(|error| match error {
+                        ManagedCoreError::InvalidProgress => ManagedTasksError::InvalidProgress,
+                        _ => ManagedTasksError::InvalidResponse,
+                    })?;
+            if let ServerNotification::Progress(update) = &notification {
+                *last_progress = Some(update.progress.clone());
             }
             Ok(ManagedTaskEvent::Notification(Box::new(notification)))
         }
@@ -1650,6 +1654,47 @@ mod tests {
             tasks_metadata(conflicting),
             Err(ManagedTasksError::Negotiation)
         ));
+    }
+
+    #[test]
+    fn task_stream_reuses_admitted_result_and_preserves_progress_on_refusal() {
+        let decoder = TaskDecoder::Get(task_id());
+        let owned = ProgressMarker::String("owned".to_owned());
+        let mut last = None;
+        let mut admit = |bytes: &[u8], id: &RequestId| {
+            decode_stream_record(&decoder, bytes, id, 4096, Some(&owned), &mut last)
+        };
+        let id = RequestId::Number(2);
+        let progress = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"owned","progress":1.20E+4}}"#;
+        assert!(matches!(
+            admit(progress, &id),
+            Ok(ManagedTaskEvent::Notification(_))
+        ));
+        let foreign = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"other","progress":12001}}"#;
+        assert!(matches!(
+            admit(foreign, &id),
+            Err(ManagedTasksError::InvalidProgress)
+        ));
+        let invalid = envelope(r#"{"resultType":"complete","status":"input_required"}"#);
+        assert!(matches!(
+            admit(&invalid, &RequestId::String("2".to_owned())),
+            Err(ManagedTasksError::ResponseIdMismatch)
+        ));
+        assert!(matches!(
+            admit(&invalid, &id),
+            Err(ManagedTasksError::InvalidResponse)
+        ));
+        let duplicate = br#"{"jsonrpc":"2.0","id":2,"result":{},"res\u0075lt":{}}"#;
+        assert!(matches!(
+            admit(duplicate, &id),
+            Err(ManagedTasksError::InvalidResponse)
+        ));
+        let valid = br#"{"jsonrpc":"2.0","id":2,"res\u0075lt":{"resultType":"complete","taskId":"task-one","status":"working","createdAt":"2026-09-16T00:00:00Z","lastUpdatedAt":"2026-09-16T00:00:00Z","ttlMs":60000}}"#;
+        assert!(matches!(
+            admit(valid, &id),
+            Ok(ManagedTaskEvent::Snapshot(result)) if result.task.base().task_id == task_id()
+        ));
+        assert_eq!(last.as_ref().unwrap().as_str(), "1.20E+4");
     }
 
     #[test]

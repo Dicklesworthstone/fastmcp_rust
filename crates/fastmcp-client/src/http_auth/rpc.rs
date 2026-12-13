@@ -26,11 +26,10 @@ use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::common_types::ExactNonNegativeJsonNumber;
 use fastmcp_protocol::protocol_policy::ProtocolEra;
 use fastmcp_protocol::{
-    CoreRequest, CoreResult, FINAL_CLIENT_CAPABILITIES_META_KEY, FINAL_PROTOCOL_VERSION,
-    JsonInteger, JsonRpcMessage, JsonRpcRequest, ProgressMarker, RequestId, ServerNotification,
-    decode_strict_jsonrpc_message, decode_strict_jsonrpc_response,
+    AdmittedJsonRpcEnvelope, CoreRequest, CoreResult, FINAL_CLIENT_CAPABILITIES_META_KEY,
+    FINAL_PROTOCOL_VERSION, JsonInteger, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse,
+    ProgressMarker, RequestId, ServerNotification,
 };
-use serde::Deserialize;
 
 use super::managed::{
     ManagedOAuthResponse, ManagedOAuthSession, ManagedOAuthSseStream, OAuthCredentialSnapshot,
@@ -591,8 +590,9 @@ impl CoreDecoder {
         {
             return Err(ManagedCoreError::ResponseByteLimit);
         }
-        let message = decode_strict_jsonrpc_message(frame, self.limits.frame_bytes)
-            .map_err(|_| ManagedCoreError::InvalidResponse)?;
+        let (message, source) =
+            JsonRpcMessage::decode_strict_with_source(frame, self.limits.frame_bytes)
+                .map_err(|_| ManagedCoreError::InvalidResponse)?;
         let event = match message {
             JsonRpcMessage::Response(response) => {
                 if !response
@@ -618,13 +618,10 @@ impl CoreDecoder {
                 {
                     return Err(ManagedCoreError::UnsupportedResult);
                 }
-                let admission = decode_strict_jsonrpc_response(frame, self.limits.frame_bytes)
-                    .map_err(|_| ManagedCoreError::InvalidResponse)?;
-                let (response, source) = admission.into_parts();
                 let source = source.ok_or(ManagedCoreError::InvalidResult)?;
                 let result = self
                     .request
-                    .decode_response_result(&response, &source)
+                    .decode_response_result(&response, source)
                     .map_err(|_| ManagedCoreError::InvalidResult)?;
                 ManagedCoreEvent::Result(Box::new(result))
             }
@@ -636,7 +633,7 @@ impl CoreDecoder {
                     return Err(ManagedCoreError::NotificationLimit);
                 }
                 let notification = admit_http_notification(
-                    frame,
+                    source,
                     &request,
                     self.progress_marker.as_ref(),
                     self.last_progress.as_ref(),
@@ -653,13 +650,34 @@ impl CoreDecoder {
     }
 }
 
+// Finite JSON callers can inspect an error only after checking its owner.
+// Borrow any success token even when the caller only accepts a refusal.
+pub(super) fn correlated_http_response<'a>(
+    frame: &'a [u8],
+    request_id: &RequestId,
+    maximum: usize,
+) -> Result<(JsonRpcResponse, Option<&'a str>), ManagedCoreError> {
+    let (response, source) = AdmittedJsonRpcEnvelope::new(frame, maximum)
+        .map_err(|_| ManagedCoreError::InvalidResponse)?
+        .decode_response()
+        .map_err(|_| ManagedCoreError::InvalidResponse)?;
+    if !response
+        .id
+        .as_ref()
+        .is_some_and(|id| id.correlates_with(request_id))
+    {
+        return Err(ManagedCoreError::ResponseIdMismatch);
+    }
+    Ok((response, source))
+}
+
 // Shared by ordinary core and explicitly negotiated Task response streams.
 // Callers first admit the same frame through bounded, duplicate-aware raw
 // JSON-RPC decoding and check their own byte/count budgets. This function does
 // not mutate progress or quotas: only the owning decoder commits those after
 // successful admission. A subscription needs its separate filter/ID decoder.
 pub(crate) fn admit_http_notification(
-    frame: &[u8],
+    raw_params: Option<&str>,
     request: &JsonRpcRequest,
     progress_marker: Option<&ProgressMarker>,
     last_progress: Option<&ExactNonNegativeJsonNumber>,
@@ -667,14 +685,8 @@ pub(crate) fn admit_http_notification(
     if request.id.is_some() {
         return Err(ManagedCoreError::UnexpectedNotification);
     }
-    #[derive(Deserialize)]
-    struct RawNotification {
-        params: Option<Box<serde_json::value::RawValue>>,
-    }
-    let raw: RawNotification =
-        serde_json::from_slice(frame).map_err(|_| ManagedCoreError::InvalidResponse)?;
-    let notification = match raw.params {
-        Some(params) => ServerNotification::decode_with_raw_params(request, params.get()),
+    let notification = match raw_params {
+        Some(params) => ServerNotification::decode_with_raw_params(request, params),
         None => ServerNotification::decode(request),
     }
     .map_err(|_| ManagedCoreError::UnexpectedNotification)?;
@@ -1034,6 +1046,50 @@ mod tests {
             json_decoder.admit(notification, false),
             Err(ManagedCoreError::UnexpectedNotification)
         ));
+    }
+
+    #[test]
+    fn checked_progress_preserves_exact_source_and_rejects_ambiguous_neighbors() {
+        let mut state = decoder("tools/call", json!({"name":"echo"}));
+        state.progress_marker = Some(ProgressMarker::String("owned".to_owned()));
+        let first = br#"{"jsonrpc":"2.0","method":"notifications/progress","p\u0061rams":{"progressToken":"owned","progress":1.20E+4}}"#;
+        assert!(matches!(
+            state.admit(first, true),
+            Ok(ManagedCoreEvent::Notification(notification))
+                if matches!(&*notification, ServerNotification::Progress(update)
+                    if update.progress.as_str() == "1.20E+4")
+        ));
+        let duplicate = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"owned","progress":12001,"progr\u0065ss":12002}}"#;
+        assert!(matches!(
+            state.admit(duplicate, true),
+            Err(ManagedCoreError::InvalidResponse)
+        ));
+        for missing in [
+            r#"{"jsonrpc":"2.0","method":"notifications/progress"}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":null}"#,
+        ] {
+            assert!(matches!(
+                state.admit(missing.as_bytes(), true),
+                Err(ManagedCoreError::UnexpectedNotification)
+            ));
+        }
+        let equal = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"owned","progress":12000}}"#;
+        assert!(matches!(
+            state.admit(equal, true),
+            Err(ManagedCoreError::InvalidProgress)
+        ));
+        assert_eq!(state.last_progress.as_ref().unwrap().as_str(), "1.20E+4");
+        assert_eq!((state.bytes, state.notifications), (first.len(), 1));
+        let next = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"owned","progress":12001}}"#;
+        assert!(matches!(
+            state.admit(next, true),
+            Ok(ManagedCoreEvent::Notification(_))
+        ));
+        assert_eq!(state.last_progress.as_ref().unwrap().as_str(), "12001");
+        assert_eq!(
+            (state.bytes, state.notifications),
+            (first.len() + next.len(), 2)
+        );
     }
 
     #[test]

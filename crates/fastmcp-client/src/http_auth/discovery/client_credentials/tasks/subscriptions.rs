@@ -19,19 +19,16 @@ use fastmcp_protocol::protocol_policy::ProtocolEra;
 use fastmcp_protocol::tasks_extension::{
     TASK_STATUS_NOTIFICATION, TASK_SUBSCRIPTION_IDS_KEY, task_subscription_ids,
 };
-use fastmcp_protocol::{
-    CoreRequest, CoreResult, ExtensionDirection, FinalCoreResult, RequestId, SubscriptionFilter,
-};
+use fastmcp_protocol::{CoreRequest, ExtensionDirection, RequestId, SubscriptionFilter};
 use serde_json::{Value, json};
 
 use super::super::rpc::mcp_sse_limits;
 use super::super::{
-    ClientCredentialsError, ClientCredentialsSnapshot, active, admit_resource, authorize,
-    discovery_deadline,
+    ClientCredentialsError, ClientCredentialsSnapshot, active, authorize, discovery_deadline,
 };
 use super::{
-    ClientCredentialsTasksClient, ClientCredentialsTasksError, ManagedTasksError, encode,
-    require_success, response_source,
+    ClientCredentialsTasksClient, ClientCredentialsTasksError, ManagedTasksError,
+    admit_task_resource, encode, require_success,
 };
 use crate::http_auth::managed::MAX_MANAGED_MCP_MESSAGE_BYTES;
 use crate::http_executor::{
@@ -433,14 +430,7 @@ fn admit_subscription_discovery(
     maximum: usize,
 ) -> Result<(), ClientCredentialsTasksError> {
     // This validates the auth declaration, optional advertisement and version.
-    admit_resource(discovery, id, bytes)?;
-    let (response, source) = response_source(bytes, id, maximum)?;
-    let CoreResult::Final(FinalCoreResult::Discover(result)) = discovery
-        .decode_response_result(&response, &source)
-        .map_err(|_| ManagedTasksError::InvalidResponse)?
-    else {
-        return Err(ManagedTasksError::Negotiation.into());
-    };
+    let result = admit_task_resource(discovery, id, bytes, maximum)?;
     crate::admit_final_tasks_discovery_surface(
         &result,
         TASK_STATUS_NOTIFICATION,

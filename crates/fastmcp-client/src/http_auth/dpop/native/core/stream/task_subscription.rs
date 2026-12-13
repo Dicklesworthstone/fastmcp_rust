@@ -19,10 +19,8 @@ use fastmcp_protocol::{
     CoreRequest, CoreResult, ExtensionDirection, FINAL_CLIENT_CAPABILITIES_META_KEY,
     FINAL_PROTOCOL_VERSION, FINAL_SUBSCRIPTION_ID_META_KEY, FinalCoreResult, FinalRequestMeta,
     FinalSubscriptionsAcknowledgedNotificationParams, JsonRpcMessage, RequestId,
-    ServerNotification, SubscriptionFilter, decode_strict_jsonrpc_message,
-    decode_strict_jsonrpc_response,
+    ServerNotification, SubscriptionFilter,
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::super::tasks::{DpopTasksError, ManagedTasksError};
@@ -402,7 +400,7 @@ impl StreamDecoder<DpopTaskSubscriptionEvent> for TaskSubscriptionDecoder {
         if !allow_notification {
             return Err(json_subscription_error(frame, &self.id, self.limits).into());
         }
-        let message = decode_strict_jsonrpc_message(frame, maximum)
+        let (message, source) = JsonRpcMessage::decode_strict_with_source(frame, maximum)
             .map_err(|_| ManagedCoreError::InvalidResponse)?;
         let mut accepted = None;
         let event = match message {
@@ -420,13 +418,10 @@ impl StreamDecoder<DpopTaskSubscriptionEvent> for TaskSubscriptionDecoder {
                 if self.accepted.is_none() {
                     return Err(ManagedCoreError::UnexpectedNotification.into());
                 }
-                let (response, source) = decode_strict_jsonrpc_response(frame, maximum)
-                    .map_err(|_| ManagedCoreError::InvalidResponse)?
-                    .into_parts();
                 let source = source.ok_or(ManagedCoreError::InvalidResult)?;
                 let result = self
                     .request
-                    .decode_response_result(&response, &source)
+                    .decode_response_result(&response, source)
                     .map_err(|_| ManagedCoreError::InvalidResult)?;
                 if !matches!(
                     &result,
@@ -444,7 +439,7 @@ impl StreamDecoder<DpopTaskSubscriptionEvent> for TaskSubscriptionDecoder {
                     if self.accepted.is_none() {
                         return Err(ManagedCoreError::UnexpectedNotification.into());
                     }
-                    admit_cancelled(frame, &self.id, maximum)?;
+                    admit_cancelled(&request, &self.id)?;
                     self.terminal = true;
                     self.bytes += frame.len();
                     return Ok(StreamEvent::Result(Err(
@@ -478,14 +473,9 @@ impl StreamDecoder<DpopTaskSubscriptionEvent> for TaskSubscriptionDecoder {
                     }
                     DpopTaskSubscriptionEvent::Task(notification)
                 } else {
-                    #[derive(Deserialize)]
-                    struct RawNotification {
-                        params: Box<serde_json::value::RawValue>,
-                    }
-                    let raw: RawNotification = serde_json::from_slice(frame)
-                        .map_err(|_| ManagedCoreError::InvalidResponse)?;
+                    let params = source.ok_or(ManagedCoreError::InvalidResponse)?;
                     let notification =
-                        ServerNotification::decode_with_raw_params(&request, raw.params.get())
+                        ServerNotification::decode_with_raw_params(&request, params)
                             .map_err(|_| ManagedCoreError::UnexpectedNotification)?;
                     let ServerNotification::SubscriptionsAcknowledged(ack) = notification else {
                         return Err(ManagedCoreError::UnexpectedNotification.into());
