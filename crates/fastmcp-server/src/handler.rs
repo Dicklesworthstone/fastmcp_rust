@@ -1072,23 +1072,45 @@ pub struct FinalSampling {
     parameters: FinalEmbeddedCreateMessageParams,
 }
 
+// Apply the same check to the convenience constructor and to descriptors
+// returned directly by a handler, including an explicitly empty tools list.
+pub(crate) fn require_final_sampling_capability(
+    context: &McpContext,
+    parameters: &FinalEmbeddedCreateMessageParams,
+) -> McpResult<()> {
+    if !context.client_supports_sampling() {
+        return Err(McpError::invalid_request(
+            "Final sampling is not advertised by the client",
+        ));
+    }
+    if (parameters.tools.is_some() || parameters.tool_choice.is_some())
+        && context
+            .client_capabilities()
+            .is_none_or(|caps| caps.sampling_tools.is_none())
+    {
+        return Err(McpError::invalid_request(
+            "Final sampling tools are not advertised by the client",
+        ));
+    }
+    Ok(())
+}
+
 impl FinalSampling {
     fn new(
         context: &McpContext,
         input_key: impl Into<String>,
         parameters: FinalEmbeddedCreateMessageParams,
     ) -> McpResult<Self> {
-        if !context.client_supports_sampling() {
-            return Err(McpError::invalid_request(
-                "Final sampling is not advertised by the client",
-            ));
-        }
+        require_final_sampling_capability(context, &parameters)?;
         let input_key = input_key.into();
         if input_key.is_empty() {
             return Err(McpError::invalid_params(
                 "Final sampling input key must not be empty",
             ));
         }
+        parameters
+            .validate_for_input_requests()
+            .map_err(|error| McpError::invalid_params(error.to_string()))?;
         Ok(Self {
             input_key,
             parameters,
@@ -7629,8 +7651,10 @@ mod tests {
 
     #[test]
     fn final_sampling_context_preserves_tool_choice_and_tool_use() {
-        let context = McpContext::new(Cx::for_testing(), 71)
-            .with_client_capabilities(fastmcp_core::ClientCapabilityInfo::new().with_sampling());
+        let context = McpContext::new(Cx::for_testing(), 71).with_client_capabilities(
+            fastmcp_core::ClientCapabilityInfo::new()
+                .with_sampling_capabilities(None, Some(serde_json::Map::new())),
+        );
         let input_required = context
             .final_sampling("sample", final_sampling_parameters_for_test())
             .expect("advertised sampling builds final MRTR input")
@@ -7653,8 +7677,10 @@ mod tests {
     #[test]
     fn final_sampling_context_rejects_only_removed_sampling_capability() {
         let parameters = final_sampling_parameters_for_test();
-        let admitted = McpContext::new(Cx::for_testing(), 72)
-            .with_client_capabilities(fastmcp_core::ClientCapabilityInfo::new().with_sampling());
+        let admitted = McpContext::new(Cx::for_testing(), 72).with_client_capabilities(
+            fastmcp_core::ClientCapabilityInfo::new()
+                .with_sampling_capabilities(None, Some(serde_json::Map::new())),
+        );
         assert!(
             admitted
                 .final_sampling("sample", parameters.clone())
@@ -7666,6 +7692,35 @@ mod tests {
             .final_sampling("sample", parameters)
             .expect_err("removing only sampling capability rejects final sampling");
         assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn final_sampling_context_distinguishes_plain_and_tool_requests() {
+        let basic = McpContext::new(Cx::for_testing(), 72)
+            .with_client_capabilities(fastmcp_core::ClientCapabilityInfo::new().with_sampling());
+        let enabled = McpContext::new(Cx::for_testing(), 72).with_client_capabilities(
+            fastmcp_core::ClientCapabilityInfo::new()
+                .with_sampling_capabilities(None, Some(serde_json::Map::new())),
+        );
+        let plain = serde_json::json!({
+            "maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"hi"}}]
+        });
+        basic
+            .final_sampling("sample", serde_json::from_value(plain.clone()).unwrap())
+            .unwrap()
+            .into_input_required()
+            .unwrap();
+        for (key, value) in [
+            ("tools", serde_json::json!([])),
+            ("toolChoice", serde_json::json!({})),
+        ] {
+            let mut wire = plain.clone();
+            wire[key] = value;
+            let params = serde_json::from_value::<FinalEmbeddedCreateMessageParams>(wire).unwrap();
+            let error = basic.final_sampling("sample", params.clone()).unwrap_err();
+            assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidRequest);
+            enabled.final_sampling("sample", params).unwrap();
+        }
     }
 
     #[test]

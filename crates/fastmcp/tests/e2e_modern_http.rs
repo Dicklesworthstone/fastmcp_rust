@@ -10745,7 +10745,7 @@ fn e2e_public_http_result_verbs_return_live_input_required() {
     let cx = Cx::for_request();
     let server = spawn_modern_sampling_http_server();
     let mut capabilities = ClientCapabilities::default();
-    capabilities.sampling = Some(Default::default());
+    capabilities.sampling = Some(fastmcp_rust::SamplingCapability::default().with_tools());
     capabilities.roots = serde_json::from_value(json!({})).expect("roots capability is valid");
     capabilities.elicitation = serde_json::from_value(json!({"form": {}, "url": {}}))
         .expect("form and url elicitation capabilities are valid");
@@ -26084,7 +26084,7 @@ fn e2e_public_http_as_proxy_forwards_inbound_sampling_capability() {
     let prefixed_roots = format!("ext/{PUBLIC_HTTP_ROOTS_TOOL_NAME}");
 
     let mut capabilities = ClientCapabilities::default();
-    capabilities.sampling = Some(Default::default());
+    capabilities.sampling = Some(fastmcp_rust::SamplingCapability::default().with_tools());
     capabilities.roots = serde_json::from_value(json!({})).expect("roots capability is valid");
     capabilities.elicitation = serde_json::from_value(json!({"form": {}, "url": {}}))
         .expect("form and url elicitation capabilities are valid");
@@ -45055,7 +45055,7 @@ mod live_websocket_bind {
             .await
             .expect("public bind_websocket MRTR must complete RFC 6455 upgrade");
             let mut capabilities = ClientCapabilities::default();
-            capabilities.sampling = Some(Default::default());
+            capabilities.sampling = Some(fastmcp_rust::SamplingCapability::default().with_tools());
             capabilities.roots =
                 serde_json::from_value(json!({})).expect("roots capability is valid");
             capabilities.elicitation = serde_json::from_value(json!({"form": {}, "url": {}}))
@@ -51392,7 +51392,7 @@ mod live_websocket_bind {
                 .expect("public ModernOnly bind_websocket as_proxy sampling serve must be admitted");
 
             let mut capabilities = ClientCapabilities::default();
-            capabilities.sampling = Some(Default::default());
+            capabilities.sampling = Some(fastmcp_rust::SamplingCapability::default().with_tools());
             capabilities.roots = serde_json::from_value(json!({})).expect("roots capability is valid");
             capabilities.elicitation = serde_json::from_value(json!({"form": {}, "url": {}}))
                 .expect("form and url elicitation capabilities are valid");

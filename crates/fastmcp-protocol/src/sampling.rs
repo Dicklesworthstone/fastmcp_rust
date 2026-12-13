@@ -270,9 +270,7 @@ impl SamplingToolLoop {
         limits: SamplingToolLoopLimits,
     ) -> Result<Self, SamplingToolLoopError> {
         let usage = wire_usage(&request, limits.byte_ceiling)?;
-        if request.messages.is_empty()
-            || request.temperature.is_some_and(|value| !value.is_finite())
-        {
+        if request.messages.is_empty() || !request.valid_sampling_numbers() {
             return Err(SamplingToolLoopError::InvalidRequest);
         }
         let schemas = admit_tool_catalog(&request)?;
@@ -585,6 +583,19 @@ impl PartialEq for SamplingToolOffer {
 
 impl Eq for SamplingToolOffer {}
 
+impl SamplingToolOffer {
+    /// Check tool calls against this offer after admitting the original
+    /// response shape. A registry can do this once it knows the response key.
+    pub fn validate_calls(
+        &self,
+        answer: &FinalCreateMessageResult,
+    ) -> Result<(), FinalInputResponseCorrelationError> {
+        answer
+            .validate_tool_turn(Some(self))
+            .map_err(|_| FinalInputResponseCorrelationError::InvalidSamplingContent)
+    }
+}
+
 impl fmt::Debug for SamplingToolOffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SamplingToolOffer")
@@ -594,6 +605,49 @@ impl fmt::Debug for SamplingToolOffer {
 }
 
 impl FinalEmbeddedCreateMessageParams {
+    // Wire admission checks the original decimal lexemes. A host can also
+    // construct or edit the typed floating-point values directly.
+    fn valid_sampling_numbers(&self) -> bool {
+        if self.temperature.is_some_and(|value| !value.is_finite()) {
+            return false;
+        }
+        let Some(preferences) = &self.model_preferences else {
+            return true;
+        };
+        [
+            preferences.cost_priority,
+            preferences.speed_priority,
+            preferences.intelligence_priority,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|value| (0.0..=1.0).contains(&value))
+    }
+
+    /// Validate an authored descriptor before conversion to an inputRequests
+    /// map can discard duplicate members or turn nonfinite values into null.
+    /// Four containers enclose params in a JSON-RPC input-required result.
+    pub fn validate_for_input_requests(
+        &self,
+    ) -> Result<SamplingToolOffer, FinalInputResponseCorrelationError> {
+        let invalid = FinalInputResponseCorrelationError::InvalidInputRequest;
+        if !self.valid_sampling_numbers() {
+            return Err(invalid);
+        }
+        crate::jsonrpc::measure_admitted_value(
+            self,
+            fastmcp_core::limits::HARD_JSON_RPC_MAX_BODY_BYTES,
+            4,
+        )
+        .map_err(|_| invalid)?;
+        for message in &self.messages {
+            for block in blocks(&message.content) {
+                block.validate_content().map_err(|_| invalid)?;
+            }
+        }
+        self.tool_offer()
+    }
+
     pub(crate) fn validate_tool_catalog(&self) -> Result<(), SamplingToolLoopError> {
         admit_tool_catalog(self).map(drop)
     }
@@ -616,6 +670,13 @@ impl FinalEmbeddedCreateMessageParams {
 }
 
 impl FinalCreateMessageResult {
+    /// Check original typed members before a server converts an answer to
+    /// JSON. The registry still needs to check the offer at the matching key.
+    pub fn validate_input_response_shape(&self) -> Result<(), FinalInputResponseCorrelationError> {
+        self.validate_embedded_answer(fastmcp_core::limits::HARD_JSON_RPC_MAX_BODY_BYTES, 3)
+            .map_err(|_| FinalInputResponseCorrelationError::InvalidSamplingContent)
+    }
+
     /// Check a locally authored sampling answer before converting it into a
     /// map. The enclosing JSON-RPC request, params and inputResponses object
     /// already consume three levels of nesting. The caller still checks the
@@ -624,9 +685,8 @@ impl FinalCreateMessageResult {
         &self,
         offer: &SamplingToolOffer,
     ) -> Result<(), FinalInputResponseCorrelationError> {
-        self.validate_embedded_answer(fastmcp_core::limits::HARD_JSON_RPC_MAX_BODY_BYTES, 3)
-            .and_then(|()| self.validate_tool_turn(Some(offer)))
-            .map_err(|_| FinalInputResponseCorrelationError::InvalidSamplingContent)
+        self.validate_input_response_shape()?;
+        offer.validate_calls(self)
     }
 
     // A model may ask for tools. Only a subsequent history message may
@@ -1072,6 +1132,37 @@ mod tests {
         let reply = response(media);
         run.accept_response(reply.clone()).unwrap();
         assert_eq!(run.result(), Some(&reply));
+    }
+
+    #[test]
+    fn typed_sampling_priorities_are_checked_before_issue_or_execution() {
+        let mut params = request();
+        params.model_preferences = Some(crate::ModelPreferences {
+            cost_priority: Some(0.0),
+            speed_priority: Some(1.0),
+            intelligence_priority: Some(0.5),
+            ..Default::default()
+        });
+        params.validate_for_input_requests().unwrap();
+        SamplingToolLoop::new(params.clone(), SamplingToolLoopLimits::default()).unwrap();
+        for field in 0..4 {
+            let mut edited = params.clone();
+            let preferences = edited.model_preferences.as_mut().unwrap();
+            match field {
+                0 => preferences.cost_priority = Some(-f64::EPSILON),
+                1 => preferences.speed_priority = Some(1.0 + f64::EPSILON),
+                2 => preferences.intelligence_priority = Some(f64::NAN),
+                _ => edited.temperature = Some(f64::INFINITY),
+            }
+            assert_eq!(
+                edited.validate_for_input_requests(),
+                Err(FinalInputResponseCorrelationError::InvalidInputRequest)
+            );
+            assert_eq!(
+                SamplingToolLoop::new(edited, SamplingToolLoopLimits::default()).unwrap_err(),
+                SamplingToolLoopError::InvalidRequest
+            );
+        }
     }
 
     #[test]

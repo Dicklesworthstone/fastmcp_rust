@@ -12,8 +12,8 @@ use crate::FinalTaskRuntime;
 use crate::Session;
 use crate::auth::AuthRequest;
 use crate::bidirectional::{
-    MrtrCompletedInputs, MrtrExchangeBinding, MrtrExchangeRegistry, MrtrInputKind,
-    MrtrInputRequest, MrtrInputRequests, MrtrInputRequired, MrtrRetry,
+    MrtrCompletedInputs, MrtrExchangeBinding, MrtrExchangeRegistry, MrtrInputRequest,
+    MrtrInputRequests, MrtrInputRequired, MrtrRetry,
 };
 use crate::handler::{
     BidirectionalSenders, BoxFuture, FinalMethodOutcome, FinalResourceReadCacheHintProvenance,
@@ -885,12 +885,8 @@ fn handler_mrtr_input_requests(
                 let value = exact_json_to_serde(&member.value)
                     .map_err(|_| McpError::invalid_params("invalid MRTR input request"))?;
                 let request = MrtrInputRequest::from_wire(&value)?;
-                if request.kind() == MrtrInputKind::Sampling
-                    && !request_ctx.client_supports_sampling()
-                {
-                    return Err(McpError::invalid_request(
-                        "Final sampling is not advertised by the client",
-                    ));
+                if let Some(params) = request.sampling_params() {
+                    crate::handler::require_final_sampling_capability(request_ctx, params)?;
                 }
                 Ok((member.name.clone(), request))
             })
@@ -25640,7 +25636,10 @@ mod router_tests {
             &connection,
         )
         .request_context()
-        .with_client_capabilities(ClientCapabilityInfo::new().with_sampling());
+        .with_client_capabilities(
+            ClientCapabilityInfo::new()
+                .with_sampling_capabilities(None, Some(serde_json::Map::new())),
+        );
         let admitted = block_on(router.dispatch_stateless(&admitted_context, &request))
             .expect("sampling capability admits final MRTR sampling");
         assert_eq!(admitted["resultType"], "input_required");
@@ -25652,6 +25651,19 @@ mod router_tests {
             admitted["inputRequests"]["sample"]["params"]["messages"][0]["content"]["type"],
             "tool_use"
         );
+        assert_eq!(router.mrtr_exchanges.active_len(), 1);
+
+        let basic_context = InboundRequestContext::with_modern_connection(
+            cx.clone(),
+            945,
+            InboundRequestTransport::Memory,
+            &connection,
+        )
+        .request_context()
+        .with_client_capabilities(ClientCapabilityInfo::new().with_sampling());
+        let basic = block_on(router.dispatch_stateless(&basic_context, &request))
+            .expect_err("handler-authored tools require the nested capability");
+        assert_eq!(basic.code, McpErrorCode::InvalidRequest);
         assert_eq!(router.mrtr_exchanges.active_len(), 1);
 
         let removed_capability_context = InboundRequestContext::with_modern_connection(
@@ -25669,7 +25681,7 @@ mod router_tests {
             1,
             "the one-field capability removal cannot mutate the admitted registry"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[test]

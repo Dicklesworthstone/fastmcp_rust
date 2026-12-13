@@ -1221,7 +1221,10 @@ pub enum DualEraSamplingParams {
 enum MrtrInputParams {
     LegacyElicitation(fastmcp_protocol::ElicitRequestParams),
     FinalElicitation(fastmcp_protocol::FinalEmbeddedElicitationParams),
-    FinalSampling(fastmcp_protocol::FinalEmbeddedCreateMessageParams),
+    FinalSampling {
+        params: fastmcp_protocol::FinalEmbeddedCreateMessageParams,
+        offer: fastmcp_protocol::sampling::SamplingToolOffer,
+    },
     Json(serde_json::Value),
 }
 
@@ -1275,15 +1278,24 @@ impl MrtrInputRequest {
     ///
     /// # Errors
     ///
-    /// Returns an internal error only if its protocol parameters cannot be
-    /// represented as JSON.
+    /// Rejects a malformed descriptor before it can enter an exchange.
     pub fn sampling(params: fastmcp_protocol::FinalEmbeddedCreateMessageParams) -> McpResult<Self> {
-        serde_json::to_value(&params)
-            .map_err(|_| McpError::internal_error(REQUEST_PAYLOAD_ERROR))?;
+        let offer = params
+            .validate_for_input_requests()
+            .map_err(|_| McpError::invalid_params(MRTR_INPUT_MAP_ERROR))?;
         Ok(Self {
             kind: MrtrInputKind::Sampling,
-            params: Some(MrtrInputParams::FinalSampling(params)),
+            params: Some(MrtrInputParams::FinalSampling { params, offer }),
         })
+    }
+
+    pub(crate) fn sampling_params(
+        &self,
+    ) -> Option<&fastmcp_protocol::FinalEmbeddedCreateMessageParams> {
+        match &self.params {
+            Some(MrtrInputParams::FinalSampling { params, .. }) => Some(params),
+            _ => None,
+        }
     }
 
     /// Creates a final roots input descriptor with omitted parameters.
@@ -1301,10 +1313,16 @@ impl MrtrInputRequest {
         self.kind
     }
 
-    /// Checks accepted final elicitation data against the exact descriptor
-    /// retained at issuance. A client-side form resolver is not a trust
-    /// boundary for server handlers receiving an arbitrary peer's retry.
+    /// Check the exact issued descriptor even if the peer bypassed the
+    /// client resolver. Failure leaves the entire pending exchange intact.
     fn validate_response(&self, response: &MrtrInputResponse) -> McpResult<()> {
+        if let Some(MrtrInputParams::FinalSampling { offer, .. }) = &self.params {
+            // MrtrInputResponse::sampling already checked the original
+            // members. Avoid re-encoding the response under the registry lock.
+            return offer
+                .validate_calls(&response.sampling_result()?)
+                .map_err(|_| McpError::invalid_params(MRTR_RESPONSE_KIND_ERROR));
+        }
         let Some(MrtrInputParams::FinalElicitation(params)) = &self.params else {
             return Ok(());
         };
@@ -1381,7 +1399,7 @@ impl MrtrInputRequest {
             Some(MrtrInputParams::FinalElicitation(_)) => {
                 Err(McpError::invalid_params(INVALID_ELICITATION_REQUEST_ERROR))
             }
-            Some(MrtrInputParams::FinalSampling(_)) => Err(McpError::invalid_params(
+            Some(MrtrInputParams::FinalSampling { .. }) => Err(McpError::invalid_params(
                 "Final sampling cannot be sent as exact-2024 reverse JSON-RPC",
             )),
             Some(MrtrInputParams::Json(params)) => Ok(params),
@@ -1407,7 +1425,7 @@ impl Serialize for MrtrInputRequest {
                 MrtrInputParams::FinalElicitation(params) => {
                     descriptor.serialize_field("params", params)?;
                 }
-                MrtrInputParams::FinalSampling(params) => {
+                MrtrInputParams::FinalSampling { params, .. } => {
                     descriptor.serialize_field("params", params)?;
                 }
                 MrtrInputParams::Json(params) => {
@@ -1442,9 +1460,12 @@ impl MrtrInputResponse {
     ///
     /// # Errors
     ///
-    /// Returns an internal error only if its protocol value cannot be
-    /// represented as JSON.
+    /// Rejects malformed typed members before conversion to a JSON object.
+    /// The registry checks the tool offer when the response key is known.
     pub fn sampling(value: fastmcp_protocol::FinalCreateMessageResult) -> McpResult<Self> {
+        value
+            .validate_input_response_shape()
+            .map_err(|_| McpError::invalid_params(MRTR_RESPONSE_KIND_ERROR))?;
         Self::with_value(MrtrInputKind::Sampling, value)
     }
 
@@ -2351,8 +2372,8 @@ impl MrtrExchangeRegistry {
     ///
     /// Unknown keys are inert and ignored after bounded structural admission.
     /// Every recognized key must carry the exact response kind recorded when
-    /// it was issued. Accepted final elicitation content must also satisfy its
-    /// retained mode and form schema before any response in the map is stored.
+    /// it was issued. Sampling calls and accepted final elicitation content
+    /// must satisfy the retained descriptors before any response is stored.
     /// Partial maps are accepted and yield a fresh state with only unsatisfied
     /// descriptors.
     ///
@@ -2433,6 +2454,11 @@ impl MrtrExchangeRegistry {
             .map(|(key, response)| {
                 counter.charge(key)?;
                 counter.charge(response)?;
+                if let fastmcp_protocol::FinalEmbeddedInputResponse::Sampling(answer) = response {
+                    answer
+                        .validate_input_response_shape()
+                        .map_err(|_| McpError::invalid_params(MRTR_RESPONSE_KIND_ERROR))?;
+                }
                 serde_json::to_value(response)
                     .map(|value| (key.clone(), value))
                     .map_err(|_| {
@@ -4206,6 +4232,140 @@ mod tests {
             panic!("the original state must still accept a corrected roots response");
         };
         assert!(completed.roots("roots").unwrap().unwrap().roots.is_empty());
+        assert_eq!(registry.active_len(), 0);
+    }
+
+    #[test]
+    fn mrtr_sampling_rechecks_issued_schema_before_rotating_pending_inputs() {
+        let registry = MrtrExchangeRegistry::new();
+        let mut params = final_sampling_params();
+        params.tools.as_mut().unwrap()[0].input_schema = serde_json::json!({
+            "type":"object","properties":{"city":{"type":"string"}},"required":["city"]
+        });
+        let requests = MrtrInputRequests::new([
+            (
+                "sample".to_owned(),
+                MrtrInputRequest::sampling(params).unwrap(),
+            ),
+            ("roots".to_owned(), MrtrInputRequest::roots()),
+        ])
+        .unwrap();
+        let issued = registry
+            .issue(McpRequestCancellation::new(), requests)
+            .unwrap();
+        let state = mrtr_state_from_wire(&issued);
+        let retained = registry.retained_payload_bytes();
+        let valid = serde_json::to_value(final_sampling_result()).unwrap();
+        for (member, value) in [
+            ("/content/name", serde_json::json!("other")),
+            ("/content/input/city", serde_json::json!(7)),
+            ("/role", serde_json::json!("user")),
+        ] {
+            let mut edited = valid.clone();
+            *edited.pointer_mut(member).unwrap() = value;
+            let wire = BTreeMap::from([
+                ("roots".to_owned(), serde_json::json!({"roots":[]})),
+                ("sample".to_owned(), edited.clone()),
+            ]);
+            let typed = MrtrInputResponses::new([
+                ("roots".to_owned(), mrtr_roots_response()),
+                (
+                    "sample".to_owned(),
+                    MrtrInputResponse::sampling(serde_json::from_value(edited).unwrap()).unwrap(),
+                ),
+            ])
+            .unwrap();
+            let check_rejection = |failure: McpResult<MrtrRetry>| {
+                let error = failure.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert_eq!(error.message, MRTR_RESPONSE_KIND_ERROR);
+                assert_eq!(registry.active_len(), 1);
+                assert_eq!(registry.retained_payload_bytes(), retained);
+            };
+            check_rejection(registry.accept_wire(&state, &wire));
+            check_rejection(registry.accept(&state, typed));
+        }
+
+        let corrected = BTreeMap::from([("sample".to_owned(), valid.clone())]);
+        let MrtrRetry::InputRequired(next) = registry.accept_wire(&state, &corrected).unwrap()
+        else {
+            panic!("the rejected roots sibling must still be outstanding");
+        };
+        let remaining = next.input_requests().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining.get("roots").is_some());
+        assert!(registry.accept_wire(&state, &corrected).is_err());
+        let successor = mrtr_state_from_wire(&next);
+        let roots = MrtrInputResponses::new([("roots".to_owned(), mrtr_roots_response())]).unwrap();
+        let MrtrRetry::Complete(completed) = registry.accept(&successor, roots).unwrap() else {
+            panic!("answering roots must complete the corrected exchange");
+        };
+        let received = completed.sampling("sample").unwrap().unwrap();
+        assert_eq!(serde_json::to_value(received).unwrap(), valid);
+        assert_eq!(registry.active_len(), 0);
+        assert_eq!(registry.retained_payload_bytes(), 0);
+    }
+
+    #[test]
+    fn mrtr_typed_sampling_checks_members_before_map_conversion() {
+        use fastmcp_protocol::common_types::SamplingContentBlock;
+        use fastmcp_protocol::{FinalEmbeddedInputResponse, FinalSamplingMessageContent};
+
+        let edit = |content: &mut FinalSamplingMessageContent, key: &str| {
+            let FinalSamplingMessageContent::Block(SamplingContentBlock::ToolUse {
+                additional, ..
+            }) = content
+            else {
+                panic!("expected one call");
+            };
+            additional.insert(key.to_owned(), serde_json::json!("weather"));
+        };
+        let mut params = final_sampling_params();
+        edit(&mut params.messages[0].content, "name");
+        assert_eq!(
+            MrtrInputRequest::sampling(params).unwrap_err().code,
+            McpErrorCode::InvalidParams
+        );
+        let mut params = final_sampling_params();
+        edit(&mut params.messages[0].content, "example.org/name");
+        let descriptor = MrtrInputRequest::sampling(params).unwrap();
+        let registry = MrtrExchangeRegistry::new();
+        let binding = mrtr_retention_binding(7);
+        let issued = registry
+            .issue_bound(
+                McpRequestCancellation::new(),
+                binding.clone(),
+                MrtrInputRequests::new([("sample".to_owned(), descriptor)]).unwrap(),
+                None,
+            )
+            .unwrap();
+        let state = mrtr_state_from_wire(&issued);
+        let retained = registry.retained_payload_bytes();
+        for key in ["name", "example.org/name"] {
+            let mut answer = final_sampling_result();
+            edit(&mut answer.content, key);
+            assert_eq!(
+                MrtrInputResponse::sampling(answer.clone()).is_ok(),
+                key != "name"
+            );
+            let responses = FinalInputResponses::try_from_entries(vec![(
+                "sample".to_owned(),
+                FinalEmbeddedInputResponse::Sampling(answer),
+            )])
+            .unwrap();
+            let retry = registry.accept_final_input_responses_bound(&state, &binding, &responses);
+            if key == "name" {
+                assert_eq!(retry.unwrap_err().code, McpErrorCode::InvalidParams);
+                assert_eq!(registry.retained_payload_bytes(), retained);
+            } else {
+                let MrtrRetry::Complete(completed) = retry.unwrap() else {
+                    panic!("the namespaced extension must survive the corrected retry");
+                };
+                let answer = completed.sampling("sample").unwrap().unwrap();
+                let received = serde_json::to_value(answer).unwrap();
+                assert_eq!(received["content"][key], "weather");
+            }
+        }
         assert_eq!(registry.active_len(), 0);
     }
 
