@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::common_types::{
     AbsoluteUri, ContentBlock, EmbeddedResourceContents, ExactNonNegativeJsonNumber,
     Implementation, JsonInteger, LoggingLevel, OpenMetadata, SERDE_JSON_NUMBER_TOKEN,
-    SERDE_JSON_RAW_VALUE_TOKEN,
+    SERDE_JSON_RAW_VALUE_TOKEN, deserialize_present,
 };
 use crate::jsonrpc::{JsonRpcRequest, JsonRpcResponse, RequestId};
 use crate::methods::{
@@ -2156,16 +2156,22 @@ pub struct FinalCreateMessageParams {
     #[serde(
         rename = "systemPrompt",
         default,
+        deserialize_with = "deserialize_present",
         skip_serializing_if = "Option::is_none"
     )]
     pub system_prompt: Option<String>,
     /// Optional sampling temperature.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub temperature: Option<f64>,
     /// Optional stopping sequences. Presence remains distinct from an empty list.
     #[serde(
         rename = "stopSequences",
         default,
+        deserialize_with = "deserialize_present",
         skip_serializing_if = "Option::is_none"
     )]
     pub stop_sequences: Option<Vec<String>>,
@@ -2173,7 +2179,7 @@ pub struct FinalCreateMessageParams {
     #[serde(
         rename = "modelPreferences",
         default,
-        deserialize_with = "crate::common_types::deserialize_present",
+        deserialize_with = "crate::types::deserialize_optional_wire_object",
         skip_serializing_if = "Option::is_none"
     )]
     pub model_preferences: Option<crate::types::ModelPreferences>,
@@ -2181,19 +2187,29 @@ pub struct FinalCreateMessageParams {
     #[serde(
         rename = "includeContext",
         default,
+        deserialize_with = "deserialize_optional_string_discriminant",
         skip_serializing_if = "Option::is_none"
     )]
     pub include_context: Option<IncludeContext>,
     /// Optional provider-specific metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::types::deserialize_optional_wire_object",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub metadata: Option<serde_json::Map<String, Value>>,
     /// Optional tools the model may call.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tools: Option<Vec<crate::types::FinalTool>>,
     /// Optional tool-selection controls.
     #[serde(
         rename = "toolChoice",
         default,
+        deserialize_with = "deserialize_present",
         skip_serializing_if = "Option::is_none"
     )]
     pub tool_choice: Option<crate::types::FinalToolChoice>,
@@ -2231,15 +2247,25 @@ pub struct FinalCreateMessageResult {
     pub meta: Option<OpenMetadata>,
 }
 
-// A JSON unit variant can also deserialize from a single-key object. The
-// final protocol requires a string for both roles and elicitation actions.
-fn deserialize_string_discriminant<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+// A JSON unit variant can also deserialize from a single-key object.
+// Wire roles, actions and sampling modes require string discriminants.
+pub(crate) fn deserialize_string_discriminant<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
     let value = String::deserialize(deserializer)?;
     T::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(value))
+}
+
+pub(crate) fn deserialize_optional_string_discriminant<'de, D, T>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    deserialize_string_discriminant(deserializer).map(Some)
 }
 
 fn deserialize_optional_input_metadata<'de, D>(
@@ -2597,16 +2623,22 @@ pub struct FinalEmbeddedCreateMessageParams {
     #[serde(
         rename = "systemPrompt",
         default,
+        deserialize_with = "deserialize_present",
         skip_serializing_if = "Option::is_none"
     )]
     pub system_prompt: Option<String>,
     /// Optional sampling temperature.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub temperature: Option<f64>,
     /// Optional stopping sequences.
     #[serde(
         rename = "stopSequences",
         default,
+        deserialize_with = "deserialize_present",
         skip_serializing_if = "Option::is_none"
     )]
     pub stop_sequences: Option<Vec<String>>,
@@ -2614,7 +2646,7 @@ pub struct FinalEmbeddedCreateMessageParams {
     #[serde(
         rename = "modelPreferences",
         default,
-        deserialize_with = "crate::common_types::deserialize_present",
+        deserialize_with = "crate::types::deserialize_optional_wire_object",
         skip_serializing_if = "Option::is_none"
     )]
     pub model_preferences: Option<crate::types::ModelPreferences>,
@@ -2622,19 +2654,29 @@ pub struct FinalEmbeddedCreateMessageParams {
     #[serde(
         rename = "includeContext",
         default,
+        deserialize_with = "deserialize_optional_string_discriminant",
         skip_serializing_if = "Option::is_none"
     )]
     pub include_context: Option<IncludeContext>,
     /// Optional provider-specific metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::types::deserialize_optional_wire_object",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub metadata: Option<serde_json::Map<String, Value>>,
     /// Optional tools the model may call.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tools: Option<Vec<crate::types::FinalTool>>,
     /// Optional tool-selection controls.
     #[serde(
         rename = "toolChoice",
         default,
+        deserialize_with = "deserialize_present",
         skip_serializing_if = "Option::is_none"
     )]
     pub tool_choice: Option<crate::types::FinalToolChoice>,
@@ -6498,7 +6540,7 @@ pub struct CreateMessageParams {
     #[serde(
         rename = "modelPreferences",
         default,
-        deserialize_with = "crate::common_types::deserialize_present",
+        deserialize_with = "crate::types::deserialize_optional_wire_object",
         skip_serializing_if = "Option::is_none"
     )]
     pub model_preferences: Option<ModelPreferences>,
@@ -7510,6 +7552,84 @@ mod tests {
                 method,
             }) if method == SAMPLING_CREATE_MESSAGE
         ));
+    }
+
+    #[test]
+    fn direct_sampling_controls_preserve_valid_defaults_and_reject_malformed_fields() {
+        use crate::sampling::{SamplingToolLoop, SamplingToolLoopLimits};
+        use serde_json::json;
+
+        let baseline = json!({
+            "messages":[{"role":"user","content":{"type":"text","text":"ask"}}],
+            "maxTokens":8,
+            "systemPrompt":"","temperature":0.5,"stopSequences":[],
+            "modelPreferences":{"hints":[{},{"name":""}]},
+            "metadata":{"nested":null},"includeContext":"none",
+            "tools":[{"name":"read","inputSchema":{"type":"object"}}]
+        });
+        for choice in [
+            None,
+            Some(json!({})),
+            Some(json!({"mode":"auto"})),
+            Some(json!({"mode":"none"})),
+            Some(json!({"mode":"required"})),
+        ] {
+            let mut value = baseline.clone();
+            if let Some(choice) = choice {
+                value["toolChoice"] = choice;
+            }
+            let direct: FinalEmbeddedCreateMessageParams =
+                serde_json::from_value(value.clone()).unwrap();
+            let run = SamplingToolLoop::new(direct, SamplingToolLoopLimits::default()).unwrap();
+            assert_eq!(serde_json::to_value(run.request().unwrap()).unwrap(), value);
+            value["_meta"] = json!({});
+            let full: FinalCreateMessageParams = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(full).unwrap(), value);
+        }
+        let reject = |mut value: Value| {
+            let embedded =
+                serde_json::from_value::<FinalEmbeddedCreateMessageParams>(value.clone());
+            assert!(embedded.is_err(), "{value}");
+            let raw = value.to_string();
+            assert!(serde_json::from_str::<FinalEmbeddedCreateMessageParams>(&raw).is_err());
+            value["_meta"] = json!({});
+            assert!(serde_json::from_str::<FinalCreateMessageParams>(&value.to_string()).is_err());
+            assert!(serde_json::from_value::<FinalCreateMessageParams>(value).is_err());
+        };
+        for key in [
+            "systemPrompt",
+            "temperature",
+            "stopSequences",
+            "modelPreferences",
+            "metadata",
+            "includeContext",
+            "tools",
+            "toolChoice",
+        ] {
+            let mut invalid = baseline.clone();
+            invalid[key] = Value::Null;
+            reject(invalid);
+        }
+        for choice in [
+            json!([]),
+            json!(["required"]),
+            json!({"mode":null}),
+            json!({"mode":{"required":null}}),
+            json!({"mode":"sometimes"}),
+        ] {
+            let mut invalid = baseline.clone();
+            invalid["toolChoice"] = choice;
+            reject(invalid);
+        }
+        for (key, bad) in [
+            ("includeContext", json!({"allServers":null})),
+            ("modelPreferences", json!([])),
+            ("modelPreferences", json!({"hints":[["name"]]})),
+        ] {
+            let mut invalid = baseline.clone();
+            invalid[key] = bad;
+            reject(invalid);
+        }
     }
 
     #[test]

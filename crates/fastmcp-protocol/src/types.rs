@@ -820,11 +820,10 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-// A derived struct visitor also accepts positional sequences. Apps metadata
-// requires objects, especially for empty permission markers: `[]` must never
-// become `{}`. Keep decoding on the map stream so each closed wire struct's
-// unknown-field and duplicate-field checks bound its member traversal.
-fn deserialize_mcp_apps_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+// A derived struct visitor also accepts positional sequences. Apps permission
+// markers and sampling choices must distinguish [] from {}. Stay on the map
+// stream so each wire struct can detect duplicate fields before normalization.
+fn deserialize_wire_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -835,7 +834,7 @@ where
         type Value = T;
 
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("an MCP Apps metadata object")
+            formatter.write_str("a JSON object")
         }
 
         fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
@@ -869,7 +868,7 @@ impl<'de> Deserialize<'de> for McpAppsToolMetadata {
     where
         D: serde::Deserializer<'de>,
     {
-        let wire: McpAppsToolMetadataWire = deserialize_mcp_apps_object(deserializer)?;
+        let wire: McpAppsToolMetadataWire = deserialize_wire_object(deserializer)?;
         Self::try_new(wire.resource_uri, wire.visibility).map_err(serde::de::Error::custom)
     }
 }
@@ -975,7 +974,7 @@ impl<'de> Deserialize<'de> for McpAppsResourceCsp {
     where
         D: serde::Deserializer<'de>,
     {
-        let wire: McpAppsResourceCspWire = deserialize_mcp_apps_object(deserializer)?;
+        let wire: McpAppsResourceCspWire = deserialize_wire_object(deserializer)?;
         Self::try_new(wire.connect, wire.resources, wire.frames, wire.base_uris)
             .map_err(serde::de::Error::custom)
     }
@@ -994,7 +993,7 @@ impl<'de> Deserialize<'de> for McpAppsResourcePermission {
         #[serde(deny_unknown_fields)]
         struct PermissionMarker {}
 
-        let _: PermissionMarker = deserialize_mcp_apps_object(deserializer)?;
+        let _: PermissionMarker = deserialize_wire_object(deserializer)?;
         Ok(Self {})
     }
 }
@@ -1038,7 +1037,7 @@ impl<'de> Deserialize<'de> for McpAppsResourcePermissions {
     where
         D: serde::Deserializer<'de>,
     {
-        let wire: McpAppsResourcePermissionsWire = deserialize_mcp_apps_object(deserializer)?;
+        let wire: McpAppsResourcePermissionsWire = deserialize_wire_object(deserializer)?;
         Ok(Self {
             camera: wire.camera,
             microphone: wire.microphone,
@@ -1173,7 +1172,7 @@ impl<'de> Deserialize<'de> for McpAppsResourceMetadata {
     where
         D: serde::Deserializer<'de>,
     {
-        let wire: McpAppsResourceMetadataWire = deserialize_mcp_apps_object(deserializer)?;
+        let wire: McpAppsResourceMetadataWire = deserialize_wire_object(deserializer)?;
         Self::try_new(wire.csp, wire.permissions, wire.domain, wire.prefers_border)
             .map_err(serde::de::Error::custom)
     }
@@ -3152,16 +3151,39 @@ pub enum FinalSamplingMessageContent {
 }
 
 /// A final sampling conversation message.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FinalSamplingMessage {
     /// Sender role.
     pub role: Role,
     /// Exact final sampling content shape.
     pub content: FinalSamplingMessageContent,
     /// Optional metadata retained on the final wire.
-    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<OpenMetadata>,
+}
+
+impl<'de> Deserialize<'de> for FinalSamplingMessage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            #[serde(deserialize_with = "crate::messages::deserialize_string_discriminant")]
+            role: Role,
+            content: FinalSamplingMessageContent,
+            #[serde(
+                rename = "_meta",
+                default,
+                deserialize_with = "crate::common_types::deserialize_present"
+            )]
+            meta: Option<OpenMetadata>,
+        }
+        let wire: Wire = deserialize_wire_object(deserializer)?;
+        Ok(Self {
+            role: wire.role,
+            content: wire.content,
+            meta: wire.meta,
+        })
+    }
 }
 
 /// Tool-selection mode for final sampling.
@@ -3177,12 +3199,37 @@ pub enum FinalToolChoiceMode {
 }
 
 /// Tool-selection controls for final sampling.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct FinalToolChoice {
     /// Optional mode; absence keeps the wire default of `auto` distinct.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<FinalToolChoiceMode>,
+}
+
+impl<'de> Deserialize<'de> for FinalToolChoice {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            #[serde(
+                default,
+                deserialize_with = "crate::messages::deserialize_optional_string_discriminant"
+            )]
+            mode: Option<FinalToolChoiceMode>,
+        }
+        let wire: Wire = deserialize_wire_object(deserializer)?;
+        Ok(Self { mode: wire.mode })
+    }
+}
+
+pub(crate) fn deserialize_optional_wire_object<'de, D, T>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    deserialize_wire_object(deserializer).map(Some)
 }
 
 /// Model preferences for sampling requests.
@@ -3232,15 +3279,23 @@ impl ModelPreferences {
 }
 
 /// A hint for model selection.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ModelHint {
     /// Model name or pattern.
-    #[serde(
-        default,
-        deserialize_with = "crate::common_types::deserialize_present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ModelHint {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(default, deserialize_with = "crate::common_types::deserialize_present")]
+            name: Option<String>,
+        }
+        let wire: Wire = deserialize_wire_object(deserializer)?;
+        Ok(Self { name: wire.name })
+    }
 }
 
 /// Stop reason for sampling responses.
@@ -4294,6 +4349,45 @@ mod tests {
         assert!(value.get("costPriority").is_none());
         assert!(value.get("speedPriority").is_none());
         assert!(value.get("intelligencePriority").is_none());
+    }
+
+    #[test]
+    fn sampling_objects_reject_positional_forms_and_duplicate_control_fields() {
+        let choice: FinalToolChoice = serde_json::from_str(r#"{"mode":"none"}"#).unwrap();
+        assert_eq!(choice.mode, Some(FinalToolChoiceMode::None));
+        for invalid in [
+            r#"{"mode":"none","mode":"auto"}"#,
+            r#"{"mode":{"none":null}}"#,
+            r#"{"mode":null}"#,
+            r#"{"extra":true}"#,
+            r#"["none"]"#,
+            "[]",
+        ] {
+            assert!(
+                serde_json::from_str::<FinalToolChoice>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        for invalid in [r#"{"name":"one","name":"two"}"#, r#"["one"]"#, "[]"] {
+            assert!(
+                serde_json::from_str::<ModelHint>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        let valid = r#"{"role":"user","content":{"type":"text","text":"hi"}}"#;
+        let message: FinalSamplingMessage = serde_json::from_str(valid).unwrap();
+        assert_eq!(message.role, Role::User);
+        for invalid in [
+            r#"["user",{"type":"text","text":"hi"}]"#,
+            r#"{"role":{"user":null},"content":{"type":"text","text":"hi"}}"#,
+            r#"{"role":"user","role":"assistant","content":{"type":"text","text":"hi"}}"#,
+            r#"{"role":"user","content":{"type":"text","text":"hi"},"_meta":null}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<FinalSamplingMessage>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
