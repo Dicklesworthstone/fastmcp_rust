@@ -25,8 +25,8 @@ use fastmcp_protocol::{
 };
 
 use super::super::{
-    HostBounds, SamplingHost, SamplingRunError, SamplingToolLoop, check, cooperate, deadline,
-    encoded_size, within,
+    HostBounds, RunUsage, SamplingHost, SamplingRunError, SamplingToolLoop, check, cooperate,
+    deadline, encoded_size, within,
 };
 use super::{BatchHost, ReplyBudget, SamplingInputError, SamplingInputLimits};
 use crate::http_auth::rpc::interaction::{
@@ -408,8 +408,11 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
                                 params.clone(),
                                 limits.sampling.run,
                                 request.required_tool_result_bytes,
-                                &mut usage.tool_calls,
-                                &mut usage.tool_result_bytes,
+                                &mut RunUsage {
+                                    requested_tokens: &mut usage.requested_tokens,
+                                    tool_calls: &mut usage.tool_calls,
+                                    result_bytes: &mut usage.tool_result_bytes,
+                                },
                             )
                             .await;
                         let result = result.map_err(|error| {

@@ -292,6 +292,62 @@ fn session_model_budget_is_not_reset_for_a_successor_challenge() {
 }
 
 #[test]
+fn session_requested_tokens_survive_successors_and_exclude_omissions() {
+    run(async |cx| {
+        let mixed = challenge(json!({
+            "root":{"method":"roots/list"},
+            "omit":{"method":"sampling/createMessage","params":{
+                "messages":conversation(),"maxTokens":1000
+            }}
+        }));
+        for maximum in [0, 31, 32] {
+            let mut policy = limits(4, 2, 4, 4096);
+            policy.sampling.run = policy.sampling.run.with_max_requested_tokens(maximum);
+            let mut session = CoreInputSession::new(
+                &cx,
+                &McpRequestCancellation::new(),
+                original(),
+                policy,
+                3,
+            )
+            .unwrap();
+            let mut host = Host::default();
+            let reply = session
+                .resolve_selected(&cx, mixed.clone(), RequestId::Number(1), &["root"], &mut host)
+                .await
+                .unwrap();
+            assert_eq!(reply.input_responses.unwrap().len(), 1);
+            assert_eq!(host.calls, ["approve-inputs", "roots"]);
+            assert_eq!(session.usage().requested_tokens, 0);
+            for id in [2, 3] {
+                let before = session.usage();
+                let calls = host.calls.clone();
+                let result = session
+                    .resolve(&cx, sampling(), RequestId::Number(id), &mut host)
+                    .await;
+                if maximum < before.requested_tokens + 16 {
+                    assert_eq!(
+                        result.err(),
+                        Some(CoreInputSessionError::Input(CoreInputError::Sampling(
+                            SamplingInputError::Run(SamplingRunError::RequestedTokenLimit)
+                        )))
+                    );
+                    assert_eq!(host.calls, calls);
+                    assert_eq!(session.usage().requested_tokens, before.requested_tokens);
+                    assert_eq!(session.usage().selected_inputs, before.selected_inputs);
+                    assert!(session.is_closed());
+                    break;
+                }
+                assert_eq!(result.unwrap().input_responses.unwrap().len(), 1);
+                assert_eq!(&host.calls[calls.len()..], ["approve-inputs", "model"]);
+                assert_eq!(session.usage().requested_tokens, before.requested_tokens + 16);
+            }
+            assert_eq!(session.usage().requested_tokens, maximum / 16 * 16);
+        }
+    });
+}
+
+#[test]
 fn session_reserves_model_rounds_only_for_selected_sampling_inputs() {
     run(async |cx| {
         let descriptor = json!({"method":"sampling/createMessage","params":{
@@ -511,6 +567,7 @@ fn abandoned_parallel_batch_counts_only_started_callbacks() {
                 drop(future);
             }
             assert_eq!(session.usage().tool_calls, 2);
+            assert_eq!(session.usage().requested_tokens, 16);
             assert_eq!(session.usage().tool_result_bytes, 0);
             assert_eq!(host.drops.load(Ordering::SeqCst), 2);
             assert_eq!(starts.load(Ordering::SeqCst), 2);
@@ -899,6 +956,7 @@ fn revoked_owner_stops_approval_after_a_ready_model() {
                 if revoke {
                     assert!(matches!(result, Err(CoreInputExecutionError::OwnerClosed)));
                     assert_eq!(host.calls, ["approve-inputs", "model"]);
+                    assert_eq!(session.usage().requested_tokens, 16);
                     assert_eq!(session.usage().model_rounds, 1);
                     assert_eq!(session.usage().tool_calls, 0);
                     assert_eq!(session.usage().reply_bytes, 0);
@@ -917,6 +975,7 @@ fn revoked_owner_stops_approval_after_a_ready_model() {
                         host.calls,
                         ["approve-inputs", "model", "approve-tools", "tool", "model"]
                     );
+                    assert_eq!(session.usage().requested_tokens, 32);
                     assert_eq!(session.usage().tool_calls, 1);
                 }
                 assert!(!cancel.is_cancel_requested());

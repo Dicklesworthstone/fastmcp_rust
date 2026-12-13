@@ -617,6 +617,75 @@ fn round_limit_refuses_before_tool_approval_and_execution() {
 }
 
 #[test]
+fn requested_tokens_cover_required_and_optional_tool_rounds() {
+    with_cx(|cx, _, timer| {
+        for (initial, maximum, started) in [
+            (request(), 99, 0),
+            (request(), 199, 1),
+            (request(), 200, 2),
+            (required_request(), 199, 0),
+            (required_request(), 200, 2),
+        ] {
+            let mut host =
+                Host::new(vec![response(call("a")), final_response()], vec![answer("a")]);
+            let result = complete(run_sampling_tool_loop(
+                &cx,
+                &McpRequestCancellation::new(),
+                initial,
+                SamplingRunLimits::default().with_max_requested_tokens(maximum),
+                &mut host,
+            ));
+            assert_eq!(host.requests.len(), started);
+            if started == 2 {
+                let run = result.unwrap();
+                assert_eq!(run.requested_tokens, 200);
+                assert_eq!(run.model_rounds, 2);
+                assert_eq!(host.approvals, 1);
+                assert_eq!(host.calls, ["a"]);
+            } else {
+                assert_eq!(result.err(), Some(SamplingRunError::RequestedTokenLimit));
+                assert_eq!(host.approvals, 0);
+                assert!(host.calls.is_empty());
+            }
+            assert_eq!(timer.pending_count(), 0);
+        }
+    });
+}
+
+#[test]
+fn requested_tokens_accumulate_without_u32_wraparound() {
+    with_cx(|cx, _, _| {
+        let exact = 3 * u64::from(u32::MAX);
+        for maximum in [exact - 1, exact] {
+            let mut initial = required_request();
+            initial.max_tokens = "4294967295".parse().unwrap();
+            let mut host = Host::new(
+                vec![response(call("a")), response(call("b")), final_response()],
+                vec![answer("a"), answer("b")],
+            );
+            let result = complete(run_sampling_tool_loop(
+                &cx,
+                &McpRequestCancellation::new(),
+                initial,
+                SamplingRunLimits::default().with_max_requested_tokens(maximum),
+                &mut host,
+            ));
+            if maximum == exact {
+                assert_eq!(result.unwrap().requested_tokens, exact);
+                assert_eq!(host.requests.len(), 3);
+                assert_eq!(host.approvals, 2);
+                assert_eq!(host.calls, ["a", "b"]);
+            } else {
+                assert_eq!(result.err(), Some(SamplingRunError::RequestedTokenLimit));
+                assert_eq!(host.requests.len(), 2);
+                assert_eq!(host.approvals, 1);
+                assert_eq!(host.calls, ["a"]);
+            }
+        }
+    });
+}
+
+#[test]
 fn required_tool_result_capacity_precedes_model_disclosure() {
     with_cx(|cx, _, _| {
         let exact = serde_json::to_vec(&empty_result("a")).unwrap().len();
@@ -1523,6 +1592,58 @@ mod embedded_inputs {
             descriptor(),
             serde_json::to_string(&required).unwrap()
         )
+    }
+
+    #[test]
+    fn requested_tokens_reserve_each_siblings_own_model_cost() {
+        with_cx(|cx, _, timer| {
+            let mut later = required_request();
+            later.max_tokens = "17".parse().unwrap();
+            let later = FinalEmbeddedInputRequest::Sampling(later);
+            let later = serde_json::to_string(&later).unwrap();
+            let raw = format!(r#"{{"first":{},"later":{later}}}"#, descriptor());
+            // Later requires 2 x 17. First needs 100 to start and 100 more
+            // to consume its optional tool result.
+            for (maximum, started) in [(133, 0), (233, 1), (234, 4)] {
+                let mut host = Host::new(
+                    vec![
+                        response(call("a")),
+                        final_response(),
+                        response(call("b")),
+                        final_response(),
+                    ],
+                    vec![answer("a"), answer("b")],
+                );
+                let run = SamplingRunLimits::default().with_max_requested_tokens(maximum);
+                let input = challenge(Some(&raw), None);
+                let result = complete(resolve_sampling_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    input.clone(),
+                    RequestId::Number(81),
+                    limits(run, 4, 2),
+                    &mut host,
+                ));
+                assert_eq!(host.requests.len(), started);
+                if started == 4 {
+                    let replies = result.unwrap().input_responses.unwrap();
+                    replies.validate_against_input_required(&input).unwrap();
+                    assert_eq!(replies.len(), 2);
+                    assert_eq!(host.requests[2]["maxTokens"], 17);
+                    assert_eq!(host.approvals, 2);
+                    assert_eq!(host.calls, ["a", "b"]);
+                } else {
+                    assert_eq!(
+                        result.err(),
+                        Some(SamplingInputError::Run(SamplingRunError::RequestedTokenLimit))
+                    );
+                    assert_eq!(host.approvals, 0);
+                    assert!(host.calls.is_empty());
+                }
+                assert_eq!(timer.pending_count(), 0);
+            }
+        });
     }
 
     #[test]

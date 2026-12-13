@@ -25,9 +25,10 @@ use fastmcp_protocol::{
 };
 
 use super::{
-    HostBounds, SamplingContentBlock, SamplingHost, SamplingHostError, SamplingHostFuture,
+    HostBounds, RunUsage, SamplingContentBlock, SamplingHost, SamplingHostError, SamplingHostFuture,
     SamplingRunError, SamplingRunLimits, SamplingToolLoop, charge_reserved_bytes, check, deadline,
-    encoded_size, parallel::ParallelSamplingTools, run_counted, within,
+    encoded_size, minimum_tokens, model_tokens, parallel::ParallelSamplingTools, run_counted,
+    within,
 };
 use crate::http_auth::rpc::interaction::{
     ManagedInputReply, ManagedInteractionError, admit_embedded_input,
@@ -84,8 +85,8 @@ impl ReplyBudget {
 }
 
 /// Whole-challenge limits. Each individual conversation also retains `run`'s
-/// own limits. Model calls, newly executed tools and encoded tool-result bytes
-/// are additionally charged across all siblings, never reset per input key.
+/// own limits. Model calls, requested tokens, newly executed tools and encoded
+/// tool-result bytes are charged across all siblings, never reset per input key.
 #[derive(Clone, Copy, Debug)]
 pub struct SamplingInputLimits {
     run: SamplingRunLimits,
@@ -276,23 +277,21 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
     if context_ignored {
         log::warn!("Ignoring sampling includeContext because sampling.context was not advertised");
     }
+    let mut requested_tokens = 0;
     let mut tool_calls = 0;
     let mut result_bytes = 0;
+    let mut usage = RunUsage {
+        requested_tokens: &mut requested_tokens,
+        tool_calls: &mut tool_calls,
+        result_bytes: &mut result_bytes,
+    };
     // The outer guard wakes pending work. The runner also checks the same
     // absolute deadline between callbacks that complete in a single poll.
     let outcome = within(cx, cancellation, bounds, async {
         let mut entries = Vec::with_capacity(requests.len());
         for (key, request, minimum, required) in requests {
             let response = budgeted
-                .run_input(
-                    cx,
-                    cancellation,
-                    request,
-                    limits.run,
-                    required,
-                    &mut tool_calls,
-                    &mut result_bytes,
-                )
+                .run_input(cx, cancellation, request, limits.run, required, &mut usage)
                 .await?;
             replies.charge(minimum, &response)?;
             entries.push((key, FinalEmbeddedInputResponse::Sampling(response)));
@@ -337,6 +336,7 @@ struct BatchHost<'a, H: ?Sized> {
     bounds: HostBounds<'a>,
     // Capacity excludes the minimum work for all inputs yet to start.
     models: usize,
+    tokens: u64,
     model_rounds: &'a mut usize,
     tools: usize,
     result_bytes: usize,
@@ -354,6 +354,7 @@ impl<'a, H: SamplingHost + ?Sized> BatchHost<'a, H> {
             host,
             bounds,
             models: limits.model_rounds,
+            tokens: limits.run.max_requested_tokens,
             model_rounds,
             tools: limits.tool_calls,
             result_bytes: limits.run.tool_result_bytes,
@@ -372,6 +373,13 @@ impl<'a, H: SamplingHost + ?Sized> BatchHost<'a, H> {
             .models
             .checked_sub(1 + usize::from(required.is_some()))
             .ok_or(SamplingInputError::ModelRoundLimit)?;
+        let request = conversation
+            .request()
+            .ok_or(SamplingInputError::InvalidInput)?;
+        self.tokens = self
+            .tokens
+            .checked_sub(minimum_tokens(model_tokens(request)?, required))
+            .ok_or(SamplingRunError::RequestedTokenLimit)?;
         if let Some(bytes) = required {
             self.tools = self
                 .tools
@@ -392,11 +400,11 @@ impl<'a, H: SamplingHost + ?Sized> BatchHost<'a, H> {
         request: FinalEmbeddedCreateMessageParams,
         mut limits: SamplingRunLimits,
         required: Option<usize>,
-        tool_calls: &mut usize,
-        result_bytes: &mut usize,
+        usage: &mut RunUsage<'_>,
     ) -> Result<FinalCreateMessageResult, SamplingRunError> {
         // Release just this input's reservations. Only actual callbacks and
         // results are charged to the session counters.
+        self.tokens += minimum_tokens(model_tokens(&request)?, required);
         self.models += 1;
         if let Some(bytes) = required {
             self.models += 1;
@@ -404,19 +412,13 @@ impl<'a, H: SamplingHost + ?Sized> BatchHost<'a, H> {
             self.result_bytes += bytes;
         }
         limits.tool_result_bytes = self.result_bytes;
-        let before = *result_bytes;
-        let result = run_counted(
-            cx,
-            cancellation,
-            self.bounds,
-            request,
-            limits,
-            self,
-            tool_calls,
-            result_bytes,
-        )
-        .await;
-        self.result_bytes -= *result_bytes - before;
+        limits.max_requested_tokens = self.tokens;
+        let before_bytes = *usage.result_bytes;
+        let before_tokens = *usage.requested_tokens;
+        let result =
+            run_counted(cx, cancellation, self.bounds, request, limits, self, usage).await;
+        self.result_bytes -= *usage.result_bytes - before_bytes;
+        self.tokens -= *usage.requested_tokens - before_tokens;
         if matches!(result, Err(SamplingRunError::ToolResultByteLimit)) {
             self.refusal = Some(SamplingInputError::ToolResultByteLimit);
         }

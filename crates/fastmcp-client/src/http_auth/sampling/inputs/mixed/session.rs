@@ -29,6 +29,8 @@ pub struct CoreInputUsage {
     pub resolutions: usize,
     pub selected_inputs: usize,
     pub model_rounds: usize,
+    /// Sum of `maxTokens` for started calls, including failed or dropped calls.
+    pub requested_tokens: u64,
     pub tool_calls: usize,
     pub input_bytes: usize,
     pub reply_bytes: usize,
@@ -218,6 +220,7 @@ impl CoreInputSession {
         }
         let mut remaining = self.limits;
         remaining.sampling.model_rounds -= self.usage.model_rounds;
+        remaining.sampling.run.max_requested_tokens -= self.usage.requested_tokens;
         remaining.sampling.tool_calls -= self.usage.tool_calls;
         remaining.sampling.input_bytes -= self.usage.input_bytes;
         remaining.sampling.reply_bytes -= self.usage.reply_bytes;

@@ -136,6 +136,7 @@ pub enum SamplingRunError {
         reason: SamplingHostError,
     },
     Protocol(SamplingToolLoopError),
+    RequestedTokenLimit,
     ToolResultByteLimit,
 }
 
@@ -160,6 +161,7 @@ pub struct SamplingRunLimits {
     conversation: SamplingToolLoopLimits,
     timeout: Duration,
     tool_result_bytes: usize,
+    max_requested_tokens: u64,
 }
 
 impl SamplingRunLimits {
@@ -179,7 +181,21 @@ impl SamplingRunLimits {
             conversation,
             timeout,
             tool_result_bytes,
+            max_requested_tokens: u64::MAX,
         })
+    }
+
+    /// Cap the sum of `maxTokens` across model calls, including follow-ups
+    /// after tools. Embedded inputs share this budget across selected siblings
+    /// and, in a `CoreInputSession`, across successor challenges. Zero disables
+    /// model calls. By default only the per-call and round limits apply.
+    ///
+    /// Each started call costs its full requested maximum, regardless of the
+    /// provider's actual output, billing or success.
+    #[must_use]
+    pub const fn with_max_requested_tokens(mut self, maximum: u64) -> Self {
+        self.max_requested_tokens = maximum;
+        self
     }
 }
 
@@ -189,6 +205,7 @@ impl Default for SamplingRunLimits {
             conversation: SamplingToolLoopLimits::default(),
             timeout: Duration::from_secs(300),
             tool_result_bytes: 4 * 1024 * 1024,
+            max_requested_tokens: u64::MAX,
         }
     }
 }
@@ -198,6 +215,8 @@ impl Default for SamplingRunLimits {
 pub struct SamplingRunResult {
     pub response: FinalCreateMessageResult,
     pub model_rounds: usize,
+    /// Sum of the requested `maxTokens` for this invocation's model calls.
+    pub requested_tokens: u64,
     pub executed_tools: usize,
 }
 
@@ -222,6 +241,7 @@ pub async fn run_sampling_tool_loop<H: SamplingHost + ?Sized>(
     host: &mut H,
 ) -> Result<SamplingRunResult, SamplingRunError> {
     let bounds = HostBounds::new(deadline(cx, cancellation, limits.timeout)?);
+    let mut tokens = 0;
     let mut calls = 0;
     let mut bytes = 0;
     run_counted(
@@ -231,14 +251,37 @@ pub async fn run_sampling_tool_loop<H: SamplingHost + ?Sized>(
         request,
         limits,
         host,
-        &mut calls,
-        &mut bytes,
+        &mut RunUsage {
+            requested_tokens: &mut tokens,
+            tool_calls: &mut calls,
+            result_bytes: &mut bytes,
+        },
     )
     .await
 }
 
-// Counters are borrowed from the owner so dropping a pending run cannot
-// erase tools already started. Neither executor can bypass this accounting.
+// Borrow the owner's counters so abandoning a pending run keeps every
+// started model and tool charge, including calls that never return.
+struct RunUsage<'a> {
+    requested_tokens: &'a mut u64,
+    tool_calls: &'a mut usize,
+    result_bytes: &'a mut usize,
+}
+
+// The controller admits a positive u32 and keeps it fixed across turns.
+// Widen before counting the mandatory follow-up for a required tool.
+fn model_tokens(request: &FinalEmbeddedCreateMessageParams) -> Result<u64, SamplingRunError> {
+    request
+        .max_tokens
+        .as_u32()
+        .map(u64::from)
+        .ok_or(SamplingRunError::Protocol(SamplingToolLoopError::TokenLimit))
+}
+
+fn minimum_tokens(per_call: u64, required: Option<usize>) -> u64 {
+    per_call * (1 + u64::from(required.is_some()))
+}
+
 async fn run_counted<H: SamplingHost + ?Sized>(
     cx: &Cx,
     cancellation: &McpRequestCancellation,
@@ -246,19 +289,24 @@ async fn run_counted<H: SamplingHost + ?Sized>(
     request: FinalEmbeddedCreateMessageParams,
     limits: SamplingRunLimits,
     host: &mut H,
-    tool_calls: &mut usize,
-    result_bytes: &mut usize,
+    usage: &mut RunUsage<'_>,
 ) -> Result<SamplingRunResult, SamplingRunError> {
     check(cx, cancellation, bounds)?;
     let mut conversation = SamplingToolLoop::new(request, limits.conversation)?;
-    if conversation
-        .required_tool_result_bytes()
-        .is_some_and(|minimum| minimum > limits.tool_result_bytes)
-    {
+    let required = conversation.required_tool_result_bytes();
+    if required.is_some_and(|minimum| minimum > limits.tool_result_bytes) {
         return Err(SamplingRunError::ToolResultByteLimit);
     }
-    let initial_calls = *tool_calls;
-    let initial_bytes = *result_bytes;
+    let initial = conversation
+        .request()
+        .ok_or(SamplingToolLoopError::WrongPhase)?;
+    let per_call = model_tokens(initial)?;
+    let mut remaining_tokens = limits.max_requested_tokens;
+    if minimum_tokens(per_call, required) > remaining_tokens {
+        return Err(SamplingRunError::RequestedTokenLimit);
+    }
+    let initial_calls = *usage.tool_calls;
+    let initial_bytes = *usage.result_bytes;
     loop {
         check(cx, cancellation, bounds)?;
         let request = conversation
@@ -267,6 +315,8 @@ async fn run_counted<H: SamplingHost + ?Sized>(
         // Callback construction itself is inside the guarded future, not an
         // eager argument expression that could perform work before admission.
         let response = within(cx, cancellation, bounds, async {
+            remaining_tokens -= per_call;
+            *usage.requested_tokens += per_call;
             let model = host.sample(cx, cancellation, request);
             check(cx, cancellation, bounds)?;
             model.await.map_err(|reason| SamplingRunError::Host {
@@ -286,15 +336,24 @@ async fn run_counted<H: SamplingHost + ?Sized>(
                 return Ok(SamplingRunResult {
                     response,
                     model_rounds: conversation.round_count(),
-                    executed_tools: *tool_calls - initial_calls,
+                    requested_tokens: limits.max_requested_tokens - remaining_tokens,
+                    executed_tools: *usage.tool_calls - initial_calls,
                 });
             }
             SamplingToolLoopStep::Tools { count } => {
-                let calls: Vec<_> = conversation.pending_tool_calls().cloned().collect();
                 check(cx, cancellation, bounds)?;
-                let remaining = limits.tool_result_bytes - (*result_bytes - initial_bytes);
-                let mut budget =
-                    ToolResultBudget::reserve(&conversation, remaining, tool_calls, result_bytes)?;
+                // Do not authorize effects if no model call can consume them.
+                if remaining_tokens < per_call {
+                    return Err(SamplingRunError::RequestedTokenLimit);
+                }
+                let calls: Vec<_> = conversation.pending_tool_calls().cloned().collect();
+                let remaining = limits.tool_result_bytes - (*usage.result_bytes - initial_bytes);
+                let mut budget = ToolResultBudget::reserve(
+                    &conversation,
+                    remaining,
+                    usage.tool_calls,
+                    usage.result_bytes,
+                )?;
                 within(cx, cancellation, bounds, async {
                     let approval = host.approve_tools(cx, cancellation, &calls);
                     check(cx, cancellation, bounds)?;
