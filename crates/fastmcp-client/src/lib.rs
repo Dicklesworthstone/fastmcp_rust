@@ -325,8 +325,8 @@ use fastmcp_protocol::task_subscription_ids;
 #[cfg(feature = "tasks")]
 use fastmcp_protocol::tasks_extension::{
     CancelTaskParams as FinalCancelTaskParams, GetTaskParams as FinalGetTaskParams, TASK_CANCEL,
-    TASK_GET, TASK_STATUS_NOTIFICATION, TASK_SUBSCRIPTION_IDS_KEY, TASK_UPDATE, TaskInputLedger,
-    TaskRequestMeta, UpdateTaskParams as FinalUpdateTaskParams,
+    TASK_GET, TASK_STATUS_NOTIFICATION, TASK_SUBSCRIPTION_IDS_KEY, TASK_UPDATE, TaskRequestMeta,
+    UpdateTaskParams as FinalUpdateTaskParams,
 };
 use fastmcp_protocol::{
     CallToolParams, CancellationSender, CancellationWireMessage, CancelledParams,
@@ -24363,8 +24363,8 @@ impl Client {
     }
 
     /// Starts an admitted Tasks control without waiting for its response.
-    /// `tasks/update` requires the retained task snapshot so its input ledger
-    /// can be checked before allocating an ID or writing any request bytes.
+    /// `tasks/update` requires the retained task snapshot. Check its phase,
+    /// response ledger and lifetime before allocating an ID or writing input.
     #[cfg(feature = "tasks")]
     #[doc(hidden)]
     pub fn start_yielding_final_task_request(
@@ -24394,36 +24394,30 @@ impl Client {
         self.admit_final_tasks_method(method)?;
         let parameters = self.with_final_tasks_client_capability(parameters)?;
         let invalid = || McpError::invalid_params("Invalid final Tasks control parameters");
-        let (method, task_id) = match method {
+        let (method, task_id, input_task) = match method {
             TASK_GET => {
                 let params: FinalGetTaskParams =
                     serde_json::from_value(parameters.clone()).map_err(|_| invalid())?;
-                (TASK_GET, params.task_id)
+                (TASK_GET, params.task_id, None)
             }
             TASK_CANCEL => {
                 let params: FinalCancelTaskParams =
                     serde_json::from_value(parameters.clone()).map_err(|_| invalid())?;
-                (TASK_CANCEL, params.task_id)
+                (TASK_CANCEL, params.task_id, None)
             }
             TASK_UPDATE => {
                 let params: FinalUpdateTaskParams =
                     serde_json::from_value(parameters.clone()).map_err(|_| invalid())?;
-                let Some(FinalTask::InputRequired {
-                    base,
-                    input_requests,
-                }) = task
-                else {
+                let Some(task) = task else {
                     return Err(McpError::invalid_params(
                         "tasks/update requires an input_required final task",
                     ));
                 };
-                if base.task_id != params.task_id {
+                if task.base().task_id != params.task_id {
                     return Err(invalid());
                 }
-                TaskInputLedger::from_requests(input_requests)
-                    .and_then(|ledger| ledger.validate_responses(&params.input_responses))
-                    .map_err(|_| invalid())?;
-                (TASK_UPDATE, params.task_id)
+                task_wait::admit_task_input(task, &params.input_responses)?;
+                (TASK_UPDATE, params.task_id, Some(task))
             }
             _ => return Err(invalid()),
         };
@@ -24431,6 +24425,10 @@ impl Client {
         executor
             .service(&self.cx)
             .map_err(|error| self.terminate_connection(error))?;
+        // Servicing siblings can consume the rest of the snapshot lifetime.
+        if let Some(task) = input_task {
+            task_wait::admit_input_retention(task)?;
+        }
         // Keep the admitted Tasks metadata and the request's originating
         // lifetime. Shared service must not borrow a stopped caller's context.
         let execution = match cancellation {
@@ -78564,8 +78562,10 @@ while IFS= read -r unexpected; do exit 19; done
             r#"
 IFS= read -r discovery || exit 90
 printf '%s\n' '{discovery}'
-IFS= read -r update || exit 91
-printf '{{"jsonrpc":"2.0","id":2,"result":{{"resultType":"complete","_meta":{{"request":%s}}}}}}\n' "$update"
+for id in 2 3 4; do
+    IFS= read -r update || exit 91
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"resultType":"complete","_meta":{{"request":%s}}}}}}\n' "$id" "$update"
+done
 IFS= read -r end
 "#
         );
@@ -78587,52 +78587,74 @@ IFS= read -r end
             "roots": {"roots": [{"uri": "file:///update-task"}]}
         }});
         let before = client.next_id.load(Ordering::SeqCst);
-        for invalid in 0..4 {
-            let mut params = parameters.clone();
-            let mut snapshot = serde_json::to_value(&task).unwrap();
-            if invalid == 1 {
-                snapshot["status"] = serde_json::json!("working");
-                snapshot.as_object_mut().unwrap().remove("inputRequests");
-            } else if invalid == 2 {
-                params["taskId"] = serde_json::json!("wrong-task");
-            } else if invalid == 3 {
-                params["inputResponses"]["roots"] =
-                    serde_json::json!({"action": "accept", "content": {}});
-            }
-            let snapshot = serde_json::from_value(snapshot).unwrap();
+        let executor = client.multiplexed_stdio_executor().unwrap();
+        let mut wrong_phase = serde_json::to_value(&task).unwrap();
+        wrong_phase["status"] = serde_json::json!("working");
+        wrong_phase.as_object_mut().unwrap().remove("inputRequests");
+        let working = serde_json::from_value(wrong_phase).unwrap();
+        let mut edited = task.clone();
+        let FinalTask::InputRequired { base, .. } = &mut edited else {
+            unreachable!();
+        };
+        base.status = fastmcp_protocol::FinalTaskStatus::Cancelled;
+        let mut expired = task.clone();
+        let FinalTask::InputRequired { base, .. } = &mut expired else {
+            unreachable!();
+        };
+        base.ttl_ms = Some(serde_json::from_value(serde_json::json!(1)).unwrap());
+        let mut wrong_id = parameters.clone();
+        wrong_id["taskId"] = serde_json::json!("wrong-task");
+        let mut wrong_kind = parameters.clone();
+        wrong_kind["inputResponses"]["roots"] =
+            serde_json::json!({"action": "accept", "content": {}});
+        let mut foreign = parameters.clone();
+        foreign["inputResponses"] = serde_json::json!({"other":{"roots":[]}});
+        let invalid = McpErrorCode::InvalidParams;
+        for (snapshot, params, expected) in [
+            (None, &parameters, invalid),
+            (Some(&working), &parameters, invalid),
+            (Some(&task), &wrong_id, invalid),
+            (Some(&task), &wrong_kind, invalid),
+            (Some(&edited), &parameters, invalid),
+            (Some(&expired), &parameters, McpErrorCode::InvalidRequest),
+            (Some(&task), &foreign, invalid),
+        ] {
             let result = client.start_yielding_final_task_request(
                 &cx,
                 TASK_UPDATE,
-                params,
-                (invalid != 0).then_some(&snapshot),
+                params.clone(),
+                snapshot,
             );
-            assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidParams);
+            assert_eq!(result.unwrap_err().code, expected);
             assert_eq!(client.next_id.load(Ordering::SeqCst), before);
+            assert!(executor.executor.pending_records().is_empty());
             assert!(client.is_initialized());
         }
-        let mut request = client
-            .start_yielding_final_task_request(&cx, TASK_UPDATE, parameters.clone(), Some(&task))
-            .unwrap();
-        let result = loop {
-            if let Some(result) = client
-                .try_take_yielding_final_task_source(&mut request, false)
-                .unwrap()
-            {
-                break result;
-            }
-            client.drive_yielding_stdio_slice().unwrap();
-        };
-        let result: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(result["_meta"]["request"]["id"], before);
-        assert_eq!(result["_meta"]["request"]["method"], TASK_UPDATE);
-        assert_eq!(
-            result["_meta"]["request"]["params"]["inputResponses"],
-            parameters["inputResponses"]
-        );
-        assert_eq!(
-            result["_meta"]["request"]["params"]["taskId"],
-            "update-task"
-        );
+        let mut mixed = parameters.clone();
+        mixed["inputResponses"]["other"] = serde_json::json!({"roots":[]});
+        let mut empty = parameters.clone();
+        empty["inputResponses"] = serde_json::json!({});
+        for (id, params) in (before..).zip([parameters, mixed, empty]) {
+            let mut request = client
+                .start_yielding_final_task_request(&cx, TASK_UPDATE, params.clone(), Some(&task))
+                .unwrap();
+            let result = loop {
+                if let Some(result) = client
+                    .try_take_yielding_final_task_source(&mut request, false)
+                    .unwrap()
+                {
+                    break result;
+                }
+                client.drive_yielding_stdio_slice().unwrap();
+            };
+            let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+            let wire = &result["_meta"]["request"];
+            assert_eq!(wire["id"], id);
+            assert_eq!(wire["method"], TASK_UPDATE);
+            assert_eq!(wire["params"]["inputResponses"], params["inputResponses"]);
+            assert_eq!(wire["params"]["taskId"], "update-task");
+            assert!(executor.executor.pending_records().is_empty());
+        }
         client.close().unwrap();
     }
 

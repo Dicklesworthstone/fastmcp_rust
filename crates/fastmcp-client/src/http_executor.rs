@@ -55,8 +55,8 @@ use fastmcp_protocol::tasks_extension::{
     CancelTaskParams as FinalCancelTaskParams, CancelTaskResult as FinalCancelTaskResult,
     GetTaskParams as FinalGetTaskParams, GetTaskResult as FinalGetTaskResult, TASK_CANCEL,
     TASK_GET, TASK_STATUS_NOTIFICATION, TASK_SUBSCRIPTION_IDS_KEY, TASK_UPDATE, Task as FinalTask,
-    TaskId as FinalTaskId, TaskInputLedger, TaskInputResponses as FinalTaskInputResponses,
-    TaskMethodRequest, TaskRequestMeta, TaskStatusNotification as FinalTaskStatusNotification,
+    TaskId as FinalTaskId, TaskInputResponses as FinalTaskInputResponses, TaskMethodRequest,
+    TaskRequestMeta, TaskStatusNotification as FinalTaskStatusNotification,
     UpdateTaskParams as FinalUpdateTaskParams, UpdateTaskResult as FinalUpdateTaskResult,
 };
 #[cfg(feature = "legacy-2024-11-05")]
@@ -11657,18 +11657,21 @@ impl ModernHttpClient {
         input_responses: FinalTaskInputResponses,
         maximum_response_bytes: usize,
     ) -> Result<FinalUpdateTaskResult, ModernHttpClientError> {
+        use crate::task_wait::{TaskInputRejection, admitted_input_ledger};
+
         let (request_meta, client_extensions) = self.prepare_final_tasks_method(TASK_UPDATE)?;
-        let FinalTask::InputRequired {
-            base,
-            input_requests,
-        } = task
-        else {
+        let FinalTask::InputRequired { base, .. } = task else {
             return Err(ModernHttpClientError::TasksUpdateRequiresInputRequired);
         };
-        let ledger = TaskInputLedger::from_requests(input_requests)
-            .map_err(|_| ModernHttpClientError::TasksUpdateInputMismatch)?;
-        crate::task_wait::admit_task_input(task, &input_responses)
-            .map_err(ModernHttpClientError::TasksUpdateAdmission)?;
+        let ledger = match admitted_input_ledger(task, &input_responses) {
+            Ok(ledger) => ledger,
+            Err(TaskInputRejection::InvalidLedger) => {
+                return Err(ModernHttpClientError::TasksUpdateInputMismatch);
+            }
+            Err(TaskInputRejection::Admission(error)) => {
+                return Err(ModernHttpClientError::TasksUpdateAdmission(error));
+            }
+        };
 
         let wire = TaskMethodRequest::new(
             request_id.clone(),
@@ -11690,6 +11693,7 @@ impl ModernHttpClient {
         .map_err(|_| ModernHttpClientError::TasksRequestEncoding {
             method: TASK_UPDATE,
         })?;
+        drop(ledger);
         let parameters = serde_json::to_value(wire.params).map_err(|_| {
             ModernHttpClientError::TasksRequestEncoding {
                 method: TASK_UPDATE,
@@ -21940,6 +21944,7 @@ mod tests {
                 "expired",
                 "wrong-phase",
                 "edited-status",
+                "invalid-ledger",
                 "foreign-only",
             ] {
                 let mut invalid = initial.clone();
@@ -21955,6 +21960,16 @@ mod tests {
                         unreachable!();
                     };
                     base.status = fastmcp_protocol::FinalTaskStatus::Cancelled;
+                } else if case == "invalid-ledger" {
+                    let crate::FinalTask::InputRequired { input_requests, .. } = &mut invalid else {
+                        unreachable!();
+                    };
+                    let roots = input_requests["roots-a"].clone();
+                    let limit = fastmcp_protocol::MAX_TASK_INPUT_MAP_ENTRIES;
+                    for index in input_requests.len()..=limit {
+                        input_requests.insert(format!("extra-{index}"), roots.clone());
+                    }
+                    assert_eq!(input_requests.len(), limit + 1);
                 }
                 let responses = match case {
                     "wrong-kind" => serde_json::json!({"roots-a":{"action":"accept"}}),
@@ -21981,8 +21996,11 @@ mod tests {
                         ModernHttpClientError::TasksUpdateRequiresInputRequired,
                     ) => assert_eq!(case, "wrong-phase"),
                     ClientHttpConnectionError::Modern(
+                        ModernHttpClientError::TasksUpdateInputMismatch,
+                    ) => assert_eq!(case, "invalid-ledger"),
+                    ClientHttpConnectionError::Modern(
                         ModernHttpClientError::TasksUpdateAdmission(error),
-                    ) => assert_eq!(
+                    ) if !matches!(case, "wrong-phase" | "invalid-ledger") => assert_eq!(
                         error.code,
                         if case == "expired" {
                             fastmcp_core::McpErrorCode::InvalidRequest

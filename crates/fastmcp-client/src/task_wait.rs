@@ -20,6 +20,7 @@ use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncWrite};
 use asupersync::types::Time;
 use fastmcp_core::{McpError, McpRequestCancellation, McpResult};
+use fastmcp_protocol::tasks_extension::TaskInputLedger;
 
 #[cfg(unix)]
 use crate::Client;
@@ -37,7 +38,7 @@ use crate::{
     FinalTask, FinalTaskHandle, FinalTaskId, FinalTaskInputResponses, FinalTaskWatchEvent,
     FinalUpdateTaskResult, HttpClient, HttpClientError, MemoryClient, MemorySubscriptionEvent,
     MemorySubscriptionExecution, RequestId, StdioTaskSubscriptionEvent, SubscriptionFilter,
-    SubscriptionTimeoutPolicy, TaskInputLedger, task_subscription_ids,
+    SubscriptionTimeoutPolicy, task_subscription_ids,
 };
 
 /// Explicit finite limits for one observation of an already-created Task.
@@ -1869,16 +1870,38 @@ pub(super) fn admit_task_input(
     task: &FinalTask,
     input_responses: &FinalTaskInputResponses,
 ) -> McpResult<()> {
+    match admitted_input_ledger(task, input_responses) {
+        Ok(_) => Ok(()),
+        Err(TaskInputRejection::InvalidLedger) => Err(McpError::invalid_params(
+            "Task snapshot has invalid input requests",
+        )),
+        Err(TaskInputRejection::Admission(error)) => Err(error),
+    }
+}
+
+// Native HTTP distinguishes a malformed retained ledger from a refused reply.
+pub(super) enum TaskInputRejection {
+    InvalidLedger,
+    Admission(McpError),
+}
+
+/// Return the same contracts for checking the encoded update. Form schemas
+/// and sampling validators only need to be built once per admission.
+pub(super) fn admitted_input_ledger(
+    task: &FinalTask,
+    input_responses: &FinalTaskInputResponses,
+) -> Result<TaskInputLedger, TaskInputRejection> {
+    use TaskInputRejection::{Admission, InvalidLedger};
+
     let Some(input_requests) = task.input_requests() else {
-        return Err(McpError::invalid_params(
+        return Err(Admission(McpError::invalid_params(
             "tasks/update requires an input_required final task",
-        ));
+        )));
     };
-    let ledger = TaskInputLedger::from_requests(input_requests)
-        .map_err(|_| McpError::invalid_params("Task snapshot has invalid input requests"))?;
+    let ledger = TaskInputLedger::from_requests(input_requests).map_err(|_| InvalidLedger)?;
     ledger
         .validate_responses(input_responses)
-        .map_err(|error| McpError::invalid_params(error.to_string()))?;
+        .map_err(|error| Admission(McpError::invalid_params(error.to_string())))?;
     // The server ignores unknown keys in partial replies. Locally, an empty
     // acknowledgement is valid, but a nonempty reply must answer at least
     // one outstanding request before we allocate an ID or send anything.
@@ -1887,11 +1910,12 @@ pub(super) fn admit_task_input(
             .keys()
             .any(|key| input_requests.contains_key(key))
     {
-        return Err(McpError::invalid_params(
+        return Err(Admission(McpError::invalid_params(
             "Task input responses name no outstanding input request",
-        ));
+        )));
     }
-    admit_input_retention(task)
+    admit_input_retention(task).map_err(Admission)?;
+    Ok(ledger)
 }
 
 fn checkpoint_task_operation(cx: &Cx, cancellation: &McpRequestCancellation) -> McpResult<()> {
