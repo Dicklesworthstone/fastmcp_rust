@@ -364,7 +364,7 @@ impl FinalInputResponses {
         for member in input_requests.members() {
             let value = exact_json_to_serde(&member.value)
                 .map_err(|_| FinalInputResponseCorrelationError::InvalidInputRequest)?;
-            let request = serde_json::from_value::<FinalEmbeddedInputRequest>(value)
+            let request = FinalEmbeddedInputRequest::from_admitted_value(value)
                 .map_err(|_| FinalInputResponseCorrelationError::InvalidInputRequest)?;
             if requested
                 .insert(member.name.as_str(), request.response_contract()?)
@@ -2141,8 +2141,7 @@ pub struct FinalEmptyNotificationParams {
 }
 
 /// Exact final `sampling/createMessage` parameters.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FinalCreateMessageParams {
     /// Required final request metadata.
     #[serde(rename = "_meta")]
@@ -2153,66 +2152,79 @@ pub struct FinalCreateMessageParams {
     #[serde(rename = "maxTokens")]
     pub max_tokens: JsonInteger,
     /// Optional system prompt.
-    #[serde(
-        rename = "systemPrompt",
-        default,
-        deserialize_with = "deserialize_present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "systemPrompt", skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     /// Optional sampling temperature.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
     /// Optional stopping sequences. Presence remains distinct from an empty list.
-    #[serde(
-        rename = "stopSequences",
-        default,
-        deserialize_with = "deserialize_present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "stopSequences", skip_serializing_if = "Option::is_none")]
     pub stop_sequences: Option<Vec<String>>,
     /// Optional model-selection preferences.
-    #[serde(
-        rename = "modelPreferences",
-        default,
-        deserialize_with = "crate::types::deserialize_optional_wire_object",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "modelPreferences", skip_serializing_if = "Option::is_none")]
     pub model_preferences: Option<crate::types::ModelPreferences>,
     /// Optional requested MCP context inclusion.
-    #[serde(
-        rename = "includeContext",
-        default,
-        deserialize_with = "deserialize_optional_string_discriminant",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "includeContext", skip_serializing_if = "Option::is_none")]
     pub include_context: Option<IncludeContext>,
     /// Optional provider-specific metadata.
-    #[serde(
-        default,
-        deserialize_with = "crate::types::deserialize_optional_wire_object",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Map<String, Value>>,
     /// Optional tools the model may call.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<crate::types::FinalTool>>,
     /// Optional tool-selection controls.
-    #[serde(
-        rename = "toolChoice",
-        default,
-        deserialize_with = "deserialize_present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "toolChoice", skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<crate::types::FinalToolChoice>,
+}
+
+// Both forms require an object and the same controls. Keep the original map
+// stream so duplicate members are rejected before any conversion to Value.
+// Only the full request can carry request authority in _meta.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FinalSamplingParamsWire {
+    #[serde(rename = "_meta", default, deserialize_with = "deserialize_present")]
+    meta: Option<OpenMetadata>,
+    messages: Vec<crate::types::FinalSamplingMessage>,
+    max_tokens: JsonInteger,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    system_prompt: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    temperature: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    stop_sequences: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "crate::types::deserialize_optional_wire_object")]
+    model_preferences: Option<crate::types::ModelPreferences>,
+    #[serde(default, deserialize_with = "deserialize_optional_string_discriminant")]
+    include_context: Option<IncludeContext>,
+    #[serde(default, deserialize_with = "crate::types::deserialize_optional_wire_object")]
+    metadata: Option<serde_json::Map<String, Value>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    tools: Option<Vec<crate::types::FinalTool>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    tool_choice: Option<crate::types::FinalToolChoice>,
+}
+
+impl<'de> Deserialize<'de> for FinalCreateMessageParams {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire: FinalSamplingParamsWire = crate::types::deserialize_wire_object(deserializer)?;
+        let Some(meta) = wire.meta else {
+            return Err(serde::de::Error::missing_field("_meta"));
+        };
+        Ok(Self {
+            meta,
+            messages: wire.messages,
+            max_tokens: wire.max_tokens,
+            system_prompt: wire.system_prompt,
+            temperature: wire.temperature,
+            stop_sequences: wire.stop_sequences,
+            model_preferences: wire.model_preferences,
+            include_context: wire.include_context,
+            metadata: wire.metadata,
+            tools: wire.tools,
+            tool_choice: wire.tool_choice,
+        })
+    }
 }
 
 /// Exact final `sampling/createMessage` complete payload.
@@ -2447,39 +2459,44 @@ impl<'de> Deserialize<'de> for FinalEmbeddedInputRequest {
     where
         D: Deserializer<'de>,
     {
-        let value = Value::deserialize(deserializer)?;
-        let (method, params) =
-            take_embedded_request_members(value).map_err(serde::de::Error::custom)?;
+        // Standalone decoding has no enclosing JSON-RPC admission pass.
+        // Check the original keys before a Value can collapse duplicates.
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        crate::jsonrpc::admit_raw_jsonrpc_document(
+            raw.get().as_bytes(),
+            fastmcp_core::limits::HARD_JSON_RPC_MAX_BODY_BYTES,
+        )
+        .map_err(serde::de::Error::custom)?;
+        let value = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+        Self::from_admitted_value(value).map_err(serde::de::Error::custom)
+    }
+}
+
+impl FinalEmbeddedInputRequest {
+    fn from_admitted_value(value: Value) -> Result<Self, &'static str> {
+        let (method, params) = take_embedded_request_members(value)?;
         match method.as_str() {
             "sampling/createMessage" => {
-                let params = params.ok_or_else(|| {
-                    serde::de::Error::custom("sampling descriptor requires params")
-                })?;
-                decode_embedded_sampling_params(params)
-                    .map(Self::Sampling)
-                    .map_err(serde::de::Error::custom)
+                let params = params.ok_or("sampling descriptor requires params")?;
+                decode_embedded_sampling_params(params).map(Self::Sampling)
             }
             "roots/list" => {
                 let params = params.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
                 if params.get("_meta").is_some_and(|meta| !meta.is_object()) {
-                    return Err(serde::de::Error::custom("roots metadata must be an object"));
+                    return Err("roots metadata must be an object");
                 }
                 let params: FinalEmbeddedRootsListParams =
-                    serde_json::from_value(params).map_err(serde::de::Error::custom)?;
-                params.validate().map_err(serde::de::Error::custom)?;
+                    serde_json::from_value(params).map_err(|_| "invalid roots parameters")?;
+                params.validate()?;
                 Ok(Self::Roots(params))
             }
             "elicitation/create" => {
-                let params = params.ok_or_else(|| {
-                    serde::de::Error::custom("elicitation descriptor requires params")
-                })?;
+                let params = params.ok_or("elicitation descriptor requires params")?;
                 serde_json::from_value(params)
                     .map(Self::Elicitation)
-                    .map_err(serde::de::Error::custom)
+                    .map_err(|_| "invalid elicitation parameters")
             }
-            _ => Err(serde::de::Error::custom(
-                "unsupported embedded input method",
-            )),
+            _ => Err("unsupported embedded input method"),
         }
     }
 }
@@ -2611,8 +2628,7 @@ pub enum FinalEmbeddedInputKind {
 }
 
 /// Exact final parameters for an embedded sampling descriptor.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FinalEmbeddedCreateMessageParams {
     /// Sampling conversation.
     pub messages: Vec<crate::types::FinalSamplingMessage>,
@@ -2620,66 +2636,50 @@ pub struct FinalEmbeddedCreateMessageParams {
     #[serde(rename = "maxTokens")]
     pub max_tokens: JsonInteger,
     /// Optional system prompt.
-    #[serde(
-        rename = "systemPrompt",
-        default,
-        deserialize_with = "deserialize_present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "systemPrompt", skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     /// Optional sampling temperature.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
     /// Optional stopping sequences.
-    #[serde(
-        rename = "stopSequences",
-        default,
-        deserialize_with = "deserialize_present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "stopSequences", skip_serializing_if = "Option::is_none")]
     pub stop_sequences: Option<Vec<String>>,
     /// Optional model-selection preferences.
-    #[serde(
-        rename = "modelPreferences",
-        default,
-        deserialize_with = "crate::types::deserialize_optional_wire_object",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "modelPreferences", skip_serializing_if = "Option::is_none")]
     pub model_preferences: Option<crate::types::ModelPreferences>,
     /// Optional requested MCP context inclusion.
-    #[serde(
-        rename = "includeContext",
-        default,
-        deserialize_with = "deserialize_optional_string_discriminant",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "includeContext", skip_serializing_if = "Option::is_none")]
     pub include_context: Option<IncludeContext>,
     /// Optional provider-specific metadata.
-    #[serde(
-        default,
-        deserialize_with = "crate::types::deserialize_optional_wire_object",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Map<String, Value>>,
     /// Optional tools the model may call.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<crate::types::FinalTool>>,
     /// Optional tool-selection controls.
-    #[serde(
-        rename = "toolChoice",
-        default,
-        deserialize_with = "deserialize_present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "toolChoice", skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<crate::types::FinalToolChoice>,
+}
+
+impl<'de> Deserialize<'de> for FinalEmbeddedCreateMessageParams {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire: FinalSamplingParamsWire = crate::types::deserialize_wire_object(deserializer)?;
+        if wire.meta.is_some() {
+            return Err(serde::de::Error::custom("embedded sampling forbids _meta"));
+        }
+        Ok(Self {
+            messages: wire.messages,
+            max_tokens: wire.max_tokens,
+            system_prompt: wire.system_prompt,
+            temperature: wire.temperature,
+            stop_sequences: wire.stop_sequences,
+            model_preferences: wire.model_preferences,
+            include_context: wire.include_context,
+            metadata: wire.metadata,
+            tools: wire.tools,
+            tool_choice: wire.tool_choice,
+        })
+    }
 }
 
 /// Bounded generic metadata permitted on an embedded roots descriptor.
@@ -7552,6 +7552,149 @@ mod tests {
                 method,
             }) if method == SAMPLING_CREATE_MESSAGE
         ));
+    }
+
+    #[test]
+    fn direct_embedded_requests_check_original_members_before_value_conversion() {
+        let wire = r#"{
+            "params":{
+                "messages":[{"role":"user","content":{"type":"text","text":"hi"}}],
+                "maxTokens":8,
+                "tools":[{
+                    "name":"echo","inputSchema":{"type":"object","default":null},
+                    "annotations":{"readOnlyHint":false}
+                }]
+            },
+            "method":"sampling/createMessage"
+        }"#;
+        let accepted: FinalEmbeddedInputRequest = serde_json::from_str(wire).unwrap();
+        let baseline: Value = serde_json::from_str(wire).unwrap();
+        assert_eq!(serde_json::to_value(&accepted).unwrap(), baseline);
+        for (field, repeated) in [
+            (r#""method":"#, r#""method":"roots/list","method":"#),
+            (r#""params":"#, r#""params":{},"params":"#),
+            (r#""maxTokens":"#, r#""maxTokens":0,"max\u0054okens":"#),
+            (r#""name":"#, r#""name":"first","name":"#),
+            (
+                r#""readOnlyHint":"#,
+                r#""readOnlyHint":true,"readOnly\u0048int":"#,
+            ),
+        ] {
+            let duplicate = wire.replacen(field, repeated, 1);
+            // The old Value-first path erased precisely the extra field.
+            assert_eq!(serde_json::from_str::<Value>(&duplicate).unwrap(), baseline);
+            assert!(serde_json::from_str::<FinalEmbeddedInputRequest>(&duplicate).is_err());
+            assert!(
+                serde_json::from_slice::<FinalEmbeddedInputRequest>(duplicate.as_bytes()).is_err()
+            );
+        }
+        let retained: FinalEmbeddedInputRequest = serde_json::from_value(baseline.clone()).unwrap();
+        assert_eq!(serde_json::to_value(retained).unwrap(), baseline);
+    }
+
+    #[test]
+    fn direct_sampling_params_require_named_fields_and_distinct_metadata() {
+        use serde_json::json;
+
+        let messages = json!([{"role":"user","content":{"type":"text","text":"ask"}}]);
+        let embedded = json!({"messages":messages,"maxTokens":8,"metadata":{"nested":null}});
+        let mut full = embedded.clone();
+        full["_meta"] = json!({});
+        let accepted: FinalEmbeddedCreateMessageParams =
+            serde_json::from_str(&embedded.to_string()).unwrap();
+        let request: FinalCreateMessageParams = serde_json::from_value(full.clone()).unwrap();
+        assert!(serde_json::from_value::<FinalEmbeddedCreateMessageParams>(full.clone()).is_err());
+        assert!(serde_json::from_value::<FinalCreateMessageParams>(embedded.clone()).is_err());
+        for bad in [
+            json!([messages, 8]),
+            json!([{}, messages, 8]),
+            json!({"_meta":null,"messages":messages,"maxTokens":8}),
+            json!({"_meta":[],"messages":messages,"maxTokens":8}),
+        ] {
+            let raw = bad.to_string();
+            assert!(serde_json::from_str::<FinalEmbeddedCreateMessageParams>(&raw).is_err());
+            assert!(serde_json::from_str::<FinalCreateMessageParams>(&raw).is_err());
+            assert!(
+                serde_json::from_value::<FinalEmbeddedCreateMessageParams>(bad.clone()).is_err()
+            );
+            assert!(serde_json::from_value::<FinalCreateMessageParams>(bad).is_err());
+        }
+        let duplicate = r#"{"messages":[],"maxTokens":8,"maxTokens":8}"#;
+        assert!(serde_json::from_str::<FinalEmbeddedCreateMessageParams>(duplicate).is_err());
+        let duplicate = r#"{"_meta":{},"_meta":{},"messages":[],"maxTokens":8}"#;
+        assert!(serde_json::from_str::<FinalCreateMessageParams>(duplicate).is_err());
+        assert_eq!(serde_json::to_value(accepted).unwrap(), embedded);
+        assert_eq!(serde_json::to_value(request).unwrap(), full);
+    }
+
+    #[test]
+    fn final_catalog_and_sampling_share_tool_shape_admission() {
+        use serde_json::json;
+
+        let params = json!({"_meta":{
+            "io.modelcontextprotocol/protocolVersion":FINAL_PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientCapabilities":{}
+        }});
+        let request = CoreRequest::decode(ProtocolEra::Modern2026, TOOLS_LIST, Some(&params))
+            .expect("modern tools/list");
+        let valid = json!({
+            "name":"echo","inputSchema":{"type":"object","default":null},
+            "annotations":{"readOnlyHint":false}
+        });
+        let catalog = |tool: &Value| {
+            request.decode_result(
+                &json!({
+                    "resultType":"complete","tools":[tool],"ttlMs":0,"cacheScope":"private"
+                })
+                .to_string(),
+            )
+        };
+        let baseline = catalog(&valid).unwrap();
+        let sampling = |tool: &Value| {
+            json!({
+                "messages":[{"role":"user","content":{"type":"text","text":"hello"}}],
+                "maxTokens":8,"tools":[tool]
+            })
+        };
+        for (path, replacement) in [
+            ("", json!(["echo", "", "", [], {"type":"object"}])),
+            ("/annotations", json!([])),
+            ("/annotations", Value::Null),
+            ("/annotations/readOnlyHint", Value::Null),
+        ] {
+            let mut malformed = valid.clone();
+            *malformed.pointer_mut(path).unwrap() = replacement;
+            assert!(matches!(
+                catalog(&malformed),
+                Err(CoreDispatchError::InvalidResult {
+                    method: TOOLS_LIST,
+                    ..
+                })
+            ));
+            for (tool, allowed) in [(&malformed, false), (&valid, true)] {
+                let mut input = sampling(tool);
+                let direct =
+                    serde_json::from_value::<FinalEmbeddedCreateMessageParams>(input.clone());
+                assert_eq!(direct.is_ok(), allowed);
+                let wrapped = serde_json::from_value::<FinalEmbeddedInputRequest>(json!({
+                    "method":"sampling/createMessage","params":input
+                }));
+                assert_eq!(wrapped.is_ok(), allowed);
+                input["_meta"] = json!({});
+                assert_eq!(
+                    serde_json::from_value::<FinalCreateMessageParams>(input).is_ok(),
+                    allowed
+                );
+            }
+            assert_eq!(
+                catalog(&valid).unwrap().encode().unwrap(),
+                baseline.encode().unwrap()
+            );
+        }
+        let CoreResult::Final(FinalCoreResult::ToolsList { result, .. }) = baseline else {
+            panic!("expected the admitted tools/list catalog");
+        };
+        assert_eq!(serde_json::to_value(&result.payload.tools[0]).unwrap(), valid);
     }
 
     #[test]
