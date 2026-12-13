@@ -1457,6 +1457,24 @@ struct PendingCancellationControl {
     message: JsonRpcMessage,
 }
 
+// A partial write or flush can return WouldBlock after publication. Require
+// both an atomic refusal and the matching error kind before allowing retry.
+fn unsent_backpressure(error: &TransportSendError) -> bool {
+    matches!(
+        error,
+        TransportSendError::BackpressureBeforeCommit(cause)
+            if cause.kind() == std::io::ErrorKind::WouldBlock
+    )
+}
+
+fn send_failure_cause(error: TransportSendError) -> TransportError {
+    match error {
+        TransportSendError::BackpressureBeforeCommit(error) => TransportError::Io(error),
+        TransportSendError::CancelledBeforeCommit => TransportError::Cancelled,
+        TransportSendError::Uncertain(error) => error,
+    }
+}
+
 #[derive(Debug)]
 struct ExecutorState<T> {
     transport: T,
@@ -4191,19 +4209,9 @@ where
         state: &mut ExecutorState<T>,
         error: TransportSendError,
     ) -> McpError {
-        // A partial write or flush can return WouldBlock after publication.
-        // Only a transport that observed the atomic refusal can authorize retry.
-        let transport_error = match error {
-            TransportSendError::BackpressureBeforeCommit(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock =>
-            {
-                return transport_error_to_mcp(TransportError::Io(error));
-            }
-            TransportSendError::BackpressureBeforeCommit(error) => TransportError::Io(error),
-            TransportSendError::CancelledBeforeCommit => TransportError::Cancelled,
-            TransportSendError::Uncertain(error) => error,
-        };
-        if matches!(&transport_error, TransportError::Codec(_)) {
+        let unsent = unsent_backpressure(&error);
+        let transport_error = send_failure_cause(error);
+        if unsent || matches!(&transport_error, TransportError::Codec(_)) {
             return transport_error_to_mcp(transport_error);
         }
         #[cfg(unix)]
@@ -4256,9 +4264,7 @@ where
         }
         match state.transport.send_with_commit_status(cx, &rejection) {
             Ok(()) => Ok(()),
-            Err(TransportSendError::BackpressureBeforeCommit(error))
-                if error.kind() == std::io::ErrorKind::WouldBlock =>
-            {
+            Err(error) if unsent_backpressure(&error) => {
                 // Ingress consumed the peer request. Only we can retry its reply.
                 state.defer_rejection(rejection)
             }
@@ -4297,11 +4303,7 @@ where
             }
             match state.transport.send_with_commit_status(cx, rejection) {
                 Ok(()) => {}
-                Err(TransportSendError::BackpressureBeforeCommit(error))
-                    if may_defer && error.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    return Ok(());
-                }
+                Err(error) if may_defer && unsent_backpressure(&error) => return Ok(()),
                 Err(error) => return Err(self.handle_send_error_locked(state, error)),
             }
             state.deferred_rejections.pop_front();
@@ -4554,25 +4556,26 @@ where
         state: &mut ExecutorState<T>,
         cancellation: PendingCancellationControl,
     ) -> McpResult<Option<PendingCancellationControl>> {
-        if let Some(record) = state
-            .terminal_records
-            .get_mut(&(cancellation.request_id.clone(), cancellation.generation))
-        {
+        // A full queue may take multiple turns. Reuse the owned ID across
+        // attempts, including when the caller already consumed its receipt.
+        let key = (cancellation.request_id, cancellation.generation);
+        if let Some(record) = state.terminal_records.get_mut(&key) {
             record.cancellation_transport_attempts =
                 record.cancellation_transport_attempts.saturating_add(1);
         }
-        let error = match state.transport.send_with_commit_status(cx, &cancellation.message) {
+        let result = state
+            .transport
+            .send_with_commit_status(cx, &cancellation.message);
+        let error = match result {
             Ok(()) => return Ok(None),
-            Err(TransportSendError::BackpressureBeforeCommit(error))
-                if error.kind() == std::io::ErrorKind::WouldBlock =>
-            {
-                return Ok(Some(cancellation));
+            Err(error) if unsent_backpressure(&error) => {
+                return Ok(Some(PendingCancellationControl {
+                    request_id: key.0,
+                    ..cancellation
+                }));
             }
-            Err(TransportSendError::BackpressureBeforeCommit(error)) => TransportError::Io(error),
-            Err(TransportSendError::CancelledBeforeCommit) => TransportError::Cancelled,
-            Err(TransportSendError::Uncertain(error)) => error,
+            Err(error) => transport_error_to_mcp(send_failure_cause(error)),
         };
-        let error = transport_error_to_mcp(error);
         state.fail_all(error.clone(), ExecutionTerminalReason::ConnectionLost);
         Err(error)
     }
@@ -9597,7 +9600,10 @@ mod tests {
             executor
                 .drive_frame(&cx, admitted(&JsonRpcMessage::Response(complete(2))))
                 .unwrap();
-            assert_eq!(executor.try_take_response(&mut live).unwrap(), Some(complete(2)));
+            assert_eq!(
+                executor.try_take_response(&mut live).unwrap(),
+                Some(complete(2))
+            );
             assert!(executor.terminal_error().is_none());
             for id in [1, 2] {
                 assert_request(take_queued(&mut peer, &cx), request(id));
