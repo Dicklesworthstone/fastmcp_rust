@@ -550,13 +550,18 @@ impl FinalCreateMessageResult {
     /// already consume three levels of nesting. The caller still checks the
     /// complete request against the transport's configured byte limit.
     pub fn validate_for_input_responses(&self) -> Result<(), FinalInputResponseCorrelationError> {
-        let invalid = FinalInputResponseCorrelationError::InvalidSamplingContent;
-        crate::jsonrpc::measure_admitted_value(
-            self,
-            fastmcp_core::limits::HARD_JSON_RPC_MAX_BODY_BYTES,
-            3,
-        )
-        .map_err(|_| invalid)?;
+        self.validate_embedded_answer(fastmcp_core::limits::HARD_JSON_RPC_MAX_BODY_BYTES, 3)
+            .map_err(|_| FinalInputResponseCorrelationError::InvalidSamplingContent)
+    }
+
+    pub(crate) fn validate_embedded_answer(
+        &self,
+        byte_limit: usize,
+        enclosing_containers: usize,
+    ) -> Result<(), SamplingToolLoopError> {
+        let invalid = SamplingToolLoopError::InvalidResponse;
+        crate::jsonrpc::measure_admitted_value(self, byte_limit, enclosing_containers)
+            .map_err(|error| wire_error(error, invalid))?;
         for block in blocks(&self.content) {
             block.validate_content().map_err(|_| invalid)?;
         }

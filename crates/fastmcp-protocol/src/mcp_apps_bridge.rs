@@ -1196,6 +1196,26 @@ impl McpAppsJsonRpcEnvelope {
         }
         Ok(())
     }
+
+    /// Prepare a typed Host answer for a View. Check its original members
+    /// before conversion to a map can discard duplicates. The Apps response
+    /// envelope contributes one container and still needs its own size check.
+    pub fn sampling_response_value(
+        params: &McpAppsSamplingParams,
+        answer: &McpAppsSamplingResult,
+    ) -> Result<Value, McpAppsBridgeError> {
+        answer
+            .validate_embedded_answer(MAX_MCP_APPS_BRIDGE_MESSAGE_BYTES, 1)
+            .map_err(|error| match error {
+                crate::sampling::SamplingToolLoopError::ByteLimit => {
+                    McpAppsBridgeError::MessageTooLarge
+                }
+                _ => McpAppsBridgeError::InvalidParams,
+            })?;
+        let value = serde_json::to_value(answer).map_err(|_| McpAppsBridgeError::InvalidParams)?;
+        Self::validate_sampling_response_for(params, &value)?;
+        Ok(value)
+    }
 }
 
 /// Independent bounded correlation state for both Apps directions.
@@ -3033,6 +3053,48 @@ mod tests {
         } else {
             assert_eq!(decoded, Err(McpAppsBridgeError::InvalidParams));
             assert_eq!(result, Err(McpAppsBridgeError::InvalidParams));
+        }
+    }
+
+    #[test]
+    fn typed_apps_sampling_checks_original_members_before_conversion() {
+        use crate::FinalSamplingMessageContent;
+        use crate::common_types::SamplingContentBlock;
+
+        let params: McpAppsSamplingParams = serde_json::from_value(json!({
+            "messages":[{"role":"user","content":{"type":"text","text":"listen"}}],
+            "maxTokens":128
+        }))
+        .unwrap();
+        let original: McpAppsSamplingResult = serde_json::from_value(json!({
+            "role":"assistant","model":"host","content":{"type":"text","text":"ok"}
+        }))
+        .unwrap();
+        for (key, value) in [
+            ("text", json!("ok")),
+            ("_meta", json!({})),
+            ("annotations", json!({})),
+        ] {
+            let with_extra = |name: &str| {
+                let mut answer = original.clone();
+                if let FinalSamplingMessageContent::Block(SamplingContentBlock::Text {
+                    additional, ..
+                }) = &mut answer.content
+                {
+                    additional.insert(name.to_owned(), value.clone());
+                }
+                answer
+            };
+            assert_eq!(
+                McpAppsJsonRpcEnvelope::sampling_response_value(&params, &with_extra(key)),
+                Err(McpAppsBridgeError::InvalidParams)
+            );
+            let extension = format!("example.org/{key}");
+            let answer = with_extra(&extension);
+            let admitted =
+                McpAppsJsonRpcEnvelope::sampling_response_value(&params, &answer).unwrap();
+            assert_eq!(admitted["content"]["text"], "ok");
+            assert_eq!(admitted["content"].get(&extension), Some(&value));
         }
     }
 

@@ -3787,10 +3787,8 @@ impl<T: McpAppsWireBridgeTransport, P: McpAppsWireHostPolicy> McpAppsWireHost<T,
                 })
                 .await?;
                 wire_policy_checkpoint(cx, cancellation)?;
-                let result = encode_wire_host_request_params(sampled)?;
-                McpAppsJsonRpcEnvelope::validate_sampling_response_for(&params, &result)
-                    .map_err(McpAppsHostError::Bridge)?;
-                Ok(result)
+                McpAppsJsonRpcEnvelope::sampling_response_value(&params, &sampled)
+                    .map_err(McpAppsHostError::Bridge)
             }
             McpAppsRoutedMethod::UpdateModelContext => {
                 let raw =
@@ -12856,6 +12854,7 @@ exec sleep 10
         allow: bool,
         yield_once: bool,
         response: Value,
+        extension: Option<&'static str>,
         events: Arc<Mutex<Vec<Value>>>,
         cancellation: Arc<Mutex<Option<McpRequestCancellation>>>,
     }
@@ -12887,8 +12886,16 @@ exec sleep 10
             }
             wire_policy_checkpoint(cx, cancellation)?;
             self.events.lock().unwrap().push(json!({"completed": true}));
-            serde_json::from_value(self.response.clone())
-                .map_err(|_| McpAppsHostError::Bridge(McpAppsBridgeError::InvalidParams))
+            let mut answer: McpAppsSamplingResult = serde_json::from_value(self.response.clone())
+                .map_err(|_| McpAppsHostError::Bridge(McpAppsBridgeError::InvalidParams))?;
+            if let Some(key) = self.extension
+                && let fastmcp_protocol::FinalSamplingMessageContent::Block(
+                    fastmcp_protocol::common_types::SamplingContentBlock::Text { additional, .. },
+                ) = &mut answer.content
+            {
+                additional.insert(key.to_owned(), json!("host-local-marker"));
+            }
+            Ok(answer)
         }
     }
 
@@ -12896,6 +12903,7 @@ exec sleep 10
         SamplingEffects {
             allow: true,
             yield_once: false,
+            extension: None,
             response: json!({
                 "role": "assistant", "model": "host-selected-model",
                 "content": {"type": "text", "text": "A host-reviewed answer"},
@@ -13096,6 +13104,55 @@ exec sleep 10
                         observed.is_empty(),
                         "toolChoice needs tool consent before entering the callback"
                     );
+                }
+                assert_eq!(forwarded.load(std::sync::atomic::Ordering::SeqCst), 0);
+                assert_eq!(host.lifecycle(), McpAppsBridgeLifecycle::Active);
+            }
+        });
+    }
+
+    #[test]
+    fn closed_wire_sampling_checks_edited_answers_before_disclosing_to_view() {
+        block_on(async {
+            let cx = Cx::for_testing();
+            let (transport, mut view) = mcp_apps_in_memory_wire_pair(4);
+            let mut configuration = wire_configuration();
+            configuration.host_capabilities.sampling = Some(McpAppsSamplingCapability::default());
+            let effects = sampling_effects();
+            let events = Arc::clone(&effects.events);
+            let policy = state_recording_policy();
+            let forwarded = Arc::clone(&policy.entries);
+            let mut host = McpAppsWireHost::new_negotiated(
+                transport,
+                configuration,
+                policy,
+                activation_proof(),
+            )
+            .with_effects(effects);
+            activate_stateful_wire_host(&mut host, &mut view, &cx, None).await;
+            for key in ["text", "example.org/text"] {
+                host.policy.effects.extension = Some(key);
+                let response = stateful_wire_request(
+                    &mut host,
+                    &mut view,
+                    &cx,
+                    "edited",
+                    "sampling/createMessage",
+                    sampling_params(false),
+                )
+                .await;
+                if key == "text" {
+                    assert_eq!(
+                        response,
+                        json!({"jsonrpc":"2.0","id":"edited",
+                            "error":{"code":-32_000,"message":"MCP Apps request rejected"}})
+                    );
+                    assert_eq!(events.lock().unwrap().len(), 2);
+                } else {
+                    assert_eq!(response["id"], "edited");
+                    assert_eq!(response["result"]["content"]["text"], "A host-reviewed answer");
+                    assert_eq!(response["result"]["content"][key], "host-local-marker");
+                    assert_eq!(events.lock().unwrap().len(), 4);
                 }
                 assert_eq!(forwarded.load(std::sync::atomic::Ordering::SeqCst), 0);
                 assert_eq!(host.lifecycle(), McpAppsBridgeLifecycle::Active);
