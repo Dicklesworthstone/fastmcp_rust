@@ -482,6 +482,60 @@ fn complete_batch_admission_and_consent_precede_executor_selection() {
 }
 
 #[test]
+fn ready_sibling_is_checked_before_a_queued_factory_after_yield() {
+    for fails in [false, true] {
+        with_context(Budget::INFINITE, |cx, timer, _| {
+            let mut host = host(3, Some(2));
+            let controls = host.controls.clone();
+            let counts = Arc::clone(&host.counts);
+            let cancellation = McpRequestCancellation::new();
+            let wakes = scheduled();
+            let mut run = std::pin::pin!(run_sampling_tool_loop(
+                cx,
+                &cancellation,
+                request(),
+                SamplingRunLimits::default(),
+                &mut host,
+            ));
+            assert!(pump(run.as_mut(), &wakes).is_pending());
+            assert_eq!(counts.active.load(Ordering::SeqCst), 2);
+            controls[0].release();
+            // Poll once to retire slot zero and schedule a refill. Make slot
+            // one ready only after that poll, before consuming its self-wake.
+            assert!(wakes.0.swap(0, Ordering::SeqCst) > 0);
+            let waker = Waker::from(Arc::clone(&wakes));
+            assert!(run.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+            assert!(wakes.0.load(Ordering::SeqCst) > 0);
+            assert_eq!(counts.active.load(Ordering::SeqCst), 1);
+            assert_eq!(counts.factories.load(Ordering::SeqCst), 2);
+            if fails {
+                controls[1].replace(Err(SamplingHostError::Failed));
+            }
+            controls[1].release();
+            controls[2].release();
+            let result = finish(run.as_mut(), &wakes);
+            if fails {
+                assert_eq!(
+                    result.err(),
+                    Some(SamplingRunError::Host {
+                        stage: SamplingStage::Tool,
+                        reason: SamplingHostError::Failed,
+                    })
+                );
+                assert_eq!(counts.factories.load(Ordering::SeqCst), 2);
+                assert_eq!(counts.samples.load(Ordering::SeqCst), 1);
+            } else {
+                assert_eq!(result.unwrap().executed_tools, 3);
+                assert_eq!(counts.factories.load(Ordering::SeqCst), 3);
+                assert_eq!(counts.samples.load(Ordering::SeqCst), 2);
+            }
+            assert_eq!(counts.active.load(Ordering::SeqCst), 0);
+            assert_eq!(timer.pending_count(), 0);
+        });
+    }
+}
+
+#[test]
 fn failed_active_tool_drops_siblings_and_never_starts_queued_work() {
     for first_ready in [false, true] {
         with_context(Budget::INFINITE, |cx, timer, _| {

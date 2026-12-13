@@ -15,7 +15,7 @@ pub mod mixed;
 
 use std::fmt;
 
-use asupersync::Cx;
+use asupersync::{Cx, Time};
 use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::{
     CoreRequest, FINAL_CLIENT_CAPABILITIES_META_KEY, FinalCreateMessageResult,
@@ -278,14 +278,15 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
     let mut result_bytes = 0;
     let mut budgeted = BatchHost {
         host,
+        deadline: end,
         models: limits.model_rounds - requests.len(),
         model_rounds: &mut model_rounds,
         tools: limits.tool_calls,
         result_bytes: limits.run.tool_result_bytes,
         refusal: None,
     };
-    // An outer guarded wait caps all nested runs at the original deadline.
-    // The inner runner's per-conversation deadline can never extend this one.
+    // The outer guard wakes pending work. The runner also checks the same
+    // absolute deadline between callbacks that complete in a single poll.
     let outcome = within(cx, cancellation, end, async {
         let mut entries = Vec::with_capacity(requests.len());
         for (key, request, minimum) in requests {
@@ -339,6 +340,7 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
 
 struct BatchHost<'a, H: ?Sized> {
     host: &'a mut H,
+    deadline: Time,
     // Excludes one reserved model call per sampling input yet to start.
     models: usize,
     model_rounds: &'a mut usize,
@@ -365,6 +367,7 @@ impl<H: SamplingHost + ?Sized> BatchHost<'_, H> {
         let result = run_counted(
             cx,
             cancellation,
+            self.deadline,
             request,
             limits,
             self,

@@ -142,6 +142,10 @@ impl CoreInputSession {
         self.deadline
     }
 
+    pub(crate) fn constrain_deadline(&mut self, end: Time) {
+        self.deadline = self.deadline.min(end);
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed
     }
@@ -246,6 +250,7 @@ impl CoreInputSession {
                 keys,
                 host,
                 &mut self.usage,
+                Some(self.deadline),
             )
             .await)
         })

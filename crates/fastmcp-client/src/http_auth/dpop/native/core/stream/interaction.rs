@@ -18,7 +18,9 @@ use super::{
     DpopStreamError, DpopStreamLimits, Idle, Lifetime, ManagedCoreError, ModernHttpRequest,
     PreparedStream, SseLimits, WaitBounds, check_live, prepare, with_caller, within,
 };
-use crate::http_auth::dpop::native::core::interaction::host::{DpopHostError, DpopHostResult};
+use crate::http_auth::dpop::native::core::interaction::host::{
+    DpopHostError, DpopHostResult, host_bounds,
+};
 use crate::http_auth::rpc::interaction::{
     ManagedInputReply, ManagedInteractionError, ManagedInteractionLimits, admit_challenge,
     admit_fresh_id, continuation_request, input_required, validate_initial,
@@ -262,7 +264,7 @@ impl DpopHttpClient {
     {
         let first_id = request_id(&id_prefix, 0)?;
         let timeout = self.policy.timeout.min(limits.interaction.core().timeout());
-        let mut bounds = WaitBounds::new(cx, timeout, credential)?;
+        let bounds = WaitBounds::new(cx, timeout, credential)?;
         check_live(cx, cancellation, &self.session, credential, bounds)?;
         let mut inputs = CoreInputSession::new(
             cx,
@@ -271,10 +273,7 @@ impl DpopHttpClient {
             limits.inputs,
             limits.resolutions,
         )?;
-        if inputs.deadline() < bounds.deadline {
-            bounds.deadline = inputs.deadline();
-            bounds.terminal = DpopHttpError::TimedOut;
-        }
+        let bounds = host_bounds(bounds, &mut inputs);
         let mut conversation = Conversation::new(request, first_id, limits.interaction)?;
         loop {
             let idle = Idle::new(cx.now(), limits.stream.idle);

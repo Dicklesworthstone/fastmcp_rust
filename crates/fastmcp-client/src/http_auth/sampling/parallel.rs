@@ -122,23 +122,14 @@ impl<'a> ParallelSamplingTools<'a> {
                     return Poll::Ready(Ok(ordered));
                 }
 
-                // Scan ALL currently active slots for errors before filling
-                // vacancies. A fast success cannot start new effects while an
-                // already-ready sibling failure is waiting in a later slot.
-                let mut refilled = false;
-                for slot in &mut slots {
-                    if next == calls.len() {
-                        break;
-                    }
-                    if slot.is_none() {
-                        *slot = Some((next, None));
-                        next += 1;
-                        refilled = true;
-                    }
-                }
-                if refilled {
-                    // New futures have not registered a waker yet. Yield before
-                    // polling them, bounding one turn even for all-ready hosts.
+                // An active sibling may fail during the yield. Keep all active
+                // futures ahead of new factories on the next poll, even when
+                // an earlier slot was the one that finished.
+                slots.retain(Option::is_some);
+                if slots.len() < width && next < calls.len() {
+                    let end = (next + width - slots.len()).min(calls.len());
+                    slots.extend((next..end).map(|index| Some((index, None))));
+                    next = end;
                     task.waker().wake_by_ref();
                 }
                 Poll::Pending

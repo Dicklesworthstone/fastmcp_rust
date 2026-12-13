@@ -16,6 +16,7 @@ use crate::http_auth::sampling::parallel::{ParallelSamplingToolExecutor, Paralle
 use crate::http_auth::sampling::{
     SamplingHost, SamplingHostError, SamplingHostFuture, SamplingRunLimits,
 };
+use asupersync::time::{TimerDriverHandle, VirtualClock};
 use fastmcp_protocol::common_types::SamplingContentBlock;
 use fastmcp_protocol::protocol_policy::ProtocolEra;
 use fastmcp_protocol::sampling::SamplingToolLoopLimits;
@@ -87,6 +88,7 @@ fn run(f: impl std::ops::AsyncFnOnce(Cx)) {
 struct Host {
     calls: Vec<&'static str>,
     models: usize,
+    first_model_time: Option<(Arc<VirtualClock>, u64)>,
     looping: bool,
     parallel: bool,
     starts: Arc<AtomicUsize>,
@@ -112,6 +114,11 @@ impl SamplingHost for Host {
         self.calls.push("model");
         let use_tool = self.looping && self.models.is_multiple_of(2);
         self.models += 1;
+        if self.models == 1
+            && let Some((clock, nanos)) = &self.first_model_time
+        {
+            clock.advance(*nanos);
+        }
         let content = if use_tool && self.parallel {
             Value::Array(
                 ["a", "b", "c"]
@@ -767,6 +774,61 @@ fn session_cancellation_discards_a_ready_host_answer() {
         assert_eq!(session.usage().reply_bytes, 0);
         assert!(session.is_closed());
     });
+}
+
+#[test]
+fn session_deadline_stops_tool_approval_in_the_same_poll() {
+    for elapsed in [1_999_999, 2_000_000] {
+        let clock = Arc::new(VirtualClock::new());
+        let timer = TimerDriverHandle::with_virtual_clock(clock.clone());
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .with_timer_driver(timer.clone())
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            let mut session = CoreInputSession::new(
+                &cx,
+                &McpRequestCancellation::new(),
+                original(),
+                limits(2, 1, 1, 4096),
+                1,
+            )
+            .unwrap();
+            session.constrain_deadline(Time::from_nanos(5_000_000));
+            clock.advance(3_000_000);
+            let mut host = Host {
+                looping: true,
+                first_model_time: Some((clock.clone(), elapsed)),
+                ..Host::default()
+            };
+            let result = session
+                .resolve(&cx, sampling(), RequestId::Number(1), &mut host)
+                .await;
+            if elapsed == 2_000_000 {
+                assert_eq!(
+                    result.err(),
+                    Some(CoreInputSessionError::Input(CoreInputError::Sampling(
+                        SamplingInputError::Run(SamplingRunError::TimedOut)
+                    )))
+                );
+                assert_eq!(host.calls, ["approve-inputs", "model"]);
+                assert_eq!(session.usage().tool_calls, 0);
+                assert!(session.is_closed());
+            } else {
+                assert_eq!(result.unwrap().input_responses.unwrap().len(), 1);
+                assert_eq!(
+                    host.calls,
+                    ["approve-inputs", "model", "approve-tools", "tool", "model"]
+                );
+                assert_eq!(session.usage().tool_calls, 1);
+            }
+        });
+        assert_eq!(timer.pending_count(), 0);
+        drop(cx);
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+    }
 }
 
 #[test]

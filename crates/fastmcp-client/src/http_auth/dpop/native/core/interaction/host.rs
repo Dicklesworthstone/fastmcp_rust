@@ -149,7 +149,7 @@ impl DpopHttpClient {
             limits.inputs,
             limits.resolutions,
         )?;
-        let bounds = host_bounds(bounds, &inputs);
+        let bounds = host_bounds(bounds, &mut inputs);
         let (mut rounds, mut wire, mut decoder) = Rounds::new(
             self.resource().as_str(),
             request,
@@ -196,10 +196,17 @@ impl DpopHttpClient {
 // Freeze the intersection before request encoding. It also governs waits
 // that never invoke a resolver and the final reply after the last host effect.
 // Equal deadlines retain the existing credential-expiry classification.
-fn host_bounds(mut bounds: WaitBounds, inputs: &CoreInputSession) -> WaitBounds {
+pub(in crate::http_auth::dpop::native::core) fn host_bounds(
+    mut bounds: WaitBounds,
+    inputs: &mut CoreInputSession,
+) -> WaitBounds {
     if inputs.deadline() < bounds.deadline {
         bounds.deadline = inputs.deadline();
         bounds.terminal = DpopHttpError::TimedOut;
+    } else {
+        // The outer network guard cannot interrupt a single host poll. Inner
+        // callbacks must observe the same deadline before starting more work.
+        inputs.constrain_deadline(bounds.deadline);
     }
     bounds
 }
@@ -628,20 +635,7 @@ mod tests {
         use crate::http_auth::dpop::DpopClientError;
         use asupersync::types::Time;
 
-        let (runtime, cx, _, clock) = runtime();
-        let cancel = McpRequestCancellation::new();
-        let inputs = CoreInputSession::new(
-            &cx,
-            &cancel,
-            original(),
-            input_limits(Duration::from_secs(2)),
-            4,
-        )
-        .unwrap();
-        let end = inputs.deadline();
-        assert_eq!(end, Time::from_nanos(2_000_000_000));
-        // Preparation consumes time rather than granting another two seconds.
-        clock.advance(1_000_000_000);
+        let end = Time::from_nanos(2_000_000_000);
         for (deadline, terminal) in [
             (Time::from_nanos(1_500_000_000), DpopHttpError::TimedOut),
             (
@@ -651,13 +645,26 @@ mod tests {
             (end, DpopClientError::CredentialUnavailable.into()),
             (Time::from_nanos(10_000_000_000), DpopHttpError::TimedOut),
         ] {
-            let selected = host_bounds(WaitBounds { deadline, terminal }, &inputs);
+            let (runtime, cx, _, clock) = runtime();
+            let cancel = McpRequestCancellation::new();
+            let mut inputs = CoreInputSession::new(
+                &cx,
+                &cancel,
+                original(),
+                input_limits(Duration::from_secs(2)),
+                4,
+            )
+            .unwrap();
+            assert_eq!(inputs.deadline(), end);
+            clock.advance(1_000_000_000);
+            let selected = host_bounds(WaitBounds { deadline, terminal }, &mut inputs);
             assert_eq!(selected.deadline, deadline.min(end));
             assert_eq!(selected.terminal, terminal);
+            assert_eq!(inputs.deadline(), selected.deadline);
             assert_eq!(inputs.usage(), CoreInputUsage::default());
+            drop(cx);
+            assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
         }
-        drop(cx);
-        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
     }
 
     #[test]
@@ -665,7 +672,7 @@ mod tests {
         let (runtime, cx, timer, clock) = runtime();
         let (session, credential) = session();
         let cancel = McpRequestCancellation::new();
-        let inputs = CoreInputSession::new(
+        let mut inputs = CoreInputSession::new(
             &cx,
             &cancel,
             original(),
@@ -674,7 +681,7 @@ mod tests {
         )
         .unwrap();
         let native = WaitBounds::new(&cx, Duration::from_secs(20), &credential).unwrap();
-        let bounds = host_bounds(native, &inputs);
+        let bounds = host_bounds(native, &mut inputs);
         let drops = Arc::new(AtomicUsize::new(0));
         let wakes = Arc::new(Wakes::default());
         let waker = Waker::from(Arc::clone(&wakes));
@@ -733,7 +740,7 @@ mod tests {
             )
             .unwrap();
             let native = WaitBounds::new(&cx, Duration::from_secs(20), &credential).unwrap();
-            let bounds = host_bounds(native, &inputs);
+            let bounds = host_bounds(native, &mut inputs);
             let mut host = Host::default();
             let challenge = input(MIXED);
             assert!(
@@ -750,7 +757,7 @@ mod tests {
                 ))
                 .is_ok()
             );
-            assert_eq!(host_bounds(native, &inputs).deadline, bounds.deadline);
+            assert_eq!(host_bounds(native, &mut inputs).deadline, bounds.deadline);
             let mut operation =
                 Box::pin(within(&cx, &cancel, &session, &credential, bounds, async {
                     clock.advance(bounds.deadline.as_nanos() - u64::from(!expired));

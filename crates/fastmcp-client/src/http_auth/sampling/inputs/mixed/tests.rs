@@ -77,6 +77,7 @@ struct Host {
     denied: Option<&'static str>,
     cancel: Option<&'static str>,
     hang: Option<&'static str>,
+    polls: Arc<AtomicUsize>,
     drops: Arc<AtomicUsize>,
 }
 impl Default for Host {
@@ -99,6 +100,7 @@ impl Default for Host {
             denied: None,
             cancel: None,
             hang: None,
+            polls: Arc::new(AtomicUsize::new(0)),
             drops: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -116,8 +118,10 @@ impl Host {
         }
         let denied = self.denied == Some(label);
         let hang = self.hang == Some(label);
+        let polls = self.polls.clone();
         let drops = self.drops.clone();
         Box::pin(async move {
+            polls.fetch_add(1, Ordering::SeqCst);
             if denied {
                 return Err(CoreInputHostError::Denied);
             }
@@ -831,6 +835,46 @@ fn state_only_and_present_empty_maps_do_not_invoke_hosts() {
                     .is_none_or(|responses| responses.is_empty())
             );
             assert!(host.calls.is_empty());
+        }
+    });
+}
+
+#[test]
+fn cancelled_factory_never_polls_the_returned_input_future() {
+    run(async |cx| {
+        let stages = ["approve", "roots", "form", "url"];
+        for (index, stage) in stages.iter().enumerate() {
+            for cancelled in [false, true] {
+                let mut host = Host {
+                    cancel: cancelled.then_some(*stage),
+                    ..Host::default()
+                };
+                let result = resolve_selected_core_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    input(MIXED),
+                    RequestId::Number(43),
+                    CoreInputLimits::default(),
+                    &["z/root~\n", "a/form", "q/url"],
+                    &mut host,
+                )
+                .await;
+                if cancelled {
+                    assert_eq!(
+                        result.err(),
+                        Some(CoreInputError::Sampling(SamplingInputError::Run(
+                            SamplingRunError::Cancelled
+                        )))
+                    );
+                    assert_eq!(host.calls, &stages[..=index]);
+                    assert_eq!(host.polls.load(Ordering::SeqCst), index);
+                } else {
+                    assert_eq!(result.unwrap().input_responses.unwrap().len(), 3);
+                    assert_eq!(host.calls, stages);
+                    assert_eq!(host.polls.load(Ordering::SeqCst), stages.len());
+                }
+            }
         }
     });
 }

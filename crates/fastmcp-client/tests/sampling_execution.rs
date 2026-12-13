@@ -90,7 +90,7 @@ struct Host {
     cancel_after: Option<SamplingStage>,
     cancel_current: bool,
     pending_model_index: Option<usize>,
-    after_first_model: Option<(Arc<VirtualClock>, u64)>,
+    model_times: Option<(Arc<VirtualClock>, Vec<u64>)>,
     polls: Arc<AtomicUsize>,
     drops: Arc<AtomicUsize>,
 }
@@ -107,7 +107,7 @@ impl Host {
             cancel_after: None,
             cancel_current: false,
             pending_model_index: None,
-            after_first_model: None,
+            model_times: None,
             polls: Arc::new(AtomicUsize::new(0)),
             drops: Arc::new(AtomicUsize::new(0)),
         }
@@ -122,15 +122,15 @@ impl Host {
             Cx::current().unwrap().timer_driver().is_some(),
             "caller driver must be installed"
         );
+        if self.cancel_after == Some(stage) {
+            cancellation.cancel();
+        }
         if self.pending == Some(stage) {
             return Box::pin(Pending {
                 polls: self.polls.clone(),
                 drops: self.drops.clone(),
                 output: PhantomData,
             });
-        }
-        if self.cancel_after == Some(stage) {
-            cancellation.cancel();
         }
         if self.cancel_current {
             Cx::current().unwrap().set_cancel_requested(true);
@@ -150,10 +150,10 @@ impl SamplingHost for Host {
         request: &'a FinalEmbeddedCreateMessageParams,
     ) -> SamplingHostFuture<'a, FinalCreateMessageResult> {
         self.requests.push(serde_json::to_value(request).unwrap());
-        if self.requests.len() == 1 {
-            if let Some((clock, nanos)) = &self.after_first_model {
-                clock.advance(*nanos);
-            }
+        if let Some((clock, times)) = &self.model_times
+            && let Some(nanos) = times.get(self.requests.len() - 1)
+        {
+            clock.advance(*nanos);
         }
         if self.pending_model_index == Some(self.requests.len()) {
             self.pending = Some(SamplingStage::Model);
@@ -738,6 +738,37 @@ fn absolute_and_shorter_parent_deadlines_wake_pending_model_without_repolling_it
             assert_eq!(timer.pending_count(), 0);
         });
     }
+}
+
+#[test]
+fn factory_cancellation_drops_unpolled_model_approval_and_tool_futures() {
+    with_cx(|cx, _, timer| {
+        for stage in [
+            SamplingStage::Model,
+            SamplingStage::Approval,
+            SamplingStage::Tool,
+        ] {
+            let cancellation = McpRequestCancellation::new();
+            let mut host = two_calls();
+            host.cancel_after = Some(stage);
+            host.pending = Some(stage);
+            let result = complete(run_sampling_tool_loop(
+                &cx,
+                &cancellation,
+                request(),
+                SamplingRunLimits::default(),
+                &mut host,
+            ));
+            assert_eq!(result.err(), Some(SamplingRunError::Cancelled));
+            assert!(cancellation.is_cancel_requested());
+            assert_eq!(host.drops.load(Ordering::SeqCst), 1);
+            assert_eq!(host.polls.load(Ordering::SeqCst), 0);
+            assert_eq!(host.requests.len(), 1);
+            assert_eq!(host.approvals, usize::from(stage != SamplingStage::Model));
+            assert_eq!(host.calls.len(), usize::from(stage == SamplingStage::Tool));
+            assert_eq!(timer.pending_count(), 0);
+        }
+    });
 }
 
 #[test]
@@ -1496,10 +1527,53 @@ mod embedded_inputs {
     }
 
     #[test]
+    fn later_model_crossing_the_batch_deadline_cannot_request_tool_approval() {
+        with_cx(|cx, clock, timer| {
+            for elapsed in [1_999_999, 2_000_000] {
+                let mut host = Host::new(
+                    vec![final_response(), response(call("b")), final_response()],
+                    vec![answer("b")],
+                );
+                host.model_times = Some((clock.clone(), vec![3_000_000, elapsed]));
+                let run = SamplingRunLimits::new(
+                    SamplingToolLoopLimits::default(),
+                    Duration::from_millis(5),
+                    4096,
+                )
+                .unwrap();
+                let result = complete(resolve_sampling_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    challenge(Some(&two_inputs()), None),
+                    RequestId::Number(64),
+                    limits(run, 3, 1),
+                    &mut host,
+                ));
+                if elapsed == 2_000_000 {
+                    assert_eq!(
+                        result.err(),
+                        Some(SamplingInputError::Run(SamplingRunError::TimedOut))
+                    );
+                    assert_eq!(host.requests.len(), 2);
+                    assert_eq!(host.approvals, 0);
+                    assert!(host.calls.is_empty());
+                } else {
+                    assert_eq!(result.unwrap().input_responses.unwrap().len(), 2);
+                    assert_eq!(host.requests.len(), 3);
+                    assert_eq!(host.approvals, 1);
+                    assert_eq!(host.calls, ["b"]);
+                }
+                assert_eq!(timer.pending_count(), 0);
+            }
+        });
+    }
+
+    #[test]
     fn second_input_cannot_reset_the_whole_challenge_deadline() {
         with_cx(|cx, clock, timer| {
             let mut host = Host::new(vec![final_response(), final_response()], vec![]);
-            host.after_first_model = Some((clock.clone(), 3_000_000));
+            host.model_times = Some((clock.clone(), vec![3_000_000]));
             host.pending_model_index = Some(2);
             let cancellation = McpRequestCancellation::new();
             let original = all();

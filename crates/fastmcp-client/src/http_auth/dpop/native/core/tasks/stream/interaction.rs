@@ -25,6 +25,7 @@ use super::{
     ManagedCoreError, ManagedTaskEvent, Prepared, PreparedStream, Reply, TaskStreamDecoder,
     WaitBounds, check_live, progress_marker,
 };
+use crate::http_auth::dpop::native::core::interaction::host::host_bounds;
 use crate::http_auth::dpop::native::within;
 use crate::http_auth::rpc::interaction::{
     ManagedInputReply, ManagedInteractionError, ManagedInteractionLimits, admit_challenge,
@@ -270,10 +271,7 @@ impl DpopHttpClient {
             limits.inputs,
             limits.resolutions,
         )?;
-        if inputs.deadline() < bounds.deadline {
-            bounds.deadline = inputs.deadline();
-            bounds.terminal = DpopHttpError::TimedOut;
-        }
+        bounds = host_bounds(bounds, &mut inputs);
         loop {
             check_live(
                 cx,

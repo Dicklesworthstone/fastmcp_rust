@@ -12,7 +12,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
-use asupersync::Cx;
+use asupersync::{Cx, Time};
 use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::common_types::AbsoluteUri;
 use fastmcp_protocol::{
@@ -229,6 +229,7 @@ pub async fn resolve_core_inputs<H: CoreInputHost + ?Sized>(
         None,
         host,
         &mut session::CoreInputUsage::default(),
+        None,
     )
     .await
 }
@@ -263,6 +264,7 @@ pub async fn resolve_selected_core_inputs<H: CoreInputHost + ?Sized>(
         Some(keys),
         host,
         &mut session::CoreInputUsage::default(),
+        None,
     )
     .await
 }
@@ -278,12 +280,16 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
     keys: Option<&[&str]>,
     host: &mut H,
     usage: &mut session::CoreInputUsage,
+    session_end: Option<Time>,
 ) -> Result<ManagedInputReply, CoreInputError> {
     request_id
         .validate()
         .map_err(|_| CoreInputError::InvalidRequest)?;
     validate_initial(original).map_err(|_| CoreInputError::InvalidRequest)?;
-    let end = deadline(cx, cancellation, limits.sampling.run.timeout)?;
+    let end = match session_end {
+        Some(end) => end,
+        None => deadline(cx, cancellation, limits.sampling.run.timeout)?,
+    };
     if let Some(keys) = keys {
         let map = input
             .input_requests()
@@ -374,6 +380,7 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
     check(cx, cancellation, end)?;
     let mut budgeted = BatchHost {
         host,
+        deadline: end,
         models: limits.sampling.model_rounds - sampling_count,
         model_rounds: &mut usage.model_rounds,
         tools: limits.sampling.tool_calls,
@@ -386,14 +393,12 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
         Ok(async {
             if !requests.is_empty() {
                 usage.selected_inputs += requests.len();
-                budgeted
-                    .host
-                    .approve_inputs(cx, cancellation, &requests)
-                    .await
-                    .map_err(|reason| CoreInputError::Host {
-                        stage: CoreInputStage::Approval,
-                        reason,
-                    })?;
+                let approval = budgeted.host.approve_inputs(cx, cancellation, &requests);
+                check(cx, cancellation, end)?;
+                approval.await.map_err(|reason| CoreInputError::Host {
+                    stage: CoreInputStage::Approval,
+                    reason,
+                })?;
             }
             let mut entries = Vec::with_capacity(requests.len());
             let mut roots = 0;
@@ -427,14 +432,12 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
                         FinalEmbeddedInputResponse::Sampling(result)
                     }
                     FinalEmbeddedInputRequest::Roots(params) => {
-                        let result = budgeted
-                            .host
-                            .roots(cx, cancellation, params)
-                            .await
-                            .map_err(|reason| CoreInputError::Host {
-                                stage: CoreInputStage::Roots,
-                                reason,
-                            })?;
+                        let pending = budgeted.host.roots(cx, cancellation, params);
+                        check(cx, cancellation, end)?;
+                        let result = pending.await.map_err(|reason| CoreInputError::Host {
+                            stage: CoreInputStage::Roots,
+                            reason,
+                        })?;
                         roots = add_count(roots, result.roots.len(), limits.roots)
                             .ok_or(CoreInputError::RootLimit)?;
                         usage.roots += result.roots.len();
@@ -443,12 +446,12 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
                     FinalEmbeddedInputRequest::Elicitation(
                         FinalEmbeddedElicitationParams::Form(params),
                     ) => {
-                        let result = budgeted.host.form(cx, cancellation, params).await.map_err(
-                            |reason| CoreInputError::Host {
-                                stage: CoreInputStage::Form,
-                                reason,
-                            },
-                        )?;
+                        let pending = budgeted.host.form(cx, cancellation, params);
+                        check(cx, cancellation, end)?;
+                        let result = pending.await.map_err(|reason| CoreInputError::Host {
+                            stage: CoreInputStage::Form,
+                            reason,
+                        })?;
                         let count = result
                             .content
                             .as_ref()
@@ -461,14 +464,13 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
                     FinalEmbeddedInputRequest::Elicitation(
                         FinalEmbeddedElicitationParams::Url(params),
                     ) => {
-                        FinalEmbeddedInputResponse::Elicitation(
-                            budgeted.host.url(cx, cancellation, params).await.map_err(
-                                |reason| CoreInputError::Host {
-                                    stage: CoreInputStage::Url,
-                                    reason,
-                                },
-                            )?,
-                        )
+                        let pending = budgeted.host.url(cx, cancellation, params);
+                        check(cx, cancellation, end)?;
+                        let result = pending.await.map_err(|reason| CoreInputError::Host {
+                            stage: CoreInputStage::Url,
+                            reason,
+                        })?;
+                        FinalEmbeddedInputResponse::Elicitation(result)
                     }
                 };
                 check(cx, cancellation, end)?;

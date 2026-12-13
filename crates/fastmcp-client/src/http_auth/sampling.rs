@@ -221,9 +221,20 @@ pub async fn run_sampling_tool_loop<H: SamplingHost + ?Sized>(
     limits: SamplingRunLimits,
     host: &mut H,
 ) -> Result<SamplingRunResult, SamplingRunError> {
+    let end = deadline(cx, cancellation, limits.timeout)?;
     let mut calls = 0;
     let mut bytes = 0;
-    run_counted(cx, cancellation, request, limits, host, &mut calls, &mut bytes).await
+    run_counted(
+        cx,
+        cancellation,
+        end,
+        request,
+        limits,
+        host,
+        &mut calls,
+        &mut bytes,
+    )
+    .await
 }
 
 // Counters are borrowed from the owner so dropping a pending run cannot
@@ -231,13 +242,14 @@ pub async fn run_sampling_tool_loop<H: SamplingHost + ?Sized>(
 async fn run_counted<H: SamplingHost + ?Sized>(
     cx: &Cx,
     cancellation: &McpRequestCancellation,
+    deadline: Time,
     request: FinalEmbeddedCreateMessageParams,
     limits: SamplingRunLimits,
     host: &mut H,
     tool_calls: &mut usize,
     result_bytes: &mut usize,
 ) -> Result<SamplingRunResult, SamplingRunError> {
-    let deadline = deadline(cx, cancellation, limits.timeout)?;
+    check(cx, cancellation, deadline)?;
     let mut conversation = SamplingToolLoop::new(request, limits.conversation)?;
     let initial_calls = *tool_calls;
     let initial_bytes = *result_bytes;
@@ -249,12 +261,12 @@ async fn run_counted<H: SamplingHost + ?Sized>(
         // Callback construction itself is inside the guarded future, not an
         // eager argument expression that could perform work before admission.
         let response = within(cx, cancellation, deadline, async {
-            host.sample(cx, cancellation, request)
-                .await
-                .map_err(|reason| SamplingRunError::Host {
-                    stage: SamplingStage::Model,
-                    reason,
-                })
+            let model = host.sample(cx, cancellation, request);
+            check(cx, cancellation, deadline)?;
+            model.await.map_err(|reason| SamplingRunError::Host {
+                stage: SamplingStage::Model,
+                reason,
+            })
         })
         .await?;
         match conversation.accept_response(response)? {
@@ -278,12 +290,12 @@ async fn run_counted<H: SamplingHost + ?Sized>(
                 let mut budget =
                     ToolResultBudget::reserve(&conversation, remaining, tool_calls, result_bytes)?;
                 within(cx, cancellation, deadline, async {
-                    host.approve_tools(cx, cancellation, &calls)
-                        .await
-                        .map_err(|reason| SamplingRunError::Host {
-                            stage: SamplingStage::Approval,
-                            reason,
-                        })
+                    let approval = host.approve_tools(cx, cancellation, &calls);
+                    check(cx, cancellation, deadline)?;
+                    approval.await.map_err(|reason| SamplingRunError::Host {
+                        stage: SamplingStage::Approval,
+                        reason,
+                    })
                 })
                 .await?;
                 let parallel = with_caller(cx, || {
@@ -303,12 +315,12 @@ async fn run_counted<H: SamplingHost + ?Sized>(
                         cooperate(cx, cancellation, deadline).await?;
                         let result = within(cx, cancellation, deadline, async {
                             budget.start();
-                            host.execute_tool(cx, cancellation, call)
-                                .await
-                                .map_err(|reason| SamplingRunError::Host {
-                                    stage: SamplingStage::Tool,
-                                    reason,
-                                })
+                            let tool = host.execute_tool(cx, cancellation, call);
+                            check(cx, cancellation, deadline)?;
+                            tool.await.map_err(|reason| SamplingRunError::Host {
+                                stage: SamplingStage::Tool,
+                                reason,
+                            })
                         })
                         .await?;
                         budget.accept(index, call, &result)?;
