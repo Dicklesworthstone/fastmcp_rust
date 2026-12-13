@@ -546,8 +546,10 @@ pub(super) async fn resolve_host<H: CoreInputHost + ?Sized>(
             CoreInputSelection::Keys(keys) => {
                 // Bound allocation before borrowing keys. The resolver checks identity.
                 if keys.len() > inputs.limits.sampling.inputs {
-                    return Err(CoreInputSessionError::Input(super::CoreInputError::InvalidSelection)
-                        .into());
+                    return Err(CoreInputSessionError::Input(
+                        super::CoreInputError::InvalidSelection,
+                    )
+                    .into());
                 }
                 Some(keys.iter().map(String::as_str).collect::<Vec<_>>())
             }

@@ -213,9 +213,9 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
         .map_err(|_| SamplingInputError::InvalidRequest)?
         .ok_or(SamplingInputError::InvalidRequest)?;
     let capabilities = &original_params["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY];
-    let end = HostBounds::new(deadline(cx, cancellation, limits.run.timeout)?);
+    let bounds = HostBounds::new(deadline(cx, cancellation, limits.run.timeout)?);
     let Some(map) = input.input_requests() else {
-        check(cx, cancellation, end)?;
+        check(cx, cancellation, bounds)?;
         return Ok(ManagedInputReply {
             request_id,
             input_responses: None,
@@ -232,10 +232,10 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
     let mut input_bytes = 2_usize; // Braces, including the present-empty case.
     let mut replies = ReplyBudget::new(limits.reply_bytes);
     let mut model_rounds = 0;
-    let mut budgeted = BatchHost::new(host, end, limits, &mut model_rounds);
+    let mut budgeted = BatchHost::new(host, bounds, limits, &mut model_rounds);
     let mut context_ignored = false;
     for (index, member) in map.members().iter().enumerate() {
-        check(cx, cancellation, end)?;
+        check(cx, cancellation, bounds)?;
         // ExactJsonObject is the protocol's bounded, duplicate-aware input
         // boundary. Conversion of one descriptor is therefore independently
         // bounded even before this smaller aggregate policy is enforced.
@@ -272,7 +272,7 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
             .ok_or(SamplingInputError::ReplyByteLimit)?;
         requests.push((member.name.clone(), request, minimum, required));
     }
-    check(cx, cancellation, end)?;
+    check(cx, cancellation, bounds)?;
     if context_ignored {
         log::warn!("Ignoring sampling includeContext because sampling.context was not advertised");
     }
@@ -280,7 +280,7 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
     let mut result_bytes = 0;
     // The outer guard wakes pending work. The runner also checks the same
     // absolute deadline between callbacks that complete in a single poll.
-    let outcome = within(cx, cancellation, end, async {
+    let outcome = within(cx, cancellation, bounds, async {
         let mut entries = Vec::with_capacity(requests.len());
         for (key, request, minimum, required) in requests {
             let response = budgeted
@@ -325,7 +325,7 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
     responses
         .validate_against_input_required(&input)
         .map_err(|_| SamplingInputError::InvalidInput)?;
-    check(cx, cancellation, end)?;
+    check(cx, cancellation, bounds)?;
     Ok(ManagedInputReply {
         request_id,
         input_responses: Some(responses),

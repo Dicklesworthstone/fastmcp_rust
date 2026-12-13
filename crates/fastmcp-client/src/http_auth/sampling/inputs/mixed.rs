@@ -287,7 +287,7 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
         .validate()
         .map_err(|_| CoreInputError::InvalidRequest)?;
     validate_initial(original).map_err(|_| CoreInputError::InvalidRequest)?;
-    let end = match session_bounds {
+    let bounds = match session_bounds {
         Some(bounds) => bounds,
         None => HostBounds::new(deadline(cx, cancellation, limits.sampling.run.timeout)?),
     };
@@ -311,7 +311,7 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
         }
     }
     let Some(map) = input.input_requests() else {
-        check(cx, cancellation, end)?;
+        check(cx, cancellation, bounds)?;
         return Ok(ManagedInputReply {
             request_id,
             input_responses: None,
@@ -330,9 +330,9 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
     let mut requests = Vec::with_capacity(map.members().len());
     let mut input_bytes = 2;
     let mut replies = ReplyBudget::new(limits.sampling.reply_bytes);
-    let mut budgeted = BatchHost::new(host, end, limits.sampling, &mut usage.model_rounds);
+    let mut budgeted = BatchHost::new(host, bounds, limits.sampling, &mut usage.model_rounds);
     for (index, member) in map.members().iter().enumerate() {
-        check(cx, cancellation, end)?;
+        check(cx, cancellation, bounds)?;
         let value = exact_json_to_serde(&member.value).map_err(|_| CoreInputError::InvalidInput)?;
         let key_bytes = encoded_size(&member.name, limits.sampling.input_bytes)
             .map_err(|_| CoreInputError::InputByteLimit)?;
@@ -380,15 +380,15 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
             });
         }
     }
-    check(cx, cancellation, end)?;
+    check(cx, cancellation, bounds)?;
     // Nest the typed result so the existing guard retains its cancellation and
     // deadline precedence without disguising input-specific errors as sampling.
-    let entries = within(cx, cancellation, end, async {
+    let entries = within(cx, cancellation, bounds, async {
         Ok(async {
             if !requests.is_empty() {
                 usage.selected_inputs += requests.len();
                 let approval = budgeted.host.approve_inputs(cx, cancellation, &requests);
-                check(cx, cancellation, end)?;
+                check(cx, cancellation, bounds)?;
                 approval.await.map_err(|reason| CoreInputError::Host {
                     stage: CoreInputStage::Approval,
                     reason,
@@ -398,7 +398,7 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
             let mut roots = 0;
             let mut fields = 0;
             for request in &requests {
-                cooperate(cx, cancellation, end).await?;
+                cooperate(cx, cancellation, bounds).await?;
                 let response = match &request.descriptor {
                     FinalEmbeddedInputRequest::Sampling(params) => {
                         let result = budgeted
@@ -428,7 +428,7 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
                     }
                     FinalEmbeddedInputRequest::Roots(params) => {
                         let pending = budgeted.host.roots(cx, cancellation, params);
-                        check(cx, cancellation, end)?;
+                        check(cx, cancellation, bounds)?;
                         let result = pending.await.map_err(|reason| CoreInputError::Host {
                             stage: CoreInputStage::Roots,
                             reason,
@@ -442,7 +442,7 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
                         FinalEmbeddedElicitationParams::Form(params),
                     ) => {
                         let pending = budgeted.host.form(cx, cancellation, params);
-                        check(cx, cancellation, end)?;
+                        check(cx, cancellation, bounds)?;
                         let result = pending.await.map_err(|reason| CoreInputError::Host {
                             stage: CoreInputStage::Form,
                             reason,
@@ -460,7 +460,7 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
                         FinalEmbeddedElicitationParams::Url(params),
                     ) => {
                         let pending = budgeted.host.url(cx, cancellation, params);
-                        check(cx, cancellation, end)?;
+                        check(cx, cancellation, bounds)?;
                         let result = pending.await.map_err(|reason| CoreInputError::Host {
                             stage: CoreInputStage::Url,
                             reason,
@@ -468,7 +468,7 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
                         FinalEmbeddedInputResponse::Elicitation(result)
                     }
                 };
-                check(cx, cancellation, end)?;
+                check(cx, cancellation, bounds)?;
                 // Bound the reply before schema validation allocates a JSON
                 // value. A serialization error need not be a byte overrun.
                 replies
@@ -484,7 +484,7 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
                         _ => CoreInputError::InvalidResponse,
                     })?;
                 validate_response(request, &response)?;
-                check(cx, cancellation, end)?;
+                check(cx, cancellation, bounds)?;
                 entries.push((request.key.clone(), response));
             }
             Ok::<_, CoreInputError>(entries)
@@ -502,7 +502,7 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
             .validate_against_input_required(&input)
             .map_err(|_| CoreInputError::InvalidResponse)?;
     }
-    check(cx, cancellation, end)?;
+    check(cx, cancellation, bounds)?;
     Ok(ManagedInputReply {
         request_id,
         input_responses: Some(responses),
