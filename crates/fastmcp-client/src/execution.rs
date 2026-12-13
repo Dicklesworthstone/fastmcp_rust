@@ -2119,6 +2119,7 @@ where
             Some(cancellation.clone()),
             admission,
             false,
+            None,
             |_, _, message| stage(message).map_err(TransportSendError::Uncertain),
         )
     }
@@ -2543,6 +2544,7 @@ where
             ExecutionTimeoutPolicy::Request(timeout_policy),
             None,
             None,
+            None,
         )
     }
 
@@ -2565,6 +2567,7 @@ where
             ExecutionTimeoutPolicy::Request(timeout_policy),
             Some(cancellation),
             None,
+            None,
         )
     }
 
@@ -2586,6 +2589,7 @@ where
             ExecutionTimeoutPolicy::Request(timeout_policy),
             None,
             Some(admission),
+            None,
         )
     }
 
@@ -2608,6 +2612,7 @@ where
             ExecutionTimeoutPolicy::Request(timeout_policy),
             Some(cancellation),
             Some(admission),
+            None,
         )
     }
 
@@ -2664,6 +2669,7 @@ where
             },
             cancellation,
             None,
+            None,
         )
     }
 
@@ -2674,18 +2680,21 @@ where
         timeout_policy: ExecutionTimeoutPolicy,
         request_cancellation: Option<&McpRequestCancellation>,
         extension_result: Option<ClientExtensionResultAdmission>,
+        before_commit: Option<&dyn Fn() -> McpResult<()>>,
     ) -> McpResult<RequestExecution<T>> {
         if self.state.borrow().external_writes {
             return Err(McpError::invalid_request(
                 "External executor requires a committed publication callback",
             ));
         }
-        self.execute_with_commit(
+        self.execute_with_commit_mode(
             cx,
             request,
             timeout_policy,
             request_cancellation.cloned(),
             extension_result,
+            true,
+            before_commit,
             |transport, cx, message| transport.send_with_commit_status(cx, message),
         )?
         .ok_or_else(|| McpError::internal_error("Synchronous executor deferred its own send"))
@@ -2707,6 +2716,7 @@ where
             request_cancellation,
             extension_result,
             true,
+            None,
             commit,
         )
     }
@@ -2719,6 +2729,7 @@ where
         request_cancellation: Option<McpRequestCancellation>,
         extension_result: Option<ClientExtensionResultAdmission>,
         send_committed: bool,
+        before_commit: Option<&dyn Fn() -> McpResult<()>>,
         commit: impl FnOnce(&mut T, &Cx, &JsonRpcMessage) -> Result<(), TransportSendError>,
     ) -> McpResult<Option<RequestExecution<T>>> {
         timeout_policy.check_retained_lifetime()?;
@@ -2736,6 +2747,10 @@ where
         {
             return Err(McpError::request_cancelled());
         }
+        // Validate the actual envelope before inspecting parameters, cloning
+        // the message or servicing other owners. A custom transport need not
+        // serialize its requests through the JSON codec.
+        request.validate().map_err(McpError::invalid_params)?;
         let request_id = request.id.clone().ok_or_else(|| {
             McpError::invalid_params("Request execution requires a JSON-RPC request ID")
         })?;
@@ -2829,6 +2844,11 @@ where
         // Maintenance or admission may have consumed the retained lifetime.
         // A fresh process is not authority for another listen after its cutoff.
         timeout_policy.check_retained_lifetime()?;
+        // A local refusal here has no transport effects for this request.
+        // Keep it outside the uncertain-send path and do not register an ID.
+        if let Some(check) = before_commit {
+            check()?;
+        }
         commit(&mut state.transport, cx, &message)
             .map_err(|error| self.handle_application_send_error_locked(cx.cx, &mut state, error))?;
         state.next_generation = generation;
@@ -2931,6 +2951,8 @@ where
         Ok(execution)
     }
 
+    /// Publish answers for a live input-required Task. A nonempty map must
+    /// name at least one outstanding input. Empty and partial replies are valid.
     #[cfg(feature = "tasks")]
     pub fn execute_tasks_update(
         &self,
@@ -2939,21 +2961,17 @@ where
         task: &Task,
     ) -> McpResult<RequestExecution<T>> {
         self.require_modern_tasks_era()?;
-        let Some(input_requests) = task.input_requests() else {
-            return Err(McpError::invalid_params(
-                "tasks/update requires an input_required final task",
-            ));
-        };
-        let ledger = TaskInputLedger::from_requests(input_requests).map_err(|_| {
-            McpError::invalid_params("Task input requests are not an admitted ledger")
-        })?;
-        let update = self.decode_tasks_update_request(&request, &ledger)?;
-        if update.task_id != task.base().task_id {
-            return Err(McpError::invalid_params(
-                "tasks/update request taskId does not match the retained task",
-            ));
-        }
-        let mut execution = self.execute(cx, request)?;
+        Self::admit_tasks_update_request(&request, task)?;
+        let policy = RequestTimeoutPolicy::default();
+        policy.validate()?;
+        let mut execution = self.execute_with_deadline_policy(
+            cx,
+            request,
+            ExecutionTimeoutPolicy::Request(policy),
+            None,
+            None,
+            Some(&|| crate::task_wait::admit_input_retention(task)),
+        )?;
         execution.task_operation = Some(TaskExecutionOperation::Update);
         Ok(execution)
     }
@@ -4896,6 +4914,7 @@ where
 
     #[cfg(feature = "tasks")]
     fn decode_final_core_request(&self, request: &Request) -> McpResult<CoreRequest> {
+        request.validate().map_err(McpError::invalid_params)?;
         CoreRequest::decode(
             ProtocolEra::Modern2026,
             &request.method,
@@ -4918,42 +4937,47 @@ where
     }
 
     #[cfg(feature = "tasks")]
-    fn task_request_wire(&self, request: &Request) -> McpResult<Value> {
-        let request_id = request.id.clone().ok_or_else(|| {
-            McpError::invalid_params("Tasks execution requires a JSON-RPC request ID")
-        })?;
-        Ok(serde_json::json!({
-            "jsonrpc": fastmcp_protocol::JSONRPC_VERSION,
-            "id": request_id,
-            "method": request.method,
-            "params": request.params,
-        }))
+    fn task_request_wire(request: &Request) -> McpResult<Value> {
+        // The request serializer checks the caller's version, ID and params.
+        // Rebuilding the envelope can silently repair a bad version or panic
+        // in json! when an edited integer ID refuses serialization.
+        serde_json::to_value(request)
+            .map_err(|_| McpError::invalid_params("Invalid Tasks JSON-RPC request"))
     }
 
     #[cfg(feature = "tasks")]
     fn decode_tasks_get_request(&self, request: &Request) -> McpResult<GetTaskParams> {
-        TaskMethodRequest::<GetTaskParams>::decode(self.task_request_wire(request)?)
+        TaskMethodRequest::<GetTaskParams>::decode(Self::task_request_wire(request)?)
             .map(|request| request.params)
             .map_err(|_| McpError::invalid_params("Invalid final tasks/get request"))
     }
 
     #[cfg(feature = "tasks")]
-    fn decode_tasks_update_request(
-        &self,
-        request: &Request,
-        ledger: &TaskInputLedger,
-    ) -> McpResult<UpdateTaskParams> {
-        TaskMethodRequest::<UpdateTaskParams>::decode_update(
-            self.task_request_wire(request)?,
-            ledger,
-        )
-        .map(|request| request.params)
-        .map_err(|_| McpError::invalid_params("Invalid final tasks/update request"))
+    fn admit_tasks_update_request(request: &Request, task: &Task) -> McpResult<()> {
+        let Some(input_requests) = task.input_requests() else {
+            return Err(McpError::invalid_params(
+                "tasks/update requires an input_required final task",
+            ));
+        };
+        let ledger = TaskInputLedger::from_requests(input_requests).map_err(|_| {
+            McpError::invalid_params("Task input requests are not an admitted ledger")
+        })?;
+        let wire = Self::task_request_wire(request)?;
+        let update = TaskMethodRequest::<UpdateTaskParams>::decode_update(wire, &ledger)
+            .map_err(|_| McpError::invalid_params("Invalid final tasks/update request"))?
+            .params;
+        if update.task_id != task.base().task_id {
+            return Err(McpError::invalid_params(
+                "tasks/update request taskId does not match the retained task",
+            ));
+        }
+        crate::task_wait::admit_task_input_keys(input_requests, &update.input_responses)?;
+        crate::task_wait::admit_input_retention(task)
     }
 
     #[cfg(feature = "tasks")]
     fn decode_tasks_cancel_request(&self, request: &Request) -> McpResult<CancelTaskParams> {
-        TaskMethodRequest::<CancelTaskParams>::decode_cancel(self.task_request_wire(request)?)
+        TaskMethodRequest::<CancelTaskParams>::decode_cancel(Self::task_request_wire(request)?)
             .map(|request| request.params)
             .map_err(|_| McpError::invalid_params("Invalid final tasks/cancel request"))
     }
@@ -10065,6 +10089,76 @@ mod tests {
     }
 
     #[test]
+    fn request_execution_rejects_edited_envelopes_before_servicing_siblings() {
+        let cx = Cx::for_testing();
+        let executor = RequestExecutor::new(ScriptedTransport::new([]));
+        drop(executor.execute(&cx, request(41)).unwrap());
+        let mut version = request(42);
+        version.jsonrpc = "1.0".into();
+        let mut fractional = request(42);
+        fractional.id = Some(RequestId::Integer("42.5".to_owned()));
+        for invalid in [version, fractional] {
+            assert!(matches!(
+                executor.execute(&cx, invalid),
+                Err(error) if error.code == McpErrorCode::InvalidParams
+            ));
+            let state = executor.state.borrow();
+            assert_eq!(state.transport.io_calls, [1, 0, 0]);
+            assert_eq!(state.deferred_cancellations.len(), 1);
+            assert_eq!(state.next_generation, 1);
+            assert!(state.pending.is_empty());
+            assert!(state.terminal_error.is_none());
+        }
+        let corrected = executor.execute(&cx, request(42)).unwrap();
+        let state = executor.state.borrow();
+        assert_eq!(state.transport.sent.len(), 3);
+        let JsonRpcMessage::Request(control) = &state.transport.sent[1] else {
+            panic!("the deferred cancellation must precede the corrected request");
+        };
+        assert_eq!(control.method, "notifications/cancelled");
+        assert_eq!(control.params.as_ref().unwrap()["requestId"], 41);
+        let JsonRpcMessage::Request(published) = &state.transport.sent[2] else {
+            panic!("expected corrected application request");
+        };
+        assert_eq!(published.id.as_ref(), Some(corrected.request_id()));
+    }
+
+    #[test]
+    fn precommit_refusal_preserves_registration_after_deferred_controls() {
+        let cx = Cx::for_testing();
+        let executor = RequestExecutor::new(ScriptedTransport::new([]));
+        drop(executor.execute(&cx, request(41)).unwrap());
+        let result = executor.execute_with_deadline_policy(
+            &cx,
+            request(42),
+            ExecutionTimeoutPolicy::Request(RequestTimeoutPolicy::default()),
+            None,
+            None,
+            Some(&|| Err(McpError::invalid_request("snapshot expired during service"))),
+        );
+        assert!(matches!(
+            result,
+            Err(error) if error.code == McpErrorCode::InvalidRequest
+                && error.message == "snapshot expired during service"
+        ));
+        {
+            let state = executor.state.borrow();
+            assert!(state.deferred_cancellations.is_empty());
+            assert_eq!(state.transport.io_calls, [2, 0, 0]);
+            let JsonRpcMessage::Request(control) = &state.transport.sent[1] else {
+                panic!("only the old cancellation should have been sent");
+            };
+            assert_eq!(control.method, "notifications/cancelled");
+            assert_eq!(state.next_generation, 1);
+            assert!(state.pending.is_empty());
+            assert!(state.terminal_error.is_none());
+        }
+        let corrected = executor.execute(&cx, request(42)).unwrap();
+        assert_eq!(corrected.request_id(), &RequestId::Number(42));
+        assert_eq!(executor.state.borrow().next_generation, 2);
+    }
+
+    #[test]
     fn deferred_control_maintenance_exhaustion_preserves_sibling_ownership() {
         for driver in ["execute", "drive", "wait"] {
             let connection_cx = Cx::for_testing();
@@ -12030,40 +12124,169 @@ mod tests {
     }
 
     #[cfg(feature = "tasks")]
+    fn executor_input_task() -> Task {
+        serde_json::from_value(serde_json::json!({
+            "taskId":"task-1","status":"input_required","ttlMs":null,
+            "createdAt":"2020-01-01T00:00:00Z","lastUpdatedAt":"2020-01-01T00:00:00Z",
+            "inputRequests":{"roots":{"method":"roots/list"}}
+        }))
+        .unwrap()
+    }
+
+    #[cfg(feature = "tasks")]
+    fn executor_task_control(method: &str, id: i64) -> JsonRpcRequest {
+        let mut params = serde_json::json!({
+            "_meta":fastmcp_protocol::FinalRequestMeta::new(
+                fastmcp_protocol::ClientCapabilities::default()
+            ),
+            "taskId":"task-1"
+        });
+        if method == "tasks/update" {
+            params["inputResponses"] = serde_json::json!({"roots":{"roots":[]}});
+        }
+        JsonRpcRequest::new(method, Some(params), id)
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
+    fn task_executor_checks_the_original_envelope_before_registering_controls() {
+        let cx = Cx::for_testing();
+        let task = executor_input_task();
+        for request in [
+            executor_task_control("tasks/get", 72),
+            executor_task_control("tasks/update", 72),
+            executor_task_control("tasks/cancel", 72),
+            task_tool_call_request(72),
+            tasks_subscription_request(72, &task.base().task_id),
+        ] {
+            let executor = RequestExecutor::with_result_peer_era(
+                ScriptedTransport::new([]),
+                ResultPeerEra::Modern,
+            );
+            let start = |candidate| match request.method.as_str() {
+                "tasks/get" => executor.execute_tasks_get(&cx, candidate),
+                "tasks/update" => executor.execute_tasks_update(&cx, candidate, &task),
+                "tasks/cancel" => executor.execute_tasks_cancel(&cx, candidate),
+                TOOLS_CALL => executor.execute_task_tool_call(&cx, candidate),
+                SUBSCRIPTIONS_LISTEN => executor.execute_tasks_subscription(&cx, candidate),
+                _ => unreachable!(),
+            };
+            let mut wrong_version = request.clone();
+            wrong_version.jsonrpc = "1.0".into();
+            let mut invalid_id = request.clone();
+            invalid_id.id = Some(RequestId::Integer("72.5".to_owned()));
+            for malformed in [wrong_version, invalid_id] {
+                assert!(matches!(
+                    start(malformed),
+                    Err(error) if error.code == McpErrorCode::InvalidParams
+                ));
+                let state = executor.state.borrow();
+                assert_eq!(state.transport.io_calls, [0, 0, 0]);
+                assert_eq!(state.next_generation, 0);
+                assert!(state.pending.is_empty());
+                assert!(state.task_subscriptions.is_empty());
+                assert!(state.terminal_error.is_none());
+            }
+            let accepted = start(request.clone()).unwrap();
+            assert_eq!(accepted.request_id(), &RequestId::Number(72));
+            let state = executor.state.borrow();
+            assert_eq!(state.transport.io_calls, [1, 0, 0]);
+            let JsonRpcMessage::Request(sent) = &state.transport.sent[0] else {
+                panic!("expected one corrected Task request");
+            };
+            assert_eq!(
+                serde_json::to_vec(sent).unwrap(),
+                serde_json::to_vec(&request).unwrap()
+            );
+        }
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
+    fn task_executor_admits_only_live_matching_or_empty_inputs() {
+        use fastmcp_transport::memory::{
+            MemoryTransport, create_memory_transport_pair_with_capacity,
+        };
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        let cx = Cx::for_testing();
+        let mut task_cx = Context::from_waker(Waker::noop());
+        let (transport, mut peer) = create_memory_transport_pair_with_capacity(1);
+        let executor = RequestExecutor::with_source_frame_receiver(
+            transport,
+            ResultPeerEra::Modern,
+            Some(MemoryTransport::recv_with_source),
+        );
+        let live = executor_input_task();
+        let mut expired = live.clone();
+        let Task::InputRequired { base, .. } = &mut expired else {
+            unreachable!();
+        };
+        base.ttl_ms = Some(serde_json::from_value(serde_json::json!(1)).unwrap());
+        let valid = executor_task_control("tasks/update", 72);
+        let mut foreign = valid.clone();
+        foreign.params.as_mut().unwrap()["inputResponses"] =
+            serde_json::json!({"other":{"roots":[]}});
+        for (snapshot, request, expected) in [
+            (&expired, valid, McpErrorCode::InvalidRequest),
+            (&live, foreign, McpErrorCode::InvalidParams),
+        ] {
+            assert!(matches!(
+                executor.execute_tasks_update(&cx, request, snapshot),
+                Err(error) if error.code == expected
+            ));
+            assert!(executor.pending_records().is_empty());
+            assert!(executor.terminal_error().is_none());
+            assert!(pin!(peer.recv_async(&cx)).poll(&mut task_cx).is_pending());
+        }
+        for (id, inputs) in [
+            (72, serde_json::json!({"roots":{"roots":[]}})),
+            (
+                73,
+                serde_json::json!({"roots":{"roots":[]},"other":{"roots":[]}}),
+            ),
+            (74, serde_json::json!({})),
+        ] {
+            let mut request = executor_task_control("tasks/update", id);
+            request.params.as_mut().unwrap()["inputResponses"] = inputs.clone();
+            let mut owner = executor.execute_tasks_update(&cx, request, &live).unwrap();
+            let Poll::Ready(Ok(JsonRpcMessage::Request(sent))) =
+                pin!(peer.recv_async(&cx)).poll(&mut task_cx)
+            else {
+                panic!("an admitted update must already be in the queue");
+            };
+            assert_eq!(sent.method, "tasks/update");
+            assert_eq!(sent.id, Some(RequestId::Number(id)));
+            let params = sent.params.unwrap();
+            assert_eq!(params["taskId"], "task-1");
+            assert_eq!(params["inputResponses"], inputs);
+            let reply = response(id, serde_json::json!({"resultType":"complete"}));
+            peer.send(&cx, &reply).unwrap();
+            executor.wait_tasks_update(&cx, &mut owner).unwrap();
+            assert!(executor.pending_records().is_empty());
+        }
+    }
+
+    #[cfg(feature = "tasks")]
     #[test]
     fn edited_task_status_is_refused_before_executor_registration() {
-        use serde_json::json;
-
         let cx = Cx::for_testing();
         let executor = RequestExecutor::with_source_frame_receiver(
             ScriptedTransport::with_source_frames([Ok(source_frame(response(
                 72,
-                json!({"resultType":"complete"}),
+                serde_json::json!({"resultType":"complete"}),
             )))]),
             ResultPeerEra::Modern,
             Some(receive_scripted_source_frame),
         );
-        let valid: Task = serde_json::from_value(json!({
-            "taskId":"task-1","status":"input_required","ttlMs":null,
-            "createdAt":"2026-07-28T12:00:00Z","lastUpdatedAt":"2026-07-28T12:00:00Z",
-            "inputRequests":{"roots":{"method":"roots/list"}}
-        }))
-        .unwrap();
+        let valid = executor_input_task();
         let mut edited = valid.clone();
         let Task::InputRequired { base, .. } = &mut edited else {
             unreachable!();
         };
         base.status = fastmcp_protocol::FinalTaskStatus::Cancelled;
-        let request = JsonRpcRequest::new(
-            "tasks/update",
-            Some(json!({
-                "_meta":fastmcp_protocol::FinalRequestMeta::new(
-                    fastmcp_protocol::ClientCapabilities::default()
-                ),
-                "taskId":"task-1","inputResponses":{"roots":{"roots":[]}}
-            })),
-            72,
-        );
+        let request = executor_task_control("tasks/update", 72);
         assert!(matches!(
             executor.execute_tasks_update(&cx, request.clone(), &edited),
             Err(error) if error.code == fastmcp_core::McpErrorCode::InvalidParams

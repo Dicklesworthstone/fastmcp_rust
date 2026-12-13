@@ -20,7 +20,7 @@ use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncWrite};
 use asupersync::types::Time;
 use fastmcp_core::{McpError, McpRequestCancellation, McpResult};
-use fastmcp_protocol::tasks_extension::TaskInputLedger;
+use fastmcp_protocol::tasks_extension::{TaskInputLedger, TaskInputRequests};
 
 #[cfg(unix)]
 use crate::Client;
@@ -1902,6 +1902,16 @@ pub(super) fn admitted_input_ledger(
     ledger
         .validate_responses(input_responses)
         .map_err(|error| Admission(McpError::invalid_params(error.to_string())))?;
+    admit_task_input_keys(input_requests, input_responses).map_err(Admission)?;
+    admit_input_retention(task).map_err(Admission)?;
+    Ok(ledger)
+}
+
+/// Apply the client key policy after validating the answers against the ledger.
+pub(super) fn admit_task_input_keys(
+    input_requests: &TaskInputRequests,
+    input_responses: &FinalTaskInputResponses,
+) -> McpResult<()> {
     // The server ignores unknown keys in partial replies. Locally, an empty
     // acknowledgement is valid, but a nonempty reply must answer at least
     // one outstanding request before we allocate an ID or send anything.
@@ -1910,12 +1920,11 @@ pub(super) fn admitted_input_ledger(
             .keys()
             .any(|key| input_requests.contains_key(key))
     {
-        return Err(Admission(McpError::invalid_params(
+        return Err(McpError::invalid_params(
             "Task input responses name no outstanding input request",
-        )));
+        ));
     }
-    admit_input_retention(task).map_err(Admission)?;
-    Ok(ledger)
+    Ok(())
 }
 
 fn checkpoint_task_operation(cx: &Cx, cancellation: &McpRequestCancellation) -> McpResult<()> {
