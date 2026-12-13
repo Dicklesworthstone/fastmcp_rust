@@ -3835,6 +3835,9 @@ where
     }
 
     /// Sends one final result for an exact-legacy peer-authored reverse request.
+    ///
+    /// If the executor refuses a stopped caller before entering the transport,
+    /// the same live request can still be answered with a fresh context.
     pub fn respond_to_reverse_request(
         &self,
         cx: &Cx,
@@ -3873,12 +3876,13 @@ where
             ));
         }
         let owned_request_id = active.request_id.clone();
+        let turn = ExecutionTurn::new(cx);
         if !state.external_writes && state.deferred_control_count() != 0 {
-            let turn = ExecutionTurn::new(cx);
             self.flush_deferred_cancellations_locked(&turn, &mut state)?;
             self.finish_control_turn_locked(&turn, &mut state)?;
-            turn.checkpoint()?;
         }
+        // A custom transport may never checkpoint the caller itself.
+        turn.checkpoint()?;
         state
             .transport
             .send_with_commit_status(
@@ -8770,6 +8774,32 @@ mod tests {
     }
 
     #[test]
+    fn reverse_reply_cannot_bypass_cancellation_with_a_permissive_transport() {
+        let live = Cx::for_testing();
+        let cancelled = Cx::for_testing();
+        cancelled.set_cancel_requested(true);
+        // ScriptedTransport accepts every send without consulting its Cx.
+        let executor =
+            RequestExecutor::new(ScriptedTransport::new([Ok(legacy_reverse_request(9))]));
+        executor.drive(&live).unwrap();
+        let reverse = executor.take_reverse_requests().pop().unwrap();
+        let respond = |cx: &Cx| executor.respond_to_reverse_request(cx, &reverse, Value::Null);
+        assert_eq!(
+            respond(&cancelled).unwrap_err().code,
+            McpErrorCode::RequestCancelled
+        );
+        assert!(reverse.cancellation().is_open());
+        assert!(executor.state.borrow().transport.sent.is_empty());
+        respond(&live).unwrap();
+        assert!(respond(&live).is_err());
+        let state = executor.state.borrow();
+        let [JsonRpcMessage::Response(reply)] = state.transport.sent.as_slice() else {
+            panic!("the live retry must be the only response");
+        };
+        assert_eq!(reply.id, Some(RequestId::Number(9)));
+    }
+
+    #[test]
     fn reverse_request_capacity_includes_dequeued_live_owners() {
         for release_one in [true, false] {
             let cx = Cx::for_testing();
@@ -10002,6 +10032,44 @@ mod tests {
             assert_eq!(corrected.generation(), 2);
             assert_request(take_queued(&mut peer, &cx), request(2));
             assert_memory_empty(&mut peer, &cx);
+        }
+
+        #[test]
+        fn reverse_reply_checks_stopped_callers_before_entering_the_transport() {
+            let live = Cx::for_testing();
+            let cancelled = Cx::for_testing();
+            cancelled.set_cancel_requested(true);
+            let (transport, mut peer) = create_memory_transport_pair_with_capacity(1);
+            let executor = RequestExecutor::new(SendAdmissionProbe::new(transport));
+            let _sibling = executor.execute(&live, request(1)).unwrap();
+            assert_request(take_queued(&mut peer, &live), request(1));
+            let before = pending(&executor);
+            peer.send(&live, &legacy_reverse_request(700)).unwrap();
+            executor.drive(&live).unwrap();
+            let reverse = executor.take_reverse_requests().pop().unwrap();
+            let respond = |cx: &Cx| executor.respond_to_reverse_request(cx, &reverse, Value::Null);
+            for stopped in [
+                cancelled,
+                Cx::for_testing_with_budget(asupersync::Budget::new().with_poll_quota(0)),
+            ] {
+                assert_eq!(
+                    respond(&stopped).unwrap_err().code,
+                    McpErrorCode::RequestCancelled
+                );
+                assert_eq!(executor.state.borrow().transport.attempts, 1);
+                assert!(reverse.cancellation().is_open());
+                assert_eq!(pending(&executor), before);
+                assert_memory_empty(&mut peer, &live);
+            }
+            respond(&live).unwrap();
+            assert!(respond(&live).is_err());
+            assert_eq!(executor.state.borrow().transport.attempts, 2);
+            let JsonRpcMessage::Response(reply) = take_queued(&mut peer, &live) else {
+                panic!("the peer must receive its reply");
+            };
+            assert_eq!(reply.id, Some(RequestId::Number(700)));
+            assert_eq!(pending(&executor), before);
+            assert_memory_empty(&mut peer, &live);
         }
 
         #[test]
