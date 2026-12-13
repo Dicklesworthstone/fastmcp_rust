@@ -35110,6 +35110,46 @@ mod tests {
         }
 
         #[test]
+        fn sampling_history_is_checked_before_any_sibling_runs() {
+            let mut advertised = capabilities();
+            advertised["sampling"]["tools"] = serde_json::json!({});
+            for asynchronous in [false, true] {
+                let calls = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+                let handlers = handlers(None, &calls);
+                for id in ["foreign", "prior"] {
+                    let mut batch = requests([0, 1, 2]);
+                    let params = &mut batch["input-1"]["params"];
+                    params["tools"] = serde_json::json!([{
+                        "name":"weather","inputSchema":{"type":"object"}
+                    }]);
+                    params["messages"] = serde_json::json!([
+                        {"role":"assistant","content":{
+                            "type":"tool_use","name":"weather","id":"prior","input":{}
+                        }},
+                        {"role":"user","content":{
+                            "type":"tool_result","toolUseId":id,"content":[]
+                        }}
+                    ]);
+                    let input = peer_result(batch);
+                    let before = input.input_requests().cloned();
+                    let response = dispatch(asynchronous, &handlers, &advertised, &input);
+                    if id == "foreign" {
+                        assert_eq!(response.unwrap_err().code, McpErrorCode::InvalidRequest);
+                    } else {
+                        let replies = response.unwrap();
+                        assert_eq!(replies.len(), 3);
+                        assert_eq!(replies["input-1"], sampling_response());
+                    }
+                    for count in calls.iter() {
+                        assert_eq!(count.load(Ordering::SeqCst), usize::from(id == "prior"));
+                    }
+                    assert_eq!(input.input_requests(), before.as_ref());
+                    assert_eq!(input.request_state(), Some(STATE));
+                }
+            }
+        }
+
+        #[test]
         fn sampling_schema_is_checked_before_sibling_effects_and_on_return() {
             let mut advertised = capabilities();
             advertised["sampling"]["tools"] = serde_json::json!({});

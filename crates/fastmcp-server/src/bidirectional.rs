@@ -4125,6 +4125,12 @@ mod tests {
                     "name": "weather",
                     "input": {"city": "Boston"},
                 },
+            }, {
+                "role": "user",
+                "content": {
+                    "type": "tool_result", "toolUseId": "weather-1",
+                    "content": [{"type": "text", "text": "Sunny"}],
+                },
             }],
             "maxTokens": 16,
             "tools": [{
@@ -4257,6 +4263,7 @@ mod tests {
         let retained = registry.retained_payload_bytes();
         let valid = serde_json::to_value(final_sampling_result()).unwrap();
         for (member, value) in [
+            ("/content/id", serde_json::json!("weather-1")),
             ("/content/name", serde_json::json!("other")),
             ("/content/input/city", serde_json::json!(7)),
             ("/role", serde_json::json!("user")),
@@ -4371,6 +4378,19 @@ mod tests {
 
     #[test]
     fn mrtr_handler_descriptors_preserve_raw_sampling_shape_checks() {
+        let mut unanswered = final_sampling_params();
+        unanswered.messages.truncate(1);
+        let incomplete = serde_json::json!({
+            "method":"sampling/createMessage", "params": unanswered,
+        });
+        assert_eq!(
+            MrtrInputRequest::sampling(unanswered).unwrap_err().code,
+            McpErrorCode::InvalidParams
+        );
+        assert_eq!(
+            MrtrInputRequest::from_wire(&incomplete).unwrap_err().code,
+            McpErrorCode::InvalidParams
+        );
         let wire = serde_json::json!({
             "method":"sampling/createMessage", "params": final_sampling_params(),
         });

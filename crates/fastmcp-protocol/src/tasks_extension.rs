@@ -466,7 +466,7 @@ impl TaskInputLedger {
         for request in requests.values() {
             if let FinalEmbeddedInputRequest::Sampling(params) = request {
                 params
-                    .validate_tool_catalog()
+                    .validate_for_input_requests()
                     .map_err(|_| TaskWireError::Invalid("inputRequests"))?;
             }
         }
@@ -1860,6 +1860,77 @@ mod tests {
             TaskInputLedger::from_requests(&fields),
             Err(TaskWireError::Invalid("inputRequests"))
         );
+    }
+
+    #[test]
+    fn task_sampling_ledger_remembers_history_and_rejects_edited_requests() {
+        use crate::FinalSamplingMessageContent;
+        use crate::common_types::SamplingContentBlock;
+        use serde_json::json;
+
+        let requests = |id: &str| {
+            serde_json::from_value::<TaskInputRequests>(json!({
+                "sample":{"method":"sampling/createMessage","params":{
+                    "maxTokens":16,"tools":[{"name":"lookup","inputSchema":{"type":"object"}}],
+                    "messages":[
+                        {"role":"assistant","content":{
+                            "type":"tool_use","name":"lookup","id":id,"input":{}
+                        }},
+                        {"role":"user","content":{
+                            "type":"tool_result","toolUseId":id,"content":[]
+                        }}
+                    ]
+                }}
+            }))
+            .unwrap()
+        };
+        let original = requests("previous");
+        TaskInputLedger::validate_requests(&original).unwrap();
+        let issued = TaskInputLedger::from_requests(&original).unwrap();
+        let other = TaskInputLedger::from_requests(&requests("other")).unwrap();
+        assert_ne!(issued, other);
+        let replay = serde_json::from_value(json!({
+            "sample":{"role":"assistant","model":"local","content":{
+                "type":"tool_use","name":"lookup","id":"previous","input":{}
+            }}
+        }))
+        .unwrap();
+        assert_eq!(
+            issued.validate_responses(&replay),
+            Err(TaskWireError::Invalid("sampling response content"))
+        );
+        other.validate_responses(&replay).unwrap();
+
+        for edit in ["unfinished", "nonfinite", "duplicate"] {
+            let mut edited = original.clone();
+            let Some(FinalEmbeddedInputRequest::Sampling(params)) = edited.get_mut("sample") else {
+                panic!("expected a sampling descriptor");
+            };
+            match edit {
+                "unfinished" => params.messages.truncate(1),
+                "nonfinite" => params.temperature = Some(f64::INFINITY),
+                _ => {
+                    let FinalSamplingMessageContent::Block(SamplingContentBlock::ToolUse {
+                        additional, ..
+                    }) = &mut params.messages[0].content
+                    else {
+                        panic!("expected a historical call");
+                    };
+                    additional.insert("id".to_owned(), json!("previous"));
+                }
+            }
+            assert_eq!(
+                TaskInputLedger::validate_requests(&edited),
+                Err(TaskWireError::Invalid("inputRequests"))
+            );
+            assert_eq!(
+                TaskInputLedger::from_requests(&edited),
+                Err(TaskWireError::Invalid("inputRequests"))
+            );
+            assert!(serde_json::to_value(&edited).is_err());
+        }
+        assert_eq!(TaskInputLedger::from_requests(&original).unwrap(), issued);
+        assert!(serde_json::to_value(&original).is_ok());
     }
 
     #[test]

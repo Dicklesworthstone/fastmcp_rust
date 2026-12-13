@@ -3133,6 +3133,40 @@ mod tests {
     }
 
     #[test]
+    fn apps_sampling_checks_history_on_ingress_and_reply() {
+        let mut wire = json!({
+            "jsonrpc":"2.0","id":"sample","method":"sampling/createMessage",
+            "params":{
+                "maxTokens":16,"tools":[{"name":"lookup","inputSchema":{"type":"object"}}],
+                "messages":[
+                    {"role":"assistant","content":{
+                        "type":"tool_use","name":"lookup","id":"old","input":{}
+                    }},
+                    {"role":"user","content":{
+                        "type":"tool_result","toolUseId":"old","content":[]
+                    }}
+                ]
+            }
+        });
+        let decode = |wire: &Value| {
+            McpAppsJsonRpcEnvelope::decode(McpAppsBridgeDirection::ViewToHost, &wire.to_string())
+        };
+        decode(&wire).unwrap();
+        let issued = serde_json::from_value(wire["params"].clone()).unwrap();
+        let mut reply = json!({"role":"assistant","model":"local","content":{
+            "type":"tool_use","name":"lookup","id":"old","input":{}
+        }});
+        assert_eq!(
+            McpAppsJsonRpcEnvelope::validate_sampling_response_for(&issued, &reply),
+            Err(McpAppsBridgeError::InvalidParams)
+        );
+        reply["content"]["id"] = json!("next");
+        McpAppsJsonRpcEnvelope::validate_sampling_response_for(&issued, &reply).unwrap();
+        wire["params"]["messages"][1]["content"]["toolUseId"] = json!("foreign");
+        assert_eq!(decode(&wire), Err(McpAppsBridgeError::InvalidParams));
+    }
+
+    #[test]
     fn apps_sampling_checks_schemas_before_dispatch_and_before_disclosure() {
         let mut params = json!({
             "messages":[{"role":"user","content":{"type":"text","text":"go"}}],

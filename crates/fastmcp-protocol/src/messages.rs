@@ -2331,7 +2331,7 @@ impl FinalEmbeddedInputRequest {
         &self,
     ) -> Result<Option<crate::sampling::SamplingToolOffer>, FinalInputResponseCorrelationError> {
         match self {
-            Self::Sampling(params) => params.tool_offer().map(Some),
+            Self::Sampling(params) => params.validate_for_input_requests().map(Some),
             _ => Ok(None),
         }
     }
@@ -2379,6 +2379,9 @@ impl Serialize for FinalEmbeddedInputRequest {
         let mut object = serde_json::Map::new();
         match self {
             Self::Sampling(params) => {
+                params
+                    .validate_for_input_requests()
+                    .map_err(serde::ser::Error::custom)?;
                 object.insert(
                     "method".to_owned(),
                     Value::String("sampling/createMessage".to_owned()),
@@ -2548,8 +2551,8 @@ pub(crate) fn decode_embedded_sampling_params(
     let params: FinalEmbeddedCreateMessageParams =
         serde_json::from_value(params).map_err(|_| "invalid sampling parameters")?;
     params
-        .validate_tool_catalog()
-        .map_err(|_| "invalid sampling tool catalog")?;
+        .tool_offer()
+        .map_err(|_| "invalid sampling tools or history")?;
     Ok(params)
 }
 
@@ -7698,6 +7701,42 @@ mod tests {
         let declined: FinalInputResponses =
             serde_json::from_str(r#"{"form":{"action":"decline"}}"#).unwrap();
         declined.validate_against(&requests).unwrap();
+    }
+
+    #[test]
+    fn sampling_descriptor_checks_history_before_encoding_and_decoding() {
+        use serde_json::json;
+
+        let mut wire = json!({"method":"sampling/createMessage","params":{
+            "maxTokens":16,"tools":[{"name":"lookup","inputSchema":{"type":"object"}}],
+            "messages":[
+                {"role":"assistant","content":{
+                    "type":"tool_use","id":"old","name":"lookup","input":{}
+                }},
+                {"role":"user","content":{"type":"tool_result","toolUseId":"old","content":[]}}
+            ]
+        }});
+        let read =
+            |value: &Value| serde_json::from_value::<FinalEmbeddedInputRequest>(value.clone());
+        let valid = read(&wire).unwrap();
+        assert_eq!(serde_json::to_value(&valid).unwrap(), wire);
+        let messages = wire["params"]["messages"].as_array_mut().unwrap();
+        let turn = messages.clone();
+        messages.extend(turn);
+        assert!(read(&wire).is_err(), "a prior ID cannot start another turn");
+        wire["params"]["messages"][2]["content"]["id"] = json!("fresh");
+        assert!(read(&wire).is_err(), "the result still answers the first turn");
+        wire["params"]["messages"][3]["content"]["toolUseId"] = json!("fresh");
+        assert_eq!(serde_json::to_value(read(&wire).unwrap()).unwrap(), wire);
+
+        let mut params: FinalEmbeddedCreateMessageParams =
+            serde_json::from_value(wire["params"].clone()).unwrap();
+        params.messages.truncate(3);
+        let unfinished = FinalEmbeddedInputRequest::Sampling(params);
+        assert!(serde_json::to_value(&unfinished).is_err());
+        assert!(serde_json::to_string(&unfinished).is_err());
+        wire["params"]["messages"].as_array_mut().unwrap().truncate(3);
+        assert!(read(&wire).is_err());
     }
 
     #[test]

@@ -153,6 +153,41 @@ fn validate_call_input(
         .map_err(|_| SamplingToolLoopError::InvalidToolInput)
 }
 
+// Consume the follow-up in the same iteration as its calls. No intervening
+// text, unmatched results or unfinished turn may reach the next provider.
+fn admit_history(
+    request: &FinalEmbeddedCreateMessageParams,
+    schemas: &BTreeMap<String, ToolSchemas>,
+    max_calls: usize,
+) -> Result<BTreeSet<String>, SamplingToolLoopError> {
+    let mut used_ids = BTreeSet::new();
+    let mut messages = request.messages.iter();
+    while let Some(message) = messages.next() {
+        let calls = admit_calls(
+            &message.content,
+            schemas,
+            &used_ids,
+            SamplingToolLoopError::InvalidHistory,
+        )?;
+        if calls.is_empty() {
+            continue;
+        }
+        if message.role != Role::Assistant {
+            return Err(SamplingToolLoopError::InvalidHistory);
+        }
+        if used_ids.len().saturating_add(calls.len()) > max_calls {
+            return Err(SamplingToolLoopError::ToolCallLimit);
+        }
+        let results = messages
+            .next()
+            .filter(|next| next.role == Role::User)
+            .ok_or(SamplingToolLoopError::InvalidHistory)?;
+        admit_results(blocks(&results.content), &calls, schemas)?;
+        used_ids.extend(calls.into_keys());
+    }
+    Ok(used_ids)
+}
+
 // A user message's result array is inside the request, messages array and message.
 const RESULT_ARRAY_DEPTH: usize = 3;
 // Each appended message occupies a messages slot and has role and content.
@@ -278,35 +313,7 @@ impl SamplingToolLoop {
         if required && limits.max_tool_calls == 0 {
             return Err(SamplingToolLoopError::ToolChoiceViolation);
         }
-        let mut used_ids = BTreeSet::new();
-        let mut pending = BTreeMap::new();
-        for message in &request.messages {
-            if pending.is_empty() {
-                let calls = admit_calls(
-                    &message.content,
-                    &schemas,
-                    &used_ids,
-                    SamplingToolLoopError::InvalidHistory,
-                )?;
-                if !calls.is_empty() && message.role != Role::Assistant {
-                    return Err(SamplingToolLoopError::InvalidHistory);
-                }
-                if used_ids.len().saturating_add(calls.len()) > limits.max_tool_calls {
-                    return Err(SamplingToolLoopError::ToolCallLimit);
-                }
-                used_ids.extend(calls.keys().cloned());
-                pending = calls;
-            } else {
-                if message.role != Role::User {
-                    return Err(SamplingToolLoopError::InvalidHistory);
-                }
-                admit_results(blocks(&message.content), &pending, &schemas)?;
-                pending.clear();
-            }
-        }
-        if !pending.is_empty() {
-            return Err(SamplingToolLoopError::InvalidHistory);
-        }
+        let used_ids = admit_history(&request, &schemas, limits.max_tool_calls)?;
         let required_result_bytes = if required {
             if limits.max_rounds < 2 {
                 return Err(SamplingToolLoopError::RoundLimit);
@@ -564,20 +571,30 @@ fn blocks(content: &FinalSamplingMessageContent) -> &[SamplingContentBlock] {
     }
 }
 
-/// The input validators for tool calls allowed by one sampling request.
-/// Clones share the issued schemas. An offer grants no execution authority.
+struct OfferedTools {
+    inputs: BTreeMap<String, AdmittedSchema>,
+    used_ids: BTreeSet<String>,
+}
+
+impl OfferedTools {
+    fn schemas(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.inputs
+            .iter()
+            .map(|(name, input)| (name.as_str(), input.schema()))
+    }
+}
+
+/// The input validators and prior call IDs for one sampling request.
+/// Clones share the issued constraints. An offer grants no execution authority.
 #[derive(Clone)]
-pub struct SamplingToolOffer(Arc<BTreeMap<String, AdmittedSchema>>);
+pub struct SamplingToolOffer(Arc<OfferedTools>);
 
 impl PartialEq for SamplingToolOffer {
     fn eq(&self, other: &Self) -> bool {
         if Arc::ptr_eq(&self.0, &other.0) {
             return true;
         }
-        self.0
-            .iter()
-            .map(|(name, input)| (name, input.schema()))
-            .eq(other.0.iter().map(|(name, input)| (name, input.schema())))
+        self.0.used_ids == other.0.used_ids && self.0.schemas().eq(other.0.schemas())
     }
 }
 
@@ -599,7 +616,7 @@ impl SamplingToolOffer {
 impl fmt::Debug for SamplingToolOffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SamplingToolOffer")
-            .field("count", &self.0.len())
+            .field("count", &self.0.inputs.len())
             .finish_non_exhaustive()
     }
 }
@@ -631,32 +648,28 @@ impl FinalEmbeddedCreateMessageParams {
         &self,
     ) -> Result<SamplingToolOffer, FinalInputResponseCorrelationError> {
         let invalid = FinalInputResponseCorrelationError::InvalidInputRequest;
-        if !self.valid_sampling_numbers() {
-            return Err(invalid);
-        }
         crate::jsonrpc::measure_admitted_value(
             self,
             fastmcp_core::limits::HARD_JSON_RPC_MAX_BODY_BYTES,
             4,
         )
         .map_err(|_| invalid)?;
-        for message in &self.messages {
-            for block in blocks(&message.content) {
-                block.validate_content().map_err(|_| invalid)?;
-            }
-        }
         self.tool_offer()
     }
 
-    pub(crate) fn validate_tool_catalog(&self) -> Result<(), SamplingToolLoopError> {
-        admit_tool_catalog(self).map(drop)
-    }
-
     /// Capture the effective tool offer before transferring the request to a host.
-    /// Check both schemas, retaining only the inputs needed to validate calls.
+    /// Check the history against both schemas before applying the next turn's
+    /// tool choice. Retain only the validators and IDs needed for the reply.
     pub fn tool_offer(&self) -> Result<SamplingToolOffer, FinalInputResponseCorrelationError> {
-        let schemas = admit_tool_catalog(self)
-            .map_err(|_| FinalInputResponseCorrelationError::InvalidInputRequest)?;
+        let invalid = FinalInputResponseCorrelationError::InvalidInputRequest;
+        if !self.valid_sampling_numbers() {
+            return Err(invalid);
+        }
+        let schemas = admit_tool_catalog(self).map_err(|_| invalid)?;
+        // Dispatchers set their own execution limits. Each historical call
+        // necessarily occupies at least one entry in the admitted document.
+        let used_ids = admit_history(self, &schemas, MAX_RAW_JSON_CONTAINER_ENTRIES)
+            .map_err(|_| invalid)?;
         let inputs = if choice(self) == Some(FinalToolChoiceMode::None) {
             BTreeMap::new()
         } else {
@@ -665,7 +678,7 @@ impl FinalEmbeddedCreateMessageParams {
                 .map(|(name, schema)| (name, schema.input))
                 .collect()
         };
-        Ok(SamplingToolOffer(Arc::new(inputs)))
+        Ok(SamplingToolOffer(Arc::new(OfferedTools { inputs, used_ids })))
     }
 }
 
@@ -710,7 +723,14 @@ impl FinalCreateMessageResult {
                 return Err(SamplingToolLoopError::InvalidResponse);
             }
             if let Some(offer) = offer {
-                let schema = offer.0.get(name).ok_or(SamplingToolLoopError::UnknownTool)?;
+                if offer.0.used_ids.contains(id) {
+                    return Err(SamplingToolLoopError::RepeatedToolId);
+                }
+                let schema = offer
+                    .0
+                    .inputs
+                    .get(name)
+                    .ok_or(SamplingToolLoopError::UnknownTool)?;
                 validate_call_input(schema, input)?;
             }
         }
@@ -809,15 +829,16 @@ fn admit_result(
     let schema = schemas
         .get(name)
         .ok_or(SamplingToolLoopError::UnknownTool)?;
-    if *is_error != Some(true)
-        && let Some(output) = &schema.output
-    {
-        let value = structured_content
-            .as_ref()
-            .ok_or(SamplingToolLoopError::InvalidToolOutput)?;
-        output
-            .validate(value)
-            .map_err(|_| SamplingToolLoopError::InvalidToolOutput)?;
+    if let Some(output) = &schema.output {
+        // Errors may omit output. Any supplied value, including explicit
+        // null, still travels in the conversation under this tool's schema.
+        if let Some(value) = structured_content {
+            output
+                .validate(value)
+                .map_err(|_| SamplingToolLoopError::InvalidToolOutput)?;
+        } else if *is_error != Some(true) {
+            return Err(SamplingToolLoopError::InvalidToolOutput);
+        }
     }
     Ok(())
 }
@@ -1790,10 +1811,99 @@ mod tests {
             run.submit_tool_results(vec![answer("a")]),
             Err(SamplingToolLoopError::InvalidToolOutput)
         );
-        let result = serde_json::from_value(json!({"type":"tool_result","toolUseId":"a",
-            "content":[],"isError":true}))
-        .unwrap();
-        run.submit_tool_results(vec![result]).unwrap();
+        let mut error = json!({"type":"tool_result","toolUseId":"a","content":[],"isError":true});
+        for value in [Value::Null, json!("wrong")] {
+            error["structuredContent"] = value;
+            let malformed = serde_json::from_value(error.clone()).unwrap();
+            assert_eq!(
+                run.validate_pending_tool_result("a", &malformed),
+                Err(SamplingToolLoopError::InvalidToolOutput)
+            );
+            assert_eq!(
+                run.submit_tool_results(vec![malformed]),
+                Err(SamplingToolLoopError::InvalidToolOutput)
+            );
+            assert_eq!(run.pending_tool_calls().count(), 1);
+        }
+        error["structuredContent"] = json!(7);
+        let valid = serde_json::from_value(error.clone()).unwrap();
+        run.validate_pending_tool_result("a", &valid).unwrap();
+        error.as_object_mut().unwrap().remove("structuredContent");
+        run.submit_tool_results(vec![serde_json::from_value(error).unwrap()])
+            .unwrap();
+        run.request().unwrap().validate_for_input_requests().unwrap();
+    }
+
+    #[test]
+    fn embedded_history_correlates_complete_tool_batches() {
+        let mut wire = serde_json::to_value(request()).unwrap();
+        wire["tools"][0]["outputSchema"] = json!({"type":"string"});
+        wire["tools"].as_array_mut().unwrap().push(json!({
+            "name":"count","inputSchema":{"type":"object"},"outputSchema":{"type":"integer"}
+        }));
+        wire["messages"] = json!([
+            {"role":"assistant","content":[
+                call("prior-weather"),
+                {"type":"tool_use","name":"count","id":"prior-count","input":{}}
+            ]},
+            {"role":"user","content":[
+                {"type":"tool_result","toolUseId":"prior-count","content":[],
+                 "structuredContent":7},
+                {"type":"tool_result","toolUseId":"prior-weather","content":[],
+                 "structuredContent":"sunny","_meta":{"example.org/cache":true}}
+            ]},
+            {"role":"user","content":[]}
+        ]);
+        let params: FinalEmbeddedCreateMessageParams =
+            serde_json::from_value(wire.clone()).unwrap();
+        let offer = params.validate_for_input_requests().unwrap();
+        assert_eq!(serde_json::to_value(&params).unwrap(), wire);
+        assert!(!format!("{offer:?}").contains("prior-weather"));
+        let restored = SamplingToolLoop::new(params, SamplingToolLoopLimits::default()).unwrap();
+        assert_eq!(restored.tool_call_count(), 2);
+        for id in ["prior-count", "prior-weather"] {
+            assert_eq!(
+                response(call(id)).validate_for_input_responses(&offer),
+                Err(FinalInputResponseCorrelationError::InvalidSamplingContent)
+            );
+        }
+        response(call("next"))
+            .validate_for_input_responses(&offer)
+            .unwrap();
+
+        let results = &wire["messages"][1]["content"];
+        for (pointer, replacement) in [
+            ("/messages/0/role", json!("user")),
+            ("/messages/1/role", json!("assistant")),
+            ("/messages/0/content/0/name", json!("unknown")),
+            ("/messages/0/content/0/input/city", json!(7)),
+            ("/messages/0/content/1/id", json!("prior-weather")),
+            ("/messages/1/content/0/toolUseId", json!("foreign")),
+            ("/messages/1/content/0/structuredContent", json!("7")),
+            ("/messages/1/content/1", results[0].clone()),
+            ("/messages/1/content/1", json!({"type":"text","text":"later"})),
+            ("/messages/1/content", json!([results[0]])),
+        ] {
+            let mut invalid = wire.clone();
+            *invalid.pointer_mut(pointer).unwrap() = replacement;
+            let edited: FinalEmbeddedCreateMessageParams = serde_json::from_value(invalid).unwrap();
+            assert_eq!(
+                edited.validate_for_input_requests(),
+                Err(FinalInputResponseCorrelationError::InvalidInputRequest),
+                "{pointer}"
+            );
+            assert!(SamplingToolLoop::new(edited, SamplingToolLoopLimits::default()).is_err());
+        }
+        wire["toolChoice"] = json!({"mode":"none"});
+        let disabled: FinalEmbeddedCreateMessageParams = serde_json::from_value(wire).unwrap();
+        let offer = disabled.validate_for_input_requests().unwrap();
+        assert_eq!(
+            response(call("next")).validate_for_input_responses(&offer),
+            Err(FinalInputResponseCorrelationError::InvalidSamplingContent)
+        );
+        response(json!({"type":"text","text":"done"}))
+            .validate_for_input_responses(&offer)
+            .unwrap();
     }
 
     #[test]

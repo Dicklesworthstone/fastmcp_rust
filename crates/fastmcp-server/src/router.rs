@@ -12166,6 +12166,12 @@ mod router_tests {
                                 "name": "weather",
                                 "input": {"city": "Boston"},
                             },
+                        }, {
+                            "role": "user",
+                            "content": {
+                                "type": "tool_result", "toolUseId": "weather-1",
+                                "content": [{"type": "text", "text": "Sunny"}],
+                            },
                         }],
                         "maxTokens": 16,
                         "tools": [{"name": "weather", "inputSchema": {"type": "object"}}],

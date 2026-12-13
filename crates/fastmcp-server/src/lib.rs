@@ -44339,6 +44339,12 @@ mod lib_unit_tests {
                             "name": "weather",
                             "input": {"city": "Boston"},
                         },
+                    }, {
+                        "role": "user",
+                        "content": {
+                            "type": "tool_result", "toolUseId": "weather-request",
+                            "content": [{"type": "text", "text": "Sunny"}],
+                        },
                     }],
                     "maxTokens": 16,
                     "tools": [{
