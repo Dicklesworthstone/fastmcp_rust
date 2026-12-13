@@ -14,15 +14,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
-use crate::common_types::{JsonInteger, OpenMetadata};
+use crate::common_types::{JsonInteger, OpenMetadata, SERDE_JSON_RAW_VALUE_TOKEN};
 use crate::jsonrpc::{JSONRPC_VERSION, RequestId};
 use crate::messages::{
     FinalCallToolResult, FinalEmbeddedInputRequest, FinalEmbeddedInputResponse, FinalInputContract,
     FinalInputResponseCorrelationError, SubscriptionFilter,
 };
 use crate::protocol_version::FINAL_PROTOCOL_VERSION;
-
-const SERDE_JSON_RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
 
 struct WireValue(String);
 
@@ -71,7 +69,17 @@ impl<'de> Deserialize<'de> for WireValue {
             }
         }
 
-        deserializer.deserialize_newtype_struct(SERDE_JSON_RAW_VALUE_TOKEN, WireValueVisitor)
+        let wire =
+            deserializer.deserialize_newtype_struct(SERDE_JSON_RAW_VALUE_TOKEN, WireValueVisitor)?;
+        // Standalone Task decoders have no enclosing JSON-RPC admission.
+        // Check once, before any map can collapse names or a completed
+        // result can retain ambiguous source for exact replay.
+        crate::jsonrpc::admit_raw_jsonrpc_document(
+            wire.0.as_bytes(),
+            fastmcp_core::limits::HARD_JSON_RPC_MAX_BODY_BYTES,
+        )
+        .map_err(D::Error::custom)?;
+        Ok(wire)
     }
 }
 
@@ -960,9 +968,18 @@ fn decode_task_members(wire: &str, mut members: Map<String, Value>) -> Result<Ta
     match (status, special) {
         (TaskStatus::Working, _) => Ok(Task::Working(base)),
         (TaskStatus::Cancelled, _) => Ok(Task::Cancelled(base)),
-        (TaskStatus::InputRequired, Some((_, Some(value)))) => {
-            let input_requests = serde_json::from_value(value)
-                .map_err(|_| TaskWireError::Invalid("inputRequests"))?;
+        (TaskStatus::InputRequired, Some((_, Some(Value::Object(inputs))))) => {
+            if inputs.len() > MAX_TASK_INPUT_MAP_ENTRIES {
+                return Err(TaskWireError::Invalid("inputRequests"));
+            }
+            // The enclosing source is admitted. Avoid reconstructing and
+            // reparsing a raw JSON document for each individual descriptor.
+            let mut input_requests = TaskInputRequests::new();
+            for (key, value) in inputs {
+                let request = FinalEmbeddedInputRequest::from_admitted_value(value)
+                    .map_err(|_| TaskWireError::Invalid("inputRequests"))?;
+                input_requests.insert(key, request);
+            }
             TaskInputLedger::validate_requests(&input_requests)?;
             Ok(Task::InputRequired {
                 base,
@@ -1271,6 +1288,8 @@ fn result_type_diagnostic(
 fn remove_complete_result_type(
     members: &mut Map<String, Value>,
 ) -> Result<Option<TaskResultPeerDiagnostic>, TaskWireError> {
+    // Only actual absence can produce the local compatibility diagnostic.
+    members.remove(TASK_MISSING_RESULT_TYPE_DIAGNOSTIC);
     match members.remove("resultType") {
         None => Ok(Some(TaskResultPeerDiagnostic::MissingResultType)),
         Some(Value::String(value)) if value == "complete" => Ok(None),
@@ -1308,7 +1327,7 @@ impl Serialize for EmptyTaskResult {
             if key == TASK_MISSING_RESULT_TYPE_DIAGNOSTIC {
                 continue;
             }
-            if members.insert(key.clone(), value.clone()).is_some() {
+            if key == "_meta" || members.insert(key.clone(), value.clone()).is_some() {
                 return Err(serde::ser::Error::custom(
                     "task acknowledgement additional member collides",
                 ));
@@ -1323,7 +1342,9 @@ impl<'de> Deserialize<'de> for EmptyTaskResult {
     where
         D: Deserializer<'de>,
     {
-        let Value::Object(mut members) = Value::deserialize(deserializer)? else {
+        let wire = WireValue::deserialize(deserializer)?.into_json();
+        let Value::Object(mut members) = serde_json::from_str(&wire).map_err(D::Error::custom)?
+        else {
             return Err(D::Error::custom("task acknowledgement must be an object"));
         };
         let diagnostic = remove_complete_result_type(&mut members).map_err(D::Error::custom)?;
@@ -1588,7 +1609,7 @@ impl<'de> Deserialize<'de> for TaskStatusNotification {
     where
         D: Deserializer<'de>,
     {
-        let wire = TaskStatusNotificationWire::deserialize(deserializer)?;
+        let wire: TaskStatusNotificationWire = crate::types::deserialize_wire_object(deserializer)?;
         if wire.jsonrpc != JSONRPC_VERSION || wire.method != TASK_STATUS_NOTIFICATION {
             return Err(D::Error::custom("invalid notifications/tasks notification"));
         }
@@ -2416,6 +2437,130 @@ mod tests {
     }
 
     #[test]
+    fn task_inputs_reject_duplicate_wire_members_before_descriptor_admission() {
+        let task = r#"{
+            "taskId":"task-1","status":"input_required","ttlMs":null,
+            "createdAt":"2026-07-28T12:00:00Z","lastUpdatedAt":"2026-07-28T12:00:00Z",
+            "inputRequests":{
+                "sample":{"method":"sampling/createMessage","params":{
+                    "messages":[],"maxTokens":8,
+                    "tools":[{"name":"echo","inputSchema":{"type":"object","default":null}}]
+                }}
+            }
+        }"#;
+        let check = |source: &str, allowed: bool| {
+            assert_eq!(serde_json::from_str::<Task>(source).is_ok(), allowed);
+            let get = source.replacen('{', r#"{"resultType":"complete","#, 1);
+            let create = source.replacen('{', r#"{"resultType":"task","#, 1);
+            assert_eq!(serde_json::from_str::<GetTaskResult>(&get).is_ok(), allowed);
+            assert_eq!(
+                serde_json::from_str::<CreateTaskResult>(&create).is_ok(),
+                allowed
+            );
+            let notice = format!(
+                r#"{{"jsonrpc":"2.0","method":"notifications/tasks","params":{source}}}"#
+            );
+            assert_eq!(
+                serde_json::from_slice::<TaskStatusNotification>(notice.as_bytes()).is_ok(),
+                allowed
+            );
+        };
+        let before: Value = serde_json::from_str(task).unwrap();
+        let retained: Task = serde_json::from_str(task).unwrap();
+        check(task, true);
+        for (key, duplicate) in [
+            (r#""status":"#, r#""status":"working","status":"#),
+            (
+                r#""inputRequests":"#,
+                r#""inputRequests":{},"inputRequests":"#,
+            ),
+            (
+                r#""sample":"#,
+                r#""sample":{"method":"roots/list"},"s\u0061mple":"#,
+            ),
+            (r#""maxTokens":"#, r#""maxTokens":0,"max\u0054okens":"#),
+            (r#""name":"#, r#""name":"first","name":"#),
+        ] {
+            let bad = task.replacen(key, duplicate, 1);
+            assert_eq!(serde_json::from_str::<Value>(&bad).unwrap(), before);
+            check(&bad, false);
+        }
+        assert_eq!(serde_json::to_value(&retained).unwrap(), before);
+        let mut many = before;
+        let mut inputs = Map::new();
+        for index in 0..MAX_TASK_INPUT_MAP_ENTRIES {
+            inputs.insert(index.to_string(), serde_json::json!({"method":"roots/list"}));
+        }
+        many["inputRequests"] = Value::Object(inputs);
+        check(&many.to_string(), true);
+        many["inputRequests"]["extra"] = serde_json::json!({"method":"roots/list"});
+        check(&many.to_string(), false);
+        check(task, true);
+    }
+
+    #[test]
+    fn task_exact_results_refuse_ambiguous_raw_content_before_replay() {
+        let result = r#"{"content":[],"structuredContent":null,"extra":{"v":1.20e+4}}"#;
+        let completed = |payload: &str| {
+            format!(
+                r#"{{"taskId":"task-1","status":"completed","ttlMs":null,
+                    "createdAt":"2026-07-28T12:00:00Z","lastUpdatedAt":"2026-07-28T12:00:01Z",
+                    "result":{payload}}}"#
+            )
+        };
+        let baseline: FinalTaskCallToolResult = serde_json::from_str(result).unwrap();
+        let task: Task = serde_json::from_str(&completed(result)).unwrap();
+        for bad in [
+            result.replacen(r#""content":"#, r#""content":null,"content":"#, 1),
+            result.replacen(r#""v":"#, r#""v":2,"\u0076":"#, 1),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<Value>(&bad).unwrap(),
+                serde_json::from_str::<Value>(result).unwrap()
+            );
+            assert!(serde_json::from_str::<FinalTaskCallToolResult>(&bad).is_err());
+            assert!(serde_json::from_str::<Task>(&completed(&bad)).is_err());
+        }
+        assert_eq!(serde_json::to_string(&baseline).unwrap(), result);
+        assert!(serde_json::to_string(&task).unwrap().contains(result));
+    }
+
+    #[test]
+    fn task_acknowledgements_reject_ambiguous_fields_and_peer_diagnostics() {
+        let repeated = r#"{"resultType":"task","result\u0054ype":"complete"}"#;
+        assert!(serde_json::from_str::<UpdateTaskResult>(repeated).is_err());
+        assert!(serde_json::from_str::<CancelTaskResult>(repeated).is_err());
+        let mut ack = serde_json::json!({"resultType":"complete","extra":null});
+        ack[TASK_MISSING_RESULT_TYPE_DIAGNOSTIC] = Value::Bool(true);
+        let mut result: UpdateTaskResult = serde_json::from_value(ack).unwrap();
+        assert_eq!(result.peer_diagnostic(), None);
+        let canonical = serde_json::json!({"resultType":"complete","extra":null});
+        assert_eq!(serde_json::to_value(&result).unwrap(), canonical);
+        result
+            .additional
+            .insert("_meta".to_owned(), serde_json::json!({}));
+        assert!(serde_json::to_string(&result).is_err());
+        result.additional.remove("_meta");
+        assert_eq!(serde_json::to_value(&result).unwrap(), canonical);
+
+        let mut get = serde_json::to_value(base(TaskStatus::Working)).unwrap();
+        get["resultType"] = Value::String("complete".to_owned());
+        get[TASK_MISSING_RESULT_TYPE_DIAGNOSTIC] = Value::Bool(true);
+        let explicit: GetTaskResult = serde_json::from_str(&get.to_string()).unwrap();
+        assert_eq!(explicit.peer_diagnostic(), None);
+        get.as_object_mut().unwrap().remove("resultType");
+        let missing: GetTaskResult = serde_json::from_value(get).unwrap();
+        assert_eq!(
+            missing.peer_diagnostic(),
+            Some(TaskResultPeerDiagnostic::MissingResultType)
+        );
+        assert_eq!(
+            serde_json::to_value(explicit).unwrap(),
+            serde_json::to_value(missing).unwrap()
+        );
+    }
+
+    #[test]
     fn task_input_descriptors_are_checked_in_results_and_status_notifications() {
         use serde_json::json;
 
@@ -2538,6 +2683,9 @@ mod tests {
             serde_json::to_value(notification).expect("notification serializes"),
             wire
         );
+
+        let positional = serde_json::json!(["2.0", "notifications/tasks", wire["params"]]);
+        assert!(serde_json::from_value::<TaskStatusNotification>(positional).is_err());
 
         let mut wrong_method = wire;
         wrong_method["method"] = serde_json::json!("notifications/tasks/status");

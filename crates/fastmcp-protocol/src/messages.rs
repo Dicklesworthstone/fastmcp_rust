@@ -2473,7 +2473,9 @@ impl<'de> Deserialize<'de> for FinalEmbeddedInputRequest {
 }
 
 impl FinalEmbeddedInputRequest {
-    fn from_admitted_value(value: Value) -> Result<Self, &'static str> {
+    // The enclosing document must already have been checked for duplicate
+    // members and private JSON decoder tokens before conversion to Value.
+    pub(crate) fn from_admitted_value(value: Value) -> Result<Self, &'static str> {
         let (method, params) = take_embedded_request_members(value)?;
         match method.as_str() {
             "sampling/createMessage" => {
@@ -5486,17 +5488,12 @@ enum FinalMethodResult<T> {
 }
 
 fn decode_final_tools_call(input: &str) -> Result<FinalCoreResult, CoreDispatchError> {
-    let ExactJsonValue::Object(wire) =
-        crate::result::parse_exact_json(input).map_err(|_| CoreDispatchError::InvalidResult {
+    let wire = crate::result::parse_exact_result_object(input).map_err(|_| {
+        CoreDispatchError::InvalidResult {
             era: ProtocolEra::Modern2026,
             method: TOOLS_CALL,
-        })?
-    else {
-        return Err(CoreDispatchError::InvalidResult {
-            era: ProtocolEra::Modern2026,
-            method: TOOLS_CALL,
-        });
-    };
+        }
+    })?;
     if wire.get("serverInfo").is_some() {
         return Err(CoreDispatchError::InvalidResult {
             era: ProtocolEra::Modern2026,
@@ -10174,6 +10171,21 @@ mod tests {
         let baseline = call
             .decode_result(&accepted_wire)
             .expect("baseline task result decodes");
+
+        // Direct method decoding must admit the original envelope before
+        // handing it to the Task codec, just like JSON-RPC ingress.
+        let mut extended = accepted.clone();
+        extended["extra"] = serde_json::json!({"number":"12"});
+        let extended = extended.to_string();
+        assert!(call.decode_result(&extended).is_ok());
+        let reserved = extended.replacen("number", "$serde_json::private::Number", 1);
+        assert!(matches!(
+            call.decode_result(&reserved),
+            Err(CoreDispatchError::InvalidResult {
+                era: ProtocolEra::Modern2026,
+                method: TOOLS_CALL,
+            })
+        ));
 
         let mut wrong_result = accepted.clone();
         wrong_result["resultType"] = serde_json::json!("complete");
