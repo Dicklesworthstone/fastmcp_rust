@@ -502,7 +502,14 @@ impl JsonInteger {
     /// wire lexeme.
     #[must_use]
     pub fn as_i32(&self) -> Option<i32> {
-        json_integer_as_i32(self.as_str())
+        i32::try_from(json_integer_for_32_bit_conversion(self.as_str())?).ok()
+    }
+
+    /// Returns an exact unsigned budget, including integral decimal and
+    /// exponent spellings, without rounding or expanding a large exponent.
+    #[must_use]
+    pub fn as_u32(&self) -> Option<u32> {
+        u32::try_from(json_integer_for_32_bit_conversion(self.as_str())?).ok()
     }
 }
 
@@ -965,7 +972,9 @@ fn validate_json_integer(value: &str) -> Result<(), CommonTypeError> {
     }
 }
 
-fn json_integer_as_i32(value: &str) -> Option<i32> {
+// The caller selects the signed or unsigned range with a checked conversion.
+// The intermediate can hold both ranges, including the magnitude of i32::MIN.
+fn json_integer_for_32_bit_conversion(value: &str) -> Option<i64> {
     let (mantissa, exponent) = match value.find(|character| matches!(character, 'e' | 'E')) {
         Some(index) => (
             &value[..index],
@@ -997,11 +1006,7 @@ fn json_integer_as_i32(value: &str) -> Option<i32> {
     } else {
         0
     };
-    let maximum = if negative {
-        i64::from(i32::MAX) + 1
-    } else {
-        i64::from(i32::MAX)
-    };
+    let maximum = i64::from(u32::MAX);
 
     let mut magnitude = 0_i64;
     let mut saw_nonzero = false;
@@ -1035,15 +1040,7 @@ fn json_integer_as_i32(value: &str) -> Option<i32> {
         }
     }
 
-    if negative {
-        if magnitude == i64::from(i32::MAX) + 1 {
-            Some(i32::MIN)
-        } else {
-            Some(-(magnitude as i32))
-        }
-    } else {
-        Some(magnitude as i32)
-    }
+    Some(if negative { -magnitude } else { magnitude })
 }
 
 fn parse_bounded_json_integer_exponent(value: &str) -> Result<isize, CommonTypeError> {
@@ -3208,6 +3205,27 @@ mod tests {
             serde_json::from_str::<JsonInteger>(source).is_err(),
             "deserialization must apply the same admission bound"
         );
+    }
+
+    #[test]
+    fn json_integer_unsigned_conversion_is_exact_at_both_boundaries() {
+        for (source, expected) in [
+            ("-1", None),
+            ("-0.0e+10000", Some(0)),
+            ("0e-10000", Some(0)),
+            ("0.00001e5", Some(1)),
+            ("10e-1", Some(1)),
+            ("2147483648", Some(2_147_483_648)),
+            ("4.294967295e9", Some(u32::MAX)),
+            ("4294967295000e-3", Some(u32::MAX)),
+            ("4294967296.0", None),
+            ("-4294967295", None),
+            ("1e10000", None),
+        ] {
+            let integer: JsonInteger = source.parse().unwrap();
+            assert_eq!(integer.as_u32(), expected, "{source}");
+            assert_eq!(integer.as_str(), source);
+        }
     }
 
     #[test]

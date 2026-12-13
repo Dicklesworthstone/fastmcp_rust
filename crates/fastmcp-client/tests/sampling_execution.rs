@@ -1174,6 +1174,61 @@ mod embedded_inputs {
     }
 
     #[test]
+    fn later_token_or_priority_refusal_precedes_every_model_callback() {
+        with_cx(|cx, _, timer| {
+            let conversation = SamplingToolLoopLimits::default()
+                .with_max_tokens_per_call(100)
+                .unwrap();
+            let run = SamplingRunLimits::new(conversation, Duration::from_secs(1), 4096).unwrap();
+            let token_error = SamplingInputError::Run(SamplingRunError::Protocol(
+                SamplingToolLoopError::TokenLimit,
+            ));
+            for (tokens, priority, expected) in [
+                (100, "1e-200", None),
+                (101, "1e-200", Some(token_error)),
+                (100, "1e-1000", Some(SamplingInputError::InvalidInput)),
+            ] {
+                let first = plain_descriptor();
+                let mut later = first.clone();
+                later["params"]["maxTokens"] = json!(tokens);
+                let value = serde_json::from_str::<Value>(priority).unwrap();
+                later["params"]["modelPreferences"] = json!({"costPriority":value});
+                let raw = format!(r#"{{"first":{first},"later":{later}}}"#);
+                let input = challenge(Some(&raw), Some("retained"));
+                let mut host = Host::new(vec![final_response(), final_response()], vec![]);
+                let resolved = complete(resolve_sampling_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    input.clone(),
+                    RequestId::Number(73),
+                    limits(run, 2, 1),
+                    &mut host,
+                ));
+                if let Some(error) = expected {
+                    assert_eq!(resolved.err(), Some(error));
+                    assert!(host.requests.is_empty());
+                    assert_eq!(host.models.len(), 2);
+                } else {
+                    let replies = resolved.unwrap().input_responses.unwrap();
+                    replies.validate_against_input_required(&input).unwrap();
+                    assert_eq!(host.requests.len(), 2);
+                    assert!(host.models.is_empty());
+                    assert_eq!(host.requests[1]["maxTokens"], 100);
+                    assert!(
+                        host.requests[1]["modelPreferences"]["costPriority"]
+                            .as_f64()
+                            .is_some_and(|cost| cost > 0.0)
+                    );
+                }
+                assert_eq!(host.approvals, 0);
+                assert!(host.calls.is_empty());
+                assert_eq!(timer.pending_count(), 0);
+            }
+        });
+    }
+
+    #[test]
     fn later_unsupported_or_invalid_descriptors_refuse_before_the_first_model_call() {
         with_cx(|cx, _, _| {
             for (later, expected) in [

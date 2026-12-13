@@ -2546,6 +2546,11 @@ pub(crate) fn decode_embedded_sampling_params(
             if priority < zero || priority > one {
                 return Err(invalid);
             }
+            // The exact interval check permits positive values too small
+            // for ModelPreferences. Do not silently turn a preference off.
+            if priority > zero && number.as_f64().is_none_or(|value| value <= 0.0) {
+                return Err(invalid);
+            }
         }
     }
     let params: FinalEmbeddedCreateMessageParams =
@@ -7628,6 +7633,10 @@ mod tests {
                 ("0.9999999999999999999999999", true),
                 ("1.0000000000000000000000001", false),
                 ("-1e-1000", false),
+                ("0e-1000", true),
+                ("1e-1000", false),
+                ("5e-324", true),
+                ("1e-324", false),
             ] {
                 let mut candidate = valid.clone();
                 candidate["params"]["modelPreferences"][name] =

@@ -29,6 +29,7 @@ pub struct SamplingToolLoopLimits {
     max_rounds: usize,
     max_tool_calls: usize,
     byte_ceiling: usize,
+    max_tokens_per_call: u32,
 }
 
 impl SamplingToolLoopLimits {
@@ -50,7 +51,20 @@ impl SamplingToolLoopLimits {
             max_rounds,
             max_tool_calls,
             byte_ceiling,
+            max_tokens_per_call: u32::MAX,
         })
+    }
+
+    /// Set the largest positive `maxTokens` a single model request may
+    /// specify. The default is the full unsigned 32-bit range. Use the
+    /// smaller of the provider and deployment limits. This does not meter
+    /// tokens actually generated or aggregate spending across rounds.
+    pub fn with_max_tokens_per_call(mut self, maximum: u32) -> Result<Self, SamplingToolLoopError> {
+        if maximum == 0 {
+            return Err(SamplingToolLoopError::InvalidLimits);
+        }
+        self.max_tokens_per_call = maximum;
+        Ok(self)
     }
 }
 
@@ -60,6 +74,7 @@ impl Default for SamplingToolLoopLimits {
             max_rounds: 16,
             max_tool_calls: 128,
             byte_ceiling: 4 * 1024 * 1024,
+            max_tokens_per_call: u32::MAX,
         }
     }
 }
@@ -81,6 +96,8 @@ pub enum SamplingToolLoopError {
     ToolChoiceViolation,
     RoundLimit,
     ToolCallLimit,
+    /// The exact requested token count is outside the configured positive range.
+    TokenLimit,
     ByteLimit,
     /// The conversation would exceed the JSON entry or aggregate number limit.
     StructureLimit,
@@ -307,6 +324,14 @@ impl SamplingToolLoop {
         let usage = wire_usage(&request, limits.byte_ceiling)?;
         if request.messages.is_empty() || !request.valid_sampling_numbers() {
             return Err(SamplingToolLoopError::InvalidRequest);
+        }
+        // The controller never changes maxTokens between model rounds.
+        if request
+            .max_tokens
+            .as_u32()
+            .is_none_or(|count| count == 0 || count > limits.max_tokens_per_call)
+        {
+            return Err(SamplingToolLoopError::TokenLimit);
         }
         let schemas = admit_tool_catalog(&request)?;
         let required = choice(&request) == Some(FinalToolChoiceMode::Required);
@@ -1153,6 +1178,40 @@ mod tests {
         let reply = response(media);
         run.accept_response(reply.clone()).unwrap();
         assert_eq!(run.result(), Some(&reply));
+    }
+
+    #[test]
+    fn max_tokens_is_checked_exactly_before_execution() {
+        let limits = SamplingToolLoopLimits::default();
+        assert_eq!(
+            limits.with_max_tokens_per_call(0),
+            Err(SamplingToolLoopError::InvalidLimits)
+        );
+        let capped = limits.with_max_tokens_per_call(100).unwrap();
+        for (source, allowed, fits_default) in [
+            ("-1", false, false),
+            ("-0.0", false, false),
+            ("0e1000", false, false),
+            ("1", true, true),
+            ("100.0", true, true),
+            ("0.01e4", true, true),
+            ("1010e-1", false, true),
+            ("4294967295", false, true),
+            ("4294967296", false, false),
+            ("1e1000", false, false),
+        ] {
+            let mut params = request();
+            params.max_tokens = source.parse().unwrap();
+            for (policy, accepted) in [(capped, allowed), (limits, fits_default)] {
+                let admitted = SamplingToolLoop::new(params.clone(), policy);
+                if accepted {
+                    let run = admitted.unwrap();
+                    assert_eq!(run.request().unwrap().max_tokens.as_str(), source);
+                } else {
+                    assert_eq!(admitted.unwrap_err(), SamplingToolLoopError::TokenLimit);
+                }
+            }
+        }
     }
 
     #[test]

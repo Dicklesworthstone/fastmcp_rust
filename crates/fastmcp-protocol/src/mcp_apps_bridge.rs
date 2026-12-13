@@ -3032,6 +3032,10 @@ mod tests {
             ("0.9999999999999999999999999", true),
             ("1.0000000000000000000000001", false),
             ("-1e-1000", false),
+            ("0e-1000", true),
+            ("1e-1000", false),
+            ("5e-324", true),
+            ("1e-324", false),
             ("2", false),
         ] {
             let priority: Value = serde_json::from_str(lexeme).unwrap();
