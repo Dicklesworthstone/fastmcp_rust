@@ -350,7 +350,7 @@ def package_candidate(directory, target, program):
     write_new(executable, program)
     executable.chmod(0o644 if windows else 0o755)
     relative = Path("..") / "dry-packaging" / target
-    staging = directory / relative
+    staging = directory.parent / "dry-packaging" / target
     staging.mkdir(parents=True)
     # Keep the deliberately invalid archive and its sibling away from the
     # program directory given to consumers.
@@ -372,7 +372,9 @@ def package_candidate(directory, target, program):
             refuses("membership", archive_member, target, data)
         else:
             require(archive_member(target, data)[0] == program, f"{target}: repackage changed program")
-    return {"path": str(executable), "candidate": str(candidate.resolve()), "candidate_sha256": sha(candidate.read_bytes())}
+            # Bind the bytes just inspected, even if the file changes before handoff.
+            candidate_digest = sha(data)
+    return {"path": str(executable), "candidate": str(candidate), "candidate_sha256": candidate_digest}
 
 
 def main(directory):
@@ -406,7 +408,9 @@ def main(directory):
         "compressed_package_bytes": total, "largest_package_bytes": max(len(data) for data, _ in packages.values()),
         "size_limits_bytes": {"package": 8 * MIB, "aggregate": 20 * MIB, "linux_cli": 30 * MIB},
     }
-    write_new(directory / "inputs.json", json.dumps(inputs, sort_keys=True, indent=2).encode())
+    encoded = json.dumps(inputs, sort_keys=True, indent=2).encode()
+    write_new(directory / "inputs.json", encoded)
+    print("INPUTS_SHA256", sha(encoded), flush=True)
 
 
 if __name__ == "__main__":

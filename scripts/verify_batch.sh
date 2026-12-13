@@ -464,6 +464,7 @@ def self_test(gates):
     test_identity_self_test()
     source_admission_self_test(gates.output)
     sdk_batch_handoff_self_test(gates.output)
+    distribution_handoff_self_test(gates.output)
     compile_profiles_self_test(gates)
     compiler_evidence_self_test(gates)
     checkout_cargo_lock_self_test(gates)
@@ -1562,6 +1563,59 @@ def qualify(args, gates, receipt):
         raise Rejected(f"requested filters matched no discovered test: {unmatched}")
 
 
+def distribution_handoff(directory, data, log):
+    # The checker emits the digest of its original buffer. Re-reading a
+    # replacement inputs.json must not silently redefine the expected files.
+    if re.findall(r"^INPUTS_SHA256 (.*)$", log, re.MULTILINE) != [digest(data)]:
+        raise Rejected("distribution input manifest changed")
+    verified = json.loads(data, object_pairs_hook=unique_fields, parse_constant=reject_constant,
+                          parse_float=finite_float)
+    for kind, field, checksum in (("binaries", "path", "program_sha256"),
+                                  ("binaries", "candidate", "candidate_sha256"),
+                                  ("packages", "path", "sha256")):
+        for name, item in verified[kind].items():
+            path = Path(item[field])
+            if (not path.is_relative_to(directory) or path.resolve() != path
+                    or not path.is_file() or digest(path.read_bytes()) != item[checksum]):
+                raise Rejected(f"{name}: distribution {field} changed")
+    return verified
+
+
+def distribution_handoff_self_test(output):
+    directory = output / "handoff"
+    directory.mkdir()
+    program, archive, package = (directory / name for name in ("fastmcp", "cli.zip", "cli.crate"))
+    for path in (program, archive, package):
+        path.write_bytes(path.name.encode())
+    binary = {"path": str(program), "program_sha256": digest(program.read_bytes()),
+              "candidate": str(archive), "candidate_sha256": digest(archive.read_bytes())}
+    crate = {"path": str(package), "sha256": digest(package.read_bytes())}
+    manifest = {"binaries": {"cli": binary}, "packages": {"cli": crate}}
+    data = json.dumps(manifest).encode()
+    log = "INPUTS_SHA256 " + digest(data)
+    if distribution_handoff(directory, data, log) != manifest:
+        raise Rejected("wrong distribution inputs")
+    print("PASS distribution_handoff_positive")
+    for kind, field, reason in ((None, None, "manifest"), ("binaries", "program_sha256", "path"),
+                                ("binaries", "candidate_sha256", "candidate"),
+                                ("packages", "sha256", "path")):
+        if kind is None:
+            changed, report = data + b"\n", log
+        else:
+            altered = json.loads(data)
+            altered[kind]["cli"][field] = digest(b"other")
+            changed = json.dumps(altered).encode()
+            report = "INPUTS_SHA256 " + digest(changed)
+        try:
+            distribution_handoff(directory, changed, report)
+        except Rejected as error:
+            if f"{reason} changed" not in str(error):
+                raise
+        else:
+            raise Rejected(f"accepted a substituted distribution {reason}")
+    print("PASS distribution_handoff_substitution_negative")
+
+
 def verify_distribution(gates, receipt):
     checker = SCRIPT.with_name("verify_distribution.py")
     checker_digest = digest(checker.read_bytes())
@@ -1573,23 +1627,20 @@ def verify_distribution(gates, receipt):
     receipt["mode"] = "v0.15.0 distribution byte checks and dry packaging only"
     command = redirected([sys.executable, "-I", checker, directory], log)
     gates.run("distribution-v015", [("distribution", command)], required)
-    passed = re.findall(r"^PASS (\S+)$", log.read_text(), re.MULTILINE)
+    report = log.read_text()
+    passed = re.findall(r"^PASS (\S+)$", report, re.MULTILINE)
     if passed != required:
         raise Rejected(f"incomplete distribution controls: {passed}")
     inputs = directory / "inputs.json"
+    if inputs.resolve() != inputs or not inputs.is_file():
+        raise Rejected("distribution input manifest moved")
     data = inputs.read_bytes()
-    verified = json.loads(data, object_pairs_hook=unique_fields, parse_constant=reject_constant,
-                          parse_float=finite_float)
+    verified = distribution_handoff(directory, data, report)
     if (verified["verifier_sha256"] != checker_digest or digest(checker.read_bytes()) != checker_digest
             or verified["installed_dsr_sha256"] != receipt["installed_dsr"]["sha256"]
             or verified["version"] != "0.15.0" or len(verified["binaries"]) != 5
             or len(verified["packages"]) != 9 or verified["release_authorized"] is not False):
         raise Rejected("distribution checker, DSR or subject inventory changed")
-    for kind, field in (("binaries", "program_sha256"), ("packages", "sha256")):
-        for name, item in verified[kind].items():
-            path = Path(item["path"])
-            if not path.resolve().is_relative_to(directory) or digest(path.read_bytes()) != item[field]:
-                raise Rejected(f"{name}: clean-install input changed")
     receipt["distribution"] = {"controls": passed, "inputs": str(inputs), "sha256": digest(data)}
     for name in passed:
         print(f"PASS {name}")
