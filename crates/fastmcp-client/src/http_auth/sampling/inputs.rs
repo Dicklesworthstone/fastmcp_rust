@@ -15,7 +15,7 @@ pub mod mixed;
 
 use std::fmt;
 
-use asupersync::{Cx, Time};
+use asupersync::Cx;
 use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::{
     CoreRequest, FINAL_CLIENT_CAPABILITIES_META_KEY, FinalCreateMessageResult,
@@ -25,9 +25,9 @@ use fastmcp_protocol::{
 };
 
 use super::{
-    SamplingContentBlock, SamplingHost, SamplingHostError, SamplingHostFuture, SamplingRunError,
-    SamplingRunLimits, SamplingToolLoop, charge_reserved_bytes, check, deadline, encoded_size,
-    parallel::ParallelSamplingTools, run_counted, within,
+    HostBounds, SamplingContentBlock, SamplingHost, SamplingHostError, SamplingHostFuture,
+    SamplingRunError, SamplingRunLimits, SamplingToolLoop, charge_reserved_bytes, check, deadline,
+    encoded_size, parallel::ParallelSamplingTools, run_counted, within,
 };
 use crate::http_auth::rpc::interaction::{
     ManagedInputReply, ManagedInteractionError, admit_embedded_input,
@@ -213,7 +213,7 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
         .map_err(|_| SamplingInputError::InvalidRequest)?
         .ok_or(SamplingInputError::InvalidRequest)?;
     let capabilities = &original_params["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY];
-    let end = deadline(cx, cancellation, limits.run.timeout)?;
+    let end = HostBounds::new(deadline(cx, cancellation, limits.run.timeout)?);
     let Some(map) = input.input_requests() else {
         check(cx, cancellation, end)?;
         return Ok(ManagedInputReply {
@@ -334,7 +334,7 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
 
 struct BatchHost<'a, H: ?Sized> {
     host: &'a mut H,
-    deadline: Time,
+    bounds: HostBounds<'a>,
     // Capacity excludes the minimum work for all inputs yet to start.
     models: usize,
     model_rounds: &'a mut usize,
@@ -346,13 +346,13 @@ struct BatchHost<'a, H: ?Sized> {
 impl<'a, H: SamplingHost + ?Sized> BatchHost<'a, H> {
     fn new(
         host: &'a mut H,
-        deadline: Time,
+        bounds: HostBounds<'a>,
         limits: SamplingInputLimits,
         model_rounds: &'a mut usize,
     ) -> Self {
         Self {
             host,
-            deadline,
+            bounds,
             models: limits.model_rounds,
             model_rounds,
             tools: limits.tool_calls,
@@ -408,7 +408,7 @@ impl<'a, H: SamplingHost + ?Sized> BatchHost<'a, H> {
         let result = run_counted(
             cx,
             cancellation,
-            self.deadline,
+            self.bounds,
             request,
             limits,
             self,

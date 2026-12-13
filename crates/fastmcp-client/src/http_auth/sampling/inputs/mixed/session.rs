@@ -15,9 +15,9 @@ use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::{CoreRequest, InputRequiredResult, RequestId};
 
 use super::{
-    CoreInputError, CoreInputHost, CoreInputLimits, ManagedInputReply, SamplingRunError, check,
-    deadline, encoded_size, exact_json_to_serde, member_bytes, resolve_selection, validate_initial,
-    within,
+    CoreInputError, CoreInputHost, CoreInputLimits, HostBounds, ManagedInputReply, SamplingRunError,
+    check, deadline, encoded_size, exact_json_to_serde, member_bytes, resolve_selection,
+    validate_initial, within,
 };
 
 /// Non-secret cumulative usage. Input selections and model/tool invocations
@@ -162,7 +162,8 @@ impl CoreInputSession {
         request_id: RequestId,
         host: &mut H,
     ) -> Result<ManagedInputReply, CoreInputSessionError> {
-        self.resolve_inner(cx, input, request_id, None, host).await
+        self.resolve_inner(cx, input, request_id, None, host, None)
+            .await
     }
 
     /// Selects inputs using the same preflight, ordering and nonempty-state
@@ -176,17 +177,20 @@ impl CoreInputSession {
         keys: &[&str],
         host: &mut H,
     ) -> Result<ManagedInputReply, CoreInputSessionError> {
-        self.resolve_inner(cx, input, request_id, Some(keys), host)
+        self.resolve_inner(cx, input, request_id, Some(keys), host, None)
             .await
     }
 
-    async fn resolve_inner<H: CoreInputHost + ?Sized>(
+    // Authenticated drivers must also wait for revocation around the entire
+    // resolution so an idle host is woken even without a callback boundary.
+    pub(in crate::http_auth) async fn resolve_inner<H: CoreInputHost + ?Sized>(
         &mut self,
         cx: &Cx,
         input: InputRequiredResult,
         request_id: RequestId,
         keys: Option<&[&str]>,
         host: &mut H,
+        revoked: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<ManagedInputReply, CoreInputSessionError> {
         if self.closed {
             return Err(CoreInputSessionError::Closed);
@@ -194,7 +198,11 @@ impl CoreInputSession {
         // Election precedes every possible callback/suspension. Errors and
         // abandonment cannot restore a host effect's replay authority.
         self.closed = true;
-        check(cx, &self.cancellation, self.deadline)?;
+        let bounds = HostBounds {
+            deadline: self.deadline,
+            revoked,
+        };
+        check(cx, &self.cancellation, bounds)?;
         request_id
             .validate()
             .map_err(|_| CoreInputError::InvalidRequest)?;
@@ -239,7 +247,7 @@ impl CoreInputSession {
         self.used_ids.push(request_id.clone());
         // Charge the persistent counters at each guarded callback. A dropped
         // resolution keeps its usage even when the host never returns a value.
-        let reply = within(cx, &self.cancellation, self.deadline, async {
+        let reply = within(cx, &self.cancellation, bounds, async {
             Ok(resolve_selection(
                 cx,
                 &self.cancellation,
@@ -250,7 +258,7 @@ impl CoreInputSession {
                 keys,
                 host,
                 &mut self.usage,
-                Some(self.deadline),
+                Some(bounds),
             )
             .await)
         })
@@ -260,7 +268,7 @@ impl CoreInputSession {
                 .map_err(|_| CoreInputError::ReplyByteLimit)?,
             None => 0,
         };
-        check(cx, &self.cancellation, self.deadline)?;
+        check(cx, &self.cancellation, bounds)?;
         self.usage.reply_bytes += bytes;
         self.closed = false;
         Ok(reply)

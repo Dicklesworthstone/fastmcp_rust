@@ -221,13 +221,13 @@ pub async fn run_sampling_tool_loop<H: SamplingHost + ?Sized>(
     limits: SamplingRunLimits,
     host: &mut H,
 ) -> Result<SamplingRunResult, SamplingRunError> {
-    let end = deadline(cx, cancellation, limits.timeout)?;
+    let bounds = HostBounds::new(deadline(cx, cancellation, limits.timeout)?);
     let mut calls = 0;
     let mut bytes = 0;
     run_counted(
         cx,
         cancellation,
-        end,
+        bounds,
         request,
         limits,
         host,
@@ -242,14 +242,14 @@ pub async fn run_sampling_tool_loop<H: SamplingHost + ?Sized>(
 async fn run_counted<H: SamplingHost + ?Sized>(
     cx: &Cx,
     cancellation: &McpRequestCancellation,
-    deadline: Time,
+    bounds: HostBounds<'_>,
     request: FinalEmbeddedCreateMessageParams,
     limits: SamplingRunLimits,
     host: &mut H,
     tool_calls: &mut usize,
     result_bytes: &mut usize,
 ) -> Result<SamplingRunResult, SamplingRunError> {
-    check(cx, cancellation, deadline)?;
+    check(cx, cancellation, bounds)?;
     let mut conversation = SamplingToolLoop::new(request, limits.conversation)?;
     if conversation
         .required_tool_result_bytes()
@@ -260,15 +260,15 @@ async fn run_counted<H: SamplingHost + ?Sized>(
     let initial_calls = *tool_calls;
     let initial_bytes = *result_bytes;
     loop {
-        check(cx, cancellation, deadline)?;
+        check(cx, cancellation, bounds)?;
         let request = conversation
             .request()
             .ok_or(SamplingToolLoopError::WrongPhase)?;
         // Callback construction itself is inside the guarded future, not an
         // eager argument expression that could perform work before admission.
-        let response = within(cx, cancellation, deadline, async {
+        let response = within(cx, cancellation, bounds, async {
             let model = host.sample(cx, cancellation, request);
-            check(cx, cancellation, deadline)?;
+            check(cx, cancellation, bounds)?;
             model.await.map_err(|reason| SamplingRunError::Host {
                 stage: SamplingStage::Model,
                 reason,
@@ -277,12 +277,12 @@ async fn run_counted<H: SamplingHost + ?Sized>(
         .await?;
         match conversation.accept_response(response)? {
             SamplingToolLoopStep::Complete => {
-                check(cx, cancellation, deadline)?;
+                check(cx, cancellation, bounds)?;
                 let response = conversation
                     .result()
                     .ok_or(SamplingToolLoopError::WrongPhase)?
                     .clone();
-                check(cx, cancellation, deadline)?;
+                check(cx, cancellation, bounds)?;
                 return Ok(SamplingRunResult {
                     response,
                     model_rounds: conversation.round_count(),
@@ -291,13 +291,13 @@ async fn run_counted<H: SamplingHost + ?Sized>(
             }
             SamplingToolLoopStep::Tools { count } => {
                 let calls: Vec<_> = conversation.pending_tool_calls().cloned().collect();
-                check(cx, cancellation, deadline)?;
+                check(cx, cancellation, bounds)?;
                 let remaining = limits.tool_result_bytes - (*result_bytes - initial_bytes);
                 let mut budget =
                     ToolResultBudget::reserve(&conversation, remaining, tool_calls, result_bytes)?;
-                within(cx, cancellation, deadline, async {
+                within(cx, cancellation, bounds, async {
                     let approval = host.approve_tools(cx, cancellation, &calls);
-                    check(cx, cancellation, deadline)?;
+                    check(cx, cancellation, bounds)?;
                     approval.await.map_err(|reason| SamplingRunError::Host {
                         stage: SamplingStage::Approval,
                         reason,
@@ -305,24 +305,24 @@ async fn run_counted<H: SamplingHost + ?Sized>(
                 })
                 .await?;
                 let parallel = with_caller(cx, || {
-                    check(cx, cancellation, deadline)?;
+                    check(cx, cancellation, bounds)?;
                     let executor = host.parallel_tools();
-                    check(cx, cancellation, deadline)?;
+                    check(cx, cancellation, bounds)?;
                     Ok::<_, SamplingRunError>(executor)
                 })?;
                 let results = if let Some(executor) = parallel {
                     executor
-                        .execute(cx, cancellation, deadline, &calls, &mut budget)
+                        .execute(cx, cancellation, bounds, &calls, &mut budget)
                         .await?
                 } else {
                     let mut results = Vec::with_capacity(count);
                     for (index, call) in calls.iter().enumerate() {
                         // Yield even when every host callback is immediately ready.
-                        cooperate(cx, cancellation, deadline).await?;
-                        let result = within(cx, cancellation, deadline, async {
+                        cooperate(cx, cancellation, bounds).await?;
+                        let result = within(cx, cancellation, bounds, async {
                             budget.start();
                             let tool = host.execute_tool(cx, cancellation, call);
-                            check(cx, cancellation, deadline)?;
+                            check(cx, cancellation, bounds)?;
                             tool.await.map_err(|reason| SamplingRunError::Host {
                                 stage: SamplingStage::Tool,
                                 reason,
@@ -335,7 +335,7 @@ async fn run_counted<H: SamplingHost + ?Sized>(
                     results
                 };
                 conversation.submit_tool_results(results)?;
-                cooperate(cx, cancellation, deadline).await?;
+                cooperate(cx, cancellation, bounds).await?;
             }
         }
     }
@@ -454,13 +454,31 @@ fn encoded_size(value: &impl serde::Serialize, maximum: usize) -> Result<usize, 
     Ok(counter.bytes)
 }
 
+// The outer authenticated driver owns wakeups and typed errors. Its guard
+// cannot intervene between two callbacks inside a single poll. Carry only a
+// read-only check into that poll, never the credential or its revoke handle.
+#[derive(Clone, Copy)]
+struct HostBounds<'a> {
+    deadline: Time,
+    revoked: Option<&'a (dyn Fn() -> bool + Sync)>,
+}
+
+impl HostBounds<'_> {
+    fn new(deadline: Time) -> Self {
+        Self {
+            deadline,
+            revoked: None,
+        }
+    }
+}
+
 fn deadline(
     cx: &Cx,
     cancellation: &McpRequestCancellation,
     timeout: Duration,
 ) -> Result<Time, SamplingRunError> {
     with_caller(cx, || {
-        check(cx, cancellation, Time::from_nanos(u64::MAX))?;
+        check(cx, cancellation, HostBounds::new(Time::from_nanos(u64::MAX)))?;
         require_timer(cx)?;
         let nanos =
             u64::try_from(timeout.as_nanos()).map_err(|_| SamplingRunError::InvalidLimits)?;
@@ -470,7 +488,7 @@ fn deadline(
             .checked_add(nanos)
             .ok_or(SamplingRunError::InvalidLimits)?;
         let deadline = Time::from_nanos(end);
-        check(cx, cancellation, deadline)?;
+        check(cx, cancellation, HostBounds::new(deadline))?;
         Ok(deadline)
     })
 }
@@ -490,13 +508,13 @@ fn require_timer(cx: &Cx) -> Result<(), SamplingRunError> {
 fn check(
     cx: &Cx,
     cancellation: &McpRequestCancellation,
-    deadline: Time,
+    bounds: HostBounds<'_>,
 ) -> Result<(), SamplingRunError> {
     use asupersync::{CancelKind, error::ErrorKind};
-    if cancellation.is_cancel_requested() {
+    if cancellation.is_cancel_requested() || bounds.revoked.is_some_and(|revoked| revoked()) {
         return Err(SamplingRunError::Cancelled);
     }
-    if cx.now() >= deadline || cx.budget().deadline.is_some_and(|end| cx.now() >= end) {
+    if cx.now() >= bounds.deadline || cx.budget().deadline.is_some_and(|end| cx.now() >= end) {
         return Err(SamplingRunError::TimedOut);
     }
     cx.checkpoint()
@@ -515,21 +533,20 @@ fn check(
 async fn within<T>(
     cx: &Cx,
     cancellation: &McpRequestCancellation,
-    deadline: Time,
+    mut bounds: HostBounds<'_>,
     future: impl Future<Output = Result<T, SamplingRunError>>,
 ) -> Result<T, SamplingRunError> {
-    let deadline = cx
-        .budget()
-        .deadline
-        .map_or(deadline, |parent| parent.min(deadline));
-    let mut sleep = std::pin::pin!(Sleep::new(deadline));
+    if let Some(parent) = cx.budget().deadline {
+        bounds.deadline = bounds.deadline.min(parent);
+    }
+    let mut sleep = std::pin::pin!(Sleep::new(bounds.deadline));
     let mut cancelled = std::pin::pin!(cancellation.cancelled());
     let (_sender, mut receiver) = oneshot::channel::<()>();
     let mut caller_cancelled = std::pin::pin!(receiver.recv(cx));
     let mut future = std::pin::pin!(future);
     poll_fn(|task| {
         with_caller(cx, || {
-            check(cx, cancellation, deadline)?;
+            check(cx, cancellation, bounds)?;
             require_timer(cx)?;
             if cancelled.as_mut().poll(task).is_ready()
                 || caller_cancelled.as_mut().poll(task).is_ready()
@@ -540,7 +557,7 @@ async fn within<T>(
                 return Poll::Ready(Err(SamplingRunError::TimedOut));
             }
             let result = future.as_mut().poll(task);
-            check(cx, cancellation, deadline)?;
+            check(cx, cancellation, bounds)?;
             result
         })
     })
@@ -550,13 +567,13 @@ async fn within<T>(
 async fn cooperate(
     cx: &Cx,
     cancellation: &McpRequestCancellation,
-    deadline: Time,
+    bounds: HostBounds<'_>,
 ) -> Result<(), SamplingRunError> {
     let mut yielded = false;
     within(
         cx,
         cancellation,
-        deadline,
+        bounds,
         poll_fn(|task| {
             if yielded {
                 Poll::Ready(Ok(()))

@@ -16,10 +16,10 @@ use fastmcp_protocol::{
 use super::{
     CompletedStream, CoreDecoder, DpopCoreError, DpopCredential, DpopHttpClient, DpopHttpError,
     DpopStreamError, DpopStreamLimits, Idle, Lifetime, ManagedCoreError, ModernHttpRequest,
-    PreparedStream, SseLimits, WaitBounds, check_live, prepare, with_caller, within,
+    PreparedStream, SseLimits, WaitBounds, check_live, prepare, with_caller,
 };
 use crate::http_auth::dpop::native::core::interaction::host::{
-    DpopHostError, DpopHostResult, host_bounds,
+    DpopHostError, DpopHostResult, host_bounds, resolve_host,
 };
 use crate::http_auth::rpc::interaction::{
     ManagedInputReply, ManagedInteractionError, ManagedInteractionLimits, admit_challenge,
@@ -321,12 +321,18 @@ impl DpopHttpClient {
             admit_fresh_id(&conversation.used_ids, &next_id)?;
             // Only the trusted input engine receives the opaque wire challenge.
             // The application's host sees preflighted descriptors, never state.
-            let reply = within(cx, cancellation, &self.session, credential, bounds, async {
-                Ok(inputs
-                    .resolve(cx, input.as_ref().clone(), next_id, host)
-                    .await)
-            })
-            .await??;
+            let reply = resolve_host::<DpopStreamHostError, _>(
+                cx,
+                cancellation,
+                &self.session,
+                credential,
+                bounds,
+                &mut inputs,
+                &input,
+                next_id,
+                host,
+            )
+            .await?;
             check_live(cx, cancellation, &self.session, credential, bounds)?;
             conversation.resume(&input, reply)?;
         }

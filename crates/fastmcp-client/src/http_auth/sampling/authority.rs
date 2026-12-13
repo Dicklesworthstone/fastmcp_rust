@@ -223,7 +223,7 @@ fn public_model_approval_tool_and_parallel_hook_preserve_every_effect_ceiling() 
 fn a_pending_wait_reads_the_new_ambient_ceiling_on_each_poll() {
     runtime(|cx, timer| {
         let cancellation = McpRequestCancellation::new();
-        let end = cx.now().saturating_add_nanos(10_000_000_000);
+        let end = HostBounds::new(cx.now().saturating_add_nanos(10_000_000_000));
         let mut observed = Vec::new();
         let mut future = Box::pin(within(
             cx,
@@ -266,7 +266,7 @@ fn a_pending_wait_reads_the_new_ambient_ceiling_on_each_poll() {
 fn withdrawing_time_permission_retires_quiet_work_without_another_child_poll() {
     runtime(|cx, timer| {
         let cancellation = McpRequestCancellation::new();
-        let end = cx.now().saturating_add_nanos(10_000_000_000);
+        let end = HostBounds::new(cx.now().saturating_add_nanos(10_000_000_000));
         let polls = AtomicUsize::new(0);
         let drops = Arc::new(AtomicUsize::new(0));
         struct Owned(Arc<AtomicUsize>);

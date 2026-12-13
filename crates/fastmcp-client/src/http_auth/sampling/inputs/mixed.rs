@@ -12,7 +12,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
-use asupersync::{Cx, Time};
+use asupersync::Cx;
 use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::common_types::AbsoluteUri;
 use fastmcp_protocol::{
@@ -25,8 +25,8 @@ use fastmcp_protocol::{
 };
 
 use super::super::{
-    SamplingHost, SamplingRunError, SamplingToolLoop, check, cooperate, deadline, encoded_size,
-    within,
+    HostBounds, SamplingHost, SamplingRunError, SamplingToolLoop, check, cooperate, deadline,
+    encoded_size, within,
 };
 use super::{BatchHost, ReplyBudget, SamplingInputError, SamplingInputLimits};
 use crate::http_auth::rpc::interaction::{
@@ -281,15 +281,15 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
     keys: Option<&[&str]>,
     host: &mut H,
     usage: &mut session::CoreInputUsage,
-    session_end: Option<Time>,
+    session_bounds: Option<HostBounds<'_>>,
 ) -> Result<ManagedInputReply, CoreInputError> {
     request_id
         .validate()
         .map_err(|_| CoreInputError::InvalidRequest)?;
     validate_initial(original).map_err(|_| CoreInputError::InvalidRequest)?;
-    let end = match session_end {
-        Some(end) => end,
-        None => deadline(cx, cancellation, limits.sampling.run.timeout)?,
+    let end = match session_bounds {
+        Some(bounds) => bounds,
+        None => HostBounds::new(deadline(cx, cancellation, limits.sampling.run.timeout)?),
     };
     if let Some(keys) = keys {
         let map = input

@@ -89,6 +89,8 @@ struct Host {
     calls: Vec<&'static str>,
     models: usize,
     first_model_time: Option<(Arc<VirtualClock>, u64)>,
+    revoke_on_model: Option<McpRequestCancellation>,
+    revoke_on_tool: Option<McpRequestCancellation>,
     looping: bool,
     parallel: bool,
     starts: Arc<AtomicUsize>,
@@ -135,7 +137,12 @@ impl SamplingHost for Host {
             "stopReason":if use_tool {"toolUse"} else {"endTurn"}}),
         )
         .unwrap();
-        Box::pin(std::future::ready(Ok(result)))
+        Box::pin(async move {
+            if let Some(owner) = &self.revoke_on_model {
+                owner.cancel();
+            }
+            Ok(result)
+        })
     }
     fn approve_tools<'a>(
         &'a mut self,
@@ -179,6 +186,9 @@ impl ParallelSamplingToolExecutor for Host {
         self.starts.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             let _probe = DropProbe(self.drops.clone());
+            if let Some(owner) = &self.revoke_on_tool {
+                owner.cancel();
+            }
             if self.pending {
                 std::future::pending::<()>().await;
             }
@@ -853,6 +863,110 @@ fn session_cancellation_discards_a_ready_host_answer() {
         );
         assert_eq!(session.usage().reply_bytes, 0);
         assert!(session.is_closed());
+    });
+}
+
+#[test]
+fn revoked_owner_stops_approval_after_a_ready_model() {
+    use execution::{CoreInputExecutionError, CoreInputSelection, resolve_host};
+
+    run(async |cx| {
+        for selection in [
+            CoreInputSelection::All,
+            CoreInputSelection::Keys(vec!["sample".to_owned()]),
+        ] {
+            for revoke in [false, true] {
+                let cancel = McpRequestCancellation::new();
+                let owner = McpRequestCancellation::new();
+                let mut session =
+                    CoreInputSession::new(&cx, &cancel, original(), limits(2, 1, 1, 4096), 2)
+                        .unwrap();
+                let mut host = Host {
+                    looping: true,
+                    revoke_on_model: revoke.then(|| owner.clone()),
+                    ..Host::default()
+                };
+                let result = resolve_host(
+                    &cx,
+                    &owner,
+                    &mut session,
+                    sampling(),
+                    RequestId::Number(1),
+                    &selection,
+                    &mut host,
+                )
+                .await;
+                if revoke {
+                    assert!(matches!(result, Err(CoreInputExecutionError::OwnerClosed)));
+                    assert_eq!(host.calls, ["approve-inputs", "model"]);
+                    assert_eq!(session.usage().model_rounds, 1);
+                    assert_eq!(session.usage().tool_calls, 0);
+                    assert_eq!(session.usage().reply_bytes, 0);
+                    assert!(session.is_closed());
+                    assert_eq!(
+                        session
+                            .resolve(&cx, sampling(), RequestId::Number(2), &mut host)
+                            .await
+                            .err(),
+                        Some(CoreInputSessionError::Closed)
+                    );
+                    assert_eq!(host.calls, ["approve-inputs", "model"]);
+                } else {
+                    assert_eq!(result.unwrap().input_responses.unwrap().len(), 1);
+                    assert_eq!(
+                        host.calls,
+                        ["approve-inputs", "model", "approve-tools", "tool", "model"]
+                    );
+                    assert_eq!(session.usage().tool_calls, 1);
+                }
+                assert!(!cancel.is_cancel_requested());
+            }
+        }
+    });
+}
+
+#[test]
+fn revoked_owner_stops_parallel_siblings_in_the_same_poll() {
+    use execution::{CoreInputExecutionError, CoreInputSelection, resolve_host};
+
+    run(async |cx| {
+        for revoke in [false, true] {
+            let cancel = McpRequestCancellation::new();
+            let owner = McpRequestCancellation::new();
+            let mut session =
+                CoreInputSession::new(&cx, &cancel, original(), limits(2, 3, 1, 4096), 1)
+                    .unwrap();
+            let mut host = Host {
+                looping: true,
+                parallel: true,
+                revoke_on_tool: revoke.then(|| owner.clone()),
+                ..Host::default()
+            };
+            let result = resolve_host(
+                &cx,
+                &owner,
+                &mut session,
+                sampling(),
+                RequestId::Number(1),
+                &CoreInputSelection::All,
+                &mut host,
+            )
+            .await;
+            if revoke {
+                assert!(matches!(result, Err(CoreInputExecutionError::OwnerClosed)));
+                assert_eq!(host.calls, ["approve-inputs", "model", "approve-tools"]);
+                assert_eq!(host.starts.load(Ordering::SeqCst), 1);
+                assert_eq!(session.usage().tool_calls, 1);
+                assert_eq!(session.usage().tool_result_bytes, 0);
+                assert!(session.is_closed());
+            } else {
+                assert_eq!(result.unwrap().input_responses.unwrap().len(), 1);
+                assert_eq!(host.starts.load(Ordering::SeqCst), 3);
+                assert_eq!(session.usage().tool_calls, 3);
+            }
+            assert_eq!(host.drops.load(Ordering::SeqCst), session.usage().tool_calls);
+            assert!(!cancel.is_cancel_requested());
+        }
     });
 }
 

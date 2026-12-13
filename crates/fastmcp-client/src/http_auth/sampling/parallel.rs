@@ -10,13 +10,14 @@ use std::future::poll_fn;
 use std::task::Poll;
 
 use asupersync::Cx;
+#[cfg(test)]
 use asupersync::types::Time;
 use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::common_types::SamplingContentBlock;
 
 use super::{
-    SamplingHostFuture, SamplingRunError, SamplingStage, SamplingToolLoopError, ToolResultBudget,
-    check, cooperate, within,
+    HostBounds, SamplingHostFuture, SamplingRunError, SamplingStage, SamplingToolLoopError,
+    ToolResultBudget, check, cooperate, within,
 };
 
 /// A shared host boundary for independently executable tools. Implementations
@@ -65,11 +66,11 @@ impl<'a> ParallelSamplingTools<'a> {
         self,
         cx: &Cx,
         cancellation: &McpRequestCancellation,
-        deadline: Time,
+        bounds: HostBounds<'_>,
         calls: &[SamplingContentBlock],
         budget: &mut ToolResultBudget<'_>,
     ) -> Result<Vec<SamplingContentBlock>, SamplingRunError> {
-        check(cx, cancellation, deadline)?;
+        check(cx, cancellation, bounds)?;
         let width = self.maximum_in_flight.min(calls.len());
         let mut slots: Vec<_> = (0..width).map(|index| Some((index, None))).collect();
         let mut results: Vec<Option<SamplingContentBlock>> =
@@ -79,33 +80,33 @@ impl<'a> ParallelSamplingTools<'a> {
 
         // No callback is invoked until the caller has crossed a cooperative
         // boundary and the guarded batch is polled with its own Cx installed.
-        cooperate(cx, cancellation, deadline).await?;
+        cooperate(cx, cancellation, bounds).await?;
         within(
             cx,
             cancellation,
-            deadline,
+            bounds,
             poll_fn(|task| {
                 for slot in &mut slots {
                     let Some((index, future)) = slot.as_mut() else {
                         continue;
                     };
-                    check(cx, cancellation, deadline)?;
+                    check(cx, cancellation, bounds)?;
                     // Queued slots have no host future yet. Only the first
                     // guarded poll both charges and invokes the factory.
                     let future = future.get_or_insert_with(|| {
                         budget.start();
                         self.executor.execute_tool(cx, cancellation, &calls[*index])
                     });
-                    check(cx, cancellation, deadline)?;
+                    check(cx, cancellation, bounds)?;
                     let polled = std::future::Future::poll(future.as_mut(), task);
-                    check(cx, cancellation, deadline)?;
+                    check(cx, cancellation, bounds)?;
                     let Poll::Ready(result) = polled else {
                         continue;
                     };
                     let index = *index;
                     // Retire the completed future before admitting any refill.
                     *slot = None;
-                    check(cx, cancellation, deadline)?;
+                    check(cx, cancellation, bounds)?;
                     let result = result.map_err(|reason| SamplingRunError::Host {
                         stage: SamplingStage::Tool,
                         reason,

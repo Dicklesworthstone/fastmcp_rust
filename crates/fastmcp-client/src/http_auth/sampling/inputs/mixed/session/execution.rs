@@ -16,7 +16,7 @@ use fastmcp_protocol::{
 
 use super::{
     CoreInputHost, CoreInputLimits, CoreInputSession, CoreInputSessionError, CoreInputUsage,
-    deadline, within,
+    HostBounds, deadline, within,
 };
 use crate::http_auth::discovery::client_credentials::ClientCredentialsClient;
 use crate::http_auth::discovery::client_credentials::rpc::interaction::{
@@ -446,8 +446,8 @@ where
     )?;
     let network_end = deadline(cx, cancellation, limits.interaction.core().timeout())
         .map_err(CoreInputSessionError::from)?;
-    inputs.deadline = inputs.deadline.min(network_end);
-    let end = inputs.deadline;
+    inputs.constrain_deadline(network_end);
+    let end = inputs.deadline();
     let mut interaction = Box::pin(guarded(
         cx,
         cancellation,
@@ -495,27 +495,17 @@ where
                 })
                 .await?;
                 let partial = matches!(&selection, CoreInputSelection::Keys(_));
-                let reply = guarded(cx, cancellation, end, owner.as_ref(), async {
-                    Ok(match selection {
-                        CoreInputSelection::All => {
-                            inputs.resolve(cx, *input, request_id, host).await?
-                        }
-                        CoreInputSelection::Keys(keys) => {
-                            // Do not allocate another key vector from an unbounded
-                            // host selection. The resolver also validates identity.
-                            if keys.len() > limits.inputs.sampling.inputs {
-                                return Err(CoreInputSessionError::Input(
-                                    super::CoreInputError::InvalidSelection,
-                                )
-                                .into());
-                            }
-                            let borrowed: Vec<_> = keys.iter().map(String::as_str).collect();
-                            inputs
-                                .resolve_selected(cx, *input, request_id, &borrowed, host)
-                                .await?
-                        }
-                    })
-                })
+                let reply = resolve_host(
+                    cx,
+                    owner
+                        .as_ref()
+                        .ok_or(CoreInputExecutionError::OwnerUnavailable)?,
+                    &mut inputs,
+                    *input,
+                    request_id,
+                    &selection,
+                    host,
+                )
                 .await?;
                 Box::pin(guarded(
                     cx,
@@ -539,6 +529,43 @@ where
     }
 }
 
+pub(super) async fn resolve_host<H: CoreInputHost + ?Sized>(
+    cx: &Cx,
+    owner: &McpRequestCancellation,
+    inputs: &mut CoreInputSession,
+    input: InputRequiredResult,
+    request_id: RequestId,
+    selection: &CoreInputSelection,
+    host: &mut H,
+) -> Result<super::ManagedInputReply, CoreInputExecutionError> {
+    let cancellation = inputs.cancellation.clone();
+    let revoked = || owner.is_cancel_requested();
+    guarded(cx, &cancellation, inputs.deadline(), Some(owner), async {
+        let selected = match selection {
+            CoreInputSelection::All => None,
+            CoreInputSelection::Keys(keys) => {
+                // Bound allocation before borrowing keys. The resolver checks identity.
+                if keys.len() > inputs.limits.sampling.inputs {
+                    return Err(CoreInputSessionError::Input(super::CoreInputError::InvalidSelection)
+                        .into());
+                }
+                Some(keys.iter().map(String::as_str).collect::<Vec<_>>())
+            }
+        };
+        Ok(inputs
+            .resolve_inner(
+                cx,
+                input,
+                request_id,
+                selected.as_deref(),
+                host,
+                Some(&revoked),
+            )
+            .await?)
+    })
+    .await
+}
+
 async fn guarded<T>(
     cx: &Cx,
     cancellation: &McpRequestCancellation,
@@ -546,7 +573,7 @@ async fn guarded<T>(
     owner: Option<&McpRequestCancellation>,
     future: impl Future<Output = Result<T, CoreInputExecutionError>>,
 ) -> Result<T, CoreInputExecutionError> {
-    within(cx, cancellation, end, async {
+    within(cx, cancellation, HostBounds::new(end), async {
         Ok(if let Some(owner) = owner {
             let mut closed = std::pin::pin!(owner.cancelled());
             let mut future = std::pin::pin!(future);
