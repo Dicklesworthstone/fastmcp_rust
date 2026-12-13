@@ -1457,14 +1457,16 @@ struct PendingCancellationControl {
     message: JsonRpcMessage,
 }
 
-// A partial write or flush can return WouldBlock after publication. Require
-// both an atomic refusal and the matching error kind before allowing retry.
-fn unsent_backpressure(error: &TransportSendError) -> bool {
-    matches!(
-        error,
-        TransportSendError::BackpressureBeforeCommit(cause)
-            if cause.kind() == std::io::ErrorKind::WouldBlock
-    )
+// The transport must attest that publication never began and the writer is
+// reusable. Checking a stopped context alone cannot rule out a partial write.
+fn retryable_send_refusal(cx: &Cx, error: &TransportSendError) -> bool {
+    match error {
+        TransportSendError::BackpressureBeforeCommit(cause) => {
+            cause.kind() == std::io::ErrorKind::WouldBlock
+        }
+        TransportSendError::CancelledBeforeCommit => cx.checkpoint().is_err(),
+        TransportSendError::Uncertain(_) => false,
+    }
 }
 
 fn send_failure_cause(error: TransportSendError) -> TransportError {
@@ -2199,7 +2201,7 @@ where
     }
 
     /// Clones the bounded front control without claiming a successful write.
-    /// Only a completed frame may consume it via `commit_external_control`.
+    /// Only a completed frame may consume it via `confirm_external_control`.
     pub(crate) fn next_external_control(&self) -> McpResult<Option<PreparedExternalControl>> {
         let state = self.state.borrow();
         if !state.external_writes {
@@ -3230,12 +3232,20 @@ where
         let mut state = self.state.borrow_mut();
         self.claim_ingress_owner_locked(&mut state, IngressOwner::ExternalDriver)?;
         let received_at = self.prepare_drive_locked(cx, &mut state, received_at)?;
-        // Route the already-consumed input first. Give previously blocked
-        // replies a service turn even if this caller only drives frames.
-        let retry_rejections = !state.deferred_rejections.is_empty();
+        // A fresh peer request may itself need a reply slot. Give earlier
+        // replies one turn first so recovered capacity can prevent overflow.
+        // Route admitted responses and notifications before servicing writes.
+        let retry_rejections = !state.external_writes && !state.deferred_rejections.is_empty();
+        let peer_request = matches!(
+            frame.message(),
+            JsonRpcMessage::Request(request) if !request.is_notification()
+        );
+        if retry_rejections && peer_request {
+            self.service_deferred_rejections_locked(cx, &mut state, true)?;
+        }
         let inbound = InboundMessage::Frame(frame);
         self.route_inbound_message_locked(cx, &mut state, inbound, received_at)?;
-        if retry_rejections {
+        if retry_rejections && !peer_request {
             self.service_deferred_rejections_locked(cx, &mut state, true)?;
         }
         Ok(())
@@ -3868,7 +3878,7 @@ where
                     result,
                 )),
             )
-            .map_err(|error| self.handle_send_error_locked(&mut state, error))?;
+            .map_err(|error| self.handle_application_send_error_locked(cx, &mut state, error))?;
         request.cancellation.record_response_sent();
         let removed = state.pending_reverse_requests.remove(&key);
         debug_assert!(removed.is_some());
@@ -3902,10 +3912,10 @@ where
     /// context. The connection owner must service the executor with its live
     /// context through [`Self::poll_timeouts_at`], [`Self::drive`], another
     /// execution, or [`Self::shutdown`]. That turn sends the control before any
-    /// new application frame or peer read. An atomic full-queue refusal also
-    /// leaves the control queued. A later live turn can retry that exact
-    /// unsent message. Any uncertain write still fails the connection, even
-    /// if it reports cancellation or `WouldBlock`.
+    /// new application frame or peer read. A proven pre-commit cancellation
+    /// or atomic full-queue refusal leaves the control queued. A later live
+    /// turn can retry that exact unsent message. Any uncertain write still
+    /// fails the connection, even if it reports cancellation or `WouldBlock`.
     pub fn cancel(&self, cx: &Cx, execution: &mut RequestExecution<T>) -> McpResult<()> {
         self.cancel_in_turn(&ExecutionTurn::new(cx), execution)
     }
@@ -4191,29 +4201,25 @@ where
         state: &mut ExecutorState<T>,
         error: TransportSendError,
     ) -> McpError {
-        match error {
-            // This provenance comes from the transport's actual publication
-            // boundary, not from re-reading cancellation after an uncertain
-            // write. No new owner/generation was committed, and live siblings
-            // keep their exact pending state. Reverse/control sends retain
-            // their independent failure policy.
-            TransportSendError::CancelledBeforeCommit if cx.checkpoint().is_err() => {
-                McpError::request_cancelled()
-            }
-            error => self.handle_send_error_locked(state, error),
+        // A caller can correct a rejected payload and submit it again, even
+        // for a legacy reverse reply whose owner is still open.
+        if retryable_send_refusal(cx, &error)
+            || matches!(
+                &error,
+                TransportSendError::Uncertain(TransportError::Codec(_))
+            )
+        {
+            return transport_error_to_mcp(send_failure_cause(error));
         }
+        self.fail_send_locked(state, error)
     }
 
-    fn handle_send_error_locked(
+    fn fail_send_locked(
         &self,
         state: &mut ExecutorState<T>,
         error: TransportSendError,
     ) -> McpError {
-        let unsent = unsent_backpressure(&error);
         let transport_error = send_failure_cause(error);
-        if unsent || matches!(&transport_error, TransportError::Codec(_)) {
-            return transport_error_to_mcp(transport_error);
-        }
         #[cfg(unix)]
         if state.terminal_error.is_none() {
             if let (Some(generation), Some(kind)) = (
@@ -4241,7 +4247,7 @@ where
 
     fn reject_reverse_request_locked(
         &self,
-        cx: &Cx,
+        cx: &ExecutionTurn<'_>,
         state: &mut ExecutorState<T>,
         request: JsonRpcRequest,
     ) -> McpResult<()> {
@@ -4251,7 +4257,7 @@ where
 
     fn reject_reverse_request_with_error_locked(
         &self,
-        cx: &Cx,
+        cx: &ExecutionTurn<'_>,
         state: &mut ExecutorState<T>,
         request: JsonRpcRequest,
         error: McpError,
@@ -4259,16 +4265,18 @@ where
         let request_id = request.id.expect("reverse request has an ID");
         let rejection =
             JsonRpcMessage::Response(JsonRpcResponse::error(Some(request_id), error.into()));
-        if state.external_writes || state.deferred_control_count() != 0 {
+        if state.external_writes
+            || state.deferred_control_count() != 0
+            || cx.checkpoint().is_err()
+        {
             return state.defer_rejection(rejection);
         }
         match state.transport.send_with_commit_status(cx, &rejection) {
             Ok(()) => Ok(()),
-            Err(error) if unsent_backpressure(&error) => {
-                // Ingress consumed the peer request. Only we can retry its reply.
-                state.defer_rejection(rejection)
-            }
-            Err(error) => Err(self.handle_send_error_locked(state, error)),
+            Err(error) if retryable_send_refusal(cx, &error) => state.defer_rejection(rejection),
+            // The peer request is consumed. Nobody can correct a fixed
+            // automatic reply that the transport cannot encode.
+            Err(error) => Err(self.fail_send_locked(state, error)),
         }
     }
 
@@ -4303,8 +4311,14 @@ where
             }
             match state.transport.send_with_commit_status(cx, rejection) {
                 Ok(()) => {}
-                Err(error) if may_defer && unsent_backpressure(&error) => return Ok(()),
-                Err(error) => return Err(self.handle_send_error_locked(state, error)),
+                Err(error) if retryable_send_refusal(cx, &error) => {
+                    return if may_defer {
+                        Ok(())
+                    } else {
+                        Err(transport_error_to_mcp(send_failure_cause(error)))
+                    };
+                }
+                Err(error) => return Err(self.fail_send_locked(state, error)),
             }
             state.deferred_rejections.pop_front();
         }
@@ -4548,7 +4562,7 @@ where
         Ok(())
     }
 
-    /// Return ownership only on an atomic full-queue refusal. Count each
+    /// Return ownership only on a proven pre-commit refusal. Count each
     /// synchronous transport attempt, including refused attempts.
     fn write_admitted_cancellation_control_locked(
         &self,
@@ -4568,7 +4582,7 @@ where
             .send_with_commit_status(cx, &cancellation.message);
         let error = match result {
             Ok(()) => return Ok(None),
-            Err(error) if unsent_backpressure(&error) => {
+            Err(error) if retryable_send_refusal(cx, &error) => {
                 return Ok(Some(PendingCancellationControl {
                     request_id: key.0,
                     ..cancellation
@@ -9380,7 +9394,7 @@ mod tests {
         use super::*;
         use fastmcp_transport::StdioTransport;
         use fastmcp_transport::memory::{
-            MemoryTransport, create_memory_transport_pair_with_capacity,
+            MemoryTransport, MemoryTransportBuilder, create_memory_transport_pair_with_capacity,
         };
         use std::future::Future;
         use std::io::{self, Cursor, Write};
@@ -9388,11 +9402,12 @@ mod tests {
         use std::task::{Context, Waker};
 
         /// Stop only after executor admission, immediately before the real
-        /// transport's reservation. The wrapper forwards publication provenance
-        /// from that transport rather than manufacturing an unsent result.
+        /// transport's reservation. Only the inconsistent-receipt negative
+        /// control overrides the real transport's publication result.
         struct SendAdmissionProbe<T> {
             inner: T,
             cancel_next: bool,
+            false_refusal: Option<TransportSendError>,
             attempts: usize,
         }
 
@@ -9401,6 +9416,7 @@ mod tests {
                 Self {
                     inner,
                     cancel_next: false,
+                    false_refusal: None,
                     attempts: 0,
                 }
             }
@@ -9426,6 +9442,9 @@ mod tests {
                 message: &JsonRpcMessage,
             ) -> Result<(), TransportSendError> {
                 self.begin_send(cx);
+                if let Some(error) = self.false_refusal.take() {
+                    return Err(error);
+                }
                 self.inner.send_with_commit_status(cx, message)
             }
 
@@ -9697,6 +9716,308 @@ mod tests {
 
         fn admitted(message: &JsonRpcMessage) -> ReceivedTransportFrame {
             ReceivedTransportFrame::admit(serde_json::to_vec(message).unwrap()).unwrap()
+        }
+
+        fn assert_rejection(peer: &mut MemoryTransport, cx: &Cx, id: i64) {
+            let JsonRpcMessage::Response(reply) = take_queued(peer, cx) else {
+                panic!("expected an automatic rejection for the peer request");
+            };
+            assert_eq!(reply.id, Some(RequestId::Number(id)));
+            assert_eq!(
+                reply.error.unwrap().code.as_i32(),
+                Some(i32::from(McpErrorCode::MethodNotFound))
+            );
+        }
+
+        #[test]
+        fn automatic_reply_codec_failure_retires_immediate_and_deferred_controls() {
+            let cx = Cx::for_testing();
+            let stopped = Cx::for_testing();
+            stopped.set_cancel_requested(true);
+            let rejection = JsonRpcResponse::error(
+                Some(RequestId::Number(700)),
+                McpError::method_not_found("sampling/createMessage").into(),
+            );
+            let encoded = fastmcp_transport::Codec::new()
+                .encode_response(&rejection)
+                .unwrap();
+            let size = encoded.len() - 1; // The framing LF is outside the document limit.
+            for deferred in [false, true] {
+                for limit in [size, size - 1] {
+                    let (transport, mut peer) = MemoryTransportBuilder::new()
+                        .max_message_size(limit)
+                        .build();
+                    let executor = RequestExecutor::with_protocol_era(
+                        SendAdmissionProbe::new(transport),
+                        ProtocolEra::Modern2026,
+                    );
+                    let ping = JsonRpcRequest::new("ping", None, 1i64);
+                    let mut owner = executor.execute(&cx, ping.clone()).unwrap();
+                    assert_request(take_queued(&mut peer, &cx), ping);
+                    let frame = admitted(&legacy_reverse_request(700));
+                    let result = if deferred {
+                        executor.drive_frame(&stopped, frame).unwrap();
+                        assert_eq!(executor.state.borrow().deferred_rejections.len(), 1);
+                        assert_memory_empty(&mut peer, &cx);
+                        executor.poll_timeouts_at(&cx, Instant::now())
+                    } else {
+                        executor.drive_frame(&cx, frame)
+                    };
+                    if limit == size {
+                        result.unwrap();
+                        assert_rejection(&mut peer, &cx, 700);
+                        assert!(executor.terminal_error().is_none());
+                        assert!(executor.try_take_response(&mut owner).unwrap().is_none());
+                    } else {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.message, crate::TRANSPORT_CODEC_ERROR);
+                        assert!(executor.terminal_error().is_some());
+                        assert_eq!(
+                            executor.try_take_response(&mut owner).unwrap_err().message,
+                            error.message
+                        );
+                    }
+                    assert!(executor.state.borrow().deferred_rejections.is_empty());
+                    executor.poll_timeouts_at(&cx, Instant::now()).unwrap();
+                    assert_eq!(executor.state.borrow().transport.attempts, 2);
+                    assert_memory_empty(&mut peer, &cx);
+                }
+            }
+        }
+
+        #[test]
+        fn caller_owned_codec_refusals_allow_corrected_application_and_reverse_results() {
+            let cx = Cx::for_testing();
+            let (transport, mut peer) = MemoryTransportBuilder::new()
+                .max_message_size(256)
+                .build();
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Legacy2024);
+            let _sibling = executor.execute(&cx, request(1)).unwrap();
+            assert_request(take_queued(&mut peer, &cx), request(1));
+            let before = pending(&executor);
+            let oversized = serde_json::json!({"text": "x".repeat(256)});
+            let mut invalid = request(2);
+            invalid.params = Some(oversized.clone());
+            assert_eq!(
+                executor.execute(&cx, invalid).unwrap_err().message,
+                crate::TRANSPORT_CODEC_ERROR
+            );
+            executor
+                .drive_frame(&cx, admitted(&legacy_reverse_request(700)))
+                .unwrap();
+            let reverse = executor.take_reverse_requests().pop().unwrap();
+            assert_eq!(
+                executor
+                    .respond_to_reverse_request(&cx, &reverse, oversized)
+                    .unwrap_err()
+                    .message,
+                crate::TRANSPORT_CODEC_ERROR
+            );
+            assert!(reverse.cancellation().is_open());
+            assert_eq!(pending(&executor), before);
+            assert!(executor.terminal_error().is_none());
+            assert_memory_empty(&mut peer, &cx);
+            executor
+                .respond_to_reverse_request(&cx, &reverse, Value::Null)
+                .unwrap();
+            let JsonRpcMessage::Response(reply) = take_queued(&mut peer, &cx) else {
+                panic!("corrected result reaches the original peer");
+            };
+            assert_eq!(reply.id, Some(RequestId::Number(700)));
+            assert_eq!(reply.result, Some(Value::Null));
+            let corrected = executor.execute(&cx, request(2)).unwrap();
+            assert_eq!(corrected.generation(), 2);
+            assert_request(take_queued(&mut peer, &cx), request(2));
+            assert_memory_empty(&mut peer, &cx);
+        }
+
+        #[test]
+        fn stopped_reverse_send_preserves_owner_and_sibling_until_live_retry() {
+            let live = Cx::for_testing();
+            let caller = Cx::for_testing();
+            let (transport, mut peer) = create_memory_transport_pair_with_capacity(1);
+            let executor = RequestExecutor::with_protocol_era(
+                SendAdmissionProbe::new(transport),
+                ProtocolEra::Legacy2024,
+            );
+            let _sibling = executor.execute(&live, request(1)).unwrap();
+            assert_request(take_queued(&mut peer, &live), request(1));
+            let before = pending(&executor);
+            executor
+                .drive_frame(&live, admitted(&legacy_reverse_request(700)))
+                .unwrap();
+            let reverse = executor.take_reverse_requests().pop().unwrap();
+            executor.state.borrow_mut().transport.cancel_next = true;
+            let respond = |cx: &Cx| executor.respond_to_reverse_request(cx, &reverse, Value::Null);
+            assert_eq!(
+                respond(&caller).unwrap_err().code,
+                McpErrorCode::RequestCancelled
+            );
+            assert!(caller.checkpoint().is_err());
+            assert!(reverse.cancellation().is_open());
+            assert_eq!(pending(&executor), before);
+            assert_memory_empty(&mut peer, &live);
+            respond(&live).unwrap();
+            assert!(!reverse.cancellation().is_open());
+            let JsonRpcMessage::Response(reply) = take_queued(&mut peer, &live) else {
+                panic!("one retry must answer the same live owner");
+            };
+            assert_eq!(reply.id, Some(RequestId::Number(700)));
+            assert!(respond(&live).is_err());
+            assert_memory_empty(&mut peer, &live);
+        }
+
+        #[test]
+        fn stopped_automatic_reply_resumes_on_the_next_live_turn() {
+            let live = Cx::for_testing();
+            let caller = Cx::for_testing();
+            let retry = Cx::for_testing();
+            let (transport, mut peer) = create_memory_transport_pair_with_capacity(1);
+            let executor = RequestExecutor::with_protocol_era(
+                SendAdmissionProbe::new(transport),
+                ProtocolEra::Modern2026,
+            );
+            let mut sibling = executor.execute(&live, request(1)).unwrap();
+            assert_request(take_queued(&mut peer, &live), request(1));
+            let before = pending(&executor);
+            executor.state.borrow_mut().transport.cancel_next = true;
+            executor
+                .drive_frame(&caller, admitted(&legacy_reverse_request(700)))
+                .unwrap();
+            assert!(caller.checkpoint().is_err());
+            assert_eq!(executor.state.borrow().deferred_control_count(), 1);
+            // Stop another caller at the actual retry boundary. Neither a
+            // retry nor the fresh request may have reached the peer.
+            executor.state.borrow_mut().transport.cancel_next = true;
+            assert!(matches!(
+                executor.execute(&retry, request(2)),
+                Err(error) if error.code == McpErrorCode::RequestCancelled
+            ));
+            assert!(retry.checkpoint().is_err());
+            assert_eq!(executor.state.borrow().deferred_control_count(), 1);
+            assert_eq!(executor.state.borrow().next_generation, 1);
+            assert_eq!(pending(&executor), before);
+            assert_memory_empty(&mut peer, &live);
+            executor.poll_timeouts_at(&live, Instant::now()).unwrap();
+            assert_rejection(&mut peer, &live, 700);
+            executor
+                .drive_frame(&live, admitted(&JsonRpcMessage::Response(complete(1))))
+                .unwrap();
+            assert_eq!(
+                executor.try_take_response(&mut sibling).unwrap(),
+                Some(complete(1))
+            );
+            assert_memory_empty(&mut peer, &live);
+        }
+
+        #[test]
+        fn stopped_cancellation_send_keeps_the_exact_control_for_live_service() {
+            let live = Cx::for_testing();
+            let caller = Cx::for_testing();
+            let (transport, mut peer) = create_memory_transport_pair_with_capacity(2);
+            let executor = RequestExecutor::with_protocol_era(
+                SendAdmissionProbe::new(transport),
+                ProtocolEra::Modern2026,
+            );
+            let mut first = executor.execute(&live, request(1)).unwrap();
+            let mut sibling = executor.execute(&live, request(2)).unwrap();
+            for id in [1, 2] {
+                assert_request(take_queued(&mut peer, &live), request(id));
+            }
+            executor.state.borrow_mut().transport.cancel_next = true;
+            executor.cancel(&caller, &mut first).unwrap();
+            assert!(caller.checkpoint().is_err());
+            assert!(executor.terminal_error().is_none());
+            assert_eq!(executor.state.borrow().deferred_cancellations.len(), 1);
+            assert_eq!(
+                executor.try_take_response(&mut first).unwrap_err().code,
+                McpErrorCode::RequestCancelled
+            );
+            executor.poll_timeouts_at(&caller, Instant::now()).unwrap();
+            assert_memory_empty(&mut peer, &live);
+            peer.send(&live, &JsonRpcMessage::Response(complete(2))).unwrap();
+            assert_eq!(executor.wait(&live, &mut sibling).unwrap(), complete(2));
+            assert_cancellation(&mut peer, &live, 1);
+            assert_eq!(executor.take_cancellation_events().len(), 1);
+            assert_memory_empty(&mut peer, &live);
+        }
+
+        #[test]
+        fn live_caller_cannot_reclassify_unsent_control_without_cancellation() {
+            for error in [
+                TransportSendError::CancelledBeforeCommit,
+                TransportSendError::BackpressureBeforeCommit(io::ErrorKind::BrokenPipe.into()),
+            ] {
+                let cx = Cx::for_testing();
+                let (transport, mut peer) = create_memory_transport_pair_with_capacity(2);
+                let executor = RequestExecutor::with_protocol_era(
+                    SendAdmissionProbe::new(transport),
+                    ProtocolEra::Modern2026,
+                );
+                let _first = executor.execute(&cx, request(1)).unwrap();
+                let _second = executor.execute(&cx, request(2)).unwrap();
+                executor.state.borrow_mut().transport.false_refusal = Some(error);
+                let incoming = admitted(&legacy_reverse_request(700));
+                assert!(executor.drive_frame(&cx, incoming).is_err());
+                assert!(cx.checkpoint().is_ok());
+                assert_connection_failed(&executor);
+                assert_eq!(executor.state.borrow().deferred_control_count(), 0);
+                for id in [1, 2] {
+                    assert_request(take_queued(&mut peer, &cx), request(id));
+                }
+                assert_memory_empty(&mut peer, &cx);
+            }
+        }
+
+        #[test]
+        fn rejection_queue_at_limit_services_recovered_capacity_before_overflow() {
+            let cx = Cx::for_testing();
+            let limit = i64::try_from(DEFAULT_MAX_IN_FLIGHT_EXECUTIONS).unwrap();
+            for recovered in [true, false] {
+                let (transport, mut peer) = create_memory_transport_pair_with_capacity(1);
+                let executor = RequestExecutor::with_protocol_era(
+                    SendAdmissionProbe::new(transport),
+                    ProtocolEra::Modern2026,
+                );
+                let _owner = executor.execute(&cx, request(1)).unwrap();
+                for id in 700..700 + limit {
+                    executor
+                        .drive_frame(&cx, admitted(&legacy_reverse_request(id)))
+                        .unwrap();
+                }
+                assert_eq!(
+                    executor.state.borrow().deferred_control_count(),
+                    DEFAULT_MAX_IN_FLIGHT_EXECUTIONS
+                );
+                if recovered {
+                    assert_request(take_queued(&mut peer, &cx), request(1));
+                }
+                let next = admitted(&legacy_reverse_request(700 + limit));
+                let attempts = executor.state.borrow().transport.attempts;
+                let result = executor.drive_frame(&cx, next);
+                // Stop at the first refusal, including after one freed slot.
+                assert_eq!(
+                    executor.state.borrow().transport.attempts - attempts,
+                    if recovered { 2 } else { 1 }
+                );
+                if recovered {
+                    result.unwrap();
+                    assert_rejection(&mut peer, &cx, 700);
+                    assert_eq!(
+                        executor.state.borrow().deferred_control_count(),
+                        DEFAULT_MAX_IN_FLIGHT_EXECUTIONS
+                    );
+                    executor.poll_timeouts_at(&cx, Instant::now()).unwrap();
+                    assert_rejection(&mut peer, &cx, 701);
+                    assert!(executor.terminal_error().is_none());
+                } else {
+                    assert!(result.is_err());
+                    assert!(executor.terminal_error().is_some());
+                    assert_eq!(executor.state.borrow().deferred_control_count(), 0);
+                    assert_request(take_queued(&mut peer, &cx), request(1));
+                }
+                assert_memory_empty(&mut peer, &cx);
+            }
         }
 
         #[test]
