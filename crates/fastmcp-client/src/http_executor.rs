@@ -21934,7 +21934,14 @@ mod tests {
             let retained: crate::FinalTask = serde_json::from_value(initial.clone()).unwrap();
             let before = serde_json::to_vec(&retained).unwrap();
 
-            for case in ["wrong-kind", "form", "expired", "wrong-phase", "foreign-only"] {
+            for case in [
+                "wrong-kind",
+                "form",
+                "expired",
+                "wrong-phase",
+                "edited-status",
+                "foreign-only",
+            ] {
                 let mut invalid = initial.clone();
                 if case == "expired" {
                     invalid["ttlMs"] = serde_json::json!(1);
@@ -21942,7 +21949,13 @@ mod tests {
                     invalid["status"] = serde_json::json!("working");
                     invalid.as_object_mut().unwrap().remove("inputRequests");
                 }
-                let invalid = serde_json::from_value(invalid).unwrap();
+                let mut invalid = serde_json::from_value(invalid).unwrap();
+                if case == "edited-status" {
+                    let crate::FinalTask::InputRequired { base, .. } = &mut invalid else {
+                        unreachable!();
+                    };
+                    base.status = fastmcp_protocol::FinalTaskStatus::Cancelled;
+                }
                 let responses = match case {
                     "wrong-kind" => serde_json::json!({"roots-a":{"action":"accept"}}),
                     "form" => serde_json::json!({

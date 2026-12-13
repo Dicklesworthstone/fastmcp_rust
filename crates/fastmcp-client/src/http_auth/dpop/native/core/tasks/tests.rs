@@ -166,6 +166,24 @@ fn preparation_stamps_both_requests_and_preserves_method_owned_arguments() {
 
 #[test]
 fn input_answers_require_the_observed_ledger_before_discovery() {
+    let mut edited = update();
+    let ManagedTaskRequest::Update { task, .. } = &mut edited else {
+        unreachable!();
+    };
+    let Task::InputRequired { base, .. } = task.as_mut() else {
+        unreachable!();
+    };
+    base.status = fastmcp_protocol::FinalTaskStatus::Cancelled;
+    assert!(matches!(
+        Prepared::new(
+            TARGET,
+            metadata(),
+            operation(edited),
+            ManagedCoreLimits::default(),
+            8192
+        ),
+        Err(DpopTasksError::Task(ManagedTasksError::UpdateRequiresInput))
+    ));
     assert!(
         Prepared::new(
             TARGET,

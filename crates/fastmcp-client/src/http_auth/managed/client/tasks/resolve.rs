@@ -155,7 +155,7 @@ fn prepare_inputs(
     max_inputs: usize,
     max_payload_bytes: usize,
 ) -> McpResult<PreparedInputs> {
-    let FinalTask::InputRequired { input_requests, .. } = task else {
+    let Some(input_requests) = task.input_requests() else {
         return Err(invalid("Task is not awaiting input"));
     };
     crate::task_wait::admit_input_retention(task)?;
@@ -3324,6 +3324,12 @@ mod tests {
     fn entire_input_batch_requires_both_handler_and_advertised_capability() {
         let task = task(json!({"roots":{"method":"roots/list"}}));
         let original = serde_json::to_value(&task).unwrap();
+        let mut edited = task.clone();
+        let FinalTask::InputRequired { base, .. } = &mut edited else {
+            unreachable!();
+        };
+        base.status = fastmcp_protocol::FinalTaskStatus::Cancelled;
+        assert!(prepare_inputs(&edited, &roots(), &json!({"roots":{}}), 1, 4096).is_err());
         assert!(prepare_inputs(&task, &roots(), &json!({"roots":{}}), 1, 4096).is_ok());
         assert!(prepare_inputs(&task, &roots(), &json!({}), 1, 4096).is_err());
         assert!(

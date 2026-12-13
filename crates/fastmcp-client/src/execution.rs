@@ -2939,11 +2939,7 @@ where
         task: &Task,
     ) -> McpResult<RequestExecution<T>> {
         self.require_modern_tasks_era()?;
-        let Task::InputRequired {
-            base,
-            input_requests,
-        } = task
-        else {
+        let Some(input_requests) = task.input_requests() else {
             return Err(McpError::invalid_params(
                 "tasks/update requires an input_required final task",
             ));
@@ -2952,7 +2948,7 @@ where
             McpError::invalid_params("Task input requests are not an admitted ledger")
         })?;
         let update = self.decode_tasks_update_request(&request, &ledger)?;
-        if update.task_id != base.task_id {
+        if update.task_id != task.base().task_id {
             return Err(McpError::invalid_params(
                 "tasks/update request taskId does not match the retained task",
             ));
@@ -12031,6 +12027,51 @@ mod tests {
         assert_eq!(executor.terminal_records().len(), 0);
         assert_eq!(executor.state.borrow().transport.sent.len(), 2);
         assert_eq!(executor.take_uncorrelated_responses().len(), 0);
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
+    fn edited_task_status_is_refused_before_executor_registration() {
+        use serde_json::json;
+
+        let cx = Cx::for_testing();
+        let executor = RequestExecutor::with_source_frame_receiver(
+            ScriptedTransport::with_source_frames([Ok(source_frame(response(
+                72,
+                json!({"resultType":"complete"}),
+            )))]),
+            ResultPeerEra::Modern,
+            Some(receive_scripted_source_frame),
+        );
+        let valid: Task = serde_json::from_value(json!({
+            "taskId":"task-1","status":"input_required","ttlMs":null,
+            "createdAt":"2026-07-28T12:00:00Z","lastUpdatedAt":"2026-07-28T12:00:00Z",
+            "inputRequests":{"roots":{"method":"roots/list"}}
+        }))
+        .unwrap();
+        let mut edited = valid.clone();
+        let Task::InputRequired { base, .. } = &mut edited else {
+            unreachable!();
+        };
+        base.status = fastmcp_protocol::FinalTaskStatus::Cancelled;
+        let request = JsonRpcRequest::new(
+            "tasks/update",
+            Some(json!({
+                "_meta":fastmcp_protocol::FinalRequestMeta::new(
+                    fastmcp_protocol::ClientCapabilities::default()
+                ),
+                "taskId":"task-1","inputResponses":{"roots":{"roots":[]}}
+            })),
+            72,
+        );
+        assert!(matches!(
+            executor.execute_tasks_update(&cx, request.clone(), &edited),
+            Err(error) if error.code == fastmcp_core::McpErrorCode::InvalidParams
+        ));
+        assert!(executor.state.borrow().transport.sent.is_empty());
+        let mut execution = executor.execute_tasks_update(&cx, request, &valid).unwrap();
+        executor.wait_tasks_update(&cx, &mut execution).unwrap();
+        assert_eq!(executor.state.borrow().transport.sent.len(), 1);
     }
 
     #[test]

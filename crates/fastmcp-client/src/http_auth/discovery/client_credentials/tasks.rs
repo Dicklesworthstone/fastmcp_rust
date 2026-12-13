@@ -25,8 +25,8 @@ use asupersync::types::Time;
 use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::common_types::ExactNonNegativeJsonNumber;
 use fastmcp_protocol::tasks_extension::{
-    CancelTaskParams, GetTaskParams, TASK_CANCEL, TASK_GET, TASK_UPDATE, TASKS_EXTENSION, Task,
-    TaskInputLedger, TaskMethodRequest, TaskRequestMeta, UpdateTaskParams,
+    CancelTaskParams, GetTaskParams, TASK_CANCEL, TASK_GET, TASK_UPDATE, TASKS_EXTENSION,
+    TaskMethodRequest, TaskRequestMeta,
 };
 use fastmcp_protocol::{
     CoreRequest, ExtensionDirection, FINAL_CLIENT_CAPABILITIES_META_KEY, FINAL_PROTOCOL_VERSION,
@@ -45,6 +45,7 @@ pub use crate::http_auth::managed::tasks::{
 };
 use crate::http_auth::managed::tasks::{
     TaskDecoder as Decoder, decode_result, decode_stream_record as decode_record,
+    prepare_task_update,
 };
 use crate::http_executor::{
     ModernHttpExecutorError, ModernHttpRequest, ModernHttpResponseKind, ModernHttpResponseStream,
@@ -644,41 +645,12 @@ fn prepare(
         ManagedTaskRequest::Update {
             task,
             input_responses,
-        } => {
-            let Task::InputRequired {
-                base,
-                input_requests,
-            } = *task
-            else {
-                return Err(ManagedTasksError::UpdateRequiresInput);
-            };
-            let ledger = TaskInputLedger::from_requests(&input_requests)
-                .map_err(|_| ManagedTasksError::InvalidInputResponses)?;
-            ledger
-                .validate_responses(&input_responses)
-                .map_err(|_| ManagedTasksError::InvalidInputResponses)?;
-            let request = TaskMethodRequest::new(
-                id.clone(),
-                TASK_UPDATE,
-                UpdateTaskParams {
-                    request: request_meta,
-                    task_id: base.task_id,
-                    input_responses,
-                },
-            );
-            let request = TaskMethodRequest::decode_update(
-                serde_json::to_value(request).map_err(|_| ManagedTasksError::InvalidRequest)?,
-                &ledger,
-            )
-            .map_err(|_| ManagedTasksError::InvalidInputResponses)?;
-            (
-                TASK_UPDATE,
-                serde_json::to_value(request.params)
-                    .map_err(|_| ManagedTasksError::InvalidRequest)?,
-                None,
-                Decoder::Update,
-            )
-        }
+        } => (
+            TASK_UPDATE,
+            prepare_task_update(id, request_meta, &task, input_responses)?,
+            None,
+            Decoder::Update,
+        ),
         ManagedTaskRequest::Cancel(task_id) => {
             let request = TaskMethodRequest::new(
                 id.clone(),
@@ -802,7 +774,7 @@ mod tests {
     use super::super::rpc::tests::{NativeEnd, native_response_for, runtime};
     use super::*;
     use crate::http_auth::managed::tasks::response_source;
-    use fastmcp_protocol::tasks_extension::TaskId;
+    use fastmcp_protocol::tasks_extension::{Task, TaskId};
     use fastmcp_protocol::{ClientCapabilities, FinalCoreResult};
 
     fn metadata() -> Value {
@@ -1153,6 +1125,27 @@ mod tests {
     }
     #[test]
     fn task_and_response_identities_are_independent_and_updates_validate_the_ledger() {
+        let mut edited = task();
+        let Task::InputRequired { base, .. } = &mut edited else {
+            unreachable!();
+        };
+        base.status = fastmcp_protocol::FinalTaskStatus::Cancelled;
+        let update = |snapshot| ManagedTaskRequest::Update {
+            task: Box::new(snapshot),
+            input_responses: serde_json::from_value(json!({"roots":{"roots":[]}})).unwrap(),
+        };
+        assert!(matches!(
+            prepare(
+                "https://resource.example/mcp",
+                &metadata(),
+                &RequestId::Number(2),
+                update(edited),
+                ClientCredentialsTasksLimits::default()
+            ),
+            Err(ManagedTasksError::UpdateRequiresInput)
+        ));
+        let accepted = prepared(update(task()));
+        assert!(matches!(accepted.decoder, Decoder::Update));
         let mut result = serde_json::to_value(task()).unwrap();
         result["resultType"] = json!("complete");
         assert!(matches!(

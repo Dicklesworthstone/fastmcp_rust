@@ -550,16 +550,7 @@ impl FinalTaskHandle {
     /// selects the owner for this handle and its clones. Supply the originating
     /// client on first use. Later operations require that same instance.
     pub fn from_created(result: &fastmcp_protocol::CreateTaskResult) -> McpResult<Self> {
-        use fastmcp_protocol::tasks_extension::TaskStatus;
-
-        let expected = match &result.task {
-            FinalTask::Working(_) => TaskStatus::Working,
-            FinalTask::InputRequired { .. } => TaskStatus::InputRequired,
-            FinalTask::Completed { .. } => TaskStatus::Completed,
-            FinalTask::Failed { .. } => TaskStatus::Failed,
-            FinalTask::Cancelled(_) => TaskStatus::Cancelled,
-        };
-        if result.task.base().status != expected {
+        if result.task.base().status != result.task.variant_status() {
             return Err(McpError::invalid_request(
                 "Final Task status does not match its payload",
             ));
@@ -1878,7 +1869,7 @@ pub(super) fn admit_task_input(
     task: &FinalTask,
     input_responses: &FinalTaskInputResponses,
 ) -> McpResult<()> {
-    let FinalTask::InputRequired { input_requests, .. } = task else {
+    let Some(input_requests) = task.input_requests() else {
         return Err(McpError::invalid_params(
             "tasks/update requires an input_required final task",
         ));

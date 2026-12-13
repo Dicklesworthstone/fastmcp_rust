@@ -1242,6 +1242,47 @@ mod tests {
     }
 
     #[test]
+    fn memory_task_update_refuses_edited_status_before_allocating_an_id() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected(&cx).await;
+            let token = McpRequestCancellation::new();
+            let answers = || serde_json::from_value(json!({"roots":{"roots":[]}})).unwrap();
+            let mut task = input_task();
+            let FinalTask::InputRequired { base, .. } = &mut task else {
+                unreachable!();
+            };
+            base.status = fastmcp_protocol::FinalTaskStatus::Cancelled;
+            let error = client
+                .update_task_final(&cx, &token, &task, answers())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidParams);
+            assert_eq!(client.next_id, 2);
+
+            let FinalTask::InputRequired { base, .. } = &mut task else {
+                unreachable!();
+            };
+            base.status = fastmcp_protocol::FinalTaskStatus::InputRequired;
+            let mut update = Box::pin(client.update_task_final(&cx, &token, &task, answers()));
+            assert!(
+                poll_fn(|context| Poll::Ready(update.as_mut().poll(context)))
+                    .await
+                    .is_pending()
+            );
+            let sent = receive(&cx, &mut peer, "tasks/update", Some(2)).await;
+            let params = sent.params.unwrap();
+            assert_eq!(params["taskId"], "proxy-task");
+            assert_eq!(params["inputResponses"], json!({"roots":{"roots":[]}}));
+            peer.send_async(&cx, &response(2, json!({"resultType":"complete"})))
+                .await
+                .unwrap();
+            update.await.unwrap();
+            assert_eq!(client.next_id, 3);
+            client.close(&cx).unwrap();
+        });
+    }
+
+    #[test]
     fn memory_tasks_proxy_update_rechecks_retention_after_capacity_wait() {
         run(|cx| async move {
             let (mut client, mut peer) = connected(&cx).await;

@@ -925,6 +925,20 @@ impl Task {
         }
     }
 
+    /// Borrow outstanding requests only from a consistent input-required
+    /// snapshot. Clients send the task ID without serializing the snapshot,
+    /// so they cannot rely on the Task encoder to catch an edited status.
+    #[must_use]
+    pub fn input_requests(&self) -> Option<&TaskInputRequests> {
+        match self {
+            Self::InputRequired {
+                base,
+                input_requests,
+            } if base.status == TaskStatus::InputRequired => Some(input_requests),
+            _ => None,
+        }
+    }
+
     /// Returns common fields.
     #[must_use]
     pub fn base(&self) -> &TaskBase {
@@ -1845,6 +1859,10 @@ mod tests {
             },
         ] {
             assert_eq!(task.variant_status(), task.base().status);
+            assert_eq!(
+                task.input_requests().is_some(),
+                task.base().status == TaskStatus::InputRequired
+            );
             envelopes(&task, true);
             let original = serde_json::to_value(&task).unwrap();
             let mut edited = task.clone();
@@ -1862,6 +1880,7 @@ mod tests {
             };
             assert_eq!(edited.variant_status(), task.variant_status());
             assert_ne!(edited.variant_status(), edited.base().status);
+            assert!(edited.input_requests().is_none());
             envelopes(&edited, false);
             assert_eq!(serde_json::to_value(task).unwrap(), original);
         }

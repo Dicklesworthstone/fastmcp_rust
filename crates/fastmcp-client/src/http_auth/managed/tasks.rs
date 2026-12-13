@@ -799,6 +799,40 @@ fn admit_discovery(
     .map_err(|_| ManagedTasksError::Negotiation)
 }
 
+/// All three HTTP session types send just the Task ID and answers. Check the
+/// retained snapshot before producing those parameters, then correlate the
+/// encoded answers with the same ledger used for the typed inputs.
+pub(in crate::http_auth) fn prepare_task_update(
+    id: &RequestId,
+    request: TaskRequestMeta,
+    task: &Task,
+    input_responses: TaskInputResponses,
+) -> Result<Value, ManagedTasksError> {
+    let requests = task
+        .input_requests()
+        .ok_or(ManagedTasksError::UpdateRequiresInput)?;
+    let ledger = TaskInputLedger::from_requests(requests)
+        .map_err(|_| ManagedTasksError::InvalidInputResponses)?;
+    ledger
+        .validate_responses(&input_responses)
+        .map_err(|_| ManagedTasksError::InvalidInputResponses)?;
+    let wire = TaskMethodRequest::new(
+        id.clone(),
+        TASK_UPDATE,
+        UpdateTaskParams {
+            request,
+            task_id: task.base().task_id.clone(),
+            input_responses,
+        },
+    );
+    let wire = TaskMethodRequest::decode_update(
+        serde_json::to_value(wire).map_err(|_| ManagedTasksError::InvalidRequest)?,
+        &ledger,
+    )
+    .map_err(|_| ManagedTasksError::InvalidInputResponses)?;
+    serde_json::to_value(wire.params).map_err(|_| ManagedTasksError::InvalidRequest)
+}
+
 fn prepare(
     target: &str,
     metadata: &Value,
@@ -863,40 +897,12 @@ fn prepare(
         ManagedTaskRequest::Update {
             task,
             input_responses,
-        } => {
-            let Task::InputRequired {
-                base,
-                input_requests,
-            } = *task
-            else {
-                return Err(ManagedTasksError::UpdateRequiresInput);
-            };
-            let ledger = TaskInputLedger::from_requests(&input_requests)
-                .map_err(|_| ManagedTasksError::InvalidInputResponses)?;
-            ledger
-                .validate_responses(&input_responses)
-                .map_err(|_| ManagedTasksError::InvalidInputResponses)?;
-            let wire = TaskMethodRequest::new(
-                id.clone(),
-                TASK_UPDATE,
-                UpdateTaskParams {
-                    request: request_meta,
-                    task_id: base.task_id,
-                    input_responses,
-                },
-            );
-            let wire = TaskMethodRequest::decode_update(
-                serde_json::to_value(wire).map_err(|_| ManagedTasksError::InvalidRequest)?,
-                &ledger,
-            )
-            .map_err(|_| ManagedTasksError::InvalidInputResponses)?;
-            (
-                TASK_UPDATE,
-                serde_json::to_value(wire.params).map_err(|_| ManagedTasksError::InvalidRequest)?,
-                None,
-                TaskDecoder::Update,
-            )
-        }
+        } => (
+            TASK_UPDATE,
+            prepare_task_update(id, request_meta, &task, input_responses)?,
+            None,
+            TaskDecoder::Update,
+        ),
         ManagedTaskRequest::Cancel(task_id) => {
             let wire = TaskMethodRequest::new(
                 id.clone(),
@@ -1174,6 +1180,24 @@ mod tests {
         let answers = |key: &str| {
             serde_json::from_value::<TaskInputResponses>(json!({key:{"roots":[]}})).unwrap()
         };
+        let mut edited = input_task();
+        let Task::InputRequired { base, .. } = &mut edited else {
+            unreachable!();
+        };
+        base.status = fastmcp_protocol::FinalTaskStatus::Cancelled;
+        assert!(matches!(
+            prepare(
+                "https://mcp.example/mcp",
+                &meta(),
+                &RequestId::Number(2),
+                ManagedTaskRequest::Update {
+                    task: Box::new(edited),
+                    input_responses: answers("roots")
+                },
+                ManagedTasksLimits::default()
+            ),
+            Err(ManagedTasksError::UpdateRequiresInput)
+        ));
         assert!(
             prepare(
                 "https://mcp.example/mcp",

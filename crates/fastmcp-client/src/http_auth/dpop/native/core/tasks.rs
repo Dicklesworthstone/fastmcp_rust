@@ -13,8 +13,7 @@ use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::protocol_policy::ProtocolEra;
 use fastmcp_protocol::tasks_extension::{
     CancelTaskParams, GetTaskParams, GetTaskResult, TASK_CANCEL, TASK_GET, TASK_UPDATE,
-    TASKS_EXTENSION, Task, TaskId, TaskInputLedger, TaskMethodRequest, TaskRequestMeta,
-    UpdateTaskParams,
+    TASKS_EXTENSION, Task, TaskId, TaskMethodRequest, TaskRequestMeta,
 };
 use fastmcp_protocol::{
     CoreRequest, CoreResult, ExtensionDirection, FinalCoreResult, FinalRequestMeta, RequestId,
@@ -29,7 +28,7 @@ use super::{
 pub use crate::http_auth::managed::tasks::{
     ManagedTaskEvent, ManagedTaskRequest, ManagedTasksError,
 };
-use crate::http_auth::managed::tasks::{TaskDecoder as Reply, decode_result};
+use crate::http_auth::managed::tasks::{TaskDecoder as Reply, decode_result, prepare_task_update};
 use crate::http_executor::parameter_headers::{ReviewedToolHeaders, ToolHeaderDispatchError};
 
 /// Bounded polling and explicit host input under one original credential.
@@ -305,41 +304,12 @@ impl Prepared {
             ManagedTaskRequest::Update {
                 task,
                 input_responses,
-            } => {
-                let Task::InputRequired {
-                    base,
-                    input_requests,
-                } = *task
-                else {
-                    return Err(ManagedTasksError::UpdateRequiresInput.into());
-                };
-                let ledger = TaskInputLedger::from_requests(&input_requests)
-                    .map_err(|_| ManagedTasksError::InvalidInputResponses)?;
-                ledger
-                    .validate_responses(&input_responses)
-                    .map_err(|_| ManagedTasksError::InvalidInputResponses)?;
-                let request = TaskMethodRequest::new(
-                    id.clone(),
-                    TASK_UPDATE,
-                    UpdateTaskParams {
-                        request: request_meta,
-                        task_id: base.task_id,
-                        input_responses,
-                    },
-                );
-                let request = TaskMethodRequest::decode_update(
-                    serde_json::to_value(request).map_err(|_| ManagedTasksError::InvalidRequest)?,
-                    &ledger,
-                )
-                .map_err(|_| ManagedTasksError::InvalidInputResponses)?;
-                (
-                    TASK_UPDATE,
-                    serde_json::to_value(request.params)
-                        .map_err(|_| ManagedTasksError::InvalidRequest)?,
-                    None,
-                    Reply::Update,
-                )
-            }
+            } => (
+                TASK_UPDATE,
+                prepare_task_update(&id, request_meta, &task, input_responses)?,
+                None,
+                Reply::Update,
+            ),
             ManagedTaskRequest::Cancel(task_id) => {
                 let request = TaskMethodRequest::new(
                     id.clone(),

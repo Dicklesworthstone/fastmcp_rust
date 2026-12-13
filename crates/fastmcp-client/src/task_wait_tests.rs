@@ -3159,6 +3159,16 @@ fn created_task_handle_preserves_exact_completed_result_source() {
 fn created_task_handle_rejects_locally_mutated_status_and_payload() {
     use fastmcp_protocol::tasks_extension::TaskStatus;
 
+    fn set_status(task: &mut FinalTask, status: TaskStatus) {
+        let base = match task {
+            FinalTask::Working(base) | FinalTask::Cancelled(base) => base,
+            FinalTask::InputRequired { base, .. }
+            | FinalTask::Completed { base, .. }
+            | FinalTask::Failed { base, .. } => base,
+        };
+        base.status = status;
+    }
+
     for status in [
         "working",
         "input_required",
@@ -3168,20 +3178,22 @@ fn created_task_handle_rejects_locally_mutated_status_and_payload() {
     ] {
         let mut created = creation_receipt(task(status, None));
         assert!(FinalTaskHandle::from_created(&created).is_ok());
-        let base = match &mut created.task {
-            FinalTask::Working(base) | FinalTask::Cancelled(base) => base,
-            FinalTask::InputRequired { base, .. }
-            | FinalTask::Completed { base, .. }
-            | FinalTask::Failed { base, .. } => base,
-        };
-        base.status = if status == "working" {
+        let original = serde_json::to_vec(&created).unwrap();
+        let expected = created.task.base().status;
+        let wrong = if status == "working" {
             TaskStatus::Cancelled
         } else {
             TaskStatus::Working
         };
-        let before = serde_json::to_vec(&created.task).unwrap();
+        set_status(&mut created.task, wrong);
+        let edited = created.task.base().clone();
+        assert!(serde_json::to_vec(&created.task).is_err());
+        assert!(serde_json::to_vec(&created).is_err());
         assert!(FinalTaskHandle::from_created(&created).is_err());
-        assert_eq!(serde_json::to_vec(&created.task).unwrap(), before);
+        assert_eq!(created.task.base(), &edited);
+        set_status(&mut created.task, expected);
+        assert_eq!(serde_json::to_vec(&created).unwrap(), original);
+        assert!(FinalTaskHandle::from_created(&created).is_ok());
     }
 
     let mut completed = creation_receipt(task("completed", None));
