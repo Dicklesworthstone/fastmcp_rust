@@ -195,13 +195,12 @@ impl SamplingToolLoop {
         let mut pending = BTreeMap::new();
         for message in &request.messages {
             if pending.is_empty() {
-                if blocks(&message.content)
-                    .iter()
-                    .any(|block| matches!(block, SamplingContentBlock::ToolResult { .. }))
-                {
-                    return Err(SamplingToolLoopError::InvalidHistory);
-                }
-                let calls = admit_calls(&message.content, &schemas, &used_ids)?;
+                let calls = admit_calls(
+                    &message.content,
+                    &schemas,
+                    &used_ids,
+                    SamplingToolLoopError::InvalidHistory,
+                )?;
                 if !calls.is_empty() && message.role != Role::Assistant {
                     return Err(SamplingToolLoopError::InvalidHistory);
                 }
@@ -294,7 +293,12 @@ impl SamplingToolLoop {
         if response.role != Role::Assistant || blocks(&response.content).is_empty() {
             return Err(SamplingToolLoopError::InvalidResponse);
         }
-        let calls = admit_calls(&response.content, &self.schemas, &self.used_ids)?;
+        let calls = admit_calls(
+            &response.content,
+            &self.schemas,
+            &self.used_ids,
+            SamplingToolLoopError::InvalidResponse,
+        )?;
         let request = self.request.as_ref().ok_or(SamplingToolLoopError::Closed)?;
         if (calls.is_empty() && choice(request) == Some(FinalToolChoiceMode::Required))
             || (!calls.is_empty() && choice(request) == Some(FinalToolChoiceMode::None))
@@ -476,6 +480,7 @@ fn admit_calls(
     content: &FinalSamplingMessageContent,
     schemas: &BTreeMap<String, ToolSchemas>,
     used: &BTreeSet<String>,
+    invalid_content: SamplingToolLoopError,
 ) -> Result<BTreeMap<String, String>, SamplingToolLoopError> {
     let mut calls = BTreeMap::new();
     for block in blocks(content) {
@@ -497,10 +502,8 @@ fn admit_calls(
                     .validate(&Value::Object(input.clone()))
                     .map_err(|_| SamplingToolLoopError::InvalidToolInput)?;
             }
-            SamplingContentBlock::ToolResult { .. } => {
-                return Err(SamplingToolLoopError::InvalidResponse);
-            }
-            _ => {}
+            SamplingContentBlock::ToolResult { .. } => return Err(invalid_content),
+            _ => block.validate_content().map_err(|_| invalid_content)?,
         }
     }
     Ok(calls)
@@ -555,6 +558,9 @@ fn admit_result(
     let name = pending
         .get(expected_id)
         .ok_or(SamplingToolLoopError::InvalidToolResults)?;
+    result
+        .validate_content()
+        .map_err(|_| SamplingToolLoopError::InvalidToolResults)?;
     let schema = schemas
         .get(name)
         .ok_or(SamplingToolLoopError::UnknownTool)?;
@@ -782,6 +788,65 @@ mod tests {
             run.accept_response(response(call("a"))),
             Err(SamplingToolLoopError::RepeatedToolId)
         );
+    }
+
+    #[test]
+    fn typed_sampling_media_is_rechecked_before_each_transition() {
+        use crate::common_types::ContentBlock;
+
+        let media = json!({"type":"image","data":"YQ==","mimeType":"image/png"});
+        let block: SamplingContentBlock = serde_json::from_value(media.clone()).unwrap();
+        let mut invalid = block.clone();
+        if let SamplingContentBlock::Image { mime_type, .. } = &mut invalid {
+            *mime_type = "audio/wav".to_owned();
+        }
+        let mut initial = request();
+        initial.messages[0].content = FinalSamplingMessageContent::Block(invalid.clone());
+        assert_eq!(
+            SamplingToolLoop::new(initial.clone(), SamplingToolLoopLimits::default()).unwrap_err(),
+            SamplingToolLoopError::InvalidHistory
+        );
+        initial.messages[0].content = FinalSamplingMessageContent::Block(block);
+        let mut run = SamplingToolLoop::new(initial, SamplingToolLoopLimits::default()).unwrap();
+        let mut generated = response(call("a"));
+        let before = serde_json::to_value(run.request().unwrap()).unwrap();
+        generated.content = FinalSamplingMessageContent::Block(invalid);
+        assert_eq!(
+            run.accept_response(generated),
+            Err(SamplingToolLoopError::InvalidResponse)
+        );
+        assert_eq!(serde_json::to_value(run.request().unwrap()).unwrap(), before);
+        assert_eq!(run.round_count(), 0);
+        run.accept_response(response(call("a"))).unwrap();
+        let valid: SamplingContentBlock = serde_json::from_value(json!({
+            "type":"tool_result","toolUseId":"a","content":[media]
+        }))
+        .unwrap();
+        let mut bad = valid.clone();
+        if let SamplingContentBlock::ToolResult { content, .. } = &mut bad
+            && let ContentBlock::Image { data, .. } = &mut content[0]
+        {
+            *data = "Y?==".to_owned();
+        }
+        assert_eq!(
+            run.validate_pending_tool_result("a", &bad),
+            Err(SamplingToolLoopError::InvalidToolResults)
+        );
+        assert_eq!(
+            run.submit_tool_results(vec![bad.clone()]),
+            Err(SamplingToolLoopError::InvalidToolResults)
+        );
+        assert_eq!(run.pending_tool_calls().count(), 1);
+        run.submit_tool_results(vec![valid]).unwrap();
+        let mut history = run.request().unwrap().clone();
+        history.messages[2].content = FinalSamplingMessageContent::Blocks(vec![bad]);
+        assert_eq!(
+            SamplingToolLoop::new(history, SamplingToolLoopLimits::default()).unwrap_err(),
+            SamplingToolLoopError::InvalidToolResults
+        );
+        let reply = response(media);
+        run.accept_response(reply.clone()).unwrap();
+        assert_eq!(run.result(), Some(&reply));
     }
 
     #[test]

@@ -368,6 +368,63 @@ fn invalid_history_and_missing_timer_never_invoke_the_host() {
 }
 
 #[test]
+fn edited_media_stops_before_approval_or_a_sibling_tool() {
+    use fastmcp_protocol::FinalSamplingMessageContent;
+    use fastmcp_protocol::common_types::ContentBlock;
+
+    with_cx(|cx, _, timer| {
+        let media = json!({"type":"audio","data":"YQ==","mimeType":"audio/wav"});
+        for failure in [None, Some(SamplingStage::Model), Some(SamplingStage::Tool)] {
+            let mut generated = response(json!([call("a"), media, call("b")]));
+            let mut first: SamplingContentBlock = serde_json::from_value(json!({
+                "type":"tool_result","toolUseId":"a","content":[media]
+            }))
+            .unwrap();
+            if failure == Some(SamplingStage::Model)
+                && let FinalSamplingMessageContent::Blocks(blocks) = &mut generated.content
+                && let SamplingContentBlock::Audio { data, .. } = &mut blocks[1]
+            {
+                *data = "Y?==".to_owned();
+            }
+            if failure == Some(SamplingStage::Tool)
+                && let SamplingContentBlock::ToolResult { content, .. } = &mut first
+                && let ContentBlock::Audio { mime_type, .. } = &mut content[0]
+            {
+                *mime_type = "image/png".to_owned();
+            }
+            let mut host = Host::new(vec![generated, final_response()], vec![first, answer("b")]);
+            let result = complete(run_sampling_tool_loop(
+                &cx,
+                &McpRequestCancellation::new(),
+                request(),
+                SamplingRunLimits::default(),
+                &mut host,
+            ));
+            if let Some(stage) = failure {
+                let expected = if stage == SamplingStage::Model {
+                    assert_eq!(host.approvals, 0);
+                    assert!(host.calls.is_empty());
+                    SamplingToolLoopError::InvalidResponse
+                } else {
+                    assert_eq!(host.approvals, 1);
+                    assert_eq!(host.calls, ["a"]);
+                    SamplingToolLoopError::InvalidToolResults
+                };
+                assert_eq!(result.err(), Some(SamplingRunError::Protocol(expected)));
+                assert_eq!(host.requests.len(), 1);
+            } else {
+                assert_eq!(result.unwrap().executed_tools, 2);
+                assert_eq!(host.calls, ["a", "b"]);
+                let messages = &host.requests[1]["messages"];
+                assert_eq!(messages[1]["content"][1], media);
+                assert_eq!(messages[2]["content"][0]["content"][0], media);
+            }
+            assert_eq!(timer.pending_count(), 0);
+        }
+    });
+}
+
+#[test]
 fn invalid_wire_result_stops_before_the_second_tool() {
     with_cx(|cx, _, timer| {
         for key in ["example.org/toolUseId", "toolUseId"] {
@@ -1187,6 +1244,38 @@ mod embedded_inputs {
                     assert!(host.calls.is_empty());
                     assert_eq!(retained.request_state(), Some("opaque"));
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn malformed_later_media_prevents_disclosure_of_earlier_inputs() {
+        with_cx(|cx, _, _| {
+            for data in ["YQ==", "Y?=="] {
+                let mut later = plain_descriptor();
+                let image = json!({"type":"image","mimeType":"image/png","data":data});
+                later["params"]["messages"][0]["content"] = image.clone();
+                let raw = format!(r#"{{"first":{},"later":{later}}}"#, descriptor());
+                let mut host = Host::new(vec![final_response(), final_response()], vec![]);
+                let result = complete(resolve_sampling_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    challenge(Some(&raw), None),
+                    RequestId::Number(71),
+                    SamplingInputLimits::default(),
+                    &mut host,
+                ));
+                if data == "YQ==" {
+                    assert_eq!(result.unwrap().input_responses.unwrap().len(), 2);
+                    assert_eq!(host.requests.len(), 2);
+                    assert_eq!(host.requests[1]["messages"][0]["content"], image);
+                } else {
+                    assert_eq!(result.err(), Some(SamplingInputError::InvalidInput));
+                    assert!(host.requests.is_empty());
+                }
+                assert_eq!(host.approvals, 0);
+                assert!(host.calls.is_empty());
             }
         });
     }

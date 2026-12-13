@@ -2320,8 +2320,9 @@ pub enum SamplingContentBlock {
     },
     /// Image sampling content.
     Image {
+        #[serde(deserialize_with = "deserialize_binary_data")]
         data: String,
-        #[serde(rename = "mimeType")]
+        #[serde(rename = "mimeType", deserialize_with = "deserialize_image_mime")]
         mime_type: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         annotations: Option<Annotations>,
@@ -2332,8 +2333,9 @@ pub enum SamplingContentBlock {
     },
     /// Audio sampling content.
     Audio {
+        #[serde(deserialize_with = "deserialize_binary_data")]
         data: String,
-        #[serde(rename = "mimeType")]
+        #[serde(rename = "mimeType", deserialize_with = "deserialize_audio_mime")]
         mime_type: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         annotations: Option<Annotations>,
@@ -2374,6 +2376,40 @@ pub enum SamplingContentBlock {
     },
 }
 
+impl SamplingContentBlock {
+    // Applications can construct or edit these public variants after wire
+    // admission. Check the borrowed fields again at the execution boundary.
+    pub(crate) fn validate_content(&self) -> Result<(), CommonTypeError> {
+        match self {
+            Self::Image {
+                data,
+                mime_type,
+                annotations,
+                ..
+            } => {
+                FinalCommonTypesSchema::validate_annotations(annotations)?;
+                valid_binary_content(data, mime_type, "image/")
+            }
+            Self::Audio {
+                data,
+                mime_type,
+                annotations,
+                ..
+            } => {
+                FinalCommonTypesSchema::validate_annotations(annotations)?;
+                valid_binary_content(data, mime_type, "audio/")
+            }
+            Self::Text { annotations, .. } => {
+                FinalCommonTypesSchema::validate_annotations(annotations)
+            }
+            Self::ToolUse { .. } => Ok(()),
+            Self::ToolResult { content, .. } => content
+                .iter()
+                .try_for_each(FinalCommonTypesSchema::validate_content),
+        }
+    }
+}
+
 fn deserialize_present_json_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -2381,20 +2417,58 @@ where
     Value::deserialize(deserializer).map(Some)
 }
 
-fn valid_binary_content(
-    data: &str,
-    mime_type: &str,
-    required_prefix: &str,
-) -> Result<(), CommonTypeError> {
+fn deserialize_binary_data<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let data = String::deserialize(deserializer)?;
+    validate_binary_size(&data).map_err(serde::de::Error::custom)?;
+    validate_standard_base64(&data).map_err(serde::de::Error::custom)?;
+    Ok(data)
+}
+
+fn deserialize_image_mime<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mime = String::deserialize(deserializer)?;
+    validate_binary_mime(&mime, "image/").map_err(serde::de::Error::custom)?;
+    Ok(mime)
+}
+
+fn deserialize_audio_mime<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mime = String::deserialize(deserializer)?;
+    validate_binary_mime(&mime, "audio/").map_err(serde::de::Error::custom)?;
+    Ok(mime)
+}
+
+fn validate_binary_size(data: &str) -> Result<(), CommonTypeError> {
     if data.len() > MAX_CONTENT_ENCODED_BYTES {
         return Err(CommonTypeError::TooLong("binary content"));
     }
+    Ok(())
+}
+
+fn validate_binary_mime(mime_type: &str, required_prefix: &str) -> Result<(), CommonTypeError> {
     if !mime_type.starts_with(required_prefix)
         || mime_type.len() == required_prefix.len()
         || !valid_mime_type(mime_type)
     {
         return Err(CommonTypeError::Invalid("binary MIME type"));
     }
+    Ok(())
+}
+
+fn valid_binary_content(
+    data: &str,
+    mime_type: &str,
+    required_prefix: &str,
+) -> Result<(), CommonTypeError> {
+    validate_binary_size(data)?;
+    validate_binary_mime(mime_type, required_prefix)?;
     validate_standard_base64(data)
 }
 
@@ -2411,9 +2485,7 @@ fn validate_embedded_resource(resource: &EmbeddedResourceContents) -> Result<(),
         EmbeddedResourceContents::Blob {
             blob, mime_type, ..
         } => {
-            if blob.len() > MAX_CONTENT_ENCODED_BYTES {
-                return Err(CommonTypeError::TooLong("binary content"));
-            }
+            validate_binary_size(blob)?;
             validate_standard_base64(blob)?;
             if mime_type
                 .as_deref()
@@ -4090,6 +4162,43 @@ mod tests {
             readmitted, typed,
             "fractional rejection cannot mutate the admitted cancellation ID"
         );
+    }
+
+    #[test]
+    fn sampling_media_enforces_the_common_wire_limits() {
+        for (kind, mime, wrong) in [
+            ("image", "image/png", "audio/wav"),
+            ("audio", "audio/wav", "image/png"),
+        ] {
+            for data in ["YQ==", "YQ"] {
+                let wire = json!({
+                    "type":kind,"data":data,"mimeType":mime,
+                    "annotations":{"priority":0.5},"_meta":{"example.org/id":1},
+                    "example.org/extra":true
+                });
+                let admitted: SamplingContentBlock = serde_json::from_value(wire.clone()).unwrap();
+                assert_eq!(serde_json::to_value(admitted).unwrap(), wire);
+                for (field, invalid) in [
+                    ("data", "Y?=="),
+                    ("mimeType", wrong),
+                    ("mimeType", "image/"),
+                ] {
+                    let mut bad = wire.clone();
+                    bad[field] = json!(invalid);
+                    assert!(serde_json::from_value::<ContentBlock>(bad.clone()).is_err());
+                    assert!(serde_json::from_value::<SamplingContentBlock>(bad).is_err());
+                }
+            }
+            // Each payload uses whole Base64 quartets. Only the size differs.
+            for extra in [0, 4] {
+                let wire = json!({
+                    "type":kind,"mimeType":mime,
+                    "data":"A".repeat(MAX_CONTENT_ENCODED_BYTES + extra)
+                });
+                let result = serde_json::from_value::<SamplingContentBlock>(wire);
+                assert_eq!(result.is_ok(), extra == 0);
+            }
+        }
     }
 
     #[test]

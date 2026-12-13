@@ -3024,6 +3024,36 @@ mod tests {
     }
 
     #[test]
+    fn apps_sampling_rejects_invalid_request_and_response_media() {
+        let params = json!({
+            "messages":[{"role":"user","content":{"type":"text","text":"listen"}}],
+            "maxTokens":128
+        });
+        let original: McpAppsSamplingParams = serde_json::from_value(params.clone()).unwrap();
+        for mime in ["audio/wav", "image/png"] {
+            let media = json!({"type":"audio","mimeType":mime,"data":"YQ=="});
+            let mut request = params.clone();
+            request["messages"][0]["content"] = json!([media]);
+            let wire = json!({
+                "jsonrpc":"2.0","id":"sample","method":"sampling/createMessage","params":request
+            });
+            let decoded = McpAppsJsonRpcEnvelope::decode(
+                McpAppsBridgeDirection::ViewToHost,
+                &wire.to_string(),
+            );
+            let reply = json!({"role":"assistant","model":"host","content":media});
+            let result = McpAppsJsonRpcEnvelope::validate_sampling_response_for(&original, &reply);
+            if mime == "audio/wav" {
+                assert!(matches!(decoded, Ok(McpAppsJsonRpcEnvelope::Request { .. })));
+                assert_eq!(result, Ok(()));
+            } else {
+                assert_eq!(decoded, Err(McpAppsBridgeError::InvalidParams));
+                assert_eq!(result, Err(McpAppsBridgeError::InvalidParams));
+            }
+        }
+    }
+
+    #[test]
     fn apps_sampling_response_shape_depends_on_the_exact_request_tools_member() {
         let mut params: McpAppsSamplingParams = serde_json::from_value(json!({
             "messages": [{"role": "user", "content": {"type": "text", "text": "Weather?"}}],
