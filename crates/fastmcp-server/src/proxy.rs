@@ -75,8 +75,6 @@ use fastmcp_core::{
     CanonicalHttpUrl, McpContext, McpError, McpErrorCode, McpLogLevel, McpOutcome, McpResult,
     Outcome,
 };
-#[cfg(feature = "legacy-2024-11-05")]
-use fastmcp_core::{SamplingRequest, SamplingRequestMessage};
 use fastmcp_protocol::common_types::{AbsoluteUri, Implementation, LoggingLevel, RawIcon};
 #[cfg(feature = "tasks")]
 use fastmcp_protocol::extensions::{
@@ -114,8 +112,7 @@ use fastmcp_protocol::{
 };
 #[cfg(feature = "legacy-2024-11-05")]
 use fastmcp_protocol::{
-    CreateMessageParams, CreateMessageResult, InitializeParams, InitializeResult, ListRootsResult,
-    Root,
+    CreateMessageResult, InitializeParams, InitializeResult, ListRootsResult, Root,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -2642,61 +2639,6 @@ impl Drop for ProxyInboundLegacyReverseGuard<'_> {
     fn drop(&mut self) {
         let _ = self.client.unbind_inbound_legacy_reverse();
     }
-}
-
-#[cfg(feature = "legacy-2024-11-05")]
-fn sampling_request_from_create_message_params(
-    params: CreateMessageParams,
-) -> McpResult<SamplingRequest> {
-    let max_tokens = params
-        .max_tokens
-        .as_i32()
-        .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(|| {
-            McpError::invalid_params("Proxy inbound sampling maxTokens must fit a u32 token budget")
-        })?;
-    let messages = params
-        .messages
-        .into_iter()
-        .map(|message| SamplingRequestMessage {
-            role: message.role.into(),
-            content: message.content.into(),
-        })
-        .collect();
-    let mut request = SamplingRequest::new(messages, max_tokens);
-    if let Some(system_prompt) = params.system_prompt {
-        request = request.with_system_prompt(system_prompt);
-    }
-    if let Some(temperature) = params.temperature {
-        request = request.with_temperature(temperature);
-    }
-    if !params.stop_sequences.is_empty() {
-        request = request.with_stop_sequences(params.stop_sequences);
-    }
-    request.model_preferences =
-        params
-            .model_preferences
-            .map(|preferences| fastmcp_core::SamplingModelPreferences {
-                hints: preferences
-                    .hints
-                    .into_iter()
-                    .map(|hint| fastmcp_core::SamplingModelHint { name: hint.name })
-                    .collect(),
-                cost_priority: preferences.cost_priority,
-                speed_priority: preferences.speed_priority,
-                intelligence_priority: preferences.intelligence_priority,
-            });
-    request.include_context = params.include_context.map(|context| match context {
-        fastmcp_protocol::IncludeContext::None => fastmcp_core::SamplingIncludeContext::None,
-        fastmcp_protocol::IncludeContext::ThisServer => {
-            fastmcp_core::SamplingIncludeContext::ThisServer
-        }
-        fastmcp_protocol::IncludeContext::AllServers => {
-            fastmcp_core::SamplingIncludeContext::AllServers
-        }
-    });
-    request.metadata = params.metadata;
-    Ok(request)
 }
 
 /// Projects a handler-visible inbound identity back onto the official
@@ -9567,9 +9509,7 @@ impl ProxyHttpClient {
                             "Sampling not available: client does not support sampling capability",
                         ));
                     }
-                    let response = inbound
-                        .sample_with_request(sampling_request_from_create_message_params(params)?)
-                        .await?;
+                    let response = inbound.sample_with_request(params.try_into()?).await?;
                     let stop_reason = response.stop_reason.as_wire_value().map(str::to_owned);
                     Ok(CreateMessageResult {
                         role: response.role.into(),
@@ -35427,6 +35367,7 @@ expect_request notifications/initialized '' absent
             let legacy_sse_target = format!("http://{address}/legacy-sse");
             let legacy_message_target = format!("http://{address}/legacy-message?session=sampling");
             let advertised = legacy_message_target.clone();
+            let max_tokens = if with_options { u32::MAX } else { 12 };
             let metadata = serde_json::json!({
                 "provider": {"nested": [null, true, "kept"]},
                 "wide": 9007199254740993_u64
@@ -35449,7 +35390,7 @@ expect_request notifications/initialized '' absent
                     },
                     {"role": "assistant", "content": {"type": "text", "text": "prior answer"}}
                 ],
-                "maxTokens": 12,
+                "maxTokens": max_tokens,
                 "systemPrompt": "system",
                 "temperature": 0.25,
                 "stopSequences": ["stop"]
@@ -35532,6 +35473,25 @@ expect_request notifications/initialized '' absent
                 write_http_response(&mut active_socket, 202, "application/json", b"");
                 // The reverse request is emitted only after the tool call
                 // reaches the peer with its inbound context bound.
+                let mut oversized = params.clone();
+                oversized["maxTokens"] = serde_json::json!(u64::from(u32::MAX) + 1);
+                let invalid = serde_json::json!({
+                    "jsonrpc": "2.0", "id": 79,
+                    "method": "sampling/createMessage", "params": oversized
+                });
+                write_chunked_sse_event(
+                    &mut sse,
+                    format!("event: message\ndata: {invalid}\n\n").as_bytes(),
+                );
+                sse.flush().unwrap();
+                let mut rejected_socket = accept();
+                let request = read_http_request(&mut rejected_socket);
+                let rejected: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(rejected["id"], 79);
+                assert_eq!(rejected["error"]["code"], -32602);
+                assert!(rejected.get("result").is_none());
+                write_http_response(&mut rejected_socket, 202, "application/json", b"");
+
                 let sampling = serde_json::json!({
                     "jsonrpc": "2.0", "id": 80,
                     "method": "sampling/createMessage", "params": params.clone()
@@ -35676,7 +35636,7 @@ expect_request notifications/initialized '' absent
                     fastmcp_core::SamplingRequestMessage::assistant("prior answer"),
                 ]
             );
-            assert_eq!(request.max_tokens, 12);
+            assert_eq!(request.max_tokens, max_tokens);
             assert_eq!(request.system_prompt.as_deref(), Some("system"));
             assert_eq!(request.temperature, Some(0.25));
             assert_eq!(request.stop_sequences, vec!["stop"]);

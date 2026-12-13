@@ -6525,6 +6525,55 @@ pub struct CreateMessageParams {
     pub meta: Option<RequestMeta>,
 }
 
+/// Project an exact legacy request into the bounded host API. Request
+/// metadata belongs to the transport, distinct from provider metadata.
+impl TryFrom<CreateMessageParams> for fastmcp_core::SamplingRequest {
+    type Error = fastmcp_core::McpError;
+
+    fn try_from(params: CreateMessageParams) -> Result<Self, Self::Error> {
+        use fastmcp_core::{
+            SamplingIncludeContext, SamplingModelHint, SamplingModelPreferences,
+            SamplingRequestMessage,
+        };
+
+        let max_tokens = params.max_tokens.as_u32().ok_or_else(|| {
+            fastmcp_core::McpError::invalid_params("Sampling maxTokens must fit a u32 token budget")
+        })?;
+        let messages = params
+            .messages
+            .into_iter()
+            .map(|message| SamplingRequestMessage {
+                role: message.role.into(),
+                content: message.content.into(),
+            })
+            .collect();
+        let model_preferences = params.model_preferences.map(|prefs| SamplingModelPreferences {
+            hints: prefs
+                .hints
+                .into_iter()
+                .map(|hint| SamplingModelHint { name: hint.name })
+                .collect(),
+            cost_priority: prefs.cost_priority,
+            speed_priority: prefs.speed_priority,
+            intelligence_priority: prefs.intelligence_priority,
+        });
+        Ok(Self {
+            messages,
+            max_tokens,
+            system_prompt: params.system_prompt,
+            temperature: params.temperature,
+            stop_sequences: params.stop_sequences,
+            model_preferences,
+            include_context: params.include_context.map(|context| match context {
+                IncludeContext::None => SamplingIncludeContext::None,
+                IncludeContext::ThisServer => SamplingIncludeContext::ThisServer,
+                IncludeContext::AllServers => SamplingIncludeContext::AllServers,
+            }),
+            metadata: params.metadata,
+        })
+    }
+}
+
 impl CreateMessageParams {
     /// Creates a new sampling request with default settings.
     #[must_use]
@@ -7464,6 +7513,30 @@ mod tests {
                 method,
             }) if method == SAMPLING_CREATE_MESSAGE
         ));
+    }
+
+    #[test]
+    fn legacy_sampling_budget_converts_the_full_unsigned_range() {
+        for (source, expected) in [
+            ("-1", None),
+            ("0", Some(0)),
+            ("2147483648.0", Some(2_147_483_648)),
+            ("42949672950e-1", Some(u32::MAX)),
+            ("4294967296", None),
+            ("1e1000", None),
+        ] {
+            let wire = format!(r#"{{"messages":[],"maxTokens":{source}}}"#);
+            let params: CreateMessageParams = serde_json::from_str(&wire).unwrap();
+            let converted = fastmcp_core::SamplingRequest::try_from(params);
+            if let Some(tokens) = expected {
+                assert_eq!(converted.unwrap().max_tokens, tokens);
+            } else {
+                assert_eq!(
+                    converted.unwrap_err().code,
+                    fastmcp_core::McpErrorCode::InvalidParams
+                );
+            }
+        }
     }
 
     #[test]
