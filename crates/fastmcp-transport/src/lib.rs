@@ -261,17 +261,26 @@ pub trait TransportRecvHalf {
 /// but otherwise retains the complete JSON document exactly as admitted. Client
 /// result decoders use it to preserve JSON-number lexemes and member order that
 /// the typed [`JsonRpcMessage`] representation cannot reconstruct.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ReceivedTransportFrame {
     message: JsonRpcMessage,
     source: Box<[u8]>,
-    raw_params: Option<Box<str>>,
+    body: Option<std::ops::Range<usize>>,
+}
+
+impl std::fmt::Debug for ReceivedTransportFrame {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReceivedTransportFrame")
+            .field("source_bytes", &self.source.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ReceivedTransportFrame {
     /// Strictly admits one bounded source document and derives its typed message.
     ///
-    /// This is intentionally the only constructor: callers cannot pair a
+    /// This is the only public constructor. Callers cannot pair a
     /// typed message with a different raw source whose member order or number
     /// lexemes would later be treated as peer input.
     pub fn admit(source: impl Into<Box<[u8]>>) -> Result<Self, TransportError> {
@@ -284,11 +293,11 @@ impl ReceivedTransportFrame {
 
         let mut codec = Codec::new();
         codec.set_max_message_size(MAX_CLIENT_TRANSPORT_SOURCE_BYTES);
-        let (message, raw_params) = codec.decode_complete_message_retaining_raw_params(&source)?;
+        let (message, body) = codec.decode_frame(&source)?;
         Ok(Self {
             message,
             source,
-            raw_params: raw_params.map(String::into_boxed_str),
+            body,
         })
     }
 
@@ -305,7 +314,27 @@ impl ReceivedTransportFrame {
     /// without admitting and decoding the frame a second time.
     #[must_use]
     pub fn raw_params(&self) -> Option<&str> {
-        self.raw_params.as_deref()
+        match self.message {
+            JsonRpcMessage::Request(_) => self.body_source(),
+            JsonRpcMessage::Response(_) => None,
+        }
+    }
+
+    /// Returns the exact success result token, including an explicit `null`.
+    /// Requests and error responses have no result token.
+    #[must_use]
+    pub fn raw_result(&self) -> Option<&str> {
+        match self.message {
+            JsonRpcMessage::Request(_) => None,
+            JsonRpcMessage::Response(_) => self.body_source(),
+        }
+    }
+
+    fn body_source(&self) -> Option<&str> {
+        // The codec derived both token boundaries from this immutable UTF-8
+        // document. No second allocation is needed to retain the member.
+        let range = self.body.clone()?;
+        std::str::from_utf8(&self.source[range]).ok()
     }
 
     /// Returns the exact admitted JSON document without transport framing.
@@ -825,6 +854,34 @@ mod tests {
         };
         assert_eq!(response.id, Some(RequestId::Number(73)));
         assert_eq!(frame.raw_params(), None, "a response has no params source");
+    }
+
+    #[test]
+    fn received_transport_frame_borrows_exact_body_by_direction() {
+        let token = r#"{ "z":1E0, "a":"private-canary", "nested":{"params":null} }"#;
+        for (field, request) in [
+            (r#""method":"m","p\u0061rams""#, true),
+            (r#""r\u0065sult""#, false),
+        ] {
+            let text = format!(r#"{{"jsonrpc":"2.0","id":7,{field}: {token} }}"#);
+            let start = text.find(token).unwrap();
+            let frame = ReceivedTransportFrame::admit(text.as_bytes()).unwrap();
+            let cloned = frame.clone();
+            for owned in [frame, cloned] {
+                assert_eq!(owned.raw_params(), request.then_some(token));
+                assert_eq!(owned.raw_result(), (!request).then_some(token));
+                let raw = owned.raw_params().or_else(|| owned.raw_result()).unwrap();
+                assert_eq!(raw.as_ptr(), owned.source()[start..].as_ptr());
+                assert!(!format!("{owned:?}").contains("private-canary"));
+            }
+            let duplicate = text.replace(r#""a":"#, r#""\u007a":"#);
+            assert!(ReceivedTransportFrame::admit(duplicate.as_bytes()).is_err());
+        }
+        let error =
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":-1,"message":"m","data":{"result":1}}}"#;
+        let frame = ReceivedTransportFrame::admit(error.as_slice()).unwrap();
+        assert!(frame.raw_result().is_none());
+        assert!(frame.raw_params().is_none());
     }
 
     #[test]

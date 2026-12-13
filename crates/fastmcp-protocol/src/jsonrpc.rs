@@ -327,13 +327,33 @@ impl<'a> AdmittedJsonRpcEnvelope<'a> {
         Ok((wire.into_response()?, source))
     }
 
-    fn decode_message(&self) -> Result<JsonRpcMessage, serde_json::Error> {
+    /// Owns the exact result token alongside the response for use after the
+    /// original transport buffer is reused.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same error as [`Self::decode_response`].
+    pub fn decode_response_admission(&self) -> Result<JsonRpcResponseAdmission, serde_json::Error> {
+        let (response, source) = self.decode_response()?;
+        Ok(JsonRpcResponseAdmission {
+            response,
+            raw_result: source.map(str::to_owned),
+        })
+    }
+
+    /// Decodes a request with its original parameters or a response with its
+    /// original success result. Errors and missing parameters have no token.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed decoding error for an invalid envelope.
+    pub fn decode_message(&self) -> Result<(JsonRpcMessage, Option<&'a str>), serde_json::Error> {
         if self.members.iter().any(|member| member.name == "method") {
             self.decode_request()
-                .map(|(request, _)| JsonRpcMessage::Request(request))
+                .map(|(request, source)| (JsonRpcMessage::Request(request), source))
         } else {
             self.decode_response()
-                .map(|(response, _)| JsonRpcMessage::Response(response))
+                .map(|(response, source)| (JsonRpcMessage::Response(response), source))
         }
     }
 }
@@ -461,11 +481,8 @@ pub fn decode_strict_jsonrpc_message(
     bytes: &[u8],
     document_byte_limit: usize,
 ) -> Result<JsonRpcMessage, JsonRpcAdmissionError> {
-    let frame = AdmittedJsonRpcEnvelope::new(bytes, document_byte_limit)
-        .map_err(JsonRpcAdmissionError::Raw)?;
-    frame
-        .decode_message()
-        .map_err(|_| JsonRpcAdmissionError::InvalidEnvelope)
+    JsonRpcMessage::decode_strict_with_source(bytes, document_byte_limit)
+        .map(|(message, _)| message)
 }
 
 impl JsonRpcRequest {
@@ -564,13 +581,9 @@ pub fn decode_strict_jsonrpc_response(
 ) -> Result<JsonRpcResponseAdmission, JsonRpcAdmissionError> {
     let frame = AdmittedJsonRpcEnvelope::new(bytes, document_byte_limit)
         .map_err(JsonRpcAdmissionError::Raw)?;
-    let (response, source) = frame
-        .decode_response()
-        .map_err(|_| JsonRpcAdmissionError::InvalidEnvelope)?;
-    Ok(JsonRpcResponseAdmission {
-        response,
-        raw_result: source.map(str::to_owned),
-    })
+    frame
+        .decode_response_admission()
+        .map_err(|_| JsonRpcAdmissionError::InvalidEnvelope)
 }
 
 struct RawJsonScanner<'a, 'm> {
@@ -2012,11 +2025,30 @@ impl<'de> Deserialize<'de> for JsonRpcMessage {
         AdmittedJsonRpcEnvelope::new(bytes, bytes.len())
             .map_err(D::Error::custom)?
             .decode_message()
+            .map(|(message, _)| message)
             .map_err(D::Error::custom)
     }
 }
 
 impl JsonRpcMessage {
+    /// Admits one complete frame and returns the exact `params` token for
+    /// requests or the exact `result` token for responses. Explicit nulls
+    /// retain their spelling. Missing parameters and errors have no token.
+    /// The source describes the original message, before any caller edits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same admission errors as [`decode_strict_jsonrpc_message`].
+    pub fn decode_strict_with_source(
+        bytes: &[u8],
+        document_byte_limit: usize,
+    ) -> Result<(Self, Option<&str>), JsonRpcAdmissionError> {
+        AdmittedJsonRpcEnvelope::new(bytes, document_byte_limit)
+            .map_err(JsonRpcAdmissionError::Raw)?
+            .decode_message()
+            .map_err(|_| JsonRpcAdmissionError::InvalidEnvelope)
+    }
+
     /// Verifies the contained request or response invariants.
     ///
     /// Typed transports that do not serialize through [`serde_json`] should
@@ -3055,6 +3087,30 @@ mod tests {
                 RawJsonAdmissionError::DuplicateObjectMember
             ))
         ));
+    }
+
+    #[test]
+    fn strict_message_source_follows_direction() {
+        let token = r#"{ "z":1E0, "a":"\u0061" }"#;
+        for (fields, is_request, expected) in [
+            (format!(r#""method":"m","p\u0061rams": {token}"#), true, Some(token)),
+            (format!(r#""r\u0065sult": {token}"#), false, Some(token)),
+            (r#""method":"m""#.into(), true, None),
+            (r#""method":"m","params":null"#.into(), true, Some("null")),
+            (r#""result":null"#.into(), false, Some("null")),
+            (r#""error":{"code":-1,"message":"m"}"#.into(), false, None),
+        ] {
+            let text = format!(r#"{{"jsonrpc":"2.0","id":1,{fields} }}"#);
+            let (message, source) =
+                JsonRpcMessage::decode_strict_with_source(text.as_bytes(), text.len()).unwrap();
+            assert_eq!(matches!(message, JsonRpcMessage::Request(_)), is_request);
+            assert_eq!(source, expected);
+            assert!(JsonRpcMessage::decode_strict_with_source(text.as_bytes(), text.len() - 1)
+                .is_err());
+            let mixed = format!(r#"{{"jsonrpc":"2.0","id":1,{fields},"result":null}}"#);
+            assert!(JsonRpcMessage::decode_strict_with_source(mixed.as_bytes(), mixed.len())
+                .is_err());
+        }
     }
 
     #[test]

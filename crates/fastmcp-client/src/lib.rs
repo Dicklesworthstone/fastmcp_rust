@@ -341,7 +341,7 @@ use fastmcp_protocol::{
     PROTOCOL_VERSION, ProgressMarker, Prompt, PromptArgument, ReadResourceParams, RequestId,
     RequestMeta, Resource, ResourceTemplate, RootsCapability, SamplingCapability,
     ServerCapabilities, ServerInfo, ServerNotification, SetLogLevelParams, SubscribeResourceParams,
-    Tool, ToolAnnotations, UnsubscribeResourceParams, decode_strict_jsonrpc_response,
+    Tool, ToolAnnotations, UnsubscribeResourceParams,
 };
 #[cfg(feature = "tasks")]
 use fastmcp_protocol::{
@@ -4437,18 +4437,6 @@ enum ModernServerNotification {
     Retained,
 }
 
-fn raw_notification_params_from_frame(frame: &[u8]) -> McpResult<Option<String>> {
-    #[derive(serde::Deserialize)]
-    struct RawNotificationEnvelope {
-        #[serde(default)]
-        params: Option<Box<serde_json::value::RawValue>>,
-    }
-
-    serde_json::from_slice::<RawNotificationEnvelope>(frame)
-        .map(|envelope| envelope.params.map(|params| params.get().to_owned()))
-        .map_err(|_| McpError::invalid_request("Client could not retain raw notification params"))
-}
-
 fn decode_final_server_notification(
     request: &JsonRpcRequest,
     raw_params: Option<&str>,
@@ -8325,20 +8313,14 @@ where
                     // The metadata scalar selects only a candidate. The same
                     // frozen registry, raw JSON and exact-ID admission used by
                     // multiplexed stdio must authorize it before any callback.
-                    let admitted = (|| -> McpResult<()> {
-                        let raw = raw_notification_params_from_frame(frame.source())?;
-                        observer
-                            .admission
-                            .admit_stream_notification(notification, raw.as_deref(), key)
-                            .filter(|admission| admission.correlation_key() == key)
-                            .ok_or_else(|| {
-                                McpError::invalid_request(
-                                    "WebSocket extension notification is not admitted",
-                                )
-                            })?;
-                        Ok(())
-                    })();
-                    if let Err(error) = admitted {
+                    if observer
+                        .admission
+                        .admit_stream_notification(notification, frame.raw_params(), key)
+                        .is_none_or(|admission| admission.correlation_key() != key)
+                    {
+                        let error = McpError::invalid_request(
+                            "WebSocket extension notification is not admitted",
+                        );
                         return Err(self.terminal_callback_error(cx, error).await);
                     }
                     if cx.checkpoint().is_err()
@@ -8408,9 +8390,9 @@ where
                                 ));
                             }
                         }
-                        let raw = raw_notification_params_from_frame(frame.source())?;
+                        let raw = frame.raw_params();
                         let decoded =
-                            decode_final_server_notification(notification, raw.as_deref())
+                            decode_final_server_notification(notification, raw)
                                 .map_err(|error| {
                                     McpError::invalid_request(format!(
                                         "WebSocket log notification is invalid: {error}"
@@ -8420,7 +8402,7 @@ where
                             unreachable!("notifications/message selects only the log branch");
                         };
                         match raw {
-                            Some(raw) => serde_json::from_str(&raw).map_err(|_| {
+                            Some(raw) => serde_json::from_str(raw).map_err(|_| {
                                 McpError::invalid_request(
                                     "WebSocket log parameters are invalid",
                                 )
@@ -8462,9 +8444,9 @@ where
                     && !["total", "message", "_meta"]
                         .iter()
                         .any(|member| object.get(*member).is_some_and(serde_json::Value::is_null))
-                    && let Ok(Some(raw)) = raw_notification_params_from_frame(frame.source())
+                    && let Some(raw) = frame.raw_params()
                     && let Ok(ServerNotification::Progress(progress)) =
-                        decode_final_server_notification(notification, Some(&raw))
+                        decode_final_server_notification(notification, Some(raw))
                     && execution::progress_marker_key(&progress.progress_token).as_ref()
                         == Some(expected_key)
                 {
@@ -8925,9 +8907,8 @@ where
             if !admission.matches_notification_candidate(notification, &retired.key) {
                 continue;
             }
-            let raw = raw_notification_params_from_frame(frame.source())?;
             admission
-                .admit_stream_notification(notification, raw.as_deref(), &retired.key)
+                .admit_stream_notification(notification, frame.raw_params(), &retired.key)
                 .filter(|admitted| admitted.correlation_key() == &retired.key)
                 .ok_or_else(|| {
                     McpError::invalid_request(
@@ -9193,8 +9174,7 @@ where
             self.select_websocket_subscription_peer_teardown(&params.request_id)?;
             return Ok(true);
         }
-        let raw_params = raw_notification_params_from_frame(frame.source())?;
-        let notification = decode_final_server_notification(request, raw_params.as_deref())
+        let notification = decode_final_server_notification(request, frame.raw_params())
             .map_err(|error| {
                 McpError::invalid_request(format!(
                     "WebSocket final server notification is invalid: {error}"
@@ -11928,13 +11908,9 @@ where
                         lifetime.observe_activity(received_at);
                         continue;
                     }
-                    let raw_params = match raw_notification_params_from_frame(frame.source()) {
-                        Ok(params) => params,
-                        Err(error) => return Err(self.terminal_callback_error(cx, error).await),
-                    };
                     let notification = match decode_final_server_notification(
                         request,
-                        raw_params.as_deref(),
+                        frame.raw_params(),
                     ) {
                         Ok(notification) => notification,
                         Err(_) => return Err(self
@@ -14938,8 +14914,7 @@ impl TransportRecvHalf for SharedStdioRecv {
 impl ClientTransportRecvHalf for SharedStdioRecv {
     fn recv_with_source(&mut self, cx: &Cx) -> Result<ReceivedTransportFrame, TransportError> {
         let mut receiver = self.0.lock().map_err(|_| TransportError::Closed)?;
-        receiver.recv(cx)?;
-        admitted_stdio_frame(&receiver)
+        receiver.recv_with_source(cx)
     }
 }
 
@@ -14952,18 +14927,9 @@ impl SharedStdioRecv {
         frame_deadline: Option<Instant>,
     ) -> Result<Option<(ReceivedTransportFrame, Instant)>, TransportError> {
         let mut receiver = self.0.lock().map_err(|_| TransportError::Closed)?;
-        if receiver
-            .recv_slice_or_closed(cx, slice_deadline, frame_deadline)?
-            .is_none()
-        {
-            return Ok(None);
-        }
-        let received_at = Instant::now();
-        let frame = admitted_stdio_frame(&receiver)?;
-        Ok(Some((frame, received_at)))
+        receiver.recv_slice_with_source(cx, slice_deadline, frame_deadline)
     }
 
-    #[cfg(unix)]
     fn recv_until_with_source(
         &mut self,
         cx: &Cx,
@@ -14973,25 +14939,7 @@ impl SharedStdioRecv {
         // The transport preserves the elected read outcome, including partial
         // frame deadlines. A polling slice expiring after EOF cannot relabel
         // that closure as a request timeout.
-        receiver.recv_until_or_closed(cx, deadline)?;
-        let received_at = Instant::now();
-        let frame = admitted_stdio_frame(&receiver)?;
-        Ok((frame, received_at))
-    }
-
-    #[cfg(not(unix))]
-    fn recv_until_with_source(
-        &mut self,
-        cx: &Cx,
-        deadline: Option<Instant>,
-    ) -> Result<(ReceivedTransportFrame, Instant), TransportError> {
-        // std::process::ChildStdout exposes no portable safe readiness
-        // primitive. Keep the existing frame-boundary deadline behavior.
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(TransportError::ReceiveDeadlineExceeded);
-        }
-        self.recv_with_source(cx)
-            .map(|frame| (frame, Instant::now()))
+        receiver.recv_until_with_source(cx, deadline)
     }
 }
 
@@ -15144,65 +15092,30 @@ impl Transport for SelectedStdioTransport {
 
 /// Extracts a response's exact raw result source from one admitted ingress frame.
 ///
-/// The typed source-side response and raw source both originate from the same
-/// bounded [`ReceivedTransportFrame`], so no caller can attach a reordered or
-/// otherwise mismatched sidecar to a separately decoded response. The supplied
-/// response is retained only to detect a stale stdio reuse-buffer race.
+/// Check the caller's typed view against the immutable frame before taking
+/// the exact result text from that frame.
 fn raw_result_from_admitted_response(
     response: &JsonRpcResponse,
     frame: ReceivedTransportFrame,
     transport_name: &str,
 ) -> McpResult<Option<String>> {
-    let (message, source) = frame.into_parts();
-    let JsonRpcMessage::Response(source_response) = message else {
+    let JsonRpcMessage::Response(source_response) = frame.message() else {
         return Err(McpError::internal_error(format!(
             "Admitted {transport_name} ingress frame was not a JSON-RPC response"
         )));
     };
-    if &source_response != response {
+    if source_response != response {
         return Err(McpError::internal_error(format!(
             "Typed {transport_name} response differs from its admitted source frame"
         )));
     }
-    let admission = decode_strict_jsonrpc_response(&source, source.len()).map_err(|_| {
-        McpError::internal_error(format!(
+    let raw_result = frame.raw_result();
+    if raw_result.is_some() != response.result.is_some() {
+        return Err(McpError::internal_error(format!(
             "Admitted {transport_name} response could not retain its raw result"
-        ))
-    })?;
-    if admission.response() != response {
-        return Err(McpError::internal_error(format!(
-            "Typed {transport_name} response differs from its admitted source frame"
         )));
     }
-    Ok(admission.into_parts().1)
-}
-
-fn admitted_stdio_frame(
-    transport: &StdioRecvHalf<ChildStdout>,
-) -> Result<ReceivedTransportFrame, TransportError> {
-    let source = transport
-        .last_received_frame()
-        .ok_or_else(|| {
-            TransportError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "stdio receive completed without an admitted source frame",
-            ))
-        })?
-        .to_vec()
-        .into_boxed_slice();
-    ReceivedTransportFrame::admit(source)
-}
-
-#[cfg(unix)]
-fn recv_child_transport(
-    transport: &mut StdioRecvHalf<ChildStdout>,
-    cx: &Cx,
-    deadline: Option<Instant>,
-) -> Result<(ReceivedTransportFrame, Instant), TransportError> {
-    transport.recv_until_or_closed(cx, deadline)?;
-    let received_at = Instant::now();
-    let frame = admitted_stdio_frame(transport)?;
-    Ok((frame, received_at))
+    Ok(raw_result.map(str::to_owned))
 }
 
 fn recv_shared_child_transport(
@@ -15211,25 +15124,7 @@ fn recv_shared_child_transport(
     deadline: Option<Instant>,
 ) -> Result<(ReceivedTransportFrame, Instant), TransportError> {
     let mut receiver = transport.lock().map_err(|_| TransportError::Closed)?;
-    recv_child_transport(&mut receiver, cx, deadline)
-}
-
-#[cfg(not(unix))]
-fn recv_child_transport(
-    transport: &mut StdioRecvHalf<ChildStdout>,
-    cx: &Cx,
-    deadline: Option<Instant>,
-) -> Result<(ReceivedTransportFrame, Instant), TransportError> {
-    // std::process::ChildStdout exposes no portable safe readiness primitive.
-    // Keep the limitation explicit: non-Unix cancellation/deadlines are
-    // observed at frame boundaries, but cannot interrupt a blocking pipe read.
-    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-        return Err(TransportError::ReceiveDeadlineExceeded);
-    }
-    transport.recv(cx)?;
-    let received_at = Instant::now();
-    let frame = admitted_stdio_frame(transport)?;
-    Ok((frame, received_at))
+    receiver.recv_until_with_source(cx, deadline)
 }
 
 #[cfg(unix)]
@@ -21979,8 +21874,14 @@ impl StdioRequestExecutor {
         owns
     }
 
-    fn drive_frame(&self, cx: &Cx, frame: ReceivedTransportFrame) -> McpResult<()> {
-        self.executor.drive_frame(cx, frame)
+    fn drive_frame(
+        &self,
+        cx: &Cx,
+        frame: ReceivedTransportFrame,
+        received_at: Instant,
+    ) -> McpResult<()> {
+        self.executor
+            .drive_frame_observed(cx, frame, Some(received_at))
     }
 
     fn fail_connection(&self, error: McpError) {
@@ -24927,7 +24828,7 @@ impl Client {
         executor
             .service_at(cx, received_at)
             .map_err(|error| self.terminate_connection(error))?;
-        self.process_selected_ingress_frame(cx, frame)?;
+        self.process_selected_ingress_frame(cx, frame, received_at)?;
         if let Err(error) = self.drain_completed_reverse_callbacks() {
             return Err(self.terminate_connection(error));
         }
@@ -25631,8 +25532,7 @@ impl Client {
             return Ok(Some(ModernServerNotification::Retained));
         }
 
-        let raw_params = raw_notification_params_from_frame(frame.source())?;
-        let notification = decode_final_server_notification(request, raw_params.as_deref())
+        let notification = decode_final_server_notification(request, frame.raw_params())
             .map_err(|error| {
                 self.terminate_connection(McpError::invalid_request(format!(
                     "Invalid final server notification: {error}"
@@ -26301,7 +26201,12 @@ impl Client {
         };
         *admitted_ingress = true;
         if let Some(source) = deadlines.expired_at(received_at) {
-            return Err(self.finish_timeout_after_complete_frame(&expected_id, frame, source));
+            return Err(self.finish_timeout_after_complete_frame(
+                &expected_id,
+                frame,
+                received_at,
+                source,
+            ));
         }
         if let Err(error) = validate_inbound_typed_message(frame.message()) {
             return Err(self.terminate_connection(error));
@@ -26309,7 +26214,7 @@ impl Client {
 
         if matches!(frame.message(), JsonRpcMessage::Response(_)) {
             let route = self
-                .route_received_response(frame)
+                .route_received_response(frame, received_at)
                 .map_err(|error| self.terminate_connection(error))?;
             if matches!(
                 route,
@@ -26822,7 +26727,8 @@ impl Client {
                 let receive_deadline = self.reverse_callback_poll_deadline(
                     pagination.map_or(deadline, |pagination| deadline.min(pagination.deadline)),
                 );
-                let (frame, _) = match self.recv_next_child_frame(&cx, Some(receive_deadline)) {
+                let received = self.recv_next_child_frame(&cx, Some(receive_deadline));
+                let (frame, received_at) = match received {
                     Ok(received) => received,
                     Err(TransportError::ReceiveDeadlineExceeded) if !self.transport_is_closed() => {
                         if let Some(pagination) = pagination {
@@ -26842,7 +26748,7 @@ impl Client {
                         return Err(self.terminate_stdio_transport_error(error));
                     }
                 };
-                self.process_selected_ingress_frame(&cx, frame)?;
+                self.process_selected_ingress_frame(&cx, frame, received_at)?;
             }
         }
 
@@ -27299,13 +27205,14 @@ impl Client {
         &mut self,
         cx: &Cx,
         frame: ReceivedTransportFrame,
+        received_at: Instant,
     ) -> McpResult<()> {
         if let Err(error) = validate_inbound_typed_message(frame.message()) {
             return Err(self.terminate_connection(error));
         }
         if matches!(frame.message(), JsonRpcMessage::Response(_)) {
             let route = self
-                .route_received_response(frame)
+                .route_received_response(frame, received_at)
                 .map_err(|error| self.terminate_connection(error))?;
             if matches!(
                 route,
@@ -27326,7 +27233,7 @@ impl Client {
                 && executor.owns_selected_stdio_notification(request)
             {
                 executor
-                    .drive_frame(cx, frame)
+                    .drive_frame(cx, frame, received_at)
                     .map_err(|error| self.terminate_connection(error))?;
                 return Ok(());
             }
@@ -27611,6 +27518,7 @@ impl Client {
     fn route_received_response(
         &mut self,
         frame: ReceivedTransportFrame,
+        received_at: Instant,
     ) -> McpResult<ResponseRoute> {
         let JsonRpcMessage::Response(response) = frame.message() else {
             return Err(McpError::internal_error(
@@ -27628,7 +27536,7 @@ impl Client {
             // and prevents a generic owner from entering the older sequential
             // response registry.
             let cx = self.cx.clone();
-            executor.drive_frame(&cx, frame)?;
+            executor.drive_frame(&cx, frame, received_at)?;
             return Ok(ResponseRoute::Delivered);
         }
         let response = response.clone();
@@ -27640,6 +27548,7 @@ impl Client {
         &mut self,
         request_id: &RequestId,
         frame: ReceivedTransportFrame,
+        received_at: Instant,
         source: RequestTimeoutSource,
     ) -> McpError {
         let timeout = request_timeout_error(source);
@@ -27655,7 +27564,7 @@ impl Client {
         }
 
         if matches!(frame.message(), JsonRpcMessage::Response(_)) {
-            let route = match self.route_received_response(frame) {
+            let route = match self.route_received_response(frame, received_at) {
                 Ok(route) => route,
                 Err(error) => {
                     let _ = self.terminate_connection(error);
@@ -27681,7 +27590,7 @@ impl Client {
                 && executor.owns_selected_stdio_notification(request)
             {
                 let cx = self.cx.clone();
-                if let Err(error) = executor.drive_frame(&cx, frame) {
+                if let Err(error) = executor.drive_frame(&cx, frame, received_at) {
                     let _ = self.terminate_connection(error);
                 }
                 return timeout;
@@ -27831,7 +27740,12 @@ impl Client {
                 }
             };
             if let Some(kind) = deadlines.expired_at(received_at) {
-                return Err(self.finish_timeout_after_complete_frame(&expected_id, frame, kind));
+                return Err(self.finish_timeout_after_complete_frame(
+                    &expected_id,
+                    frame,
+                    received_at,
+                    kind,
+                ));
             }
             if let Err(error) = validate_inbound_typed_message(frame.message()) {
                 return Err(self.terminate_connection(error));
@@ -27842,7 +27756,7 @@ impl Client {
                 // waiters and never lets an unknown/missing ID consume this
                 // request's response slot.
                 let route = self
-                    .route_received_response(frame)
+                    .route_received_response(frame, received_at)
                     .map_err(|error| self.terminate_connection(error))?;
                 if matches!(
                     route,
@@ -27863,7 +27777,7 @@ impl Client {
                     && executor.owns_selected_stdio_notification(request)
                 {
                     executor
-                        .drive_frame(cx, frame)
+                        .drive_frame(cx, frame, received_at)
                         .map_err(|error| self.terminate_connection(error))?;
                     continue;
                 }
@@ -28038,7 +27952,12 @@ impl Client {
                 }
             };
             if let Some(kind) = deadlines.expired_at(received_at) {
-                return Err(self.finish_timeout_after_complete_frame(&expected_id, frame, kind));
+                return Err(self.finish_timeout_after_complete_frame(
+                    &expected_id,
+                    frame,
+                    received_at,
+                    kind,
+                ));
             }
             if let Err(error) = validate_inbound_typed_message(frame.message()) {
                 return Err(self.terminate_connection(error));
@@ -28046,7 +27965,7 @@ impl Client {
 
             if matches!(frame.message(), JsonRpcMessage::Response(_)) {
                 let route = self
-                    .route_received_response(frame)
+                    .route_received_response(frame, received_at)
                     .map_err(|error| self.terminate_connection(error))?;
                 if matches!(
                     route,
@@ -28067,7 +27986,7 @@ impl Client {
                     && executor.owns_selected_stdio_notification(request)
                 {
                     executor
-                        .drive_frame(&cx, frame)
+                        .drive_frame(&cx, frame, received_at)
                         .map_err(|error| self.terminate_connection(error))?;
                     continue;
                 }
@@ -28165,25 +28084,15 @@ impl Client {
                 }
 
                 if is_final_server_notification_method(request) {
-                    let raw_params = match raw_notification_params_from_frame(frame.source()) {
-                        Ok(raw_params) => raw_params,
-                        Err(_) => {
-                            return Err(self.terminate_connection(
-                                subscription_listener_protocol_error(
-                                    "Subscription listener lost raw final notification params",
-                                ),
-                            ));
-                        }
-                    };
                     let notification =
-                        match decode_final_server_notification(request, raw_params.as_deref()) {
+                        match decode_final_server_notification(request, frame.raw_params()) {
                             Ok(notification) => notification,
                             Err(_) => {
                                 return Err(self.terminate_connection(
-                                subscription_listener_protocol_error(
-                                    "Subscription listener received an invalid final notification",
-                                ),
-                            ));
+                                    subscription_listener_protocol_error(
+                                        "Subscription listener received an invalid final notification",
+                                    ),
+                                ));
                             }
                         };
                     let subscription_id = subscription_notification_request_id(&notification)
@@ -29688,7 +29597,12 @@ impl Client {
                 }
             };
             if let Some(kind) = deadlines.expired_at(received_at) {
-                return Err(self.finish_timeout_after_complete_frame(&expected_id, frame, kind));
+                return Err(self.finish_timeout_after_complete_frame(
+                    &expected_id,
+                    frame,
+                    received_at,
+                    kind,
+                ));
             }
             if let Err(error) = validate_inbound_typed_message(frame.message()) {
                 return Err(self.terminate_connection(error));
@@ -29696,7 +29610,7 @@ impl Client {
 
             if matches!(frame.message(), JsonRpcMessage::Response(_)) {
                 let route = self
-                    .route_received_response(frame)
+                    .route_received_response(frame, received_at)
                     .map_err(|error| self.terminate_connection(error))?;
                 if matches!(
                     route,
@@ -29717,7 +29631,7 @@ impl Client {
                     && executor.owns_selected_stdio_notification(request)
                 {
                     executor
-                        .drive_frame(&cx, frame)
+                        .drive_frame(&cx, frame, received_at)
                         .map_err(|error| self.terminate_connection(error))?;
                     continue;
                 }
@@ -54072,6 +53986,24 @@ exec sleep 2
     }
 
     #[test]
+    fn admitted_result_requires_the_original_typed_response() {
+        let text = br#"{"jsonrpc":"2.0","id":61,"result": { "z":1E0, "a":2 }}"#;
+        let frame = ReceivedTransportFrame::admit(text.as_slice()).unwrap();
+        let JsonRpcMessage::Response(response) = frame.message() else {
+            panic!("expected response")
+        };
+        let mut stale = response.clone();
+        stale.id = Some(RequestId::Number(62));
+        assert!(raw_result_from_admitted_response(&stale, frame.clone(), "memory").is_err());
+        stale = response.clone();
+        stale.result = Some(serde_json::Value::Null);
+        assert!(raw_result_from_admitted_response(&stale, frame.clone(), "memory").is_err());
+        let source = raw_result_from_admitted_response(response, frame.clone(), "memory").unwrap();
+        assert_eq!(source.as_deref(), Some(r#"{ "z":1E0, "a":2 }"#));
+        assert_eq!(frame.source(), text);
+    }
+
+    #[test]
     fn client_receive_half_preserves_memory_source_from_one_admission() {
         use fastmcp_transport::memory::create_memory_transport_pair;
 
@@ -68298,13 +68230,14 @@ exec sleep 30
             .expect("register unrelated owner");
 
         let recv_cx = Cx::for_request();
-        let (unrelated_frame, _) = client
+        let (unrelated_frame, received_at) = client
             .recv_next_child_frame(&recv_cx, Some(Instant::now() + Duration::from_secs(2)))
             .expect("scripted unrelated response arrives with its source frame");
 
         let timeout = client.finish_timeout_after_complete_frame(
             &timed_out_id,
             unrelated_frame,
+            received_at,
             RequestTimeoutSource::Idle,
         );
 
@@ -68356,6 +68289,7 @@ exec sleep 30
         let timeout = client.finish_timeout_after_complete_frame(
             &timed_out_id,
             late_ping,
+            Instant::now(),
             RequestTimeoutSource::Idle,
         );
 
@@ -68826,14 +68760,32 @@ exec sleep 30
     }
 
     #[test]
+    fn notification_ingress_distinguishes_null_missing_and_ambiguous_params() {
+        for (fields, expected) in [
+            ("", None),
+            (r#","p\u0061rams":null"#, Some("null")),
+        ] {
+            let input = format!(r#"{{"jsonrpc":"2.0","method":"notifications/progress"{fields}}}"#);
+            let frame = ReceivedTransportFrame::admit(input.as_bytes()).unwrap();
+            let JsonRpcMessage::Request(request) = frame.message() else {
+                panic!("expected progress notification")
+            };
+            assert_eq!(frame.raw_params(), expected);
+            assert!(decode_final_server_notification(request, frame.raw_params()).is_err());
+        }
+        let duplicate = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":null,"p\u0061rams":{"progressToken":"exact","progress":1}}"#;
+        assert!(ReceivedTransportFrame::admit(duplicate.as_slice()).is_err());
+    }
+
+    #[test]
     fn modern_progress_ingress_retains_decimal_and_exponent_lexemes() {
         let frame = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"exact","progress":1.20e+4,"total":12000.0}}"#;
-        let request: JsonRpcRequest =
-            serde_json::from_slice(frame).expect("modern progress frame decodes structurally");
-        let raw_params = raw_notification_params_from_frame(frame)
-            .expect("client retains the exact notification params source")
-            .expect("modern progress has params");
-        let notification = decode_final_server_notification(&request, Some(&raw_params))
+        let frame = ReceivedTransportFrame::admit(frame.as_slice()).unwrap();
+        let JsonRpcMessage::Request(request) = frame.message() else {
+            panic!("expected progress notification")
+        };
+        let raw_params = frame.raw_params().expect("modern progress has params");
+        let notification = decode_final_server_notification(request, Some(raw_params))
             .expect("exact decimal and exponent progress are admitted on client ingress");
         let ServerNotification::Progress(params) = notification else {
             panic!("modern progress frame selects the exact final progress branch");
@@ -68848,13 +68800,12 @@ exec sleep 30
     #[test]
     fn modern_progress_ingress_rejects_total_below_progress() {
         let frame = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"exact","progress":1.20e+4,"total":11999.0}}"#;
-        let request: JsonRpcRequest = serde_json::from_slice(frame)
-            .expect("one-variable over-total frame decodes structurally");
-        let raw_params = raw_notification_params_from_frame(frame)
-            .expect("client retains the exact notification params source")
-            .expect("modern progress has params");
-
-        let notification = decode_final_server_notification(&request, Some(&raw_params))
+        let frame = ReceivedTransportFrame::admit(frame.as_slice()).unwrap();
+        let JsonRpcMessage::Request(request) = frame.message() else {
+            panic!("expected progress notification")
+        };
+        let raw_params = frame.raw_params().expect("modern progress has params");
+        let notification = decode_final_server_notification(request, Some(raw_params))
             .expect("the final progress schema does not order progress and total");
         assert!(
             matches!(
@@ -78117,12 +78068,14 @@ while IFS= read -r unexpected; do exit 19; done
                     br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"race","progress":1.20e+4}}"#.to_vec(),
                 )
                 .unwrap(),
+                Instant::now(),
             )
             .unwrap();
         executor
             .drive_frame(
                 &cx,
                 ReceivedTransportFrame::admit(result.to_string().into_bytes()).unwrap(),
+                Instant::now(),
             )
             .unwrap();
         let cancellation = McpRequestCancellation::new();
@@ -79020,6 +78973,7 @@ IFS= read -r end
                                     .into_bytes(),
                             )
                             .unwrap(),
+                            Instant::now(),
                         )
                         .unwrap();
                     assert_eq!(
@@ -79118,7 +79072,7 @@ IFS= read -r end
             .expect("the terminal response is admitted before cancellation");
         assert_eq!(
             client
-                .route_received_response(frame)
+                .route_received_response(frame, Instant::now())
                 .expect("the stdio reader routes the committed terminal response"),
             ResponseRoute::Delivered
         );

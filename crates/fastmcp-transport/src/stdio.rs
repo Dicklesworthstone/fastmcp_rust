@@ -65,8 +65,9 @@ use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 
 use crate::async_io::{AsyncLineReader, AsyncStdout, BoundedLineReadError};
 use crate::{
-    ClientTransportRecvHalf, Codec, CodecError, ReceivedTransportFrame, SendPermit, Transport,
-    TransportError, TransportRecvHalf, TransportSendError, TransportSendHalf, TwoPhaseTransport,
+    ClientTransportRecvHalf, Codec, CodecError, MAX_CLIENT_TRANSPORT_SOURCE_BYTES,
+    ReceivedTransportFrame, SendPermit, Transport, TransportError, TransportRecvHalf,
+    TransportSendError, TransportSendHalf, TwoPhaseTransport,
 };
 
 mod asynchronous;
@@ -113,6 +114,7 @@ pub struct StdioTransport<R, W> {
     writer: Option<W>,
     codec: Codec,
     line_buffer: Vec<u8>,
+    last_body: Option<std::ops::Range<usize>>,
     line_in_progress: bool,
     closed: bool,
 }
@@ -128,6 +130,7 @@ impl<R: Read, W: Write> StdioTransport<R, W> {
             writer: Some(writer),
             codec: Codec::new(),
             line_buffer: Vec::with_capacity(4096),
+            last_body: None,
             line_in_progress: false,
             closed: false,
         }
@@ -147,6 +150,7 @@ impl<R: Read, W: Write> StdioTransport<R, W> {
             writer,
             codec,
             line_buffer,
+            last_body,
             line_in_progress,
             closed,
         } = self;
@@ -161,6 +165,7 @@ impl<R: Read, W: Write> StdioTransport<R, W> {
                     writer: Some(std::io::sink()),
                     codec,
                     line_buffer,
+                    last_body,
                     line_in_progress,
                     closed,
                 },
@@ -200,7 +205,8 @@ impl<R: Read, W: Write> StdioTransport<R, W> {
     #[must_use]
     pub fn last_received_frame(&self) -> Option<&[u8]> {
         let frame_len = self.frame_len();
-        (!self.line_in_progress && frame_len != 0).then(|| &self.line_buffer[..frame_len])
+        (!self.closed && !self.line_in_progress && frame_len != 0)
+            .then(|| &self.line_buffer[..frame_len])
     }
 
     /// Receives one blocking frame and reports its decode-completion instant.
@@ -465,6 +471,7 @@ impl<R: Read, W: Write> StdioTransport<R, W> {
             return Err(TransportError::Closed);
         }
 
+        self.last_body = None;
         loop {
             let frame_len = match self.read_line_with_readiness(
                 cx,
@@ -489,13 +496,20 @@ impl<R: Read, W: Write> StdioTransport<R, W> {
                 continue;
             }
 
-            let message = self
-                .codec
-                .decode_complete_message(&self.line_buffer[..frame_len])?;
+            let (message, body) = match self.codec.decode_frame(&self.line_buffer[..frame_len]) {
+                Ok(decoded) => decoded,
+                Err(error) => {
+                    // The next line is still aligned, but this one did not
+                    // pass admission and must never be exposed as a source.
+                    self.line_buffer.clear();
+                    return Err(error.into());
+                }
+            };
             let completed_at = Instant::now();
             if let Err(error) = stdio_checkpoint(cx) {
                 return Err(self.latch_consumed_read_failure(error));
             }
+            self.last_body = body;
             return Ok((message, completed_at));
         }
     }
@@ -1013,17 +1027,57 @@ impl<R: Read> StdioRecvHalf<R> {
     /// ordinary typed message necessarily normalizes.
     #[must_use]
     pub fn last_received_frame(&self) -> Option<&[u8]> {
+        if self.is_closed() {
+            return None;
+        }
         self.transport.last_received_frame()
     }
-}
 
-impl<R: Read> TransportRecvHalf for StdioRecvHalf<R> {
-    fn recv(&mut self, cx: &Cx) -> Result<JsonRpcMessage, TransportError> {
+    // Only called with the message returned by the immediately preceding
+    // successful read under the same exclusive borrow of the receive half.
+    fn snapshot_frame(
+        &self,
+        message: JsonRpcMessage,
+    ) -> Result<ReceivedTransportFrame, TransportError> {
+        let source = self
+            .transport
+            .last_received_frame()
+            .ok_or(TransportError::Closed)?;
+        if source.len() > MAX_CLIENT_TRANSPORT_SOURCE_BYTES {
+            return Err(CodecError::MessageTooLarge(source.len()).into());
+        }
+        Ok(ReceivedTransportFrame {
+            message,
+            source: Box::from(source),
+            body: self.transport.last_body.clone(),
+        })
+    }
+
+    /// Reads a frame when the deadline has not already expired. Without Unix
+    /// descriptor readiness a blocking read cannot be interrupted. Record the
+    /// observation at the frame boundary before copying the input buffer.
+    #[cfg(not(unix))]
+    pub fn recv_until_with_source(
+        &mut self,
+        cx: &Cx,
+        deadline: Option<Instant>,
+    ) -> Result<(ReceivedTransportFrame, Instant), TransportError> {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(TransportError::ReceiveDeadlineExceeded);
+        }
+        let (message, completed_at) = self.recv_with_completion(cx)?;
+        Ok((self.snapshot_frame(message)?, completed_at))
+    }
+
+    fn recv_with_completion(
+        &mut self,
+        cx: &Cx,
+    ) -> Result<(JsonRpcMessage, Instant), TransportError> {
         if self.is_closed() {
             return Err(TransportError::Closed);
         }
 
-        let result = self.transport.recv(cx);
+        let result = self.transport.recv_with_completion(cx);
         if !self.transport.line_in_progress || self.transport.is_closed() {
             self.partial_frame_deadline = None;
         }
@@ -1039,6 +1093,12 @@ impl<R: Read> TransportRecvHalf for StdioRecvHalf<R> {
         }
         result
     }
+}
+
+impl<R: Read> TransportRecvHalf for StdioRecvHalf<R> {
+    fn recv(&mut self, cx: &Cx) -> Result<JsonRpcMessage, TransportError> {
+        self.recv_with_completion(cx).map(|(message, _)| message)
+    }
 
     fn close(&mut self, cx: &Cx) -> Result<(), TransportError> {
         self.terminal.store(true, Ordering::Release);
@@ -1049,18 +1109,8 @@ impl<R: Read> TransportRecvHalf for StdioRecvHalf<R> {
 
 impl<R: Read + Send> ClientTransportRecvHalf for StdioRecvHalf<R> {
     fn recv_with_source(&mut self, cx: &Cx) -> Result<ReceivedTransportFrame, TransportError> {
-        self.recv(cx)?;
-        let source = self
-            .last_received_frame()
-            .ok_or_else(|| {
-                TransportError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "stdio receive completed without an admitted source frame",
-                ))
-            })?
-            .to_vec()
-            .into_boxed_slice();
-        ReceivedTransportFrame::admit(source)
+        let message = self.recv(cx)?;
+        self.snapshot_frame(message)
     }
 }
 
@@ -1108,6 +1158,34 @@ impl<R: Read + AsFd> StdioRecvHalf<R> {
         deadline: Option<Instant>,
     ) -> Result<JsonRpcMessage, TransportError> {
         self.recv_until_or_closed_with_policy(cx, deadline, false)
+            .map(|(message, _)| message)
+    }
+
+    /// Like [`Self::recv_until_or_closed`], retaining the admitted frame.
+    /// Returns the decode instant, before the last checkpoint and buffer copy.
+    pub fn recv_until_with_source(
+        &mut self,
+        cx: &Cx,
+        deadline: Option<Instant>,
+    ) -> Result<(ReceivedTransportFrame, Instant), TransportError> {
+        let (message, completed_at) = self.recv_until_or_closed_with_policy(cx, deadline, false)?;
+        Ok((self.snapshot_frame(message)?, completed_at))
+    }
+
+    /// Like [`Self::recv_slice_or_closed`], retaining only complete frames.
+    /// A polling boundary never publishes the partial line.
+    pub fn recv_slice_with_source(
+        &mut self,
+        cx: &Cx,
+        slice_deadline: Instant,
+        frame_deadline: Option<Instant>,
+    ) -> Result<Option<(ReceivedTransportFrame, Instant)>, TransportError> {
+        let Some((message, completed_at)) =
+            self.recv_slice_with_completion(cx, slice_deadline, frame_deadline)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((self.snapshot_frame(message)?, completed_at)))
     }
 
     /// Receives for one cooperative polling turn, retaining a bounded prefix.
@@ -1128,6 +1206,16 @@ impl<R: Read + AsFd> StdioRecvHalf<R> {
         slice_deadline: Instant,
         frame_deadline: Option<Instant>,
     ) -> Result<Option<JsonRpcMessage>, TransportError> {
+        self.recv_slice_with_completion(cx, slice_deadline, frame_deadline)
+            .map(|frame| frame.map(|(message, _)| message))
+    }
+
+    fn recv_slice_with_completion(
+        &mut self,
+        cx: &Cx,
+        slice_deadline: Instant,
+        frame_deadline: Option<Instant>,
+    ) -> Result<Option<(JsonRpcMessage, Instant)>, TransportError> {
         let hard_deadline = match (self.partial_frame_deadline, frame_deadline) {
             (Some(retained), Some(current)) => Some(retained.min(current)),
             (retained, current) => retained.or(current),
@@ -1150,7 +1238,7 @@ impl<R: Read + AsFd> StdioRecvHalf<R> {
         cx: &Cx,
         deadline: Option<Instant>,
         retain_on_slice_expiry: bool,
-    ) -> Result<JsonRpcMessage, TransportError> {
+    ) -> Result<(JsonRpcMessage, Instant), TransportError> {
         if self.is_closed() {
             return Err(TransportError::Closed);
         }
@@ -1168,8 +1256,7 @@ impl<R: Read + AsFd> StdioRecvHalf<R> {
             .transport
             .recv_until_or_stopped_with_policy(cx, deadline, retain_on_slice_expiry, || {
                 terminal.load(Ordering::Acquire)
-            })
-            .map(|(message, _completed_at)| message);
+            });
         if !self.transport.line_in_progress || self.transport.is_closed() {
             self.partial_frame_deadline = None;
         }
@@ -2546,6 +2633,37 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn polling_and_until_source_reads_keep_frame_boundaries() {
+        let (mut peer, stream) = UnixStream::pair().unwrap();
+        let (mut reader, _writer) = StdioTransport::new(stream, Vec::new()).into_split();
+        let cx = Cx::for_testing();
+        let start = Instant::now();
+        let hard = start + Duration::from_secs(2);
+        peer.write_all(br#"{"jsonrpc":"2.0","id":7,"result":1."#).unwrap();
+        assert!(
+            reader
+                .recv_slice_with_source(&cx, start + Duration::from_millis(5), Some(hard))
+                .unwrap()
+                .is_none()
+        );
+        assert!(reader.last_received_frame().is_none());
+        peer.write_all(b"20E+4}\r\n{\"jsonrpc\":\"2.0\",\"method\":\"n\",\"params\":null}\n")
+            .unwrap();
+        let (first, received) = reader.recv_until_with_source(&cx, Some(hard)).unwrap();
+        let (second, next) = reader
+            .recv_slice_with_source(&cx, hard, Some(hard))
+            .unwrap()
+            .unwrap();
+        assert!(start <= received && received <= next && next <= Instant::now());
+        assert_eq!(first.raw_result(), Some("1.20E+4"));
+        assert!(first.raw_params().is_none());
+        assert_eq!(second.raw_params(), Some("null"));
+        assert!(second.raw_result().is_none());
+        assert_eq!(reader.last_received_frame(), Some(second.source()));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn recv_slice_retains_partial_frame_and_exact_source() {
         let (mut peer, reader) = UnixStream::pair().unwrap();
         let (mut receiver, _sender) = StdioTransport::new(reader, Vec::new()).into_split();
@@ -3241,6 +3359,31 @@ mod tests {
             panic!("expected split output response");
         };
         assert_eq!(response.id, Some(fastmcp_protocol::RequestId::Number(1)));
+    }
+
+    #[test]
+    fn source_receive_does_not_publish_refused_lines() {
+        let first = r#"{"jsonrpc":"2.0","id":1,"result": 1.20E+4}"#;
+        let bad = r#"{"jsonrpc":"2.0","id":1,"result": 1.20E+4,"result":null}"#;
+        let last = r#"{"jsonrpc":"2.0","method":"n","params":null}"#;
+        let input = format!("{first}\r\n{bad}\n{last}\n");
+        let (mut reader, _writer) =
+            StdioTransport::new(Cursor::new(input.into_bytes()), Vec::new()).into_split();
+        let cx = Cx::for_testing();
+        let saved = reader.recv_with_source(&cx).unwrap();
+        assert_eq!(reader.last_received_frame(), Some(first.as_bytes()));
+        assert_eq!(saved.raw_result(), Some("1.20E+4"));
+        assert!(matches!(
+            reader.recv_with_source(&cx),
+            Err(TransportError::Codec(CodecError::InvalidMessage { .. }))
+        ));
+        assert!(reader.last_received_frame().is_none());
+        let received = reader.recv_with_source(&cx).unwrap();
+        assert_eq!(reader.last_received_frame(), Some(last.as_bytes()));
+        assert_eq!(received.raw_params(), Some("null"));
+        assert!(received.raw_result().is_none());
+        assert_eq!(saved.source(), first.as_bytes());
+        assert_eq!(saved.raw_result(), Some("1.20E+4"));
     }
 
     #[test]

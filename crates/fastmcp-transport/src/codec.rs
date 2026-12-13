@@ -826,43 +826,49 @@ impl Codec {
     /// violates the bounded JSON admission policy, or is not a JSON-RPC
     /// message.
     pub fn decode_complete_message(&self, frame: &[u8]) -> Result<JsonRpcMessage, CodecError> {
-        self.decode_frame(frame)
-            .map(|(message, _)| message)
+        self.decode_frame(frame).map(|(message, _)| message)
     }
 
-    /// Decodes one complete frame like [`Self::decode_complete_message`] and
-    /// also returns a request's exact `params` source from that single decode.
-    pub(crate) fn decode_complete_message_retaining_raw_params(
+    /// Retain only a span into the caller's frame. The admitted envelope
+    /// has unique, decoded member names and cannot mix both directions.
+    pub(crate) fn decode_frame(
         &self,
         frame: &[u8],
-    ) -> Result<(JsonRpcMessage, Option<String>), CodecError> {
-        self.decode_frame(frame)
-            .map(|(message, source)| (message, source.map(str::to_owned)))
+    ) -> Result<(JsonRpcMessage, Option<std::ops::Range<usize>>), CodecError> {
+        self.decode_classified(frame, |envelope, kind| {
+            let (message, field) = match kind {
+                InvalidMessageKind::Request => {
+                    let (request, _) = envelope.decode_request()?;
+                    (JsonRpcMessage::Request(request), "params")
+                }
+                InvalidMessageKind::Response => {
+                    let (response, _) = envelope.decode_response()?;
+                    (JsonRpcMessage::Response(response), "result")
+                }
+            };
+            let body = envelope
+                .members()
+                .iter()
+                .find(|member| member.name == field)
+                .map(|member| member.value.clone());
+            Ok((message, body))
+        })
     }
 
-    fn decode_frame<'a>(
+    /// Run the selected typed decoder on the same checked frame, preserving
+    /// the direction and recoverable request ID for every typed error.
+    pub(crate) fn decode_classified<T>(
         &self,
-        frame: &'a [u8],
-    ) -> Result<(JsonRpcMessage, Option<&'a str>), CodecError> {
+        frame: &[u8],
+        decode: impl FnOnce(
+            &AdmittedJsonRpcEnvelope<'_>,
+            InvalidMessageKind,
+        ) -> serde_json::Result<T>,
+    ) -> Result<T, CodecError> {
         let (envelope, admission) = self.admit_complete_frame(frame, None)?;
-        match admission.kind {
-            InvalidMessageKind::Request => envelope
-                .decode_request()
-                .map(|(request, raw_params)| (JsonRpcMessage::Request(request), raw_params))
-                .map_err(|error| {
-                    typed_message_codec_error(
-                        error,
-                        InvalidMessageKind::Request,
-                        admission.request_id,
-                    )
-                }),
-            InvalidMessageKind::Response => envelope
-                .decode_response()
-                .map(|(response, _)| (JsonRpcMessage::Response(response), None))
-                .map_err(|error| {
-                    typed_message_codec_error(error, InvalidMessageKind::Response, None)
-                }),
-        }
+        decode(&envelope, admission.kind).map_err(|error| {
+            typed_message_codec_error(error, admission.kind, admission.request_id)
+        })
     }
 
     /// Decodes one complete JSON-RPC request frame.
@@ -1767,10 +1773,8 @@ mod tests {
             let request = codec.decode_complete_request(bytes).unwrap();
             assert_eq!(request.params, Some(expected));
             let ordinary = codec.decode_complete_message(bytes).unwrap();
-            let (retained, source) = codec
-                .decode_complete_message_retaining_raw_params(bytes)
-                .unwrap();
-            assert_eq!(source.as_deref(), Some(token));
+            let (retained, source) = codec.decode_frame(bytes).unwrap();
+            assert_eq!(source.map(|range| &text[range]), Some(token));
             for message in [ordinary, retained] {
                 let JsonRpcMessage::Request(decoded) = message else {
                     panic!("expected request")
@@ -1781,9 +1785,7 @@ mod tests {
             }
         }
         let absent = br#"{"jsonrpc":"2.0","method":"test","id":7}"#;
-        let (message, source) = codec
-            .decode_complete_message_retaining_raw_params(absent)
-            .unwrap();
+        let (message, source) = codec.decode_frame(absent).unwrap();
         assert!(matches!(message, JsonRpcMessage::Request(r) if r.params.is_none()));
         assert!(source.is_none());
 
@@ -1792,9 +1794,7 @@ mod tests {
         for error in [
             codec.decode_complete_request(request).unwrap_err(),
             codec.decode_complete_message(request).unwrap_err(),
-            codec
-                .decode_complete_message_retaining_raw_params(request)
-                .unwrap_err(),
+            codec.decode_frame(request).unwrap_err(),
         ] {
             assert!(matches!(
                 error,

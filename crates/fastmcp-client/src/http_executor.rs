@@ -256,7 +256,7 @@ impl ModernHttpNotificationPolicy {
 
 fn classify_modern_http_request_scoped_notification(
     request: &JsonRpcRequest,
-    frame: &[u8],
+    raw_params: Option<&str>,
 ) -> Result<Option<ServerNotification>, FinalNotificationError> {
     if !is_modern_http_final_server_notification(request) {
         return Ok(None);
@@ -264,38 +264,20 @@ fn classify_modern_http_request_scoped_notification(
     if request.method == "notifications/cancelled" {
         return Ok(None);
     }
-    let raw_params = raw_final_notification_params(request, frame)?;
-    let notification = match raw_params.as_deref() {
-        Some(raw_params) => ServerNotification::decode_with_raw_params(request, raw_params),
-        None => ServerNotification::decode(request),
-    }?;
-    Ok(Some(notification))
+    decode_http_notification(request, raw_params).map(Some)
 }
 
-fn raw_final_notification_params(
+fn decode_http_notification(
     request: &JsonRpcRequest,
-    frame: &[u8],
-) -> Result<Option<String>, FinalNotificationError> {
+    raw_params: Option<&str>,
+) -> Result<ServerNotification, FinalNotificationError> {
     if request.method != NOTIFICATIONS_PROGRESS {
-        return Ok(None);
+        return ServerNotification::decode(request);
     }
-
-    #[derive(serde::Deserialize)]
-    struct RawNotificationEnvelope {
-        #[serde(default)]
-        params: Option<Box<serde_json::value::RawValue>>,
-    }
-
-    serde_json::from_slice::<RawNotificationEnvelope>(frame)
-        .map_err(|_| FinalNotificationError::InvalidParams {
-            method: NOTIFICATIONS_PROGRESS,
-        })?
-        .params
-        .map(|params| params.get().to_owned())
-        .ok_or(FinalNotificationError::InvalidParams {
-            method: NOTIFICATIONS_PROGRESS,
-        })
-        .map(Some)
+    let params = raw_params.ok_or(FinalNotificationError::InvalidParams {
+        method: NOTIFICATIONS_PROGRESS,
+    })?;
+    ServerNotification::decode_with_raw_params(request, params)
 }
 
 /// Maximum bytes admitted when digesting one HTTP-03 evaluator manifest.
@@ -2019,25 +2001,17 @@ impl ModernHttpSubscriptionListener {
         &mut self,
         event: String,
     ) -> Result<ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionListenError> {
-        let message = decode_strict_jsonrpc_message(event.as_bytes(), self.maximum_jsonrpc_bytes)
-            .map_err(ModernHttpSubscriptionListenError::JsonRpcAdmission)?;
+        let (message, source) =
+            JsonRpcMessage::decode_strict_with_source(event.as_bytes(), self.maximum_jsonrpc_bytes)
+                .map_err(ModernHttpSubscriptionListenError::JsonRpcAdmission)?;
 
         match message {
             JsonRpcMessage::Response(response) => {
                 self.stream.mark_terminal_admitted();
-                let admission =
-                    decode_strict_jsonrpc_response(event.as_bytes(), self.maximum_jsonrpc_bytes)
-                        .map_err(ModernHttpSubscriptionListenError::JsonRpcAdmission)?;
-                if admission.response() != &response {
-                    return Err(ModernHttpSubscriptionListenError::JsonRpcAdmission(
-                        JsonRpcAdmissionError::InvalidEnvelope,
-                    ));
-                }
-                let (_, raw_result) = admission.into_parts();
                 let (subscription_id, result) = decode_final_subscriptions_terminal(
                     &self.core_request,
                     response,
-                    raw_result.as_deref(),
+                    source,
                     self.request_id.clone(),
                 )?;
                 if self.accepted_filter.is_none() {
@@ -2093,15 +2067,7 @@ impl ModernHttpSubscriptionListener {
                 if request.id.is_none() && request.method == "notifications/tasks" {
                     return Err(ModernHttpSubscriptionListenError::EventOutsideAcceptedFilter);
                 }
-                let raw_params = raw_final_notification_params(&request, event.as_bytes())
-                    .map_err(ModernHttpSubscriptionListenError::NotificationAdmission)?;
-                let notification = match raw_params.as_deref() {
-                    Some(raw_params) => {
-                        ServerNotification::decode_with_raw_params(&request, raw_params)
-                    }
-                    None => ServerNotification::decode(&request),
-                }
-                .map_err(|error| {
+                let notification = decode_http_notification(&request, source).map_err(|error| {
                     // Strict notification decoding also validates reserved metadata.
                     // Preserve the listener's owner diagnostic when that validation
                     // rejects an otherwise recognizable subscription event. This
@@ -3488,14 +3454,15 @@ impl ModernHttpExtensionListener {
             .ok_or_else(|| ModernHttpFinalCoreListenError::EndOfStream {
                 framing: self.stream.end_of_stream(),
             })?;
-        match decode_strict_jsonrpc_message(event.as_bytes(), self.maximum_jsonrpc_bytes)
-            .map_err(ModernHttpFinalCoreListenError::JsonRpcAdmission)?
-        {
-            JsonRpcMessage::Response(_) => {
+        let (message, source) =
+            JsonRpcMessage::decode_strict_with_source(event.as_bytes(), self.maximum_jsonrpc_bytes)
+                .map_err(ModernHttpFinalCoreListenError::JsonRpcAdmission)?;
+        match message {
+            JsonRpcMessage::Response(response) => {
                 self.stream.mark_terminal_admitted();
                 decode_final_extension_terminal(
-                    event.as_bytes(),
-                    self.maximum_jsonrpc_bytes,
+                    response,
+                    source.map(str::to_owned),
                     &self.request_id,
                     &self.admission,
                 )
@@ -3506,25 +3473,15 @@ impl ModernHttpExtensionListener {
                     // Strict envelope admission above already bounded and
                     // duplicate-checked this frame. Retain its exact params,
                     // including explicit null, before checking the frozen owner.
-                    let mut envelope: BTreeMap<String, Box<serde_json::value::RawValue>> =
-                        serde_json::from_slice(event.as_bytes()).map_err(|_| {
-                            ModernHttpFinalCoreListenError::ExtensionAdmission(
-                                McpError::invalid_request(
-                                    "Peer HTTP extension notification is not admitted",
-                                ),
-                            )
-                        })?;
-                    let raw_params = envelope.remove("params").map(|raw| raw.get().to_owned());
                     self.admission
-                        .admit_http_stream_notification(&request, raw_params.as_deref())
+                        .admit_http_stream_notification(&request, source)
                         .map_err(ModernHttpFinalCoreListenError::ExtensionAdmission)?;
                     return Ok(Some(ModernHttpOwnedEvent::ExtensionNotification {
                         notification: request,
-                        raw_params,
+                        raw_params: source.map(str::to_owned),
                     }));
                 }
-                let notification =
-                    decode_final_http_server_notification(&request, event.as_bytes())?;
+                let notification = decode_final_http_server_notification(&request, source)?;
                 self.stream
                     .notification_policy
                     .admit(&request, &notification)
@@ -3542,15 +3499,10 @@ impl ModernHttpExtensionListener {
 
 fn decode_final_http_server_notification(
     request: &JsonRpcRequest,
-    source: &[u8],
+    raw_params: Option<&str>,
 ) -> Result<ServerNotification, ModernHttpFinalCoreListenError> {
-    let raw_params = raw_final_notification_params(request, source)
+    let notification = decode_http_notification(request, raw_params)
         .map_err(ModernHttpFinalCoreListenError::NotificationAdmission)?;
-    let notification = match raw_params.as_deref() {
-        Some(raw_params) => ServerNotification::decode_with_raw_params(request, raw_params),
-        None => ServerNotification::decode(request),
-    }
-    .map_err(ModernHttpFinalCoreListenError::NotificationAdmission)?;
     if matches!(notification, ServerNotification::Cancelled(_)) {
         return Err(ModernHttpFinalCoreListenError::ServerCancellationOnHttp);
     }
@@ -3558,14 +3510,11 @@ fn decode_final_http_server_notification(
 }
 
 fn decode_final_extension_terminal(
-    body: &[u8],
-    maximum_jsonrpc_bytes: usize,
+    response: JsonRpcResponse,
+    raw_result_source: Option<String>,
     expected_id: &RequestId,
     authority: &ClientExtensionResultAdmission,
 ) -> Result<ModernHttpOwnedEvent, ModernHttpFinalCoreListenError> {
-    let admitted = decode_strict_jsonrpc_response(body, maximum_jsonrpc_bytes)
-        .map_err(ModernHttpFinalCoreListenError::JsonRpcAdmission)?;
-    let (response, raw_result_source) = admitted.into_parts();
     if !response
         .id
         .as_ref()
@@ -3649,36 +3598,23 @@ impl ModernHttpFinalCoreListener {
             }
             Err(error) => return self.fail(ModernHttpFinalCoreListenError::Executor(error)),
         };
-        let message =
-            match decode_strict_jsonrpc_message(event.as_bytes(), self.maximum_jsonrpc_bytes) {
-                Ok(message) => message,
-                Err(error) => {
-                    return self.fail(ModernHttpFinalCoreListenError::JsonRpcAdmission(error));
-                }
-            };
+        let (message, source) = match JsonRpcMessage::decode_strict_with_source(
+            event.as_bytes(),
+            self.maximum_jsonrpc_bytes,
+        ) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                return self.fail(ModernHttpFinalCoreListenError::JsonRpcAdmission(error));
+            }
+        };
 
         match message {
             JsonRpcMessage::Response(response) => {
                 self.stream.mark_terminal_admitted();
-                let admission = match decode_strict_jsonrpc_response(
-                    event.as_bytes(),
-                    self.maximum_jsonrpc_bytes,
-                ) {
-                    Ok(admission) => admission,
-                    Err(error) => {
-                        return self.fail(ModernHttpFinalCoreListenError::JsonRpcAdmission(error));
-                    }
-                };
-                if admission.response() != &response {
-                    return self.fail(ModernHttpFinalCoreListenError::JsonRpcAdmission(
-                        JsonRpcAdmissionError::InvalidEnvelope,
-                    ));
-                }
-                let (_, raw_result) = admission.into_parts();
                 let terminal = match decode_final_core_terminal(
                     &self.core_request,
                     response,
-                    raw_result.as_deref(),
+                    source,
                     self.request_id.clone(),
                     self.tasks_result_negotiated,
                 ) {
@@ -3690,11 +3626,10 @@ impl ModernHttpFinalCoreListener {
                 Ok(Some(ModernHttpFinalCoreEvent::Terminal(terminal)))
             }
             JsonRpcMessage::Request(request) => {
-                let notification =
-                    match decode_final_http_server_notification(&request, event.as_bytes()) {
-                        Ok(notification) => notification,
-                        Err(error) => return self.fail(error),
-                    };
+                let notification = match decode_final_http_server_notification(&request, source) {
+                    Ok(notification) => notification,
+                    Err(error) => return self.fail(error),
+                };
                 if let Err(error) = self.stream.notification_policy.admit(&request, &notification) {
                     return self.fail(ModernHttpFinalCoreListenError::NotificationAdmission(error));
                 }
@@ -3902,23 +3837,15 @@ async fn listener_from_json_tasks_tool_call(
         .read_to_end(cx, maximum_jsonrpc_bytes)
         .await
         .map_err(ModernHttpFinalCoreListenError::Executor)?;
-    let message = decode_strict_jsonrpc_message(&body, maximum_jsonrpc_bytes)
+    let (message, source) = JsonRpcMessage::decode_strict_with_source(&body, maximum_jsonrpc_bytes)
         .map_err(ModernHttpFinalCoreListenError::JsonRpcAdmission)?;
     let JsonRpcMessage::Response(response) = message else {
         return Err(ModernHttpFinalCoreListenError::UnexpectedTerminalResult);
     };
-    let admission = decode_strict_jsonrpc_response(&body, maximum_jsonrpc_bytes)
-        .map_err(ModernHttpFinalCoreListenError::JsonRpcAdmission)?;
-    if admission.response() != &response {
-        return Err(ModernHttpFinalCoreListenError::JsonRpcAdmission(
-            JsonRpcAdmissionError::InvalidEnvelope,
-        ));
-    }
-    let (_, raw_result) = admission.into_parts();
     let terminal = decode_final_core_terminal(
         &core_request,
         response,
-        raw_result.as_deref(),
+        source,
         request_id.clone(),
         true,
     )?;
@@ -4130,11 +4057,11 @@ impl ModernHttpSseResponseStream {
         // event. Invalid JSON-RPC, unrelated tokens, bytes and SSE comments
         // cannot extend a response wait. The public listener still performs
         // its own full method/result admission before delivering the event.
-        if let Ok(JsonRpcMessage::Request(request)) =
-            decode_strict_jsonrpc_message(event.as_bytes(), event.len())
+        if let Ok((JsonRpcMessage::Request(request), source)) =
+            JsonRpcMessage::decode_strict_with_source(event.as_bytes(), event.len())
             && request.is_notification()
             && let Ok(Some(ServerNotification::Progress(progress))) =
-                classify_modern_http_request_scoped_notification(&request, event.as_bytes())
+                classify_modern_http_request_scoped_notification(&request, source)
         {
             self.observe_progress(&progress)?;
         }
@@ -8419,8 +8346,9 @@ impl ClientHttpConnection {
                     ));
                 }
             };
-            let message = decode_strict_jsonrpc_message(event.as_bytes(), maximum_response_bytes)
-                .map_err(ClientHttpConnectionError::ResponseAdmission)?;
+            let (message, source) =
+                JsonRpcMessage::decode_strict_with_source(event.as_bytes(), maximum_response_bytes)
+                    .map_err(ClientHttpConnectionError::ResponseAdmission)?;
             match message {
                 JsonRpcMessage::Response(response) => {
                     if !response
@@ -8433,20 +8361,13 @@ impl ClientHttpConnection {
                             actual: response.id,
                         });
                     }
-                    return admit_modern_json_response_body(
-                        event.as_bytes(),
-                        &request_id,
-                        maximum_response_bytes,
-                    )
-                    .map(|(response, result_source, receipt)| {
-                        (
-                            response,
-                            result_source,
-                            receipt,
-                            server_notifications,
-                            progress_notifications,
-                        )
-                    });
+                    return Ok((
+                        response,
+                        source.map(str::to_owned),
+                        Instant::now(),
+                        server_notifications,
+                        progress_notifications,
+                    ));
                 }
                 JsonRpcMessage::Request(request) if request.is_notification() => {
                     interleaved_control_frames = interleaved_control_frames.checked_add(1).ok_or(
@@ -8461,15 +8382,11 @@ impl ClientHttpConnection {
                             },
                         );
                     }
-                    let notification = classify_modern_http_request_scoped_notification(
-                        &request,
-                        event.as_bytes(),
-                    )
-                    .map_err(|_| {
-                        ClientHttpConnectionError::UnexpectedResponseMessage {
-                            request_id: request_id.clone(),
-                        }
-                    })?;
+                    let notification =
+                        classify_modern_http_request_scoped_notification(&request, source)
+                            .map_err(|_| ClientHttpConnectionError::UnexpectedResponseMessage {
+                                request_id: request_id.clone(),
+                            })?;
                     let Some(notification) = notification else {
                         continue;
                     };
@@ -9091,21 +9008,15 @@ pub(crate) fn admit_modern_json_response_body(
     request_id: &RequestId,
     maximum_response_bytes: usize,
 ) -> Result<(JsonRpcResponse, Option<String>, Instant), ClientHttpConnectionError> {
-    let message = decode_strict_jsonrpc_message(body, maximum_response_bytes)
+    let (message, source) = JsonRpcMessage::decode_strict_with_source(body, maximum_response_bytes)
         .map_err(ClientHttpConnectionError::ResponseAdmission)?;
     let JsonRpcMessage::Response(response) = message else {
         return Err(ClientHttpConnectionError::UnexpectedResponseMessage {
             request_id: request_id.clone(),
         });
     };
-    let admission = decode_strict_jsonrpc_response(body, maximum_response_bytes)
-        .map_err(ClientHttpConnectionError::ResponseAdmission)?;
+    let result_source = source.map(str::to_owned);
     let receipt = Instant::now();
-    if admission.response() != &response {
-        return Err(ClientHttpConnectionError::ResponseAdmission(
-            JsonRpcAdmissionError::InvalidEnvelope,
-        ));
-    }
     if !response
         .id
         .as_ref()
@@ -9116,7 +9027,6 @@ pub(crate) fn admit_modern_json_response_body(
             actual: response.id,
         });
     }
-    let (_, result_source) = admission.into_parts();
     Ok((response, result_source, receipt))
 }
 
@@ -9657,24 +9567,18 @@ async fn read_typed_http_sse_jsonrpc_response(
                 return Err(ModernHttpClientError::Executor(error));
             }
         };
-        let message = decode_strict_jsonrpc_message(event.as_bytes(), maximum_response_bytes)
-            .map_err(|error| {
-                stream.close();
-                typed_http_response_error(TypedHttpResponseAdmissionError::JsonRpc(error), task_method)
-            })?;
+        let (message, source) =
+            JsonRpcMessage::decode_strict_with_source(event.as_bytes(), maximum_response_bytes)
+                .map_err(|error| {
+                    stream.close();
+                    typed_http_response_error(
+                        TypedHttpResponseAdmissionError::JsonRpc(error),
+                        task_method,
+                    )
+                })?;
         match message {
-            JsonRpcMessage::Response(_) => {
+            JsonRpcMessage::Response(response) => {
                 stream.mark_terminal_admitted();
-                let admission =
-                    decode_strict_jsonrpc_response(event.as_bytes(), maximum_response_bytes)
-                        .map_err(|error| {
-                            stream.close();
-                            typed_http_response_error(
-                                TypedHttpResponseAdmissionError::JsonRpc(error),
-                                task_method,
-                            )
-                        })?;
-                let (response, result_source) = admission.into_parts();
                 stream.close();
                 if !response
                     .id
@@ -9689,7 +9593,7 @@ async fn read_typed_http_sse_jsonrpc_response(
                         task_method,
                     ));
                 }
-                return Ok((response, result_source));
+                return Ok((response, source.map(str::to_owned)));
             }
             JsonRpcMessage::Request(request) if request.is_notification() => {
                 interleaved_control_frames = interleaved_control_frames.checked_add(1).ok_or_else(
@@ -9713,7 +9617,7 @@ async fn read_typed_http_sse_jsonrpc_response(
                     ));
                 }
                 let notification =
-                    decode_final_http_server_notification(&request, event.as_bytes()).map_err(
+                    decode_final_http_server_notification(&request, source).map_err(
                         |_| {
                             stream.close();
                             typed_http_response_error(
@@ -10696,9 +10600,13 @@ impl ModernHttpClient {
                             .read_to_end(&owner_cx, maximum_bytes)
                             .await
                             .map_err(ModernHttpFinalCoreListenError::Executor)?;
+                        let (response, raw_result) =
+                            decode_strict_jsonrpc_response(&body, maximum_bytes)
+                                .map_err(ModernHttpFinalCoreListenError::JsonRpcAdmission)?
+                                .into_parts();
                         let terminal = decode_final_extension_terminal(
-                            &body,
-                            maximum_bytes,
+                            response,
+                            raw_result,
                             &expected_id,
                             &authority,
                         )?;
@@ -14633,25 +14541,20 @@ async fn next_legacy_sse_message(
 ) -> Result<Option<JsonRpcMessage>, LegacySseHttpClientError> {
     match stream.next_event(cx).await? {
         Some(LegacySseEvent::Message(payload)) => {
-            let message =
-                decode_strict_jsonrpc_message(payload.as_bytes(), MAX_LEGACY_SSE_MESSAGE_BYTES)
-                    .map_err(|_| LegacySseHttpClientError::MessageDecodeFailed)?;
+            let (message, result_source) = JsonRpcMessage::decode_strict_with_source(
+                payload.as_bytes(),
+                MAX_LEGACY_SSE_MESSAGE_BYTES,
+            )
+            .map_err(|_| LegacySseHttpClientError::MessageDecodeFailed)?;
             let JsonRpcMessage::Response(response) = message else {
                 return Ok(Some(message));
             };
-            let admission =
-                decode_strict_jsonrpc_response(payload.as_bytes(), MAX_LEGACY_SSE_MESSAGE_BYTES)
-                    .map_err(|_| LegacySseHttpClientError::MessageDecodeFailed)?;
-            if admission.response() != &response {
-                return Err(LegacySseHttpClientError::MessageDecodeFailed);
-            }
-            let (_, result_source) = admission.into_parts();
             let response = match result_source {
                 Some(source) => JsonRpcResponse::success_with_raw_result(
                     response
                         .id
                         .ok_or(LegacySseHttpClientError::MessageDecodeFailed)?,
-                    source,
+                    source.to_owned(),
                     MAX_LEGACY_SSE_MESSAGE_BYTES,
                 )
                 .map_err(|_| LegacySseHttpClientError::MessageDecodeFailed)?,
@@ -15636,18 +15539,12 @@ fn decode_mrtr_json_response(
     body: &[u8],
     maximum_response_bytes: usize,
 ) -> Result<FinalCoreResult, ModernHttpMrtrError> {
-    let message = decode_strict_jsonrpc_message(body, maximum_response_bytes)
-        .map_err(ModernHttpMrtrError::JsonRpcAdmission)?;
+    let (message, result_source) =
+        JsonRpcMessage::decode_strict_with_source(body, maximum_response_bytes)
+            .map_err(ModernHttpMrtrError::JsonRpcAdmission)?;
     let JsonRpcMessage::Response(response) = message else {
         return Err(ModernHttpMrtrError::UnexpectedResponseMessage);
     };
-    let admission = decode_strict_jsonrpc_response(body, maximum_response_bytes)
-        .map_err(ModernHttpMrtrError::JsonRpcAdmission)?;
-    if admission.response() != &response {
-        return Err(ModernHttpMrtrError::JsonRpcAdmission(
-            JsonRpcAdmissionError::InvalidEnvelope,
-        ));
-    }
     if !response
         .id
         .as_ref()
@@ -15664,10 +15561,7 @@ fn decode_mrtr_json_response(
             message: error.message.clone(),
         });
     }
-    let (_, result_source) = admission.into_parts();
-    let result_source = result_source
-        .as_deref()
-        .ok_or(ModernHttpMrtrError::MissingResult)?;
+    let result_source = result_source.ok_or(ModernHttpMrtrError::MissingResult)?;
     let CoreResult::Final(result) = core_request
         .decode_response_result(&response, result_source)
         .map_err(ModernHttpMrtrError::TypedResult)?
@@ -16057,16 +15951,10 @@ fn classify_modern_probe_body(body: &[u8]) -> HttpProbeBody {
 fn decode_modern_discovery_response(
     body: &[u8],
 ) -> Result<ServerDiscoverResult, ModernHttpClientError> {
-    let message = decode_strict_jsonrpc_message(body, MAX_MODERN_HTTP_PROBE_BODY_BYTES)
-        .map_err(|_| ModernHttpClientError::InvalidDiscoveryResponse)?;
-    let JsonRpcMessage::Response(response) = message else {
-        return Err(ModernHttpClientError::InvalidDiscoveryResponse);
-    };
-    let admission = decode_strict_jsonrpc_response(body, MAX_MODERN_HTTP_PROBE_BODY_BYTES)
-        .map_err(|_| ModernHttpClientError::InvalidDiscoveryResponse)?;
-    if admission.response() != &response {
-        return Err(ModernHttpClientError::InvalidDiscoveryResponse);
-    }
+    let (response, result_source) =
+        decode_strict_jsonrpc_response(body, MAX_MODERN_HTTP_PROBE_BODY_BYTES)
+            .map_err(|_| ModernHttpClientError::InvalidDiscoveryResponse)?
+            .into_parts();
     if !response
         .id
         .as_ref()
@@ -16081,8 +15969,8 @@ fn decode_modern_discovery_response(
             data: error.data,
         });
     }
-    let result_source = admission
-        .raw_result()
+    let result_source = result_source
+        .as_deref()
         .ok_or(ModernHttpClientError::InvalidDiscoveryResponse)?;
     let discovery: ServerDiscoverResult = serde_json::from_str(result_source)
         .map_err(|_| ModernHttpClientError::InvalidDiscoveryResponse)?;
@@ -16406,15 +16294,18 @@ mod tests {
                 let source = format!(
                     r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{echo},"progress":{progress}}}}}"#
                 );
-                let fastmcp_protocol::JsonRpcMessage::Request(notification_request) =
-                    super::decode_strict_jsonrpc_message(source.as_bytes(), 4_096)
-                        .expect("bounded exact notification envelope")
+                let (fastmcp_protocol::JsonRpcMessage::Request(notification_request), params) =
+                    fastmcp_protocol::JsonRpcMessage::decode_strict_with_source(
+                        source.as_bytes(),
+                        4_096,
+                    )
+                    .expect("bounded exact notification envelope")
                 else {
                     panic!("progress is a notification");
                 };
                 let notification = super::decode_final_http_server_notification(
                     &notification_request,
-                    source.as_bytes(),
+                    params,
                 )
                 .expect("exact progress parameters admit independently of correlation");
                 assert_eq!(
@@ -24342,6 +24233,35 @@ mod tests {
             Some("1.0")
         );
         assert_eq!(progress[0].message.as_deref(), Some("processing"));
+    }
+
+    #[test]
+    fn http_response_source_rejects_ambiguous_envelopes() {
+        let id = fastmcp_protocol::RequestId::Number(71);
+        let result = r#"{ "z":1E0, "a":"\u0061" }"#;
+        let text = format!(r#"{{"jsonrpc":"2.0","id":71.0,"r\u0065sult": {result} }}"#);
+        let decode = |input: &str| {
+            super::admit_modern_json_response_body(input.as_bytes(), &id, input.len())
+        };
+        let (response, raw, _) = decode(&text).unwrap();
+        assert_eq!(raw.as_deref(), Some(result));
+        assert_eq!(response.result.unwrap()["a"], "a");
+        for bad in [
+            text.replace(r#""a":"#, r#""\u007a":"#),
+            text.replace(r#""a":"#, r#""$serde_json::private::RawValue":"#),
+        ] {
+            assert!(matches!(
+                decode(&bad),
+                Err(super::ClientHttpConnectionError::ResponseAdmission(
+                    fastmcp_protocol::JsonRpcAdmissionError::Raw(_)
+                ))
+            ));
+        }
+        assert!(matches!(
+            decode(&text.replace("71.0", "72.0")),
+            Err(super::ClientHttpConnectionError::ResponseIdMismatch { .. })
+        ));
+        assert_eq!(decode(&text).unwrap().1.as_deref(), Some(result));
     }
 
     #[test]
