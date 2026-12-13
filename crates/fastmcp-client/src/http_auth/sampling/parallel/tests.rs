@@ -621,6 +621,71 @@ fn impossible_result_budget_refuses_before_approval_and_executor_selection() {
 }
 
 #[test]
+fn aggregate_entry_limit_protects_the_pending_sibling_before_refill() {
+    fn entries(value: &Value) -> usize {
+        match value {
+            Value::Array(a) => a.len() + a.iter().map(entries).sum::<usize>(),
+            Value::Object(o) => o.len() + o.values().map(entries).sum::<usize>(),
+            _ => 0,
+        }
+    }
+
+    for extra in [0, 1] {
+        with_context(Budget::INFINITE, |cx, timer, _| {
+            let mut host = host(3, Some(2));
+            let mut expected = serde_json::to_value(request()).unwrap();
+            let messages = expected["messages"].as_array_mut().unwrap();
+            messages.push(json!({"role":"assistant","content":host.responses[0].content}));
+            messages.push(json!({"role":"user","content":[
+                minimal_error(0), answer(1), minimal_error(2)
+            ]}));
+            // Slot 1 completes first. Even minimal errors for the other two
+            // slots must still fit, including their required isError fields.
+            expected["messages"][2]["content"][1]["example.org/pad"] = json!([]);
+            let room = fastmcp_protocol::MAX_RAW_JSON_CONTAINER_ENTRIES - entries(&expected);
+            let mut second = answer(1);
+            if let SamplingContentBlock::ToolResult { additional, .. } = &mut second {
+                let pad = Value::Array(vec![Value::Null; room + extra]);
+                additional.insert("example.org/pad".to_owned(), pad);
+            }
+            host.controls[0].replace(Ok(minimal_error(0)));
+            host.controls[1].replace(Ok(second));
+            host.controls[2].replace(Ok(minimal_error(2)));
+            host.controls[1].release();
+            host.controls[2].release();
+            let first = Arc::clone(&host.controls[0]);
+            let counts = Arc::clone(&host.counts);
+            let cancellation = McpRequestCancellation::new();
+            let mut run = std::pin::pin!(run_sampling_tool_loop(
+                cx,
+                &cancellation,
+                request(),
+                SamplingRunLimits::default(),
+                &mut host,
+            ));
+            let wakes = scheduled();
+            if extra == 0 {
+                assert!(pump(run.as_mut(), &wakes).is_pending());
+                assert_eq!(counts.factories.load(Ordering::SeqCst), 3);
+                first.release();
+                assert_eq!(finish(run.as_mut(), &wakes).unwrap().executed_tools, 3);
+                assert_eq!(counts.samples.load(Ordering::SeqCst), 2);
+            } else {
+                assert_eq!(
+                    finish(run.as_mut(), &wakes).err(),
+                    Some(SamplingRunError::Protocol(SamplingToolLoopError::StructureLimit))
+                );
+                assert_eq!(counts.factories.load(Ordering::SeqCst), 2);
+                assert_eq!(counts.drops.load(Ordering::SeqCst), 2);
+                assert_eq!(counts.samples.load(Ordering::SeqCst), 1);
+            }
+            assert_eq!(counts.active.load(Ordering::SeqCst), 0);
+            assert_eq!(timer.pending_count(), 0);
+        });
+    }
+}
+
+#[test]
 fn duplicate_nested_result_member_stops_parallel_refill() {
     use fastmcp_protocol::common_types::ContentBlock;
 

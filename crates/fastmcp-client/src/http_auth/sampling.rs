@@ -24,7 +24,7 @@ use asupersync::time::Sleep;
 use asupersync::types::Time;
 use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::common_types::SamplingContentBlock;
-use fastmcp_protocol::sampling::{SamplingToolLoop, SamplingToolLoopStep};
+use fastmcp_protocol::sampling::{SamplingToolLoop, SamplingToolLoopStep, SamplingToolResultBatch};
 use fastmcp_protocol::{FinalCreateMessageResult, FinalEmbeddedCreateMessageParams};
 
 use super::caller::with_caller;
@@ -334,6 +334,7 @@ async fn run_counted<H: SamplingHost + ?Sized>(
                     }
                     results
                 };
+                drop(budget);
                 conversation.submit_tool_results(results)?;
                 cooperate(cx, cancellation, bounds).await?;
             }
@@ -344,7 +345,7 @@ async fn run_counted<H: SamplingHost + ?Sized>(
 // Every admitted tool call needs its own result, even if it returns no
 // content. Pending calls keep their reservations across out-of-order finishes.
 struct ToolResultBudget<'a> {
-    conversation: &'a SamplingToolLoop,
+    admission: SamplingToolResultBatch<'a>,
     remaining: usize,
     minimums: &'a [usize],
     overflow: SamplingRunError,
@@ -372,7 +373,7 @@ impl<'a> ToolResultBudget<'a> {
             .checked_sub(minimums.iter().sum())
             .ok_or(overflow)?;
         Ok(Self {
-            conversation,
+            admission: conversation.pending_tool_result_batch()?,
             remaining,
             minimums,
             overflow,
@@ -403,7 +404,7 @@ impl<'a> ToolResultBudget<'a> {
                 SamplingRunError::ToolResultByteLimit => self.overflow,
                 other => other,
             })?;
-        self.conversation.validate_pending_tool_result(id, result)?;
+        self.admission.accept(id, result)?;
         Ok(())
     }
 }

@@ -208,7 +208,7 @@ pub(crate) fn measure_admitted_value<T: Serialize + ?Sized>(
     value: &T,
     max: usize,
     enclosing_containers: usize,
-) -> Result<usize, RawJsonAdmissionError> {
+) -> Result<RawJsonUsage, RawJsonAdmissionError> {
     let bytes = encode_bounded_json(value, max)?;
     scan_raw_json_document(
         &bytes,
@@ -216,8 +216,7 @@ pub(crate) fn measure_admitted_value<T: Serialize + ?Sized>(
         RawJsonTopLevel::AnyValue,
         ScanMode::SerdeValue(enclosing_containers),
     )
-    .map_err(RawJsonAdmissionError::from)?;
-    Ok(bytes.len())
+    .map_err(RawJsonAdmissionError::from)
 }
 
 fn encode_bounded_json<T: Serialize + ?Sized>(
@@ -423,7 +422,7 @@ pub fn admit_raw_json_document(
     document_byte_limit: usize,
     top_level: RawJsonTopLevel,
 ) -> Result<(), RawJsonAdmissionFailure> {
-    scan_raw_json_document(bytes, document_byte_limit, top_level, ScanMode::Document)
+    scan_raw_json_document(bytes, document_byte_limit, top_level, ScanMode::Document).map(|_| ())
 }
 
 /// Apply raw admission before materializing a document through `serde_json::Value`.
@@ -436,6 +435,15 @@ pub fn admit_raw_json_for_value(
     top_level: RawJsonTopLevel,
 ) -> Result<(), RawJsonAdmissionFailure> {
     scan_raw_json_document(bytes, document_byte_limit, top_level, ScanMode::SerdeValue(0))
+        .map(|_| ())
+}
+
+/// Additive costs of an admitted value, excluding its containing key or array slot.
+#[derive(Clone, Copy)]
+pub(crate) struct RawJsonUsage {
+    pub(crate) bytes: usize,
+    pub(crate) entries: usize,
+    pub(crate) number_bytes: usize,
 }
 
 enum ScanMode<'a> {
@@ -450,7 +458,7 @@ fn scan_raw_json_document(
     document_byte_limit: usize,
     top_level: RawJsonTopLevel,
     mode: ScanMode<'_>,
-) -> Result<(), RawJsonAdmissionFailure> {
+) -> Result<RawJsonUsage, RawJsonAdmissionFailure> {
     if bytes.len() > document_byte_limit {
         return Err(RawJsonAdmissionFailure::at_root(
             RawJsonAdmissionError::DocumentTooLarge,
@@ -499,7 +507,11 @@ fn scan_raw_json_document(
             RawJsonAdmissionError::InvalidSyntax,
         ));
     }
-    Ok(())
+    Ok(RawJsonUsage {
+        bytes: bytes.len(),
+        entries: scanner.container_entries,
+        number_bytes: scanner.number_bytes,
+    })
 }
 
 /// Decode a complete JSON-RPC message only after raw-document admission.
@@ -1361,6 +1373,7 @@ fn admit_rpc_value(source: &str, limit: usize, depth: usize) -> Result<(), RawJs
         RawJsonTopLevel::AnyValue,
         ScanMode::SerdeValue(depth),
     )
+    .map(|_| ())
     .map_err(RawJsonAdmissionFailure::into)
 }
 

@@ -425,6 +425,58 @@ fn edited_media_stops_before_approval_or_a_sibling_tool() {
 }
 
 #[test]
+fn aggregate_numeric_limit_stops_before_the_next_tool() {
+    with_cx(|cx, _, timer| {
+        for last in [1, 10] {
+            // maxTokens contributes three digits. The first two results
+            // contribute 262,140 more, leaving exactly one digit.
+            let mut answers = vec![answer("a"), answer("b"), answer("c")];
+            for (index, block) in answers[..2].iter_mut().enumerate() {
+                let mut numbers = vec![json!(1_000_000_000); 13_107];
+                if index == 1 {
+                    numbers.push(json!(last));
+                }
+                if let SamplingContentBlock::ToolResult {
+                    structured_content, ..
+                } = block
+                {
+                    *structured_content = Some(Value::Array(numbers));
+                }
+            }
+            let mut host = Host::new(
+                vec![
+                    response(json!([call("a"), call("b"), call("c")])),
+                    final_response(),
+                ],
+                answers,
+            );
+            let result = complete(run_sampling_tool_loop(
+                &cx,
+                &McpRequestCancellation::new(),
+                request(),
+                SamplingRunLimits::default(),
+                &mut host,
+            ));
+            if last == 1 {
+                assert_eq!(result.unwrap().executed_tools, 3);
+                assert_eq!(host.calls, ["a", "b", "c"]);
+                let second = &host.requests[1]["messages"][2]["content"][1];
+                assert_eq!(second["structuredContent"][13_107], last);
+            } else {
+                assert_eq!(
+                    result.err(),
+                    Some(SamplingRunError::Protocol(SamplingToolLoopError::StructureLimit))
+                );
+                assert_eq!(host.calls, ["a", "b"]);
+                assert_eq!(host.requests.len(), 1);
+            }
+            assert_eq!(host.approvals, 1);
+            assert_eq!(timer.pending_count(), 0);
+        }
+    });
+}
+
+#[test]
 fn invalid_wire_result_stops_before_the_second_tool() {
     with_cx(|cx, _, timer| {
         for key in ["example.org/toolUseId", "toolUseId"] {
