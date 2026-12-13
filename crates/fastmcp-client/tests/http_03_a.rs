@@ -2734,6 +2734,33 @@ async fn negative_07_wrong_charset_parameter(cx: &Cx) {
         ),
         other => panic!("a malformed error body must not be repaired, saw {other:?}"),
     }
+
+    // Keep the same 500 and JSON declaration. Even a valid RPC result
+    // carrying the same diagnostic fields is not an error envelope.
+    let non_errors: &[&[u8]] = &[
+        br#"{"jsonrpc":"2.0","id":1,"result":{"code":-32000,"message":"denied"}}"#,
+        br#" {"jsonrpc":"2.0","id":1,"result":null} "#,
+        br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"denied"},"result":null}"#,
+        br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"denied"},"id":1}"#,
+    ];
+    for &body in non_errors {
+        assert_eq!(
+            classified_error_body(cx, 500, "application/json", body).await,
+            Some(ModernHttpErrorBody::Opaque(body.to_vec()))
+        );
+    }
+    // An escaped member name still denotes the same error after unescaping.
+    let escaped = br#"{"jsonrpc":"2.0","id":1,"err\u006fr":{"code":-32000,"message":"denied"}}"#;
+    let control = classified_error_body(cx, 500, "application/json", CLASSIFIED_ERROR_BODY).await;
+    assert!(matches!(
+        &control,
+        Some(ModernHttpErrorBody::JsonRpcError(_))
+    ));
+    assert_eq!(
+        classified_error_body(cx, 500, "application/json", escaped).await,
+        control
+    );
 }
 
 // ---------------------------------------------------------------------------

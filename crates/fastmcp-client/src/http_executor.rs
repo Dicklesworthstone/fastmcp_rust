@@ -62,10 +62,10 @@ use fastmcp_protocol::tasks_extension::{
 #[cfg(feature = "legacy-2024-11-05")]
 use fastmcp_protocol::{CancellationSender, CancellationWireMessage, CorrelationKey};
 use fastmcp_protocol::{
-    ClientCapabilities, ClientInfo, CompleteResult, CoreDispatchError, CoreRequest, CoreResult,
-    FINAL_CLIENT_CAPABILITIES_META_KEY, FINAL_CLIENT_INFO_META_KEY, FINAL_LOG_LEVEL_META_KEY,
-    FINAL_SUBSCRIPTION_ID_META_KEY, FinalCancelledNotificationParams, FinalCoreResult,
-    FinalNotificationError, FinalProgressNotificationParams, FinalRequestMeta,
+    AdmittedJsonRpcEnvelope, ClientCapabilities, ClientInfo, CompleteResult, CoreDispatchError,
+    CoreRequest, CoreResult, FINAL_CLIENT_CAPABILITIES_META_KEY, FINAL_CLIENT_INFO_META_KEY,
+    FINAL_LOG_LEVEL_META_KEY, FINAL_SUBSCRIPTION_ID_META_KEY, FinalCancelledNotificationParams,
+    FinalCoreResult, FinalNotificationError, FinalProgressNotificationParams, FinalRequestMeta,
     FinalSubscriptionsAcknowledgedNotificationParams, FinalSubscriptionsListenResult,
     InputRequiredResult, JsonInteger, JsonRpcAdmissionError, JsonRpcMessage, JsonRpcRequest,
     JsonRpcResponse, RequestId, SERVER_DISCOVER, ServerDiscoverResult, ServerNotification,
@@ -820,28 +820,17 @@ pub enum ModernHttpResponseKind {
     HttpFailure,
 }
 
-/// Whether a non-success response body may be read as one JSON-RPC error.
-///
-/// MCP admits a status-specific error body only when that response's own
-/// `Content-Type` is admitted as JSON. Every other non-success response stays
-/// opaque to this transport layer, including one whose body happens to contain
-/// JSON: the decision is made from the declared media type before any body byte
-/// is consumed, never by sniffing.
-/// One non-success response body, classified by the DECLARED content type.
-///
-/// Which arm a body lands in is decided from the response head, by
-/// [`ModernHttpResponseMetadata::error_body_admission`], before any body byte
-/// is read. A payload can therefore never promote itself into the parsed arm by
-/// looking like a JSON-RPC error.
+/// A bounded HTTP failure body after media type and envelope validation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModernHttpErrorBody {
-    /// The declared type was admitted as JSON and the bounded body decoded to
-    /// one strictly admitted JSON-RPC response.
+    /// A strict JSON-RPC error response. The caller still checks its request ID.
     JsonRpcError(JsonRpcResponse),
-    /// Everything else: bounded bytes, never parsed and never repaired.
+    /// Original bytes, including malformed JSON and JSON-RPC success results.
     Opaque(Vec<u8>),
 }
 
+/// Whether the declared content type of a non-success response permits
+/// decoding a JSON-RPC error. This decision precedes any body read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModernHttpErrorBodyAdmission {
     /// The declared content type is exactly JSON, so the bounded body may be
@@ -1553,32 +1542,12 @@ impl ModernHttpResponseStream {
             .await
     }
 
-    /// Reads a finite response body into memory under an explicit caller bound.
+    /// Returns `Ok(None)` for a 2xx response without reading its body.
     ///
-    /// This consumes the stream. It is appropriate for the disposable modern
-    /// connection probe and ordinary JSON responses; callers expecting an SSE
-    /// stream should use [`Self::into_sse_stream`] instead.
-    /// Reads the bounded body of a NON-SUCCESS response and classifies it.
-    ///
-    /// This is the shipped consumer of
-    /// [`ModernHttpResponseMetadata::error_body_admission`] and the path the
-    /// package contract describes: a status-specific non-success path parses a
-    /// JSON-RPC error body only when its content type is admitted as JSON, and
-    /// otherwise the response remains an opaque bounded HTTP failure.
-    ///
-    /// Returns `Ok(None)` for a success response. A 2xx has no error body to
-    /// classify, and because the classification comes from the head, a success
-    /// whose payload happens to be a JSON-RPC error cannot enter this path.
-    ///
-    /// A body whose declared type IS admitted as JSON but which does not decode
-    /// to a strictly admitted JSON-RPC response stays [`Opaque`]. It is never
-    /// repaired, and a JSON-RPC error is never invented for it.
-    ///
-    /// This is purely additive: it changes no existing outcome. Callers that
-    /// classify a non-success response by status alone keep doing exactly what
-    /// they do today.
-    ///
-    /// [`Opaque`]: ModernHttpErrorBody::Opaque
+    /// For HTTP failures, [`ModernHttpResponseMetadata::error_body_admission`]
+    /// permits decoding only declared JSON. Only a strict JSON-RPC error
+    /// yields [`ModernHttpErrorBody::JsonRpcError`]. All other bodies remain
+    /// [`ModernHttpErrorBody::Opaque`] with their original bytes.
     ///
     /// # Errors
     ///
@@ -1608,17 +1577,19 @@ impl ModernHttpResponseStream {
         let body = self
             .read_to_end_with_cancellation(cx, cancellation, maximum_bytes)
             .await?;
-        Ok(Some(match admission {
-            ModernHttpErrorBodyAdmission::JsonRpcError => {
-                match decode_strict_jsonrpc_response(&body, maximum_bytes) {
-                    Ok(admitted) => ModernHttpErrorBody::JsonRpcError(admitted.response().clone()),
-                    Err(_) => ModernHttpErrorBody::Opaque(body),
-                }
-            }
-            ModernHttpErrorBodyAdmission::Opaque => ModernHttpErrorBody::Opaque(body),
-        }))
+        if admission == ModernHttpErrorBodyAdmission::JsonRpcError
+            && let Ok(envelope) = AdmittedJsonRpcEnvelope::new(&body, maximum_bytes)
+            && envelope.members().iter().any(|member| member.name == "error")
+            && let Ok((response, _)) = envelope.decode_response()
+            && response.error.is_some()
+        {
+            return Ok(Some(ModernHttpErrorBody::JsonRpcError(response)));
+        }
+        Ok(Some(ModernHttpErrorBody::Opaque(body)))
     }
 
+    /// Reads a finite response under an explicit byte limit, consuming the
+    /// stream. For SSE use [`Self::into_sse_stream`].
     pub async fn read_to_end(
         self,
         cx: &Cx,
@@ -3880,9 +3851,6 @@ async fn classify_owned_http_failure(
         Err(error) => return ModernHttpFinalCoreListenError::Executor(error),
         Ok(None | Some(ModernHttpErrorBody::Opaque(_))) => return generic,
     };
-    // Strict response admission allows either a result or an error. A result
-    // on an HTTP failure never becomes a terminal success, even when its ID
-    // and result discriminator would otherwise be valid for this request.
     let Some(error) = response.error else {
         return generic;
     };
