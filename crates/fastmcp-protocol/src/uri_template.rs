@@ -523,7 +523,9 @@ impl ReversibleResourceTemplate {
     ///
     /// `Ok(None)` means the URI is outside this template's language. Any
     /// successful result is replayed through [`Self::expand`] and compared to
-    /// the original bytes before it is returned.
+    /// the original bytes before it is returned. If a marker can also start
+    /// a mandatory literal, prefer a populated capture when it matches the
+    /// entire URI, then try omitting it.
     pub fn match_uri(&self, uri: &str) -> Result<Option<TemplateValues>, UriTemplateError> {
         if uri.len() > MAX_URI_TEMPLATE_MATCH_INPUT_BYTES {
             return Err(UriTemplateError::MatchInputTooLong {
@@ -532,41 +534,68 @@ impl ReversibleResourceTemplate {
             });
         }
 
-        let Some(mut remainder) = uri.strip_suffix(self.suffix.as_str()) else {
+        let Some(body) = uri.strip_suffix(self.suffix.as_str()) else {
             return Ok(None);
         };
         let mut values = TemplateValues::new();
-        for part in &self.parts {
-            match part {
-                ReversibleTemplatePart::Literal(literal) => {
-                    let Some(rest) = remainder.strip_prefix(literal) else {
-                        return Ok(None);
-                    };
-                    remainder = rest;
-                }
-                ReversibleTemplatePart::Expression(expression) => {
-                    let Some((captures, consumed)) =
-                        reverse_match_expression(expression, remainder)
-                    else {
-                        return Ok(None);
-                    };
-                    let Some(rest) = remainder.get(consumed..) else {
-                        return Ok(None);
-                    };
-                    remainder = rest;
-                    for (name, capture) in captures {
-                        values.insert(name, TemplateValue::Scalar(capture));
+        let mut bound_names: Vec<&str> = Vec::new();
+        let mut omissions = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut replay_error = None;
+        let mut initial = Some((0, body, 0));
+        'candidate: while let Some((start, mut remainder, keep)) =
+            initial.take().or_else(|| omissions.pop())
+        {
+            for name in bound_names.drain(keep..) {
+                values.remove(name);
+            }
+            for (index, part) in self.parts.iter().enumerate().skip(start) {
+                match part {
+                    ReversibleTemplatePart::Literal(literal) => {
+                        let Some(rest) = remainder.strip_prefix(literal) else {
+                            continue 'candidate;
+                        };
+                        remainder = rest;
+                    }
+                    ReversibleTemplatePart::Expression(expression) => {
+                        for capture in reverse_match_expression(expression, remainder) {
+                            // In "{/folder}/{name}/{ext}", the first slash
+                            // can introduce folder or be the required literal.
+                            // Save the position before each such binding, so
+                            // omitting a later named parameter keeps earlier ones.
+                            if let Some(ReversibleBoundary::Literal(literal)) =
+                                expression.next_boundaries.last()
+                                && remainder.starts_with(literal)
+                            {
+                                // Names are unique. Different paths reaching
+                                // this variable at the same byte have the same
+                                // suffix to match. Explore it only once.
+                                if !visited.insert((capture.name, remainder.len())) {
+                                    continue 'candidate;
+                                }
+                                omissions.push((index + 1, remainder, bound_names.len()));
+                            }
+                            let Some(value) = decode_percent_triplets_once(capture.raw) else {
+                                continue 'candidate;
+                            };
+                            if !omissions.is_empty() {
+                                bound_names.push(capture.name);
+                            }
+                            values.insert(capture.name.to_owned(), TemplateValue::Scalar(value));
+                            remainder = capture.rest;
+                        }
                     }
                 }
             }
+            if remainder.is_empty() {
+                match self.expand(&values) {
+                    Ok(expanded) if expanded == uri => return Ok(Some(values)),
+                    Err(error) if replay_error.is_none() => replay_error = Some(error),
+                    _ => {}
+                }
+            }
         }
-        if !remainder.is_empty() {
-            return Ok(None);
-        }
-        if self.expand(&values)? != uri {
-            return Ok(None);
-        }
-        Ok(Some(values))
+        replay_error.map_or(Ok(None), Err)
     }
 }
 
@@ -1901,233 +1930,94 @@ fn reversible_adjacent_expression_boundary(
     Ok(ReversibleBoundary::ExpressionPrefix(prefix))
 }
 
-fn reverse_match_expression(
-    expression: &ReversibleTemplateExpression,
-    remainder: &str,
-) -> Option<(Vec<(String, String)>, usize)> {
-    if expression.variables.len() > 1 {
-        return reverse_match_named_expression(expression, remainder);
-    }
-    let variable = expression.variables.first()?;
-    let (capture, consumed) = match expression.operator {
-        UriTemplateOperator::Simple => {
-            reverse_match_unprefixed(remainder, &expression.next_boundaries)
-        }
-        UriTemplateOperator::Reserved => reverse_match_unprefixed(remainder, &[]),
-        UriTemplateOperator::Fragment => {
-            reverse_match_prefixed(remainder, "#", &expression.next_boundaries)
-        }
-        UriTemplateOperator::Label => {
-            reverse_match_prefixed(remainder, ".", &expression.next_boundaries)
-        }
-        UriTemplateOperator::Path => {
-            reverse_match_prefixed(remainder, "/", &expression.next_boundaries)
-        }
-        UriTemplateOperator::PathParameter => reverse_match_named(
-            remainder,
-            ";",
-            variable,
-            false,
-            &expression.next_boundaries,
-        ),
-        UriTemplateOperator::Query => reverse_match_named(
-            remainder,
-            "?",
-            variable,
-            true,
-            &expression.next_boundaries,
-        ),
-        UriTemplateOperator::QueryContinuation => reverse_match_named(
-            remainder,
-            "&",
-            variable,
-            true,
-            &expression.next_boundaries,
-        ),
-    }?;
-    let captures = capture
-        .map(|capture| vec![(variable.name.clone(), capture)])
-        .unwrap_or_default();
-    Some((captures, consumed))
+struct WireCapture<'template, 'wire> {
+    name: &'template str,
+    raw: &'wire str,
+    rest: &'wire str,
 }
 
-fn reverse_match_unprefixed(
-    remainder: &str,
-    next_boundaries: &[ReversibleBoundary],
-) -> Option<(Option<String>, usize)> {
-    let (capture, consumed) = reverse_capture_to_boundary(remainder, next_boundaries)?;
-    if capture.is_empty() {
-        return Some((None, 0));
-    }
-    Some((Some(decode_percent_triplets_once(capture)?), consumed))
-}
-
-fn reverse_match_prefixed(
-    remainder: &str,
-    prefix: &str,
-    next_boundaries: &[ReversibleBoundary],
-) -> Option<(Option<String>, usize)> {
-    let Some(after_prefix) = remainder.strip_prefix(prefix) else {
-        return Some((None, 0));
-    };
-    let Some((capture, consumed)) = reverse_capture_to_boundary(after_prefix, next_boundaries) else {
-        // A path expression and a later mandatory literal may both begin
-        // with '/'. Leave the literal untouched when the capture is absent.
-        return Some((None, 0));
-    };
-    Some((
-        Some(decode_percent_triplets_once(capture)?),
-        prefix.len().saturating_add(consumed),
-    ))
-}
-
-fn reverse_match_named(
-    remainder: &str,
-    marker: &str,
-    variable: &ReversibleTemplateVariable,
-    requires_equals: bool,
-    next_boundaries: &[ReversibleBoundary],
-) -> Option<(Option<String>, usize)> {
-    let mut prefix = String::with_capacity(marker.len() + variable.encoded_name.len() + 1);
-    prefix.push_str(marker);
-    prefix.push_str(&variable.encoded_name);
-    let Some(after_name) = remainder.strip_prefix(&prefix) else {
-        return Some((None, 0));
-    };
-
-    let (after_equals, equals_len) = if requires_equals {
-        if let Some(after_equals) = after_name.strip_prefix('=') {
-            (after_equals, 1)
-        } else if after_name.is_empty() {
-            (after_name, 0)
-        } else {
-            return Some((None, 0));
-        }
-    } else if let Some(after_equals) = after_name.strip_prefix('=') {
-        (after_equals, 1)
-    } else if after_name.is_empty()
-        || after_name.starts_with(';')
-        || next_boundaries
-            .iter()
-            .any(|boundary| after_name.starts_with(boundary.as_str()))
-    {
-        // Empty matrix values omit '=', even immediately before a later part.
-        (after_name, 0)
-    } else {
-        return Some((None, 0));
-    };
-    let Some((capture, consumed)) = reverse_capture_to_boundary(after_equals, next_boundaries) else {
-        return Some((None, 0));
-    };
-    Some((
-        Some(decode_percent_triplets_once(capture)?),
-        prefix
-            .len()
-            .saturating_add(equals_len)
-            .saturating_add(consumed),
-    ))
-}
-
-fn reverse_match_named_expression(
-    expression: &ReversibleTemplateExpression,
-    remainder: &str,
-) -> Option<(Vec<(String, String)>, usize)> {
+fn reverse_match_expression<'template, 'wire>(
+    expression: &'template ReversibleTemplateExpression,
+    mut remainder: &'wire str,
+) -> Vec<WireCapture<'template, 'wire>> {
     let properties = expression.operator.properties();
-    debug_assert!(properties.named);
+    let boundaries = &expression.next_boundaries;
+    let mut captures = Vec::new();
 
-    let requires_equals = matches!(
-        expression.operator,
-        UriTemplateOperator::Query | UriTemplateOperator::QueryContinuation
-    );
-    let mut captures = Vec::with_capacity(expression.variables.len());
-    let mut offset = 0;
-    let mut wrote_value = false;
-
-    for variable in &expression.variables {
-        let marker = if wrote_value {
-            properties.separator
-        } else {
+    for (index, variable) in expression.variables.iter().enumerate() {
+        let marker = if captures.is_empty() {
             properties.first
+        } else {
+            properties.separator
         };
-        let remainder = remainder.get(offset..)?;
         let Some(after_marker) = remainder.strip_prefix(marker) else {
             continue;
         };
-        let Some(after_name) = after_marker.strip_prefix(&variable.encoded_name) else {
-            continue;
-        };
-
-        let (after_equals, equals_len) = if requires_equals {
-            let Some(after_equals) = after_name.strip_prefix('=') else {
-                // A shared name prefix does not bind this variable. For example,
-                // absent 'id' must not prevent 'identifier' from being matched.
+        let separator = (index + 1 < expression.variables.len()).then_some(properties.separator);
+        let capture = |input: &'wire str| reverse_capture_to_boundary(input, boundaries, separator);
+        let matched = if properties.named {
+            let Some(after_name) = after_marker.strip_prefix(&variable.encoded_name) else {
                 continue;
             };
-            (after_equals, 1)
-        } else if let Some(after_equals) = after_name.strip_prefix('=') {
-            (after_equals, 1)
-        } else if after_name.is_empty()
-            || after_name.starts_with(properties.separator)
-            || expression
-                .next_boundaries
-                .iter()
-                .any(|boundary| after_name.starts_with(boundary.as_str()))
-        {
-            // Leave the following literal or expression marker unconsumed.
-            (after_name, 0)
+            let assigned = after_name.strip_prefix('=').and_then(capture);
+            if properties.is_form_style() {
+                assigned
+            } else {
+                // Matrix parameters emit '=' only for nonempty values. In
+                // "{;flag}=fixed" an empty flag leaves the literal '=' intact.
+                assigned
+                    .filter(|(raw, _)| !raw.is_empty())
+                    .or_else(|| capture(after_name).filter(|(raw, _)| raw.is_empty()))
+            }
         } else {
-            continue;
+            capture(after_marker)
         };
 
-        let capture_len = reversible_named_capture_len(
-            after_equals,
-            properties.separator,
-            &expression.next_boundaries,
-        );
-        let capture = after_equals.get(..capture_len)?;
-        let value = decode_percent_triplets_once(capture)?;
-        offset = offset
-            .saturating_add(marker.len())
-            .saturating_add(variable.encoded_name.len())
-            .saturating_add(equals_len)
-            .saturating_add(capture_len);
-        captures.push((variable.name.clone(), value));
-        wrote_value = true;
+        let Some((raw, rest)) = matched else {
+            // The marker may belong to a mandatory literal instead.
+            continue;
+        };
+        if marker.is_empty() && raw.is_empty() {
+            // Unmarked empty scalars are indistinguishable from omission.
+            continue;
+        }
+        captures.push(WireCapture {
+            name: &variable.name,
+            raw,
+            rest,
+        });
+        remainder = rest;
     }
 
-    Some((captures, offset))
-}
-
-fn reversible_named_capture_len(
-    remainder: &str,
-    separator: &str,
-    next_boundaries: &[ReversibleBoundary],
-) -> usize {
-    std::iter::once(separator)
-        .chain(next_boundaries.iter().map(ReversibleBoundary::as_str))
-        .filter_map(|boundary| remainder.find(boundary))
-        .min()
-        .unwrap_or(remainder.len())
+    captures
 }
 
 fn reverse_capture_to_boundary<'a>(
     remainder: &'a str,
     next_boundaries: &[ReversibleBoundary],
-) -> Option<(&'a str, usize)> {
-    if let Some(offset) = next_boundaries
-        .iter()
-        .filter_map(|boundary| remainder.find(boundary.as_str()))
-        .min()
-    {
-        Some((&remainder[..offset], offset))
-    } else if next_boundaries
-        .iter()
-        .all(ReversibleBoundary::permits_absent_following_expression)
-    {
-        Some((remainder, remainder.len()))
-    } else {
-        None
+    separator: Option<&str>,
+) -> Option<(&'a str, &'a str)> {
+    // Terminal captures include reserved and fragment expansions, which
+    // may contain raw delimiters. Exact re-expansion checks their spelling.
+    if next_boundaries.is_empty() && separator.is_none() {
+        return Some((remainder, ""));
     }
+
+    // Every nonterminal scalar encodes reserved bytes. Only the first raw
+    // reserved byte can start its boundary. Searching past it could steal a
+    // copy of a mandatory literal from a later path segment or fragment.
+    let Some(offset) = remainder.bytes().position(is_reserved) else {
+        return next_boundaries
+            .iter()
+            .all(ReversibleBoundary::permits_absent_following_expression)
+            .then_some((remainder, ""));
+    };
+    let (capture, rest) = remainder.split_at(offset);
+    let at_separator = separator.is_some_and(|marker| rest.starts_with(marker));
+    let at_boundary = next_boundaries
+        .iter()
+        .any(|boundary| rest.starts_with(boundary.as_str()));
+    (at_separator || at_boundary).then_some((capture, rest))
 }
 
 fn decode_percent_triplets_once(capture: &str) -> Option<String> {
@@ -2187,6 +2077,138 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reversible_path_omission_stops_before_later_literal_copies() {
+        for template in [
+            "mcp://resource{/collection}/manifest{#fragment}",
+            "mcp://resource{/collection}{?revision}/manifest{#fragment}",
+        ] {
+            let matcher = UriTemplate::parse(template)
+                .unwrap()
+                .compile_reversible()
+                .unwrap();
+            let before = matcher.clone();
+            for collection in [None, Some(""), Some("manifest"), Some("café/a#b")] {
+                let mut values = TemplateValues::from([(
+                    "fragment".to_owned(),
+                    TemplateValue::scalar("intro/manifest?draft=1"),
+                )]);
+                if let Some(value) = collection {
+                    values.insert("collection".to_owned(), TemplateValue::scalar(value));
+                }
+                let uri = matcher.expand(&values).expect("expand path and fragment");
+                assert_eq!(matcher.match_uri(&uri).unwrap(), Some(values), "{uri}");
+            }
+            for uri in [
+                "mcp://resource/other#intro/manifest",
+                "mcp://resource/books/extra/manifest#intro/manifest",
+                "mcp://resource/books%2ffiction/manifest#intro/manifest",
+                "mcp://resource/books%GG/manifest#intro/manifest",
+            ] {
+                assert_eq!(matcher.match_uri(uri).unwrap(), None, "{uri}");
+            }
+            assert_eq!(matcher, before);
+        }
+
+        let matcher = UriTemplate::parse("mcp://resource{/collection}/v/{revision}/v/{name}")
+            .unwrap()
+            .compile_reversible()
+            .unwrap();
+        for revision in ["latest", "v"] {
+            let values = TemplateValues::from([
+                ("revision".to_owned(), TemplateValue::scalar(revision)),
+                ("name".to_owned(), TemplateValue::scalar("a/b")),
+            ]);
+            let uri = format!("mcp://resource/v/{revision}/v/a%2Fb");
+            assert_eq!(matcher.expand(&values).unwrap(), uri);
+            assert_eq!(matcher.match_uri(&uri).unwrap(), Some(values));
+        }
+
+        // Each optional segment can initially consume the following slash.
+        // Only omitting all of them leaves every mandatory segment intact.
+        let mut source = "mcp://resource/{owner}".to_owned();
+        let mut values = TemplateValues::from([("owner".to_owned(), TemplateValue::scalar("a"))]);
+        for index in 0..24 {
+            source.push_str(&format!("{{/dir{index}}}/{{name{index}}}"));
+            values.insert(format!("name{index}"), TemplateValue::scalar("file"));
+        }
+        let matcher = UriTemplate::parse(source)
+            .unwrap()
+            .compile_reversible()
+            .unwrap();
+        let uri = matcher.expand(&values).unwrap();
+        assert_eq!(matcher.match_uri(&uri).unwrap(), Some(values));
+        assert_eq!(matcher.match_uri(&format!("{uri}/%GG")).unwrap(), None);
+    }
+
+    #[test]
+    fn reversible_named_omission_preserves_fixed_parameters() {
+        for (base, operator) in [
+            ("mcp://resource/item", ";"),
+            ("mcp://resource/item", "?"),
+            ("mcp://resource/item?fixed=1", "&"),
+        ] {
+            for names in ["id", "id,tag", "tag,id"] {
+                let fixed = format!("{operator}id=fixed");
+                let source = format!("{base}{{{operator}{names}}}{fixed}{{#fragment}}");
+                let matcher = UriTemplate::parse(source)
+                    .unwrap()
+                    .compile_reversible()
+                    .unwrap();
+                let before = matcher.clone();
+                for id in [None, Some(""), Some("fixed"), Some("x;y&z")] {
+                    let mut values = TemplateValues::from([(
+                        "fragment".to_owned(),
+                        TemplateValue::scalar(format!("intro{fixed}")),
+                    )]);
+                    if let Some(value) = id {
+                        values.insert("id".to_owned(), TemplateValue::scalar(value));
+                    }
+                    if names.starts_with("tag") {
+                        values.insert("tag".to_owned(), TemplateValue::scalar("edition"));
+                    }
+                    let uri = matcher.expand(&values).expect("expand named parameters");
+                    assert_eq!(matcher.match_uri(&uri).unwrap(), Some(values), "{uri}");
+                }
+                let wrong = format!("{base}{operator}id=other#intro{fixed}");
+                assert_eq!(matcher.match_uri(&wrong).unwrap(), None, "{wrong}");
+                assert_eq!(matcher, before);
+            }
+        }
+
+        // The fixed text also looks like two later matrix parameters. A
+        // failed attempt to bind them must retain the earlier revision.
+        let matcher = UriTemplate::parse("mcp://r/item{;rev,id,mode};id=fixed;mode=full{#part}")
+            .unwrap()
+            .compile_reversible()
+            .unwrap();
+        let values = TemplateValues::from([
+            ("rev".to_owned(), TemplateValue::scalar("1")),
+            ("part".to_owned(), TemplateValue::scalar("next")),
+        ]);
+        let uri = "mcp://r/item;rev=1;id=fixed;mode=full#next";
+        assert_eq!(matcher.expand(&values).unwrap(), uri);
+        assert_eq!(matcher.match_uri(uri).unwrap(), Some(values));
+        let changed = "mcp://r/item;rev=1;id=fixed;mode=other#next";
+        assert_eq!(matcher.match_uri(changed).unwrap(), None);
+
+        let matcher = UriTemplate::parse("mcp://r/item{;flag}=fixed{#part}")
+            .unwrap()
+            .compile_reversible()
+            .unwrap();
+        for (flag, wire) in [("", ";flag"), ("fixed", ";flag=fixed")] {
+            let values = TemplateValues::from([
+                ("flag".to_owned(), TemplateValue::scalar(flag)),
+                ("part".to_owned(), TemplateValue::scalar("next")),
+            ]);
+            let uri = format!("mcp://r/item{wire}=fixed#next");
+            assert_eq!(matcher.expand(&values).unwrap(), uri);
+            assert_eq!(matcher.match_uri(&uri).unwrap(), Some(values));
+        }
+        let changed = "mcp://r/item;flag=other#next";
+        assert_eq!(matcher.match_uri(changed).unwrap(), None);
     }
 
     #[test]

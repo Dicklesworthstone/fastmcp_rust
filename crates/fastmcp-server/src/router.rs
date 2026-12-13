@@ -21931,6 +21931,87 @@ mod router_tests {
                 ],
                 ["mcp://resource/books/other", "mcp://resource/books"],
             ),
+            (
+                "mcp://resource{/collection}/manifest{#fragment}",
+                [
+                    (
+                        "mcp://resource/manifest#intro/manifest",
+                        serde_json::json!({
+                            "collection": null, "revision": null, "fragment": "intro/manifest",
+                        }),
+                    ),
+                    (
+                        "mcp://resource/manifest/manifest#intro/manifest",
+                        serde_json::json!({
+                            "collection": "manifest", "revision": null,
+                            "fragment": "intro/manifest",
+                        }),
+                    ),
+                    (
+                        "mcp://resource/books%2Fmanifest/manifest#intro/manifest",
+                        serde_json::json!({
+                            "collection": "books/manifest", "revision": null,
+                            "fragment": "intro/manifest",
+                        }),
+                    ),
+                ],
+                [
+                    "mcp://resource/other#intro/manifest",
+                    "mcp://resource/books/manifest/manifest#intro/manifest",
+                ],
+            ),
+            (
+                "mcp://resource{/collection}/{revision}/{fragment}",
+                [
+                    (
+                        "mcp://resource/2/intro",
+                        serde_json::json!({
+                            "collection": null, "revision": "2", "fragment": "intro",
+                        }),
+                    ),
+                    (
+                        "mcp://resource/books/2/intro",
+                        serde_json::json!({
+                            "collection": "books", "revision": "2", "fragment": "intro",
+                        }),
+                    ),
+                    (
+                        "mcp://resource//2/intro",
+                        serde_json::json!({
+                            "collection": "", "revision": "2", "fragment": "intro",
+                        }),
+                    ),
+                ],
+                ["mcp://resource/intro", "mcp://resource/books/2/intro/extra"],
+            ),
+            (
+                "mcp://resource/item{;revision,collection,v};collection=fixed;v=1{#fragment}",
+                [
+                    (
+                        "mcp://resource/item;collection=fixed;v=1#intro;collection=fixed",
+                        serde_json::json!({
+                            "collection": null, "revision": null,
+                            "fragment": "intro;collection=fixed",
+                        }),
+                    ),
+                    (
+                        "mcp://resource/item;revision=2;collection=fixed;v=1#intro",
+                        serde_json::json!({
+                            "collection": null, "revision": "2", "fragment": "intro",
+                        }),
+                    ),
+                    (
+                        "mcp://resource/item;collection;collection=fixed;v=1#intro",
+                        serde_json::json!({
+                            "collection": "", "revision": null, "fragment": "intro",
+                        }),
+                    ),
+                ],
+                [
+                    "mcp://resource/item;collection=other;v=1#intro;collection=fixed",
+                    "mcp://resource/item;collection=;collection=fixed;v=1#intro",
+                ],
+            ),
         ];
         for (template, reads, rejected) in cases {
             let mut router = Router::new();
