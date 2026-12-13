@@ -348,23 +348,41 @@ impl MemoryRecvHalf {
     /// source decode consumes only the invalid document. Once the destination
     /// accepts the frame there is no further cancellation check.
     ///
-    /// No output slot is held while waiting for input. Use a cancellable
-    /// context to stop an idle source when the other direction shuts down.
+    /// No output slot is held while waiting for input. Closing the destination
+    /// receiver wakes even an idle forward and leaves the input half usable.
+    /// If closure and new input are both visible on wake, closure wins.
     pub async fn forward_to_async(
         &mut self,
         cx: &Cx,
         destination: &mut MemorySendHalf,
     ) -> Result<(), TransportError> {
-        if destination.is_closed()
-            || destination
-                .sender
-                .as_ref()
-                .is_some_and(mpsc::Sender::is_closed)
-        {
-            destination.closed = true;
+        use std::future::poll_fn;
+        use std::pin::pin;
+        use std::task::Poll;
+
+        if destination.closed {
             return Err(TransportError::Closed);
         }
-        let size = self.peek_source_async(cx).await?.len();
+        let size = {
+            let sender = destination.sender.as_ref().ok_or(TransportError::Closed)?;
+            let mut closed = pin!(sender.closed());
+            let mut input = pin!(self.peek_source_async(cx));
+            poll_fn(|task| {
+                // Avoid registering a closure waiter for a ready frame. The
+                // closed future also observes loss during the input poll.
+                if !sender.is_closed() {
+                    if let Poll::Ready(frame) = input.as_mut().poll(task) {
+                        return Poll::Ready(frame.map(<[u8]>::len));
+                    }
+                    if closed.as_mut().poll(task).is_pending() {
+                        return Poll::Pending;
+                    }
+                }
+                destination.closed = true;
+                Poll::Ready(Err(TransportError::Closed))
+            })
+            .await?
+        };
         check_frame_size(&destination.codec, size)?;
         let permit = destination.reserve_send_async(cx).await?;
         self.commit_staged(permit)
@@ -810,6 +828,127 @@ mod tests {
             Err(TransportError::Closed)
         ));
         assert!(client.is_closed());
+    }
+
+    #[test]
+    fn idle_forward_leaves_capacity_free_until_input_arrives() {
+        let cx = Cx::for_testing();
+        let (mut producer, source) = create_memory_transport_pair_with_capacity(1);
+        let (destination, mut consumer) = create_memory_transport_pair_with_capacity(1);
+        let (mut input, _out) = source.into_split();
+        let (_in, mut output) = destination.into_split();
+        let probe = output.sender.as_ref().unwrap().clone();
+        let counter = Arc::new(WakeCounter::default());
+        let waker = Waker::from(Arc::clone(&counter));
+        {
+            let mut relay = pin!(input.forward_to_async(&cx, &mut output));
+            assert!(poll(relay.as_mut(), &waker).is_pending());
+            probe.try_reserve_checked(&cx).unwrap().abort();
+            assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+            producer.send(&cx, &request(7)).unwrap();
+            assert!(counter.0.load(Ordering::SeqCst) > 0);
+            assert!(matches!(poll(relay.as_mut(), &waker), Poll::Ready(Ok(()))));
+        }
+        let delivered = ready(consumer.recv_async(&cx)).unwrap();
+        assert_eq!(request_id(delivered), RequestId::Number(7));
+        counter.0.store(0, Ordering::SeqCst);
+        drop(consumer);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn idle_forward_wakes_on_destination_loss_without_touching_queued_input() {
+        let cx = Cx::for_testing();
+        for explicit_close in [false, true] {
+            let (mut producer, source) = create_memory_transport_pair_with_capacity(1);
+            let (destination, mut consumer) = create_memory_transport_pair_with_capacity(1);
+            let (mut input, _out) = source.into_split();
+            let (_in, mut output) = destination.into_split();
+            let counter = Arc::new(WakeCounter::default());
+            let waker = Waker::from(Arc::clone(&counter));
+            {
+                let mut relay = pin!(input.forward_to_async(&cx, &mut output));
+                assert!(poll(relay.as_mut(), &waker).is_pending());
+                assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+                if explicit_close {
+                    consumer.close(&cx).unwrap();
+                } else {
+                    drop(consumer);
+                }
+                // No source activity or timer can account for this wake.
+                assert!(counter.0.load(Ordering::SeqCst) > 0);
+                producer.send(&cx, &request(7)).unwrap();
+                assert!(matches!(
+                    poll(relay.as_mut(), &waker),
+                    Poll::Ready(Err(TransportError::Closed))
+                ));
+            }
+            assert!(output.is_closed());
+            assert!(!input.is_closed());
+            assert!(input.staged.is_none());
+            assert_eq!(input.receiver.as_ref().unwrap().len(), 1);
+            let head = ready(input.recv_async(&cx)).unwrap();
+            assert_eq!(request_id(head), RequestId::Number(7));
+        }
+    }
+
+    #[test]
+    fn abandoned_idle_forward_releases_both_waiters() {
+        let live = Cx::for_testing();
+        for cancel in [false, true] {
+            let (mut producer, source) = create_memory_transport_pair_with_capacity(1);
+            let (destination, consumer) = create_memory_transport_pair_with_capacity(1);
+            let (mut input, _out) = source.into_split();
+            let (_in, mut output) = destination.into_split();
+            let cx = Cx::for_testing();
+            let counter = Arc::new(WakeCounter::default());
+            let waker = Waker::from(Arc::clone(&counter));
+            {
+                let mut relay = pin!(input.forward_to_async(&cx, &mut output));
+                assert!(poll(relay.as_mut(), &waker).is_pending());
+                if cancel {
+                    cx.set_cancel_requested(true);
+                    assert!(counter.0.load(Ordering::SeqCst) > 0);
+                    assert!(matches!(
+                        poll(relay.as_mut(), &waker),
+                        Poll::Ready(Err(TransportError::Cancelled))
+                    ));
+                }
+            }
+            counter.0.store(0, Ordering::SeqCst);
+            output.send(&live, &request(1)).unwrap();
+            drop(consumer);
+            producer.send(&live, &request(2)).unwrap();
+            assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+            let next = ready(input.recv_async(&live)).unwrap();
+            assert_eq!(request_id(next), RequestId::Number(2));
+        }
+    }
+
+    #[test]
+    fn forwarding_wakes_on_source_loss_without_closing_the_destination() {
+        let cx = Cx::for_testing();
+        let (producer, source) = create_memory_transport_pair_with_capacity(1);
+        let (destination, mut consumer) = create_memory_transport_pair_with_capacity(1);
+        let (mut input, _out) = source.into_split();
+        let (_in, mut output) = destination.into_split();
+        let counter = Arc::new(WakeCounter::default());
+        let waker = Waker::from(Arc::clone(&counter));
+        {
+            let mut relay = pin!(input.forward_to_async(&cx, &mut output));
+            assert!(poll(relay.as_mut(), &waker).is_pending());
+            drop(producer);
+            assert!(counter.0.load(Ordering::SeqCst) > 0);
+            assert!(matches!(
+                poll(relay.as_mut(), &waker),
+                Poll::Ready(Err(TransportError::Closed))
+            ));
+        }
+        assert!(input.is_closed());
+        assert!(!output.is_closed());
+        output.send(&cx, &request(9)).unwrap();
+        let delivered = ready(consumer.recv_async(&cx)).unwrap();
+        assert_eq!(request_id(delivered), RequestId::Number(9));
     }
 
     #[test]

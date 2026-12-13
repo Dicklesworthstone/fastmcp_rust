@@ -496,6 +496,15 @@ mod typed_client {
 
     #[test]
     fn modern_channel_handoff_correlates_replies_and_cancels_on_loss() {
+        run_channel_handoff(false);
+    }
+
+    #[test]
+    fn idle_relay_observes_client_close_while_the_server_is_live() {
+        run_channel_handoff(true);
+    }
+
+    fn run_channel_handoff(close_while_idle: bool) {
         let runtime = RuntimeBuilder::current_thread()
             .blocking_threads(0, 0)
             .build()
@@ -529,6 +538,23 @@ mod typed_client {
                 relay.exchange(&cx, 1, "server/discover").await;
                 relay.deliver(&cx).await;
                 let mut client = connecting.await.unwrap();
+
+                if close_while_idle {
+                    // Keep the server and its input channel alive. Only the
+                    // client going away can end this pending reply transfer.
+                    let mut idle =
+                        Box::pin(relay.replies.forward_to_async(&cx, &mut relay.to_client));
+                    pending(idle.as_mut()).await;
+                    client.close(&cx).unwrap();
+                    assert!(matches!(idle.await, Err(TransportError::Closed)));
+                    assert!(relay.to_client.is_closed());
+                    assert!(!relay.replies.is_closed());
+                    assert!(!stopped.load(Ordering::Acquire));
+                    drop(relay);
+                    serving.join(&cx).await.unwrap().unwrap();
+                    assert!(stopped.load(Ordering::Acquire));
+                    return;
+                }
 
                 let live = McpRequestCancellation::new();
                 let value = "résumé 東京\\literal\nline";
