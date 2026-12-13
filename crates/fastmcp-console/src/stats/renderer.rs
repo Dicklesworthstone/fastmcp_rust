@@ -95,15 +95,15 @@ impl StatsRenderer {
             Cell::new(stats.cancelled_requests.to_string()),
         ]));
         table.add_row(Row::new(vec![
-            Cell::new("Tool Calls"),
+            Cell::new("Tool Requests"),
             Cell::new(stats.tool_calls.to_string()),
         ]));
         table.add_row(Row::new(vec![
-            Cell::new("Resource Reads"),
+            Cell::new("Resource Requests"),
             Cell::new(stats.resource_reads.to_string()),
         ]));
         table.add_row(Row::new(vec![
-            Cell::new("Prompt Gets"),
+            Cell::new("Prompt Requests"),
             Cell::new(stats.prompt_gets.to_string()),
         ]));
         table.add_row(Row::new(vec![
@@ -186,9 +186,9 @@ impl StatsRenderer {
             ),
             ("Failed Requests", stats.failed_requests.to_string()),
             ("Cancelled Requests", stats.cancelled_requests.to_string()),
-            ("Tool Calls", stats.tool_calls.to_string()),
-            ("Resource Reads", stats.resource_reads.to_string()),
-            ("Prompt Gets", stats.prompt_gets.to_string()),
+            ("Tool Requests", stats.tool_calls.to_string()),
+            ("Resource Requests", stats.resource_reads.to_string()),
+            ("Prompt Requests", stats.prompt_gets.to_string()),
             ("List Operations", stats.list_operations.to_string()),
             ("Avg Latency", self.format_latency(stats.avg_latency)),
             ("Max Latency", self.format_latency(stats.max_latency)),
@@ -223,7 +223,7 @@ impl StatsRenderer {
             stats.cancelled_requests
         ));
         console.print(&format!(
-            "Ops: {} tool calls, {} resource reads, {} prompt gets, {} lists",
+            "Ops: tool requests={}, resource requests={}, prompt requests={}, lists={}",
             stats.tool_calls, stats.resource_reads, stats.prompt_gets, stats.list_operations
         ));
         console.print(&format!(
@@ -364,6 +364,35 @@ mod tests {
         assert_eq!(renderer.format_bytes(2048), "2.0 KB");
         assert_eq!(renderer.format_bytes(3 * 1024 * 1024), "3.0 MB");
         assert_eq!(renderer.format_bytes(3 * 1024 * 1024 * 1024), "3.00 GB");
+    }
+
+    #[test]
+    fn rendered_method_families_include_catalog_queries() {
+        let stats = crate::stats::ServerStats::new();
+        for method in ["tools/list", "resources/templates/list", "prompts/list"] {
+            stats.record_request(method, Duration::ZERO, true);
+        }
+        stats.record_cancelled("resources/subscribe", Duration::ZERO);
+        stats.record_request("custom/playlist", Duration::ZERO, false);
+        let snapshot = stats.snapshot();
+        let plain = TestConsole::new();
+        StatsRenderer::new(DisplayContext::new_agent()).render_panel(&snapshot, plain.console());
+        plain.assert_contains(
+            "Ops: tool requests=1, resource requests=2, prompt requests=1, lists=3",
+        );
+        let renderer = StatsRenderer::new(DisplayContext::new_human());
+        let panel = TestConsole::new_rich();
+        let table = TestConsole::new_rich();
+        renderer.render_panel(&snapshot, panel.console());
+        renderer.render_table(&snapshot, table.console());
+        for display in [&panel, &table] {
+            display.assert_contains("Tool Requests");
+            display.assert_contains("Resource Requests");
+            display.assert_contains("Prompt Requests");
+            display.assert_not_contains("Tool Calls");
+            display.assert_not_contains("Resource Reads");
+            display.assert_not_contains("Prompt Gets");
+        }
     }
 
     #[test]

@@ -842,7 +842,6 @@ pub struct ServerStats {
 #[derive(Debug)]
 struct ServerStatsInner {
     start_time: Instant,
-    total_requests: AtomicU64,
     successful_requests: AtomicU64,
     failed_requests: AtomicU64,
     cancelled_requests: AtomicU64,
@@ -850,7 +849,10 @@ struct ServerStatsInner {
     resource_reads: AtomicU64,
     prompt_gets: AtomicU64,
     list_operations: AtomicU64,
-    total_latency_micros: AtomicU64,
+    // Each sample fits in u64 microseconds, but their sum can require 128
+    // bits. Only a carry needs a second atomic write on the request path.
+    latency_micros_low: AtomicU64,
+    latency_micros_high: AtomicU64,
     max_latency_micros: AtomicU64,
     min_latency_micros: AtomicU64,
     active_connections: AtomicUsize,
@@ -872,7 +874,6 @@ impl ServerStats {
         Self {
             inner: Arc::new(ServerStatsInner {
                 start_time: Instant::now(),
-                total_requests: AtomicU64::new(0),
                 successful_requests: AtomicU64::new(0),
                 failed_requests: AtomicU64::new(0),
                 cancelled_requests: AtomicU64::new(0),
@@ -880,7 +881,8 @@ impl ServerStats {
                 resource_reads: AtomicU64::new(0),
                 prompt_gets: AtomicU64::new(0),
                 list_operations: AtomicU64::new(0),
-                total_latency_micros: AtomicU64::new(0),
+                latency_micros_low: AtomicU64::new(0),
+                latency_micros_high: AtomicU64::new(0),
                 max_latency_micros: AtomicU64::new(0),
                 min_latency_micros: AtomicU64::new(u64::MAX),
                 active_connections: AtomicUsize::new(0),
@@ -897,9 +899,9 @@ impl ServerStats {
         if success {
             self.inner
                 .successful_requests
-                .fetch_add(1, Ordering::Relaxed);
+                .fetch_add(1, Ordering::Release);
         } else {
-            self.inner.failed_requests.fetch_add(1, Ordering::Relaxed);
+            self.inner.failed_requests.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -908,7 +910,7 @@ impl ServerStats {
         self.record_request_base(method, latency);
         self.inner
             .cancelled_requests
-            .fetch_add(1, Ordering::Relaxed);
+            .fetch_add(1, Ordering::Release);
     }
 
     /// Record a new client connection.
@@ -938,46 +940,62 @@ impl ServerStats {
         }
     }
 
-    /// Add to the received byte counter.
+    /// Add to the received byte counter, saturating at `u64::MAX`.
     pub fn add_bytes_received(&self, bytes: u64) {
-        self.inner
-            .bytes_received
-            .fetch_add(bytes, Ordering::Relaxed);
+        Self::add_bytes(&self.inner.bytes_received, bytes);
     }
 
-    /// Add to the sent byte counter.
+    /// Add to the sent byte counter, saturating at `u64::MAX`.
     pub fn add_bytes_sent(&self, bytes: u64) {
-        self.inner.bytes_sent.fetch_add(bytes, Ordering::Relaxed);
+        Self::add_bytes(&self.inner.bytes_sent, bytes);
     }
 
-    /// Get a point-in-time snapshot of all counters.
+    fn add_bytes(counter: &AtomicU64, bytes: u64) {
+        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            Some(current.saturating_add(bytes))
+        });
+    }
+
+    /// Samples the counters without stopping concurrent writers.
+    ///
+    /// Request totals are derived from the displayed outcomes. Method counts
+    /// and latencies can include concurrent operations still being recorded.
     #[must_use]
     pub fn snapshot(&self) -> StatsSnapshot {
-        let total = self.inner.total_requests.load(Ordering::Relaxed);
-        let total_latency = self.inner.total_latency_micros.load(Ordering::Relaxed);
-        let min_latency = self.inner.min_latency_micros.load(Ordering::Relaxed);
-        let max_latency = self.inner.max_latency_micros.load(Ordering::Relaxed);
+        // Writers publish the outcome after the latency and method counters.
+        let successful_requests = self.inner.successful_requests.load(Ordering::Acquire);
+        let failed_requests = self.inner.failed_requests.load(Ordering::Acquire);
+        let cancelled_requests = self.inner.cancelled_requests.load(Ordering::Acquire);
+        let total = successful_requests
+            .saturating_add(failed_requests)
+            .saturating_add(cancelled_requests);
+        let (min_latency, avg_latency, max_latency) = if total == 0 {
+            (0, 0, 0)
+        } else {
+            let low = self.inner.latency_micros_low.load(Ordering::Relaxed);
+            let high = self.inner.latency_micros_high.load(Ordering::Relaxed);
+            let sum = (u128::from(high) << 64) | u128::from(low);
+            let mean = u64::try_from(sum / u128::from(total)).unwrap_or(u64::MAX);
+            let min = self.inner.min_latency_micros.load(Ordering::Relaxed);
+            let max = self.inner.max_latency_micros.load(Ordering::Relaxed);
+            // The sum and denominator can straddle a writer. Keep the
+            // reported mean within the sampled range even during a carry.
+            (min, mean.clamp(min, max), max)
+        };
 
         StatsSnapshot {
             uptime: self.inner.start_time.elapsed(),
             total_requests: total,
-            successful_requests: self.inner.successful_requests.load(Ordering::Relaxed),
-            failed_requests: self.inner.failed_requests.load(Ordering::Relaxed),
-            cancelled_requests: self.inner.cancelled_requests.load(Ordering::Relaxed),
+            successful_requests,
+            failed_requests,
+            cancelled_requests,
             tool_calls: self.inner.tool_calls.load(Ordering::Relaxed),
             resource_reads: self.inner.resource_reads.load(Ordering::Relaxed),
             prompt_gets: self.inner.prompt_gets.load(Ordering::Relaxed),
             list_operations: self.inner.list_operations.load(Ordering::Relaxed),
-            avg_latency: total_latency
-                .checked_div(total)
-                .map(Duration::from_micros)
-                .unwrap_or(Duration::ZERO),
+            avg_latency: Duration::from_micros(avg_latency),
             max_latency: Duration::from_micros(max_latency),
-            min_latency: if min_latency == u64::MAX {
-                Duration::ZERO
-            } else {
-                Duration::from_micros(min_latency)
-            },
+            min_latency: Duration::from_micros(min_latency),
             active_connections: self.inner.active_connections.load(Ordering::Relaxed),
             total_connections: self.inner.total_connections.load(Ordering::Relaxed),
             bytes_received: self.inner.bytes_received.load(Ordering::Relaxed),
@@ -986,8 +1004,6 @@ impl ServerStats {
     }
 
     fn record_request_base(&self, method: &str, latency: Duration) {
-        self.inner.total_requests.fetch_add(1, Ordering::Relaxed);
-
         if method.starts_with("tools/") {
             self.inner.tool_calls.fetch_add(1, Ordering::Relaxed);
         } else if method.starts_with("resources/") {
@@ -996,14 +1012,20 @@ impl ServerStats {
             self.inner.prompt_gets.fetch_add(1, Ordering::Relaxed);
         }
 
-        if method.contains("list") {
+        if method == "list" || method.ends_with("/list") {
             self.inner.list_operations.fetch_add(1, Ordering::Relaxed);
         }
 
         let micros = u64::try_from(latency.as_micros()).unwrap_or(u64::MAX);
-        self.inner
-            .total_latency_micros
+        let previous = self
+            .inner
+            .latency_micros_low
             .fetch_add(micros, Ordering::Relaxed);
+        if previous.checked_add(micros).is_none() {
+            self.inner
+                .latency_micros_high
+                .fetch_add(1, Ordering::Relaxed);
+        }
         self.inner
             .max_latency_micros
             .fetch_max(micros, Ordering::Relaxed);
@@ -1013,7 +1035,7 @@ impl ServerStats {
     }
 }
 
-/// Point-in-time snapshot of server statistics.
+/// Sampled server statistics. The method families include list operations.
 #[derive(Debug, Clone)]
 pub struct StatsSnapshot {
     pub uptime: Duration,
@@ -1021,9 +1043,13 @@ pub struct StatsSnapshot {
     pub successful_requests: u64,
     pub failed_requests: u64,
     pub cancelled_requests: u64,
+    /// All requests under `tools/`, including `tools/list`.
     pub tool_calls: u64,
+    /// All requests under `resources/`, including subscriptions and lists.
     pub resource_reads: u64,
+    /// All requests under `prompts/`, including `prompts/list`.
     pub prompt_gets: u64,
+    /// Requests whose last method segment is exactly `list`.
     pub list_operations: u64,
     pub avg_latency: Duration,
     pub max_latency: Duration,
@@ -1235,6 +1261,89 @@ mod tests {
             assert_eq!(overflowed.in_use(), usize::MAX);
             assert!(overflowed.overflowed());
         }
+    }
+
+    #[test]
+    fn list_counts_require_a_complete_method_segment() {
+        let stats = ServerStats::new();
+        for name in ["tools/list", "resources/templates/list", "roots/list", "list"] {
+            stats.record_request(name, Duration::ZERO, true);
+        }
+        stats.record_cancelled("prompts/list", Duration::ZERO);
+        assert_eq!(stats.snapshot().list_operations, 5);
+        for name in [
+            "tools/listen",
+            "custom/playlist",
+            "notifications/tools/list_changed",
+            "list/other",
+            "",
+        ] {
+            stats.record_request(name, Duration::ZERO, false);
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.list_operations, 5);
+        assert_eq!(snapshot.total_requests, 10);
+        assert_eq!(snapshot.tool_calls, 2);
+        assert_eq!(snapshot.resource_reads, 1);
+        assert_eq!(snapshot.prompt_gets, 1);
+    }
+
+    #[test]
+    fn byte_totals_saturate_independently() {
+        let stats = ServerStats::new();
+        stats.add_bytes_received(u64::MAX - 1);
+        stats.add_bytes_sent(1);
+        assert_eq!(stats.snapshot().bytes_received, u64::MAX - 1);
+        stats.add_bytes_received(2);
+        assert_eq!(stats.snapshot().bytes_received, u64::MAX);
+        assert_eq!(stats.snapshot().bytes_sent, 1);
+        stats.add_bytes_sent(u64::MAX - 1);
+        assert_eq!(stats.snapshot().bytes_sent, u64::MAX);
+        stats.add_bytes_sent(1);
+        stats.add_bytes_received(1);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.bytes_sent, u64::MAX);
+        assert_eq!(snapshot.bytes_received, u64::MAX);
+    }
+
+    #[test]
+    fn latency_extremes_distinguish_empty_from_saturated_samples() {
+        let stats = ServerStats::new();
+        let limit = Duration::from_micros(u64::MAX);
+        assert_eq!(stats.snapshot().min_latency, Duration::ZERO);
+        stats.record_request("ping", limit, true);
+        assert_eq!(stats.snapshot().min_latency, limit);
+        stats.record_cancelled("ping", Duration::MAX);
+        let pair = stats.snapshot();
+        assert_eq!(pair.min_latency, limit);
+        assert_eq!(pair.avg_latency, limit);
+        assert_eq!(pair.max_latency, limit);
+        stats.record_request("ping", Duration::ZERO, false);
+        let mixed = stats.snapshot();
+        assert_eq!(mixed.min_latency, Duration::ZERO);
+        assert_eq!(mixed.avg_latency, Duration::from_micros(u64::MAX / 3 * 2));
+        assert_eq!(mixed.max_latency, limit);
+    }
+
+    #[test]
+    fn concurrent_snapshots_count_each_outcome_once() {
+        let stats = ServerStats::new();
+        let writer = stats.clone();
+        stats.record_request("ping", Duration::from_millis(1), true);
+        stats.record_request("ping", Duration::from_millis(2), false);
+        stats.record_cancelled("ping", Duration::from_millis(3));
+
+        // Deterministically sample between a fourth writer's measurements
+        // and its outcome publication, without depending on thread timing.
+        writer.record_request_base("tools/call", Duration::from_millis(4));
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.tool_calls, 1);
+        assert_eq!(snapshot.total_requests, 3);
+        assert_eq!(snapshot.successful_requests, 1);
+        assert_eq!(snapshot.failed_requests, 1);
+        assert_eq!(snapshot.cancelled_requests, 1);
+        assert!(snapshot.min_latency <= snapshot.avg_latency);
+        assert!(snapshot.avg_latency <= snapshot.max_latency);
     }
 
     #[test]
