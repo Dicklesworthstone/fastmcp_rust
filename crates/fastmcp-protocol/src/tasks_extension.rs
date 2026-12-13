@@ -911,6 +911,7 @@ fn decode_task_members(wire: &str, mut members: Map<String, Value>) -> Result<Ta
     let status: TaskStatus = serde_json::from_value(
         members
             .get("status")
+            .filter(|value| value.is_string())
             .cloned()
             .ok_or(TaskWireError::Invalid("status"))?,
     )
@@ -2096,6 +2097,54 @@ mod tests {
         let mut null_status_message = wire;
         null_status_message["statusMessage"] = Value::Null;
         assert!(serde_json::from_value::<GetTaskResult>(null_status_message).is_err());
+    }
+
+    #[test]
+    fn task_input_descriptors_are_checked_in_results_and_status_notifications() {
+        use serde_json::json;
+
+        let task = json!({
+            "taskId":"task-1","status":"input_required","ttlMs":null,
+            "createdAt":"2026-07-28T12:00:00Z","lastUpdatedAt":"2026-07-28T12:00:00Z",
+            "inputRequests":{
+                "first":{"method":"roots/list"},
+                "second":{"method":"sampling/createMessage","params":{
+                    "messages":[],"maxTokens":16,"toolChoice":{}
+                }}
+            }
+        });
+        let get = |mut task: Value| {
+            task["resultType"] = json!("complete");
+            serde_json::from_value::<GetTaskResult>(task)
+        };
+        let created = |mut task: Value| {
+            task["resultType"] = json!("task");
+            serde_json::from_value::<CreateTaskResult>(task)
+        };
+        let status = |mut task: Value| {
+            task["_meta"] = json!({"io.modelcontextprotocol/subscriptionId":73});
+            serde_json::from_value::<TaskStatusNotification>(json!({
+                "jsonrpc":"2.0","method":"notifications/tasks","params":task
+            }))
+        };
+        let notification = status(task.clone()).unwrap();
+        let before = serde_json::to_value(&notification).unwrap();
+        assert_eq!(before["params"]["inputRequests"], task["inputRequests"]);
+        assert!(get(task.clone()).is_ok());
+        assert!(created(task.clone()).is_ok());
+        let mut tagged = task.clone();
+        tagged["status"] = json!({"input_required":null});
+        assert!(get(tagged.clone()).is_err());
+        assert!(created(tagged.clone()).is_err());
+        assert!(status(tagged).is_err());
+        for choice in [Value::Null, json!([]), json!({"mode":null})] {
+            let mut invalid = task.clone();
+            invalid["inputRequests"]["second"]["params"]["toolChoice"] = choice;
+            assert!(get(invalid.clone()).is_err());
+            assert!(created(invalid.clone()).is_err());
+            assert!(status(invalid).is_err());
+        }
+        assert_eq!(serde_json::to_value(status(task).unwrap()).unwrap(), before);
     }
 
     #[test]

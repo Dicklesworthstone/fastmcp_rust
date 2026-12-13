@@ -22285,28 +22285,7 @@ mod tests {
                     .await
                     .map(|outcome| match outcome {
                         FinalToolCallOutcome::Task(result) => serde_json::to_value(result).unwrap(),
-                        // Exhaustiveness only. A caller reaches this closure
-                        // only on an admitted HTTP 200, and the sole body any
-                        // caller sends at 200 is
-                        // `public_http_tasks_success_result("tools/call")`,
-                        // which declares `resultType: "task"`. Every other
-                        // caller supplies a failure status or a JSON-RPC error
-                        // body, and both yield `Err`, which `.map` skips --
-                        // including the ones that send this same success
-                        // fixture at a non-200 status. So neither arm below is
-                        // reachable, and a 2602-row run confirmed the panic
-                        // never fires.
-                        //
-                        // They cannot be encoded either: `CompleteResult` and
-                        // `InputRequiredResult` deliberately derive only
-                        // Debug + Clone, because serde would re-emit exact JSON
-                        // numbers in a different form, and `CompleteResultPayload`
-                        // is decode-only -- there is no API that re-emits a typed
-                        // complete payload's own members. Encoding meta and
-                        // extras alone (the house idiom for the wire paths) would
-                        // silently drop the payload and break this test's
-                        // round-trip equality in a way that is hard to read.
-                        // Fail loudly and name what a new fixture would owe.
+                        // Successful tools/call fixtures here always return a Task.
                         FinalToolCallOutcome::Complete(_)
                         | FinalToolCallOutcome::InputRequired(_) => panic!(
                             "the tools/call fixture declares resultType \"task\"; a complete \
@@ -22349,6 +22328,50 @@ mod tests {
             "one discovery and one operation; no replay"
         );
         result
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
+    fn public_http_tasks_refuse_malformed_input_before_exposing_a_task() {
+        use serde_json::json;
+
+        for method in ["tasks/get", "tools/call"] {
+            let mut expected = public_http_tasks_success_result(method);
+            expected["status"] = json!("input_required");
+            expected["inputRequests"] = json!({
+                "first":{"method":"roots/list"},
+                "second":{"method":"sampling/createMessage","params":{
+                    "messages":[], "maxTokens":16, "toolChoice":{"mode":"auto"}
+                }}
+            });
+            let mut reply = json!({"jsonrpc":"2.0","id":2,"result":expected});
+            let run = |body: &serde_json::Value| {
+                run_public_http_tasks_response(
+                    method,
+                    200,
+                    "application/json",
+                    &serde_json::to_vec(body).unwrap(),
+                    4096,
+                )
+            };
+            assert_eq!(run(&reply).unwrap(), expected);
+            reply["result"]["inputRequests"]["second"]["params"]["toolChoice"]["mode"] =
+                serde_json::Value::Null;
+            let error = run(&reply).expect_err("the last descriptor is malformed");
+            match (method, error) {
+                (
+                    "tasks/get",
+                    ClientHttpConnectionError::Modern(ModernHttpClientError::TasksResultDecode {
+                        method: "tasks/get",
+                    }),
+                )
+                | (
+                    "tools/call",
+                    ClientHttpConnectionError::Modern(ModernHttpClientError::TypedResult(_)),
+                ) => {}
+                (_, other) => panic!("unexpected {method} reply error {other:?}"),
+            }
+        }
     }
 
     #[cfg(feature = "tasks")]

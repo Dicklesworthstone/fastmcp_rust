@@ -2335,12 +2335,16 @@ impl<'de> Deserialize<'de> for FinalEmbeddedInputRequest {
                 let params = params.ok_or_else(|| {
                     serde::de::Error::custom("sampling descriptor requires params")
                 })?;
+                validate_embedded_sampling_shape(&params).map_err(serde::de::Error::custom)?;
                 serde_json::from_value(params)
                     .map(Self::Sampling)
                     .map_err(serde::de::Error::custom)
             }
             "roots/list" => {
                 let params = params.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+                if params.get("_meta").is_some_and(|meta| !meta.is_object()) {
+                    return Err(serde::de::Error::custom("roots metadata must be an object"));
+                }
                 let params: FinalEmbeddedRootsListParams =
                     serde_json::from_value(params).map_err(serde::de::Error::custom)?;
                 params.validate().map_err(serde::de::Error::custom)?;
@@ -2370,11 +2374,87 @@ fn take_embedded_request_members(value: Value) -> Result<(String, Option<Value>)
         .and_then(|value| value.as_str().map(str::to_owned))
         .ok_or("embedded input request requires a string method")?;
     let params = members.remove("params");
+    if params.as_ref().is_some_and(|value| !value.is_object()) {
+        return Err("embedded input params must be an object");
+    }
     if members.is_empty() {
         Ok((method, params))
     } else {
         Err("embedded input request has unknown envelope members")
     }
+}
+
+// Serde can decode positional arrays as structs, tagged objects as unit
+// variants, and explicit null as an absent Option. Check the original shapes
+// before Task snapshots, notifications or MRTR lose that distinction. Never
+// recurse through arbitrary metadata or schema contents.
+pub(crate) fn validate_embedded_sampling_shape(params: &Value) -> Result<(), &'static str> {
+    let fields = params
+        .as_object()
+        .ok_or("sampling params must be an object")?;
+    if fields.values().any(Value::is_null) {
+        return Err("sampling parameters cannot be null");
+    }
+    if fields.get("includeContext").is_some_and(|v| !v.is_string()) {
+        return Err("sampling includeContext must be a string");
+    }
+    if let Some(choice) = fields.get("toolChoice")
+        && (!choice.is_object() || choice.get("mode").is_some_and(|mode| !mode.is_string()))
+    {
+        return Err("invalid sampling tool choice");
+    }
+    if let Some(tools) = fields.get("tools") {
+        let tools = tools.as_array().ok_or("sampling tools must be an array")?;
+        for tool in tools {
+            let tool = tool.as_object().ok_or("sampling tool must be an object")?;
+            if tool.values().any(Value::is_null)
+                || tool.get("annotations").is_some_and(|annotations| {
+                    annotations
+                        .as_object()
+                        .is_none_or(|fields| fields.values().any(Value::is_null))
+                })
+            {
+                return Err("invalid sampling tool fields");
+            }
+        }
+    }
+    if let Some(messages) = fields.get("messages").and_then(Value::as_array) {
+        for message in messages {
+            if !message.get("role").is_some_and(Value::is_string)
+                || message.get("_meta").is_some_and(|v| !v.is_object())
+            {
+                return Err("invalid sampling message");
+            }
+        }
+    }
+    if let Some(preferences) = fields.get("modelPreferences") {
+        let preferences = preferences
+            .as_object()
+            .ok_or("sampling model preferences must be an object")?;
+        if let Some(hints) = preferences.get("hints").and_then(Value::as_array) {
+            for hint in hints {
+                if !hint.is_object() || hint.get("name").is_some_and(|v| !v.is_string()) {
+                    return Err("invalid sampling model hint");
+                }
+            }
+        }
+        // A value just above one or just below zero may round to a valid
+        // endpoint in the host's f64 model preferences.
+        let invalid = "invalid sampling model priority";
+        let zero = ExactNonNegativeJsonNumber::parse("0").map_err(|_| invalid)?;
+        let one = ExactNonNegativeJsonNumber::parse("1").map_err(|_| invalid)?;
+        for name in ["costPriority", "speedPriority", "intelligencePriority"] {
+            let Some(value) = preferences.get(name) else {
+                continue;
+            };
+            let number = value.as_number().ok_or(invalid)?;
+            let priority = ExactNonNegativeJsonNumber::parse(number.as_str()).map_err(|_| invalid)?;
+            if priority < zero || priority > one {
+                return Err(invalid);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The selected final MRTR response kind for one Task map key.
@@ -7260,6 +7340,92 @@ mod tests {
             serde_json::from_str::<FinalEmbeddedCreateMessageParams>(embedded_fractional).is_err(),
             "changing only embedded final maxTokens from a huge integer to a fraction must reject"
         );
+    }
+
+    #[test]
+    fn embedded_input_requests_preserve_valid_shapes_and_refuse_lossy_conversions() {
+        use serde_json::json;
+
+        let decode = serde_json::from_value::<FinalEmbeddedInputRequest>;
+        assert!(decode(json!({"method":"roots/list"})).is_ok());
+        assert!(decode(json!({"method":"roots/list","params":{}})).is_ok());
+        for params in [json!([]), Value::Null, json!({"_meta":null})] {
+            assert!(decode(json!({"method":"roots/list","params":params})).is_err());
+        }
+        let valid = json!({
+            "method":"sampling/createMessage",
+            "params":{
+                "messages":[{"role":"user","content":{"type":"text","text":"hello"},"_meta":{}}],
+                "maxTokens":16,
+                "metadata":{"tools":null,"choice":[1,2]},
+                "tools":[{
+                    "name":"echo","inputSchema":{"type":"object","default":null},
+                    "annotations":{"readOnlyHint":true}
+                }],
+                "toolChoice":{"mode":"auto"},
+                "includeContext":"none",
+                "modelPreferences":{"hints":[{"name":"preferred"}],"costPriority":0.5}
+            }
+        });
+        let original = decode(valid.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&original).unwrap(), valid);
+        for (path, replacement) in [
+            ("/params", json!([[],16])),
+            (
+                "/params/messages/0",
+                json!(["user",{"type":"text","text":"hello"}]),
+            ),
+            ("/params/messages/0/role", json!({"user":null})),
+            ("/params/messages/0/_meta", Value::Null),
+            (
+                "/params/tools/0",
+                json!(["echo",null,null,null,{"type":"object"}]),
+            ),
+            ("/params/tools/0/annotations", json!([])),
+            ("/params/tools/0/annotations/readOnlyHint", Value::Null),
+            ("/params/toolChoice", json!(["auto"])),
+            ("/params/toolChoice/mode", json!({"auto":null})),
+            ("/params/toolChoice/mode", Value::Null),
+            ("/params/includeContext", json!({"none":null})),
+            ("/params/modelPreferences", json!([])),
+            ("/params/modelPreferences/hints/0", json!(["preferred"])),
+            ("/params/modelPreferences/hints/0/name", Value::Null),
+            ("/params/modelPreferences/costPriority", Value::Null),
+        ] {
+            let mut malformed = valid.clone();
+            *malformed.pointer_mut(path).unwrap() = replacement;
+            assert!(decode(malformed).is_err(), "{path}");
+        }
+        for field in [
+            "tools",
+            "toolChoice",
+            "includeContext",
+            "metadata",
+            "modelPreferences",
+            "temperature",
+            "systemPrompt",
+            "stopSequences",
+        ] {
+            let mut malformed = valid.clone();
+            malformed["params"][field] = Value::Null;
+            assert!(decode(malformed).is_err(), "{field}");
+        }
+        for name in ["costPriority", "speedPriority", "intelligencePriority"] {
+            for (lexeme, allowed) in [
+                ("-0.0", true),
+                ("1.000", true),
+                ("0.9999999999999999999999999", true),
+                ("1.0000000000000000000000001", false),
+                ("-1e-1000", false),
+            ] {
+                let mut candidate = valid.clone();
+                candidate["params"]["modelPreferences"][name] =
+                    serde_json::from_str::<Value>(lexeme).unwrap();
+                assert_eq!(decode(candidate).is_ok(), allowed, "{name} = {lexeme}");
+            }
+        }
+        let replay = decode(valid.clone()).unwrap();
+        assert_eq!(serde_json::to_value(replay).unwrap(), valid);
     }
 
     #[test]

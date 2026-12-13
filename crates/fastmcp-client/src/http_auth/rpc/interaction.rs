@@ -652,46 +652,8 @@ pub(crate) fn admit_fresh_id(
     Ok(())
 }
 
-/// Checks embedded parameter and sampling-control wire shapes before derived
-/// struct/enum decoders can accept sequence/tagged representations or erase
-/// explicit nulls. This borrowed check does not grant any client capability.
-pub(crate) fn validate_embedded_input_shape(
-    value: &serde_json::Value,
-) -> Result<(), ManagedInteractionError> {
-    if let Some(params) = value.get("params") {
-        if !params.is_object() {
-            return Err(ManagedCoreError::InvalidResult.into());
-        }
-        if value.get("method").and_then(serde_json::Value::as_str) == Some("sampling/createMessage")
-        {
-            // Derived Rust structs also accept sequences. Wire tool controls
-            // and tool descriptors must retain their required object shape.
-            if let Some(tools) = params.get("tools") {
-                if !tools
-                    .as_array()
-                    .is_some_and(|tools| tools.iter().all(serde_json::Value::is_object))
-                {
-                    return Err(ManagedCoreError::InvalidResult.into());
-                }
-            }
-            if let Some(choice) = params.get("toolChoice") {
-                if !choice.is_object() || choice.get("mode").is_some_and(|mode| !mode.is_string()) {
-                    return Err(ManagedCoreError::InvalidResult.into());
-                }
-            }
-            if params
-                .get("includeContext")
-                .is_some_and(|context| !context.is_string())
-            {
-                return Err(ManagedCoreError::InvalidResult.into());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Admits one received descriptor before optional-field deserialization can
-/// erase invalid presence. Only declared object capabilities grant authority;
+/// Checks the protocol-decoded descriptor against the caller's capabilities.
+/// Only declared object capabilities grant authority;
 /// unknown children do not stand in for the required leaf.
 ///
 /// Context is advisory. This admission preserves its received value for
@@ -701,7 +663,6 @@ pub(crate) fn admit_embedded_input(
     capabilities: &serde_json::Value,
     value: serde_json::Value,
 ) -> Result<FinalEmbeddedInputRequest, ManagedInteractionError> {
-    validate_embedded_input_shape(&value)?;
     let descriptor: FinalEmbeddedInputRequest =
         serde_json::from_value(value).map_err(|_| ManagedCoreError::InvalidResult)?;
     let advertised = match &descriptor {

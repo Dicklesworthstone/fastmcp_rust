@@ -1945,52 +1945,9 @@ fn validate_routed_payload(
 
 fn validate_sampling_params(params: Option<&Value>) -> Result<(), McpAppsBridgeError> {
     let value = params.ok_or(McpAppsBridgeError::InvalidParams)?;
-    reject_explicit_null_members(
-        value,
-        &[
-            "systemPrompt",
-            "temperature",
-            "stopSequences",
-            "modelPreferences",
-            "includeContext",
-            "metadata",
-            "tools",
-            "toolChoice",
-        ],
-    )?;
     validate_typed::<McpAppsSamplingParams>(params)?;
-    if let Some(choice) = value.get("toolChoice") {
-        reject_explicit_null_members(choice, &["mode"])?;
-    }
-    let Some(preferences) = value.get("modelPreferences") else {
-        return Ok(());
-    };
-    let zero = crate::common_types::ExactNonNegativeJsonNumber::parse("0")
-        .map_err(|_| McpAppsBridgeError::InvalidParams)?;
-    let one = crate::common_types::ExactNonNegativeJsonNumber::parse("1")
-        .map_err(|_| McpAppsBridgeError::InvalidParams)?;
-    for member in ["costPriority", "speedPriority", "intelligencePriority"] {
-        let Some(priority) = preferences.get(member) else {
-            continue;
-        };
-        let Value::Number(priority) = priority else {
-            return Err(McpAppsBridgeError::InvalidParams);
-        };
-        // Apply the schema range to the exact decimal spelling before the
-        // advisory f64 preference is exposed to the Host. Values immediately
-        // outside [0, 1] must not round into an accepted endpoint.
-        let priority = crate::common_types::ExactNonNegativeJsonNumber::parse(priority.as_str())
-            .map_err(|_| McpAppsBridgeError::InvalidParams)?;
-        if priority < zero || priority > one {
-            return Err(McpAppsBridgeError::InvalidParams);
-        }
-    }
-    if let Some(hints) = preferences.get("hints").and_then(Value::as_array) {
-        for hint in hints {
-            reject_explicit_null_members(hint, &["name"])?;
-        }
-    }
-    Ok(())
+    crate::messages::validate_embedded_sampling_shape(value)
+        .map_err(|_| McpAppsBridgeError::InvalidParams)
 }
 
 fn validate_sampling_result(result: &Value) -> Result<(), McpAppsBridgeError> {
@@ -3008,7 +2965,10 @@ mod tests {
             ("tools", json!([{"name": "weather", "inputSchema": false}])),
             ("toolChoice", json!({"mode": "arbitrary"})),
             ("toolChoice", json!({"mode": null})),
+            ("toolChoice", json!({"mode": {"auto": null}})),
+            ("tools", json!([["weather",null,null,null,{"type":"object"}]])),
             ("includeContext", json!("other")),
+            ("includeContext", json!({"none":null})),
             ("modelPreferences", json!({"costPriority": null})),
             ("modelPreferences", json!({"hints": [{"name": null}]})),
             ("requestState", json!("unrelated-core-continuation")),

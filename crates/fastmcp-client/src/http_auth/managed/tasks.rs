@@ -1001,30 +1001,6 @@ fn correlate_response<'a>(
     Ok((response, source.ok_or(ManagedTasksError::InvalidResponse)?))
 }
 
-/// Checks received Task input shapes before typed optional fields can erase
-/// invalid presence. The caller must select a Task result, after bounded raw
-/// JSON admission and correlation checks. The exact result source remains the
-/// input to the existing Task decoder; no number or descriptor is rewritten.
-/// Capability authority is checked separately before host input resolution.
-fn validate_task_input_shapes(response: &JsonRpcResponse) -> Result<(), ManagedTasksError> {
-    let result = response
-        .result
-        .as_ref()
-        .ok_or(ManagedTasksError::InvalidResponse)?;
-    if result.get("status").and_then(Value::as_str) != Some("input_required") {
-        return Ok(());
-    }
-    let requests = result
-        .get("inputRequests")
-        .and_then(Value::as_object)
-        .ok_or(ManagedTasksError::InvalidResponse)?;
-    for request in requests.values() {
-        crate::http_auth::rpc::interaction::validate_embedded_input_shape(request)
-            .map_err(|_| ManagedTasksError::InvalidResponse)?;
-    }
-    Ok(())
-}
-
 pub(in crate::http_auth) fn decode_result(
     decoder: &TaskDecoder,
     bytes: &[u8],
@@ -1054,15 +1030,6 @@ fn decode_correlated_result(
 ) -> Result<ManagedTaskEvent, ManagedTasksError> {
     match decoder {
         TaskDecoder::Tool(core) => {
-            if response
-                .result
-                .as_ref()
-                .and_then(|result| result.get("resultType"))
-                .and_then(Value::as_str)
-                == Some("task")
-            {
-                validate_task_input_shapes(response)?;
-            }
             let CoreResult::Final(result) = core
                 .decode_response_result(response, source)
                 .map_err(|_| ManagedTasksError::InvalidResponse)?
@@ -1072,7 +1039,6 @@ fn decode_correlated_result(
             tool_result(result)
         }
         TaskDecoder::Get(expected) => {
-            validate_task_input_shapes(response)?;
             let result: GetTaskResult =
                 serde_json::from_str(source).map_err(|_| ManagedTasksError::InvalidResponse)?;
             if &result.task.base().task_id != expected {
@@ -1374,7 +1340,9 @@ mod tests {
         let bytes = envelope(source);
         let (response, retained) = response_source(&bytes, &RequestId::Number(2), 4096).unwrap();
         let before = serde_json::to_value(&response).unwrap();
-        validate_task_input_shapes(&response).unwrap();
+        let admitted = decode_correlated_result(&TaskDecoder::Get(task_id()), &response, retained)
+            .expect("the protocol admits the original descriptor");
+        assert!(matches!(admitted, ManagedTaskEvent::Snapshot(_)));
         assert_eq!(retained, source);
         assert_eq!(serde_json::to_value(&response).unwrap(), before);
         let ManagedTaskEvent::Snapshot(snapshot) = decode_result(
