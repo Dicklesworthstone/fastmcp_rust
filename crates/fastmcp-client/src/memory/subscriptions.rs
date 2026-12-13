@@ -2640,6 +2640,53 @@ mod tests {
 
     #[cfg(feature = "tasks")]
     #[test]
+    fn memory_task_subscription_retains_inert_metadata_and_checks_filter() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected_tasks(&cx).await;
+            let token = McpRequestCancellation::new();
+            let mut owner = open_task(&cx, &mut client, &mut peer, &token).await;
+            let meta = json!({
+                "io.modelcontextprotocol/subscriptionId":owner.request_id(),
+                "io.modelcontextprotocol/protocolVersion":false,
+                "io.modelcontextprotocol/future":{"taskIds":["task-b"]}
+            });
+            let event = |id: &str| {
+                JsonRpcMessage::Request(JsonRpcRequest::notification(
+                    "notifications/tasks",
+                    Some(json!({
+                        "taskId":id, "status":"working", "ttlMs":null,
+                        "createdAt":"2026-07-28T12:00:00Z",
+                        "lastUpdatedAt":"2026-07-28T12:00:01Z",
+                        "_meta":meta
+                    })),
+                ))
+            };
+            peer.send_async(&cx, &event("task-a")).await.unwrap();
+            let Some(MemorySubscriptionEvent::Task(delivered)) = client
+                .next_subscription_event(&cx, &token, &mut owner)
+                .await
+                .unwrap()
+            else {
+                panic!("expected the accepted Task event");
+            };
+            assert_eq!(delivered.params.task.base().task_id.as_str(), "task-a");
+            assert_eq!(serde_json::to_value(&delivered.params.meta).unwrap(), meta);
+
+            // The inert metadata cannot add task-b to the accepted filter.
+            peer.send_async(&cx, &event("task-b")).await.unwrap();
+            let error = client
+                .next_subscription_event(&cx, &token, &mut owner)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidRequest);
+            client.drive_once(&cx, &token).await.unwrap();
+            receive(&cx, &mut peer, "notifications/cancelled").await;
+            ordinary_survives(&cx, &mut client, &mut peer).await;
+        });
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
     fn memory_subscription_task_events_keep_exact_result_source_and_accepted_ids() {
         run(|cx| async move {
             let (transport, mut peer) = create_memory_transport_pair_with_capacity(1);

@@ -2318,6 +2318,11 @@ mod native_tests {
 
         fn watch_event(stream: &mut TcpStream, method: &str, mut params: Value) {
             params["_meta"] = json!({"io.modelcontextprotocol/subscriptionId":3});
+            if method == "notifications/tasks" {
+                // Notification metadata is inert even on the event that
+                // triggers an update or supplies the final tool result.
+                params["_meta"]["io.modelcontextprotocol/future"] = json!({"v":1});
+            }
             let event = json!({"jsonrpc":"2.0", "method":method, "params":params});
             write!(stream, "data: {event}\n\n").unwrap();
             stream.flush().unwrap();

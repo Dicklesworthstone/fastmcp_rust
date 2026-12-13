@@ -5,7 +5,7 @@
 //! the protocol's 1 KiB limit; enforcement of the larger pre-unescape raw
 //! JSON-token limit remains at the raw-ingress security boundary.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::de::Error as _;
@@ -661,6 +661,8 @@ impl FinalTaskCallToolResult {
             members.insert("structuredContent".to_owned(), structured_content.clone());
         }
         if let Some(meta) = &self.meta {
+            meta.validate_as_ordinary()
+                .map_err(|_| TaskWireError::Invalid("result"))?;
             if meta.entries().contains_key(RELATED_TASK_META_KEY) {
                 return Err(TaskWireError::Invalid("result"));
             }
@@ -1184,6 +1186,39 @@ impl TaskMethodRequest<UpdateTaskParams> {
     }
 }
 
+// The same Task fields are flattened into create, get and notification
+// envelopes. Optional fields still belong to the Task when omitted.
+const TASK_FIELDS: &[&str] = &[
+    "taskId",
+    "status",
+    "statusMessage",
+    "createdAt",
+    "lastUpdatedAt",
+    "ttlMs",
+    "pollIntervalMs",
+    "inputRequests",
+    "result",
+    "error",
+];
+
+// Each envelope consumes its own discriminator and metadata first. Move the
+// remaining fields, including potentially large input maps and tool results.
+fn decode_enveloped_task(
+    wire: &str,
+    members: Map<String, Value>,
+) -> Result<(Task, BTreeMap<String, Value>), TaskWireError> {
+    let mut fields = Map::new();
+    let mut additional = BTreeMap::new();
+    for (key, value) in members {
+        if TASK_FIELDS.contains(&key.as_str()) {
+            fields.insert(key, value);
+        } else {
+            additional.insert(key, value);
+        }
+    }
+    Ok((decode_task_members(wire, fields)?, additional))
+}
+
 /// The `tasks/create` result envelope.
 #[derive(Clone, Debug)]
 pub struct CreateTaskResult {
@@ -1201,24 +1236,13 @@ impl Serialize for CreateTaskResult {
         members.serialize_entry("resultType", "task")?;
         serialize_task_members(&mut members, &self.task)?;
         if let Some(meta) = &self.meta {
+            meta.validate_as_ordinary()
+                .map_err(serde::ser::Error::custom)?;
             members.serialize_entry("_meta", meta)?;
         }
         for (key, value) in &self.additional {
-            if [
-                "resultType",
-                "taskId",
-                "status",
-                "statusMessage",
-                "createdAt",
-                "lastUpdatedAt",
-                "ttlMs",
-                "pollIntervalMs",
-                "inputRequests",
-                "result",
-                "error",
-                "_meta",
-            ]
-            .contains(&key.as_str())
+            if matches!(key.as_str(), "resultType" | "_meta")
+                || TASK_FIELDS.contains(&key.as_str())
             {
                 return Err(serde::ser::Error::custom(
                     "task create additional member collides",
@@ -1259,31 +1283,11 @@ impl CreateTaskResult {
             .map(serde_json::from_value)
             .transpose()
             .map_err(|_| TaskWireError::Invalid("_meta"))?;
-        let task_fields: BTreeSet<&str> = [
-            "taskId",
-            "status",
-            "statusMessage",
-            "createdAt",
-            "lastUpdatedAt",
-            "ttlMs",
-            "pollIntervalMs",
-            "inputRequests",
-            "result",
-            "error",
-        ]
-        .into_iter()
-        .collect();
-        let task_members: Map<String, Value> = members
-            .iter()
-            .filter(|(key, _)| task_fields.contains(key.as_str()))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        let task = decode_task_members(wire, task_members)?;
-        members.retain(|key, _| !task_fields.contains(key.as_str()));
+        let (task, additional) = decode_enveloped_task(wire, members)?;
         Ok(Self {
             task,
             meta,
-            additional: members.into_iter().collect(),
+            additional,
         })
     }
 }
@@ -1347,6 +1351,8 @@ impl Serialize for EmptyTaskResult {
             Value::String("complete".to_owned()),
         );
         if let Some(meta) = &self.meta {
+            meta.validate_as_ordinary()
+                .map_err(serde::ser::Error::custom)?;
             members.insert(
                 "_meta".to_owned(),
                 serde_json::to_value(meta).map_err(serde::ser::Error::custom)?,
@@ -1410,27 +1416,16 @@ impl Serialize for CompleteTaskResult {
         members.serialize_entry("resultType", "complete")?;
         serialize_task_members(&mut members, &self.task)?;
         if let Some(meta) = &self.meta {
+            meta.validate_as_ordinary()
+                .map_err(serde::ser::Error::custom)?;
             members.serialize_entry("_meta", meta)?;
         }
         for (key, value) in &self.additional {
             if key == TASK_MISSING_RESULT_TYPE_DIAGNOSTIC {
                 continue;
             }
-            if [
-                "resultType",
-                "taskId",
-                "status",
-                "statusMessage",
-                "createdAt",
-                "lastUpdatedAt",
-                "ttlMs",
-                "pollIntervalMs",
-                "inputRequests",
-                "result",
-                "error",
-                "_meta",
-            ]
-            .contains(&key.as_str())
+            if matches!(key.as_str(), "resultType" | "_meta")
+                || TASK_FIELDS.contains(&key.as_str())
             {
                 return Err(serde::ser::Error::custom(
                     "task complete additional member collides",
@@ -1457,29 +1452,10 @@ impl<'de> Deserialize<'de> for CompleteTaskResult {
             .map(serde_json::from_value)
             .transpose()
             .map_err(D::Error::custom)?;
-        let task_fields: BTreeSet<&str> = [
-            "taskId",
-            "status",
-            "statusMessage",
-            "createdAt",
-            "lastUpdatedAt",
-            "ttlMs",
-            "pollIntervalMs",
-            "inputRequests",
-            "result",
-            "error",
-        ]
-        .into_iter()
-        .collect();
-        let task_members: Map<String, Value> = members
-            .iter()
-            .filter(|(key, _)| task_fields.contains(key.as_str()))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        let task = decode_task_members(&wire, task_members).map_err(D::Error::custom)?;
-        members.retain(|key, _| !task_fields.contains(key.as_str()));
+        let (task, mut additional) =
+            decode_enveloped_task(&wire, members).map_err(D::Error::custom)?;
         if diagnostic.is_some() {
-            members.insert(
+            additional.insert(
                 TASK_MISSING_RESULT_TYPE_DIAGNOSTIC.to_owned(),
                 Value::Bool(true),
             );
@@ -1487,7 +1463,7 @@ impl<'de> Deserialize<'de> for CompleteTaskResult {
         Ok(Self {
             task,
             meta,
-            additional: members.into_iter().collect(),
+            additional,
         })
     }
 }
@@ -1526,21 +1502,7 @@ impl Serialize for TaskStatusNotificationParams {
             members.serialize_entry("_meta", meta)?;
         }
         for (key, value) in &self.additional {
-            if [
-                "taskId",
-                "status",
-                "statusMessage",
-                "createdAt",
-                "lastUpdatedAt",
-                "ttlMs",
-                "pollIntervalMs",
-                "inputRequests",
-                "result",
-                "error",
-                "_meta",
-            ]
-            .contains(&key.as_str())
-            {
+            if key == "_meta" || TASK_FIELDS.contains(&key.as_str()) {
                 return Err(serde::ser::Error::custom(
                     "task notification additional member collides",
                 ));
@@ -1562,36 +1524,18 @@ impl<'de> Deserialize<'de> for TaskStatusNotificationParams {
                 "task notification params must be an object",
             ));
         };
-        let meta = members
-            .remove("_meta")
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(D::Error::custom)?;
-        let task_keys: BTreeSet<&str> = [
-            "taskId",
-            "status",
-            "statusMessage",
-            "createdAt",
-            "lastUpdatedAt",
-            "ttlMs",
-            "pollIntervalMs",
-            "inputRequests",
-            "result",
-            "error",
-        ]
-        .into_iter()
-        .collect();
-        let task_members: Map<String, Value> = members
-            .iter()
-            .filter(|(key, _)| task_keys.contains(key.as_str()))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        let task = decode_task_members(&wire, task_members).map_err(D::Error::custom)?;
-        members.retain(|key, _| !task_keys.contains(key.as_str()));
+        let meta = match members.remove("_meta") {
+            None => None,
+            Some(Value::Object(entries)) => Some(
+                OpenMetadata::try_from_notification_entries(entries).map_err(D::Error::custom)?,
+            ),
+            Some(_) => return Err(D::Error::custom("task notification _meta must be an object")),
+        };
+        let (task, additional) = decode_enveloped_task(&wire, members).map_err(D::Error::custom)?;
         Ok(Self {
             task,
             meta,
-            additional: members.into_iter().collect(),
+            additional,
         })
     }
 }
@@ -2841,6 +2785,112 @@ mod tests {
             assert!(status(invalid).is_err());
         }
         assert_eq!(serde_json::to_value(status(task).unwrap()).unwrap(), before);
+    }
+
+    #[test]
+    fn task_notifications_retain_open_metadata_without_granting_result_semantics() {
+        use crate::common_types::MAX_METADATA_VALUE_BYTES;
+        use serde_json::json;
+
+        let mut params = serde_json::to_value(base(TaskStatus::Working)).unwrap();
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/subscriptionId":7,
+            "io.modelcontextprotocol/protocolVersion":false,
+            "io.modelcontextprotocol/future":{"nested":null}
+        });
+        let admitted: TaskStatusNotificationParams =
+            serde_json::from_value(params.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&admitted).unwrap(), params);
+        for invalid in [
+            Value::Null,
+            json!([]),
+            json!({"io.modelcontextprotocol/subscriptionId":false}),
+            json!({"io.modelcontextprotocol/subscriptionId":1.5}),
+            json!({"com.example/large":"x".repeat(MAX_METADATA_VALUE_BYTES)}),
+        ] {
+            let mut rejected = params.clone();
+            rejected["_meta"] = invalid;
+            assert!(serde_json::from_value::<TaskStatusNotificationParams>(rejected).is_err());
+        }
+
+        // Only the outer event has notification semantics. A nested tool
+        // payload or a result built from the same Task still uses result rules.
+        let mut completed = serde_json::to_value(base(TaskStatus::Completed)).unwrap();
+        completed["_meta"] = params["_meta"].clone();
+        completed["result"] = json!({"content":[]});
+        assert!(serde_json::from_value::<TaskStatusNotificationParams>(completed.clone()).is_ok());
+        completed["result"]["_meta"] = params["_meta"].clone();
+        assert!(serde_json::from_value::<TaskStatusNotificationParams>(completed).is_err());
+        let ordinary: OpenMetadata = serde_json::from_value(json!({"com.example/hint":1})).unwrap();
+        for (meta, accepted) in [(Some(ordinary), true), (admitted.meta.clone(), false)] {
+            let task = admitted.task.clone();
+            let create = CreateTaskResult {
+                task: task.clone(),
+                meta: meta.clone(),
+                additional: BTreeMap::new(),
+            };
+            let get = GetTaskResult {
+                task,
+                meta: meta.clone(),
+                additional: BTreeMap::new(),
+            };
+            let ack = EmptyTaskResult {
+                meta: meta.clone(),
+                additional: BTreeMap::new(),
+            };
+            let mut nested: FinalTaskCallToolResult =
+                serde_json::from_str(r#"{"content":[]}"#).unwrap();
+            nested.meta = meta;
+            assert_eq!(serde_json::to_string(&create).is_ok(), accepted);
+            assert_eq!(serde_json::to_string(&get).is_ok(), accepted);
+            assert_eq!(serde_json::to_string(&ack).is_ok(), accepted);
+            assert_eq!(serde_json::to_string(&nested).is_ok(), accepted);
+        }
+        assert_eq!(serde_json::to_value(admitted).unwrap(), params);
+    }
+
+    #[test]
+    fn task_envelopes_move_open_fields_and_reserve_every_task_member() {
+        use serde_json::json;
+
+        let mut wire = serde_json::to_value(base(TaskStatus::Working)).unwrap();
+        wire["future"] = json!({"status":false,"inputRequests":null});
+        wire["_meta"] = json!({"com.example/key":null});
+        let mut event: TaskStatusNotificationParams = serde_json::from_value(wire.clone()).unwrap();
+        // A notification has no result discriminator. This remains inert.
+        event.additional.insert("resultType".into(), json!("future"));
+        wire["resultType"] = json!("future");
+        assert_eq!(serde_json::to_value(&event).unwrap(), wire);
+        wire["resultType"] = json!("task");
+        let mut create: CreateTaskResult = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&create).unwrap(), wire);
+        wire["resultType"] = json!("complete");
+        let mut get: GetTaskResult = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&get).unwrap(), wire);
+        for key in [
+            "taskId",
+            "status",
+            "statusMessage",
+            "createdAt",
+            "lastUpdatedAt",
+            "ttlMs",
+            "pollIntervalMs",
+            "inputRequests",
+            "result",
+            "error",
+            "_meta",
+        ] {
+            event.additional.insert(key.to_owned(), Value::Null);
+            create.additional.insert(key.to_owned(), Value::Null);
+            get.additional.insert(key.to_owned(), Value::Null);
+            assert!(serde_json::to_string(&event).is_err(), "{key}");
+            assert!(serde_json::to_string(&create).is_err(), "{key}");
+            assert!(serde_json::to_string(&get).is_err(), "{key}");
+            event.additional.remove(key);
+            create.additional.remove(key);
+            get.additional.remove(key);
+        }
+        assert_eq!(serde_json::to_value(get).unwrap(), wire);
     }
 
     #[test]
