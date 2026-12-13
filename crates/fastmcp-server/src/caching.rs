@@ -39,7 +39,8 @@
 //! Exclusions always override the `tools/call` allowlist. Tool-call caching is
 //! intended only for tools whose results are deterministic, side-effect free,
 //! and independent of external mutable state. Even an allowlisted tool is
-//! bypassed when a complete safe cache partition cannot be derived.
+//! bypassed when a complete safe cache partition cannot be derived. In-band
+//! tool failures are returned to the caller without caching them.
 //!
 //! # Example
 //!
@@ -660,10 +661,19 @@ pub(crate) fn disable_response_cache_hints(method: &str, response: &mut serde_js
 /// branches never enter this cache. The absent discriminator remains accepted
 /// for the current exact-2024 compatibility surface, which did not carry
 /// `resultType`. Continuation-bearing payloads are rejected in either era.
-fn response_is_cacheable_complete(response: &serde_json::Value) -> bool {
+fn response_is_cacheable_complete(method: &str, response: &serde_json::Value) -> bool {
     let Some(response) = response.as_object() else {
         return false;
     };
+    // Both eras deliver tool execution failures through the response hook.
+    // Only an omitted or explicitly false flag denotes a cacheable success.
+    if method == "tools/call"
+        && response
+            .get("isError")
+            .is_some_and(|flag| flag.as_bool() != Some(false))
+    {
+        return false;
+    }
     if [
         "inputResponses",
         "requestState",
@@ -1375,7 +1385,7 @@ impl ResponseCachingMiddleware {
         self
     }
 
-    /// Explicitly allowlists tools for `tools/call` caching.
+    /// Explicitly allowlists tools for caching successful `tools/call` results.
     ///
     /// An empty list disables `tools/call` caching. Exclusions configured with
     /// [`Self::exclude_tools`] take precedence over this allowlist.
@@ -1838,7 +1848,7 @@ impl Middleware for ResponseCachingMiddleware {
             return Ok(response);
         }
         if request_carries_uncacheable_continuation(request.params.as_ref())
-            || !response_is_cacheable_complete(&response)
+            || !response_is_cacheable_complete(&request.method, &response)
         {
             return Ok(response);
         }
@@ -3222,7 +3232,8 @@ mod tests {
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum FillInvalidation {        None,
+    enum FillInvalidation {
+        None,
         Method,
         Clear,
         Discovery,
@@ -3830,6 +3841,183 @@ mod tests {
             panic!("explicitly allowlisted tool did not produce a cache hit");
         };
         assert_eq!(cached, response);
+    }
+
+    #[test]
+    fn tool_errors_bypass_cache_in_both_result_shapes() {
+        use serde_json::json;
+
+        let request = test_request("tools/call", Some(json!({"name": "lookup"})));
+        for modern in [false, true] {
+            for (flag, cacheable) in [
+                (None, true),
+                (Some(json!(false)), true),
+                (Some(json!(true)), false),
+                (Some(json!(null)), false),
+                (Some(json!("false")), false),
+            ] {
+                let cache = ResponseCachingMiddleware::new().include_tools(vec!["lookup".into()]);
+                let mut result = json!({
+                    "content": [{"type": "text", "text": "unchanged"}],
+                    "structuredContent": {"isError": true}
+                });
+                if modern {
+                    result["resultType"] = json!("complete");
+                }
+                if let Some(flag) = flag {
+                    result["isError"] = flag;
+                }
+                let ctx = test_context();
+                assert!(matches!(
+                    cache.on_request(&ctx, &request).unwrap(),
+                    MiddlewareDecision::Continue
+                ));
+                let delivered = cache.on_response(&ctx, &request, result.clone()).unwrap();
+                assert_eq!(delivered, result);
+                let stats = cache.stats();
+                assert_eq!(stats.entries, usize::from(cacheable));
+                assert_eq!(stats.size_bytes > 0, cacheable);
+                let lookup = cache.on_request(&test_context(), &request).unwrap();
+                if cacheable {
+                    assert!(matches!(lookup, MiddlewareDecision::Respond(hit) if hit == result));
+                } else {
+                    assert!(matches!(lookup, MiddlewareDecision::Continue));
+                }
+            }
+        }
+
+        // A similarly named open member on another method has no tool semantics.
+        let cache = ResponseCachingMiddleware::new();
+        let prompt = test_request("prompts/get", Some(json!({"name": "lookup"})));
+        let ctx = test_context();
+        cache.on_request(&ctx, &prompt).unwrap();
+        let result = json!({"resultType": "complete", "messages": [], "isError": true});
+        cache.on_response(&ctx, &prompt, result.clone()).unwrap();
+        assert!(matches!(
+            cache.on_request(&test_context(), &prompt).unwrap(),
+            MiddlewareDecision::Respond(hit) if hit == result
+        ));
+    }
+
+    #[test]
+    fn late_tool_error_cannot_replace_a_successful_fill() {
+        use serde_json::json;
+
+        let cache = ResponseCachingMiddleware::new().include_tools(vec!["lookup".into()]);
+        let request = test_request("tools/call", Some(json!({"name": "lookup"})));
+        let first = test_context();
+        let second = test_context();
+        for ctx in [&first, &second] {
+            assert!(matches!(
+                cache.on_request(ctx, &request).unwrap(),
+                MiddlewareDecision::Continue
+            ));
+        }
+        let success = json!({"resultType": "complete", "content": [], "isError": false});
+        let mut failure = success.clone();
+        failure["isError"] = json!(true);
+        cache
+            .on_response(&second, &request, success.clone())
+            .unwrap();
+        let before = cache.stats();
+        assert_eq!(before.entries, 1);
+        let delivered = cache.on_response(&first, &request, failure.clone()).unwrap();
+        assert_eq!(delivered, failure);
+        assert_eq!(cache.stats(), before);
+        assert!(matches!(
+            cache.on_request(&test_context(), &request).unwrap(),
+            MiddlewareDecision::Respond(hit) if hit == success
+        ));
+    }
+
+    #[test]
+    fn allowlisted_tool_retries_after_in_band_error_then_caches_success() {
+        use crate::{InboundRequestContext, InboundRequestTransport, ModernConnection};
+        use fastmcp_protocol::protocol_policy::ProtocolPolicy;
+        use fastmcp_protocol::{Content, JsonRpcResponse, Tool};
+        use fastmcp_transport::http::HttpStatus;
+        use serde_json::{Value, json};
+
+        struct Lookup(Arc<AtomicU64>);
+
+        impl crate::ToolHandler for Lookup {
+            fn definition(&self) -> Tool {
+                Tool {
+                    name: "lookup".to_owned(),
+                    description: None,
+                    input_schema: json!({"type": "object"}),
+                    output_schema: None,
+                    icon: None,
+                    version: None,
+                    tags: vec![],
+                    annotations: None,
+                }
+            }
+
+            fn call(&self, _: &McpContext, _: Value) -> McpResult<Vec<Content>> {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(McpError::tool_error("temporarily unavailable"));
+                }
+                Ok(vec![Content::text("recovered")])
+            }
+        }
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let cache = ResponseCachingMiddleware::new().include_tools(vec!["lookup".into()]);
+        let cache = Arc::new(cache);
+        let server = crate::Server::new("retry-cache", "1")
+            .middleware(Arc::clone(&cache))
+            .tool(Lookup(Arc::clone(&calls)))
+            .build();
+        let call = |id: i64| {
+            let request = JsonRpcRequest::new(
+                "tools/call",
+                Some(json!({
+                    "name": "lookup", "arguments": {},
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": FINAL_PROTOCOL_VERSION,
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                })),
+                id,
+            );
+            let connection = ModernConnection::new_request_local();
+            let inbound = InboundRequestContext::with_modern_connection(
+                Cx::for_testing(),
+                u64::try_from(id).unwrap(),
+                InboundRequestTransport::Http,
+                &connection,
+            );
+            let response = fastmcp_core::block_on(server.dispatch_http_with_protocol_policy(
+                ProtocolPolicy::ModernOnly,
+                &inbound,
+                &request,
+            ));
+            assert_eq!(response.status, HttpStatus::OK);
+            let rpc: JsonRpcResponse = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(rpc.id, Some(id.into()));
+            assert!(rpc.error.is_none());
+            rpc.result.unwrap()
+        };
+
+        let failure = call(1);
+        assert_eq!(failure["resultType"], "complete");
+        assert_eq!(failure["isError"], true);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.stats().entries, 0);
+        let success = call(2);
+        assert_eq!(success["resultType"], "complete");
+        assert!(matches!(
+            success.get("isError"),
+            None | Some(Value::Bool(false))
+        ));
+        assert_eq!(success["content"][0]["text"], "recovered");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(cache.stats().entries, 1);
+        assert_eq!(call(3), success);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(cache.stats().misses, 2);
+        assert_eq!(cache.stats().hits, 1);
     }
 
     #[test]
