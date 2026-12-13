@@ -7,7 +7,7 @@ use std::fmt;
 
 use crate::common_types::{
     AbsoluteUri, Annotations, ContentBlock, EmbeddedResourceContents, Implementation, JsonInteger,
-    OpenMetadata, RawIcon, SamplingContentBlock,
+    OpenMetadata, RawIcon, SamplingContentBlock, deserialize_optional_priority,
 };
 use crate::extensions::MCP_APPS_HTML_MIME_TYPE;
 use crate::messages::{FinalCallToolResult, FinalCoreResult, FinalReadResourceResult};
@@ -3192,24 +3192,54 @@ pub struct ModelPreferences {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hints: Vec<ModelHint>,
     /// Priority for cost (0.0 = lowest priority, 1.0 = highest).
-    #[serde(rename = "costPriority", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "costPriority",
+        default,
+        deserialize_with = "deserialize_optional_priority",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cost_priority: Option<f64>,
     /// Priority for speed (0.0 = lowest priority, 1.0 = highest).
-    #[serde(rename = "speedPriority", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "speedPriority",
+        default,
+        deserialize_with = "deserialize_optional_priority",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub speed_priority: Option<f64>,
     /// Priority for intelligence (0.0 = lowest priority, 1.0 = highest).
     #[serde(
         rename = "intelligencePriority",
+        default,
+        deserialize_with = "deserialize_optional_priority",
         skip_serializing_if = "Option::is_none"
     )]
     pub intelligence_priority: Option<f64>,
+}
+
+impl ModelPreferences {
+    // Public fields may have been authored or edited after wire admission.
+    pub(crate) fn valid_priorities(&self) -> bool {
+        [
+            self.cost_priority,
+            self.speed_priority,
+            self.intelligence_priority,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|value| (0.0..=1.0).contains(&value))
+    }
 }
 
 /// A hint for model selection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelHint {
     /// Model name or pattern.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::common_types::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub name: Option<String>,
 }
 
@@ -4264,6 +4294,53 @@ mod tests {
         assert!(value.get("costPriority").is_none());
         assert!(value.get("speedPriority").is_none());
         assert!(value.get("intelligencePriority").is_none());
+    }
+
+    #[test]
+    fn model_priorities_reject_lossy_values_before_float_conversion() {
+        for field in ["costPriority", "speedPriority", "intelligencePriority"] {
+            for (value, valid) in [
+                ("-0.0", true),
+                ("0e-1000", true),
+                ("5e-324", true),
+                ("1e-324", false),
+                ("-1e-1000", false),
+                ("10e-1", true),
+                ("1.00000000000000000000001", false),
+                ("1e9999", false),
+                ("null", false),
+                (r#""0.5""#, false),
+                ("false", false),
+            ] {
+                let raw = format!(r#"{{"hints":[{{"name":"first"}},{{}}],"{field}":{value}}}"#);
+                let parsed = serde_json::from_str::<ModelPreferences>(&raw);
+                assert_eq!(parsed.is_ok(), valid, "{raw}");
+                let wire: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                let replay = serde_json::from_value::<ModelPreferences>(wire);
+                assert_eq!(replay.is_ok(), valid, "{raw}");
+                if valid {
+                    for prefs in [parsed.unwrap(), replay.unwrap()] {
+                        assert_eq!(prefs.hints[0].name.as_deref(), Some("first"));
+                        assert!(prefs.hints[1].name.is_none());
+                        let encoded = serde_json::to_value(prefs).unwrap();
+                        assert_eq!(encoded[field].as_f64(), value.parse::<f64>().ok());
+                    }
+                }
+            }
+        }
+        let duplicate = r#"{"costPriority":0.2,"costPriority":0.3}"#;
+        assert!(serde_json::from_str::<ModelPreferences>(duplicate).is_err());
+        let hints = serde_json::from_value::<ModelPreferences>(json!({
+            "hints":[{},{"name":""},{"name":"first"}]
+        }))
+        .unwrap()
+        .hints;
+        assert!(hints[0].name.is_none());
+        assert_eq!(hints[1].name.as_deref(), Some(""));
+        assert_eq!(hints[2].name.as_deref(), Some("first"));
+        assert!(
+            serde_json::from_value::<ModelPreferences>(json!({"hints":[{"name":null}]})).is_err()
+        );
     }
 
     #[test]

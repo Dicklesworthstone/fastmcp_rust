@@ -2173,6 +2173,7 @@ pub struct FinalCreateMessageParams {
     #[serde(
         rename = "modelPreferences",
         default,
+        deserialize_with = "crate::common_types::deserialize_present",
         skip_serializing_if = "Option::is_none"
     )]
     pub model_preferences: Option<crate::types::ModelPreferences>,
@@ -2532,27 +2533,8 @@ pub(crate) fn decode_embedded_sampling_params(
                 }
             }
         }
-        // A value just above one or just below zero may round to a valid
-        // endpoint in the host's f64 model preferences.
-        let invalid = "invalid sampling model priority";
-        let zero = ExactNonNegativeJsonNumber::parse("0").map_err(|_| invalid)?;
-        let one = ExactNonNegativeJsonNumber::parse("1").map_err(|_| invalid)?;
-        for name in ["costPriority", "speedPriority", "intelligencePriority"] {
-            let Some(value) = preferences.get(name) else {
-                continue;
-            };
-            let number = value.as_number().ok_or(invalid)?;
-            let priority = ExactNonNegativeJsonNumber::parse(number.as_str()).map_err(|_| invalid)?;
-            if priority < zero || priority > one {
-                return Err(invalid);
-            }
-            // The exact interval check permits positive values too small
-            // for ModelPreferences. Do not silently turn a preference off.
-            if priority > zero && number.as_f64().is_none_or(|value| value <= 0.0) {
-                return Err(invalid);
-            }
-        }
     }
+    // ModelPreferences checks each decimal priority before conversion to f64.
     let params: FinalEmbeddedCreateMessageParams =
         serde_json::from_value(params).map_err(|_| "invalid sampling parameters")?;
     params
@@ -2632,6 +2614,7 @@ pub struct FinalEmbeddedCreateMessageParams {
     #[serde(
         rename = "modelPreferences",
         default,
+        deserialize_with = "crate::common_types::deserialize_present",
         skip_serializing_if = "Option::is_none"
     )]
     pub model_preferences: Option<crate::types::ModelPreferences>,
@@ -6512,7 +6495,12 @@ pub struct CreateMessageParams {
     )]
     pub stop_sequences: Vec<String>,
     /// Model preferences/hints.
-    #[serde(rename = "modelPreferences", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "modelPreferences",
+        default,
+        deserialize_with = "crate::common_types::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub model_preferences: Option<ModelPreferences>,
     /// Include context from MCP servers.
     #[serde(rename = "includeContext", skip_serializing_if = "Option::is_none")]
@@ -6539,6 +6527,15 @@ impl TryFrom<CreateMessageParams> for fastmcp_core::SamplingRequest {
         let max_tokens = params.max_tokens.as_u32().ok_or_else(|| {
             fastmcp_core::McpError::invalid_params("Sampling maxTokens must fit a u32 token budget")
         })?;
+        if params
+            .model_preferences
+            .as_ref()
+            .is_some_and(|prefs| !prefs.valid_priorities())
+        {
+            return Err(fastmcp_core::McpError::invalid_params(
+                "Invalid sampling model priority",
+            ));
+        }
         let messages = params
             .messages
             .into_iter()
@@ -7513,6 +7510,67 @@ mod tests {
                 method,
             }) if method == SAMPLING_CREATE_MESSAGE
         ));
+    }
+
+    #[test]
+    fn sampling_params_validate_priorities_on_direct_and_embedded_paths() {
+        for (preferences, accepted) in [("{}", true), ("null", false)] {
+            let raw =
+                format!(r#"{{"messages":[],"maxTokens":8,"modelPreferences":{preferences}}}"#);
+            assert_eq!(
+                serde_json::from_str::<CreateMessageParams>(&raw).is_ok(),
+                accepted
+            );
+            assert_eq!(
+                serde_json::from_str::<FinalEmbeddedCreateMessageParams>(&raw).is_ok(),
+                accepted
+            );
+            let mut value: Value = serde_json::from_str(&raw).unwrap();
+            value["_meta"] = serde_json::json!({});
+            assert_eq!(
+                serde_json::from_value::<FinalCreateMessageParams>(value).is_ok(),
+                accepted
+            );
+        }
+        for (priority, accepted) in [
+            ("1.0", true),
+            ("1.00000000000000000000001", false),
+            ("5e-324", true),
+            ("1e-324", false),
+            ("null", false),
+        ] {
+            let raw = format!(
+                r#"{{"messages":[{{"role":"user","content":{{"type":"text","text":"hi"}}}}],
+                    "maxTokens":8,"modelPreferences":{{"speedPriority":{priority}}}}}"#
+            );
+            let legacy = serde_json::from_str::<CreateMessageParams>(&raw);
+            assert_eq!(legacy.is_ok(), accepted, "{priority}");
+            let direct = serde_json::from_str::<FinalEmbeddedCreateMessageParams>(&raw);
+            assert_eq!(direct.is_ok(), accepted, "{priority}");
+            let mut value: Value = serde_json::from_str(&raw).unwrap();
+            let embedded = decode_embedded_sampling_params(value.clone());
+            assert_eq!(embedded.is_ok(), accepted, "{priority}");
+            value["_meta"] = serde_json::json!({});
+            let full = serde_json::from_value::<FinalCreateMessageParams>(value);
+            assert_eq!(full.is_ok(), accepted, "{priority}");
+            if accepted {
+                let mut edited = legacy.unwrap();
+                let admitted = fastmcp_core::SamplingRequest::try_from(edited.clone()).unwrap();
+                assert_eq!(
+                    admitted.model_preferences.unwrap().speed_priority,
+                    priority.parse::<f64>().ok()
+                );
+                for invalid in [f64::NAN, -f64::EPSILON, 1.0 + f64::EPSILON] {
+                    edited.model_preferences.as_mut().unwrap().speed_priority = Some(invalid);
+                    assert_eq!(
+                        fastmcp_core::SamplingRequest::try_from(edited.clone())
+                            .unwrap_err()
+                            .code,
+                        fastmcp_core::McpErrorCode::InvalidParams
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -749,6 +749,20 @@ impl ExactNonNegativeJsonNumber {
         self.significant_digits == "0"
     }
 
+    // Compare the original decimal before narrowing. Both signed zeros are
+    // valid, but a nonzero priority must not become zero on the host.
+    fn as_priority(&self) -> Result<f64, CommonTypeError> {
+        let invalid = CommonTypeError::Invalid("priority");
+        if !self.is_zero() && (self.negative || self > &Self::parse("1")?) {
+            return Err(invalid);
+        }
+        self.as_str()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite() && (self.is_zero() || *value > 0.0))
+            .ok_or(invalid)
+    }
+
     fn cmp_magnitude(&self, other: &Self) -> std::cmp::Ordering {
         match self.decimal_point.cmp(&other.decimal_point) {
             std::cmp::Ordering::Equal => {}
@@ -1714,6 +1728,28 @@ pub enum AnnotationAudience {
     Assistant,
 }
 
+pub(crate) fn priority_from_json(value: &Value) -> Result<f64, CommonTypeError> {
+    let number = value
+        .as_number()
+        .ok_or(CommonTypeError::Invalid("priority"))?;
+    ExactNonNegativeJsonNumber::parse(number.as_str())?.as_priority()
+}
+
+// Missing fields use serde's default. A present field must be a number,
+// including when decoding ModelPreferences directly from the wire.
+pub(crate) fn deserialize_optional_priority<'de, D>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    ExactNonNegativeJsonNumber::deserialize(deserializer)
+        .ok()
+        .and_then(|number| number.as_priority().ok())
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("invalid sampling model priority"))
+}
+
 /// Optional content annotations.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1761,21 +1797,12 @@ impl<'de> Deserialize<'de> for Annotations {
             .map(serde_json::from_value::<Vec<AnnotationAudience>>)
             .transpose()
             .map_err(serde::de::Error::custom)?;
-        let priority = match object.remove("priority") {
-            Some(Value::Number(number)) => {
-                let priority = number
-                    .as_f64()
-                    .ok_or_else(|| serde::de::Error::custom("annotation priority must be finite"))?;
-                Self::try_with_priority(priority).map_err(serde::de::Error::custom)?;
-                Some(priority)
-            }
-            Some(_) => {
-                return Err(serde::de::Error::custom(
-                    "annotation priority must be a number",
-                ));
-            }
-            None => None,
-        };
+        let priority = object
+            .remove("priority")
+            .as_ref()
+            .map(priority_from_json)
+            .transpose()
+            .map_err(|_| serde::de::Error::custom("invalid annotation priority"))?;
         let last_modified = match object.remove("lastModified") {
             Some(Value::String(value)) => Some(value),
             Some(_) => {
@@ -4365,6 +4392,29 @@ mod tests {
             serde_json::to_value(explicit_null).expect("explicit null re-encodes"),
             null_wire
         );
+    }
+
+    #[test]
+    fn annotation_priority_checks_decimal_range_before_conversion() {
+        for (value, accepted) in [
+            ("-0", true),
+            ("1.00000", true),
+            ("1.00000000000000000000001", false),
+            ("0e-1000", true),
+            ("-1e-1000", false),
+            ("1e-1000", false),
+            ("5e-324", true),
+            ("null", false),
+        ] {
+            let raw = format!(r#"{{"priority":{value},"custom":"retained"}}"#);
+            let decoded = serde_json::from_str::<Annotations>(&raw);
+            assert_eq!(decoded.is_ok(), accepted, "{raw}");
+            if accepted {
+                let annotations = decoded.unwrap();
+                assert_eq!(annotations.priority, value.parse::<f64>().ok());
+                assert_eq!(annotations.additional["custom"], "retained");
+            }
+        }
     }
 
     #[test]

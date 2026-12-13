@@ -653,17 +653,9 @@ impl FinalEmbeddedCreateMessageParams {
         if self.temperature.is_some_and(|value| !value.is_finite()) {
             return false;
         }
-        let Some(preferences) = &self.model_preferences else {
-            return true;
-        };
-        [
-            preferences.cost_priority,
-            preferences.speed_priority,
-            preferences.intelligence_priority,
-        ]
-        .into_iter()
-        .flatten()
-        .all(|value| (0.0..=1.0).contains(&value))
+        self.model_preferences
+            .as_ref()
+            .is_none_or(crate::ModelPreferences::valid_priorities)
     }
 
     /// Validate an authored descriptor before conversion to an inputRequests
