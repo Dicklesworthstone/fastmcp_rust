@@ -368,6 +368,43 @@ fn invalid_history_and_missing_timer_never_invoke_the_host() {
 }
 
 #[test]
+fn invalid_wire_result_stops_before_the_second_tool() {
+    with_cx(|cx, _, timer| {
+        for key in ["example.org/toolUseId", "toolUseId"] {
+            let mut host = two_calls();
+            if let SamplingContentBlock::ToolResult { additional, .. } = &mut host.answers[0] {
+                additional.insert(key.to_owned(), json!("other"));
+            }
+            let result = complete(run_sampling_tool_loop(
+                &cx,
+                &McpRequestCancellation::new(),
+                request(),
+                SamplingRunLimits::default(),
+                &mut host,
+            ));
+            assert_eq!(host.approvals, 1);
+            if key == "toolUseId" {
+                assert_eq!(
+                    result.err(),
+                    Some(SamplingRunError::Protocol(
+                        SamplingToolLoopError::InvalidToolResults
+                    ))
+                );
+                assert_eq!(host.calls, ["a"]);
+                assert_eq!(host.requests.len(), 1);
+            } else {
+                assert_eq!(result.unwrap().executed_tools, 2);
+                assert_eq!(host.calls, ["a", "b"]);
+                let first = &host.requests[1]["messages"][2]["content"][0];
+                assert_eq!(first["toolUseId"], "a");
+                assert_eq!(first[key], "other");
+            }
+            assert_eq!(timer.pending_count(), 0);
+        }
+    });
+}
+
+#[test]
 fn foreign_result_id_stops_before_the_next_tool_and_cannot_be_used_for_its_sibling() {
     with_cx(|cx, _, _| {
         let mut host = two_calls();

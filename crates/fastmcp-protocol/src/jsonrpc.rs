@@ -196,6 +196,34 @@ pub(crate) fn encode_admitted_json<T: Serialize + ?Sized>(
     value: &T,
     max: usize,
 ) -> Result<Vec<u8>, RawJsonAdmissionError> {
+    let bytes = encode_bounded_json(value, max)?;
+    admit_raw_json_document(&bytes, max, RawJsonTopLevel::AnyValue)
+        .map_err(RawJsonAdmissionError::from)?;
+    Ok(bytes)
+}
+
+/// Check a typed value before embedding it in a larger document. Measure the
+/// original serialization so flattened duplicates remain visible to the scanner.
+pub(crate) fn measure_admitted_value<T: Serialize + ?Sized>(
+    value: &T,
+    max: usize,
+    enclosing_containers: usize,
+) -> Result<usize, RawJsonAdmissionError> {
+    let bytes = encode_bounded_json(value, max)?;
+    scan_raw_json_document(
+        &bytes,
+        max,
+        RawJsonTopLevel::AnyValue,
+        ScanMode::SerdeValue(enclosing_containers),
+    )
+    .map_err(RawJsonAdmissionError::from)?;
+    Ok(bytes.len())
+}
+
+fn encode_bounded_json<T: Serialize + ?Sized>(
+    value: &T,
+    max: usize,
+) -> Result<Vec<u8>, RawJsonAdmissionError> {
     struct Buffer {
         bytes: Vec<u8>,
         max: usize,
@@ -226,8 +254,6 @@ pub(crate) fn encode_admitted_json<T: Serialize + ?Sized>(
             RawJsonAdmissionError::InvalidSyntax
         });
     }
-    admit_raw_json_document(&buffer.bytes, max, RawJsonTopLevel::AnyValue)
-        .map_err(RawJsonAdmissionError::from)?;
     Ok(buffer.bytes)
 }
 

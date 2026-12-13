@@ -105,6 +105,9 @@ struct ToolSchemas {
     output: Option<AdmittedSchema>,
 }
 
+// A user message's result array is inside the request, messages array and message.
+const RESULT_ARRAY_DEPTH: usize = 3;
+
 enum Phase {
     Ready {
         required_result_bytes: Option<usize>,
@@ -371,17 +374,22 @@ impl SamplingToolLoop {
         }
     }
 
-    /// Check a single completion against its expected call ID and the admitted
-    /// output schema before starting more work. This leaves all calls pending.
-    /// The host still bounds each result and submits the complete batch for
-    /// wire, uniqueness and completeness checks.
+    /// Check a completion at its destination depth, including its call ID and
+    /// output schema, before starting more work. This leaves all calls pending.
+    /// The host still submits the batch for aggregate limits and correlation.
     pub fn validate_pending_tool_result(
         &self,
         expected_id: &str,
         result: &SamplingContentBlock,
     ) -> Result<(), SamplingToolLoopError> {
         match &self.phase {
-            Phase::Tools { calls, .. } => admit_result(expected_id, result, calls, &self.schemas),
+            Phase::Tools {
+                calls, capacity, ..
+            } => {
+                crate::jsonrpc::measure_admitted_value(result, *capacity, RESULT_ARRAY_DEPTH + 1)
+                    .map_err(result_wire_error)?;
+                admit_result(expected_id, result, calls, &self.schemas)
+            }
             Phase::Closed => Err(SamplingToolLoopError::Closed),
             _ => Err(SamplingToolLoopError::WrongPhase),
         }
@@ -402,7 +410,12 @@ impl SamplingToolLoop {
             Phase::Closed => return Err(SamplingToolLoopError::Closed),
             _ => return Err(SamplingToolLoopError::WrongPhase),
         };
-        bounded_wire(&results, self.limits.byte_ceiling)?;
+        crate::jsonrpc::measure_admitted_value(
+            &results,
+            self.limits.byte_ceiling,
+            RESULT_ARRAY_DEPTH,
+        )
+        .map_err(result_wire_error)?;
         admit_results(&results, pending, &self.schemas)?;
         let mut next = self
             .request
@@ -524,12 +537,19 @@ fn admit_result(
         tool_use_id,
         structured_content,
         is_error,
+        additional,
         ..
     } = result
     else {
         return Err(SamplingToolLoopError::InvalidToolResults);
     };
-    if tool_use_id != expected_id {
+    // A flattened member can impersonate an absent optional field without
+    // duplicating a key. Admission and the next model must see the same result.
+    if tool_use_id != expected_id
+        || ["isError", "structuredContent", "_meta"]
+            .iter()
+            .any(|key| additional.contains_key(*key))
+    {
         return Err(SamplingToolLoopError::InvalidToolResults);
     }
     let name = pending
@@ -635,14 +655,19 @@ fn result_budget(
     Ok((capacity, minimums))
 }
 
+fn result_wire_error(error: crate::RawJsonAdmissionError) -> SamplingToolLoopError {
+    match error {
+        crate::RawJsonAdmissionError::DocumentTooLarge => SamplingToolLoopError::ByteLimit,
+        _ => SamplingToolLoopError::InvalidToolResults,
+    }
+}
+
 // Never serialize an unbounded intermediate String just to measure its size.
 fn bounded_wire(value: &impl Serialize, max: usize) -> Result<usize, SamplingToolLoopError> {
-    crate::jsonrpc::encode_admitted_json(value, max)
-        .map(|bytes| bytes.len())
-        .map_err(|error| match error {
-            crate::RawJsonAdmissionError::DocumentTooLarge => SamplingToolLoopError::ByteLimit,
-            _ => SamplingToolLoopError::InvalidRequest,
-        })
+    crate::jsonrpc::measure_admitted_value(value, max, 0).map_err(|error| match error {
+        crate::RawJsonAdmissionError::DocumentTooLarge => SamplingToolLoopError::ByteLimit,
+        _ => SamplingToolLoopError::InvalidRequest,
+    })
 }
 
 #[cfg(test)]
@@ -757,6 +782,88 @@ mod tests {
             run.accept_response(response(call("a"))),
             Err(SamplingToolLoopError::RepeatedToolId)
         );
+    }
+
+    #[test]
+    fn pending_result_depth_includes_the_successor_message() {
+        let mut run = ready();
+        run.accept_response(response(call("a"))).unwrap();
+        // The actual path to this value has five containers, including
+        // the tool-result block. A scalar adds no further nesting.
+        let mut value = json!(42);
+        for _ in 5..crate::jsonrpc::MAX_RAW_JSON_NESTING_DEPTH {
+            value = Value::Array(vec![value]);
+        }
+        let result = |value| {
+            let mut result = answer("a");
+            if let SamplingContentBlock::ToolResult {
+                structured_content, ..
+            } = &mut result
+            {
+                *structured_content = Some(value);
+            }
+            result
+        };
+        let exact = result(value.clone());
+        let too_deep = result(Value::Array(vec![value]));
+        assert_eq!(
+            run.validate_pending_tool_result("a", &too_deep),
+            Err(SamplingToolLoopError::InvalidToolResults)
+        );
+        assert_eq!(
+            run.submit_tool_results(vec![too_deep]),
+            Err(SamplingToolLoopError::InvalidToolResults)
+        );
+        assert_eq!(run.pending_tool_calls().count(), 1);
+        assert_eq!(run.round_count(), 1);
+        assert_eq!(run.validate_pending_tool_result("a", &exact), Ok(()));
+        run.submit_tool_results(vec![exact]).unwrap();
+        assert_eq!(run.request().unwrap().messages.len(), 3);
+    }
+
+    #[test]
+    fn tool_result_extensions_cannot_replace_typed_members() {
+        let extension = |name: &str, value| {
+            let mut block: SamplingContentBlock = serde_json::from_value(json!({
+                "type":"tool_result","toolUseId":"a","content":[]
+            }))
+            .unwrap();
+            if let SamplingContentBlock::ToolResult { additional, .. } = &mut block {
+                additional.insert(name.to_owned(), value);
+            }
+            block
+        };
+        for (key, value) in [
+            ("isError", json!(true)),
+            ("structuredContent", Value::Null),
+            ("_meta", json!({"trace":"kept"})),
+        ] {
+            let mut run = ready();
+            run.accept_response(response(call("a"))).unwrap();
+            let shadow = extension(key, value.clone());
+            assert_eq!(
+                run.validate_pending_tool_result("a", &shadow),
+                Err(SamplingToolLoopError::InvalidToolResults)
+            );
+            assert_eq!(
+                run.submit_tool_results(vec![shadow.clone()]),
+                Err(SamplingToolLoopError::InvalidToolResults)
+            );
+            assert_eq!(run.pending_tool_calls().count(), 1);
+            let name = format!("example.org/{key}");
+            let valid = extension(&name, value.clone());
+            assert_eq!(run.validate_pending_tool_result("a", &valid), Ok(()));
+            run.submit_tool_results(vec![valid]).unwrap();
+            let mut initial = run.request().unwrap().clone();
+            let wire = serde_json::to_value(&initial).unwrap();
+            assert_eq!(wire["messages"][2]["content"][0].get(&name), Some(&value));
+            SamplingToolLoop::new(initial.clone(), SamplingToolLoopLimits::default()).unwrap();
+            initial.messages[2].content = FinalSamplingMessageContent::Blocks(vec![shadow]);
+            assert_eq!(
+                SamplingToolLoop::new(initial, SamplingToolLoopLimits::default()).unwrap_err(),
+                SamplingToolLoopError::InvalidToolResults
+            );
+        }
     }
 
     #[test]

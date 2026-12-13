@@ -621,6 +621,61 @@ fn impossible_result_budget_refuses_before_approval_and_executor_selection() {
 }
 
 #[test]
+fn duplicate_nested_result_member_stops_parallel_refill() {
+    use fastmcp_protocol::common_types::ContentBlock;
+
+    for key in ["example.org/text", "text"] {
+        with_context(Budget::INFINITE, |cx, timer, _| {
+            let mut host = host(3, Some(2));
+            let mut second = answer(1);
+            if let SamplingContentBlock::ToolResult { content, .. } = &mut second
+                && let ContentBlock::Text { additional, .. } = &mut content[0]
+            {
+                additional.insert(key.to_owned(), json!("extension"));
+            }
+            host.controls[1].replace(Ok(second));
+            // Slot 0 stays pending while slot 1 completes. Only a valid result
+            // may free a slot for the third tool.
+            host.controls[1].release();
+            host.controls[2].release();
+            let first = Arc::clone(&host.controls[0]);
+            let counts = Arc::clone(&host.counts);
+            let requests = Arc::clone(&host.requests);
+            let cancellation = McpRequestCancellation::new();
+            let mut run = std::pin::pin!(run_sampling_tool_loop(
+                cx,
+                &cancellation,
+                request(),
+                SamplingRunLimits::default(),
+                &mut host,
+            ));
+            let wakes = scheduled();
+            if key == "text" {
+                assert_eq!(
+                    finish(run.as_mut(), &wakes).err(),
+                    Some(SamplingRunError::Protocol(
+                        SamplingToolLoopError::InvalidToolResults
+                    ))
+                );
+                assert_eq!(counts.factories.load(Ordering::SeqCst), 2);
+                assert_eq!(counts.samples.load(Ordering::SeqCst), 1);
+            } else {
+                assert!(pump(run.as_mut(), &wakes).is_pending());
+                assert_eq!(counts.factories.load(Ordering::SeqCst), 3);
+                first.release();
+                assert_eq!(finish(run.as_mut(), &wakes).unwrap().executed_tools, 3);
+                let requests = requests.lock().unwrap();
+                let nested = &requests[1]["messages"][2]["content"][1]["content"][0];
+                assert_eq!(nested["text"], "answer-1");
+                assert_eq!(nested[key], "extension");
+            }
+            assert_eq!(counts.active.load(Ordering::SeqCst), 0);
+            assert_eq!(timer.pending_count(), 0);
+        });
+    }
+}
+
+#[test]
 fn malformed_or_over_budget_results_refuse_before_refilling() {
     for variant in 0..3 {
         with_context(Budget::INFINITE, |cx, _, _| {
