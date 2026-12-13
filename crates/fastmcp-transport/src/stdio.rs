@@ -63,7 +63,9 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 #[cfg(unix)]
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 
-use crate::async_io::{AsyncLineReader, AsyncStdout, BoundedLineReadError};
+use crate::async_io::{
+    AsyncLineReader, AsyncStdout, BoundedLineReadError, append_ndjson_chunk, ndjson_frame_len,
+};
 use crate::{
     ClientTransportRecvHalf, Codec, CodecError, MAX_CLIENT_TRANSPORT_SOURCE_BYTES,
     ReceivedTransportFrame, SendPermit, Transport, TransportError, TransportRecvHalf,
@@ -107,7 +109,8 @@ fn stdio_checkpoint(cx: &Cx) -> Result<(), TransportError> {
 /// Messages are newline-delimited JSON:
 /// - Each message is serialized as a single line of JSON
 /// - Lines are terminated by `\n`; CRLF input is also accepted
-/// - Empty lines are ignored
+/// - A final document at EOF retains any unpaired CR as JSON whitespace
+/// - Empty lines and a lone CR at EOF are ignored
 /// - UTF-8 encoding is required
 pub struct StdioTransport<R, W> {
     reader: BufReader<R>,
@@ -204,7 +207,7 @@ impl<R: Read, W: Write> StdioTransport<R, W> {
     /// after a successful receive; any subsequent receive invalidates it.
     #[must_use]
     pub fn last_received_frame(&self) -> Option<&[u8]> {
-        let frame_len = self.frame_len();
+        let frame_len = ndjson_frame_len(&self.line_buffer);
         (!self.closed && !self.line_in_progress && frame_len != 0)
             .then(|| &self.line_buffer[..frame_len])
     }
@@ -333,14 +336,6 @@ impl<R: Read, W: Write> StdioTransport<R, W> {
         Ok(())
     }
 
-    fn frame_len(&self) -> usize {
-        let without_lf = self
-            .line_buffer
-            .strip_suffix(b"\n")
-            .unwrap_or(&self.line_buffer);
-        without_lf.strip_suffix(b"\r").unwrap_or(without_lf).len()
-    }
-
     fn abort_pending_read(&mut self, error: TransportError) -> TransportError {
         // Returning after any part of a frame has left BufReader would discard
         // the only copy of that prefix. Reusing the stream could then treat the
@@ -354,9 +349,9 @@ impl<R: Read, W: Write> StdioTransport<R, W> {
     }
 
     fn latch_consumed_read_failure(&mut self, error: TransportError) -> TransportError {
-        // A complete frame (including an ignored empty line) has already been
-        // removed from the stream. If its completion checkpoint fails, callers
-        // must not retry and silently skip that frame.
+        // A rejected prefix must never be retried as a new frame. Likewise,
+        // retry after a failed completion checkpoint would silently skip a
+        // consumed frame (including an ignored empty line).
         self.closed = true;
         self.line_buffer.clear();
         self.line_in_progress = false;
@@ -379,7 +374,6 @@ impl<R: Read, W: Write> StdioTransport<R, W> {
         }
         self.line_in_progress = true;
         let max_frame_size = self.codec.max_message_size();
-        let wire_limit = max_frame_size.saturating_add(2);
 
         loop {
             if let Err(error) = stdio_checkpoint(cx) {
@@ -406,52 +400,18 @@ impl<R: Read, W: Write> StdioTransport<R, W> {
                     continue;
                 }
                 Err(error) => {
-                    self.closed = true;
-                    self.line_buffer.clear();
-                    return Err(TransportError::Io(error));
+                    return Err(self.latch_consumed_read_failure(TransportError::Io(error)));
                 }
             };
-            if available.is_empty() {
-                if self.line_buffer.is_empty() {
-                    self.closed = true;
-                    return Err(TransportError::Closed);
-                }
-                let frame_len = self.frame_len();
-                if frame_len > max_frame_size {
-                    self.closed = true;
-                    self.line_buffer.clear();
-                    return Err(TransportError::Codec(CodecError::MessageTooLarge(
-                        frame_len,
-                    )));
-                }
-                self.line_in_progress = false;
-                return Ok(frame_len);
+            if available.is_empty() && self.line_buffer.is_empty() {
+                return Err(self.latch_consumed_read_failure(TransportError::Closed));
             }
-
-            let newline = available.iter().position(|byte| *byte == b'\n');
-            let bytes_to_consume = newline.map_or(available.len(), |position| position + 1);
-            let projected = self.line_buffer.len().saturating_add(bytes_to_consume);
-            if projected > wire_limit {
-                self.closed = true;
-                self.line_buffer.clear();
-                return Err(TransportError::Codec(CodecError::MessageTooLarge(
-                    projected,
-                )));
-            }
-
-            self.line_buffer
-                .extend_from_slice(&available[..bytes_to_consume]);
-            self.reader.consume(bytes_to_consume);
-
-            if newline.is_some() {
-                let frame_len = self.frame_len();
-                if frame_len > max_frame_size {
-                    self.closed = true;
-                    self.line_buffer.clear();
-                    return Err(TransportError::Codec(CodecError::MessageTooLarge(
-                        frame_len,
-                    )));
-                }
+            let chunk = append_ndjson_chunk(&mut self.line_buffer, available, max_frame_size);
+            let (consumed, complete) = chunk.map_err(|size| {
+                self.latch_consumed_read_failure(CodecError::MessageTooLarge(size).into())
+            })?;
+            self.reader.consume(consumed);
+            if let Some(frame_len) = complete {
                 self.line_in_progress = false;
                 return Ok(frame_len);
             }
@@ -494,6 +454,10 @@ impl<R: Read, W: Write> StdioTransport<R, W> {
 
             if frame_len == 0 {
                 continue;
+            }
+            // A lone CR is blank and EOF has already been observed.
+            if self.line_buffer.as_slice() == b"\r" {
+                return Err(self.latch_consumed_read_failure(TransportError::Closed));
             }
 
             let (message, body) = match self.codec.decode_frame(&self.line_buffer[..frame_len]) {
@@ -2972,14 +2936,19 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn assert_control_echo(reader: &mut impl Read, control: &JsonRpcMessage) {
+        let mut expected = serde_json::to_vec(control).expect("serialize control");
+        expected.push(b'\n');
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).expect("read child echo");
+        assert_eq!(received, expected, "child received one complete frame");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn internal_stdio_b_lifecycle_positive() {
         let mut child = TestChildGuard::new(
-            Command::new("sh")
-                .args([
-                    "-c",
-                    "IFS= read -r line; test -n \"$line\"; cat >/dev/null; exit 0",
-                ])
+            Command::new("cat")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -3005,11 +2974,9 @@ mod tests {
             )
             .expect("closing stdin lets the exact child exit and reap");
 
-        assert!(
-            status.success(),
-            "the child observed the committed control frame"
-        );
+        assert!(status.success());
         assert!(!forced, "EOF-driven child exit must not require escalation");
+        assert_control_echo(&mut transport.reader, &control);
         assert!(
             transport.is_closed(),
             "lifecycle close rejects later application writes"
@@ -3028,11 +2995,7 @@ mod tests {
     #[test]
     fn internal_stdio_b_lifecycle_planted_negative() {
         let mut child = TestChildGuard::new(
-            Command::new("sh")
-                .args([
-                    "-c",
-                    "IFS= read -r line; test -n \"$line\"; cat >/dev/null; exit 0",
-                ])
+            Command::new("cat")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -3079,14 +3042,15 @@ mod tests {
             .expect("fresh connection cleanup reaps the still-live child");
         assert!(status.success());
         assert!(!forced);
+        assert_control_echo(&mut transport.reader, &control);
     }
 
     #[cfg(unix)]
     #[test]
     fn nonblocking_control_send_commits_one_complete_frame() {
         let mut child = TestChildGuard::new(
-            Command::new("sh")
-                .args(["-c", "IFS= read -r line; printf '%s\\n' \"$line\""])
+            Command::new("head")
+                .args(["-n", "1"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -3125,8 +3089,8 @@ mod tests {
     #[test]
     fn atomic_control_capacity_accepts_512_and_rejects_513_without_closing() {
         let mut child = TestChildGuard::new(
-            Command::new("sh")
-                .args(["-c", "exec sleep 60"])
+            Command::new("sleep")
+                .arg("60")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -3161,8 +3125,8 @@ mod tests {
     #[test]
     fn encoded_oversized_control_reports_capacity_not_codec_failure() {
         let mut child = TestChildGuard::new(
-            Command::new("sh")
-                .args(["-c", "exec sleep 60"])
+            Command::new("sleep")
+                .arg("60")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -3196,8 +3160,8 @@ mod tests {
     #[test]
     fn nonblocking_control_send_fails_boundedly_when_peer_does_not_read() {
         let mut child = TestChildGuard::new(
-            Command::new("sh")
-                .args(["-c", "exec sleep 60"])
+            Command::new("sleep")
+                .arg("60")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -3233,6 +3197,84 @@ mod tests {
         assert!(transport.closed);
         assert_eq!(transport.line_buffer.len(), 0);
         assert!(matches!(transport.recv(&cx), Err(TransportError::Closed)));
+    }
+
+    #[test]
+    fn stdio_split_checks_prefix_before_refill() {
+        let source = br#"{"jsonrpc":"2.0","method":"ping","id":1}"#;
+        let cx = Cx::for_testing();
+        for extra in [b'\r', b' '] {
+            let mut prefix = source.to_vec();
+            prefix.push(extra);
+            let reader = DeterministicInterruptedReader {
+                steps: VecDeque::from([
+                    DeterministicReadStep::Bytes(prefix),
+                    DeterministicReadStep::Bytes(b"\n".to_vec()),
+                ]),
+                cancel_on_interrupt: None,
+            };
+            let mut transport = StdioTransport::new(reader, Vec::new());
+            transport.codec.set_max_message_size(source.len());
+            let (mut reader, writer) = transport.into_split();
+            let result = reader.recv_with_source(&cx);
+            if extra == b'\r' {
+                assert_eq!(result.expect("split CRLF").source(), source);
+                assert!(!reader.is_closed());
+                assert!(!writer.is_closed());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(TransportError::Codec(CodecError::MessageTooLarge(size)))
+                        if size == source.len() + 1
+                ));
+                assert_eq!(reader.transport.reader.get_ref().steps.len(), 1);
+                assert!(reader.last_received_frame().is_none());
+                assert!(reader.is_closed());
+                assert!(writer.is_closed());
+            }
+        }
+    }
+
+    #[test]
+    fn stdio_split_counts_unpaired_cr_at_eof() {
+        let wire = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":1.20E+4}\r";
+        let cx = Cx::for_testing();
+        for limit in [wire.len(), wire.len() - 1] {
+            let mut transport = StdioTransport::new(wire.as_slice(), Vec::new());
+            transport.codec.set_max_message_size(limit);
+            let (mut reader, writer) = transport.into_split();
+            let result = reader.recv_with_source(&cx);
+            if limit == wire.len() {
+                let frame = result.expect("exact EOF limit");
+                assert_eq!(frame.source(), wire);
+                assert_eq!(frame.raw_result(), Some("1.20E+4"));
+                assert_eq!(reader.last_received_frame(), Some(wire.as_slice()));
+                assert!(matches!(reader.recv(&cx), Err(TransportError::Closed)));
+                assert!(!writer.is_closed());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(TransportError::Codec(CodecError::MessageTooLarge(size)))
+                        if size == wire.len()
+                ));
+                assert!(reader.last_received_frame().is_none());
+                assert!(reader.is_closed());
+                assert!(writer.is_closed());
+            }
+        }
+
+        let reader = DeterministicInterruptedReader {
+            steps: VecDeque::from([
+                DeterministicReadStep::Bytes(b"\r".to_vec()),
+                DeterministicReadStep::Eof,
+                DeterministicReadStep::Interrupted,
+            ]),
+            cancel_on_interrupt: None,
+        };
+        let (mut reader, writer) = StdioTransport::new(reader, Vec::new()).into_split();
+        assert!(matches!(reader.recv(&cx), Err(TransportError::Closed)));
+        assert_eq!(reader.transport.reader.get_ref().steps.len(), 1);
+        assert!(!writer.is_closed());
     }
 
     #[test]

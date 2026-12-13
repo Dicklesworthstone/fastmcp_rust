@@ -21,6 +21,7 @@ use asupersync::time::Sleep;
 use fastmcp_protocol::JsonRpcMessage;
 
 use super::{AsyncStdioTransport, stdio_checkpoint};
+use crate::async_io::{ndjson_frame_len, ndjson_prefix_len};
 use crate::{
     Codec, CodecError, MAX_CLIENT_TRANSPORT_SOURCE_BYTES, ReceivedTransportFrame, TransportError,
 };
@@ -293,11 +294,7 @@ async fn receive<R: AsyncRead + Unpin>(
             .map(|offset| state.scanned + offset);
         if newline.is_some() || state.eof {
             let consumed = newline.map_or(state.buffer.len(), |position| position + 1);
-            let mut end = newline.unwrap_or(state.buffer.len());
-            if end > state.start && state.buffer[end - 1] == b'\r' {
-                end -= 1;
-            }
-            let length = end - state.start;
+            let length = ndjson_frame_len(&state.buffer[state.start..consumed]);
             if length > codec.max_message_size() {
                 fail_read(reader, state, terminal);
                 return Err(TransportError::Codec(CodecError::MessageTooLarge(length)));
@@ -307,7 +304,7 @@ async fn receive<R: AsyncRead + Unpin>(
                 reader.take();
                 return Err(TransportError::Closed);
             }
-            if let Some(source) = state.take_line(end, consumed) {
+            if let Some(source) = state.take_line(state.start + length, consumed) {
                 match ReceivedTransportFrame::admit(source) {
                     Ok(frame) => return Ok(frame),
                     Err(error) => {
@@ -342,13 +339,13 @@ async fn receive<R: AsyncRead + Unpin>(
             state.scanned = state.buffer.len();
             // Retain at most one maximum-size document and its CRLF delimiter.
             // An oversized peer is rejected without draining its suffix.
-            let wire_limit = codec.max_message_size().saturating_add(2);
-            let remaining = wire_limit.saturating_sub(state.buffer.len());
-            if remaining == 0 {
-                let size = state.buffer.len();
+            let size = ndjson_prefix_len(&state.buffer);
+            if size > codec.max_message_size() {
                 fail_read(reader, state, terminal);
                 return Err(TransportError::Codec(CodecError::MessageTooLarge(size)));
             }
+            let wire_limit = codec.max_message_size().saturating_add(2);
+            let remaining = wire_limit.saturating_sub(state.buffer.len());
             let mut bytes = [0_u8; READ_CHUNK_SIZE];
             let limit = remaining.min(bytes.len());
             let result = await_io(cx, terminal, false, |task| {
@@ -1225,6 +1222,76 @@ mod tests {
                 .source(),
             source
         );
+    }
+
+    #[test]
+    fn async_stdio_checks_prefix_before_waiting() {
+        let source = br#"{"jsonrpc":"2.0","method":"ping","id":1}"#;
+        let cx = Cx::for_testing();
+        for extra in [b'\r', b' '] {
+            let feed = Arc::new(Feed::default());
+            // One fill contains a blank line and the next document's prefix.
+            feed.push(b"\n");
+            feed.push(source);
+            feed.push(&[extra]);
+            let transport =
+                AsyncStdioTransport::from_io(FeedReader(Arc::clone(&feed)), Vec::<u8>::new())
+                    .with_max_message_size(source.len())
+                    .expect("valid document limit");
+            let (mut reader, writer) = transport.into_split();
+            let result = {
+                let mut receive = pin!(reader.recv_with_source_async(&cx));
+                poll(receive.as_mut(), Waker::noop())
+            };
+            if extra == b'\r' {
+                assert!(result.is_pending());
+                assert_eq!(feed.polls.load(Ordering::SeqCst), 2);
+                feed.push(b"\n");
+                let frame = ready(reader.recv_with_source_async(&cx)).expect("split CRLF");
+                assert_eq!(frame.source(), source);
+                assert!(!writer.is_closed());
+            } else {
+                assert!(matches!(
+                    result,
+                    Poll::Ready(Err(TransportError::Codec(CodecError::MessageTooLarge(size))))
+                        if size == source.len() + 1
+                ));
+                assert_eq!(feed.polls.load(Ordering::SeqCst), 1);
+                assert!(reader.is_closed());
+                assert!(writer.is_closed());
+            }
+        }
+    }
+
+    #[test]
+    fn async_stdio_counts_unpaired_cr_at_eof() {
+        let wire = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":1.20E+4}\r";
+        let cx = Cx::for_testing();
+        for limit in [wire.len(), wire.len() - 1] {
+            let transport = AsyncStdioTransport::from_io(wire.as_slice(), Vec::<u8>::new())
+                .with_max_message_size(limit)
+                .expect("valid document limit");
+            let (mut reader, writer) = transport.into_split();
+            let result = ready(reader.recv_with_source_async(&cx));
+            if limit == wire.len() {
+                let frame = result.expect("exact EOF limit");
+                assert_eq!(frame.source(), wire);
+                assert_eq!(frame.raw_result(), Some("1.20E+4"));
+                assert!(matches!(
+                    ready(reader.recv_async(&cx)),
+                    Err(TransportError::Closed)
+                ));
+                assert!(!writer.is_closed());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(TransportError::Codec(CodecError::MessageTooLarge(size)))
+                        if size == wire.len()
+                ));
+                assert!(reader.is_closed());
+                assert!(writer.is_closed());
+            }
+        }
     }
 
     #[test]

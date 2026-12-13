@@ -444,9 +444,44 @@ impl From<io::Error> for BoundedLineReadError {
     }
 }
 
-fn bounded_frame_len(buffer: &[u8]) -> usize {
-    let without_lf = buffer.strip_suffix(b"\n").unwrap_or(buffer);
-    without_lf.strip_suffix(b"\r").unwrap_or(without_lf).len()
+/// Minimum document length before LF arrives. Only the last CR can still
+/// become part of a delimiter. Reject larger prefixes before another read.
+pub(crate) fn ndjson_prefix_len(prefix: &[u8]) -> usize {
+    prefix.strip_suffix(b"\r").unwrap_or(prefix).len()
+}
+
+/// A completed frame ends in LF, CRLF, or EOF. At EOF a bare CR is data.
+pub(crate) fn ndjson_frame_len(frame: &[u8]) -> usize {
+    frame
+        .strip_suffix(b"\n")
+        .map_or(frame.len(), ndjson_prefix_len)
+}
+
+/// Append at most one line from a buffer fill, returning the number of bytes
+/// to consume and the document length if complete. An empty fill means EOF.
+/// On overflow return the observed document size without copying the chunk.
+pub(crate) fn append_ndjson_chunk(
+    buffer: &mut Vec<u8>,
+    available: &[u8],
+    limit: usize,
+) -> Result<(usize, Option<usize>), usize> {
+    let newline = available.iter().position(|byte| *byte == b'\n');
+    let fragment = &available[..newline.unwrap_or(available.len())];
+    let length = if available.is_empty() {
+        buffer.len()
+    } else if fragment.is_empty() {
+        // LF arrived on its own. The preceding fill may have ended in CR.
+        ndjson_prefix_len(buffer)
+    } else {
+        buffer.len().saturating_add(ndjson_prefix_len(fragment))
+    };
+    if length > limit {
+        return Err(length);
+    }
+    let consumed = fragment.len() + usize::from(newline.is_some());
+    buffer.extend_from_slice(&available[..consumed]);
+    let complete = newline.is_some() || available.is_empty();
+    Ok((consumed, complete.then_some(length)))
 }
 
 fn bounded_line_failure_is_terminal(error: &BoundedLineReadError, buffer: &[u8]) -> bool {
@@ -461,7 +496,6 @@ fn read_line_bytes_bounded_from<R: BufRead>(
     max_frame_size: usize,
 ) -> Result<Option<usize>, BoundedLineReadError> {
     buffer.clear();
-    let wire_limit = max_frame_size.saturating_add(2);
 
     loop {
         io_checkpoint(cx)?;
@@ -478,36 +512,17 @@ fn read_line_bytes_bounded_from<R: BufRead>(
             }
             Err(error) => return Err(error.into()),
         };
-        if available.is_empty() {
-            if buffer.is_empty() {
-                return Ok(None);
-            }
-            let frame_len = bounded_frame_len(buffer);
-            if frame_len > max_frame_size {
-                buffer.clear();
-                return Err(BoundedLineReadError::TooLarge(frame_len));
-            }
-            return Ok(Some(frame_len));
+        if available.is_empty() && buffer.is_empty() {
+            return Ok(None);
         }
-
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let bytes_to_consume = newline.map_or(available.len(), |position| position + 1);
-        let projected = buffer.len().saturating_add(bytes_to_consume);
-        if projected > wire_limit {
+        let chunk = append_ndjson_chunk(buffer, available, max_frame_size);
+        let (consumed, complete) = chunk.map_err(|size| {
             buffer.clear();
-            return Err(BoundedLineReadError::TooLarge(projected));
-        }
-
-        buffer.extend_from_slice(&available[..bytes_to_consume]);
-        reader.consume(bytes_to_consume);
-
-        if newline.is_some() {
-            let frame_len = bounded_frame_len(buffer);
-            if frame_len > max_frame_size {
-                buffer.clear();
-                return Err(BoundedLineReadError::TooLarge(frame_len));
-            }
-            return Ok(Some(frame_len));
+            BoundedLineReadError::TooLarge(size)
+        })?;
+        reader.consume(consumed);
+        if complete.is_some() {
+            return Ok(complete);
         }
     }
 }
@@ -526,8 +541,8 @@ impl AsyncLineReader {
     /// Reads at most one line without allowing `BufRead::read_line` to grow a
     /// string past the caller's frame limit.
     ///
-    /// The two extra wire bytes permit an exact-limit JSON frame followed by
-    /// CRLF. They are removed before the returned frame length is checked.
+    /// The limit excludes LF or CRLF. A trailing CR counts toward the limit
+    /// once EOF rules out a following LF.
     fn read_line_bytes_bounded(
         &mut self,
         cx: &Cx,
@@ -560,6 +575,10 @@ impl AsyncLineReader {
             let Some(frame_len) = self.read_line_bytes_bounded(cx, max_frame_size)? else {
                 return Ok(None);
             };
+            // A lone CR is blank and EOF has already been observed.
+            if self.buffer.as_slice() == b"\r" {
+                return Ok(None);
+            }
             if frame_len != 0 {
                 return Ok(Some(&self.buffer[..frame_len]));
             }
@@ -570,7 +589,8 @@ impl AsyncLineReader {
     ///
     /// Returns `Ok(Some(line))` when a line is read, `Ok(None)` on EOF,
     /// or an error on cancellation/I/O failure. Lines are bounded to 10 MiB
-    /// before allocation into the reusable buffer.
+    /// before allocation into the reusable buffer. LF and CRLF delimiters are
+    /// omitted. A final CR without LF is part of the returned line.
     ///
     /// # Errors
     ///
@@ -603,7 +623,7 @@ impl AsyncLineReader {
         Ok(Some(line))
     }
 
-    /// Reads a non-empty line, skipping empty lines.
+    /// Reads a non-empty line, skipping empty lines and a lone CR at EOF.
     ///
     /// Returns `Ok(Some(line))` when a non-empty line is read, `Ok(None)` on EOF,
     /// or an error on cancellation/I/O failure.
@@ -620,8 +640,9 @@ impl AsyncLineReader {
             io_checkpoint(cx)?;
 
             match self.read_line(cx)? {
-                None => return Ok(None),            // EOF
-                Some(line) if line.is_empty() => {} // Skip empty lines, continue looping
+                None => return Ok(None),
+                Some(_) if self.buffer.as_slice() == b"\r" => return Ok(None),
+                Some(line) if line.is_empty() => {}
                 Some(line) => return Ok(Some(line)),
             }
         }
@@ -992,6 +1013,60 @@ mod tests {
             reader.read_non_empty_line(&quota_cx).unwrap_err().kind(),
             io::ErrorKind::Interrupted
         );
+    }
+
+    #[test]
+    fn bounded_reader_checks_prefix_before_refill() {
+        let cx = Cx::for_testing();
+        for prefix in [b"abcd\r".as_slice(), b"abcd ", b"abcd\r\r", b"abcd \r\n"] {
+            let mut reader = DeterministicInterruptedBufRead {
+                steps: VecDeque::from([
+                    DeterministicBufReadStep::Bytes(prefix.to_vec()),
+                    DeterministicBufReadStep::Bytes(b"\nnext\n".to_vec()),
+                ]),
+                current: Vec::new(),
+                offset: 0,
+                cancel_on_interrupt: None,
+            };
+            let mut buffer = Vec::new();
+            let result = read_line_bytes_bounded_from(&mut reader, &mut buffer, &cx, 4);
+            if prefix == b"abcd\r" {
+                assert_eq!(result.expect("split CRLF"), Some(4));
+                assert_eq!(&buffer[..4], b"abcd");
+                assert_eq!(reader.fill_buf().expect("next line"), b"next\n");
+            } else {
+                let error = result.expect_err("the prefix alone exceeds the limit");
+                assert!(matches!(error, BoundedLineReadError::TooLarge(5)));
+                assert!(bounded_line_failure_is_terminal(&error, &buffer));
+                assert!(buffer.is_empty());
+                assert_eq!(reader.steps.len(), 1, "must not request another fill");
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_reader_counts_unpaired_cr_at_eof() {
+        let cx = Cx::for_testing();
+        let mut buffer = Vec::new();
+        let mut input = b"abcd\r".as_slice();
+        let result = read_line_bytes_bounded_from(&mut input, &mut buffer, &cx, 5);
+        assert_eq!(result.expect("exact EOF limit"), Some(5));
+        assert_eq!(buffer.as_slice(), b"abcd\r");
+
+        let mut input = b"abcd\r".as_slice();
+        assert!(matches!(
+            read_line_bytes_bounded_from(&mut input, &mut buffer, &cx, 4),
+            Err(BoundedLineReadError::TooLarge(5))
+        ));
+        assert!(buffer.is_empty());
+
+        let mut input = b"\r\n\r".as_slice();
+        let empty = read_line_bytes_bounded_from(&mut input, &mut buffer, &cx, 0);
+        assert_eq!(empty.expect("delimiter alone"), Some(0));
+        assert!(matches!(
+            read_line_bytes_bounded_from(&mut input, &mut buffer, &cx, 0),
+            Err(BoundedLineReadError::TooLarge(1))
+        ));
     }
 
     #[test]
