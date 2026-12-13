@@ -50,6 +50,14 @@ fn answer(id: &str) -> SamplingContentBlock {
         "content":[{"type":"text","text":"sunny"}],"structuredContent":null}))
     .unwrap()
 }
+fn empty_result(id: &str) -> SamplingContentBlock {
+    serde_json::from_value(json!({"type":"tool_result","toolUseId":id,"content":[]})).unwrap()
+}
+fn required_request() -> FinalEmbeddedCreateMessageParams {
+    let mut initial = request();
+    initial.tool_choice = Some(serde_json::from_value(json!({"mode":"required"})).unwrap());
+    initial
+}
 
 #[derive(Default)]
 struct WakeCount(AtomicUsize);
@@ -463,15 +471,50 @@ fn round_limit_refuses_before_tool_approval_and_execution() {
 }
 
 #[test]
+fn required_tool_result_capacity_precedes_model_disclosure() {
+    with_cx(|cx, _, _| {
+        let exact = serde_json::to_vec(&empty_result("a")).unwrap().len();
+        for maximum in [exact, exact - 1] {
+            let mut host = Host::new(
+                vec![response(call("a")), final_response()],
+                vec![empty_result("a")],
+            );
+            let limits = SamplingRunLimits::new(
+                SamplingToolLoopLimits::default(),
+                Duration::from_secs(1),
+                maximum,
+            )
+            .unwrap();
+            let result = complete(run_sampling_tool_loop(
+                &cx,
+                &McpRequestCancellation::new(),
+                required_request(),
+                limits,
+                &mut host,
+            ));
+            if maximum == exact {
+                assert_eq!(result.unwrap().executed_tools, 1);
+                assert_eq!(host.requests.len(), 2);
+                assert_eq!(host.requests[0]["toolChoice"]["mode"], "required");
+                assert_eq!(host.requests[1]["toolChoice"]["mode"], "auto");
+                assert_eq!(host.approvals, 1);
+                assert_eq!(host.calls, ["a"]);
+            } else {
+                assert_eq!(result.err(), Some(SamplingRunError::ToolResultByteLimit));
+                assert!(host.requests.is_empty());
+                assert_eq!(host.approvals, 0);
+                assert!(host.calls.is_empty());
+            }
+        }
+    });
+}
+
+#[test]
 fn tool_result_reservations_count_escaped_ids_before_approval() {
     with_cx(|cx, _, _| {
         let ids = [r#"a"雪"#, "b"];
-        let empty = |id: &str| -> SamplingContentBlock {
-            serde_json::from_value(json!({"type":"tool_result","toolUseId":id,"content":[]}))
-                .unwrap()
-        };
-        let last = empty(ids[1]);
-        for (first, executed_if_short) in [(empty(ids[0]), 0), (answer(ids[0]), 1)] {
+        let last = empty_result(ids[1]);
+        for (first, executed_if_short) in [(empty_result(ids[0]), 0), (answer(ids[0]), 1)] {
             let exact = serde_json::to_vec(&first).unwrap().len()
                 + serde_json::to_vec(&last).unwrap().len();
             for maximum in [exact, exact - 1] {
@@ -512,12 +555,8 @@ fn tool_result_reservations_count_escaped_ids_before_approval() {
 fn conversation_capacity_stops_the_next_tool_before_a_known_overflow() {
     with_cx(|cx, _, _| {
         let calls = json!([call("a"), call("b")]);
-        let empty = |id: &str| -> SamplingContentBlock {
-            serde_json::from_value(json!({"type":"tool_result","toolUseId":id,"content":[]}))
-                .unwrap()
-        };
-        for (first, executed_if_short) in [(empty("a"), 0), (answer("a"), 1)] {
-            let results = vec![first, empty("b")];
+        for (first, executed_if_short) in [(empty_result("a"), 0), (answer("a"), 1)] {
+            let results = vec![first, empty_result("b")];
             let mut next = serde_json::to_value(request()).unwrap();
             let messages = next["messages"].as_array_mut().unwrap();
             messages.push(json!({"role":"assistant","content":calls}));
@@ -1236,6 +1275,108 @@ mod embedded_inputs {
             assert_eq!(host.approvals, 0);
             assert!(host.calls.is_empty());
             assert_eq!(continuation.encode_params().unwrap().unwrap(), params);
+        });
+    }
+
+    fn optional_then_required() -> String {
+        let required = FinalEmbeddedInputRequest::Sampling(required_request());
+        format!(
+            r#"{{"first":{},"second":{}}}"#,
+            descriptor(),
+            serde_json::to_string(&required).unwrap()
+        )
+    }
+
+    #[test]
+    fn impossible_required_input_budget_prevents_the_first_model_call() {
+        with_cx(|cx, _, _| {
+            let size = serde_json::to_vec(&empty_result("b")).unwrap().len();
+            for (rounds, tools, bytes, error) in [
+                (3, 1, size, None),
+                (2, 1, size, Some(SamplingInputError::ModelRoundLimit)),
+                (3, 0, size, Some(SamplingInputError::ToolCallLimit)),
+                (3, 1, size - 1, Some(SamplingInputError::ToolResultByteLimit)),
+            ] {
+                let run = SamplingRunLimits::new(
+                    SamplingToolLoopLimits::default(),
+                    Duration::from_secs(1),
+                    bytes,
+                )
+                .unwrap();
+                let mut host = Host::new(
+                    vec![final_response(), response(call("b")), final_response()],
+                    vec![empty_result("b")],
+                );
+                let result = complete(resolve_sampling_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    challenge(Some(&optional_then_required()), None),
+                    RequestId::Number(57),
+                    limits(run, rounds, tools),
+                    &mut host,
+                ));
+                if let Some(error) = error {
+                    assert_eq!(result.err(), Some(error));
+                    assert!(host.requests.is_empty());
+                    assert_eq!(host.approvals, 0);
+                    assert!(host.calls.is_empty());
+                } else {
+                    assert_eq!(result.unwrap().input_responses.unwrap().len(), 2);
+                    assert_eq!(host.requests.len(), 3);
+                    assert_eq!(host.approvals, 1);
+                    assert_eq!(host.calls, ["b"]);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn required_sibling_reserves_round_tool_and_result_bytes_before_an_optional_batch() {
+        with_cx(|cx, _, _| {
+            let exact = 2 * serde_json::to_vec(&empty_result("a")).unwrap().len();
+            for (rounds, tools, bytes, error) in [
+                (4, 2, exact, None),
+                (3, 2, exact, Some(SamplingInputError::ModelRoundLimit)),
+                (4, 1, exact, Some(SamplingInputError::ToolCallLimit)),
+                (4, 2, exact - 1, Some(SamplingInputError::ToolResultByteLimit)),
+            ] {
+                let run = SamplingRunLimits::new(
+                    SamplingToolLoopLimits::default(),
+                    Duration::from_secs(1),
+                    bytes,
+                )
+                .unwrap();
+                let mut host = Host::new(
+                    vec![
+                        response(call("a")),
+                        final_response(),
+                        response(call("b")),
+                        final_response(),
+                    ],
+                    vec![empty_result("a"), empty_result("b")],
+                );
+                let result = complete(resolve_sampling_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    challenge(Some(&optional_then_required()), None),
+                    RequestId::Number(58),
+                    limits(run, rounds, tools),
+                    &mut host,
+                ));
+                if let Some(error) = error {
+                    assert_eq!(result.err(), Some(error));
+                    assert_eq!(host.requests.len(), 1);
+                    assert_eq!(host.approvals, 0);
+                    assert!(host.calls.is_empty());
+                } else {
+                    assert_eq!(result.unwrap().input_responses.unwrap().len(), 2);
+                    assert_eq!(host.requests.len(), 4);
+                    assert_eq!(host.approvals, 2);
+                    assert_eq!(host.calls, ["a", "b"]);
+                }
+            }
         });
     }
 

@@ -53,6 +53,7 @@ pub struct CoreInputRequest {
     key: String,
     descriptor: FinalEmbeddedInputRequest,
     minimum_reply_bytes: usize,
+    required_tool_result_bytes: Option<usize>,
     sampling_context_ignored: bool,
 }
 impl CoreInputRequest {
@@ -329,7 +330,7 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
     let mut requests = Vec::with_capacity(map.members().len());
     let mut input_bytes = 2;
     let mut replies = ReplyBudget::new(limits.sampling.reply_bytes);
-    let mut sampling_count = 0;
+    let mut budgeted = BatchHost::new(host, end, limits.sampling, &mut usage.model_rounds);
     for (index, member) in map.members().iter().enumerate() {
         check(cx, cancellation, end)?;
         let value = exact_json_to_serde(&member.value).map_err(|_| CoreInputError::InvalidInput)?;
@@ -355,10 +356,16 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
             })?;
         let sampling_context_ignored =
             normalize_embedded_input_context(capabilities, &mut descriptor);
+        let mut required_tool_result_bytes = None;
         if let FinalEmbeddedInputRequest::Sampling(request) = &descriptor {
-            sampling_count += usize::from(selected);
-            SamplingToolLoop::new(request.clone(), limits.sampling.run.conversation)
-                .map_err(SamplingRunError::from)?;
+            let conversation =
+                SamplingToolLoop::new(request.clone(), limits.sampling.run.conversation)
+                    .map_err(SamplingRunError::from)?;
+            if selected {
+                required_tool_result_bytes = budgeted
+                    .reserve_input(&conversation)
+                    .map_err(CoreInputError::Sampling)?;
+            }
         }
         if selected {
             let minimum_reply_bytes = replies
@@ -368,25 +375,12 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
                 key: member.name.clone(),
                 descriptor,
                 minimum_reply_bytes,
+                required_tool_result_bytes,
                 sampling_context_ignored,
             });
         }
     }
-    if sampling_count > limits.sampling.model_rounds {
-        return Err(CoreInputError::Sampling(
-            SamplingInputError::ModelRoundLimit,
-        ));
-    }
     check(cx, cancellation, end)?;
-    let mut budgeted = BatchHost {
-        host,
-        deadline: end,
-        models: limits.sampling.model_rounds - sampling_count,
-        model_rounds: &mut usage.model_rounds,
-        tools: limits.sampling.tool_calls,
-        result_bytes: limits.sampling.run.tool_result_bytes,
-        refusal: None,
-    };
     // Nest the typed result so the existing guard retains its cancellation and
     // deadline precedence without disguising input-specific errors as sampling.
     let entries = within(cx, cancellation, end, async {
@@ -413,6 +407,7 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
                                 cancellation,
                                 params.clone(),
                                 limits.sampling.run,
+                                request.required_tool_result_bytes,
                                 &mut usage.tool_calls,
                                 &mut usage.tool_result_bytes,
                             )

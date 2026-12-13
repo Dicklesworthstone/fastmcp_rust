@@ -231,6 +231,8 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
     let mut requests = Vec::with_capacity(map.members().len());
     let mut input_bytes = 2_usize; // Braces, including the present-empty case.
     let mut replies = ReplyBudget::new(limits.reply_bytes);
+    let mut model_rounds = 0;
+    let mut budgeted = BatchHost::new(host, end, limits, &mut model_rounds);
     let mut context_ignored = false;
     for (index, member) in map.members().iter().enumerate() {
         check(cx, cancellation, end)?;
@@ -262,40 +264,32 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
         };
         // Fully validate later siblings now, not after an earlier model/tool
         // effect. The executing runner performs the same admission independently.
-        SamplingToolLoop::new(request.clone(), limits.run.conversation)
+        let conversation = SamplingToolLoop::new(request.clone(), limits.run.conversation)
             .map_err(SamplingRunError::from)?;
+        let required = budgeted.reserve_input(&conversation)?;
         let minimum = replies
             .reserve(key_bytes, FinalEmbeddedInputKind::Sampling)
             .ok_or(SamplingInputError::ReplyByteLimit)?;
-        requests.push((member.name.clone(), request, minimum));
+        requests.push((member.name.clone(), request, minimum, required));
     }
     check(cx, cancellation, end)?;
     if context_ignored {
         log::warn!("Ignoring sampling includeContext because sampling.context was not advertised");
     }
-    let mut model_rounds = 0;
     let mut tool_calls = 0;
     let mut result_bytes = 0;
-    let mut budgeted = BatchHost {
-        host,
-        deadline: end,
-        models: limits.model_rounds - requests.len(),
-        model_rounds: &mut model_rounds,
-        tools: limits.tool_calls,
-        result_bytes: limits.run.tool_result_bytes,
-        refusal: None,
-    };
     // The outer guard wakes pending work. The runner also checks the same
     // absolute deadline between callbacks that complete in a single poll.
     let outcome = within(cx, cancellation, end, async {
         let mut entries = Vec::with_capacity(requests.len());
-        for (key, request, minimum) in requests {
+        for (key, request, minimum, required) in requests {
             let response = budgeted
                 .run_input(
                     cx,
                     cancellation,
                     request,
                     limits.run,
+                    required,
                     &mut tool_calls,
                     &mut result_bytes,
                 )
@@ -341,7 +335,7 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
 struct BatchHost<'a, H: ?Sized> {
     host: &'a mut H,
     deadline: Time,
-    // Excludes one reserved model call per sampling input yet to start.
+    // Capacity excludes the minimum work for all inputs yet to start.
     models: usize,
     model_rounds: &'a mut usize,
     tools: usize,
@@ -349,19 +343,66 @@ struct BatchHost<'a, H: ?Sized> {
     refusal: Option<SamplingInputError>,
 }
 
-impl<H: SamplingHost + ?Sized> BatchHost<'_, H> {
+impl<'a, H: SamplingHost + ?Sized> BatchHost<'a, H> {
+    fn new(
+        host: &'a mut H,
+        deadline: Time,
+        limits: SamplingInputLimits,
+        model_rounds: &'a mut usize,
+    ) -> Self {
+        Self {
+            host,
+            deadline,
+            models: limits.model_rounds,
+            model_rounds,
+            tools: limits.tool_calls,
+            result_bytes: limits.run.tool_result_bytes,
+            refusal: None,
+        }
+    }
+
+    // Every input needs a model response. Required tool choice also needs a
+    // new tool, space for its result and a model round to consume the result.
+    fn reserve_input(
+        &mut self,
+        conversation: &SamplingToolLoop,
+    ) -> Result<Option<usize>, SamplingInputError> {
+        let required = conversation.required_tool_result_bytes();
+        self.models = self
+            .models
+            .checked_sub(1 + usize::from(required.is_some()))
+            .ok_or(SamplingInputError::ModelRoundLimit)?;
+        if let Some(bytes) = required {
+            self.tools = self
+                .tools
+                .checked_sub(1)
+                .ok_or(SamplingInputError::ToolCallLimit)?;
+            self.result_bytes = self
+                .result_bytes
+                .checked_sub(bytes)
+                .ok_or(SamplingInputError::ToolResultByteLimit)?;
+        }
+        Ok(required)
+    }
+
     async fn run_input(
         &mut self,
         cx: &Cx,
         cancellation: &McpRequestCancellation,
         request: FinalEmbeddedCreateMessageParams,
         mut limits: SamplingRunLimits,
+        required: Option<usize>,
         tool_calls: &mut usize,
         result_bytes: &mut usize,
     ) -> Result<FinalCreateMessageResult, SamplingRunError> {
-        // Release just this input's model reservation. The tool loop must
-        // preflight against the bytes left by earlier input keys.
+        // Release just this input's reservations. Only actual callbacks and
+        // results are charged to the session counters.
         self.models += 1;
+        if let Some(bytes) = required {
+            self.models += 1;
+            self.tools += 1;
+            self.result_bytes += bytes;
+        }
         limits.tool_result_bytes = self.result_bytes;
         let before = *result_bytes;
         let result = run_counted(

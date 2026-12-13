@@ -332,6 +332,86 @@ fn session_reserves_model_rounds_only_for_selected_sampling_inputs() {
 }
 
 #[test]
+fn required_sampling_uses_only_selected_and_unspent_session_capacity() {
+    run(async |cx| {
+        let optional = json!({"method":"sampling/createMessage","params":{
+            "messages":conversation(),"maxTokens":16,
+            "tools":[{"name":"fixture","inputSchema":{"type":"object"}}]
+        }});
+        let mut required = optional.clone();
+        required["params"]["toolChoice"] = json!({"mode":"required"});
+        let input = challenge(json!({"optional":optional,"required":required}));
+        for (models, tools, error) in [
+            (4, 2, None),
+            (3, 2, Some(SamplingInputError::ModelRoundLimit)),
+            (4, 1, Some(SamplingInputError::ToolCallLimit)),
+        ] {
+            let mut session = CoreInputSession::new(
+                &cx,
+                &McpRequestCancellation::new(),
+                original(),
+                limits(models, tools, 2, 4096),
+                2,
+            )
+            .unwrap();
+            let mut host = Host {
+                looping: true,
+                ..Host::default()
+            };
+            // The omitted required key consumes no reservation on this round.
+            let first = session
+                .resolve_selected(
+                    &cx,
+                    input.clone(),
+                    RequestId::Number(1),
+                    &["optional"],
+                    &mut host,
+                )
+                .await
+                .unwrap();
+            assert_eq!(first.input_responses.unwrap().len(), 1);
+            let before = session.usage();
+            assert_eq!(before.selected_inputs, 1);
+            assert_eq!(before.model_rounds, 2);
+            assert_eq!(before.tool_calls, 1);
+            host.calls.clear();
+            let result = session
+                .resolve_selected(
+                    &cx,
+                    input.clone(),
+                    RequestId::Number(2),
+                    &["required"],
+                    &mut host,
+                )
+                .await;
+            if let Some(error) = error {
+                assert_eq!(
+                    result.err(),
+                    Some(CoreInputSessionError::Input(CoreInputError::Sampling(error)))
+                );
+                assert!(host.calls.is_empty());
+                let after = session.usage();
+                assert_eq!(after.selected_inputs, before.selected_inputs);
+                assert_eq!(after.model_rounds, before.model_rounds);
+                assert_eq!(after.tool_calls, before.tool_calls);
+                assert_eq!(after.tool_result_bytes, before.tool_result_bytes);
+                assert!(session.is_closed());
+            } else {
+                let answers = result.unwrap().input_responses.unwrap();
+                assert_eq!(answers.len(), 1);
+                assert!(answers.get("required").is_some());
+                assert_eq!(
+                    host.calls,
+                    ["approve-inputs", "model", "approve-tools", "tool", "model"]
+                );
+                assert_eq!(session.usage().model_rounds, 4);
+                assert_eq!(session.usage().tool_calls, 2);
+            }
+        }
+    });
+}
+
+#[test]
 fn session_parallel_tools_obey_approval_and_cumulative_limits() {
     run(async |cx| {
         let bytes = 3 * br#"{"type":"tool_result","toolUseId":"a","content":[]}"#.len();

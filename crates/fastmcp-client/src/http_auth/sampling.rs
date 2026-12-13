@@ -251,6 +251,12 @@ async fn run_counted<H: SamplingHost + ?Sized>(
 ) -> Result<SamplingRunResult, SamplingRunError> {
     check(cx, cancellation, deadline)?;
     let mut conversation = SamplingToolLoop::new(request, limits.conversation)?;
+    if conversation
+        .required_tool_result_bytes()
+        .is_some_and(|minimum| minimum > limits.tool_result_bytes)
+    {
+        return Err(SamplingRunError::ToolResultByteLimit);
+    }
     let initial_calls = *tool_calls;
     let initial_bytes = *result_bytes;
     loop {
