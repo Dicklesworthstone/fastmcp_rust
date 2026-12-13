@@ -276,6 +276,68 @@ pub fn admit_raw_jsonrpc_envelope(
     Ok(members)
 }
 
+/// A complete frame and the root member spans checked against those exact bytes.
+/// Keep the two together so a transport can classify the frame and decode
+/// parameters and results without admitting their bytes a second time.
+pub struct AdmittedJsonRpcEnvelope<'a> {
+    bytes: &'a [u8],
+    members: Vec<RawJsonRpcEnvelopeMember>,
+}
+
+impl<'a> AdmittedJsonRpcEnvelope<'a> {
+    /// Admits a single JSON-RPC object. Its typed shape is checked at decode.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same raw refusal as [`admit_raw_jsonrpc_envelope`].
+    pub fn new(bytes: &'a [u8], limit: usize) -> Result<Self, RawJsonAdmissionError> {
+        Ok(Self {
+            bytes,
+            members: admit_raw_jsonrpc_envelope(bytes, limit)?,
+        })
+    }
+
+    /// Returns the unique, decoded root names and their original value spans.
+    #[must_use]
+    pub fn members(&self) -> &[RawJsonRpcEnvelopeMember] {
+        &self.members
+    }
+
+    /// Decodes the request and borrows its exact parameter token, if present.
+    /// The attachment rule of [`JsonRpcRequest::decode_strict_with_raw_params`]
+    /// applies if the caller retains that source.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed decoding error for an invalid request.
+    pub fn decode_request(&self) -> Result<(JsonRpcRequest, Option<&'a str>), serde_json::Error> {
+        let wire: JsonRpcRequestRawWire<&RawValue> = serde_json::from_slice(self.bytes)?;
+        let source = wire.params.map(RawValue::get);
+        Ok((wire.into_request()?, source))
+    }
+
+    /// Decodes the response and borrows its exact success token, including null.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed decoding error for an invalid response.
+    pub fn decode_response(&self) -> Result<(JsonRpcResponse, Option<&'a str>), serde_json::Error> {
+        let wire: JsonRpcResponseWire<&RawValue> = serde_json::from_slice(self.bytes)?;
+        let source = wire.result.map(RawValue::get);
+        Ok((wire.into_response()?, source))
+    }
+
+    fn decode_message(&self) -> Result<JsonRpcMessage, serde_json::Error> {
+        if self.members.iter().any(|member| member.name == "method") {
+            self.decode_request()
+                .map(|(request, _)| JsonRpcMessage::Request(request))
+        } else {
+            self.decode_response()
+                .map(|(response, _)| JsonRpcMessage::Response(response))
+        }
+    }
+}
+
 /// Whether the UTF-8 byte-order mark occurs anywhere in `bytes`. This is the
 /// predicate of comparing every three-byte window, found by seeking the mark's
 /// lead byte; the windowed comparison cost more than the admission scan itself.
@@ -361,23 +423,20 @@ fn scan_raw_json_document(
     let mut scanner = RawJsonScanner::new(input, document_byte_limit, mode);
     scanner.skip_whitespace();
     let scanned = match (scanner.peek(), top_level) {
-        (Some(b'{'), _) => scanner.parse_object(0),
-        (Some(b'['), RawJsonTopLevel::JsonRpcObject) => {
-            return Err(RawJsonAdmissionFailure::at_root(
-                RawJsonAdmissionError::TopLevelBatch,
-            ));
-        }
-        (Some(b'['), RawJsonTopLevel::SecurityDocumentObject) => {
-            return Err(RawJsonAdmissionFailure::at_root(
-                RawJsonAdmissionError::TopLevelNotObject,
-            ));
-        }
+        // Standalone body tokens inherit the surrounding envelope depth
+        // even when the token itself starts with an object.
         (Some(_), RawJsonTopLevel::AnyValue) => {
             let depth = match scanner.mode {
                 ScanMode::SerdeValue(depth) => depth,
                 _ => 0,
             };
             scanner.parse_value(depth)
+        }
+        (Some(b'{'), _) => scanner.parse_object(0),
+        (Some(b'['), RawJsonTopLevel::JsonRpcObject) => {
+            return Err(RawJsonAdmissionFailure::at_root(
+                RawJsonAdmissionError::TopLevelBatch,
+            ));
         }
         _ => {
             return Err(RawJsonAdmissionFailure::at_root(
@@ -402,13 +461,11 @@ pub fn decode_strict_jsonrpc_message(
     bytes: &[u8],
     document_byte_limit: usize,
 ) -> Result<JsonRpcMessage, JsonRpcAdmissionError> {
-    admit_raw_jsonrpc_document(bytes, document_byte_limit).map_err(JsonRpcAdmissionError::Raw)?;
-    match serde_json::from_slice::<JsonRpcRequest>(bytes) {
-        Ok(request) => Ok(JsonRpcMessage::Request(request)),
-        Err(_) => serde_json::from_slice::<JsonRpcResponse>(bytes)
-            .map(JsonRpcMessage::Response)
-            .map_err(|_| JsonRpcAdmissionError::InvalidEnvelope),
-    }
+    let frame = AdmittedJsonRpcEnvelope::new(bytes, document_byte_limit)
+        .map_err(JsonRpcAdmissionError::Raw)?;
+    frame
+        .decode_message()
+        .map_err(|_| JsonRpcAdmissionError::InvalidEnvelope)
 }
 
 impl JsonRpcRequest {
@@ -429,14 +486,12 @@ impl JsonRpcRequest {
         bytes: &[u8],
         document_byte_limit: usize,
     ) -> Result<(Self, Option<String>), JsonRpcAdmissionError> {
-        admit_raw_jsonrpc_document(bytes, document_byte_limit)
+        let frame = AdmittedJsonRpcEnvelope::new(bytes, document_byte_limit)
             .map_err(JsonRpcAdmissionError::Raw)?;
-        let (request, raw_params) = Self::decode_retaining_raw_params(bytes)
-            .map_err(|_| JsonRpcAdmissionError::InvalidEnvelope)?;
-        request
-            .validate()
-            .map_err(|_| JsonRpcAdmissionError::InvalidEnvelope)?;
-        Ok((request, raw_params))
+        frame
+            .decode_request()
+            .map(|(request, source)| (request, source.map(str::to_owned)))
+            .map_err(|_| JsonRpcAdmissionError::InvalidEnvelope)
     }
 
     /// Performs exactly this type's `Deserialize` decode of one document and
@@ -444,11 +499,9 @@ impl JsonRpcRequest {
     /// same decode.
     ///
     /// It checks the parameter value before materializing it, but does not
-    /// apply whole-document admission or [`Self::validate`]. A
-    /// caller that has already admitted `bytes`, as the transport codec has,
-    /// keeps the parameter source this way instead of decoding the document
-    /// again. The attachment rule of [`Self::decode_strict_with_raw_params`]
-    /// applies to the returned source.
+    /// apply whole-document admission. For complete frames prefer
+    /// [`AdmittedJsonRpcEnvelope::decode_request`]. The attachment rule of
+    /// [`Self::decode_strict_with_raw_params`] applies to the returned source.
     ///
     /// # Errors
     ///
@@ -457,11 +510,10 @@ impl JsonRpcRequest {
     pub fn decode_retaining_raw_params(
         bytes: &[u8],
     ) -> Result<(Self, Option<String>), serde_json::Error> {
-        let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-        let wire = JsonRpcRequestRawWire::deserialize(&mut deserializer)?;
-        deserializer.end()?;
-        let (request, raw_params) = wire.into_request::<serde_json::Error>()?;
-        Ok((request, raw_params.map(|source| source.get().to_owned())))
+        let wire: JsonRpcRequestRawWire<&RawValue> = serde_json::from_slice(bytes)?;
+        admit_body(wire.params).map_err(<serde_json::Error as serde::de::Error>::custom)?;
+        let source = wire.params.map(RawValue::get);
+        Ok((wire.into_request()?, source.map(str::to_owned)))
     }
 }
 
@@ -510,29 +562,14 @@ pub fn decode_strict_jsonrpc_response(
     bytes: &[u8],
     document_byte_limit: usize,
 ) -> Result<JsonRpcResponseAdmission, JsonRpcAdmissionError> {
-    admit_raw_jsonrpc_document(bytes, document_byte_limit).map_err(JsonRpcAdmissionError::Raw)?;
-    let wire =
-        JsonRpcResponseRawWire::deserialize(&mut serde_json::Deserializer::from_slice(bytes))
-            .map_err(|_| JsonRpcAdmissionError::InvalidEnvelope)?;
-    let raw_result = wire.result.map(|result| result.get().to_owned());
-    let result = raw_result
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|_| JsonRpcAdmissionError::InvalidEnvelope)?;
-    let response = JsonRpcResponse {
-        jsonrpc: wire.jsonrpc,
-        result,
-        error: wire.error,
-        id: wire.id,
-        retained_result: None,
-    };
-    response
-        .validate()
+    let frame = AdmittedJsonRpcEnvelope::new(bytes, document_byte_limit)
+        .map_err(JsonRpcAdmissionError::Raw)?;
+    let (response, source) = frame
+        .decode_response()
         .map_err(|_| JsonRpcAdmissionError::InvalidEnvelope)?;
     Ok(JsonRpcResponseAdmission {
         response,
-        raw_result,
+        raw_result: source.map(str::to_owned),
     })
 }
 
@@ -1004,7 +1041,8 @@ impl RequestId {
     ///
     /// # Errors
     ///
-    /// Returns an error for a string ID whose canonical JSON encoding exceeds
+    /// Returns an error for an invalid integer lexeme or a string ID whose
+    /// canonical JSON encoding exceeds
     /// [`MAX_JSONRPC_STRING_ID_ENCODED_BYTES`]. Raw decoders must additionally
     /// enforce the byte length of the received token before escape decoding.
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -1233,11 +1271,14 @@ fn encoded_json_string_len(value: &str) -> usize {
     })
 }
 
-fn deserialize_request_id<'de, D>(deserializer: D) -> Result<Option<RequestId>, D::Error>
+// Only a missing member defaults to None. The member type decides whether
+// an explicit null is a valid value (params and result) or an error (id and error).
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    RequestId::deserialize(deserializer).map(Some)
+    T::deserialize(deserializer).map(Some)
 }
 
 impl From<i64> for RequestId {
@@ -1316,7 +1357,8 @@ pub struct JsonRpcRequest {
     pub jsonrpc: Cow<'static, str>,
     /// Method name.
     pub method: String,
-    /// Request parameters.
+    /// Request parameters. An omitted member is `None`, while an explicit
+    /// null is `Some(Value::Null)` for method-specific validation.
     pub params: Option<Value>,
     /// Request ID (absent for notifications).
     ///
@@ -1370,15 +1412,24 @@ impl Serialize for JsonRpcRequest {
     }
 }
 
+// Standalone serde entry points have no proof of complete-frame admission.
+fn admit_body(body: Option<&RawValue>) -> Result<(), RawJsonAdmissionError> {
+    if let Some(raw) = body {
+        let source = raw.get();
+        admit_rpc_value(source, source.len(), 1)?;
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JsonRpcRequestRawWire<'a> {
+#[serde(deny_unknown_fields, bound(deserialize = "T: Deserialize<'de>"))]
+struct JsonRpcRequestRawWire<T> {
     #[serde(deserialize_with = "deserialize_jsonrpc_version")]
     jsonrpc: Cow<'static, str>,
     method: String,
-    #[serde(borrow, default)]
-    params: Option<Cow<'a, RawValue>>,
-    #[serde(default, deserialize_with = "deserialize_request_id")]
+    #[serde(default, deserialize_with = "deserialize_present")]
+    params: Option<T>,
+    #[serde(default, deserialize_with = "deserialize_present")]
     id: Option<RequestId>,
 }
 
@@ -1387,38 +1438,32 @@ impl<'de> Deserialize<'de> for JsonRpcRequest {
     where
         D: Deserializer<'de>,
     {
-        JsonRpcRequestRawWire::deserialize(deserializer)?
-            .into_request()
-            .map(|(request, _)| request)
+        let wire = JsonRpcRequestRawWire::<Box<RawValue>>::deserialize(deserializer)?;
+        admit_body(wire.params.as_deref()).map_err(D::Error::custom)?;
+        wire.into_request().map_err(D::Error::custom)
     }
 }
 
-impl<'a> JsonRpcRequestRawWire<'a> {
-    /// Types this envelope and hands back the exact `params` source it holds.
-    fn into_request<E: serde::de::Error>(
-        self,
-    ) -> Result<(JsonRpcRequest, Option<Cow<'a, RawValue>>), E> {
+impl<T: std::ops::Deref<Target = RawValue>> JsonRpcRequestRawWire<T> {
+    // The caller has admitted either the full frame or the body token.
+    fn into_request(self) -> Result<JsonRpcRequest, serde_json::Error> {
         let params = self
             .params
             .as_deref()
             .map(RawValue::get)
             .map(|source| {
-                admit_rpc_value(source, source.len(), 1).map_err(E::custom)?;
                 crate::messages::validate_raw_final_completion_params(&self.method, source)
-                    .map_err(E::custom)?;
-                serde_json::from_str(source).map_err(E::custom)
+                    .map_err(<serde_json::Error as serde::de::Error>::custom)?;
+                serde_json::from_str(source)
             })
             .transpose()?;
-        Ok((
-            JsonRpcRequest {
-                jsonrpc: self.jsonrpc,
-                method: self.method,
-                params,
-                id: self.id,
-                retained_params: None,
-            },
-            self.params,
-        ))
+        Ok(JsonRpcRequest {
+            jsonrpc: self.jsonrpc,
+            method: self.method,
+            params,
+            id: self.id,
+            retained_params: None,
+        })
     }
 }
 
@@ -1698,72 +1743,38 @@ impl From<fastmcp_core::McpError> for JsonRpcError {
     }
 }
 
-fn deserialize_response_result<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let raw = Box::<RawValue>::deserialize(deserializer)?;
-    let source = raw.get();
-    admit_rpc_value(source, source.len(), 1).map_err(D::Error::custom)?;
-    serde_json::from_str(source).map(Some).map_err(D::Error::custom)
-}
-
-fn deserialize_response_error<'de, D>(deserializer: D) -> Result<Option<JsonRpcError>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    JsonRpcError::deserialize(deserializer).map(Some)
-}
-
-fn deserialize_raw_response_result<'de, D>(
-    deserializer: D,
-) -> Result<Option<Box<RawValue>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Box::<RawValue>::deserialize(deserializer).map(Some)
-}
-
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JsonRpcResponseRawWire {
+#[serde(deny_unknown_fields, bound(deserialize = "T: Deserialize<'de>"))]
+struct JsonRpcResponseWire<T> {
     #[serde(deserialize_with = "deserialize_jsonrpc_version")]
     jsonrpc: Cow<'static, str>,
-    #[serde(default, deserialize_with = "deserialize_raw_response_result")]
-    result: Option<Box<RawValue>>,
-    #[serde(default, deserialize_with = "deserialize_response_error")]
+    #[serde(default, deserialize_with = "deserialize_present")]
+    result: Option<T>,
+    #[serde(default, deserialize_with = "deserialize_present")]
     error: Option<JsonRpcError>,
-    #[serde(default, deserialize_with = "deserialize_request_id")]
+    #[serde(default, deserialize_with = "deserialize_present")]
     id: Option<RequestId>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JsonRpcResponseWire {
-    /// Protocol version (always "2.0").
-    #[serde(
-        serialize_with = "serialize_jsonrpc_version",
-        deserialize_with = "deserialize_jsonrpc_version"
-    )]
-    jsonrpc: Cow<'static, str>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_response_result",
-        skip_serializing_if = "Option::is_none"
-    )]
-    result: Option<Value>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_response_error",
-        skip_serializing_if = "Option::is_none"
-    )]
-    error: Option<JsonRpcError>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_request_id",
-        skip_serializing_if = "Option::is_none"
-    )]
-    id: Option<RequestId>,
+impl<T: std::ops::Deref<Target = RawValue>> JsonRpcResponseWire<T> {
+    // Result admission is complete. Error data is checked by JsonRpcError.
+    fn into_response(self) -> Result<JsonRpcResponse, serde_json::Error> {
+        let response = JsonRpcResponse {
+            jsonrpc: self.jsonrpc,
+            result: self
+                .result
+                .as_deref()
+                .map(|raw| serde_json::from_str(raw.get()))
+                .transpose()?,
+            error: self.error,
+            id: self.id,
+            retained_result: None,
+        };
+        response
+            .validate_envelope()
+            .map_err(<serde_json::Error as serde::de::Error>::custom)?;
+        Ok(response)
+    }
 }
 
 /// JSON-RPC 2.0 response.
@@ -1839,16 +1850,9 @@ impl<'de> Deserialize<'de> for JsonRpcResponse {
     where
         D: Deserializer<'de>,
     {
-        let wire = JsonRpcResponseWire::deserialize(deserializer)?;
-        let response = Self {
-            jsonrpc: wire.jsonrpc,
-            result: wire.result,
-            error: wire.error,
-            id: wire.id,
-            retained_result: None,
-        };
-        response.validate().map_err(D::Error::custom)?;
-        Ok(response)
+        let wire = JsonRpcResponseWire::<Box<RawValue>>::deserialize(deserializer)?;
+        admit_body(wire.result.as_deref()).map_err(D::Error::custom)?;
+        wire.into_response().map_err(D::Error::custom)
     }
 }
 
@@ -1945,6 +1949,17 @@ impl JsonRpcResponse {
     /// to a request ID. Results and error data must also respect the nesting
     /// limit and contain no ambiguous member names.
     pub fn validate(&self) -> Result<(), &'static str> {
+        self.validate_envelope()?;
+        if let Some(result) = &self.result {
+            validate_rpc_value(result, 1)?;
+        }
+        if let Some(data) = self.error.as_ref().and_then(|error| error.data.as_ref()) {
+            validate_rpc_value(data, 2)?;
+        }
+        Ok(())
+    }
+
+    fn validate_envelope(&self) -> Result<(), &'static str> {
         if self.jsonrpc != JSONRPC_VERSION {
             return Err("jsonrpc must be exactly \"2.0\"");
         }
@@ -1956,12 +1971,6 @@ impl JsonRpcResponse {
         }
         if let Some(id) = &self.id {
             id.validate()?;
-        }
-        if let Some(result) = &self.result {
-            validate_rpc_value(result, 1)?;
-        }
-        if let Some(data) = self.error.as_ref().and_then(|error| error.data.as_ref()) {
-            validate_rpc_value(data, 2)?;
         }
         Ok(())
     }
@@ -1998,31 +2007,12 @@ impl<'de> Deserialize<'de> for JsonRpcMessage {
     where
         D: Deserializer<'de>,
     {
-        #[derive(Deserialize)]
-        struct Envelope {
-            #[serde(default, deserialize_with = "member_present")]
-            method: bool,
-        }
-
-        fn member_present<'de, D>(deserializer: D) -> Result<bool, D::Error>
-        where
-            D: Deserializer<'de>,
-        {
-            serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
-        }
-
         let raw = Box::<RawValue>::deserialize(deserializer)?;
-        let source = raw.get();
-        let envelope: Envelope = serde_json::from_str(source).map_err(D::Error::custom)?;
-        if envelope.method {
-            serde_json::from_str(source)
-                .map(Self::Request)
-                .map_err(D::Error::custom)
-        } else {
-            serde_json::from_str(source)
-                .map(Self::Response)
-                .map_err(D::Error::custom)
-        }
+        let bytes = raw.get().as_bytes();
+        AdmittedJsonRpcEnvelope::new(bytes, bytes.len())
+            .map_err(D::Error::custom)?
+            .decode_message()
+            .map_err(D::Error::custom)
     }
 }
 
@@ -2318,35 +2308,58 @@ mod tests {
     #[test]
     fn typed_rpc_depth_includes_envelope() {
         for depth in (MAX_RAW_JSON_NESTING_DEPTH - 2)..=MAX_RAW_JSON_NESTING_DEPTH {
-            let source = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
-            let value: Value = serde_json::from_str(&source).unwrap();
-            let request = JsonRpcRequest::new("m", Some(value.clone()), 7_i64);
-            let response = JsonRpcResponse::success(RequestId::Number(7), value.clone());
-            let error = error_with_data(value);
-            let fits = depth < MAX_RAW_JSON_NESTING_DEPTH;
-            let fits_error = depth + 2 <= MAX_RAW_JSON_NESTING_DEPTH;
-            assert_eq!(serde_json::to_vec(&request).is_ok(), fits);
-            assert_eq!(serde_json::to_vec(&response).is_ok(), fits);
-            assert_eq!(serde_json::to_vec(&error).is_ok(), fits_error);
-            assert_eq!(
-                JsonRpcRequest::notification_with_raw_params("m", source.clone(), source.len())
+            for (open, close) in [("[", "]"), (r#"{"v":"#, "}")] {
+                let source = format!("{}0{}", open.repeat(depth), close.repeat(depth));
+                let value: Value = serde_json::from_str(&source).unwrap();
+                let request = JsonRpcRequest::new("m", Some(value.clone()), 7_i64);
+                let response = JsonRpcResponse::success(RequestId::Number(7), value.clone());
+                let error = error_with_data(value);
+                let fits = depth < MAX_RAW_JSON_NESTING_DEPTH;
+                let fits_error = depth + 2 <= MAX_RAW_JSON_NESTING_DEPTH;
+                assert_eq!(serde_json::to_vec(&request).is_ok(), fits);
+                assert_eq!(serde_json::to_vec(&response).is_ok(), fits);
+                assert_eq!(serde_json::to_vec(&error).is_ok(), fits_error);
+                assert_eq!(
+                    JsonRpcRequest::notification_with_raw_params("m", source.clone(), source.len())
+                        .is_ok(),
+                    fits
+                );
+                assert_eq!(
+                    JsonRpcResponse::success_with_raw_result(
+                        RequestId::Number(7),
+                        source.clone(),
+                        source.len(),
+                    )
                     .is_ok(),
-                fits
-            );
-            assert_eq!(
-                JsonRpcResponse::success_with_raw_result(
-                    RequestId::Number(7),
-                    source.clone(),
-                    source.len(),
-                )
-                .is_ok(),
-                fits
-            );
-            let wire = format!(
-                r#"{{"jsonrpc":"2.0","error":{{"code":-1,"message":"m","data":{source}}},"id":7}}"#
-            );
-            assert_eq!(serde_json::from_str::<JsonRpcResponse>(&wire).is_ok(), fits_error);
-            assert_eq!(admit_raw_jsonrpc_document(wire.as_bytes(), wire.len()).is_ok(), fits_error);
+                    fits
+                );
+                let request = format!(r#"{{"jsonrpc":"2.0","method":"m","params":{source}}}"#);
+                let result = format!(r#"{{"jsonrpc":"2.0","result":{source},"id":7}}"#);
+                let error = format!(
+                    r#"{{"jsonrpc":"2.0","error":{{"code":-1,"message":"m","data":{source}}},"id":7}}"#
+                );
+                assert_eq!(serde_json::from_str::<JsonRpcRequest>(&request).is_ok(), fits);
+                assert_eq!(serde_json::from_str::<JsonRpcResponse>(&result).is_ok(), fits);
+                assert_eq!(
+                    serde_json::from_str::<JsonRpcResponse>(&error).is_ok(),
+                    fits_error
+                );
+                for (wire, expected) in [(request, fits), (result, fits), (error, fits_error)] {
+                    let bytes = wire.as_bytes();
+                    assert_eq!(
+                        admit_raw_jsonrpc_document(bytes, bytes.len()).is_ok(),
+                        expected
+                    );
+                    assert_eq!(
+                        decode_strict_jsonrpc_message(bytes, bytes.len()).is_ok(),
+                        expected
+                    );
+                    assert_eq!(
+                        serde_json::from_slice::<JsonRpcMessage>(bytes).is_ok(),
+                        expected
+                    );
+                }
+            }
         }
     }
 
@@ -3042,6 +3055,72 @@ mod tests {
                 RawJsonAdmissionError::DuplicateObjectMember
             ))
         ));
+    }
+
+    #[test]
+    fn request_params_null_is_present_on_every_decode_path() {
+        for (members, source) in [("", None), (r#","params": null"#, Some("null"))] {
+            let frame = format!(r#"{{"jsonrpc":"2.0","method":"probe"{members},"id":7}}"#);
+            let bytes = frame.as_bytes();
+            let expected = source.map(|_| Value::Null);
+            let direct: JsonRpcRequest = serde_json::from_slice(bytes).unwrap();
+            let JsonRpcMessage::Request(serde_message) = serde_json::from_slice(bytes).unwrap()
+            else {
+                panic!("expected request")
+            };
+            let JsonRpcMessage::Request(strict) =
+                decode_strict_jsonrpc_message(bytes, bytes.len()).unwrap()
+            else {
+                panic!("expected request")
+            };
+            let (retained, raw) = JsonRpcRequest::decode_retaining_raw_params(bytes).unwrap();
+            let (checked, sidecar) =
+                JsonRpcRequest::decode_strict_with_raw_params(bytes, bytes.len()).unwrap();
+            assert_eq!(raw.as_deref(), source);
+            assert_eq!(sidecar.as_deref(), source);
+            for request in [direct, serde_message, strict, retained, checked] {
+                assert_eq!(request.params, expected);
+                let encoded = serde_json::to_value(&request).unwrap();
+                assert_eq!(encoded.get("params"), expected.as_ref());
+            }
+        }
+        let duplicate = br#"{"jsonrpc":"2.0","method":"probe","params":null,"params":{}}"#;
+        assert!(serde_json::from_slice::<JsonRpcRequest>(duplicate).is_err());
+        assert!(JsonRpcRequest::decode_retaining_raw_params(duplicate).is_err());
+    }
+
+    #[test]
+    fn admitted_envelope_borrows_only_checked_body_tokens() {
+        let token = r#"{ "z":1E0, "a":"\u0061" }"#;
+        for (prefix, field) in [(r#""method":"probe","#, "params"), ("", "result")] {
+            let text = format!(r#"{{"jsonrpc":"2.0",{prefix}"{field}": {token} ,"id":7}}"#);
+            let frame = AdmittedJsonRpcEnvelope::new(text.as_bytes(), text.len()).unwrap();
+            let member = frame.members().iter().find(|m| m.name == field).unwrap();
+            let (value, source) = if field == "params" {
+                assert!(frame.decode_response().is_err());
+                let (request, source) = frame.decode_request().unwrap();
+                (request.params, source)
+            } else {
+                assert!(frame.decode_request().is_err());
+                let (response, source) = frame.decode_response().unwrap();
+                (response.result, source)
+            };
+            assert_eq!(value.unwrap()["a"], "a");
+            let source = source.unwrap();
+            assert_eq!(source, token);
+            assert!(std::ptr::eq(source, &text[member.value.clone()]));
+            assert!(AdmittedJsonRpcEnvelope::new(text.as_bytes(), text.len() - 1).is_err());
+            let duplicate = text.replace(r#""a":"#, r#""\u007a":"#);
+            assert!(matches!(
+                AdmittedJsonRpcEnvelope::new(duplicate.as_bytes(), duplicate.len()),
+                Err(RawJsonAdmissionError::DuplicateObjectMember)
+            ));
+            let reserved = text.replace(r#""a":"#, r#""$serde_json::private::Number":"#);
+            assert!(matches!(
+                AdmittedJsonRpcEnvelope::new(reserved.as_bytes(), reserved.len()),
+                Err(RawJsonAdmissionError::ReservedObjectMember)
+            ));
+        }
     }
 
     #[test]

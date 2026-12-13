@@ -110,9 +110,10 @@ pub use extensions::{
     official_tasks_extension_id, register_official_tasks_extension,
 };
 pub use jsonrpc::{
-    ClientIngressFailureScope, CorrelationKey, JSONRPC_VERSION, JsonRpcAdmissionError,
-    JsonRpcEndpointRole, JsonRpcError, JsonRpcMessage, JsonRpcMessageDirection, JsonRpcRequest,
-    JsonRpcResponse, JsonRpcResponseAdmission, MAX_JSONRPC_STRING_ID_ENCODED_BYTES,
+    AdmittedJsonRpcEnvelope, ClientIngressFailureScope, CorrelationKey, JSONRPC_VERSION,
+    JsonRpcAdmissionError, JsonRpcEndpointRole, JsonRpcError, JsonRpcMessage,
+    JsonRpcMessageDirection, JsonRpcRequest, JsonRpcResponse, JsonRpcResponseAdmission,
+    MAX_JSONRPC_STRING_ID_ENCODED_BYTES,
     MAX_RAW_JSON_AGGREGATE_NUMBER_BYTES, MAX_RAW_JSON_CONTAINER_ENTRIES, MAX_RAW_JSON_EXPONENT,
     MAX_RAW_JSON_NESTING_DEPTH, MAX_RAW_JSON_NUMBER_BYTES, MAX_RAW_JSON_PATH_SEGMENT_BYTES,
     MAX_RAW_JSON_PATH_SEGMENTS, RawJsonAdmissionError, RawJsonAdmissionFailure,
