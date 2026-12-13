@@ -558,18 +558,33 @@ impl fmt::Debug for SamplingToolOffer {
 }
 
 impl FinalEmbeddedCreateMessageParams {
-    /// Capture the effective tool offer before transferring the request to a host.
-    #[must_use]
-    pub fn tool_offer(&self) -> SamplingToolOffer {
+    // Borrow from the descriptor during preflight. Only retained response
+    // contracts need their own copy of the names.
+    pub(crate) fn checked_tool_names(
+        &self,
+    ) -> Result<BTreeSet<&str>, FinalInputResponseCorrelationError> {
         let mut names = BTreeSet::new();
-        if choice(self) != Some(FinalToolChoiceMode::None) {
-            for tool in self.tools.iter().flatten() {
-                if !tool.name.is_empty() {
-                    names.insert(tool.name.clone());
-                }
+        for tool in self.tools.iter().flatten() {
+            if tool.name.is_empty() || !names.insert(tool.name.as_str()) {
+                return Err(FinalInputResponseCorrelationError::InvalidInputRequest);
             }
         }
-        SamplingToolOffer(names)
+        if names.is_empty() && choice(self) == Some(FinalToolChoiceMode::Required) {
+            return Err(FinalInputResponseCorrelationError::InvalidInputRequest);
+        }
+        if choice(self) == Some(FinalToolChoiceMode::None) {
+            names.clear();
+        }
+        Ok(names)
+    }
+
+    /// Capture the effective tool offer before transferring the request to a host.
+    /// Reject empty or repeated names and required selection without tools.
+    pub fn tool_offer(&self) -> Result<SamplingToolOffer, FinalInputResponseCorrelationError> {
+        let names = self.checked_tool_names()?;
+        Ok(SamplingToolOffer(
+            names.into_iter().map(str::to_owned).collect(),
+        ))
     }
 }
 
@@ -1036,7 +1051,7 @@ mod tests {
 
     #[test]
     fn embedded_reply_checks_duplicates_and_depth_before_map_conversion() {
-        let offer = request().tool_offer();
+        let offer = request().tool_offer().unwrap();
         let with_extra = |key: &str, value| {
             let mut reply = response(json!({"type":"text","text":"ok"}));
             if let FinalSamplingMessageContent::Block(SamplingContentBlock::Text {

@@ -462,6 +462,18 @@ pub struct TaskInputLedger(BTreeMap<String, FinalInputContract>);
 impl TaskInputLedger {
     /// Checks the typed request map without copying schemas into a ledger.
     pub fn validate_requests(requests: &TaskInputRequests) -> Result<(), TaskWireError> {
+        Self::check_count(requests)?;
+        for request in requests.values() {
+            if let FinalEmbeddedInputRequest::Sampling(params) = request {
+                params
+                    .checked_tool_names()
+                    .map_err(|_| TaskWireError::Invalid("inputRequests"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_count(requests: &TaskInputRequests) -> Result<(), TaskWireError> {
         if requests.len() > MAX_TASK_INPUT_MAP_ENTRIES {
             return Err(TaskWireError::Invalid("inputRequests"));
         }
@@ -471,13 +483,15 @@ impl TaskInputLedger {
     /// Records the expected response kind, admitted form schema and offered
     /// sampling tool names as applicable to each input.
     pub fn from_requests(requests: &TaskInputRequests) -> Result<Self, TaskWireError> {
-        Self::validate_requests(requests)?;
-        Ok(Self(
-            requests
-                .iter()
-                .map(|(key, request)| (key.clone(), request.response_contract()))
-                .collect(),
-        ))
+        Self::check_count(requests)?;
+        let mut contracts = BTreeMap::new();
+        for (key, request) in requests {
+            let contract = request
+                .response_contract()
+                .map_err(|_| TaskWireError::Invalid("inputRequests"))?;
+            contracts.insert(key.clone(), contract);
+        }
+        Ok(Self(contracts))
     }
     /// Requires each supplied response for an outstanding key to match its
     /// request descriptor.
@@ -1847,6 +1861,40 @@ mod tests {
             TaskInputLedger::from_requests(&fields),
             Err(TaskWireError::Invalid("inputRequests"))
         );
+    }
+
+    #[test]
+    fn task_sampling_refuses_ambiguous_edited_catalogs() {
+        use serde_json::json;
+
+        let mut requests: TaskInputRequests = serde_json::from_value(json!({
+            "sample":{"method":"sampling/createMessage","params":{
+                "maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"go"}}],
+                "tools":[{"name":"lookup","inputSchema":{"type":"object"}},
+                         {"name":"other","inputSchema":{"type":"object"}}]
+            }}
+        }))
+        .unwrap();
+        TaskInputLedger::validate_requests(&requests).unwrap();
+        let admitted = TaskInputLedger::from_requests(&requests).unwrap();
+        if let Some(FinalEmbeddedInputRequest::Sampling(params)) = requests.get_mut("sample") {
+            params.tools.as_mut().unwrap()[1].name = "lookup".to_owned();
+        }
+        assert_eq!(
+            TaskInputLedger::validate_requests(&requests),
+            Err(TaskWireError::Invalid("inputRequests"))
+        );
+        assert_eq!(
+            TaskInputLedger::from_requests(&requests),
+            Err(TaskWireError::Invalid("inputRequests"))
+        );
+        let reply = serde_json::from_value(json!({
+            "sample":{"role":"assistant","model":"local","content":{
+                "type":"tool_use","name":"other","id":"a","input":{}
+            }}
+        }))
+        .unwrap();
+        admitted.validate_responses(&reply).unwrap();
     }
 
     #[test]

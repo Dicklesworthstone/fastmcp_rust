@@ -1956,8 +1956,11 @@ fn validate_routed_payload(
 
 fn validate_sampling_params(params: Option<&Value>) -> Result<(), McpAppsBridgeError> {
     let value = params.ok_or(McpAppsBridgeError::InvalidParams)?;
-    validate_typed::<McpAppsSamplingParams>(params)?;
-    crate::messages::validate_embedded_sampling_shape(value)
+    if !bounded_json(value, 0) {
+        return Err(McpAppsBridgeError::InvalidParams);
+    }
+    crate::messages::decode_embedded_sampling_params(value.clone())
+        .map(drop)
         .map_err(|_| McpAppsBridgeError::InvalidParams)
 }
 
@@ -1970,7 +1973,10 @@ fn decode_sampling_result(
     }
     let answer: McpAppsSamplingResult =
         serde_json::from_value(result.clone()).map_err(|_| McpAppsBridgeError::InvalidParams)?;
-    let offer = params.map(McpAppsSamplingParams::tool_offer);
+    let offer = params
+        .map(McpAppsSamplingParams::tool_offer)
+        .transpose()
+        .map_err(|_| McpAppsBridgeError::InvalidParams)?;
     answer
         .validate_tool_turn(offer.as_ref())
         .map_err(|_| McpAppsBridgeError::InvalidParams)?;
@@ -3123,6 +3129,39 @@ mod tests {
         for mime in ["audio/wav", "image/png"] {
             let media = json!({"type":"audio","mimeType":mime,"data":"YQ=="});
             check_sampling_content(&json!([media]), &media, mime == "audio/wav");
+        }
+    }
+
+    #[test]
+    fn apps_sampling_refuses_ambiguous_tool_catalogs_before_dispatch() {
+        let mut wire = json!({
+            "jsonrpc":"2.0","id":"sample","method":"sampling/createMessage",
+            "params":{
+                "messages":[{"role":"user","content":{"type":"text","text":"go"}}],
+                "maxTokens":16,"tools":[
+                    {"name":"lookup","inputSchema":{"type":"object"}},
+                    {"name":"other","inputSchema":{"type":"object"}}
+                ]
+            }
+        });
+        let call = json!({"role":"assistant","model":"local","content":{
+            "type":"tool_use","name":"lookup","id":"a","input":{}
+        }});
+        for name in ["other", "lookup"] {
+            wire["params"]["tools"][1]["name"] = json!(name);
+            let params = serde_json::from_value(wire["params"].clone()).unwrap();
+            let request = McpAppsJsonRpcEnvelope::decode(
+                McpAppsBridgeDirection::ViewToHost,
+                &wire.to_string(),
+            );
+            let reply = McpAppsJsonRpcEnvelope::validate_sampling_response_for(&params, &call);
+            if name == "other" {
+                request.unwrap();
+                reply.unwrap();
+            } else {
+                assert_eq!(request, Err(McpAppsBridgeError::InvalidParams));
+                assert_eq!(reply, Err(McpAppsBridgeError::InvalidParams));
+            }
         }
     }
 

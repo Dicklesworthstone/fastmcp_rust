@@ -340,7 +340,8 @@ impl FinalInputResponses {
     ///
     /// A retry must answer every requested key exactly once, and each reply
     /// must have the result shape selected by its corresponding descriptor.
-    /// An accepted form must also satisfy that descriptor's schema.
+    /// An accepted form must satisfy its issued schema. Sampling calls must
+    /// match the tool names offered by the corresponding request.
     pub fn validate_against(
         &self,
         input_requests: &ExactJsonObject,
@@ -366,7 +367,7 @@ impl FinalInputResponses {
             let request = serde_json::from_value::<FinalEmbeddedInputRequest>(value)
                 .map_err(|_| FinalInputResponseCorrelationError::InvalidInputRequest)?;
             if requested
-                .insert(member.name.as_str(), request.response_contract())
+                .insert(member.name.as_str(), request.response_contract()?)
                 .is_some()
             {
                 return Err(FinalInputResponseCorrelationError::InvalidInputRequest);
@@ -2322,14 +2323,16 @@ impl FinalEmbeddedInputRequest {
         response.validate_for(
             self.response_kind(),
             self.form_schema(),
-            self.tool_offer().as_ref(),
+            self.tool_offer()?.as_ref(),
         )
     }
 
-    fn tool_offer(&self) -> Option<crate::sampling::SamplingToolOffer> {
+    fn tool_offer(
+        &self,
+    ) -> Result<Option<crate::sampling::SamplingToolOffer>, FinalInputResponseCorrelationError> {
         match self {
-            Self::Sampling(params) => Some(params.tool_offer()),
-            _ => None,
+            Self::Sampling(params) => params.tool_offer().map(Some),
+            _ => Ok(None),
         }
     }
 
@@ -2342,12 +2345,14 @@ impl FinalEmbeddedInputRequest {
         }
     }
 
-    pub(crate) fn response_contract(&self) -> FinalInputContract {
-        FinalInputContract {
+    pub(crate) fn response_contract(
+        &self,
+    ) -> Result<FinalInputContract, FinalInputResponseCorrelationError> {
+        Ok(FinalInputContract {
             kind: self.response_kind(),
             form: self.form_schema().cloned(),
-            offer: self.tool_offer(),
-        }
+            offer: self.tool_offer()?,
+        })
     }
 
     /// Returns the response kind that may answer this descriptor.
@@ -2420,8 +2425,7 @@ impl<'de> Deserialize<'de> for FinalEmbeddedInputRequest {
                 let params = params.ok_or_else(|| {
                     serde::de::Error::custom("sampling descriptor requires params")
                 })?;
-                validate_embedded_sampling_shape(&params).map_err(serde::de::Error::custom)?;
-                serde_json::from_value(params)
+                decode_embedded_sampling_params(params)
                     .map(Self::Sampling)
                     .map_err(serde::de::Error::custom)
             }
@@ -2473,7 +2477,9 @@ fn take_embedded_request_members(value: Value) -> Result<(String, Option<Value>)
 // variants, and explicit null as an absent Option. Check the original shapes
 // before Task snapshots, notifications or MRTR lose that distinction. Never
 // recurse through arbitrary metadata or schema contents.
-pub(crate) fn validate_embedded_sampling_shape(params: &Value) -> Result<(), &'static str> {
+pub(crate) fn decode_embedded_sampling_params(
+    params: Value,
+) -> Result<FinalEmbeddedCreateMessageParams, &'static str> {
     let fields = params
         .as_object()
         .ok_or("sampling params must be an object")?;
@@ -2539,7 +2545,12 @@ pub(crate) fn validate_embedded_sampling_shape(params: &Value) -> Result<(), &'s
             }
         }
     }
-    Ok(())
+    let params: FinalEmbeddedCreateMessageParams =
+        serde_json::from_value(params).map_err(|_| "invalid sampling parameters")?;
+    params
+        .checked_tool_names()
+        .map_err(|_| "invalid sampling tool catalog")?;
+    Ok(params)
 }
 
 /// Retain the issued form validator or tool offer when correlating replies.
@@ -7687,6 +7698,52 @@ mod tests {
         let declined: FinalInputResponses =
             serde_json::from_str(r#"{"form":{"action":"decline"}}"#).unwrap();
         declined.validate_against(&requests).unwrap();
+    }
+
+    #[test]
+    fn sampling_tool_catalog_requires_unique_names_and_possible_choice() {
+        use serde_json::json;
+
+        let descriptor = |names: &[&str], mode: &str| {
+            let tools: Vec<_> = names
+                .iter()
+                .map(|name| json!({"name":name,"inputSchema":{"type":"object"}}))
+                .collect();
+            json!({"method":"sampling/createMessage","params":{
+                "maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"go"}}],
+                "tools":tools,"toolChoice":{"mode":mode}
+            }})
+        };
+        let valid = descriptor(&["lookup", "Lookup"], "required");
+        let admitted: FinalEmbeddedInputRequest = serde_json::from_value(valid.clone()).unwrap();
+        let response: FinalEmbeddedInputResponse = serde_json::from_value(json!({
+            "role":"assistant","model":"local","content":{
+                "type":"tool_use","name":"lookup","id":"a","input":{}
+            }
+        }))
+        .unwrap();
+        admitted.validate_response(&response).unwrap();
+        let mut absent = descriptor(&[], "required");
+        absent["params"].as_object_mut().unwrap().remove("tools");
+        for invalid in [
+            descriptor(&["lookup", "lookup"], "required"),
+            descriptor(&["lookup", ""], "required"),
+            descriptor(&[], "required"),
+            absent,
+        ] {
+            assert!(serde_json::from_value::<FinalEmbeddedInputRequest>(invalid.clone()).is_err());
+            // A typed caller can edit a request after wire admission.
+            let params = serde_json::from_value(invalid["params"].clone()).unwrap();
+            let edited = FinalEmbeddedInputRequest::Sampling(params);
+            assert_eq!(
+                edited.validate_response(&response),
+                Err(FinalInputResponseCorrelationError::InvalidInputRequest)
+            );
+        }
+        for mode in ["none", "auto"] {
+            serde_json::from_value::<FinalEmbeddedInputRequest>(descriptor(&[], mode)).unwrap();
+        }
+        assert_eq!(serde_json::to_value(admitted).unwrap(), valid);
     }
 
     #[test]

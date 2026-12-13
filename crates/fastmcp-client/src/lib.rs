@@ -669,7 +669,9 @@ impl ReverseRequestHandlers {
                         "MRTR input request {input_key} requires an installed sampling/createMessage reverse handler"
                     )));
                 };
-                let offer = params.tool_offer();
+                let offer = params
+                    .tool_offer()
+                    .map_err(|error| McpError::invalid_params(error.to_string()))?;
                 let (result, owner) = invoke_shared_reverse_request_handler(
                     cx,
                     handler,
@@ -733,7 +735,9 @@ impl ReverseRequestHandlers {
                         "MRTR input request {input_key} requires an installed sampling/createMessage reverse handler"
                     )));
                 };
-                let offer = params.tool_offer();
+                let offer = params
+                    .tool_offer()
+                    .map_err(|error| McpError::invalid_params(error.to_string()))?;
                 let (result, owner) = invoke_mrtr_request_handler_async(
                     cx,
                     handler,
@@ -35102,6 +35106,40 @@ mod tests {
                 assert_eq!(owners.len(), 2);
                 assert!(owners[0].is_cancel_requested());
                 assert!(!owners[1].is_cancel_requested());
+            }
+        }
+
+        #[test]
+        fn ambiguous_sampling_tools_stop_the_whole_batch() {
+            let mut advertised = capabilities();
+            advertised["sampling"]["tools"] = serde_json::json!({});
+            for asynchronous in [false, true] {
+                for second in ["other", "lookup"] {
+                    let mut batch = requests([0, 1, 2]);
+                    batch["input-1"]["params"]["tools"] = serde_json::json!([
+                        {"name":"lookup","inputSchema":{"type":"object"}},
+                        {"name":second,"inputSchema":{"type":"object"}}
+                    ]);
+                    let input = peer_result(batch);
+                    let before = input.input_requests().cloned();
+                    let calls = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+                    let handlers = handlers(None, &calls);
+                    let (result, diagnostics) = observe_diagnostics(|| {
+                        dispatch(asynchronous, &handlers, &advertised, &input)
+                    });
+                    let accepted = second == "other";
+                    if accepted {
+                        assert_eq!(result.unwrap().len(), 3);
+                    } else {
+                        assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidRequest);
+                    }
+                    assert_eq!(diagnostics, usize::from(accepted));
+                    for count in calls.iter() {
+                        assert_eq!(count.load(Ordering::SeqCst), usize::from(accepted));
+                    }
+                    assert_eq!(input.input_requests(), before.as_ref());
+                    assert_eq!(input.request_state(), Some(STATE));
+                }
             }
         }
 
