@@ -1741,12 +1741,14 @@ fn subscription_notification_belongs_to(
 struct QueuedServerNotification {
     notification: ServerNotification,
     subscription_owner: Option<RequestId>,
+    received_at: Instant,
 }
 
 impl QueuedServerNotification {
     fn new<'a>(
         notification: ServerNotification,
         live_ids: impl IntoIterator<Item = &'a RequestId>,
+        received_at: Instant,
     ) -> McpResult<Self> {
         let subscription_id = subscription_notification_request_id(&notification)?;
         let subscription_owner = live_ids
@@ -1760,6 +1762,7 @@ impl QueuedServerNotification {
         Ok(Self {
             notification,
             subscription_owner,
+            received_at,
         })
     }
 }
@@ -21618,9 +21621,13 @@ impl StdioRequestExecutor {
         })
     }
 
-    fn record_subscription_activity(&self, execution: &StdioRequestExecution) -> McpResult<bool> {
+    fn record_subscription_activity(
+        &self,
+        execution: &StdioRequestExecution,
+        received_at: Instant,
+    ) -> McpResult<bool> {
         self.executor
-            .record_subscription_activity(&execution.execution)
+            .record_subscription_activity(&execution.execution, received_at)
     }
 
     fn decorate_modern_request_parameters(
@@ -25499,6 +25506,7 @@ impl Client {
     fn retain_modern_server_notification(
         &mut self,
         frame: &ReceivedTransportFrame,
+        received_at: Instant,
     ) -> McpResult<Option<ModernServerNotification>> {
         let JsonRpcMessage::Request(request) = frame.message() else {
             return Err(McpError::internal_error(
@@ -25574,6 +25582,7 @@ impl Client {
                     self.live_catalog_subscription
                         .as_ref()
                         .map(|subscription| subscription.execution.request_id()),
+                    received_at,
                 )?);
             // Admit subscription activity while the frame is being consumed,
             // including while a sibling ordinary request owns the reader.
@@ -26236,7 +26245,7 @@ impl Client {
         if self.cancel_legacy_reverse_callback(request) {
             return Ok(None);
         }
-        match self.retain_modern_server_notification(&frame) {
+        match self.retain_modern_server_notification(&frame, received_at) {
             Ok(Some(_)) => return Ok(None),
             Ok(None) => {}
             Err(error) => return Err(self.terminate_connection(error)),
@@ -27240,7 +27249,10 @@ impl Client {
             if self.cancel_legacy_reverse_callback(request) {
                 return Ok(());
             }
-            if self.retain_modern_server_notification(&frame)?.is_some() {
+            if self
+                .retain_modern_server_notification(&frame, received_at)?
+                .is_some()
+            {
                 return Ok(());
             }
             if let JsonRpcMessage::Request(request) = frame.message()
@@ -27598,7 +27610,7 @@ impl Client {
             if self.cancel_legacy_reverse_callback(request) {
                 return timeout;
             }
-            match self.retain_modern_server_notification(&frame) {
+            match self.retain_modern_server_notification(&frame, received_at) {
                 Ok(Some(_)) => return timeout,
                 Ok(None) => {}
                 Err(error) => {
@@ -27784,7 +27796,7 @@ impl Client {
                 if self.cancel_legacy_reverse_callback(request) {
                     continue;
                 }
-                match self.retain_modern_server_notification(&frame) {
+                match self.retain_modern_server_notification(&frame, received_at) {
                     Ok(Some(_)) => continue,
                     Ok(None) => {}
                     Err(error) => return Err(self.terminate_connection(error)),
@@ -28140,7 +28152,7 @@ impl Client {
                                 subscription_notification_belongs_to(&notification, &expected_id)
                                     .map_err(|error| self.terminate_connection(error))?;
                             if !belongs_to_listener {
-                                self.retain_modern_server_notification(&frame)
+                                self.retain_modern_server_notification(&frame, received_at)
                                     .map_err(|error| self.terminate_connection(error))?;
                                 continue;
                             }
@@ -28169,7 +28181,9 @@ impl Client {
                             deadlines.reset_idle_at(received_at)?;
                         }
                         ServerNotification::Progress(_) | ServerNotification::Message(_) => {
-                            if let Err(error) = self.retain_modern_server_notification(&frame) {
+                            if let Err(error) =
+                                self.retain_modern_server_notification(&frame, received_at)
+                            {
                                 return Err(self.terminate_connection(error));
                             }
                         }
@@ -29638,7 +29652,7 @@ impl Client {
                 if self.cancel_legacy_reverse_callback(request) {
                     continue;
                 }
-                match self.retain_modern_server_notification(&frame) {
+                match self.retain_modern_server_notification(&frame, received_at) {
                     Ok(Some(ModernServerNotification::Progress(progress))) => {
                         if last_final_progress
                             .as_ref()
@@ -30966,6 +30980,7 @@ impl Client {
             let QueuedServerNotification {
                 notification,
                 subscription_owner,
+                received_at,
             } = queued_notification;
             match notification {
                 ServerNotification::SubscriptionsAcknowledged(acknowledgement) => {
@@ -30978,6 +30993,7 @@ impl Client {
                                 acknowledgement,
                             ),
                             subscription_owner,
+                            received_at,
                         });
                         continue;
                     }
@@ -30997,7 +31013,7 @@ impl Client {
                     }
                     if subscription
                         .executor
-                        .record_subscription_activity(&subscription.execution)?
+                        .record_subscription_activity(&subscription.execution, received_at)?
                     {
                         subscription.accepted_filter = Some(acknowledgement.notifications);
                     }
@@ -31015,6 +31031,7 @@ impl Client {
                             remainder.push_back(QueuedServerNotification {
                                 notification,
                                 subscription_owner,
+                                received_at,
                             });
                             continue;
                         }
@@ -31047,7 +31064,7 @@ impl Client {
                     }
                     if subscription
                         .executor
-                        .record_subscription_activity(&subscription.execution)?
+                        .record_subscription_activity(&subscription.execution, received_at)?
                     {
                         subscription.pending_notifications.push_back(notification);
                     }
@@ -31055,6 +31072,7 @@ impl Client {
                 other => remainder.push_back(QueuedServerNotification {
                     notification: other,
                     subscription_owner,
+                    received_at,
                 }),
             }
         }
@@ -82102,6 +82120,60 @@ exec sleep 5
     fn client_subscription_cancel_write_failure() {
         for tasks in [false, true] {
             client_subscription_probe(tasks, "write-failure");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_catalog_renews_at_receipt_and_ignores_foreign_activity() {
+        let cx = Cx::for_request();
+        let script = modern_incremental_catalog_listener_with_tool_call_script();
+        let mut client = Client::stdio_with_protocol_plan_with_cx(
+            cx.clone(),
+            "sh",
+            &["-c", script.as_str()],
+            ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
+        )
+        .unwrap();
+        client
+            .open_subscriptions_listener(SubscriptionFilter {
+                tools_list_changed: Some(true),
+                ..SubscriptionFilter::default()
+            })
+            .unwrap();
+        let executor = client.multiplexed_stdio_executor().unwrap();
+        let before = executor.executor.pending_records().remove(0);
+        let (ack, received_at) = client
+            .recv_next_child_frame(&cx, Some(Instant::now() + Duration::from_secs(2)))
+            .unwrap();
+        client
+            .process_selected_ingress_frame(&cx, ack, received_at)
+            .unwrap();
+        let idle = SubscriptionTimeoutPolicy::default().idle_timeout();
+        let accepted = executor.executor.pending_records().remove(0);
+        assert_eq!(accepted.idle_deadline, received_at + idle);
+        assert_eq!(accepted.absolute_deadline, before.absolute_deadline);
+
+        let event_at = received_at + Duration::from_secs(1);
+        for id in [3, 2] {
+            let event = serde_json::json!({
+                "jsonrpc": "2.0", "method": "notifications/tools/list_changed",
+                "params": {"_meta": {"io.modelcontextprotocol/subscriptionId": id}}
+            });
+            let frame = ReceivedTransportFrame::admit(serde_json::to_vec(&event).unwrap()).unwrap();
+            client
+                .process_selected_ingress_frame(&cx, frame, event_at)
+                .unwrap();
+            let current = executor.executor.pending_records().remove(0);
+            let listener = client.live_catalog_subscription.as_ref().unwrap();
+            if id == 3 {
+                assert_eq!(current, accepted);
+                assert!(listener.pending_notifications.is_empty());
+            } else {
+                assert_eq!(current.idle_deadline, event_at + idle);
+                assert_eq!(current.absolute_deadline, before.absolute_deadline);
+                assert_eq!(listener.pending_notifications.len(), 1);
+            }
         }
     }
 

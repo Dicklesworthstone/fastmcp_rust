@@ -2136,18 +2136,18 @@ fn admit_frame(
     executor: &MemoryExecutor,
     subscriptions: &mut subscriptions::MemorySubscriptionRegistry,
     cx: &Cx,
-    frame: ReceivedTransportFrame,
+    (frame, received_at): (ReceivedTransportFrame, Instant),
 ) -> McpResult<()> {
-    let maintenance = executor.poll_timeouts_at(cx, Instant::now());
+    let maintenance = executor.poll_timeouts_at(cx, received_at);
     // A timer/cancellation turn can retire an idle sibling. Release its data
     // before the newly arrived frame competes for the shared queue budget.
     subscriptions.discard_failed_events();
     maintenance?;
-    if subscriptions.route(executor, cx, &frame)? {
+    if subscriptions.route(executor, cx, &frame, received_at)? {
         return Ok(());
     }
     subscriptions.observe_unowned_catalog_frame(&frame);
-    if let Err(error) = executor.drive_frame(cx, frame) {
+    if let Err(error) = executor.drive_frame_observed(cx, frame, Some(received_at)) {
         executor.fail_connection(error.clone());
         subscriptions.discard_failed_events();
         return Err(error);
