@@ -114,8 +114,7 @@ impl IntegrationManifest {
     }
 
     pub fn all_subcases_passed(&self) -> bool {
-        self.subcases.len() == I_SUBCASES.len()
-            && self.subcases.iter().all(|s| s.outcome == Outcome::Pass)
+        super::manifest::passed_exactly(&self.subcases, &I_SUBCASES)
     }
 }
 
@@ -138,15 +137,20 @@ impl IntegrationRun {
 
 /// Verify one manifest's binding: declared digest equals observed digest, and
 /// the schema tag is the expected one.
-fn check_binding(input: &ManifestInput, expected_schema: &str) -> Report {
+fn check_binding(
+    input: &ManifestInput,
+    expected_schema: &str,
+    schema: &str,
+    canonical_json: &str,
+) -> Report {
     let mut report = Report::new();
 
-    if input.schema != expected_schema {
+    if input.schema != expected_schema || schema != expected_schema {
         report.push(Diagnostic::new(
             Code::ManifestBindingMismatch,
             expected_schema,
             "schema",
-            format!("expected {expected_schema}, observed {}", input.schema),
+            format!("expected {expected_schema}, envelope={}, manifest={schema}", input.schema),
         ));
     }
 
@@ -163,12 +167,12 @@ fn check_binding(input: &ManifestInput, expected_schema: &str) -> Report {
         ));
     }
 
-    if input.canonical_json.is_empty() {
+    if input.canonical_json.is_empty() || input.canonical_json != canonical_json {
         report.push(Diagnostic::new(
             Code::ManifestBindingMismatch,
             expected_schema,
             "bytes",
-            "an empty manifest cannot be consumed",
+            "input bytes must be the canonical serialization of the consumed manifest",
         ));
     }
 
@@ -183,12 +187,50 @@ pub fn join(
     b: &BManifest,
 ) -> IntegrationRun {
     // FND-02-I-01 and FND-02-I-02: consume each manifest by its bytes.
-    let first = check_binding(a_input, super::manifest::A_MANIFEST_SCHEMA);
-    let second = check_binding(b_input, super::b_eval::B_MANIFEST_SCHEMA);
+    let first = check_binding(
+        a_input,
+        super::manifest::A_MANIFEST_SCHEMA,
+        &a.schema,
+        &a.to_canonical_json(),
+    );
+    let second = check_binding(
+        b_input,
+        super::b_eval::B_MANIFEST_SCHEMA,
+        &b.schema,
+        &b.to_canonical_json(),
+    );
 
     // FND-02-I-03: exactly one joined projection, and the two slices must
     // agree on the configuration they were produced under.
     let mut third = Report::new();
+    let mut plans = a.source_bindings.iter().filter(|s| s.id == super::SOURCE_ID_PLAN);
+    if !plans.next().is_some_and(|plan| {
+        plan.path == super::b_eval::PLAN_PATH && plan.blob_sha1 == b.plan_blob_sha1
+    }) || plans.next().is_some()
+    {
+        third.push(Diagnostic::new(
+            Code::ManifestJoinConflict,
+            "joined-projection",
+            "plan_blob_sha1",
+            "the two slices must bind the same campaign plan exactly once",
+        ));
+    }
+    if a.evaluator_argv != b.evaluator_argv || a.consumer_id != super::A_CONSUMER {
+        third.push(Diagnostic::new(
+            Code::ManifestJoinConflict,
+            "joined-projection",
+            "evaluator",
+            "unexpected consumer or inconsistent evaluator arguments",
+        ));
+    }
+    if a.write_counters != [0; 6] || b.write_counters != [0; 6] {
+        third.push(Diagnostic::new(
+            Code::ManifestJoinConflict,
+            "joined-projection",
+            "write_counters",
+            "a read-only evaluator reported writes",
+        ));
+    }
     for (field, left, right) in [
         ("profile", &a.profile, &b.profile),
         ("target", &a.target, &b.target),
@@ -228,6 +270,16 @@ pub fn join(
     // carries forward is a canonical rendering, and the input cardinality is
     // exactly two manifests.
     let mut fourth = Report::new();
+    if !a.digests_are_canonical()
+        || a.source_tree_sha256 != super::manifest::source_tree_digest(&a.source_bindings)
+    {
+        fourth.push(Diagnostic::new(
+            Code::ManifestBindingMismatch,
+            "receipt-binding",
+            "source_bindings",
+            "source digests must be canonical and reproduce the declared tree",
+        ));
+    }
     for (field, value, width) in [
         ("a_manifest_sha256", &a_input.declared_digest, 64),
         ("b_manifest_sha256", &b_input.declared_digest, 64),
@@ -331,13 +383,13 @@ mod tests {
 
     #[test]
     fn a_binding_passes_when_the_declared_digest_matches_the_bytes() {
-        let json = "{\"schema\":\"x\"}".to_owned();
+        let json = "{\"schema\":\"s\"}".to_owned();
         let input = ManifestInput {
             schema: "s".to_owned(),
             declared_digest: sha256_hex(json.as_bytes()),
             canonical_json: json,
         };
-        assert!(check_binding(&input, "s").is_clean());
+        assert!(check_binding(&input, "s", "s", &input.canonical_json).is_clean());
     }
 
     #[test]
@@ -348,7 +400,7 @@ mod tests {
             declared_digest: "0".repeat(64),
             canonical_json: json,
         };
-        let report = check_binding(&input, "s");
+        let report = check_binding(&input, "s", "s", &input.canonical_json);
         assert_eq!(report.codes(), vec![Code::ManifestBindingMismatch]);
         assert_eq!(report.diagnostics()[0].field, "digest");
     }
@@ -361,7 +413,8 @@ mod tests {
             declared_digest: sha256_hex(json.as_bytes()),
             canonical_json: json,
         };
-        assert!(check_binding(&input, "expected").has(Code::ManifestBindingMismatch));
+        let report = check_binding(&input, "expected", "expected", &input.canonical_json);
+        assert!(report.has(Code::ManifestBindingMismatch));
     }
 
     #[test]
@@ -371,7 +424,7 @@ mod tests {
             declared_digest: sha256_hex(b""),
             canonical_json: String::new(),
         };
-        let report = check_binding(&input, "s");
+        let report = check_binding(&input, "s", "s", "");
         assert!(report.diagnostics().iter().any(|d| d.field == "bytes"));
     }
 }

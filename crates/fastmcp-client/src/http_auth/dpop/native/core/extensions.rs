@@ -21,8 +21,7 @@ use fastmcp_protocol::{
     CoreRequest, CoreResult, ExtensionId, FINAL_CLIENT_CAPABILITIES_META_KEY,
     FINAL_CLIENT_INFO_META_KEY, FINAL_PROTOCOL_VERSION, FINAL_PROTOCOL_VERSION_META_KEY,
     FinalCoreResult, FinalRequestMeta, JsonRpcMessage, ProgressMarker, RequestId,
-    ServerDiscoverResult, ServerNotification, decode_strict_jsonrpc_message,
-    decode_strict_jsonrpc_response,
+    ServerDiscoverResult, ServerNotification,
 };
 use serde_json::{Value, json};
 
@@ -426,13 +425,10 @@ impl StreamDecoder for ExtensionDecoder {
         if frame.len() > maximum {
             return Err(ManagedCoreError::ResponseByteLimit.into());
         }
-        let message = decode_strict_jsonrpc_message(frame, maximum)
+        let (message, source) = JsonRpcMessage::decode_strict_with_source(frame, maximum)
             .map_err(|_| ManagedCoreError::InvalidResponse)?;
         let event = match message {
-            JsonRpcMessage::Response(_) => {
-                let admitted = decode_strict_jsonrpc_response(frame, maximum)
-                    .map_err(|_| ManagedCoreError::InvalidResponse)?;
-                let (response, source) = admitted.into_parts();
+            JsonRpcMessage::Response(response) => {
                 if !response
                     .id
                     .as_ref()
@@ -445,14 +441,14 @@ impl StreamDecoder for ExtensionDecoder {
                 }
                 let raw_result_source = source.ok_or(ManagedCoreError::InvalidResult)?;
                 self.admission
-                    .decode_result(&raw_result_source)
+                    .decode_result(raw_result_source)
                     .map_err(|_| ManagedCoreError::InvalidResult)?;
                 let result = response.result.ok_or(ManagedCoreError::InvalidResult)?;
                 self.terminal = true;
                 StreamEvent::Result(DpopExtensionResult {
                     request_id: self.id.clone(),
                     result,
-                    raw_result_source,
+                    raw_result_source: raw_result_source.to_owned(),
                 })
             }
             JsonRpcMessage::Request(request) => {
@@ -463,7 +459,7 @@ impl StreamDecoder for ExtensionDecoder {
                     return Err(ManagedCoreError::NotificationLimit.into());
                 }
                 let notification = admit_http_notification(
-                    frame,
+                    source,
                     &request,
                     self.progress.as_ref(),
                     self.last_progress.as_ref(),

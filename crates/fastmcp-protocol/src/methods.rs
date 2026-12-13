@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::common_types::JsonInteger;
+use crate::common_types::{JsonInteger, priority_from_json};
 
 /// The only legacy MCP wire version represented by this isolated surface.
 pub const LEGACY_2024_11_05_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -1270,11 +1270,10 @@ fn validate_legacy_2024_annotations(value: &Value) -> Result<(), Legacy2024WireE
             "sampling content annotation audience must contain exact roles",
         ));
     }
-    if !annotations.get("priority").is_none_or(|value| {
-        value
-            .as_f64()
-            .is_some_and(|priority| (0.0..=1.0).contains(&priority))
-    }) {
+    if annotations
+        .get("priority")
+        .is_some_and(|value| priority_from_json(value).is_err())
+    {
         return Err(Legacy2024WireError(
             "sampling content annotation priority must be a number from zero through one",
         ));
@@ -1287,11 +1286,10 @@ fn validate_legacy_2024_model_preferences(value: &Value) -> Result<(), Legacy202
         "sampling/createMessage modelPreferences must be an object",
     ))?;
     for member in ["costPriority", "speedPriority", "intelligencePriority"] {
-        if !preferences.get(member).is_none_or(|value| {
-            value
-                .as_f64()
-                .is_some_and(|priority| (0.0..=1.0).contains(&priority))
-        }) {
+        if preferences
+            .get(member)
+            .is_some_and(|value| priority_from_json(value).is_err())
+        {
             return Err(Legacy2024WireError(
                 "sampling/createMessage model preference priorities must be numbers from zero through one",
             ));
@@ -2268,6 +2266,50 @@ mod tests {
                 if error.reason()
                     == "JSON-RPC params is only permitted on request and notification envelopes"
         ));
+    }
+
+    #[test]
+    fn legacy_sampling_priorities_require_exact_unit_interval() {
+        let request = json!({
+            "jsonrpc":"2.0","id":"sampling-request","method":"sampling/createMessage",
+            "params":{
+                "messages":[{"role":"user","content":{
+                    "type":"text","text":"hi","annotations":{"priority":0.5}
+                }}],
+                "maxTokens":8,
+                "modelPreferences":{
+                    "costPriority":0.5,"speedPriority":0.5,"intelligencePriority":0.5
+                }
+            }
+        });
+        for path in [
+            "/params/messages/0/content/annotations/priority",
+            "/params/modelPreferences/costPriority",
+            "/params/modelPreferences/speedPriority",
+            "/params/modelPreferences/intelligencePriority",
+        ] {
+            for (value, accepted) in [
+                ("0e-1000", true),
+                ("-1e-1000", false),
+                ("1e-1000", false),
+                ("5e-324", true),
+                ("1.00000", true),
+                ("1.00000000000000000000001", false),
+                ("null", false),
+            ] {
+                let mut candidate = request.clone();
+                *candidate.pointer_mut(path).unwrap() = serde_json::from_str(value).unwrap();
+                let decoded = decode_legacy_2024_11_05_envelope(candidate);
+                assert_eq!(decoded.is_ok(), accepted, "{path}: {value}");
+                if accepted {
+                    assert!(matches!(
+                        decoded.unwrap(),
+                        Legacy2024Envelope::Request { method, .. }
+                            if method.name == SAMPLING_CREATE_MESSAGE
+                    ));
+                }
+            }
+        }
     }
 
     #[test]

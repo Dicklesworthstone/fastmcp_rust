@@ -29,7 +29,7 @@ use fastmcp_protocol::tasks_extension::{
 use fastmcp_protocol::{
     CompleteResult, CoreRequest, FINAL_CLIENT_CAPABILITIES_META_KEY, FINAL_PROTOCOL_VERSION,
     FinalCancelledNotificationParams, FinalSubscriptionsListenResult, JsonInteger, RequestId,
-    ServerNotification, SubscriptionFilter, decode_strict_jsonrpc_response,
+    ServerNotification, SubscriptionFilter,
 };
 #[cfg(feature = "tasks")]
 use fastmcp_protocol::{CoreResult, ExtensionDirection, FinalCoreResult};
@@ -39,6 +39,7 @@ use super::{
     MAX_MANAGED_MCP_MESSAGE_BYTES, ManagedOAuthResponse, ManagedOAuthSession, OAuthSessionError,
     deadline_after,
 };
+use crate::http_auth::rpc::correlated_http_response;
 use crate::http_executor::{
     ModernHttpRequest, ModernHttpResponseKind, ModernHttpSubscriptionListenError,
     ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionListener,
@@ -633,17 +634,9 @@ impl ManagedSubscription {
 // the native stream. A success, foreign ID or malformed envelope cannot open
 // a subscription or surface an unowned remote error. No peer text is retained.
 fn json_refusal(bytes: &[u8], request_id: &RequestId, maximum: usize) -> ManagedSubscriptionError {
-    let response = match decode_strict_jsonrpc_response(bytes, maximum) {
-        Ok(decoded) => decoded.into_parts().0,
-        Err(_) => return ManagedSubscriptionError::InvalidResponse,
-    };
-    if !response
-        .id
-        .as_ref()
-        .is_some_and(|id| id.correlates_with(request_id))
-    {
+    let Ok((response, _)) = correlated_http_response(bytes, request_id, maximum) else {
         return ManagedSubscriptionError::InvalidResponse;
-    }
+    };
     match response.error {
         Some(error) => ManagedSubscriptionError::Remote { code: error.code },
         None => ManagedSubscriptionError::InvalidResponse,
@@ -837,16 +830,8 @@ fn admit_tasks_discovery(
     request_id: &RequestId,
     maximum: usize,
 ) -> Result<(), ManagedSubscriptionError> {
-    let (response, source) = decode_strict_jsonrpc_response(bytes, maximum)
-        .map_err(|_| ManagedSubscriptionError::InvalidResponse)?
-        .into_parts();
-    if !response
-        .id
-        .as_ref()
-        .is_some_and(|id| id.correlates_with(request_id))
-    {
-        return Err(ManagedSubscriptionError::InvalidResponse);
-    }
+    let (response, source) = correlated_http_response(bytes, request_id, maximum)
+        .map_err(|_| ManagedSubscriptionError::InvalidResponse)?;
     if let Some(error) = &response.error {
         return Err(ManagedSubscriptionError::Remote {
             code: error.code.clone(),
@@ -854,7 +839,7 @@ fn admit_tasks_discovery(
     }
     let source = source.ok_or(ManagedSubscriptionError::InvalidResponse)?;
     let CoreResult::Final(FinalCoreResult::Discover(discovered)) = request
-        .decode_response_result(&response, &source)
+        .decode_response_result(&response, source)
         .map_err(|_| ManagedSubscriptionError::InvalidResponse)?
     else {
         return Err(ManagedSubscriptionError::InvalidResponse);

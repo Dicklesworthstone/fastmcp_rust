@@ -1243,6 +1243,17 @@ impl FinalTaskRuntime {
         cycle: Option<&TaskRecoveryCycle>,
     ) -> McpResult<Option<FinalTaskSupervisorHandoff>> {
         recovery_checkpoint(cx, cycle)?;
+        // An unreviewed durable operation is discoverable by the embedding,
+        // but claiming it here would spend an attempt and retire it on the
+        // execution authorization check. Let the scan advance to its siblings.
+        // A once-live registration that was revoked still takes the normal
+        // denial path. Expiry was already reconciled by both callers.
+        if expected
+            .original_operation()
+            .is_some_and(FinalTaskOperation::awaits_restart_review)
+        {
+            return Ok(None);
+        }
         let authorization = FinalTaskAccessMetadata::new(
             expected.task().base().task_id.clone(),
             expected.generation(),

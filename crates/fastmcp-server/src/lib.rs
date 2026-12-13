@@ -44339,11 +44339,20 @@ mod lib_unit_tests {
                             "name": "weather",
                             "input": {"city": "Boston"},
                         },
+                    }, {
+                        "role": "user",
+                        "content": {
+                            "type": "tool_result", "toolUseId": "weather-request",
+                            "content": [{"type": "text", "text": "Sunny"}],
+                        },
                     }],
                     "maxTokens": 16,
                     "tools": [{
                         "name": "weather",
-                        "inputSchema": {"type": "object"},
+                        "inputSchema": {
+                            "type":"object","required":["city"],
+                            "properties":{"city":{"type":"string"}}
+                        },
                     }],
                     "toolChoice": {"mode": "required"},
                 }))
@@ -45419,7 +45428,7 @@ mod lib_unit_tests {
                             "arguments": {},
                             "_meta": {
                                 MODERN_PROTOCOL_VERSION_METADATA_KEY: MODERN_PROTOCOL_VERSION,
-                                FINAL_CLIENT_CAPABILITIES_META_KEY: {"sampling": {}},
+                                FINAL_CLIENT_CAPABILITIES_META_KEY: {"sampling": {"tools": {}}},
                             },
                         })),
                         940_i64,
@@ -74658,7 +74667,7 @@ mod lib_unit_tests {
             "arguments": {},
             "_meta": {
                 MODERN_PROTOCOL_VERSION_METADATA_KEY: MODERN_PROTOCOL_VERSION,
-                FINAL_CLIENT_CAPABILITIES_META_KEY: {"sampling": {}},
+                FINAL_CLIENT_CAPABILITIES_META_KEY: {"sampling": {"tools": {}}},
             },
         });
         let initial = block_on(server.dispatch_stateless(
@@ -74717,6 +74726,23 @@ mod lib_unit_tests {
         assert_eq!(active_before_rejection, 1);
         assert_eq!(handler_calls.load(Ordering::Acquire), 1);
 
+        let mut plain = admitted_params.clone();
+        plain["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["sampling"] = serde_json::json!({});
+        let no_tools = block_on(server.dispatch_stateless(
+            &InboundRequestContext::with_modern_connection(
+                cx.clone(),
+                963,
+                InboundRequestTransport::Memory,
+                &connection,
+            ),
+            &JsonRpcRequest::new("tools/call", Some(plain), 963_i64),
+        ))
+        .expect("basic sampling cannot grant tools");
+        assert!(no_tools.error.is_none());
+        assert_eq!(no_tools.result.unwrap()["isError"], true);
+        assert_eq!(handler_calls.load(Ordering::Acquire), 1);
+        assert_eq!(server.router.test_active_mrtr_exchange_count(), 1);
+
         let mut capability_removed = admitted_params.clone();
         let capabilities = capability_removed
             .pointer_mut("/_meta/io.modelcontextprotocol~1clientCapabilities")
@@ -74769,6 +74795,22 @@ mod lib_unit_tests {
             },
         });
         retry_params["requestState"] = serde_json::json!(request_state);
+        let mut invalid = retry_params.clone();
+        invalid["inputResponses"]["sample"]["content"]["input"]["city"] = serde_json::json!(7);
+        let refused = block_on(server.dispatch_stateless(
+            &InboundRequestContext::with_modern_connection(
+                cx.clone(),
+                964,
+                InboundRequestTransport::Memory,
+                &connection,
+            ),
+            &JsonRpcRequest::new("tools/call", Some(invalid), 964_i64),
+        ))
+        .expect("a mismatched sampling argument must receive a response");
+        assert_eq!(refused.error.unwrap().code.to_string(), "-32602");
+        assert_eq!(handler_calls.load(Ordering::Acquire), 1);
+        assert_eq!(server.router.test_active_mrtr_exchange_count(), 1);
+
         let resumed = block_on(server.dispatch_stateless(
             &InboundRequestContext::with_modern_connection(
                 cx,

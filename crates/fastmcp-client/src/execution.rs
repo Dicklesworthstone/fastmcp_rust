@@ -41,8 +41,8 @@ use fastmcp_protocol::{
     CancellationSender, CancellationWireMessage, CancelledParams, CoreRequest, CoreResult,
     CoreResultDiscriminatorPolicy, CorrelationKey, DecodedResult, FINAL_SUBSCRIPTION_ID_META_KEY,
     FinalCancelledNotificationParams, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse,
-    ProgressMarker, RequestId, ResultPeerDiagnostic, ResultPeerEra, ServerNotification,
-    decode_peer_result, decode_strict_jsonrpc_response,
+    ProgressMarker, RawJsonTopLevel, RequestId, ResultPeerDiagnostic, ResultPeerEra,
+    ServerNotification, admit_raw_json_for_value, decode_peer_result,
 };
 #[cfg(feature = "tasks")]
 use fastmcp_protocol::{
@@ -217,6 +217,7 @@ pub(crate) struct MrtrDriver<'cx> {
     limits: MrtrDriverLimits,
     continuation_rounds: usize,
     total_input_responses: usize,
+    pub(crate) requested_sampling_tokens: u64,
 }
 
 impl<'cx> MrtrDriver<'cx> {
@@ -229,6 +230,7 @@ impl<'cx> MrtrDriver<'cx> {
             limits,
             continuation_rounds: 0,
             total_input_responses: 0,
+            requested_sampling_tokens: 0,
         };
         driver.before_request()?;
         Ok(driver)
@@ -1286,6 +1288,42 @@ struct DecodedFinalResponse {
     decoded: Option<AdmittedFinalResult>,
 }
 
+// The public routing API accepts two independent inputs. Only the transport
+// can supply a token already bound to an immutable, admitted response.
+enum ResultSource {
+    Frame(String),
+    Supplied(String),
+}
+
+impl ResultSource {
+    fn checked(self, response: &JsonRpcResponse) -> McpResult<String> {
+        let Some(result) = response.result.as_ref() else {
+            return Err(McpError::invalid_request(
+                "Peer final result source does not match the response kind",
+            ));
+        };
+        match self {
+            Self::Frame(source) => Ok(source),
+            Self::Supplied(source) => {
+                let invalid = || {
+                    McpError::invalid_request("Peer final result source is not valid JSON")
+                };
+                // Check decoded names before a Value can discard duplicates
+                // or turn a private serde marker into a scalar.
+                admit_raw_json_for_value(source.as_bytes(), source.len(), RawJsonTopLevel::AnyValue)
+                    .map_err(|_| invalid())?;
+                let admitted: Value = serde_json::from_str(&source).map_err(|_| invalid())?;
+                if result != &admitted {
+                    return Err(McpError::invalid_request(
+                        "Peer final result source differs from its typed response",
+                    ));
+                }
+                Ok(source)
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 enum AdmittedFinalResult {
     Core(Box<DecodedResult>, Option<ResultPeerDiagnostic>),
@@ -1302,27 +1340,15 @@ enum AdmittedFinalResult {
 impl DecodedFinalResponse {
     fn admit(
         response: JsonRpcResponse,
-        raw_result: Option<String>,
+        raw_result: Option<ResultSource>,
         peer_era: ResultPeerEra,
         accepts_task_result: bool,
         retain_subscription_listen: bool,
         extension_result: Option<&ClientExtensionResultAdmission>,
     ) -> McpResult<Self> {
-        if raw_result.is_some() && response.result.is_none() {
-            return Err(McpError::invalid_request(
-                "Peer final result source does not match the response kind",
-            ));
-        }
-        if let Some(source) = raw_result.as_deref() {
-            let admitted: Value = serde_json::from_str(source).map_err(|_| {
-                McpError::invalid_request("Peer final result source is not valid JSON")
-            })?;
-            if response.result.as_ref() != Some(&admitted) {
-                return Err(McpError::invalid_request(
-                    "Peer final result source differs from its typed response",
-                ));
-            }
-        }
+        let raw_result = raw_result
+            .map(|source| source.checked(&response))
+            .transpose()?;
         let decoded = response
             .result
             .as_ref()
@@ -1347,16 +1373,14 @@ impl DecodedFinalResponse {
                 {
                     return Ok(AdmittedFinalResult::Task);
                 }
-                let encoded = raw_result.as_deref().map_or_else(
-                    || {
-                        serde_json::to_string(result).map_err(|_| {
-                            McpError::invalid_request(
-                                "Peer final result could not be encoded for protocol admission",
-                            )
-                        })
-                    },
-                    |source| Ok(source.to_owned()),
-                )?;
+                let encoded = match raw_result.as_deref() {
+                    Some(source) => Cow::Borrowed(source),
+                    None => Cow::Owned(serde_json::to_string(result).map_err(|_| {
+                        McpError::invalid_request(
+                            "Peer final result could not be encoded for protocol admission",
+                        )
+                    })?),
+                };
                 decode_peer_result(&encoded, peer_era, &CoreResultDiscriminatorPolicy)
                     .map_err(|_| {
                         McpError::invalid_request("Peer final result failed protocol decoding")
@@ -1493,6 +1517,13 @@ enum IngressOwner {
     Unclaimed,
     SelfReader,
     ExternalDriver,
+}
+
+// Preserve the distinction through the post-read deadline check. A typed
+// transport cannot supply evidence of the original peer token.
+enum InboundMessage {
+    Typed(JsonRpcMessage),
+    Frame(ReceivedTransportFrame),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2987,6 +3018,7 @@ where
     pub(crate) fn record_subscription_activity(
         &self,
         execution: &RequestExecution<T>,
+        received_at: Instant,
     ) -> McpResult<bool> {
         execution.ensure_owner(&self.state)?;
         let key = execution
@@ -2997,7 +3029,7 @@ where
         if let Some(pending) = state.pending.get_mut(&key)
             && pending.record.execution_generation == execution.generation
         {
-            return Self::record_subscription_activity_at(pending, Instant::now());
+            return Self::record_subscription_activity_at(pending, received_at);
         }
         Ok(false)
     }
@@ -3047,7 +3079,7 @@ where
                 "Client request executor is driven by external admitted frames",
             ));
         }
-        self.prepare_drive_locked(cx, &mut state)?;
+        self.prepare_drive_locked(cx, &mut state, None)?;
         if waiting_owner.is_some_and(|(request_id, generation)| {
             state
                 .completed
@@ -3090,21 +3122,17 @@ where
         // The mode election belongs to this admitted read, not to an
         // observation that returned above without touching the transport.
         self.claim_ingress_owner_locked(&mut state, IngressOwner::SelfReader)?;
-        let (received, source) = match state.receive_frame {
-            Some(receive_frame) => match receive_frame(&mut state.transport, cx) {
-                Ok(frame) => {
-                    let (message, source) = frame.into_parts();
-                    (Ok(message), Some(source))
-                }
-                Err(error) => (Err(error), None),
-            },
-            // A typed Transport cannot retain the original source spelling.
-            None => (state.transport.recv(cx), None),
+        let received = match state.receive_frame {
+            Some(receive_frame) => {
+                receive_frame(&mut state.transport, cx).map(InboundMessage::Frame)
+            }
+            None => state.transport.recv(cx).map(InboundMessage::Typed),
         };
         // An arbitrary synchronous Transport may block inside recv. This
         // check cannot preempt that call, but a late frame or read failure
         // must never replace a deadline that elapsed while it was blocked.
-        self.expire_timeouts_locked(cx, &mut state, Instant::now())?;
+        let received_at = Instant::now();
+        self.expire_timeouts_locked(cx, &mut state, received_at)?;
         let message = match received {
             Ok(message) => message,
             Err(TransportError::Cancelled) if cx.cx.checkpoint().is_err() => {
@@ -3132,36 +3160,7 @@ where
                 return Err(error);
             }
         };
-        let (raw_result, raw_progress_params) = match source.as_deref() {
-            Some(source) => {
-                let raw_result = match exact_result_source_from_admitted_frame(&message, source) {
-                    Ok(raw_result) => raw_result,
-                    Err(error) => {
-                        state.fail_all(error.clone(), ExecutionTerminalReason::PeerProtocol);
-                        return Err(error);
-                    }
-                };
-                let raw_progress_params =
-                    match notification_params_source_from_admitted_frame(&message, source) {
-                        Ok(raw_progress_params) => raw_progress_params,
-                        Err(error) => {
-                            state.fail_all(error.clone(), ExecutionTerminalReason::PeerProtocol);
-                            return Err(error);
-                        }
-                    };
-                (raw_result, raw_progress_params)
-            }
-            None => (None, None),
-        };
-        self.route_inbound_message_locked(
-            cx,
-            &mut state,
-            message,
-            raw_result,
-            raw_progress_params,
-            #[cfg(feature = "tasks")]
-            source.as_deref(),
-        )
+        self.route_inbound_message_locked(cx, &mut state, message, received_at)
     }
 
     /// Drives one source-preserving peer frame through the correlation registry.
@@ -3177,36 +3176,23 @@ where
     /// its one reader and pass each admitted frame here without creating a
     /// competing response path.
     pub fn drive_frame(&self, cx: &Cx, frame: ReceivedTransportFrame) -> McpResult<()> {
+        self.drive_frame_observed(cx, frame, None)
+    }
+
+    // Only the connection's elected reader can supply an earlier observation.
+    // Replaying an owned frame through the public API must use the local clock.
+    pub(super) fn drive_frame_observed(
+        &self,
+        cx: &Cx,
+        frame: ReceivedTransportFrame,
+        received_at: Option<Instant>,
+    ) -> McpResult<()> {
         let turn = ExecutionTurn::new(cx);
         let cx = &turn;
-        let (message, source) = frame.into_parts();
         let mut state = self.state.borrow_mut();
         self.claim_ingress_owner_locked(&mut state, IngressOwner::ExternalDriver)?;
-        self.prepare_drive_locked(cx, &mut state)?;
-        let raw_result = match exact_result_source_from_admitted_frame(&message, &source) {
-            Ok(raw_result) => raw_result,
-            Err(error) => {
-                state.fail_all(error.clone(), ExecutionTerminalReason::PeerProtocol);
-                return Err(error);
-            }
-        };
-        let raw_progress_params =
-            match notification_params_source_from_admitted_frame(&message, &source) {
-                Ok(raw_progress_params) => raw_progress_params,
-                Err(error) => {
-                    state.fail_all(error.clone(), ExecutionTerminalReason::PeerProtocol);
-                    return Err(error);
-                }
-            };
-        self.route_inbound_message_locked(
-            cx,
-            &mut state,
-            message,
-            raw_result,
-            raw_progress_params,
-            #[cfg(feature = "tasks")]
-            Some(&source),
-        )
+        let received_at = self.prepare_drive_locked(cx, &mut state, received_at)?;
+        self.route_inbound_message_locked(cx, &mut state, InboundMessage::Frame(frame), received_at)
     }
 
     fn claim_ingress_owner_locked(
@@ -3233,78 +3219,103 @@ where
         &self,
         cx: &ExecutionTurn<'_>,
         state: &mut ExecutorState<T>,
-    ) -> McpResult<()> {
+        received_at: Option<Instant>,
+    ) -> McpResult<Instant> {
         self.drain_abandoned_locked(cx, state)?;
-        self.expire_timeouts_locked(cx, state, Instant::now())?;
+        // Use one observation for expiry and for any idle renewal. Time spent
+        // routing the frame cannot extend a timer or erase on-time activity.
+        let observed_at = received_at.unwrap_or_else(Instant::now);
+        self.expire_timeouts_locked(cx, state, observed_at)?;
         if let Some(error) = &state.terminal_error {
             return Err(error.clone());
         }
-        Ok(())
+        Ok(observed_at)
     }
 
     fn route_inbound_message_locked(
         &self,
         cx: &ExecutionTurn<'_>,
         state: &mut ExecutorState<T>,
-        message: JsonRpcMessage,
-        raw_result: Option<String>,
-        raw_progress_params: Option<String>,
-        #[cfg(feature = "tasks")] source: Option<&[u8]>,
+        inbound: InboundMessage,
+        received_at: Instant,
     ) -> McpResult<()> {
+        let (message, frame) = match &inbound {
+            InboundMessage::Typed(message) => (message, None),
+            InboundMessage::Frame(frame) => (frame.message(), Some(frame)),
+        };
         if message.validate().is_err() {
             let error = McpError::invalid_request("Peer sent an invalid JSON-RPC message");
             state.fail_all(error.clone(), ExecutionTerminalReason::ConnectionLost);
             return Err(error);
         }
+
+        // Route notifications while the source is still borrowed. In particular,
+        // a large Task event must pass owner selection and byte reservation
+        // before the subscription decoder retains a second representation.
+        if let JsonRpcMessage::Request(request) = message {
+            if self.route_cancellation_notification_locked(cx, state, request)? {
+                return Ok(());
+            }
+            if request.is_notification() {
+                #[cfg(feature = "tasks")]
+                if self.route_task_subscription_acknowledgement_locked(state, request, received_at)?
+                    || self.route_task_subscription_notification_locked(
+                        cx,
+                        state,
+                        request,
+                        frame.map(ReceivedTransportFrame::source),
+                        received_at,
+                    )?
+                {
+                    return Ok(());
+                }
+                if self.route_stream_notification_locked(
+                    state,
+                    request,
+                    frame.and_then(ReceivedTransportFrame::raw_params),
+                    received_at,
+                )? {
+                    return Ok(());
+                }
+            }
+        }
+
+        let raw_result = frame
+            .and_then(ReceivedTransportFrame::raw_result)
+            .map(|source| ResultSource::Frame(source.to_owned()));
+        let message = match inbound {
+            InboundMessage::Typed(message) => message,
+            InboundMessage::Frame(frame) => frame.into_message(),
+        };
         match message {
             JsonRpcMessage::Response(response) => {
                 self.route_response_with_raw_result_locked(state, response, raw_result)?;
             }
+            JsonRpcMessage::Request(request) if request.is_notification() => {
+                if !state.retain_notification(request) {
+                    let error = McpError::internal_error("Client peer-activity queue is full");
+                    state.fail_all(error.clone(), ExecutionTerminalReason::ConnectionLost);
+                    return Err(error);
+                }
+            }
             JsonRpcMessage::Request(request) => {
-                if request.method == "notifications/cancelled" {
-                    self.route_cancellation_notification_locked(cx, state, &request)?;
-                } else if request.id.is_some() {
-                    if !server_request_is_admitted(state.result_peer_era, &request) {
-                        self.reject_reverse_request_locked(cx, state, request)?;
-                    } else if !legacy_reverse_request_params_are_admitted(
-                        state.result_peer_era,
-                        &request,
-                    ) {
-                        self.reject_reverse_request_with_error_locked(
-                            cx,
-                            state,
-                            request,
-                            McpError::invalid_params(
-                                "Peer reverse request parameters are not exact MCP 2024-11-05",
-                            ),
-                        )?;
-                    } else if let Err(error) = state.retain_reverse_request(request) {
-                        state.fail_all(error.clone(), ExecutionTerminalReason::ConnectionLost);
-                        return Err(error);
-                    }
-                } else {
-                    #[cfg(feature = "tasks")]
-                    let handled = self
-                        .route_task_subscription_acknowledgement_locked(state, &request)?
-                        || self.route_task_subscription_notification_locked(
-                            cx, state, &request, source,
-                        )?
-                        || self.route_stream_notification_locked(
-                            state,
-                            &request,
-                            raw_progress_params.as_deref(),
-                        )?;
-                    #[cfg(not(feature = "tasks"))]
-                    let handled = self.route_stream_notification_locked(
+                if !server_request_is_admitted(state.result_peer_era, &request) {
+                    self.reject_reverse_request_locked(cx, state, request)?;
+                } else if !legacy_reverse_request_params_are_admitted(
+                    state.result_peer_era,
+                    &request,
+                ) {
+                    self.reject_reverse_request_with_error_locked(
+                        cx,
                         state,
-                        &request,
-                        raw_progress_params.as_deref(),
+                        request,
+                        McpError::invalid_params(
+                            "Peer reverse request parameters are not exact MCP 2024-11-05",
+                        ),
                     )?;
-                    if !handled && !state.retain_notification(request) {
-                        let error = McpError::internal_error("Client peer-activity queue is full");
-                        state.fail_all(error.clone(), ExecutionTerminalReason::ConnectionLost);
-                        return Err(error);
-                    }
+                } else if let Err(error) = state.retain_reverse_request(request) {
+                    state.fail_all(error.clone(), ExecutionTerminalReason::ConnectionLost);
+                    return Err(error);
                 }
             }
         }
@@ -3341,7 +3352,11 @@ where
             state.fail_all(error.clone(), ExecutionTerminalReason::ConnectionLost);
             return Err(error);
         }
-        self.route_response_with_raw_result_locked(&mut state, response, raw_result)?;
+        self.route_response_with_raw_result_locked(
+            &mut state,
+            response,
+            raw_result.map(ResultSource::Supplied),
+        )?;
         Ok(())
     }
 
@@ -4227,7 +4242,7 @@ where
         &self,
         state: &mut ExecutorState<T>,
         response: JsonRpcResponse,
-        raw_result: Option<String>,
+        raw_result: Option<ResultSource>,
     ) -> McpResult<()> {
         let Some(response_id) = response.id.clone() else {
             let error = McpError::invalid_request("Peer response omitted a request ID");
@@ -4681,6 +4696,7 @@ where
         &self,
         state: &mut ExecutorState<T>,
         notification: &JsonRpcRequest,
+        received_at: Instant,
     ) -> McpResult<bool> {
         if notification.id.is_some()
             || notification.method != "notifications/subscriptions/acknowledged"
@@ -4739,7 +4755,7 @@ where
                 McpError::invalid_request("Tasks subscription acknowledgement ID is invalid")
             })?)
         {
-            Self::record_subscription_activity_at(pending, Instant::now())?;
+            Self::record_subscription_activity_at(pending, received_at)?;
         }
         Ok(true)
     }
@@ -4751,6 +4767,7 @@ where
         state: &mut ExecutorState<T>,
         notification: &JsonRpcRequest,
         source: Option<&[u8]>,
+        received_at: Instant,
     ) -> McpResult<bool> {
         if notification.id.is_some() || notification.method != TASK_STATUS_NOTIFICATION {
             return Ok(false);
@@ -4866,7 +4883,7 @@ where
                 .correlation_key()
                 .map_err(|_| McpError::invalid_request("Tasks subscription event ID is invalid"))?,
         ) {
-            Self::record_subscription_activity_at(pending, Instant::now())?;
+            Self::record_subscription_activity_at(pending, received_at)?;
         }
         Ok(true)
     }
@@ -5039,6 +5056,7 @@ where
         state: &mut ExecutorState<T>,
         notification: &JsonRpcRequest,
         raw_params: Option<&str>,
+        received_at: Instant,
     ) -> McpResult<bool> {
         if notification.method != "notifications/progress" {
             return Self::route_extension_notification_locked(state, notification, raw_params);
@@ -5100,8 +5118,7 @@ where
             ));
         }
         let next_idle = if pending.timeout_policy.resets_idle_on_matching_progress() {
-            let reset_at = Instant::now();
-            let next_idle = reset_at
+            let next_idle = received_at
                 .checked_add(pending.timeout_policy.idle_timeout())
                 .ok_or_else(|| {
                     McpError::internal_error("Client idle deadline exceeds the clock range")
@@ -5196,44 +5213,6 @@ where
         stream.push_back(notification.clone());
         Ok(true)
     }
-}
-
-fn notification_params_source_from_admitted_frame(
-    message: &JsonRpcMessage,
-    source: &[u8],
-) -> McpResult<Option<String>> {
-    if !matches!(message, JsonRpcMessage::Request(request) if request.id.is_none()) {
-        return Ok(None);
-    }
-    #[derive(serde::Deserialize)]
-    struct RawNotificationEnvelope {
-        #[serde(default)]
-        params: Option<Box<serde_json::value::RawValue>>,
-    }
-    // ReceivedTransportFrame already owns duplicate-aware bounded admission;
-    // this pass only retains params from that same accepted source frame.
-    let raw = serde_json::from_slice::<RawNotificationEnvelope>(source).map_err(|_| {
-        McpError::invalid_request("Admitted notification could not retain its exact parameters")
-    })?;
-    Ok(raw.params.map(|params| params.get().to_owned()))
-}
-
-fn exact_result_source_from_admitted_frame(
-    message: &JsonRpcMessage,
-    source: &[u8],
-) -> McpResult<Option<String>> {
-    let JsonRpcMessage::Response(response) = message else {
-        return Ok(None);
-    };
-    let admission = decode_strict_jsonrpc_response(source, source.len()).map_err(|_| {
-        McpError::invalid_request("Admitted peer response could not retain its exact result source")
-    })?;
-    if admission.response() != response {
-        return Err(McpError::invalid_request(
-            "Admitted peer response differs from its exact source frame",
-        ));
-    }
-    Ok(admission.into_parts().1)
 }
 
 /// Returns whether the selected protocol table admits an ID-bearing request
@@ -8589,6 +8568,54 @@ mod tests {
     }
 
     #[test]
+    fn progress_renews_idle_from_receipt_without_crossing_absolute_deadline() {
+        let cx = Cx::for_testing();
+        let executor = RequestExecutor::with_result_peer_era(
+            ScriptedTransport::new(std::iter::empty()),
+            ResultPeerEra::Modern,
+        );
+        let idle = Duration::from_secs(10);
+        let policy = RequestTimeoutPolicy::new(idle, Duration::from_secs(15)).unwrap();
+        let mut owner = executor
+            .execute_with_timeout_policy(&cx, request(42), policy)
+            .unwrap();
+        let initial = executor.pending_records().remove(0);
+        let committed = initial.idle_deadline - idle;
+        // A foreign token and repeated progress cannot extend the clock.
+        // The last increase would renew past the absolute deadline.
+        for (elapsed, token, progress, expected) in [
+            (1, 41, 1, 10),
+            (2, 42, 1, 12),
+            (4, 42, 1, 12),
+            (9, 42, 2, 15),
+        ] {
+            let event = serde_json::json!({
+                "jsonrpc": "2.0", "method": "notifications/progress",
+                "params": {"progressToken": token, "progress": progress}
+            });
+            let frame = ReceivedTransportFrame::admit(serde_json::to_vec(&event).unwrap()).unwrap();
+            executor
+                .drive_frame_observed(&cx, frame, Some(committed + Duration::from_secs(elapsed)))
+                .unwrap();
+            let current = executor.pending_records().remove(0);
+            assert_eq!(
+                current.idle_deadline,
+                committed + Duration::from_secs(expected)
+            );
+            assert_eq!(current.absolute_deadline, initial.absolute_deadline);
+        }
+        assert_eq!(owner.take_stream_notifications().unwrap().len(), 2);
+        executor
+            .poll_timeouts_at(&cx, initial.absolute_deadline)
+            .unwrap();
+        let error = executor.try_take_response(&mut owner).unwrap_err();
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!({"timeoutSource": "absolute"}))
+        );
+    }
+
+    #[test]
     fn executor_progress_preserves_exact_values_and_orders_mathematically() {
         fn progress_frame(progress: &str) -> ReceivedTransportFrame {
             let source = format!(
@@ -8910,6 +8937,55 @@ mod tests {
                 .execute(&cx, with_marker(42, alias))
                 .expect("a retired progress token can serve another request ID");
             assert_eq!(executor.pending_records().len(), 1);
+        }
+    }
+
+    #[test]
+    fn external_frame_uses_decode_time_and_times_out_on_the_boundary() {
+        let bytes = br#"{"jsonrpc":"2.0","id":41,"result":{"resultType":"complete"}}"#;
+        for (before_deadline, service_first) in
+            [(true, true), (false, true), (true, false), (false, false)]
+        {
+            let cx = Cx::for_testing();
+            let executor = RequestExecutor::with_result_peer_era(
+                ScriptedTransport::new(std::iter::empty()),
+                ResultPeerEra::Modern,
+            );
+            let mut owner = executor.execute(&cx, request(41)).unwrap();
+            let frame = ReceivedTransportFrame::admit(bytes.as_slice()).unwrap();
+            // Both routing turns start at or after expiry. Only the instant
+            // observed by the elected reader differs, without wall-clock sleeps.
+            let deadline = Instant::now();
+            let key = RequestId::Number(41).correlation_key().unwrap();
+            executor
+                .state
+                .borrow_mut()
+                .pending
+                .get_mut(&key)
+                .unwrap()
+                .record
+                .idle_deadline = deadline;
+            let observed = if before_deadline {
+                deadline - Duration::from_nanos(1)
+            } else {
+                deadline
+            };
+            if service_first {
+                executor.poll_timeouts_at(&cx, observed).unwrap();
+            }
+            executor
+                .drive_frame_observed(&cx, frame, Some(observed))
+                .unwrap();
+            let outcome = executor.try_take_response_with_raw_result(&mut owner);
+            if before_deadline {
+                let (response, source) = outcome.unwrap().unwrap();
+                assert_eq!(response.id, Some(RequestId::Number(41)));
+                assert_eq!(source.as_deref(), Some(r#"{"resultType":"complete"}"#));
+            } else {
+                let error = outcome.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                assert_eq!(error.data, Some(serde_json::json!({"timeoutSource":"idle"})));
+            }
         }
     }
 
@@ -10761,6 +10837,49 @@ mod tests {
     }
 
     #[test]
+    fn submitted_result_rejects_ambiguous_source_without_retiring_sibling() {
+        let valid = r#"{"resultType":"complete","opaque":{"count":7}}"#;
+        for bad in [
+            r#"{"resultType":"complete","opaque":{"count":6,"c\u006funt":7}}"#,
+            r#"{"resultType":"complete","opaque":{"count":{"$serde_json::private::Number":"7"}}}"#,
+        ] {
+            let cx = Cx::for_testing();
+            let executor = RequestExecutor::with_result_peer_era(
+                ScriptedTransport::new(std::iter::empty()),
+                ResultPeerEra::Modern,
+            );
+            let mut rejected = executor.execute(&cx, request(82)).unwrap();
+            let mut sibling = executor.execute(&cx, request(83)).unwrap();
+            let value: Value = serde_json::from_str(valid).unwrap();
+            // Comparing only materialized values cannot distinguish the two.
+            assert_eq!(serde_json::from_str::<Value>(bad).unwrap(), value);
+            let route = |id, source: &str| {
+                executor
+                    .route_response_with_raw_result(
+                        &cx,
+                        JsonRpcResponse::success(RequestId::Number(id), value.clone()),
+                        Some(source.to_owned()),
+                    )
+                    .unwrap();
+            };
+            route(82, bad);
+            let error = executor.wait_with_raw_result(&cx, &mut rejected).unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidRequest);
+            assert_eq!(error.message, "Peer final result source is not valid JSON");
+            assert!(
+                executor
+                    .try_take_response_with_raw_result(&mut sibling)
+                    .unwrap()
+                    .is_none()
+            );
+            route(83, valid);
+            let (response, retained) = executor.wait_with_raw_result(&cx, &mut sibling).unwrap();
+            assert_eq!(response.result, Some(value));
+            assert_eq!(retained.as_deref(), Some(valid));
+        }
+    }
+
+    #[test]
     fn request_executor_raw_result_mismatch_rejects_only_its_owner() {
         let cx = Cx::for_testing();
         let executor = RequestExecutor::with_result_peer_era(
@@ -10833,6 +10952,51 @@ mod tests {
             .wait_with_raw_result(&cx, &mut execution)
             .expect("normal drive preserves the typed response for the waiter");
         assert!(retained_source.is_none());
+    }
+
+    #[test]
+    fn drive_preserves_null_success_for_both_reader_modes() {
+        // The listen owner takes the raw result before method-specific
+        // validation. An RPC-level null must reach it as a present token.
+        for external in [false, true] {
+            let cx = Cx::for_testing();
+            let bytes = br#"{"jsonrpc":"2.0","id":2,"result": null}"#;
+            let frame = ReceivedTransportFrame::admit(bytes.as_slice()).unwrap();
+            let queued = (!external).then(|| Ok(frame.clone()));
+            let executor = RequestExecutor::with_source_frame_receiver(
+                ScriptedTransport::with_source_frames(queued),
+                ResultPeerEra::Modern,
+                Some(receive_scripted_source_frame),
+            );
+            let mut listen = executor
+                .execute(
+                    &cx,
+                    JsonRpcRequest::new(
+                        SUBSCRIPTIONS_LISTEN,
+                        Some(serde_json::json!({"notifications":{"toolsListChanged":true}})),
+                        2,
+                    ),
+                )
+                .unwrap();
+            let mut sibling = executor.execute(&cx, request(3)).unwrap();
+            if external {
+                executor.drive_frame(&cx, frame).unwrap();
+            } else {
+                executor.drive(&cx).unwrap();
+            }
+            let (response, raw) = executor
+                .try_take_response_with_raw_result(&mut listen)
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.result, Some(serde_json::Value::Null));
+            assert_eq!(raw.as_deref(), Some("null"));
+            assert!(
+                executor
+                    .try_take_response_with_raw_result(&mut sibling)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -12509,6 +12673,58 @@ mod tests {
     #[cfg(feature = "tasks")]
     fn unit_task_01_executor_subscription_wrong_task_preserves_owned_state() {
         assert_task_subscription_completed_source(Some(TaskNotificationSourceMutation::WrongTask));
+    }
+
+    #[test]
+    #[cfg(feature = "tasks")]
+    fn task_subscription_renews_at_receipt_even_after_dispatch_delay() {
+        let cx = Cx::for_testing();
+        let task_id = TaskId::parse("task-73").unwrap();
+        let executor = RequestExecutor::with_protocol_era(
+            ScriptedTransport::new(std::iter::empty()),
+            ProtocolEra::Modern2026,
+        );
+        let owner = executor
+            .execute_tasks_subscription(&cx, tasks_subscription_request(73, &task_id))
+            .unwrap();
+        let key = RequestId::Number(73).correlation_key().unwrap();
+        let absolute = executor.pending_records()[0].absolute_deadline;
+        let idle = SubscriptionTimeoutPolicy::default().idle_timeout();
+        for event in [
+            tasks_subscription_acknowledgement(73, &task_id),
+            tasks_status_notification(73, &task_id),
+        ] {
+            let frame = source_frame(event);
+            let deadline = Instant::now();
+            executor
+                .state
+                .borrow_mut()
+                .pending
+                .get_mut(&key)
+                .unwrap()
+                .record
+                .idle_deadline = deadline;
+            let received_at = deadline - Duration::from_nanos(1);
+            executor
+                .drive_frame_observed(&cx, frame, Some(received_at))
+                .unwrap();
+            let current = executor.pending_records().remove(0);
+            assert_eq!(current.idle_deadline, received_at + idle);
+            assert_eq!(current.absolute_deadline, absolute);
+        }
+        assert!(
+            executor
+                .tasks_subscription_acknowledgement(&owner)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            executor
+                .take_tasks_subscription_notifications(&owner)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

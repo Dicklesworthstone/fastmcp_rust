@@ -13,11 +13,35 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 
 use super::diagnostics::{Code, Diagnostic, Report};
+use super::plan::{self, FenceScanner, Limits, Plan};
 
 /// The label prefix that binds a Bead to its owning work package.
 pub const WP_PARENT_PREFIX: &str = "wp-parent-";
 /// The label prefix that places a Bead in a release profile.
 pub const PROFILE_PREFIX: &str = "profile-";
+
+// Section 25.9 names the roots. Membership comes solely from their plan edges.
+const PROFILE_ENDPOINTS: [(&str, &str); 14] = [
+    ("CI-FINAL-CORE-01", "profile-core-qualified"),
+    ("REL-01", "profile-all-mcp-candidate"),
+    ("REL-02", "profile-all-mcp-published"),
+    ("CI-DUAL-01", "profile-dual-era"),
+    ("CI-TASKS-01", "profile-tasks"),
+    ("CI-REDIS-TASKS-01", "profile-redis-tasks"),
+    ("CI-APPS-01", "profile-apps"),
+    ("CI-EMA-01", "profile-enterprise-auth"),
+    ("CI-BUILTIN-AUTH-01", "profile-builtin-auth-server"),
+    ("CI-EMA-BUILTIN-01", "profile-enterprise-builtin"),
+    (
+        "CI-OAUTH-CLIENT-CREDENTIALS-DRAFT-01",
+        "profile-oauth-client-credentials-draft",
+    ),
+    ("CI-PROXY-01", "profile-proxy"),
+    ("CI-PROXY-DUAL-01", "profile-proxy-dual"),
+    ("CI-PROXY-TASKS-01", "profile-proxy-tasks"),
+];
+
+const ROLES: [&str; 5] = ["parent", "A", "B", "I", "V"];
 
 /// The tracker's hard label-length limit.
 ///
@@ -66,12 +90,74 @@ fn canonical_label(package_id: &str) -> String {
 pub struct BeadRow {
     pub id: String,
     #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    dependencies: Vec<BeadDependency>,
+    #[serde(default)]
     pub status: String,
     #[serde(default)]
     pub labels: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct BeadDependency {
+    depends_on_id: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
 impl BeadRow {
+    // Only the five formal roles participate. Historical implementation
+    // slices and auxiliary tasks can carry the very same wp-parent label.
+    fn formal_role(&self) -> Option<(&str, &'static str)> {
+        let (heading, _) = self.title.split_once(':')?;
+        let has = |label: &str| self.labels.iter().any(|item| item == label);
+        if has("work-package") {
+            return Some((heading, "parent"));
+        }
+        let (package, suffix) = heading.split_once(' ')?;
+        // The staged FND-01 integration still owns this role after its
+        // criteria were superseded. Its earlier .14 subaggregate does not.
+        if package == "FND-01" && suffix == "integration" && has("criteria-superseded") {
+            return Some((package, "I"));
+        }
+        if !has("work-package-child") {
+            return None;
+        }
+        let role = match suffix {
+            "implementation A" => "A",
+            "implementation B" => "B",
+            "integration" => "I",
+            "verification" => "V",
+            _ => return None,
+        };
+        Some((package, role))
+    }
+
+    fn matches_owner(&self, package: &str, role: &str) -> bool {
+        if package == "FND-01"
+            && role == "I"
+            && self.labels.iter().any(|label| label == "criteria-superseded")
+            && self.owning_package().is_none()
+        {
+            return true;
+        }
+        let expected = if role == "parent" {
+            format!("wp-{}", package.to_ascii_lowercase())
+        } else {
+            ADMITTED_LABEL_ALIASES
+                .iter()
+                .find(|(id, _)| *id == package)
+                .map_or_else(|| canonical_label(package), |(_, alias)| (*alias).to_owned())
+        };
+        self.labels
+            .iter()
+            .filter(|label| label.starts_with("wp-"))
+            .eq(std::iter::once(&expected))
+    }
+
     /// The owning package identifier, derived from the `wp-parent-` label.
     ///
     /// Labels are lowercase; package identifiers are uppercase ASCII. The
@@ -96,11 +182,27 @@ impl BeadRow {
 /// The projected tracker state.
 #[derive(Debug, Clone, Default)]
 pub struct Projection {
+    issue_ids: BTreeSet<String>,
     /// Package identifier to the Beads that declare it as their parent.
     pub packages: BTreeMap<String, Vec<String>>,
     /// Profile label to the package identifiers carrying it.
     pub profiles: BTreeMap<String, BTreeSet<String>>,
+    /// Preserve individual issues before siblings' profile labels are combined.
+    roles: BTreeMap<String, BTreeMap<&'static str, Vec<BeadRow>>>,
     pub row_count: usize,
+}
+
+impl Projection {
+    pub fn contains_issue(&self, id: &str) -> bool {
+        self.issue_ids.contains(id)
+    }
+
+    fn unique_role(&self, package: &str, role: &str) -> Option<&BeadRow> {
+        match self.roles.get(package)?.get(role)?.as_slice() {
+            [row] => Some(row),
+            _ => None,
+        }
+    }
 }
 
 /// Parse the exported JSONL. One object per nonblank line.
@@ -119,25 +221,41 @@ pub fn parse_export(text: &str, subject: &str) -> Result<Projection, Diagnostic>
                 format!("line {}: {error}", number + 1),
             )
         })?;
+        if row.id.is_empty()
+            || row.id.chars().any(char::is_whitespace)
+            || !projection.issue_ids.insert(row.id.clone())
+        {
+            return Err(Diagnostic::new(
+                Code::SchemaInvalid,
+                subject,
+                "id",
+                format!("line {}: empty, whitespace-containing or duplicate issue ID", number + 1),
+            ));
+        }
         projection.row_count += 1;
 
-        let Some(package) = row.owning_package() else {
-            continue;
-        };
-        projection
-            .packages
-            .entry(package.clone())
-            .or_default()
-            .push(row.id.clone());
-
-        for label in &row.labels {
-            if label.starts_with(PROFILE_PREFIX) {
+        if let Some(package) = row.owning_package() {
+            projection
+                .packages
+                .entry(package.clone())
+                .or_default()
+                .push(row.id.clone());
+            for label in row.profiles() {
                 projection
                     .profiles
-                    .entry(label.clone())
+                    .entry(label.to_owned())
                     .or_default()
                     .insert(package.clone());
             }
+        }
+        if let Some((package, role)) = row.formal_role() {
+            projection
+                .roles
+                .entry(package.to_owned())
+                .or_default()
+                .entry(role)
+                .or_default()
+                .push(row);
         }
     }
 
@@ -151,6 +269,188 @@ pub fn parse_export(text: &str, subject: &str) -> Result<Projection, Diagnostic>
     }
 
     Ok(projection)
+}
+
+/// Compare each parent and execution role with its exact set of profiles.
+/// A sibling's correct label cannot compensate for another issue's omission.
+pub fn check_profile_membership(plan: &Plan, projection: &Projection) -> Report {
+    let mut report = Report::new();
+    let prerequisites = prerequisite_map(&plan.edges);
+    let packages: BTreeSet<_> = plan.ids().into_iter().collect();
+    let mut expected: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    for (endpoint, label) in PROFILE_ENDPOINTS {
+        if packages.contains(endpoint) {
+            for package in closure(endpoint, &prerequisites) {
+                expected.entry(package).or_default().insert(label);
+            }
+        }
+    }
+    // A partial plan without any profile endpoints has no profile inventory.
+    if expected.is_empty() && projection.roles.is_empty() {
+        return report;
+    }
+    for package in projection.roles.keys() {
+        if !packages.contains(package.as_str()) {
+            report.push(Diagnostic::new(
+                Code::PackageLabelMapping,
+                package,
+                "role",
+                "formal issue names an undeclared package",
+            ));
+        }
+    }
+    for package in packages {
+        let profiles = expected.remove(package).unwrap_or_default();
+        for role in ROLES {
+            let rows = projection
+                .roles
+                .get(package)
+                .and_then(|roles| roles.get(role))
+                .map_or(&[][..], Vec::as_slice);
+            if rows.len() != 1 {
+                let ids: Vec<_> = rows.iter().map(|row| &row.id).collect();
+                report.push(Diagnostic::new(
+                    Code::PackageLabelMapping,
+                    package,
+                    "role",
+                    format!("role={role} expected one issue with {profiles:?}, observed {ids:?}"),
+                ));
+            }
+            for row in rows {
+                if !row.matches_owner(package, role) {
+                    report.push(Diagnostic::new(
+                        Code::PackageLabelMapping,
+                        &row.id,
+                        "owner",
+                        format!("package={package} role={role} has inconsistent ownership labels"),
+                    ));
+                }
+                let observed: BTreeSet<_> = row.profiles().into_iter().collect();
+                if observed != profiles {
+                    report.push(Diagnostic::new(
+                        Code::PackageLabelMapping,
+                        &row.id,
+                        "profiles",
+                        format!(
+                            "package={package} role={role} expected={profiles:?} \
+                             observed={observed:?}"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    report
+}
+
+/// Read the formal dependency section with the plan's fence and bullet rules.
+/// Notes, comments, quoted history and surrounding prose are not instructions.
+fn check_instructions(row: &BeadRow, package: &str, expected: &BTreeSet<&str>) -> Report {
+    let mut report = Report::new();
+    let lines: Vec<_> = row.description.lines().collect();
+    let mut scanner = FenceScanner::new();
+    let mut sections = 0;
+    let compare = |report: &mut Report, field: &str, names: Vec<&str>| {
+        let observed: BTreeSet<_> = names.iter().copied().collect();
+        if observed != *expected || observed.len() != names.len() {
+            let missing: Vec<_> = expected.difference(&observed).collect();
+            let unknown: Vec<_> = observed.difference(expected).collect();
+            report.push(Diagnostic::new(
+                Code::DependencyUnresolved,
+                &row.id,
+                field,
+                format!(
+                    "package={package} missing={missing:?} unexpected={unknown:?} \
+                     duplicate_count={}",
+                    names.len() - observed.len()
+                ),
+            ));
+        }
+    };
+    for (index, &line) in lines.iter().enumerate() {
+        if !scanner.accept(line) {
+            continue;
+        }
+        if line == "Dependencies:" {
+            sections += 1;
+            let rest = &lines[index + 1..];
+            match plan::dependency_bullets(rest, &row.id, &Limits::default()) {
+                Ok((names, _)) => compare(
+                    &mut report,
+                    "description.Dependencies",
+                    names.iter().map(String::as_str).collect(),
+                ),
+                Err(error) => report.push(error),
+            }
+        } else if let Some(ids) = line.strip_prefix("- Formal prerequisite IDs: ") {
+            compare(
+                &mut report,
+                "description.prerequisites",
+                ids.split(',').map(str::trim).collect(),
+            );
+        }
+    }
+    if sections != 1 {
+        report.push(Diagnostic::new(
+            Code::DependencySectionInvalid,
+            &row.id,
+            "description.Dependencies",
+            format!("package={package} expected one prerequisite section, observed {sections}"),
+        ));
+    }
+    report
+}
+
+/// Aggregate parents and implementation children depend on the named parents.
+/// Integration and verification consume both implementation children instead.
+/// Check the actual edge identities independently of the text on every row.
+pub(super) fn check_aggregate_prerequisites(plan: &Plan, projection: &Projection) -> Report {
+    let mut report = Report::new();
+    for package in &plan.packages {
+        let owner = package.id.as_str();
+        if !matches!(owner, "GATE-ALL-MCP-READY" | "CI-ALL-MCP-01") {
+            continue;
+        }
+        let expected: BTreeSet<_> = package.dependencies.iter().map(String::as_str).collect();
+        for role in ROLES {
+            let Some(row) = projection.unique_role(owner, role) else {
+                // The role cardinality diagnostic is owned by check_profile_membership.
+                continue;
+            };
+            if matches!(row.status.as_str(), "closed" | "tombstone") {
+                continue;
+            }
+            report.extend(check_instructions(row, owner, &expected));
+            let mut require_edge = |package: &str, target_role: &str| {
+                let Some(target) = projection.unique_role(package, target_role) else {
+                    return;
+                };
+                if !row.dependencies.iter().any(|dependency| {
+                    dependency.kind == "blocks" && dependency.depends_on_id == target.id
+                }) {
+                    report.push(Diagnostic::new(
+                        Code::DependencyUnresolved,
+                        &row.id,
+                        "dependencies.blocks",
+                        format!(
+                            "package={owner} role={role} expected={package} \
+                             target_role={target_role} issue={}",
+                            target.id
+                        ),
+                    ));
+                }
+            };
+            if matches!(role, "I" | "V") {
+                require_edge(owner, "A");
+                require_edge(owner, "B");
+            } else {
+                for prerequisite in &expected {
+                    require_edge(prerequisite, "parent");
+                }
+            }
+        }
+    }
+    report
 }
 
 /// Exact-set parity between plan package identifiers and tracker labels.

@@ -16,23 +16,22 @@ use asupersync::Cx;
 use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::common_types::AbsoluteUri;
 use fastmcp_protocol::{
-    AdmittedSchema, CoreRequest, ElicitContentValue, FINAL_CLIENT_CAPABILITIES_META_KEY,
+    CoreRequest, FINAL_CLIENT_CAPABILITIES_META_KEY,
     FinalEmbeddedElicitationParams, FinalEmbeddedElicitationResult,
     FinalEmbeddedFormElicitationParams, FinalEmbeddedInputRequest, FinalEmbeddedInputResponse,
     FinalEmbeddedRootsListParams, FinalEmbeddedRootsListResult, FinalEmbeddedUrlElicitationParams,
-    FinalInputResponses, IncludeContext, InputRequiredResult, RequestId, admit_final_schema,
+    FinalInputResponseCorrelationError, FinalInputResponses, InputRequiredResult, RequestId,
     exact_json_to_serde,
 };
 
 use super::super::{
-    SamplingHost, SamplingRunError, SamplingToolLoop, check, cooperate, deadline, encoded_size,
-    run_sampling_tool_loop, within,
+    HostBounds, RunUsage, SamplingHost, SamplingRunError, SamplingToolLoop, check, cooperate,
+    deadline, encoded_size, within,
 };
-use super::{BatchHost, SamplingInputError, SamplingInputLimits};
-use crate::http_auth::rpc::ManagedCoreLimits;
+use super::{BatchHost, ReplyBudget, SamplingInputError, SamplingInputLimits};
 use crate::http_auth::rpc::interaction::{
-    ManagedInputReply, ManagedInteractionError, ManagedInteractionLimits, admit_challenge,
-    validate_initial, validate_partial_responses,
+    ManagedInputReply, ManagedInteractionError, admit_embedded_input,
+    normalize_embedded_input_context, validate_initial, validate_partial_responses,
 };
 
 /// No host error carries user input, model output, URLs or provider diagnostics.
@@ -53,7 +52,8 @@ pub type CoreInputHostFuture<'a, T> =
 pub struct CoreInputRequest {
     key: String,
     descriptor: FinalEmbeddedInputRequest,
-    form_schema: Option<AdmittedSchema>,
+    minimum_reply_bytes: usize,
+    required_tool_result_bytes: Option<usize>,
     sampling_context_ignored: bool,
 }
 impl CoreInputRequest {
@@ -229,6 +229,8 @@ pub async fn resolve_core_inputs<H: CoreInputHost + ?Sized>(
         limits,
         None,
         host,
+        &mut session::CoreInputUsage::default(),
+        None,
     )
     .await
 }
@@ -262,6 +264,8 @@ pub async fn resolve_selected_core_inputs<H: CoreInputHost + ?Sized>(
         limits,
         Some(keys),
         host,
+        &mut session::CoreInputUsage::default(),
+        None,
     )
     .await
 }
@@ -276,12 +280,17 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
     limits: CoreInputLimits,
     keys: Option<&[&str]>,
     host: &mut H,
+    usage: &mut session::CoreInputUsage,
+    session_bounds: Option<HostBounds<'_>>,
 ) -> Result<ManagedInputReply, CoreInputError> {
     request_id
         .validate()
         .map_err(|_| CoreInputError::InvalidRequest)?;
     validate_initial(original).map_err(|_| CoreInputError::InvalidRequest)?;
-    let end = deadline(cx, cancellation, limits.sampling.run.timeout)?;
+    let bounds = match session_bounds {
+        Some(bounds) => bounds,
+        None => HostBounds::new(deadline(cx, cancellation, limits.sampling.run.timeout)?),
+    };
     if let Some(keys) = keys {
         let map = input
             .input_requests()
@@ -301,33 +310,29 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
             return Err(CoreInputError::PartialStateRequired);
         }
     }
-    let admission =
-        ManagedInteractionLimits::new(ManagedCoreLimits::default(), 1, limits.sampling.inputs)
-            .map_err(|_| CoreInputError::InvalidLimits)?;
-    admit_challenge(original, &input, admission, 0, 0).map_err(|error| match error {
-        ManagedInteractionError::CapabilityNotAdvertised => CoreInputError::CapabilityNotAdvertised,
-        ManagedInteractionError::InputLimit => CoreInputError::InputLimit,
-        _ => CoreInputError::InvalidInput,
-    })?;
     let Some(map) = input.input_requests() else {
-        check(cx, cancellation, end)?;
+        check(cx, cancellation, bounds)?;
         return Ok(ManagedInputReply {
             request_id,
             input_responses: None,
         });
     };
-    let context_advertised = original
+    // The whole challenge must fit, including descriptors the host omitted.
+    // SamplingInputLimits caps inputs at the protocol ceiling of 128.
+    if map.members().len() > limits.sampling.inputs {
+        return Err(CoreInputError::InputLimit);
+    }
+    let params = original
         .encode_params()
         .map_err(|_| CoreInputError::InvalidRequest)?
-        .is_some_and(|params| {
-            params["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["sampling"]["context"].is_object()
-        });
+        .ok_or(CoreInputError::InvalidRequest)?;
+    let capabilities = &params["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY];
     let mut requests = Vec::with_capacity(map.members().len());
     let mut input_bytes = 2;
-    let mut minimum_reply_bytes = 2;
-    let mut sampling_count = 0;
+    let mut replies = ReplyBudget::new(limits.sampling.reply_bytes);
+    let mut budgeted = BatchHost::new(host, bounds, limits.sampling, &mut usage.model_rounds);
     for (index, member) in map.members().iter().enumerate() {
-        check(cx, cancellation, end)?;
+        check(cx, cancellation, bounds)?;
         let value = exact_json_to_serde(&member.value).map_err(|_| CoreInputError::InvalidInput)?;
         let key_bytes = encoded_size(&member.name, limits.sampling.input_bytes)
             .map_err(|_| CoreInputError::InputByteLimit)?;
@@ -342,98 +347,74 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
         )
         .ok_or(CoreInputError::InputByteLimit)?;
         let selected = keys.is_none_or(|keys| keys.contains(&member.name.as_str()));
-        // Every response needs at least an object. Refuse an impossible map
-        // before asking a host to perform effects whose answers cannot fit.
-        if selected {
-            minimum_reply_bytes = member_bytes(
-                minimum_reply_bytes,
-                key_bytes,
-                2,
-                !requests.is_empty(),
-                limits.sampling.reply_bytes,
-            )
-            .ok_or(CoreInputError::ReplyByteLimit)?;
-        }
-        let mut descriptor: FinalEmbeddedInputRequest =
-            serde_json::from_value(value).map_err(|_| CoreInputError::InvalidInput)?;
-        let mut sampling_context_ignored = false;
-        let form_schema = match &mut descriptor {
-            FinalEmbeddedInputRequest::Sampling(request) => {
-                // Normalize this owned descriptor only. The retained challenge
-                // remains the wire evidence used for continuation validation.
-                if !context_advertised
-                    && request
-                        .include_context
-                        .is_some_and(|context| context != IncludeContext::None)
-                {
-                    request.include_context = None;
-                    sampling_context_ignored = true;
+        let mut descriptor =
+            admit_embedded_input(capabilities, value).map_err(|error| match error {
+                ManagedInteractionError::CapabilityNotAdvertised => {
+                    CoreInputError::CapabilityNotAdvertised
                 }
-                sampling_count += usize::from(selected);
+                _ => CoreInputError::InvalidInput,
+            })?;
+        let sampling_context_ignored =
+            normalize_embedded_input_context(capabilities, &mut descriptor);
+        let mut required_tool_result_bytes = None;
+        if let FinalEmbeddedInputRequest::Sampling(request) = &descriptor {
+            let conversation =
                 SamplingToolLoop::new(request.clone(), limits.sampling.run.conversation)
                     .map_err(SamplingRunError::from)?;
-                None
+            if selected {
+                required_tool_result_bytes = budgeted
+                    .reserve_input(&conversation)
+                    .map_err(CoreInputError::Sampling)?;
             }
-            FinalEmbeddedInputRequest::Elicitation(FinalEmbeddedElicitationParams::Form(
-                request,
-            )) => Some(
-                admit_final_schema(request.requested_schema.schema().clone())
-                    .map_err(|_| CoreInputError::InvalidInput)?,
-            ),
-            _ => None,
-        };
+        }
         if selected {
+            let minimum_reply_bytes = replies
+                .reserve(key_bytes, descriptor.response_kind())
+                .ok_or(CoreInputError::ReplyByteLimit)?;
             requests.push(CoreInputRequest {
                 key: member.name.clone(),
                 descriptor,
-                form_schema,
+                minimum_reply_bytes,
+                required_tool_result_bytes,
                 sampling_context_ignored,
             });
         }
     }
-    if sampling_count > limits.sampling.model_rounds {
-        return Err(CoreInputError::Sampling(
-            SamplingInputError::ModelRoundLimit,
-        ));
-    }
-    check(cx, cancellation, end)?;
-    let mut budgeted = BatchHost {
-        host,
-        models: limits.sampling.model_rounds,
-        tools: limits.sampling.tool_calls,
-        result_bytes: limits.sampling.run.tool_result_bytes,
-        refusal: None,
-    };
+    check(cx, cancellation, bounds)?;
     // Nest the typed result so the existing guard retains its cancellation and
     // deadline precedence without disguising input-specific errors as sampling.
-    let entries = within(cx, cancellation, end, async {
+    let entries = within(cx, cancellation, bounds, async {
         Ok(async {
             if !requests.is_empty() {
-                budgeted
-                    .host
-                    .approve_inputs(cx, cancellation, &requests)
-                    .await
-                    .map_err(|reason| CoreInputError::Host {
-                        stage: CoreInputStage::Approval,
-                        reason,
-                    })?;
+                usage.selected_inputs += requests.len();
+                let approval = budgeted.host.approve_inputs(cx, cancellation, &requests);
+                check(cx, cancellation, bounds)?;
+                approval.await.map_err(|reason| CoreInputError::Host {
+                    stage: CoreInputStage::Approval,
+                    reason,
+                })?;
             }
             let mut entries = Vec::with_capacity(requests.len());
-            let mut reply_bytes = 2;
             let mut roots = 0;
             let mut fields = 0;
             for request in &requests {
-                cooperate(cx, cancellation, end).await?;
+                cooperate(cx, cancellation, bounds).await?;
                 let response = match &request.descriptor {
                     FinalEmbeddedInputRequest::Sampling(params) => {
-                        let result = run_sampling_tool_loop(
-                            cx,
-                            cancellation,
-                            params.clone(),
-                            limits.sampling.run,
-                            &mut budgeted,
-                        )
-                        .await;
+                        let result = budgeted
+                            .run_input(
+                                cx,
+                                cancellation,
+                                params.clone(),
+                                limits.sampling.run,
+                                request.required_tool_result_bytes,
+                                &mut RunUsage {
+                                    requested_tokens: &mut usage.requested_tokens,
+                                    tool_calls: &mut usage.tool_calls,
+                                    result_bytes: &mut usage.tool_result_bytes,
+                                },
+                            )
+                            .await;
                         let result = result.map_err(|error| {
                             if matches!(
                                 error,
@@ -446,70 +427,67 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
                                 CoreInputError::from(error)
                             }
                         })?;
-                        FinalEmbeddedInputResponse::Sampling(result.response)
+                        FinalEmbeddedInputResponse::Sampling(result)
                     }
                     FinalEmbeddedInputRequest::Roots(params) => {
-                        let result = budgeted
-                            .host
-                            .roots(cx, cancellation, params)
-                            .await
-                            .map_err(|reason| CoreInputError::Host {
-                                stage: CoreInputStage::Roots,
-                                reason,
-                            })?;
+                        let pending = budgeted.host.roots(cx, cancellation, params);
+                        check(cx, cancellation, bounds)?;
+                        let result = pending.await.map_err(|reason| CoreInputError::Host {
+                            stage: CoreInputStage::Roots,
+                            reason,
+                        })?;
                         roots = add_count(roots, result.roots.len(), limits.roots)
                             .ok_or(CoreInputError::RootLimit)?;
+                        usage.roots += result.roots.len();
                         FinalEmbeddedInputResponse::Roots(result)
                     }
                     FinalEmbeddedInputRequest::Elicitation(
                         FinalEmbeddedElicitationParams::Form(params),
                     ) => {
-                        let result = budgeted.host.form(cx, cancellation, params).await.map_err(
-                            |reason| CoreInputError::Host {
-                                stage: CoreInputStage::Form,
-                                reason,
-                            },
-                        )?;
-                        fields = add_count(
-                            fields,
-                            result
-                                .content
-                                .as_ref()
-                                .map_or(0, std::collections::BTreeMap::len),
-                            limits.form_fields,
-                        )
-                        .ok_or(CoreInputError::FormFieldLimit)?;
+                        let pending = budgeted.host.form(cx, cancellation, params);
+                        check(cx, cancellation, bounds)?;
+                        let result = pending.await.map_err(|reason| CoreInputError::Host {
+                            stage: CoreInputStage::Form,
+                            reason,
+                        })?;
+                        let count = result
+                            .content
+                            .as_ref()
+                            .map_or(0, std::collections::BTreeMap::len);
+                        fields = add_count(fields, count, limits.form_fields)
+                            .ok_or(CoreInputError::FormFieldLimit)?;
+                        usage.form_fields += count;
                         FinalEmbeddedInputResponse::Elicitation(result)
                     }
                     FinalEmbeddedInputRequest::Elicitation(
                         FinalEmbeddedElicitationParams::Url(params),
                     ) => {
-                        FinalEmbeddedInputResponse::Elicitation(
-                            budgeted.host.url(cx, cancellation, params).await.map_err(
-                                |reason| CoreInputError::Host {
-                                    stage: CoreInputStage::Url,
-                                    reason,
-                                },
-                            )?,
-                        )
+                        let pending = budgeted.host.url(cx, cancellation, params);
+                        check(cx, cancellation, bounds)?;
+                        let result = pending.await.map_err(|reason| CoreInputError::Host {
+                            stage: CoreInputStage::Url,
+                            reason,
+                        })?;
+                        FinalEmbeddedInputResponse::Elicitation(result)
                     }
                 };
-                check(cx, cancellation, end)?;
-                let key_bytes = encoded_size(&request.key, limits.sampling.reply_bytes)
-                    .map_err(|_| CoreInputError::ReplyByteLimit)?;
-                let value_bytes =
-                    encoded_size(&response, limits.sampling.reply_bytes - reply_bytes)
-                        .map_err(|_| CoreInputError::ReplyByteLimit)?;
-                reply_bytes = member_bytes(
-                    reply_bytes,
-                    key_bytes,
-                    value_bytes,
-                    !entries.is_empty(),
-                    limits.sampling.reply_bytes,
-                )
-                .ok_or(CoreInputError::ReplyByteLimit)?;
+                check(cx, cancellation, bounds)?;
+                // Bound the reply before schema validation allocates a JSON
+                // value. A serialization error need not be a byte overrun.
+                replies
+                    .charge(request.minimum_reply_bytes, &response)
+                    .map_err(|error| match error {
+                        SamplingRunError::ToolResultByteLimit => CoreInputError::ReplyByteLimit,
+                        _ if matches!(
+                            request.descriptor,
+                            FinalEmbeddedInputRequest::Elicitation(
+                                FinalEmbeddedElicitationParams::Form(_)
+                            )
+                        ) => CoreInputError::InvalidFormContent,
+                        _ => CoreInputError::InvalidResponse,
+                    })?;
                 validate_response(request, &response)?;
-                check(cx, cancellation, end)?;
+                check(cx, cancellation, bounds)?;
                 entries.push((request.key.clone(), response));
             }
             Ok::<_, CoreInputError>(entries)
@@ -527,7 +505,7 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
             .validate_against_input_required(&input)
             .map_err(|_| CoreInputError::InvalidResponse)?;
     }
-    check(cx, cancellation, end)?;
+    check(cx, cancellation, bounds)?;
     Ok(ManagedInputReply {
         request_id,
         input_responses: Some(responses),
@@ -554,9 +532,15 @@ fn validate_response(
     request: &CoreInputRequest,
     response: &FinalEmbeddedInputResponse,
 ) -> Result<(), CoreInputError> {
-    if !response.matches_kind(request.descriptor.response_kind()) {
-        return Err(CoreInputError::InvalidResponse);
-    }
+    request
+        .descriptor
+        .validate_response(response)
+        .map_err(|error| match error {
+            FinalInputResponseCorrelationError::InvalidFormContent => {
+                CoreInputError::InvalidFormContent
+            }
+            _ => CoreInputError::InvalidResponse,
+        })?;
     if let FinalEmbeddedInputResponse::Roots(result) = response {
         for root in &result.roots {
             let uri = AbsoluteUri::parse(root.uri.clone())
@@ -564,24 +548,6 @@ fn validate_response(
             if !uri.has_scheme("file") {
                 return Err(CoreInputError::InvalidResponse);
             }
-        }
-    }
-    if let (Some(schema), FinalEmbeddedInputResponse::Elicitation(result)) =
-        (&request.form_schema, response)
-    {
-        if let Some(content) = &result.content {
-            // serde_json encodes a nonfinite f64 as null. Do not silently turn
-            // a locally authored invalid number into a different user's answer.
-            if content.values().any(
-                |value| matches!(value, ElicitContentValue::Float(number) if !number.is_finite()),
-            ) {
-                return Err(CoreInputError::InvalidFormContent);
-            }
-            let value =
-                serde_json::to_value(content).map_err(|_| CoreInputError::InvalidFormContent)?;
-            schema
-                .validate(&value)
-                .map_err(|_| CoreInputError::InvalidFormContent)?;
         }
     }
     Ok(())

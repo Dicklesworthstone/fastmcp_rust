@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::common_types::{
     AbsoluteUri, ContentBlock, EmbeddedResourceContents, ExactNonNegativeJsonNumber,
     Implementation, JsonInteger, LoggingLevel, OpenMetadata, SERDE_JSON_NUMBER_TOKEN,
-    SERDE_JSON_RAW_VALUE_TOKEN,
+    SERDE_JSON_RAW_VALUE_TOKEN, deserialize_present,
 };
 use crate::jsonrpc::{JsonRpcRequest, JsonRpcResponse, RequestId};
 use crate::methods::{
@@ -30,10 +30,11 @@ use crate::protocol_version::{FINAL_PROTOCOL_VERSION, RequestVersionMetadata};
 use crate::result::{
     CompleteResult, CoreResultDiscriminatorPolicy, DecodedResult, ExactJsonObject, ExactJsonValue,
     FinalResultMetadataRole, InputRequiredResult, ResultDecodeError, ResultPeerDiagnostic,
-    UnknownResultMembers, decode_peer_result_for_era_with_metadata_role, deserialize_exact_object,
+    UnknownResultMembers, decode_admitted_peer_result, deserialize_exact_object,
     deserialize_exact_value, encode_complete_result, encode_result, exact_json_to_serde,
-    has_final_only_metadata,
+    has_final_only_metadata, parse_exact_result_object,
 };
+use crate::schema::AdmittedFinalFormSchema;
 use crate::types::{
     ClientCapabilities, ClientInfo, LegacyContent, LegacyMetadata, LegacyPromptMessage,
     LegacyResourceContent, Prompt, Resource, ResourceTemplate, ServerCapabilities, ServerInfo,
@@ -339,32 +340,45 @@ impl FinalInputResponses {
     ///
     /// A retry must answer every requested key exactly once, and each reply
     /// must have the result shape selected by its corresponding descriptor.
+    /// An accepted form must satisfy its issued schema. Sampling calls must
+    /// match the names and input schemas offered by the corresponding request.
     pub fn validate_against(
         &self,
         input_requests: &ExactJsonObject,
     ) -> Result<(), FinalInputResponseCorrelationError> {
-        let mut requested = Vec::with_capacity(input_requests.members().len());
+        self.validate_supplied_against(input_requests)?;
+        if self.entries.len() != input_requests.members().len() {
+            return Err(FinalInputResponseCorrelationError::MissingResponse);
+        }
+        Ok(())
+    }
+
+    /// Validates every supplied answer against its issued descriptor, allowing
+    /// omissions. The caller must enforce any state and progress requirements
+    /// for partial retries.
+    pub fn validate_supplied_against(
+        &self,
+        input_requests: &ExactJsonObject,
+    ) -> Result<(), FinalInputResponseCorrelationError> {
+        let mut requested = BTreeMap::new();
         for member in input_requests.members() {
             let value = exact_json_to_serde(&member.value)
                 .map_err(|_| FinalInputResponseCorrelationError::InvalidInputRequest)?;
-            let request = serde_json::from_value::<FinalEmbeddedInputRequest>(value)
+            let request = FinalEmbeddedInputRequest::from_admitted_value(value)
                 .map_err(|_| FinalInputResponseCorrelationError::InvalidInputRequest)?;
-            requested.push((member.name.as_str(), request.response_kind()));
+            if requested
+                .insert(member.name.as_str(), request.response_contract()?)
+                .is_some()
+            {
+                return Err(FinalInputResponseCorrelationError::InvalidInputRequest);
+            }
         }
 
         for (key, response) in &self.entries {
-            let Some((_, kind)) = requested
-                .iter()
-                .find(|(requested_key, _)| *requested_key == key)
-            else {
+            let Some(contract) = requested.get(key.as_str()) else {
                 return Err(FinalInputResponseCorrelationError::UnknownResponseKey);
             };
-            if !response.matches_kind(*kind) {
-                return Err(FinalInputResponseCorrelationError::ResponseKindMismatch);
-            }
-        }
-        if self.entries.len() != requested.len() {
-            return Err(FinalInputResponseCorrelationError::MissingResponse);
+            contract.validate(response)?;
         }
         Ok(())
     }
@@ -445,6 +459,10 @@ pub enum FinalInputResponseCorrelationError {
     MissingResponse,
     /// A response did not match its request descriptor's selected result kind.
     ResponseKindMismatch,
+    /// An embedded sampling answer cannot be represented as admitted input.
+    InvalidSamplingContent,
+    /// Accepted form content violated the schema issued for that input.
+    InvalidFormContent,
     /// A state-only input-required result was retried with a present
     /// `inputResponses` member, including an explicitly empty map.
     StateOnlyInputResponses,
@@ -460,6 +478,10 @@ impl std::fmt::Display for FinalInputResponseCorrelationError {
             Self::ResponseKindMismatch => {
                 formatter.write_str("final input response does not match request kind")
             }
+            Self::InvalidSamplingContent => {
+                formatter.write_str("invalid sampling response content")
+            }
+            Self::InvalidFormContent => formatter.write_str("invalid form response content"),
             Self::StateOnlyInputResponses => formatter
                 .write_str("state-only final input-required result cannot accept input responses"),
         }
@@ -2119,8 +2141,7 @@ pub struct FinalEmptyNotificationParams {
 }
 
 /// Exact final `sampling/createMessage` parameters.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FinalCreateMessageParams {
     /// Required final request metadata.
     #[serde(rename = "_meta")]
@@ -2131,49 +2152,79 @@ pub struct FinalCreateMessageParams {
     #[serde(rename = "maxTokens")]
     pub max_tokens: JsonInteger,
     /// Optional system prompt.
-    #[serde(
-        rename = "systemPrompt",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "systemPrompt", skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     /// Optional sampling temperature.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
     /// Optional stopping sequences. Presence remains distinct from an empty list.
-    #[serde(
-        rename = "stopSequences",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "stopSequences", skip_serializing_if = "Option::is_none")]
     pub stop_sequences: Option<Vec<String>>,
     /// Optional model-selection preferences.
-    #[serde(
-        rename = "modelPreferences",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "modelPreferences", skip_serializing_if = "Option::is_none")]
     pub model_preferences: Option<crate::types::ModelPreferences>,
     /// Optional requested MCP context inclusion.
-    #[serde(
-        rename = "includeContext",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "includeContext", skip_serializing_if = "Option::is_none")]
     pub include_context: Option<IncludeContext>,
     /// Optional provider-specific metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Map<String, Value>>,
     /// Optional tools the model may call.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<crate::types::FinalTool>>,
     /// Optional tool-selection controls.
-    #[serde(
-        rename = "toolChoice",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "toolChoice", skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<crate::types::FinalToolChoice>,
+}
+
+// Both forms require an object and the same controls. Keep the original map
+// stream so duplicate members are rejected before any conversion to Value.
+// Only the full request can carry request authority in _meta.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FinalSamplingParamsWire {
+    #[serde(rename = "_meta", default, deserialize_with = "deserialize_present")]
+    meta: Option<OpenMetadata>,
+    messages: Vec<crate::types::FinalSamplingMessage>,
+    max_tokens: JsonInteger,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    system_prompt: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    temperature: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    stop_sequences: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "crate::types::deserialize_optional_wire_object")]
+    model_preferences: Option<crate::types::ModelPreferences>,
+    #[serde(default, deserialize_with = "deserialize_optional_string_discriminant")]
+    include_context: Option<IncludeContext>,
+    #[serde(default, deserialize_with = "crate::types::deserialize_optional_wire_object")]
+    metadata: Option<serde_json::Map<String, Value>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    tools: Option<Vec<crate::types::FinalTool>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    tool_choice: Option<crate::types::FinalToolChoice>,
+}
+
+impl<'de> Deserialize<'de> for FinalCreateMessageParams {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire: FinalSamplingParamsWire = crate::types::deserialize_wire_object(deserializer)?;
+        let Some(meta) = wire.meta else {
+            return Err(serde::de::Error::missing_field("_meta"));
+        };
+        Ok(Self {
+            meta,
+            messages: wire.messages,
+            max_tokens: wire.max_tokens,
+            system_prompt: wire.system_prompt,
+            temperature: wire.temperature,
+            stop_sequences: wire.stop_sequences,
+            model_preferences: wire.model_preferences,
+            include_context: wire.include_context,
+            metadata: wire.metadata,
+            tools: wire.tools,
+            tool_choice: wire.tool_choice,
+        })
+    }
 }
 
 /// Exact final `sampling/createMessage` complete payload.
@@ -2185,20 +2236,57 @@ pub struct FinalCreateMessageResult {
     /// Model name selected by the client.
     pub model: String,
     /// Generated message role.
+    #[serde(deserialize_with = "deserialize_string_discriminant")]
     pub role: crate::types::Role,
     /// Optional open sampling stop reason.
     #[serde(
         rename = "stopReason",
         default,
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null_string"
     )]
     pub stop_reason: Option<String>,
     /// Optional final metadata on this embedded MRTR input response value.
     ///
     /// This payload is not a JSON-RPC result envelope, so it deliberately
     /// carries no `resultType` discriminator.
-    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "_meta",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_input_metadata"
+    )]
     pub meta: Option<OpenMetadata>,
+}
+
+// A JSON unit variant can also deserialize from a single-key object.
+// Wire roles, actions and sampling modes require string discriminants.
+pub(crate) fn deserialize_string_discriminant<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    T::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(value))
+}
+
+pub(crate) fn deserialize_optional_string_discriminant<'de, D, T>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    deserialize_string_discriminant(deserializer).map(Some)
+}
+
+fn deserialize_optional_input_metadata<'de, D>(
+    deserializer: D,
+) -> Result<Option<OpenMetadata>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    OpenMetadata::deserialize(deserializer).map(Some)
 }
 
 /// Exact final `sampling/createMessage` input-required result.
@@ -2265,6 +2353,52 @@ pub enum FinalEmbeddedInputRequest {
 }
 
 impl FinalEmbeddedInputRequest {
+    /// Checks one answer before a resolver accepts it and advances to the next
+    /// input. Map-level callers must also correlate keys and enforce coverage.
+    pub fn validate_response(
+        &self,
+        response: &FinalEmbeddedInputResponse,
+    ) -> Result<(), FinalInputResponseCorrelationError> {
+        response.validate_for(
+            self.response_kind(),
+            self.form_schema(),
+            self.validate_for_input_requests()?.as_ref(),
+        )
+    }
+
+    // Public descriptor fields may have changed since decoding. Validate
+    // before binding an answer or admitting a worker's input transition.
+    pub(crate) fn validate_for_input_requests(
+        &self,
+    ) -> Result<Option<crate::sampling::SamplingToolOffer>, FinalInputResponseCorrelationError> {
+        match self {
+            Self::Sampling(params) => return params.validate_for_input_requests().map(Some),
+            Self::Roots(params) => params.validate(),
+            Self::Elicitation(params) => params.validate_mode(),
+        }
+        .map_err(|_| FinalInputResponseCorrelationError::InvalidInputRequest)?;
+        Ok(None)
+    }
+
+    fn form_schema(&self) -> Option<&AdmittedFinalFormSchema> {
+        match self {
+            Self::Elicitation(FinalEmbeddedElicitationParams::Form(params)) => {
+                Some(&params.requested_schema)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn response_contract(
+        &self,
+    ) -> Result<FinalInputContract, FinalInputResponseCorrelationError> {
+        Ok(FinalInputContract {
+            kind: self.response_kind(),
+            form: self.form_schema().cloned(),
+            offer: self.validate_for_input_requests()?,
+        })
+    }
+
     /// Returns the response kind that may answer this descriptor.
     #[must_use]
     pub const fn response_kind(&self) -> FinalEmbeddedInputKind {
@@ -2289,6 +2423,9 @@ impl Serialize for FinalEmbeddedInputRequest {
         let mut object = serde_json::Map::new();
         match self {
             Self::Sampling(params) => {
+                params
+                    .validate_for_input_requests()
+                    .map_err(serde::ser::Error::custom)?;
                 object.insert(
                     "method".to_owned(),
                     Value::String("sampling/createMessage".to_owned()),
@@ -2327,36 +2464,42 @@ impl<'de> Deserialize<'de> for FinalEmbeddedInputRequest {
     where
         D: Deserializer<'de>,
     {
-        let value = Value::deserialize(deserializer)?;
-        let (method, params) =
-            take_embedded_request_members(value).map_err(serde::de::Error::custom)?;
+        // Standalone decoding has no enclosing JSON-RPC admission pass.
+        // Check the original keys before a Value can collapse duplicates.
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        crate::jsonrpc::admit_raw_jsonrpc_document(
+            raw.get().as_bytes(),
+            fastmcp_core::limits::HARD_JSON_RPC_MAX_BODY_BYTES,
+        )
+        .map_err(serde::de::Error::custom)?;
+        let value = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+        Self::from_admitted_value(value).map_err(serde::de::Error::custom)
+    }
+}
+
+impl FinalEmbeddedInputRequest {
+    // The enclosing document must already have been checked for duplicate
+    // members and private JSON decoder tokens before conversion to Value.
+    pub(crate) fn from_admitted_value(value: Value) -> Result<Self, &'static str> {
+        let (method, params) = take_embedded_request_members(value)?;
         match method.as_str() {
             "sampling/createMessage" => {
-                let params = params.ok_or_else(|| {
-                    serde::de::Error::custom("sampling descriptor requires params")
-                })?;
-                serde_json::from_value(params)
-                    .map(Self::Sampling)
-                    .map_err(serde::de::Error::custom)
+                let params = params.ok_or("sampling descriptor requires params")?;
+                decode_embedded_sampling_params(params).map(Self::Sampling)
             }
             "roots/list" => {
                 let params = params.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-                let params: FinalEmbeddedRootsListParams =
-                    serde_json::from_value(params).map_err(serde::de::Error::custom)?;
-                params.validate().map_err(serde::de::Error::custom)?;
-                Ok(Self::Roots(params))
+                serde_json::from_value(params)
+                    .map(Self::Roots)
+                    .map_err(|_| "invalid roots parameters")
             }
             "elicitation/create" => {
-                let params = params.ok_or_else(|| {
-                    serde::de::Error::custom("elicitation descriptor requires params")
-                })?;
+                let params = params.ok_or("elicitation descriptor requires params")?;
                 serde_json::from_value(params)
                     .map(Self::Elicitation)
-                    .map_err(serde::de::Error::custom)
+                    .map_err(|_| "invalid elicitation parameters")
             }
-            _ => Err(serde::de::Error::custom(
-                "unsupported embedded input method",
-            )),
+            _ => Err("unsupported embedded input method"),
         }
     }
 }
@@ -2370,10 +2513,107 @@ fn take_embedded_request_members(value: Value) -> Result<(String, Option<Value>)
         .and_then(|value| value.as_str().map(str::to_owned))
         .ok_or("embedded input request requires a string method")?;
     let params = members.remove("params");
+    if params.as_ref().is_some_and(|value| !value.is_object()) {
+        return Err("embedded input params must be an object");
+    }
     if members.is_empty() {
         Ok((method, params))
     } else {
         Err("embedded input request has unknown envelope members")
+    }
+}
+
+// Serde can decode positional arrays as structs, tagged objects as unit
+// variants, and explicit null as an absent Option. Check the original shapes
+// before Task snapshots, notifications or MRTR lose that distinction. Never
+// recurse through arbitrary metadata or schema contents.
+pub(crate) fn decode_embedded_sampling_params(
+    params: Value,
+) -> Result<FinalEmbeddedCreateMessageParams, &'static str> {
+    let fields = params
+        .as_object()
+        .ok_or("sampling params must be an object")?;
+    if fields.values().any(Value::is_null) {
+        return Err("sampling parameters cannot be null");
+    }
+    if fields.get("includeContext").is_some_and(|v| !v.is_string()) {
+        return Err("sampling includeContext must be a string");
+    }
+    if let Some(choice) = fields.get("toolChoice")
+        && (!choice.is_object() || choice.get("mode").is_some_and(|mode| !mode.is_string()))
+    {
+        return Err("invalid sampling tool choice");
+    }
+    if let Some(tools) = fields.get("tools") {
+        let tools = tools.as_array().ok_or("sampling tools must be an array")?;
+        for tool in tools {
+            let tool = tool.as_object().ok_or("sampling tool must be an object")?;
+            if tool.values().any(Value::is_null)
+                || tool.get("annotations").is_some_and(|annotations| {
+                    annotations
+                        .as_object()
+                        .is_none_or(|fields| fields.values().any(Value::is_null))
+                })
+            {
+                return Err("invalid sampling tool fields");
+            }
+        }
+    }
+    if let Some(messages) = fields.get("messages").and_then(Value::as_array) {
+        for message in messages {
+            if !message.get("role").is_some_and(Value::is_string)
+                || message.get("_meta").is_some_and(|v| !v.is_object())
+            {
+                return Err("invalid sampling message");
+            }
+        }
+    }
+    if let Some(preferences) = fields.get("modelPreferences") {
+        let preferences = preferences
+            .as_object()
+            .ok_or("sampling model preferences must be an object")?;
+        if let Some(hints) = preferences.get("hints").and_then(Value::as_array) {
+            for hint in hints {
+                if !hint.is_object() || hint.get("name").is_some_and(|v| !v.is_string()) {
+                    return Err("invalid sampling model hint");
+                }
+            }
+        }
+    }
+    // ModelPreferences checks each decimal priority before conversion to f64.
+    let params: FinalEmbeddedCreateMessageParams =
+        serde_json::from_value(params).map_err(|_| "invalid sampling parameters")?;
+    params
+        .tool_offer()
+        .map_err(|_| "invalid sampling tools or history")?;
+    Ok(params)
+}
+
+/// Retain the issued form validator or tool offer when correlating replies.
+#[derive(Clone, Debug)]
+pub(crate) struct FinalInputContract {
+    kind: FinalEmbeddedInputKind,
+    form: Option<AdmittedFinalFormSchema>,
+    offer: Option<crate::sampling::SamplingToolOffer>,
+}
+
+impl PartialEq for FinalInputContract {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.offer == other.offer
+            && self.form.as_ref().map(AdmittedFinalFormSchema::schema)
+                == other.form.as_ref().map(AdmittedFinalFormSchema::schema)
+    }
+}
+
+impl Eq for FinalInputContract {}
+
+impl FinalInputContract {
+    pub(crate) fn validate(
+        &self,
+        response: &FinalEmbeddedInputResponse,
+    ) -> Result<(), FinalInputResponseCorrelationError> {
+        response.validate_for(self.kind, self.form.as_ref(), self.offer.as_ref())
     }
 }
 
@@ -2391,8 +2631,7 @@ pub enum FinalEmbeddedInputKind {
 }
 
 /// Exact final parameters for an embedded sampling descriptor.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FinalEmbeddedCreateMessageParams {
     /// Sampling conversation.
     pub messages: Vec<crate::types::FinalSamplingMessage>,
@@ -2400,58 +2639,94 @@ pub struct FinalEmbeddedCreateMessageParams {
     #[serde(rename = "maxTokens")]
     pub max_tokens: JsonInteger,
     /// Optional system prompt.
-    #[serde(
-        rename = "systemPrompt",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "systemPrompt", skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     /// Optional sampling temperature.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
     /// Optional stopping sequences.
-    #[serde(
-        rename = "stopSequences",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "stopSequences", skip_serializing_if = "Option::is_none")]
     pub stop_sequences: Option<Vec<String>>,
     /// Optional model-selection preferences.
-    #[serde(
-        rename = "modelPreferences",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "modelPreferences", skip_serializing_if = "Option::is_none")]
     pub model_preferences: Option<crate::types::ModelPreferences>,
     /// Optional requested MCP context inclusion.
-    #[serde(
-        rename = "includeContext",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "includeContext", skip_serializing_if = "Option::is_none")]
     pub include_context: Option<IncludeContext>,
     /// Optional provider-specific metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Map<String, Value>>,
     /// Optional tools the model may call.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<crate::types::FinalTool>>,
     /// Optional tool-selection controls.
-    #[serde(
-        rename = "toolChoice",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "toolChoice", skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<crate::types::FinalToolChoice>,
 }
 
+impl<'de> Deserialize<'de> for FinalEmbeddedCreateMessageParams {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire: FinalSamplingParamsWire = crate::types::deserialize_wire_object(deserializer)?;
+        if wire.meta.is_some() {
+            return Err(serde::de::Error::custom("embedded sampling forbids _meta"));
+        }
+        Ok(Self {
+            messages: wire.messages,
+            max_tokens: wire.max_tokens,
+            system_prompt: wire.system_prompt,
+            temperature: wire.temperature,
+            stop_sequences: wire.stop_sequences,
+            model_preferences: wire.model_preferences,
+            include_context: wire.include_context,
+            metadata: wire.metadata,
+            tools: wire.tools,
+            tool_choice: wire.tool_choice,
+        })
+    }
+}
+
 /// Bounded generic metadata permitted on an embedded roots descriptor.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct FinalEmbeddedRootsListParams {
     /// Generic inert metadata. It cannot carry final request authority.
-    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<OpenMetadata>,
+}
+
+impl Serialize for FinalEmbeddedRootsListParams {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.validate().map_err(serde::ser::Error::custom)?;
+        let mut map = serializer.serialize_map(Some(usize::from(self.meta.is_some())))?;
+        if let Some(meta) = &self.meta {
+            map.serialize_entry("_meta", meta)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for FinalEmbeddedRootsListParams {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            #[serde(
+                rename = "_meta",
+                default,
+                deserialize_with = "deserialize_optional_input_metadata"
+            )]
+            meta: Option<OpenMetadata>,
+        }
+
+        let wire: Wire = crate::types::deserialize_wire_object(deserializer)?;
+        let params = Self { meta: wire.meta };
+        params.validate().map_err(serde::de::Error::custom)?;
+        Ok(params)
+    }
 }
 
 impl FinalEmbeddedRootsListParams {
@@ -2470,7 +2745,8 @@ impl FinalEmbeddedRootsListParams {
         {
             return Err("embedded roots metadata cannot carry outer request authority");
         }
-        Ok(())
+        meta.validate_as_ordinary()
+            .map_err(|_| "invalid embedded roots metadata")
     }
 }
 
@@ -2483,20 +2759,29 @@ pub enum FinalEmbeddedElicitationParams {
     Url(FinalEmbeddedUrlElicitationParams),
 }
 
+impl FinalEmbeddedElicitationParams {
+    fn validate_mode(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Form(params) if params.mode != ElicitMode::Form => {
+                Err("form elicitation descriptor must use mode form")
+            }
+            Self::Url(params) if params.mode != ElicitMode::Url => {
+                Err("URL elicitation descriptor must use mode url")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 impl Serialize for FinalEmbeddedElicitationParams {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
+        self.validate_mode().map_err(serde::ser::Error::custom)?;
         match self {
-            Self::Form(params) if params.mode == ElicitMode::Form => params.serialize(serializer),
-            Self::Url(params) if params.mode == ElicitMode::Url => params.serialize(serializer),
-            Self::Form(_) => Err(serde::ser::Error::custom(
-                "form elicitation descriptor must use mode form",
-            )),
-            Self::Url(_) => Err(serde::ser::Error::custom(
-                "URL elicitation descriptor must use mode url",
-            )),
+            Self::Form(params) => params.serialize(serializer),
+            Self::Url(params) => params.serialize(serializer),
         }
     }
 }
@@ -2551,7 +2836,7 @@ pub struct FinalEmbeddedFormElicitationParams {
     pub message: String,
     /// Requested form schema.
     #[serde(rename = "requestedSchema")]
-    pub requested_schema: crate::schema::AdmittedFinalFormSchema,
+    pub requested_schema: AdmittedFinalFormSchema,
 }
 
 /// URL elicitation request parameters without legacy elicitation identity.
@@ -2582,6 +2867,35 @@ pub enum FinalEmbeddedInputResponse {
 }
 
 impl FinalEmbeddedInputResponse {
+    fn validate_for(
+        &self,
+        kind: FinalEmbeddedInputKind,
+        form: Option<&AdmittedFinalFormSchema>,
+        offer: Option<&crate::sampling::SamplingToolOffer>,
+    ) -> Result<(), FinalInputResponseCorrelationError> {
+        if !self.matches_kind(kind) {
+            return Err(FinalInputResponseCorrelationError::ResponseKindMismatch);
+        }
+        if let Self::Sampling(answer) = self {
+            let offer = offer.ok_or(FinalInputResponseCorrelationError::InvalidInputRequest)?;
+            return answer.validate_for_input_responses(offer);
+        }
+        let Some(schema) = form else {
+            return Ok(());
+        };
+        let Self::Elicitation(answer) = self else {
+            return Err(FinalInputResponseCorrelationError::ResponseKindMismatch);
+        };
+        // A decline or cancellation has no submitted form to validate.
+        let Some(content) = &answer.content else {
+            return Ok(());
+        };
+        let invalid = FinalInputResponseCorrelationError::InvalidFormContent;
+        // ElicitContentValue rejects non-finite numbers during serialization.
+        let value = serde_json::to_value(content).map_err(|_| invalid)?;
+        schema.validate(&value).map_err(|_| invalid)
+    }
+
     /// Returns whether this response can answer the supplied descriptor kind.
     #[must_use]
     pub fn matches_kind(&self, kind: FinalEmbeddedInputKind) -> bool {
@@ -2634,7 +2948,13 @@ impl<'de> Deserialize<'de> for FinalEmbeddedInputResponse {
                 .map(Self::Sampling)
                 .map_err(serde::de::Error::custom);
         }
-        if object.contains_key("roots") {
+        if let Some(roots) = object.get("roots") {
+            if !roots
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_object))
+            {
+                return Err(serde::de::Error::custom("roots must be an array of objects"));
+            }
             return serde_json::from_value(value)
                 .map(Self::Roots)
                 .map_err(serde::de::Error::custom);
@@ -2663,6 +2983,7 @@ pub struct FinalEmbeddedRootsListResult {
 #[serde(deny_unknown_fields)]
 pub struct FinalEmbeddedElicitationResult {
     /// User action.
+    #[serde(deserialize_with = "deserialize_string_discriminant")]
     pub action: ElicitAction,
     /// Optional submitted form data.
     #[serde(
@@ -5212,24 +5533,35 @@ enum FinalMethodResult<T> {
     },
 }
 
-fn decode_final_tools_call(input: &str) -> Result<FinalCoreResult, CoreDispatchError> {
-    let ExactJsonValue::Object(wire) =
-        crate::result::parse_exact_json(input).map_err(|_| CoreDispatchError::InvalidResult {
-            era: ProtocolEra::Modern2026,
-            method: TOOLS_CALL,
-        })?
-    else {
-        return Err(CoreDispatchError::InvalidResult {
-            era: ProtocolEra::Modern2026,
-            method: TOOLS_CALL,
-        });
+// Inspect the discriminator on the same bounded object consumed by the
+// method decoder. A separate Value would parse and allocate the entire
+// result before admission, even for a rejected response.
+fn parse_final_method_object(
+    method: &'static str,
+    input: &str,
+) -> Result<ExactJsonObject, CoreDispatchError> {
+    let invalid = CoreDispatchError::InvalidResult {
+        era: ProtocolEra::Modern2026,
+        method,
+    };
+    let wire = match parse_exact_result_object(input) {
+        Ok(wire) => wire,
+        Err(error)
+            if method != TOOLS_CALL
+                && error.kind() != crate::result::ResultDecodeErrorKind::InvalidJson =>
+        {
+            return Err(error.into());
+        }
+        Err(_) => return Err(invalid),
     };
     if wire.get("serverInfo").is_some() {
-        return Err(CoreDispatchError::InvalidResult {
-            era: ProtocolEra::Modern2026,
-            method: TOOLS_CALL,
-        });
+        return Err(invalid);
     }
+    Ok(wire)
+}
+
+fn decode_final_tools_call(input: &str) -> Result<FinalCoreResult, CoreDispatchError> {
+    let wire = parse_final_method_object(TOOLS_CALL, input)?;
     if matches!(
         wire.get("resultType"),
         Some(ExactJsonValue::String(result_type)) if result_type == "task"
@@ -5248,9 +5580,9 @@ fn decode_final_tools_call(input: &str) -> Result<FinalCoreResult, CoreDispatchE
             return Err(CoreDispatchError::FeatureUnavailable { feature: "tasks" });
         }
     }
-    decode_final_complete_or_input_required(
+    decode_admitted_final_method(
         TOOLS_CALL,
-        input,
+        wire,
         &["content", "isError", "structuredContent"],
     )
     .map(|result| match result {
@@ -5281,31 +5613,26 @@ fn decode_final_complete_or_input_required<T: DeserializeOwned>(
     input: &str,
     known_names: &[&str],
 ) -> Result<FinalMethodResult<T>, CoreDispatchError> {
-    let wire: Value =
-        serde_json::from_str(input).map_err(|_| CoreDispatchError::InvalidResult {
-            era: ProtocolEra::Modern2026,
-            method,
-        })?;
-    if wire
-        .as_object()
-        .is_some_and(|object| object.contains_key("serverInfo"))
-    {
-        return Err(CoreDispatchError::InvalidResult {
-            era: ProtocolEra::Modern2026,
-            method,
-        });
-    }
-    if wire.get("resultType").and_then(Value::as_str) == Some("task") {
+    let wire = parse_final_method_object(method, input)?;
+    if matches!(wire.get("resultType"), Some(ExactJsonValue::String(kind)) if kind == "task") {
         return Err(CoreDispatchError::UnexpectedFinalResultType { method });
     }
+    decode_admitted_final_method(method, wire, known_names)
+}
+
+fn decode_admitted_final_method<T: DeserializeOwned>(
+    method: &'static str,
+    wire: ExactJsonObject,
+    known_names: &[&str],
+) -> Result<FinalMethodResult<T>, CoreDispatchError> {
     let metadata_role = if method == SUBSCRIPTIONS_LISTEN {
         FinalResultMetadataRole::SubscriptionsListen
     } else {
         FinalResultMetadataRole::Ordinary
     };
-    let (decoded, diagnostic) = decode_peer_result_for_era_with_metadata_role(
-        input,
-        ProtocolEra::Modern2026,
+    let (decoded, diagnostic) = decode_admitted_peer_result(
+        wire,
+        ProtocolEra::Modern2026.into(),
         &CoreResultDiscriminatorPolicy,
         metadata_role,
     )?;
@@ -6264,7 +6591,12 @@ pub struct CreateMessageParams {
     )]
     pub stop_sequences: Vec<String>,
     /// Model preferences/hints.
-    #[serde(rename = "modelPreferences", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "modelPreferences",
+        default,
+        deserialize_with = "crate::types::deserialize_optional_wire_object",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub model_preferences: Option<ModelPreferences>,
     /// Include context from MCP servers.
     #[serde(rename = "includeContext", skip_serializing_if = "Option::is_none")]
@@ -6275,6 +6607,64 @@ pub struct CreateMessageParams {
     /// Request metadata.
     #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<RequestMeta>,
+}
+
+/// Project an exact legacy request into the bounded host API. Request
+/// metadata belongs to the transport, distinct from provider metadata.
+impl TryFrom<CreateMessageParams> for fastmcp_core::SamplingRequest {
+    type Error = fastmcp_core::McpError;
+
+    fn try_from(params: CreateMessageParams) -> Result<Self, Self::Error> {
+        use fastmcp_core::{
+            SamplingIncludeContext, SamplingModelHint, SamplingModelPreferences,
+            SamplingRequestMessage,
+        };
+
+        let max_tokens = params.max_tokens.as_u32().ok_or_else(|| {
+            fastmcp_core::McpError::invalid_params("Sampling maxTokens must fit a u32 token budget")
+        })?;
+        if params
+            .model_preferences
+            .as_ref()
+            .is_some_and(|prefs| !prefs.valid_priorities())
+        {
+            return Err(fastmcp_core::McpError::invalid_params(
+                "Invalid sampling model priority",
+            ));
+        }
+        let messages = params
+            .messages
+            .into_iter()
+            .map(|message| SamplingRequestMessage {
+                role: message.role.into(),
+                content: message.content.into(),
+            })
+            .collect();
+        let model_preferences = params.model_preferences.map(|prefs| SamplingModelPreferences {
+            hints: prefs
+                .hints
+                .into_iter()
+                .map(|hint| SamplingModelHint { name: hint.name })
+                .collect(),
+            cost_priority: prefs.cost_priority,
+            speed_priority: prefs.speed_priority,
+            intelligence_priority: prefs.intelligence_priority,
+        });
+        Ok(Self {
+            messages,
+            max_tokens,
+            system_prompt: params.system_prompt,
+            temperature: params.temperature,
+            stop_sequences: params.stop_sequences,
+            model_preferences,
+            include_context: params.include_context.map(|context| match context {
+                IncludeContext::None => SamplingIncludeContext::None,
+                IncludeContext::ThisServer => SamplingIncludeContext::ThisServer,
+                IncludeContext::AllServers => SamplingIncludeContext::AllServers,
+            }),
+            metadata: params.metadata,
+        })
+    }
 }
 
 impl CreateMessageParams {
@@ -6593,12 +6983,41 @@ pub enum ElicitContentValue {
     Bool(bool),
     /// Arbitrary-width JSON integer value.
     Int(JsonInteger),
-    /// Float value.
-    Float(f64),
+    /// Finite floating-point value.
+    Float(#[serde(serialize_with = "serialize_elicitation_float")] f64),
+    /// A form number whose decimal representation would change
+    /// if converted to a floating-point value.
+    Decimal(serde_json::Number),
     /// String value.
     String(String),
     /// Array of strings (for multi-select).
     StringArray(Vec<String>),
+}
+
+fn serialize_elicitation_float<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    if !value.is_finite() {
+        return Err(serde::ser::Error::custom("non-finite elicitation number"));
+    }
+    serializer.serialize_f64(*value)
+}
+
+impl ElicitContentValue {
+    // Embedded MRTR values and handler-facing ElicitResult share this rule.
+    // Narrow only when serialization gives back the same decimal number.
+    fn from_number(number: serde_json::Number) -> Self {
+        if let Ok(integer) = number.as_str().parse::<JsonInteger>() {
+            Self::Int(integer)
+        } else if let Some(float) = number.as_f64()
+            && serde_json::Number::from_f64(float).as_ref() == Some(&number)
+        {
+            Self::Float(float)
+        } else {
+            Self::Decimal(number)
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for ElicitContentValue {
@@ -6635,8 +7054,26 @@ impl<'de> Deserialize<'de> for ElicitContentValue {
                 Ok(ElicitContentValue::Int(JsonInteger::from(value)))
             }
 
+            fn visit_i128<E: serde::de::Error>(self, value: i128) -> Result<Self::Value, E> {
+                value
+                    .to_string()
+                    .parse()
+                    .map(ElicitContentValue::Int)
+                    .map_err(E::custom)
+            }
+
+            fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<Self::Value, E> {
+                value
+                    .to_string()
+                    .parse()
+                    .map(ElicitContentValue::Int)
+                    .map_err(E::custom)
+            }
+
             fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                Ok(ElicitContentValue::Float(value))
+                serde_json::Number::from_f64(value)
+                    .map(ElicitContentValue::from_number)
+                    .ok_or_else(|| E::custom("non-finite elicitation number"))
             }
 
             fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
@@ -6662,27 +7099,27 @@ impl<'de> Deserialize<'de> for ElicitContentValue {
             where
                 A: serde::de::MapAccess<'de>,
             {
-                // The arbitrary-precision magic map is the only object shape
-                // an elicitation value can take; classify its number lexeme
-                // as an exact integer first, then as a float.
+                // serde_json delivers arbitrary-precision tokens through a
+                // private map when no primitive visitor can retain the value.
                 let Some(key) = map.next_key::<std::borrow::Cow<'_, str>>()? else {
                     return Err(serde::de::Error::custom(
                         "elicitation value cannot be an object",
                     ));
                 };
-                if key != "$serde_json::private::Number" && key != "$serde_json::private::RawValue"
-                {
+                if key != SERDE_JSON_NUMBER_TOKEN && key != SERDE_JSON_RAW_VALUE_TOKEN {
                     return Err(serde::de::Error::custom(
                         "elicitation value cannot be an object",
                     ));
                 }
                 let lexeme = map.next_value::<std::borrow::Cow<'_, str>>()?;
-                if let Ok(integer) = lexeme.parse::<JsonInteger>() {
-                    return Ok(ElicitContentValue::Int(integer));
+                if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "elicitation value cannot be an object",
+                    ));
                 }
                 lexeme
-                    .parse::<f64>()
-                    .map(ElicitContentValue::Float)
+                    .parse::<serde_json::Number>()
+                    .map(ElicitContentValue::from_number)
                     .map_err(|_| serde::de::Error::custom("invalid elicitation number"))
             }
         }
@@ -6748,6 +7185,7 @@ impl<T: Into<ElicitContentValue>> From<Option<T>> for ElicitContentValue {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ElicitResult {
     /// The user action in response to the elicitation.
+    #[serde(deserialize_with = "deserialize_string_discriminant")]
     pub action: ElicitAction,
     /// The submitted form data, only present when action is "accept" in form mode.
     /// Contains values matching the requested schema.
@@ -7171,6 +7609,312 @@ mod tests {
     }
 
     #[test]
+    fn direct_embedded_requests_check_original_members_before_value_conversion() {
+        let wire = r#"{
+            "params":{
+                "messages":[{"role":"user","content":{"type":"text","text":"hi"}}],
+                "maxTokens":8,
+                "tools":[{
+                    "name":"echo","inputSchema":{"type":"object","default":null},
+                    "annotations":{"readOnlyHint":false}
+                }]
+            },
+            "method":"sampling/createMessage"
+        }"#;
+        let accepted: FinalEmbeddedInputRequest = serde_json::from_str(wire).unwrap();
+        let baseline: Value = serde_json::from_str(wire).unwrap();
+        assert_eq!(serde_json::to_value(&accepted).unwrap(), baseline);
+        for (field, repeated) in [
+            (r#""method":"#, r#""method":"roots/list","method":"#),
+            (r#""params":"#, r#""params":{},"params":"#),
+            (r#""maxTokens":"#, r#""maxTokens":0,"max\u0054okens":"#),
+            (r#""name":"#, r#""name":"first","name":"#),
+            (
+                r#""readOnlyHint":"#,
+                r#""readOnlyHint":true,"readOnly\u0048int":"#,
+            ),
+        ] {
+            let duplicate = wire.replacen(field, repeated, 1);
+            // The old Value-first path erased precisely the extra field.
+            assert_eq!(serde_json::from_str::<Value>(&duplicate).unwrap(), baseline);
+            assert!(serde_json::from_str::<FinalEmbeddedInputRequest>(&duplicate).is_err());
+            assert!(
+                serde_json::from_slice::<FinalEmbeddedInputRequest>(duplicate.as_bytes()).is_err()
+            );
+        }
+        let retained: FinalEmbeddedInputRequest = serde_json::from_value(baseline.clone()).unwrap();
+        assert_eq!(serde_json::to_value(retained).unwrap(), baseline);
+    }
+
+    #[test]
+    fn direct_sampling_params_require_named_fields_and_distinct_metadata() {
+        use serde_json::json;
+
+        let messages = json!([{"role":"user","content":{"type":"text","text":"ask"}}]);
+        let embedded = json!({"messages":messages,"maxTokens":8,"metadata":{"nested":null}});
+        let mut full = embedded.clone();
+        full["_meta"] = json!({});
+        let accepted: FinalEmbeddedCreateMessageParams =
+            serde_json::from_str(&embedded.to_string()).unwrap();
+        let request: FinalCreateMessageParams = serde_json::from_value(full.clone()).unwrap();
+        assert!(serde_json::from_value::<FinalEmbeddedCreateMessageParams>(full.clone()).is_err());
+        assert!(serde_json::from_value::<FinalCreateMessageParams>(embedded.clone()).is_err());
+        for bad in [
+            json!([messages, 8]),
+            json!([{}, messages, 8]),
+            json!({"_meta":null,"messages":messages,"maxTokens":8}),
+            json!({"_meta":[],"messages":messages,"maxTokens":8}),
+        ] {
+            let raw = bad.to_string();
+            assert!(serde_json::from_str::<FinalEmbeddedCreateMessageParams>(&raw).is_err());
+            assert!(serde_json::from_str::<FinalCreateMessageParams>(&raw).is_err());
+            assert!(
+                serde_json::from_value::<FinalEmbeddedCreateMessageParams>(bad.clone()).is_err()
+            );
+            assert!(serde_json::from_value::<FinalCreateMessageParams>(bad).is_err());
+        }
+        let duplicate = r#"{"messages":[],"maxTokens":8,"maxTokens":8}"#;
+        assert!(serde_json::from_str::<FinalEmbeddedCreateMessageParams>(duplicate).is_err());
+        let duplicate = r#"{"_meta":{},"_meta":{},"messages":[],"maxTokens":8}"#;
+        assert!(serde_json::from_str::<FinalCreateMessageParams>(duplicate).is_err());
+        assert_eq!(serde_json::to_value(accepted).unwrap(), embedded);
+        assert_eq!(serde_json::to_value(request).unwrap(), full);
+    }
+
+    #[test]
+    fn final_catalog_and_sampling_share_tool_shape_admission() {
+        use serde_json::json;
+
+        let params = json!({"_meta":{
+            "io.modelcontextprotocol/protocolVersion":FINAL_PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientCapabilities":{}
+        }});
+        let request = CoreRequest::decode(ProtocolEra::Modern2026, TOOLS_LIST, Some(&params))
+            .expect("modern tools/list");
+        let valid = json!({
+            "name":"echo","inputSchema":{"type":"object","default":null},
+            "annotations":{"readOnlyHint":false}
+        });
+        let catalog = |tool: &Value| {
+            request.decode_result(
+                &json!({
+                    "resultType":"complete","tools":[tool],"ttlMs":0,"cacheScope":"private"
+                })
+                .to_string(),
+            )
+        };
+        let baseline = catalog(&valid).unwrap();
+        let sampling = |tool: &Value| {
+            json!({
+                "messages":[{"role":"user","content":{"type":"text","text":"hello"}}],
+                "maxTokens":8,"tools":[tool]
+            })
+        };
+        for (path, replacement) in [
+            ("", json!(["echo", "", "", [], {"type":"object"}])),
+            ("/annotations", json!([])),
+            ("/annotations", Value::Null),
+            ("/annotations/readOnlyHint", Value::Null),
+        ] {
+            let mut malformed = valid.clone();
+            *malformed.pointer_mut(path).unwrap() = replacement;
+            assert!(matches!(
+                catalog(&malformed),
+                Err(CoreDispatchError::InvalidResult {
+                    method: TOOLS_LIST,
+                    ..
+                })
+            ));
+            for (tool, allowed) in [(&malformed, false), (&valid, true)] {
+                let mut input = sampling(tool);
+                let direct =
+                    serde_json::from_value::<FinalEmbeddedCreateMessageParams>(input.clone());
+                assert_eq!(direct.is_ok(), allowed);
+                let wrapped = serde_json::from_value::<FinalEmbeddedInputRequest>(json!({
+                    "method":"sampling/createMessage","params":input
+                }));
+                assert_eq!(wrapped.is_ok(), allowed);
+                input["_meta"] = json!({});
+                assert_eq!(
+                    serde_json::from_value::<FinalCreateMessageParams>(input).is_ok(),
+                    allowed
+                );
+            }
+            assert_eq!(
+                catalog(&valid).unwrap().encode().unwrap(),
+                baseline.encode().unwrap()
+            );
+        }
+        let CoreResult::Final(FinalCoreResult::ToolsList { result, .. }) = baseline else {
+            panic!("expected the admitted tools/list catalog");
+        };
+        assert_eq!(serde_json::to_value(&result.payload.tools[0]).unwrap(), valid);
+    }
+
+    #[test]
+    fn direct_sampling_controls_preserve_valid_defaults_and_reject_malformed_fields() {
+        use crate::sampling::{SamplingToolLoop, SamplingToolLoopLimits};
+        use serde_json::json;
+
+        let baseline = json!({
+            "messages":[{"role":"user","content":{"type":"text","text":"ask"}}],
+            "maxTokens":8,
+            "systemPrompt":"","temperature":0.5,"stopSequences":[],
+            "modelPreferences":{"hints":[{},{"name":""}]},
+            "metadata":{"nested":null},"includeContext":"none",
+            "tools":[{"name":"read","inputSchema":{"type":"object"}}]
+        });
+        for choice in [
+            None,
+            Some(json!({})),
+            Some(json!({"mode":"auto"})),
+            Some(json!({"mode":"none"})),
+            Some(json!({"mode":"required"})),
+        ] {
+            let mut value = baseline.clone();
+            if let Some(choice) = choice {
+                value["toolChoice"] = choice;
+            }
+            let direct: FinalEmbeddedCreateMessageParams =
+                serde_json::from_value(value.clone()).unwrap();
+            let run = SamplingToolLoop::new(direct, SamplingToolLoopLimits::default()).unwrap();
+            assert_eq!(serde_json::to_value(run.request().unwrap()).unwrap(), value);
+            value["_meta"] = json!({});
+            let full: FinalCreateMessageParams = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(full).unwrap(), value);
+        }
+        let reject = |mut value: Value| {
+            let embedded =
+                serde_json::from_value::<FinalEmbeddedCreateMessageParams>(value.clone());
+            assert!(embedded.is_err(), "{value}");
+            let raw = value.to_string();
+            assert!(serde_json::from_str::<FinalEmbeddedCreateMessageParams>(&raw).is_err());
+            value["_meta"] = json!({});
+            assert!(serde_json::from_str::<FinalCreateMessageParams>(&value.to_string()).is_err());
+            assert!(serde_json::from_value::<FinalCreateMessageParams>(value).is_err());
+        };
+        for key in [
+            "systemPrompt",
+            "temperature",
+            "stopSequences",
+            "modelPreferences",
+            "metadata",
+            "includeContext",
+            "tools",
+            "toolChoice",
+        ] {
+            let mut invalid = baseline.clone();
+            invalid[key] = Value::Null;
+            reject(invalid);
+        }
+        for choice in [
+            json!([]),
+            json!(["required"]),
+            json!({"mode":null}),
+            json!({"mode":{"required":null}}),
+            json!({"mode":"sometimes"}),
+        ] {
+            let mut invalid = baseline.clone();
+            invalid["toolChoice"] = choice;
+            reject(invalid);
+        }
+        for (key, bad) in [
+            ("includeContext", json!({"allServers":null})),
+            ("modelPreferences", json!([])),
+            ("modelPreferences", json!({"hints":[["name"]]})),
+        ] {
+            let mut invalid = baseline.clone();
+            invalid[key] = bad;
+            reject(invalid);
+        }
+    }
+
+    #[test]
+    fn sampling_params_validate_priorities_on_direct_and_embedded_paths() {
+        for (preferences, accepted) in [("{}", true), ("null", false)] {
+            let raw =
+                format!(r#"{{"messages":[],"maxTokens":8,"modelPreferences":{preferences}}}"#);
+            assert_eq!(
+                serde_json::from_str::<CreateMessageParams>(&raw).is_ok(),
+                accepted
+            );
+            assert_eq!(
+                serde_json::from_str::<FinalEmbeddedCreateMessageParams>(&raw).is_ok(),
+                accepted
+            );
+            let mut value: Value = serde_json::from_str(&raw).unwrap();
+            value["_meta"] = serde_json::json!({});
+            assert_eq!(
+                serde_json::from_value::<FinalCreateMessageParams>(value).is_ok(),
+                accepted
+            );
+        }
+        for (priority, accepted) in [
+            ("1.0", true),
+            ("1.00000000000000000000001", false),
+            ("5e-324", true),
+            ("1e-324", false),
+            ("null", false),
+        ] {
+            let raw = format!(
+                r#"{{"messages":[{{"role":"user","content":{{"type":"text","text":"hi"}}}}],
+                    "maxTokens":8,"modelPreferences":{{"speedPriority":{priority}}}}}"#
+            );
+            let legacy = serde_json::from_str::<CreateMessageParams>(&raw);
+            assert_eq!(legacy.is_ok(), accepted, "{priority}");
+            let direct = serde_json::from_str::<FinalEmbeddedCreateMessageParams>(&raw);
+            assert_eq!(direct.is_ok(), accepted, "{priority}");
+            let mut value: Value = serde_json::from_str(&raw).unwrap();
+            let embedded = decode_embedded_sampling_params(value.clone());
+            assert_eq!(embedded.is_ok(), accepted, "{priority}");
+            value["_meta"] = serde_json::json!({});
+            let full = serde_json::from_value::<FinalCreateMessageParams>(value);
+            assert_eq!(full.is_ok(), accepted, "{priority}");
+            if accepted {
+                let mut edited = legacy.unwrap();
+                let admitted = fastmcp_core::SamplingRequest::try_from(edited.clone()).unwrap();
+                assert_eq!(
+                    admitted.model_preferences.unwrap().speed_priority,
+                    priority.parse::<f64>().ok()
+                );
+                for invalid in [f64::NAN, -f64::EPSILON, 1.0 + f64::EPSILON] {
+                    edited.model_preferences.as_mut().unwrap().speed_priority = Some(invalid);
+                    assert_eq!(
+                        fastmcp_core::SamplingRequest::try_from(edited.clone())
+                            .unwrap_err()
+                            .code,
+                        fastmcp_core::McpErrorCode::InvalidParams
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_sampling_budget_converts_the_full_unsigned_range() {
+        for (source, expected) in [
+            ("-1", None),
+            ("0", Some(0)),
+            ("2147483648.0", Some(2_147_483_648)),
+            ("42949672950e-1", Some(u32::MAX)),
+            ("4294967296", None),
+            ("1e1000", None),
+        ] {
+            let wire = format!(r#"{{"messages":[],"maxTokens":{source}}}"#);
+            let params: CreateMessageParams = serde_json::from_str(&wire).unwrap();
+            let converted = fastmcp_core::SamplingRequest::try_from(params);
+            if let Some(tokens) = expected {
+                assert_eq!(converted.unwrap().max_tokens, tokens);
+            } else {
+                assert_eq!(
+                    converted.unwrap_err().code,
+                    fastmcp_core::McpErrorCode::InvalidParams
+                );
+            }
+        }
+    }
+
+    #[test]
     fn legacy_sampling_params_preserve_huge_signed_max_tokens() {
         for (wire, expected_max_tokens) in [
             (
@@ -7260,6 +8004,424 @@ mod tests {
             serde_json::from_str::<FinalEmbeddedCreateMessageParams>(embedded_fractional).is_err(),
             "changing only embedded final maxTokens from a huge integer to a fraction must reject"
         );
+    }
+
+    #[test]
+    fn embedded_roots_metadata_has_the_same_limits_on_input_and_output() {
+        use serde_json::json;
+
+        let valid = json!({"_meta":{"com.example/hint":1}});
+        let params: FinalEmbeddedRootsListParams = serde_json::from_value(valid.clone()).unwrap();
+        let request = FinalEmbeddedInputRequest::Roots(params.clone());
+        let wire = json!({"method":"roots/list","params":valid});
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        for (key, value) in [
+            (FINAL_PROTOCOL_VERSION_META_KEY, json!(FINAL_PROTOCOL_VERSION)),
+            (FINAL_CLIENT_CAPABILITIES_META_KEY, json!({})),
+            ("io.modelcontextprotocol/serverInfo", json!(false)),
+            ("io.modelcontextprotocol/future", json!(1)),
+        ] {
+            let mut edited = params.clone();
+            edited.meta = Some(
+                OpenMetadata::try_from_notification_entries([(key.to_owned(), value.clone())])
+                    .unwrap(),
+            );
+            let invalid = json!({"_meta":{(key):value}});
+            assert!(
+                serde_json::from_value::<FinalEmbeddedRootsListParams>(invalid.clone()).is_err()
+            );
+            let embedded = json!({"method":"roots/list","params":invalid});
+            assert!(serde_json::from_value::<FinalEmbeddedInputRequest>(embedded).is_err());
+            assert!(serde_json::to_string(&edited).is_err());
+            assert!(serde_json::to_value(FinalEmbeddedInputRequest::Roots(edited)).is_err());
+        }
+        for invalid in [
+            json!([]),
+            json!([{}]),
+            json!({"_meta":null}),
+            json!({"_meta":[]}),
+        ] {
+            assert!(serde_json::from_value::<FinalEmbeddedRootsListParams>(invalid).is_err());
+        }
+        let decoded: FinalEmbeddedInputRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+    }
+
+    #[test]
+    fn embedded_input_requests_preserve_valid_shapes_and_refuse_lossy_conversions() {
+        use serde_json::json;
+
+        let decode = serde_json::from_value::<FinalEmbeddedInputRequest>;
+        assert!(decode(json!({"method":"roots/list"})).is_ok());
+        assert!(decode(json!({"method":"roots/list","params":{}})).is_ok());
+        for params in [json!([]), Value::Null, json!({"_meta":null})] {
+            assert!(decode(json!({"method":"roots/list","params":params})).is_err());
+        }
+        let valid = json!({
+            "method":"sampling/createMessage",
+            "params":{
+                "messages":[{"role":"user","content":{"type":"text","text":"hello"},"_meta":{}}],
+                "maxTokens":16,
+                "metadata":{"tools":null,"choice":[1,2]},
+                "tools":[{
+                    "name":"echo","inputSchema":{"type":"object","default":null},
+                    "annotations":{"readOnlyHint":true}
+                }],
+                "toolChoice":{"mode":"auto"},
+                "includeContext":"none",
+                "modelPreferences":{"hints":[{"name":"preferred"}],"costPriority":0.5}
+            }
+        });
+        let original = decode(valid.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&original).unwrap(), valid);
+        for (path, replacement) in [
+            ("/params", json!([[],16])),
+            (
+                "/params/messages/0",
+                json!(["user",{"type":"text","text":"hello"}]),
+            ),
+            ("/params/messages/0/role", json!({"user":null})),
+            ("/params/messages/0/_meta", Value::Null),
+            (
+                "/params/tools/0",
+                json!(["echo",null,null,null,{"type":"object"}]),
+            ),
+            ("/params/tools/0/annotations", json!([])),
+            ("/params/tools/0/annotations/readOnlyHint", Value::Null),
+            ("/params/toolChoice", json!(["auto"])),
+            ("/params/toolChoice/mode", json!({"auto":null})),
+            ("/params/toolChoice/mode", Value::Null),
+            ("/params/includeContext", json!({"none":null})),
+            ("/params/modelPreferences", json!([])),
+            ("/params/modelPreferences/hints/0", json!(["preferred"])),
+            ("/params/modelPreferences/hints/0/name", Value::Null),
+            ("/params/modelPreferences/costPriority", Value::Null),
+        ] {
+            let mut malformed = valid.clone();
+            *malformed.pointer_mut(path).unwrap() = replacement;
+            assert!(decode(malformed).is_err(), "{path}");
+        }
+        for field in [
+            "tools",
+            "toolChoice",
+            "includeContext",
+            "metadata",
+            "modelPreferences",
+            "temperature",
+            "systemPrompt",
+            "stopSequences",
+        ] {
+            let mut malformed = valid.clone();
+            malformed["params"][field] = Value::Null;
+            assert!(decode(malformed).is_err(), "{field}");
+        }
+        for name in ["costPriority", "speedPriority", "intelligencePriority"] {
+            for (lexeme, allowed) in [
+                ("-0.0", true),
+                ("1.000", true),
+                ("0.9999999999999999999999999", true),
+                ("1.0000000000000000000000001", false),
+                ("-1e-1000", false),
+                ("0e-1000", true),
+                ("1e-1000", false),
+                ("5e-324", true),
+                ("1e-324", false),
+            ] {
+                let mut candidate = valid.clone();
+                candidate["params"]["modelPreferences"][name] =
+                    serde_json::from_str::<Value>(lexeme).unwrap();
+                assert_eq!(decode(candidate).is_ok(), allowed, "{name} = {lexeme}");
+            }
+        }
+        let replay = decode(valid.clone()).unwrap();
+        assert_eq!(serde_json::to_value(replay).unwrap(), valid);
+    }
+
+    #[test]
+    fn embedded_answers_require_wire_objects_and_string_discriminants() {
+        use serde_json::json;
+
+        let decode = serde_json::from_value::<FinalEmbeddedInputResponse>;
+        let sampling = json!({
+            "role":"assistant","model":"m","content":{"type":"text","text":"done"}
+        });
+        assert!(decode(sampling.clone()).is_ok());
+        for (name, value) in [
+            ("role", json!({"assistant":null})),
+            ("stopReason", Value::Null),
+            ("_meta", Value::Null),
+        ] {
+            let mut malformed = sampling.clone();
+            malformed[name] = value;
+            assert!(decode(malformed).is_err(), "{name}");
+        }
+        for action in ["accept", "cancel", "decline"] {
+            assert!(decode(json!({"action":action})).is_ok());
+            assert!(decode(json!({"action":{(action):null}})).is_err());
+        }
+        assert!(decode(json!({"roots":[{"uri":"file:///a","name":"a"}]})).is_ok());
+        assert!(decode(json!({"roots":[["file:///a","a"]]})).is_err());
+    }
+
+    #[test]
+    fn form_retry_validates_the_issued_schema_without_rounding() {
+        let ExactJsonValue::Object(requests) = crate::result::parse_exact_json(
+            r#"{"form":{"method":"elicitation/create","params":{
+                "message":"Choose a quantity","requestedSchema":{
+                    "type":"object","properties":{"quantity":{"type":"number","maximum":1}},
+                    "required":["quantity"]
+                }
+            }}}"#,
+        )
+        .unwrap() else {
+            panic!("expected an input request map");
+        };
+        for (quantity, accepted) in [
+            ("1", true),
+            ("0.99999999999999999999999", true),
+            ("1.00000000000000000000001", false),
+            ("1e400", false),
+            ("18446744073709551617", false),
+        ] {
+            let wire =
+                format!(r#"{{"form":{{"action":"accept","content":{{"quantity":{quantity}}}}}}}"#);
+            let answers: FinalInputResponses = serde_json::from_str(&wire).unwrap();
+            let before = serde_json::to_value(&answers).unwrap();
+            assert_eq!(before, serde_json::from_str::<Value>(&wire).unwrap());
+            let expected = if accepted {
+                Ok(())
+            } else {
+                Err(FinalInputResponseCorrelationError::InvalidFormContent)
+            };
+            assert_eq!(answers.validate_against(&requests), expected, "{wire}");
+            assert_eq!(serde_json::to_value(&answers).unwrap(), before);
+        }
+        let declined: FinalInputResponses =
+            serde_json::from_str(r#"{"form":{"action":"decline"}}"#).unwrap();
+        declined.validate_against(&requests).unwrap();
+    }
+
+    #[test]
+    fn sampling_descriptor_checks_history_before_encoding_and_decoding() {
+        use serde_json::json;
+
+        let mut wire = json!({"method":"sampling/createMessage","params":{
+            "maxTokens":16,"tools":[{"name":"lookup","inputSchema":{"type":"object"}}],
+            "messages":[
+                {"role":"assistant","content":{
+                    "type":"tool_use","id":"old","name":"lookup","input":{}
+                }},
+                {"role":"user","content":{"type":"tool_result","toolUseId":"old","content":[]}}
+            ]
+        }});
+        let read =
+            |value: &Value| serde_json::from_value::<FinalEmbeddedInputRequest>(value.clone());
+        let valid = read(&wire).unwrap();
+        assert_eq!(serde_json::to_value(&valid).unwrap(), wire);
+        let messages = wire["params"]["messages"].as_array_mut().unwrap();
+        let turn = messages.clone();
+        messages.extend(turn);
+        assert!(read(&wire).is_err(), "a prior ID cannot start another turn");
+        wire["params"]["messages"][2]["content"]["id"] = json!("fresh");
+        assert!(read(&wire).is_err(), "the result still answers the first turn");
+        wire["params"]["messages"][3]["content"]["toolUseId"] = json!("fresh");
+        assert_eq!(serde_json::to_value(read(&wire).unwrap()).unwrap(), wire);
+
+        let mut params: FinalEmbeddedCreateMessageParams =
+            serde_json::from_value(wire["params"].clone()).unwrap();
+        params.messages.truncate(3);
+        let unfinished = FinalEmbeddedInputRequest::Sampling(params);
+        assert!(serde_json::to_value(&unfinished).is_err());
+        assert!(serde_json::to_string(&unfinished).is_err());
+        wire["params"]["messages"].as_array_mut().unwrap().truncate(3);
+        assert!(read(&wire).is_err());
+    }
+
+    #[test]
+    fn sampling_reply_checks_each_call_against_its_own_input_schema() {
+        use serde_json::json;
+
+        let wire = json!({"sample":{"method":"sampling/createMessage","params":{
+            "maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"go"}}],
+            "tools":[
+                {"name":"by_id","inputSchema":{"type":"object","required":["key"],
+                    "properties":{"key":{"type":"integer","minimum":9_007_199_254_740_993_u64}}}},
+                {"name":"by_name","inputSchema":{"type":"object","required":["key"],
+                    "properties":{"key":{"type":"string"}}}}
+            ]
+        }}});
+        let inputs = crate::result::parse_exact_result_object(&wire.to_string()).unwrap();
+        let request: FinalEmbeddedInputRequest =
+            serde_json::from_value(wire["sample"].clone()).unwrap();
+        for key in [
+            json!(9_007_199_254_740_993_u64),
+            json!(9_007_199_254_740_992_u64),
+            json!("Ada"),
+        ] {
+            let response: FinalEmbeddedInputResponse = serde_json::from_value(json!({
+                "role":"assistant","model":"local","content":[
+                    {"type":"tool_use","id":"a","name":"by_name","input":{"key":"Ada"}},
+                    {"type":"tool_use","id":"b","name":"by_id","input":{"key":key}}
+                ]
+            }))
+            .unwrap();
+            let map =
+                FinalInputResponses::try_from_entries(vec![("sample".to_owned(), response.clone())])
+                    .unwrap();
+            let expected = if key == json!(9_007_199_254_740_993_u64) {
+                Ok(())
+            } else {
+                Err(FinalInputResponseCorrelationError::InvalidSamplingContent)
+            };
+            assert_eq!(request.validate_response(&response), expected);
+            assert_eq!(map.validate_against(&inputs), expected);
+            assert_eq!(map.get("sample"), Some(&response));
+        }
+    }
+
+    #[test]
+    fn sampling_tool_catalog_requires_unique_names_and_possible_choice() {
+        use serde_json::json;
+
+        let descriptor = |names: &[&str], mode: &str| {
+            let tools: Vec<_> = names
+                .iter()
+                .map(|name| json!({"name":name,"inputSchema":{"type":"object"}}))
+                .collect();
+            json!({"method":"sampling/createMessage","params":{
+                "maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"go"}}],
+                "tools":tools,"toolChoice":{"mode":mode}
+            }})
+        };
+        let valid = descriptor(&["lookup", "Lookup"], "required");
+        let admitted: FinalEmbeddedInputRequest = serde_json::from_value(valid.clone()).unwrap();
+        let response: FinalEmbeddedInputResponse = serde_json::from_value(json!({
+            "role":"assistant","model":"local","content":{
+                "type":"tool_use","name":"lookup","id":"a","input":{}
+            }
+        }))
+        .unwrap();
+        admitted.validate_response(&response).unwrap();
+        let mut absent = descriptor(&[], "required");
+        absent["params"].as_object_mut().unwrap().remove("tools");
+        for invalid in [
+            descriptor(&["lookup", "lookup"], "required"),
+            descriptor(&["lookup", ""], "required"),
+            descriptor(&[], "required"),
+            absent,
+        ] {
+            assert!(serde_json::from_value::<FinalEmbeddedInputRequest>(invalid.clone()).is_err());
+            // A typed caller can edit a request after wire admission.
+            let params = serde_json::from_value(invalid["params"].clone()).unwrap();
+            let edited = FinalEmbeddedInputRequest::Sampling(params);
+            assert_eq!(
+                edited.validate_response(&response),
+                Err(FinalInputResponseCorrelationError::InvalidInputRequest)
+            );
+        }
+        for mode in ["none", "auto"] {
+            serde_json::from_value::<FinalEmbeddedInputRequest>(descriptor(&[], mode)).unwrap();
+        }
+        assert_eq!(serde_json::to_value(admitted).unwrap(), valid);
+    }
+
+    #[test]
+    fn sampling_reply_contract_binds_only_offered_calls() {
+        use serde_json::json;
+
+        let mut wire = json!({"sample":{"method":"sampling/createMessage","params":{
+            "maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"go"}}],
+            "tools":[{"name":"lookup","inputSchema":{"type":"object"}}]
+        }}});
+        let call = |id: &str| json!({"type":"tool_use","id":id,"name":"lookup","input":{}});
+        let valid = json!({"role":"assistant","model":"local",
+            "content":[call("a"),call("b")],"stopReason":"future-stop"});
+        let check = |wire: &Value, reply: &Value, valid: bool| {
+            let inputs = crate::result::parse_exact_result_object(&wire.to_string()).unwrap();
+            let request: FinalEmbeddedInputRequest =
+                serde_json::from_value(wire["sample"].clone()).unwrap();
+            let reply: FinalEmbeddedInputResponse = serde_json::from_value(reply.clone()).unwrap();
+            let map =
+                FinalInputResponses::try_from_entries(vec![("sample".to_owned(), reply.clone())])
+                    .unwrap();
+            let expected = if valid {
+                Ok(())
+            } else {
+                Err(FinalInputResponseCorrelationError::InvalidSamplingContent)
+            };
+            assert_eq!(request.validate_response(&reply), expected);
+            assert_eq!(map.validate_against(&inputs), expected);
+            assert_eq!(map.get("sample"), Some(&reply));
+        };
+        check(&wire, &valid, true);
+        for (path, replacement) in [
+            ("/role", json!("user")),
+            ("/content/1/id", json!("a")),
+            ("/content/1/id", json!("")),
+            ("/content/1/name", json!("other")),
+            (
+                "/content/1",
+                json!({"type":"tool_result","toolUseId":"a","content":[]}),
+            ),
+        ] {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(path).unwrap() = replacement;
+            check(&wire, &bad, false);
+        }
+        wire["sample"]["params"]["toolChoice"] = json!({"mode":"none"});
+        check(&wire, &valid, false);
+        let mut text = valid.clone();
+        text["content"] = json!({"type":"text","text":"ok"});
+        check(&wire, &text, true);
+        wire["sample"]["params"]["toolChoice"]["mode"] = json!("auto");
+        check(&wire, &valid, true);
+        wire["sample"]["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("tools");
+        check(&wire, &valid, false);
+    }
+
+    #[test]
+    fn sampling_retry_rechecks_edited_blocks_before_correlating() {
+        use crate::common_types::SamplingContentBlock;
+        use crate::types::FinalSamplingMessageContent;
+        use serde_json::json;
+
+        let wire = json!({"sample":{"method":"sampling/createMessage","params":{
+            "maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"go"}}]
+        }}});
+        let inputs = crate::result::parse_exact_result_object(&wire.to_string()).unwrap();
+        let request: FinalEmbeddedInputRequest =
+            serde_json::from_value(wire["sample"].clone()).unwrap();
+        let original: FinalCreateMessageResult = serde_json::from_value(json!({
+            "role":"assistant","model":"local","content":[
+                {"type":"text","text":"listen"},
+                {"type":"audio","mimeType":"audio/wav","data":"YQ=="}
+            ]
+        }))
+        .unwrap();
+        for mime in ["audio/wav", "image/png"] {
+            let mut answer = original.clone();
+            if let FinalSamplingMessageContent::Blocks(blocks) = &mut answer.content
+                && let SamplingContentBlock::Audio { mime_type, .. } = &mut blocks[1]
+            {
+                *mime_type = mime.to_owned();
+            }
+            let response = FinalEmbeddedInputResponse::Sampling(answer);
+            let entries =
+                FinalInputResponses::try_from_entries(vec![("sample".to_owned(), response.clone())])
+                    .unwrap();
+            let expected = if mime == "audio/wav" {
+                Ok(())
+            } else {
+                Err(FinalInputResponseCorrelationError::InvalidSamplingContent)
+            };
+            assert_eq!(request.validate_response(&response), expected);
+            assert_eq!(entries.validate_against(&inputs), expected);
+            assert_eq!(entries.get("sample"), Some(&response));
+        }
     }
 
     #[test]
@@ -8949,6 +10111,76 @@ mod tests {
     }
 
     #[test]
+    fn modern_method_result_admission_preserves_exact_extras_and_errors() {
+        let params = serde_json::json!({"_meta":{
+            "io.modelcontextprotocol/protocolVersion":FINAL_PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientCapabilities":{}
+        }});
+        for (method, fields) in [
+            (TOOLS_CALL, r#""content":[],"structuredContent":null"#),
+            (TOOLS_LIST, r#""tools":[],"ttlMs":0,"cacheScope":"private""#),
+        ] {
+            let mut selected = params.clone();
+            if method == TOOLS_CALL {
+                selected["name"] = serde_json::json!("echo");
+            }
+            let request =
+                CoreRequest::decode(ProtocolEra::Modern2026, method, Some(&selected)).unwrap();
+            let extra = r#""future":[1.20e+4,18446744073709551616,-0]"#;
+            let wire = format!(r#"{{{fields},{extra}}}"#);
+            let accepted = request.decode_result(&wire).unwrap();
+            let (diagnostic, extras) = match &accepted {
+                CoreResult::Final(FinalCoreResult::ToolsCall { result, diagnostic }) => {
+                    assert_eq!(result.payload.structured_content, Some(Value::Null));
+                    (diagnostic, &result.extras)
+                }
+                CoreResult::Final(FinalCoreResult::ToolsList { result, diagnostic }) => {
+                    assert!(result.payload.tools.is_empty());
+                    (diagnostic, &result.extras)
+                }
+                _ => panic!("unexpected result for {method}"),
+            };
+            assert_eq!(
+                *diagnostic,
+                Some(ResultPeerDiagnostic::ModernMissingResultType)
+            );
+            assert_eq!(extras.members().len(), 1);
+            assert_eq!(extras.members()[0].name, "future");
+            let emitted = accepted.encode().unwrap();
+            assert!(emitted.contains(extra));
+            assert!(emitted.contains(r#""resultType":"complete""#));
+            let repeated = wire.replacen(r#""future":"#, r#""future":0,"f\u0075ture":"#, 1);
+            let error = request.decode_result(&repeated).unwrap_err();
+            if method == TOOLS_CALL {
+                assert!(matches!(
+                    error,
+                    CoreDispatchError::InvalidResult {
+                        method: TOOLS_CALL,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    CoreDispatchError::ResultCodec(error)
+                        if error.kind() == crate::result::ResultDecodeErrorKind::DuplicateMember
+                ));
+            }
+            for bad in [
+                wire.replacen("future", "serverInfo", 1),
+                wire.replacen("future", "$serde_json::private::RawValue", 1),
+                wire.replacen('{', r#"{"resultType":null,"#, 1),
+            ] {
+                assert!(request.decode_result(&bad).is_err());
+            }
+            assert_eq!(
+                request.decode_result(&wire).unwrap().encode().unwrap(),
+                emitted
+            );
+        }
+    }
+
+    #[test]
     fn final_tools_call_result_preserves_absent_and_explicit_null_structured_content() {
         let params = serde_json::json!({
             "_meta": {
@@ -9108,6 +10340,21 @@ mod tests {
         let baseline = call
             .decode_result(&accepted_wire)
             .expect("baseline task result decodes");
+
+        // Direct method decoding must admit the original envelope before
+        // handing it to the Task codec, just like JSON-RPC ingress.
+        let mut extended = accepted.clone();
+        extended["extra"] = serde_json::json!({"number":"12"});
+        let extended = extended.to_string();
+        assert!(call.decode_result(&extended).is_ok());
+        let reserved = extended.replacen("number", "$serde_json::private::Number", 1);
+        assert!(matches!(
+            call.decode_result(&reserved),
+            Err(CoreDispatchError::InvalidResult {
+                era: ProtocolEra::Modern2026,
+                method: TOOLS_CALL,
+            })
+        ));
 
         let mut wrong_result = accepted.clone();
         wrong_result["resultType"] = serde_json::json!("complete");
@@ -12467,18 +13714,54 @@ mod tests {
             "the exact integer elicitation value lexeme round-trips"
         );
 
-        let fractional: ElicitResult = serde_json::from_str(
-            r#"{"action":"accept","content":{"count":922337203685477580812345678901234567890.5}}"#,
-        )
-        .expect("changing only the elicitation value to fractional remains a valid float");
+        let fractional_wire =
+            r#"{"action":"accept","content":{"count":922337203685477580812345678901234567890.5}}"#;
+        let fractional: ElicitResult = serde_json::from_str(fractional_wire)
+            .expect("changing only the elicitation value to fractional remains valid");
         assert!(matches!(
             fractional
                 .content
                 .as_ref()
                 .and_then(|content| content.get("count")),
-            Some(ElicitContentValue::Float(_))
+            Some(ElicitContentValue::Decimal(number))
+                if number.as_str() == "922337203685477580812345678901234567890.5"
         ));
         assert!(fractional.get_int("count").is_none());
+        assert_eq!(serde_json::to_string(&fractional).unwrap(), fractional_wire);
+    }
+
+    #[test]
+    fn embedded_and_handler_elicitation_values_agree_on_exact_numbers() {
+        for number in [
+            "18446744073709551617",
+            "-18446744073709551617",
+            "1.0000000000000000001",
+            "0.9999999999999999999",
+            "-1e-1000",
+            "1.25",
+        ] {
+            let text = format!(r#"{{"action":"accept","content":{{"n":{number}}}}}"#);
+            let wire: Value = serde_json::from_str(&text).unwrap();
+            let embedded: FinalEmbeddedElicitationResult =
+                serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&embedded).unwrap(), wire);
+            for handler in [
+                serde_json::from_str::<ElicitResult>(&text).unwrap(),
+                serde_json::from_value::<ElicitResult>(wire.clone()).unwrap(),
+            ] {
+                assert_eq!(serde_json::to_value(&handler).unwrap(), wire);
+                let value = &handler.content.as_ref().unwrap()["n"];
+                assert_eq!(value, &embedded.content.as_ref().unwrap()["n"]);
+                if number == "1.25" {
+                    assert!(matches!(value, ElicitContentValue::Float(_)));
+                }
+            }
+        }
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(serde_json::to_value(ElicitContentValue::Float(invalid)).is_err());
+        }
+        let tagged = serde_json::json!({"action":{"accept":null},"content":{}});
+        assert!(serde_json::from_value::<ElicitResult>(tagged).is_err());
     }
 
     #[test]

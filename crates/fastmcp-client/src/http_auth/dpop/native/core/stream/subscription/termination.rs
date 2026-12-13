@@ -1,58 +1,14 @@
-//! Adds peer teardown to the shared core filter decoder without changing the
-//! ordinary RPC decoder or negotiating extension authority.
+//! Translate a validated peer cancellation into a DPoP terminal outcome.
+//! The core decoder owns both IDs, acknowledgement, quotas and terminal state.
 
-use fastmcp_protocol::{
-    CoreResult, JsonRpcMessage, RequestId, ServerNotification, decode_strict_jsonrpc_message,
-};
+use fastmcp_protocol::{CoreResult, ServerNotification};
 
-use super::super::subscription_end::admit_cancelled;
-use super::super::{
-    DpopStreamError, ManagedCoreError, ManagedCoreLimits, StreamDecoder, StreamEvent,
-};
+use super::super::{DpopStreamError, StreamDecoder, StreamEvent};
 use crate::http_auth::rpc::ManagedCoreEvent;
 use crate::http_auth::rpc::subscription::SubscriptionDecoder;
 
-type Terminal = Result<CoreResult, DpopStreamError>;
-
-pub(super) struct TerminalDecoder {
-    inner: SubscriptionDecoder,
-    id: RequestId,
-    limits: ManagedCoreLimits,
-    acknowledged: bool,
-    terminal: bool,
-    control_bytes: usize,
-}
-
-impl TerminalDecoder {
-    pub(super) fn new(
-        inner: SubscriptionDecoder,
-        id: RequestId,
-        limits: ManagedCoreLimits,
-    ) -> Self {
-        Self {
-            inner,
-            id,
-            limits,
-            acknowledged: false,
-            terminal: false,
-            control_bytes: 0,
-        }
-    }
-
-    fn maximum(&self, frame: &[u8]) -> Result<usize, DpopStreamError> {
-        let maximum = self
-            .limits
-            .frame_bytes()
-            .min(self.limits.total_bytes().saturating_sub(self.usage().0));
-        if frame.len() > maximum {
-            return Err(ManagedCoreError::ResponseByteLimit.into());
-        }
-        Ok(maximum)
-    }
-}
-
-impl StreamDecoder for TerminalDecoder {
-    type Terminal = Terminal;
+impl StreamDecoder for SubscriptionDecoder {
+    type Terminal = Result<CoreResult, DpopStreamError>;
 
     fn completes_on_terminal(&self) -> bool {
         true
@@ -62,51 +18,26 @@ impl StreamDecoder for TerminalDecoder {
         &mut self,
         frame: &[u8],
         allow_notification: bool,
-    ) -> Result<StreamEvent<Terminal>, DpopStreamError> {
-        if self.terminal {
-            return Err(ManagedCoreError::InvalidResponse.into());
-        }
-        let maximum = self.maximum(frame)?;
+    ) -> Result<StreamEvent<Self::Terminal>, DpopStreamError> {
         if !allow_notification {
-            return Err(self.inner.json_error(frame).into());
+            return Err(self.json_error(frame).into());
         }
-        let message = decode_strict_jsonrpc_message(frame, maximum)
-            .map_err(|_| ManagedCoreError::InvalidResponse)?;
-        if let JsonRpcMessage::Request(request) = &message
-            && request.method == "notifications/cancelled"
-        {
-            if !self.acknowledged {
-                return Err(ManagedCoreError::UnexpectedNotification.into());
+        match SubscriptionDecoder::admit(self, frame)? {
+            ManagedCoreEvent::Notification(notification)
+                if matches!(notification.as_ref(), ServerNotification::Cancelled(_)) =>
+            {
+                Ok(StreamEvent::Result(Err(
+                    DpopStreamError::SubscriptionCancelled,
+                )))
             }
-            admit_cancelled(frame, &self.id, maximum)?;
-            self.control_bytes += frame.len();
-            self.terminal = true;
-            return Ok(StreamEvent::Result(Err(
-                DpopStreamError::SubscriptionCancelled,
-            )));
-        }
-        // All ACK subset, URI, metadata, category, exact result and notification
-        // quota decisions still belong to the existing shared core codec.
-        match self.inner.admit(frame)? {
             ManagedCoreEvent::Notification(notification) => {
-                if matches!(
-                    &*notification,
-                    ServerNotification::SubscriptionsAcknowledged(_)
-                ) {
-                    self.acknowledged = true;
-                }
                 Ok(StreamEvent::Notification(notification))
             }
-            ManagedCoreEvent::Result(result) => {
-                self.terminal = true;
-                Ok(StreamEvent::Result(Ok(*result)))
-            }
+            ManagedCoreEvent::Result(result) => Ok(StreamEvent::Result(Ok(*result))),
         }
     }
 
     fn usage(&self) -> (usize, usize) {
-        let (bytes, notifications) = self.inner.usage();
-        // Every addition was admitted against the same finite total cap.
-        (bytes + self.control_bytes, notifications)
+        SubscriptionDecoder::usage(self)
     }
 }

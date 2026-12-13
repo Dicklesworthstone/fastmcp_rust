@@ -74,6 +74,13 @@ where
     unique_map(deserializer, "duplicate top-level configuration field")
 }
 
+fn environment<'de, D>(deserializer: D) -> Result<Option<HashMap<String, String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    unique_map(deserializer, "duplicate environment variable in server configuration").map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfigWire {
@@ -110,7 +117,7 @@ pub(super) struct NativeServerConfig {
     url: Option<String>,
     #[serde(default, deserialize_with = "present_field")]
     args: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "present_field")]
+    #[serde(default, deserialize_with = "environment")]
     env: Option<HashMap<String, String>>,
     #[allow(
         clippy::option_option,
@@ -250,15 +257,24 @@ impl<'de> Deserialize<'de> for McpConfig {
 }
 
 pub(super) fn from_jsonc(json: &str) -> Result<McpConfig, ConfigError> {
-    let invalid = || ConfigError::ParseError("Invalid JSONC configuration".to_owned());
+    decode_jsonc(&normalize_jsonc(json)?)
+}
+
+fn decode_jsonc(bytes: &[u8]) -> Result<McpConfig, ConfigError> {
+    serde_json::from_slice(bytes)
+        .map_err(|_| ConfigError::ParseError("Invalid JSONC configuration".to_owned()))
+}
+
+fn normalize_jsonc(json: &str) -> Result<Vec<u8>, ConfigError> {
     let mut bytes = json
         .strip_prefix('\u{feff}')
         .unwrap_or(json)
         .as_bytes()
         .to_vec();
-    strip_comments(&mut bytes).map_err(|()| invalid())?;
+    strip_comments(&mut bytes)
+        .map_err(|()| ConfigError::ParseError("Invalid JSONC configuration".to_owned()))?;
     strip_trailing_commas(&mut bytes);
-    serde_json::from_slice(&bytes).map_err(|_| invalid())
+    Ok(bytes)
 }
 
 // Replace comments with spaces instead of deleting them. This both preserves
@@ -362,6 +378,28 @@ fn strip_trailing_commas(bytes: &mut [u8]) {
     }
 }
 
+/// Prepare an explicitly selected JSONC configuration for a JSON parser.
+///
+/// Returns `Some` only for a `.jsonc` file or `.vscode/mcp.json`. Comments
+/// and trailing commas become whitespace. Callers must still parse the bytes
+/// and validate their registry, including checking for duplicate members.
+///
+/// # Errors
+///
+/// Returns a redacted error for an unterminated block comment.
+pub fn jsonc_source_for_path(
+    path: &std::path::Path,
+    content: &str,
+) -> Result<Option<Vec<u8>>, ConfigError> {
+    let vscode_json = path.file_name() == Some(std::ffi::OsStr::new("mcp.json"))
+        && path.parent().and_then(std::path::Path::file_name)
+            == Some(std::ffi::OsStr::new(".vscode"));
+    if vscode_json || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jsonc")) {
+        return normalize_jsonc(content).map(Some);
+    }
+    Ok(None)
+}
+
 pub(super) fn from_path_content(
     path: &std::path::Path,
     content: &str,
@@ -370,11 +408,8 @@ pub(super) fn from_path_content(
     if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("toml")) {
         return McpConfig::from_toml(content);
     }
-    let vscode_json = path.file_name() == Some(std::ffi::OsStr::new("mcp.json"))
-        && path.parent().and_then(std::path::Path::file_name)
-            == Some(std::ffi::OsStr::new(".vscode"));
-    if vscode_json || extension.is_some_and(|extension| extension.eq_ignore_ascii_case("jsonc")) {
-        return from_jsonc(content);
+    if let Some(bytes) = jsonc_source_for_path(path, content)? {
+        return decode_jsonc(&bytes);
     }
     // No trial-and-error fallback: a malformed JSON file must not be
     // reinterpreted as a different, more permissive configuration dialect.
@@ -439,6 +474,35 @@ mod tests {
             assert!(McpConfig::from_json(&invalid).is_err(), "{registry}");
             assert!(McpConfig::from_jsonc(&invalid).is_err(), "{registry}");
         }
+    }
+
+    #[test]
+    fn duplicate_environment_keys_never_replace_values() {
+        for registry in ["mcpServers", "mcp_servers", "servers"] {
+            let valid = format!(
+                r#"{{"{registry}":{{"s":{{"command":"server","env":{{"KEY":"private-one","OTHER":"private-two"}}}}}}}}"#
+            );
+            for config in [McpConfig::from_json(&valid), McpConfig::from_jsonc(&valid)] {
+                let config = config.unwrap();
+                let server = config.get_server("s").unwrap();
+                assert_eq!(server.env.len(), 2);
+                assert_eq!(server.env["KEY"], "private-one");
+                assert_eq!(server.env["OTHER"], "private-two");
+            }
+            for alias in ["KEY", r"K\u0045Y"] {
+                let changed = valid.replace("OTHER", alias);
+                let identical = changed.replace("private-two", "private-one");
+                for bad in [&changed, &identical] {
+                    let error = serde_json::from_str::<McpConfig>(bad).unwrap_err();
+                    assert!(error.to_string().contains("duplicate environment variable"));
+                    assert!(!error.to_string().contains("private-"));
+                    assert!(McpConfig::from_json(bad).is_err());
+                    assert!(McpConfig::from_jsonc(bad).is_err());
+                }
+            }
+        }
+        let entry = r#"{"command":"s","env":{"KEY":"first","K\u0045Y":"second"}}"#;
+        assert!(serde_json::from_str::<ServerConfig>(entry).is_err());
     }
 
     #[test]
@@ -553,14 +617,14 @@ mod tests {
                     assert_eq!(config.enabled_servers().is_empty(), disabled);
                     let key = http.endpoint_bundle().key();
 
-                    let encoded: serde_json::Value =
-                        serde_json::from_str(&config.to_json()).unwrap();
+                    let json = config.to_json().unwrap();
+                    let encoded: serde_json::Value = serde_json::from_str(&json).unwrap();
                     assert!(encoded["mcpServers"]["remote"].get("command").is_none());
                     assert!(encoded["mcpServers"]["remote"].get("args").is_none());
                     assert!(encoded["mcpServers"]["remote"].get("env").is_none());
                     for restored in [
-                        McpConfig::from_json(&config.to_json()).unwrap(),
-                        McpConfig::from_toml(&config.to_toml()).unwrap(),
+                        McpConfig::from_json(&json).unwrap(),
+                        McpConfig::from_toml(&config.to_toml().unwrap()).unwrap(),
                     ] {
                         let remote = restored.get_server("remote").unwrap();
                         assert!(!remote.stdio_configured);

@@ -341,7 +341,7 @@ use fastmcp_protocol::{
     PROTOCOL_VERSION, ProgressMarker, Prompt, PromptArgument, ReadResourceParams, RequestId,
     RequestMeta, Resource, ResourceTemplate, RootsCapability, SamplingCapability,
     ServerCapabilities, ServerInfo, ServerNotification, SetLogLevelParams, SubscribeResourceParams,
-    Tool, ToolAnnotations, UnsubscribeResourceParams, decode_strict_jsonrpc_response,
+    Tool, ToolAnnotations, UnsubscribeResourceParams,
 };
 #[cfg(feature = "tasks")]
 use fastmcp_protocol::{
@@ -441,6 +441,7 @@ pub struct ReverseRequestHandlers {
     sampling_create_message: Option<SamplingRequestHandler>,
     roots_list: Option<RootsRequestHandler>,
     modern_sampling_create_message: Option<ModernSamplingRequestHandler>,
+    modern_sampling_token_limits: Option<(u32, u64)>,
     modern_roots_list: Option<ModernRootsRequestHandler>,
     modern_elicitation_create: Option<ModernElicitationRequestHandler>,
 }
@@ -453,6 +454,7 @@ impl ReverseRequestHandlers {
             sampling_create_message: None,
             roots_list: None,
             modern_sampling_create_message: None,
+            modern_sampling_token_limits: None,
             modern_roots_list: None,
             modern_elicitation_create: None,
         }
@@ -507,6 +509,51 @@ impl ReverseRequestHandlers {
     {
         self.modern_sampling_create_message = Some(Arc::new(handler));
         self
+    }
+
+    /// Limits declared `maxTokens` for automatic modern sampling callbacks.
+    ///
+    /// Each sampling descriptor must request a positive integer up to
+    /// `per_request`. The sum across a whole operation, including retries,
+    /// must fit `per_operation`. Either limit set to zero refuses all sampling.
+    /// An excessive batch is rejected before any sibling callback runs.
+    /// By default the handler receives the original unrestricted integer.
+    ///
+    /// A reusable Task driver retains the total across updates and resumptions.
+    /// Each one-shot Task resolution starts a new budget. These limits count
+    /// each admitted descriptor once. The host remains responsible for any
+    /// model turns inside its handler and for caller-supplied resolvers.
+    #[must_use]
+    pub const fn with_modern_sampling_token_limits(
+        mut self,
+        per_request: u32,
+        per_operation: u64,
+    ) -> Self {
+        self.modern_sampling_token_limits = Some((per_request, per_operation));
+        self
+    }
+
+    fn sampling_token_total<'a>(
+        &self,
+        requests: impl IntoIterator<Item = &'a FinalEmbeddedInputRequest>,
+        mut total: u64,
+    ) -> McpResult<u64> {
+        let Some((per_request, per_operation)) = self.modern_sampling_token_limits else {
+            return Ok(total);
+        };
+        for request in requests {
+            let FinalEmbeddedInputRequest::Sampling(params) = request else {
+                continue;
+            };
+            total = params
+                .max_tokens
+                .as_u32()
+                .filter(|&tokens| tokens > 0 && tokens <= per_request)
+                .and_then(|tokens| total.checked_add(u64::from(tokens)))
+                .filter(|&sum| sum <= per_operation)
+                .ok_or_else(|| McpError::invalid_params("MRTR sampling token limit exceeded"))?;
+        }
+        Ok(total)
     }
 
     /// Configures handling for modern `roots/list`.
@@ -567,10 +614,11 @@ impl ReverseRequestHandlers {
         cx: &Cx,
         capabilities: &serde_json::Value,
         input_required: &InputRequiredResult,
+        requested_tokens: &mut u64,
         checkpoint: impl Fn() -> McpResult<()>,
     ) -> McpResult<MrtrInputResponses> {
         checkpoint()?;
-        let requests = self.prepare_input_required(capabilities, input_required)?;
+        let requests = self.prepare_input_required(capabilities, input_required, requested_tokens)?;
         checkpoint()?;
         let mut responses = MrtrInputResponses::new();
         for (input_key, request) in requests {
@@ -591,10 +639,11 @@ impl ReverseRequestHandlers {
         cx: &Cx,
         capabilities: &serde_json::Value,
         input_required: &InputRequiredResult,
+        requested_tokens: &mut u64,
         checkpoint: impl Fn() -> McpResult<()>,
     ) -> McpResult<MrtrInputResponses> {
         checkpoint()?;
-        let requests = self.prepare_input_required(capabilities, input_required)?;
+        let requests = self.prepare_input_required(capabilities, input_required, requested_tokens)?;
         checkpoint()?;
         let mut responses = MrtrInputResponses::new();
         for (input_key, request) in requests {
@@ -613,6 +662,7 @@ impl ReverseRequestHandlers {
         &self,
         capabilities: &serde_json::Value,
         input_required: &'input InputRequiredResult,
+        requested_tokens: &mut u64,
     ) -> McpResult<Vec<(&'input str, FinalEmbeddedInputRequest)>> {
         let mut requests = admit_mrtr_input_required(capabilities, input_required)?;
         // Explicit capabilities also support caller-provided resolvers, so
@@ -639,6 +689,10 @@ impl ReverseRequestHandlers {
                 )));
             }
         }
+        *requested_tokens = self.sampling_token_total(
+            requests.iter().map(|(_, request)| request),
+            *requested_tokens,
+        )?;
         let mut context_ignored = false;
         for (_, request) in &mut requests {
             context_ignored |= crate::http_auth::rpc::interaction::normalize_embedded_input_context(
@@ -669,6 +723,9 @@ impl ReverseRequestHandlers {
                         "MRTR input request {input_key} requires an installed sampling/createMessage reverse handler"
                     )));
                 };
+                let offer = params
+                    .tool_offer()
+                    .map_err(|error| McpError::invalid_params(error.to_string()))?;
                 let (result, owner) = invoke_shared_reverse_request_handler(
                     cx,
                     handler,
@@ -676,11 +733,7 @@ impl ReverseRequestHandlers {
                     final_create_message_params_from_embedded(params),
                     checkpoint,
                 )?;
-                let value = serde_json::to_value(result).map_err(|error| {
-                    McpError::internal_error(format!(
-                        "MRTR sampling input response could not serialize: {error}"
-                    ))
-                })?;
+                let value = checked_mrtr_sampling_response(&offer, &result)?;
                 Ok((value, owner))
             }
             FinalEmbeddedInputRequest::Roots(params) => {
@@ -713,14 +766,10 @@ impl ReverseRequestHandlers {
                     cx,
                     handler,
                     ReverseRequestCancellation::new(),
-                    elicit_request_params_from_embedded(input_key, params),
+                    elicit_request_params_from_embedded(input_key, &params),
                     checkpoint,
                 )?;
-                let value = serde_json::to_value(result).map_err(|error| {
-                    McpError::internal_error(format!(
-                        "MRTR elicitation input response could not serialize: {error}"
-                    ))
-                })?;
+                let value = checked_mrtr_elicitation_response(params, result)?;
                 Ok((value, owner))
             }
         }
@@ -740,6 +789,9 @@ impl ReverseRequestHandlers {
                         "MRTR input request {input_key} requires an installed sampling/createMessage reverse handler"
                     )));
                 };
+                let offer = params
+                    .tool_offer()
+                    .map_err(|error| McpError::invalid_params(error.to_string()))?;
                 let (result, owner) = invoke_mrtr_request_handler_async(
                     cx,
                     handler,
@@ -747,11 +799,7 @@ impl ReverseRequestHandlers {
                     checkpoint,
                 )
                 .await?;
-                let value = serde_json::to_value(result).map_err(|error| {
-                    McpError::internal_error(format!(
-                        "MRTR sampling input response could not serialize: {error}"
-                    ))
-                })?;
+                let value = checked_mrtr_sampling_response(&offer, &result)?;
                 Ok((value, owner))
             }
             FinalEmbeddedInputRequest::Roots(params) => {
@@ -778,23 +826,17 @@ impl ReverseRequestHandlers {
                 let (result, owner) = invoke_mrtr_request_handler_async(
                     cx,
                     handler,
-                    elicit_request_params_from_embedded(input_key, params),
+                    elicit_request_params_from_embedded(input_key, &params),
                     checkpoint,
                 )
                 .await?;
-                let value = serde_json::to_value(result).map_err(|error| {
-                    McpError::internal_error(format!(
-                        "MRTR elicitation input response could not serialize: {error}"
-                    ))
-                })?;
+                let value = checked_mrtr_elicitation_response(params, result)?;
                 Ok((value, owner))
             }
         }
     }
 
-    /// Adds the exact 2024-11-05 client capabilities implied by these
-    /// callbacks. Roots-list-change remains disabled because registering a
-    /// roots handler does not authorize the client to originate change events.
+    /// Adds the modern capabilities implied by installed embedded input handlers.
     pub(crate) fn derive_modern_capabilities(&self, capabilities: &mut ClientCapabilities) {
         if self.modern_sampling_create_message.is_some() {
             capabilities
@@ -813,6 +855,8 @@ impl ReverseRequestHandlers {
         }
     }
 
+    /// Adds the exact 2024-11-05 capabilities implied by legacy callbacks.
+    /// A roots handler alone does not authorize list-change notifications.
     pub(crate) fn derive_legacy_capabilities(&self, capabilities: &mut ClientCapabilities) {
         if self.sampling_create_message.is_some() {
             capabilities
@@ -1180,6 +1224,7 @@ where
                             cx,
                             capabilities,
                             input_required,
+                            &mut driver.requested_sampling_tokens,
                             || check_mrtr_operation(cx, cancellation, deadline),
                         )
                         .await
@@ -1212,25 +1257,57 @@ fn final_create_message_params_from_embedded(
 
 fn elicit_request_params_from_embedded(
     input_key: &str,
-    params: FinalEmbeddedElicitationParams,
+    params: &FinalEmbeddedElicitationParams,
 ) -> ElicitRequestParams {
     match params {
         FinalEmbeddedElicitationParams::Form(form) => {
             ElicitRequestParams::Form(ElicitRequestFormParams {
                 mode: form.mode,
-                message: form.message,
+                message: form.message.clone(),
                 requested_schema: form.requested_schema.schema().clone(),
             })
         }
         FinalEmbeddedElicitationParams::Url(url) => {
             ElicitRequestParams::Url(ElicitRequestUrlParams {
                 mode: url.mode,
-                message: url.message,
+                message: url.message.clone(),
                 url: url.url.as_str().to_owned(),
                 elicitation_id: input_key.to_owned(),
             })
         }
     }
+}
+
+// Validate while the callback owner is still live. Map conversion can erase
+// duplicate members supplied by a host through a flattened extension.
+fn checked_mrtr_sampling_response(
+    offer: &fastmcp_protocol::sampling::SamplingToolOffer,
+    result: &FinalCreateMessageResult,
+) -> McpResult<serde_json::Value> {
+    result
+        .validate_for_input_responses(offer)
+        .map_err(|error| McpError::invalid_params(error.to_string()))?;
+    serde_json::to_value(result)
+        .map_err(|_| McpError::internal_error("MRTR sampling response could not serialize"))
+}
+
+// Keep the callback owner live until its answer has passed the issued schema.
+// A failure drops the owner before a later sibling can run.
+fn checked_mrtr_elicitation_response(
+    params: FinalEmbeddedElicitationParams,
+    result: ElicitResult,
+) -> McpResult<serde_json::Value> {
+    use fastmcp_protocol::{FinalEmbeddedElicitationResult, FinalEmbeddedInputResponse};
+
+    let response = FinalEmbeddedInputResponse::Elicitation(FinalEmbeddedElicitationResult {
+        action: result.action,
+        content: result.content.map(|fields| fields.into_iter().collect()),
+    });
+    FinalEmbeddedInputRequest::Elicitation(params)
+        .validate_response(&response)
+        .map_err(|error| McpError::invalid_params(error.to_string()))?;
+    serde_json::to_value(response)
+        .map_err(|_| McpError::internal_error("MRTR elicitation response could not serialize"))
 }
 
 /// Maximum input responses accepted for one MRTR continuation.
@@ -1451,26 +1528,28 @@ fn mrtr_retry_parameters(
         ));
     }
 
-    let parameters = parameters
+    let object = parameters
         .as_object_mut()
         .ok_or_else(|| McpError::internal_error("MRTR retry parameters must remain an object"))?;
     if !input_responses.is_empty() {
-        parameters.insert(
-            "inputResponses".to_owned(),
-            serde_json::to_value(input_responses).map_err(|error| {
-                McpError::internal_error(format!(
-                    "MRTR inputResponses could not serialize: {error}"
-                ))
-            })?,
-        );
+        // Caller-supplied responders return raw JSON. Check the same contracts
+        // as typed responders before allocating a retry ID, then forward the
+        // original values without re-encoding them through the typed model.
+        let wire = serde_json::Value::Object(input_responses.into_iter().collect());
+        let supplied: fastmcp_protocol::FinalInputResponses = serde::Deserialize::deserialize(&wire)
+            .map_err(|_| McpError::invalid_params("invalid MRTR input response payload"))?;
+        supplied
+            .validate_against_input_required(input_required)
+            .map_err(|error| McpError::invalid_params(error.to_string()))?;
+        object.insert("inputResponses".to_owned(), wire);
     }
     if let Some(request_state) = input_required.request_state() {
-        parameters.insert(
+        object.insert(
             "requestState".to_owned(),
             serde_json::Value::String(request_state.to_owned()),
         );
     }
-    Ok(serde_json::Value::Object(parameters.clone()))
+    Ok(parameters)
 }
 
 fn mrtr_input_required_for_method<'a>(
@@ -1741,12 +1820,14 @@ fn subscription_notification_belongs_to(
 struct QueuedServerNotification {
     notification: ServerNotification,
     subscription_owner: Option<RequestId>,
+    received_at: Instant,
 }
 
 impl QueuedServerNotification {
     fn new<'a>(
         notification: ServerNotification,
         live_ids: impl IntoIterator<Item = &'a RequestId>,
+        received_at: Instant,
     ) -> McpResult<Self> {
         let subscription_id = subscription_notification_request_id(&notification)?;
         let subscription_owner = live_ids
@@ -1760,6 +1841,7 @@ impl QueuedServerNotification {
         Ok(Self {
             notification,
             subscription_owner,
+            received_at,
         })
     }
 }
@@ -4435,18 +4517,6 @@ enum ServerNotificationKind {
 enum ModernServerNotification {
     Progress(Box<FinalProgressNotificationParams>),
     Retained,
-}
-
-fn raw_notification_params_from_frame(frame: &[u8]) -> McpResult<Option<String>> {
-    #[derive(serde::Deserialize)]
-    struct RawNotificationEnvelope {
-        #[serde(default)]
-        params: Option<Box<serde_json::value::RawValue>>,
-    }
-
-    serde_json::from_slice::<RawNotificationEnvelope>(frame)
-        .map(|envelope| envelope.params.map(|params| params.get().to_owned()))
-        .map_err(|_| McpError::invalid_request("Client could not retain raw notification params"))
 }
 
 fn decode_final_server_notification(
@@ -8325,20 +8395,14 @@ where
                     // The metadata scalar selects only a candidate. The same
                     // frozen registry, raw JSON and exact-ID admission used by
                     // multiplexed stdio must authorize it before any callback.
-                    let admitted = (|| -> McpResult<()> {
-                        let raw = raw_notification_params_from_frame(frame.source())?;
-                        observer
-                            .admission
-                            .admit_stream_notification(notification, raw.as_deref(), key)
-                            .filter(|admission| admission.correlation_key() == key)
-                            .ok_or_else(|| {
-                                McpError::invalid_request(
-                                    "WebSocket extension notification is not admitted",
-                                )
-                            })?;
-                        Ok(())
-                    })();
-                    if let Err(error) = admitted {
+                    if observer
+                        .admission
+                        .admit_stream_notification(notification, frame.raw_params(), key)
+                        .is_none_or(|admission| admission.correlation_key() != key)
+                    {
+                        let error = McpError::invalid_request(
+                            "WebSocket extension notification is not admitted",
+                        );
                         return Err(self.terminal_callback_error(cx, error).await);
                     }
                     if cx.checkpoint().is_err()
@@ -8408,9 +8472,9 @@ where
                                 ));
                             }
                         }
-                        let raw = raw_notification_params_from_frame(frame.source())?;
+                        let raw = frame.raw_params();
                         let decoded =
-                            decode_final_server_notification(notification, raw.as_deref())
+                            decode_final_server_notification(notification, raw)
                                 .map_err(|error| {
                                     McpError::invalid_request(format!(
                                         "WebSocket log notification is invalid: {error}"
@@ -8420,7 +8484,7 @@ where
                             unreachable!("notifications/message selects only the log branch");
                         };
                         match raw {
-                            Some(raw) => serde_json::from_str(&raw).map_err(|_| {
+                            Some(raw) => serde_json::from_str(raw).map_err(|_| {
                                 McpError::invalid_request(
                                     "WebSocket log parameters are invalid",
                                 )
@@ -8462,9 +8526,9 @@ where
                     && !["total", "message", "_meta"]
                         .iter()
                         .any(|member| object.get(*member).is_some_and(serde_json::Value::is_null))
-                    && let Ok(Some(raw)) = raw_notification_params_from_frame(frame.source())
+                    && let Some(raw) = frame.raw_params()
                     && let Ok(ServerNotification::Progress(progress)) =
-                        decode_final_server_notification(notification, Some(&raw))
+                        decode_final_server_notification(notification, Some(raw))
                     && execution::progress_marker_key(&progress.progress_token).as_ref()
                         == Some(expected_key)
                 {
@@ -8925,9 +8989,8 @@ where
             if !admission.matches_notification_candidate(notification, &retired.key) {
                 continue;
             }
-            let raw = raw_notification_params_from_frame(frame.source())?;
             admission
-                .admit_stream_notification(notification, raw.as_deref(), &retired.key)
+                .admit_stream_notification(notification, frame.raw_params(), &retired.key)
                 .filter(|admitted| admitted.correlation_key() == &retired.key)
                 .ok_or_else(|| {
                     McpError::invalid_request(
@@ -9193,8 +9256,7 @@ where
             self.select_websocket_subscription_peer_teardown(&params.request_id)?;
             return Ok(true);
         }
-        let raw_params = raw_notification_params_from_frame(frame.source())?;
-        let notification = decode_final_server_notification(request, raw_params.as_deref())
+        let notification = decode_final_server_notification(request, frame.raw_params())
             .map_err(|error| {
                 McpError::invalid_request(format!(
                     "WebSocket final server notification is invalid: {error}"
@@ -11125,9 +11187,13 @@ where
                 cx,
                 cancellation,
                 deadline,
-                handlers.respond_to_input_required_async(cx, &capabilities, input_required, || {
-                    check_mrtr_operation(cx, cancellation, deadline)
-                }),
+                handlers.respond_to_input_required_async(
+                    cx,
+                    &capabilities,
+                    input_required,
+                    &mut driver.requested_sampling_tokens,
+                    || check_mrtr_operation(cx, cancellation, deadline),
+                ),
             )
             .await?;
             parameters = mrtr_retry_parameters(
@@ -11928,13 +11994,9 @@ where
                         lifetime.observe_activity(received_at);
                         continue;
                     }
-                    let raw_params = match raw_notification_params_from_frame(frame.source()) {
-                        Ok(params) => params,
-                        Err(error) => return Err(self.terminal_callback_error(cx, error).await),
-                    };
                     let notification = match decode_final_server_notification(
                         request,
-                        raw_params.as_deref(),
+                        frame.raw_params(),
                     ) {
                         Ok(notification) => notification,
                         Err(_) => return Err(self
@@ -14938,8 +15000,7 @@ impl TransportRecvHalf for SharedStdioRecv {
 impl ClientTransportRecvHalf for SharedStdioRecv {
     fn recv_with_source(&mut self, cx: &Cx) -> Result<ReceivedTransportFrame, TransportError> {
         let mut receiver = self.0.lock().map_err(|_| TransportError::Closed)?;
-        receiver.recv(cx)?;
-        admitted_stdio_frame(&receiver)
+        receiver.recv_with_source(cx)
     }
 }
 
@@ -14952,18 +15013,9 @@ impl SharedStdioRecv {
         frame_deadline: Option<Instant>,
     ) -> Result<Option<(ReceivedTransportFrame, Instant)>, TransportError> {
         let mut receiver = self.0.lock().map_err(|_| TransportError::Closed)?;
-        if receiver
-            .recv_slice_or_closed(cx, slice_deadline, frame_deadline)?
-            .is_none()
-        {
-            return Ok(None);
-        }
-        let received_at = Instant::now();
-        let frame = admitted_stdio_frame(&receiver)?;
-        Ok(Some((frame, received_at)))
+        receiver.recv_slice_with_source(cx, slice_deadline, frame_deadline)
     }
 
-    #[cfg(unix)]
     fn recv_until_with_source(
         &mut self,
         cx: &Cx,
@@ -14973,25 +15025,7 @@ impl SharedStdioRecv {
         // The transport preserves the elected read outcome, including partial
         // frame deadlines. A polling slice expiring after EOF cannot relabel
         // that closure as a request timeout.
-        receiver.recv_until_or_closed(cx, deadline)?;
-        let received_at = Instant::now();
-        let frame = admitted_stdio_frame(&receiver)?;
-        Ok((frame, received_at))
-    }
-
-    #[cfg(not(unix))]
-    fn recv_until_with_source(
-        &mut self,
-        cx: &Cx,
-        deadline: Option<Instant>,
-    ) -> Result<(ReceivedTransportFrame, Instant), TransportError> {
-        // std::process::ChildStdout exposes no portable safe readiness
-        // primitive. Keep the existing frame-boundary deadline behavior.
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(TransportError::ReceiveDeadlineExceeded);
-        }
-        self.recv_with_source(cx)
-            .map(|frame| (frame, Instant::now()))
+        receiver.recv_until_with_source(cx, deadline)
     }
 }
 
@@ -15144,65 +15178,30 @@ impl Transport for SelectedStdioTransport {
 
 /// Extracts a response's exact raw result source from one admitted ingress frame.
 ///
-/// The typed source-side response and raw source both originate from the same
-/// bounded [`ReceivedTransportFrame`], so no caller can attach a reordered or
-/// otherwise mismatched sidecar to a separately decoded response. The supplied
-/// response is retained only to detect a stale stdio reuse-buffer race.
+/// Check the caller's typed view against the immutable frame before taking
+/// the exact result text from that frame.
 fn raw_result_from_admitted_response(
     response: &JsonRpcResponse,
     frame: ReceivedTransportFrame,
     transport_name: &str,
 ) -> McpResult<Option<String>> {
-    let (message, source) = frame.into_parts();
-    let JsonRpcMessage::Response(source_response) = message else {
+    let JsonRpcMessage::Response(source_response) = frame.message() else {
         return Err(McpError::internal_error(format!(
             "Admitted {transport_name} ingress frame was not a JSON-RPC response"
         )));
     };
-    if &source_response != response {
+    if source_response != response {
         return Err(McpError::internal_error(format!(
             "Typed {transport_name} response differs from its admitted source frame"
         )));
     }
-    let admission = decode_strict_jsonrpc_response(&source, source.len()).map_err(|_| {
-        McpError::internal_error(format!(
+    let raw_result = frame.raw_result();
+    if raw_result.is_some() != response.result.is_some() {
+        return Err(McpError::internal_error(format!(
             "Admitted {transport_name} response could not retain its raw result"
-        ))
-    })?;
-    if admission.response() != response {
-        return Err(McpError::internal_error(format!(
-            "Typed {transport_name} response differs from its admitted source frame"
         )));
     }
-    Ok(admission.into_parts().1)
-}
-
-fn admitted_stdio_frame(
-    transport: &StdioRecvHalf<ChildStdout>,
-) -> Result<ReceivedTransportFrame, TransportError> {
-    let source = transport
-        .last_received_frame()
-        .ok_or_else(|| {
-            TransportError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "stdio receive completed without an admitted source frame",
-            ))
-        })?
-        .to_vec()
-        .into_boxed_slice();
-    ReceivedTransportFrame::admit(source)
-}
-
-#[cfg(unix)]
-fn recv_child_transport(
-    transport: &mut StdioRecvHalf<ChildStdout>,
-    cx: &Cx,
-    deadline: Option<Instant>,
-) -> Result<(ReceivedTransportFrame, Instant), TransportError> {
-    transport.recv_until_or_closed(cx, deadline)?;
-    let received_at = Instant::now();
-    let frame = admitted_stdio_frame(transport)?;
-    Ok((frame, received_at))
+    Ok(raw_result.map(str::to_owned))
 }
 
 fn recv_shared_child_transport(
@@ -15211,25 +15210,7 @@ fn recv_shared_child_transport(
     deadline: Option<Instant>,
 ) -> Result<(ReceivedTransportFrame, Instant), TransportError> {
     let mut receiver = transport.lock().map_err(|_| TransportError::Closed)?;
-    recv_child_transport(&mut receiver, cx, deadline)
-}
-
-#[cfg(not(unix))]
-fn recv_child_transport(
-    transport: &mut StdioRecvHalf<ChildStdout>,
-    cx: &Cx,
-    deadline: Option<Instant>,
-) -> Result<(ReceivedTransportFrame, Instant), TransportError> {
-    // std::process::ChildStdout exposes no portable safe readiness primitive.
-    // Keep the limitation explicit: non-Unix cancellation/deadlines are
-    // observed at frame boundaries, but cannot interrupt a blocking pipe read.
-    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-        return Err(TransportError::ReceiveDeadlineExceeded);
-    }
-    transport.recv(cx)?;
-    let received_at = Instant::now();
-    let frame = admitted_stdio_frame(transport)?;
-    Ok((frame, received_at))
+    receiver.recv_until_with_source(cx, deadline)
 }
 
 #[cfg(unix)]
@@ -20148,9 +20129,13 @@ impl HttpClient {
                         .map_or(0, |inputs| inputs.members().len()),
                 )?;
                 let input_responses = handlers
-                    .respond_to_input_required_async(cx, &capabilities, input_required, || {
-                        check_mrtr_operation(cx, cancellation, deadline)
-                    })
+                    .respond_to_input_required_async(
+                        cx,
+                        &capabilities,
+                        input_required,
+                        &mut driver.requested_sampling_tokens,
+                        || check_mrtr_operation(cx, cancellation, deadline),
+                    )
                     .await?;
                 parameters = mrtr_retry_parameters(
                     original_parameters.clone(),
@@ -21723,9 +21708,13 @@ impl StdioRequestExecutor {
         })
     }
 
-    fn record_subscription_activity(&self, execution: &StdioRequestExecution) -> McpResult<bool> {
+    fn record_subscription_activity(
+        &self,
+        execution: &StdioRequestExecution,
+        received_at: Instant,
+    ) -> McpResult<bool> {
         self.executor
-            .record_subscription_activity(&execution.execution)
+            .record_subscription_activity(&execution.execution, received_at)
     }
 
     fn decorate_modern_request_parameters(
@@ -21979,8 +21968,14 @@ impl StdioRequestExecutor {
         owns
     }
 
-    fn drive_frame(&self, cx: &Cx, frame: ReceivedTransportFrame) -> McpResult<()> {
-        self.executor.drive_frame(cx, frame)
+    fn drive_frame(
+        &self,
+        cx: &Cx,
+        frame: ReceivedTransportFrame,
+        received_at: Instant,
+    ) -> McpResult<()> {
+        self.executor
+            .drive_frame_observed(cx, frame, Some(received_at))
     }
 
     fn fail_connection(&self, error: McpError) {
@@ -24927,7 +24922,7 @@ impl Client {
         executor
             .service_at(cx, received_at)
             .map_err(|error| self.terminate_connection(error))?;
-        self.process_selected_ingress_frame(cx, frame)?;
+        self.process_selected_ingress_frame(cx, frame, received_at)?;
         if let Err(error) = self.drain_completed_reverse_callbacks() {
             return Err(self.terminate_connection(error));
         }
@@ -25598,6 +25593,7 @@ impl Client {
     fn retain_modern_server_notification(
         &mut self,
         frame: &ReceivedTransportFrame,
+        received_at: Instant,
     ) -> McpResult<Option<ModernServerNotification>> {
         let JsonRpcMessage::Request(request) = frame.message() else {
             return Err(McpError::internal_error(
@@ -25631,8 +25627,7 @@ impl Client {
             return Ok(Some(ModernServerNotification::Retained));
         }
 
-        let raw_params = raw_notification_params_from_frame(frame.source())?;
-        let notification = decode_final_server_notification(request, raw_params.as_deref())
+        let notification = decode_final_server_notification(request, frame.raw_params())
             .map_err(|error| {
                 self.terminate_connection(McpError::invalid_request(format!(
                     "Invalid final server notification: {error}"
@@ -25674,6 +25669,7 @@ impl Client {
                     self.live_catalog_subscription
                         .as_ref()
                         .map(|subscription| subscription.execution.request_id()),
+                    received_at,
                 )?);
             // Admit subscription activity while the frame is being consumed,
             // including while a sibling ordinary request owns the reader.
@@ -26301,7 +26297,12 @@ impl Client {
         };
         *admitted_ingress = true;
         if let Some(source) = deadlines.expired_at(received_at) {
-            return Err(self.finish_timeout_after_complete_frame(&expected_id, frame, source));
+            return Err(self.finish_timeout_after_complete_frame(
+                &expected_id,
+                frame,
+                received_at,
+                source,
+            ));
         }
         if let Err(error) = validate_inbound_typed_message(frame.message()) {
             return Err(self.terminate_connection(error));
@@ -26309,7 +26310,7 @@ impl Client {
 
         if matches!(frame.message(), JsonRpcMessage::Response(_)) {
             let route = self
-                .route_received_response(frame)
+                .route_received_response(frame, received_at)
                 .map_err(|error| self.terminate_connection(error))?;
             if matches!(
                 route,
@@ -26331,7 +26332,7 @@ impl Client {
         if self.cancel_legacy_reverse_callback(request) {
             return Ok(None);
         }
-        match self.retain_modern_server_notification(&frame) {
+        match self.retain_modern_server_notification(&frame, received_at) {
             Ok(Some(_)) => return Ok(None),
             Ok(None) => {}
             Err(error) => return Err(self.terminate_connection(error)),
@@ -26822,7 +26823,8 @@ impl Client {
                 let receive_deadline = self.reverse_callback_poll_deadline(
                     pagination.map_or(deadline, |pagination| deadline.min(pagination.deadline)),
                 );
-                let (frame, _) = match self.recv_next_child_frame(&cx, Some(receive_deadline)) {
+                let received = self.recv_next_child_frame(&cx, Some(receive_deadline));
+                let (frame, received_at) = match received {
                     Ok(received) => received,
                     Err(TransportError::ReceiveDeadlineExceeded) if !self.transport_is_closed() => {
                         if let Some(pagination) = pagination {
@@ -26842,7 +26844,7 @@ impl Client {
                         return Err(self.terminate_stdio_transport_error(error));
                     }
                 };
-                self.process_selected_ingress_frame(&cx, frame)?;
+                self.process_selected_ingress_frame(&cx, frame, received_at)?;
             }
         }
 
@@ -27299,13 +27301,14 @@ impl Client {
         &mut self,
         cx: &Cx,
         frame: ReceivedTransportFrame,
+        received_at: Instant,
     ) -> McpResult<()> {
         if let Err(error) = validate_inbound_typed_message(frame.message()) {
             return Err(self.terminate_connection(error));
         }
         if matches!(frame.message(), JsonRpcMessage::Response(_)) {
             let route = self
-                .route_received_response(frame)
+                .route_received_response(frame, received_at)
                 .map_err(|error| self.terminate_connection(error))?;
             if matches!(
                 route,
@@ -27326,14 +27329,17 @@ impl Client {
                 && executor.owns_selected_stdio_notification(request)
             {
                 executor
-                    .drive_frame(cx, frame)
+                    .drive_frame(cx, frame, received_at)
                     .map_err(|error| self.terminate_connection(error))?;
                 return Ok(());
             }
             if self.cancel_legacy_reverse_callback(request) {
                 return Ok(());
             }
-            if self.retain_modern_server_notification(&frame)?.is_some() {
+            if self
+                .retain_modern_server_notification(&frame, received_at)?
+                .is_some()
+            {
                 return Ok(());
             }
             if let JsonRpcMessage::Request(request) = frame.message()
@@ -27611,6 +27617,7 @@ impl Client {
     fn route_received_response(
         &mut self,
         frame: ReceivedTransportFrame,
+        received_at: Instant,
     ) -> McpResult<ResponseRoute> {
         let JsonRpcMessage::Response(response) = frame.message() else {
             return Err(McpError::internal_error(
@@ -27628,7 +27635,7 @@ impl Client {
             // and prevents a generic owner from entering the older sequential
             // response registry.
             let cx = self.cx.clone();
-            executor.drive_frame(&cx, frame)?;
+            executor.drive_frame(&cx, frame, received_at)?;
             return Ok(ResponseRoute::Delivered);
         }
         let response = response.clone();
@@ -27640,6 +27647,7 @@ impl Client {
         &mut self,
         request_id: &RequestId,
         frame: ReceivedTransportFrame,
+        received_at: Instant,
         source: RequestTimeoutSource,
     ) -> McpError {
         let timeout = request_timeout_error(source);
@@ -27655,7 +27663,7 @@ impl Client {
         }
 
         if matches!(frame.message(), JsonRpcMessage::Response(_)) {
-            let route = match self.route_received_response(frame) {
+            let route = match self.route_received_response(frame, received_at) {
                 Ok(route) => route,
                 Err(error) => {
                     let _ = self.terminate_connection(error);
@@ -27681,7 +27689,7 @@ impl Client {
                 && executor.owns_selected_stdio_notification(request)
             {
                 let cx = self.cx.clone();
-                if let Err(error) = executor.drive_frame(&cx, frame) {
+                if let Err(error) = executor.drive_frame(&cx, frame, received_at) {
                     let _ = self.terminate_connection(error);
                 }
                 return timeout;
@@ -27689,7 +27697,7 @@ impl Client {
             if self.cancel_legacy_reverse_callback(request) {
                 return timeout;
             }
-            match self.retain_modern_server_notification(&frame) {
+            match self.retain_modern_server_notification(&frame, received_at) {
                 Ok(Some(_)) => return timeout,
                 Ok(None) => {}
                 Err(error) => {
@@ -27831,7 +27839,12 @@ impl Client {
                 }
             };
             if let Some(kind) = deadlines.expired_at(received_at) {
-                return Err(self.finish_timeout_after_complete_frame(&expected_id, frame, kind));
+                return Err(self.finish_timeout_after_complete_frame(
+                    &expected_id,
+                    frame,
+                    received_at,
+                    kind,
+                ));
             }
             if let Err(error) = validate_inbound_typed_message(frame.message()) {
                 return Err(self.terminate_connection(error));
@@ -27842,7 +27855,7 @@ impl Client {
                 // waiters and never lets an unknown/missing ID consume this
                 // request's response slot.
                 let route = self
-                    .route_received_response(frame)
+                    .route_received_response(frame, received_at)
                     .map_err(|error| self.terminate_connection(error))?;
                 if matches!(
                     route,
@@ -27863,14 +27876,14 @@ impl Client {
                     && executor.owns_selected_stdio_notification(request)
                 {
                     executor
-                        .drive_frame(cx, frame)
+                        .drive_frame(cx, frame, received_at)
                         .map_err(|error| self.terminate_connection(error))?;
                     continue;
                 }
                 if self.cancel_legacy_reverse_callback(request) {
                     continue;
                 }
-                match self.retain_modern_server_notification(&frame) {
+                match self.retain_modern_server_notification(&frame, received_at) {
                     Ok(Some(_)) => continue,
                     Ok(None) => {}
                     Err(error) => return Err(self.terminate_connection(error)),
@@ -28038,7 +28051,12 @@ impl Client {
                 }
             };
             if let Some(kind) = deadlines.expired_at(received_at) {
-                return Err(self.finish_timeout_after_complete_frame(&expected_id, frame, kind));
+                return Err(self.finish_timeout_after_complete_frame(
+                    &expected_id,
+                    frame,
+                    received_at,
+                    kind,
+                ));
             }
             if let Err(error) = validate_inbound_typed_message(frame.message()) {
                 return Err(self.terminate_connection(error));
@@ -28046,7 +28064,7 @@ impl Client {
 
             if matches!(frame.message(), JsonRpcMessage::Response(_)) {
                 let route = self
-                    .route_received_response(frame)
+                    .route_received_response(frame, received_at)
                     .map_err(|error| self.terminate_connection(error))?;
                 if matches!(
                     route,
@@ -28067,7 +28085,7 @@ impl Client {
                     && executor.owns_selected_stdio_notification(request)
                 {
                     executor
-                        .drive_frame(&cx, frame)
+                        .drive_frame(&cx, frame, received_at)
                         .map_err(|error| self.terminate_connection(error))?;
                     continue;
                 }
@@ -28165,25 +28183,15 @@ impl Client {
                 }
 
                 if is_final_server_notification_method(request) {
-                    let raw_params = match raw_notification_params_from_frame(frame.source()) {
-                        Ok(raw_params) => raw_params,
-                        Err(_) => {
-                            return Err(self.terminate_connection(
-                                subscription_listener_protocol_error(
-                                    "Subscription listener lost raw final notification params",
-                                ),
-                            ));
-                        }
-                    };
                     let notification =
-                        match decode_final_server_notification(request, raw_params.as_deref()) {
+                        match decode_final_server_notification(request, frame.raw_params()) {
                             Ok(notification) => notification,
                             Err(_) => {
                                 return Err(self.terminate_connection(
-                                subscription_listener_protocol_error(
-                                    "Subscription listener received an invalid final notification",
-                                ),
-                            ));
+                                    subscription_listener_protocol_error(
+                                        "Subscription listener received an invalid final notification",
+                                    ),
+                                ));
                             }
                         };
                     let subscription_id = subscription_notification_request_id(&notification)
@@ -28231,7 +28239,7 @@ impl Client {
                                 subscription_notification_belongs_to(&notification, &expected_id)
                                     .map_err(|error| self.terminate_connection(error))?;
                             if !belongs_to_listener {
-                                self.retain_modern_server_notification(&frame)
+                                self.retain_modern_server_notification(&frame, received_at)
                                     .map_err(|error| self.terminate_connection(error))?;
                                 continue;
                             }
@@ -28260,7 +28268,9 @@ impl Client {
                             deadlines.reset_idle_at(received_at)?;
                         }
                         ServerNotification::Progress(_) | ServerNotification::Message(_) => {
-                            if let Err(error) = self.retain_modern_server_notification(&frame) {
+                            if let Err(error) =
+                                self.retain_modern_server_notification(&frame, received_at)
+                            {
                                 return Err(self.terminate_connection(error));
                             }
                         }
@@ -28950,6 +28960,7 @@ impl Client {
             &InputRequiredResult,
             &serde_json::Value,
             Instant,
+            &mut u64,
         ) -> McpResult<MrtrInputResponses>,
     {
         self.ensure_initialized()?;
@@ -28994,7 +29005,12 @@ impl Client {
             } else {
                 admit_complete_mrtr_input_batch(&mut driver, &capabilities, input_required)?;
             }
-            let input_responses = respond(input_required, &capabilities, driver.deadline())?;
+            let input_responses = respond(
+                input_required,
+                &capabilities,
+                driver.deadline(),
+                &mut driver.requested_sampling_tokens,
+            )?;
             let retry_parameters = mrtr_retry_parameters(
                 original_parameters.clone(),
                 input_required,
@@ -29039,10 +29055,14 @@ impl Client {
                 "tools/call",
                 original_parameters,
                 MrtrResponderKind::Installed,
-                |input_required, capabilities, deadline| {
-                    handlers.respond_to_input_required(&cx, capabilities, input_required, || {
-                        check_mrtr_operation(&cx, None, deadline)
-                    })
+                |input_required, capabilities, deadline, requested_tokens| {
+                    handlers.respond_to_input_required(
+                        &cx,
+                        capabilities,
+                        input_required,
+                        requested_tokens,
+                        || check_mrtr_operation(&cx, None, deadline),
+                    )
                 },
             );
         }
@@ -29112,7 +29132,7 @@ impl Client {
             "tools/call",
             original_parameters,
             MrtrResponderKind::CallerProvided,
-            |input_required, _, _| respond(input_required),
+            |input_required, _, _, _| respond(input_required),
         )
     }
 
@@ -29688,7 +29708,12 @@ impl Client {
                 }
             };
             if let Some(kind) = deadlines.expired_at(received_at) {
-                return Err(self.finish_timeout_after_complete_frame(&expected_id, frame, kind));
+                return Err(self.finish_timeout_after_complete_frame(
+                    &expected_id,
+                    frame,
+                    received_at,
+                    kind,
+                ));
             }
             if let Err(error) = validate_inbound_typed_message(frame.message()) {
                 return Err(self.terminate_connection(error));
@@ -29696,7 +29721,7 @@ impl Client {
 
             if matches!(frame.message(), JsonRpcMessage::Response(_)) {
                 let route = self
-                    .route_received_response(frame)
+                    .route_received_response(frame, received_at)
                     .map_err(|error| self.terminate_connection(error))?;
                 if matches!(
                     route,
@@ -29717,14 +29742,14 @@ impl Client {
                     && executor.owns_selected_stdio_notification(request)
                 {
                     executor
-                        .drive_frame(&cx, frame)
+                        .drive_frame(&cx, frame, received_at)
                         .map_err(|error| self.terminate_connection(error))?;
                     continue;
                 }
                 if self.cancel_legacy_reverse_callback(request) {
                     continue;
                 }
-                match self.retain_modern_server_notification(&frame) {
+                match self.retain_modern_server_notification(&frame, received_at) {
                     Ok(Some(ModernServerNotification::Progress(progress))) => {
                         if last_final_progress
                             .as_ref()
@@ -30176,10 +30201,14 @@ impl Client {
                 "resources/read",
                 serde_json::json!({"uri": uri}),
                 MrtrResponderKind::Installed,
-                |input_required, capabilities, deadline| {
-                    handlers.respond_to_input_required(&cx, capabilities, input_required, || {
-                        check_mrtr_operation(&cx, None, deadline)
-                    })
+                |input_required, capabilities, deadline, requested_tokens| {
+                    handlers.respond_to_input_required(
+                        &cx,
+                        capabilities,
+                        input_required,
+                        requested_tokens,
+                        || check_mrtr_operation(&cx, None, deadline),
+                    )
                 },
             );
         }
@@ -30231,7 +30260,7 @@ impl Client {
             "resources/read",
             original_parameters,
             MrtrResponderKind::CallerProvided,
-            |input_required, _, _| respond(input_required),
+            |input_required, _, _, _| respond(input_required),
         )
     }
 
@@ -30483,10 +30512,14 @@ impl Client {
                 "prompts/get",
                 original_parameters,
                 MrtrResponderKind::Installed,
-                |input_required, capabilities, deadline| {
-                    handlers.respond_to_input_required(&cx, capabilities, input_required, || {
-                        check_mrtr_operation(&cx, None, deadline)
-                    })
+                |input_required, capabilities, deadline, requested_tokens| {
+                    handlers.respond_to_input_required(
+                        &cx,
+                        capabilities,
+                        input_required,
+                        requested_tokens,
+                        || check_mrtr_operation(&cx, None, deadline),
+                    )
                 },
             );
         }
@@ -30548,7 +30581,7 @@ impl Client {
             "prompts/get",
             retry_parameters,
             MrtrResponderKind::CallerProvided,
-            |input_required, _, _| respond(input_required),
+            |input_required, _, _, _| respond(input_required),
         )
     }
 
@@ -31052,6 +31085,7 @@ impl Client {
             let QueuedServerNotification {
                 notification,
                 subscription_owner,
+                received_at,
             } = queued_notification;
             match notification {
                 ServerNotification::SubscriptionsAcknowledged(acknowledgement) => {
@@ -31064,6 +31098,7 @@ impl Client {
                                 acknowledgement,
                             ),
                             subscription_owner,
+                            received_at,
                         });
                         continue;
                     }
@@ -31083,7 +31118,7 @@ impl Client {
                     }
                     if subscription
                         .executor
-                        .record_subscription_activity(&subscription.execution)?
+                        .record_subscription_activity(&subscription.execution, received_at)?
                     {
                         subscription.accepted_filter = Some(acknowledgement.notifications);
                     }
@@ -31101,6 +31136,7 @@ impl Client {
                             remainder.push_back(QueuedServerNotification {
                                 notification,
                                 subscription_owner,
+                                received_at,
                             });
                             continue;
                         }
@@ -31133,7 +31169,7 @@ impl Client {
                     }
                     if subscription
                         .executor
-                        .record_subscription_activity(&subscription.execution)?
+                        .record_subscription_activity(&subscription.execution, received_at)?
                     {
                         subscription.pending_notifications.push_back(notification);
                     }
@@ -31141,6 +31177,7 @@ impl Client {
                 other => remainder.push_back(QueuedServerNotification {
                     notification: other,
                     subscription_owner,
+                    received_at,
                 }),
             }
         }
@@ -34986,6 +35023,7 @@ mod tests {
             capabilities: &serde_json::Value,
             input: &InputRequiredResult,
         ) -> McpResult<MrtrInputResponses> {
+            let mut requested_tokens = 0;
             if asynchronous {
                 let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
                     .blocking_threads(0, 0)
@@ -34994,16 +35032,25 @@ mod tests {
                 let result = runtime.block_on(async {
                     let cx = Cx::current().unwrap();
                     handlers
-                        .respond_to_input_required_async(&cx, capabilities, input, || {
-                            cx.checkpoint().map_err(|_| McpError::request_cancelled())
-                        })
+                        .respond_to_input_required_async(
+                            &cx,
+                            capabilities,
+                            input,
+                            &mut requested_tokens,
+                            || cx.checkpoint().map_err(|_| McpError::request_cancelled()),
+                        )
                         .await
                 });
                 assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
                 result
             } else {
-                handlers
-                    .respond_to_input_required(&Cx::for_testing(), capabilities, input, || Ok(()))
+                handlers.respond_to_input_required(
+                    &Cx::for_testing(),
+                    capabilities,
+                    input,
+                    &mut requested_tokens,
+                    || Ok(()),
+                )
             }
         }
 
@@ -35103,6 +35150,251 @@ mod tests {
         }
 
         #[test]
+        fn installed_form_rejection_cancels_only_its_owner_and_stops_siblings() {
+            for asynchronous in [false, true] {
+                let mut descriptors = requests([2, 0, 1]);
+                descriptors["input-0"]["params"]["requestedSchema"] = serde_json::json!({
+                    "type":"object","properties":{"approved":{"type":"boolean"}},
+                    "required":["approved"]
+                });
+                let input = peer_result(descriptors);
+                let before = input.input_requests().cloned();
+                let calls = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+                let tokens = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let handlers = handlers(Some(2), &calls).with_modern_elicitation_create({
+                    let tokens = Arc::clone(&tokens);
+                    move |_cx, token, _params| {
+                        let mut owners = tokens.lock().unwrap();
+                        let approved = if owners.is_empty() {
+                            fastmcp_protocol::ElicitContentValue::String("true".to_owned())
+                        } else {
+                            fastmcp_protocol::ElicitContentValue::Bool(true)
+                        };
+                        owners.push(token);
+                        Box::pin(async move {
+                            Ok(ElicitResult::accept(std::collections::HashMap::from([(
+                                "approved".to_owned(),
+                                approved,
+                            )])))
+                        })
+                    }
+                });
+                let error = dispatch(asynchronous, &handlers, &capabilities(), &input).unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert_eq!(error.message, "invalid form response content");
+                assert_eq!(input.input_requests(), before.as_ref());
+                assert_eq!(input.request_state(), Some(STATE));
+                assert!(tokens.lock().unwrap()[0].is_cancel_requested());
+                for count in &calls[..2] {
+                    assert_eq!(count.load(Ordering::SeqCst), 0);
+                }
+                let corrected = dispatch(asynchronous, &handlers, &capabilities(), &input).unwrap();
+                assert_eq!(corrected["input-0"]["content"]["approved"], true);
+                for count in &calls[..2] {
+                    assert_eq!(count.load(Ordering::SeqCst), 1);
+                }
+                let owners = tokens.lock().unwrap();
+                assert_eq!(owners.len(), 2);
+                assert!(owners[0].is_cancel_requested());
+                assert!(!owners[1].is_cancel_requested());
+            }
+        }
+
+        #[test]
+        fn installed_sampling_token_limits_preflight_the_whole_batch() {
+            for asynchronous in [false, true] {
+                for (last, limits, admitted) in [
+                    ("80e-1", Some((8, 16)), true),
+                    ("80e-1", Some((8, 15)), false),
+                    ("9", Some((8, 17)), false),
+                    ("0", Some((8, 16)), false),
+                    ("-1", Some((8, 16)), false),
+                    ("8", Some((0, 16)), false),
+                    ("8", Some((8, 0)), false),
+                    ("4294967295", Some((u32::MAX, u64::from(u32::MAX) + 8)), true),
+                    ("4294967296", Some((u32::MAX, u64::MAX)), false),
+                    ("4294967296", None, true),
+                ] {
+                    let mut batch = requests([0, 1, 1]);
+                    batch["input-2"]["params"]["maxTokens"] = serde_json::from_str(last).unwrap();
+                    let input = peer_result(batch);
+                    let before = input.input_requests().cloned();
+                    let calls = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+                    let mut installed = handlers(None, &calls);
+                    if let Some((per_request, total)) = limits {
+                        installed = installed.with_modern_sampling_token_limits(per_request, total);
+                    }
+                    let (result, diagnostics) = observe_diagnostics(|| {
+                        dispatch(asynchronous, &installed, &capabilities(), &input)
+                    });
+                    if admitted {
+                        let replies = result.unwrap();
+                        assert_eq!(replies.len(), 3);
+                        assert_eq!(replies["input-1"], sampling_response());
+                        assert_eq!(replies["input-2"], sampling_response());
+                    } else {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code, McpErrorCode::InvalidParams);
+                        assert_eq!(error.message, "MRTR sampling token limit exceeded");
+                    }
+                    assert_eq!(diagnostics, usize::from(admitted));
+                    assert_eq!(
+                        calls.each_ref().map(|count| count.load(Ordering::SeqCst)),
+                        if admitted { [1, 2, 0] } else { [0, 0, 0] }
+                    );
+                    assert_eq!(input.input_requests(), before.as_ref());
+                    assert_eq!(input.request_state(), Some(STATE));
+                }
+            }
+
+            let calls = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+            let installed = handlers(None, &calls).with_modern_sampling_token_limits(8, u64::MAX);
+            let mut total = u64::MAX - 8;
+            let input = peer_result(requests([0, 1, 1]));
+            assert!(
+                installed
+                    .prepare_input_required(&capabilities(), &input, &mut total)
+                    .is_err()
+            );
+            assert_eq!(total, u64::MAX - 8);
+        }
+
+        #[test]
+        fn sampling_history_is_checked_before_any_sibling_runs() {
+            let mut advertised = capabilities();
+            advertised["sampling"]["tools"] = serde_json::json!({});
+            for asynchronous in [false, true] {
+                let calls = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+                let handlers = handlers(None, &calls);
+                for id in ["foreign", "prior"] {
+                    let mut batch = requests([0, 1, 2]);
+                    let params = &mut batch["input-1"]["params"];
+                    params["tools"] = serde_json::json!([{
+                        "name":"weather","inputSchema":{"type":"object"}
+                    }]);
+                    params["messages"] = serde_json::json!([
+                        {"role":"assistant","content":{
+                            "type":"tool_use","name":"weather","id":"prior","input":{}
+                        }},
+                        {"role":"user","content":{
+                            "type":"tool_result","toolUseId":id,"content":[]
+                        }}
+                    ]);
+                    let input = peer_result(batch);
+                    let before = input.input_requests().cloned();
+                    let response = dispatch(asynchronous, &handlers, &advertised, &input);
+                    if id == "foreign" {
+                        assert_eq!(response.unwrap_err().code, McpErrorCode::InvalidRequest);
+                    } else {
+                        let replies = response.unwrap();
+                        assert_eq!(replies.len(), 3);
+                        assert_eq!(replies["input-1"], sampling_response());
+                    }
+                    for count in calls.iter() {
+                        assert_eq!(count.load(Ordering::SeqCst), usize::from(id == "prior"));
+                    }
+                    assert_eq!(input.input_requests(), before.as_ref());
+                    assert_eq!(input.request_state(), Some(STATE));
+                }
+            }
+        }
+
+        #[test]
+        fn sampling_schema_is_checked_before_sibling_effects_and_on_return() {
+            let mut advertised = capabilities();
+            advertised["sampling"]["tools"] = serde_json::json!({});
+            for asynchronous in [false, true] {
+                for (valid_schema, valid_answer) in [(true, true), (false, true), (true, false)] {
+                    let mut batch = requests([0, 1, 2]);
+                    let required = if valid_schema {
+                        serde_json::json!(["city"])
+                    } else {
+                        serde_json::json!("city")
+                    };
+                    batch["input-1"]["params"]["tools"] = serde_json::json!([{
+                        "name":"weather","inputSchema":{"type":"object","required":required,
+                            "properties":{"city":{"type":"string"}}}
+                    }]);
+                    let input = peer_result(batch);
+                    let before = input.input_requests().cloned();
+                    let calls = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+                    let handlers = handlers(Some(1), &calls).with_modern_sampling_create_message({
+                        let calls = Arc::clone(&calls);
+                        move |_, _, _| {
+                            calls[1].fetch_add(1, Ordering::SeqCst);
+                            Box::pin(async move {
+                                let city = if valid_answer {
+                                    serde_json::json!("Paris")
+                                } else {
+                                    serde_json::json!(7)
+                                };
+                                Ok(serde_json::from_value(serde_json::json!({
+                                    "role":"assistant","model":"local",
+                                    "content":{"type":"tool_use","id":"w","name":"weather",
+                                        "input":{"city":city}}
+                                }))
+                                .unwrap())
+                            })
+                        }
+                    });
+                    let result = dispatch(asynchronous, &handlers, &advertised, &input);
+                    if !valid_schema {
+                        assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidRequest);
+                    } else if !valid_answer {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code, McpErrorCode::InvalidParams);
+                        assert_eq!(error.message, "invalid sampling response content");
+                    } else {
+                        let replies = result.unwrap();
+                        assert_eq!(replies["input-1"]["content"]["input"]["city"], "Paris");
+                        assert_eq!(replies.len(), 3);
+                    }
+                    assert_eq!(calls[0].load(Ordering::SeqCst), usize::from(valid_schema));
+                    assert_eq!(calls[1].load(Ordering::SeqCst), usize::from(valid_schema));
+                    assert_eq!(
+                        calls[2].load(Ordering::SeqCst),
+                        usize::from(valid_schema && valid_answer)
+                    );
+                    assert_eq!(input.input_requests(), before.as_ref());
+                }
+            }
+        }
+
+        #[test]
+        fn ambiguous_sampling_tools_stop_the_whole_batch() {
+            let mut advertised = capabilities();
+            advertised["sampling"]["tools"] = serde_json::json!({});
+            for asynchronous in [false, true] {
+                for second in ["other", "lookup"] {
+                    let mut batch = requests([0, 1, 2]);
+                    batch["input-1"]["params"]["tools"] = serde_json::json!([
+                        {"name":"lookup","inputSchema":{"type":"object"}},
+                        {"name":second,"inputSchema":{"type":"object"}}
+                    ]);
+                    let input = peer_result(batch);
+                    let before = input.input_requests().cloned();
+                    let calls = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+                    let handlers = handlers(None, &calls);
+                    let (result, diagnostics) = observe_diagnostics(|| {
+                        dispatch(asynchronous, &handlers, &advertised, &input)
+                    });
+                    let accepted = second == "other";
+                    if accepted {
+                        assert_eq!(result.unwrap().len(), 3);
+                    } else {
+                        assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidRequest);
+                    }
+                    assert_eq!(diagnostics, usize::from(accepted));
+                    for count in calls.iter() {
+                        assert_eq!(count.load(Ordering::SeqCst), usize::from(accepted));
+                    }
+                    assert_eq!(input.input_requests(), before.as_ref());
+                    assert_eq!(input.request_state(), Some(STATE));
+                }
+            }
+        }
+
+        #[test]
         fn sync_missing_handlers_do_not_invoke_callbacks_or_diagnostics() {
             assert_missing_handlers(false);
         }
@@ -35141,7 +35433,7 @@ mod tests {
             let handlers = handlers(None, &calls);
             let deadline = Instant::now() + Duration::from_secs(60);
             let (result, diagnostics) = observe_diagnostics(|| {
-                handlers.respond_to_input_required(&cx, &capabilities(), &input, || {
+                handlers.respond_to_input_required(&cx, &capabilities(), &input, &mut 0, || {
                     check_mrtr_operation(&cx, None, deadline)
                 })
             });
@@ -35334,11 +35626,13 @@ mod tests {
             deadline: Instant,
         ) -> McpResult<MrtrInputResponses> {
             let capabilities = serde_json::json!({"roots": {}});
+            let mut requested_tokens = 0;
             if asynchronous {
                 let mut operation = std::pin::pin!(handlers.respond_to_input_required_async(
                     cx,
                     &capabilities,
                     input,
+                    &mut requested_tokens,
                     || check_mrtr_operation(cx, None, deadline),
                 ));
                 let mut task_cx = Context::from_waker(std::task::Waker::noop());
@@ -35350,9 +35644,13 @@ mod tests {
                     },
                 }
             } else {
-                handlers.respond_to_input_required(cx, &capabilities, input, || {
-                    check_mrtr_operation(cx, None, deadline)
-                })
+                handlers.respond_to_input_required(
+                    cx,
+                    &capabilities,
+                    input,
+                    &mut requested_tokens,
+                    || check_mrtr_operation(cx, None, deadline),
+                )
             }
         }
 
@@ -35630,11 +35928,13 @@ mod tests {
                         }
                         Ok(())
                     };
+                    let mut requested_tokens = 0;
                     let result = if asynchronous {
                         let mut operation = std::pin::pin!(handlers.respond_to_input_required_async(
                             &cx,
                             &capabilities,
                             &input,
+                            &mut requested_tokens,
                             checkpoint,
                         ));
                         let mut task_cx = Context::from_waker(std::task::Waker::noop());
@@ -35643,7 +35943,13 @@ mod tests {
                         };
                         result
                     } else {
-                        handlers.respond_to_input_required(&cx, &capabilities, &input, checkpoint)
+                        handlers.respond_to_input_required(
+                            &cx,
+                            &capabilities,
+                            &input,
+                            &mut requested_tokens,
+                            checkpoint,
+                        )
                     };
                     assert_eq!(after_cleanup.load(Ordering::SeqCst), 2);
                     assert_eq!(observed.calls.load(Ordering::SeqCst), 1);
@@ -35768,10 +36074,12 @@ mod tests {
             let input = inputs(true);
             let capabilities = serde_json::json!({"roots": {}});
             let deadline = Instant::now() + Duration::from_secs(60);
+            let mut requested_tokens = 0;
             let mut operation = Box::pin(handlers.respond_to_input_required_async(
                 &cx,
                 &capabilities,
                 &input,
+                &mut requested_tokens,
                 || check_mrtr_operation(&cx, None, deadline),
             ));
             let mut task_cx = Context::from_waker(std::task::Waker::noop());
@@ -35827,10 +36135,12 @@ mod tests {
             let input = inputs(true);
             let capabilities = serde_json::json!({"roots": {}});
             let deadline = Instant::now() + Duration::from_secs(60);
+            let mut requested_tokens = 0;
             let mut operation = Box::pin(handlers.respond_to_input_required_async(
                 &cx,
                 &capabilities,
                 &input,
+                &mut requested_tokens,
                 || check_mrtr_operation(&cx, None, deadline),
             ));
             let mut task_cx = Context::from_waker(std::task::Waker::noop());
@@ -54072,6 +54382,24 @@ exec sleep 2
     }
 
     #[test]
+    fn admitted_result_requires_the_original_typed_response() {
+        let text = br#"{"jsonrpc":"2.0","id":61,"result": { "z":1E0, "a":2 }}"#;
+        let frame = ReceivedTransportFrame::admit(text.as_slice()).unwrap();
+        let JsonRpcMessage::Response(response) = frame.message() else {
+            panic!("expected response")
+        };
+        let mut stale = response.clone();
+        stale.id = Some(RequestId::Number(62));
+        assert!(raw_result_from_admitted_response(&stale, frame.clone(), "memory").is_err());
+        stale = response.clone();
+        stale.result = Some(serde_json::Value::Null);
+        assert!(raw_result_from_admitted_response(&stale, frame.clone(), "memory").is_err());
+        let source = raw_result_from_admitted_response(response, frame.clone(), "memory").unwrap();
+        assert_eq!(source.as_deref(), Some(r#"{ "z":1E0, "a":2 }"#));
+        assert_eq!(frame.source(), text);
+    }
+
+    #[test]
     fn client_receive_half_preserves_memory_source_from_one_admission() {
         use fastmcp_transport::memory::create_memory_transport_pair;
 
@@ -68298,13 +68626,14 @@ exec sleep 30
             .expect("register unrelated owner");
 
         let recv_cx = Cx::for_request();
-        let (unrelated_frame, _) = client
+        let (unrelated_frame, received_at) = client
             .recv_next_child_frame(&recv_cx, Some(Instant::now() + Duration::from_secs(2)))
             .expect("scripted unrelated response arrives with its source frame");
 
         let timeout = client.finish_timeout_after_complete_frame(
             &timed_out_id,
             unrelated_frame,
+            received_at,
             RequestTimeoutSource::Idle,
         );
 
@@ -68356,6 +68685,7 @@ exec sleep 30
         let timeout = client.finish_timeout_after_complete_frame(
             &timed_out_id,
             late_ping,
+            Instant::now(),
             RequestTimeoutSource::Idle,
         );
 
@@ -68826,14 +69156,32 @@ exec sleep 30
     }
 
     #[test]
+    fn notification_ingress_distinguishes_null_missing_and_ambiguous_params() {
+        for (fields, expected) in [
+            ("", None),
+            (r#","p\u0061rams":null"#, Some("null")),
+        ] {
+            let input = format!(r#"{{"jsonrpc":"2.0","method":"notifications/progress"{fields}}}"#);
+            let frame = ReceivedTransportFrame::admit(input.as_bytes()).unwrap();
+            let JsonRpcMessage::Request(request) = frame.message() else {
+                panic!("expected progress notification")
+            };
+            assert_eq!(frame.raw_params(), expected);
+            assert!(decode_final_server_notification(request, frame.raw_params()).is_err());
+        }
+        let duplicate = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":null,"p\u0061rams":{"progressToken":"exact","progress":1}}"#;
+        assert!(ReceivedTransportFrame::admit(duplicate.as_slice()).is_err());
+    }
+
+    #[test]
     fn modern_progress_ingress_retains_decimal_and_exponent_lexemes() {
         let frame = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"exact","progress":1.20e+4,"total":12000.0}}"#;
-        let request: JsonRpcRequest =
-            serde_json::from_slice(frame).expect("modern progress frame decodes structurally");
-        let raw_params = raw_notification_params_from_frame(frame)
-            .expect("client retains the exact notification params source")
-            .expect("modern progress has params");
-        let notification = decode_final_server_notification(&request, Some(&raw_params))
+        let frame = ReceivedTransportFrame::admit(frame.as_slice()).unwrap();
+        let JsonRpcMessage::Request(request) = frame.message() else {
+            panic!("expected progress notification")
+        };
+        let raw_params = frame.raw_params().expect("modern progress has params");
+        let notification = decode_final_server_notification(request, Some(raw_params))
             .expect("exact decimal and exponent progress are admitted on client ingress");
         let ServerNotification::Progress(params) = notification else {
             panic!("modern progress frame selects the exact final progress branch");
@@ -68848,13 +69196,12 @@ exec sleep 30
     #[test]
     fn modern_progress_ingress_rejects_total_below_progress() {
         let frame = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"exact","progress":1.20e+4,"total":11999.0}}"#;
-        let request: JsonRpcRequest = serde_json::from_slice(frame)
-            .expect("one-variable over-total frame decodes structurally");
-        let raw_params = raw_notification_params_from_frame(frame)
-            .expect("client retains the exact notification params source")
-            .expect("modern progress has params");
-
-        let notification = decode_final_server_notification(&request, Some(&raw_params))
+        let frame = ReceivedTransportFrame::admit(frame.as_slice()).unwrap();
+        let JsonRpcMessage::Request(request) = frame.message() else {
+            panic!("expected progress notification")
+        };
+        let raw_params = frame.raw_params().expect("modern progress has params");
+        let notification = decode_final_server_notification(request, Some(raw_params))
             .expect("the final progress schema does not order progress and total");
         assert!(
             matches!(
@@ -78117,12 +78464,14 @@ while IFS= read -r unexpected; do exit 19; done
                     br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"race","progress":1.20e+4}}"#.to_vec(),
                 )
                 .unwrap(),
+                Instant::now(),
             )
             .unwrap();
         executor
             .drive_frame(
                 &cx,
                 ReceivedTransportFrame::admit(result.to_string().into_bytes()).unwrap(),
+                Instant::now(),
             )
             .unwrap();
         let cancellation = McpRequestCancellation::new();
@@ -79020,6 +79369,7 @@ IFS= read -r end
                                     .into_bytes(),
                             )
                             .unwrap(),
+                            Instant::now(),
                         )
                         .unwrap();
                     assert_eq!(
@@ -79118,7 +79468,7 @@ IFS= read -r end
             .expect("the terminal response is admitted before cancellation");
         assert_eq!(
             client
-                .route_received_response(frame)
+                .route_received_response(frame, Instant::now())
                 .expect("the stdio reader routes the committed terminal response"),
             ResponseRoute::Delivered
         );
@@ -80429,6 +80779,138 @@ exec sleep 5
         assert_eq!(error.code, McpErrorCode::InternalError);
         assert_eq!(error.message, "Client reverse request handler failed");
         assert_eq!(label.as_deref(), Some("fnd04-sync-reverse-caller"));
+    }
+
+    #[cfg(unix)]
+    fn installed_sampling_reply_probe(asynchronous: bool) {
+        use fastmcp_protocol::FinalSamplingMessageContent;
+        use fastmcp_protocol::common_types::SamplingContentBlock;
+
+        let discovery = modern_discovery_response("sampling-peer", &[MODERN_PROTOCOL_VERSION]);
+        let challenge = serde_json::json!({"jsonrpc":"2.0","id":2,"result":{
+            "resultType":"input_required","requestState":"wait","inputRequests":{
+                "a":{"method":"sampling/createMessage","params":{
+                    "messages":[{"role":"user","content":{"type":"text","text":"listen"}}],
+                    "maxTokens":16
+                }},
+                "z":{"method":"roots/list"}
+            }
+        }});
+        let script = format!(
+            r#"IFS= read -r discovery || exit 1
+printf '%s\n' '{discovery}'
+IFS= read -r initial || exit 1
+printf '%s\n' '{challenge}'
+IFS= read -r retry || exit 0
+case "$retry" in
+  *'"inputResponses"'*'"example.org/data":"YQ=="'*'"z":{{"roots":[]}}'*) ;;
+  *) exit 1 ;;
+esac
+printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"resultType":"complete","content":[]}}}}'
+exec sleep 2"#
+        );
+        // Exercise host-edited audio and an unsolicited call on a plain request.
+        for audio in [
+            Some(("example.org/data", "YQ==")),
+            Some(("example.org/data", "Y?==")),
+            Some(("data", "YQ==")),
+            None,
+        ] {
+            let accepted = audio == Some(("example.org/data", "YQ=="));
+            let tokens = Arc::new(Mutex::new(Vec::new()));
+            let roots = Arc::new(AtomicUsize::new(0));
+            let handlers = ReverseRequestHandlers::new()
+                .with_modern_sampling_create_message({
+                    let tokens = Arc::clone(&tokens);
+                    move |_, token, _| {
+                        tokens.lock().unwrap().push(token);
+                        Box::pin(async move {
+                            let Some((key, data)) = audio else {
+                                return Ok(serde_json::from_value(serde_json::json!({
+                                    "model":"local","role":"assistant",
+                                    "content":{"type":"tool_use","name":"lookup",
+                                        "id":"lookup-1","input":{}}
+                                }))
+                                .unwrap());
+                            };
+                            let mut reply: FinalCreateMessageResult =
+                                serde_json::from_value(serde_json::json!({
+                                    "model":"local","role":"assistant",
+                                    "content":{"type":"audio","mimeType":"audio/wav","data":"YQ=="}
+                                }))
+                                .unwrap();
+                            if let FinalSamplingMessageContent::Block(SamplingContentBlock::Audio {
+                                data: payload,
+                                additional,
+                                ..
+                            }) = &mut reply.content
+                            {
+                                *payload = data.to_owned();
+                                additional.insert(key.to_owned(), serde_json::json!("YQ=="));
+                            }
+                            Ok(reply)
+                        })
+                    }
+                })
+                .with_modern_roots_list({
+                    let roots = Arc::clone(&roots);
+                    move |_, _, _| {
+                        roots.fetch_add(1, Ordering::SeqCst);
+                        Box::pin(async { Ok(FinalEmbeddedRootsListResult { roots: Vec::new() }) })
+                    }
+                });
+            let cx = timer_test_caller();
+            let mut client = http_test_runtime_block_on(
+                ClientBuilder::new()
+                    .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly))
+                    .reverse_request_handlers(handlers)
+                    .connect_stdio_with_cx(&cx, "sh", &["-c", &script]),
+            )
+            .unwrap();
+            let result = if asynchronous {
+                http_test_runtime_block_on(client.call_tool_with_cx(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    "retry-tool",
+                    serde_json::json!({}),
+                ))
+            } else {
+                client.call_tool_typed("retry-tool", serde_json::json!({}))
+            };
+            let next_id = client.next_id.load(Ordering::SeqCst);
+            http_test_runtime_block_on(client.close_with_cx(&cx)).unwrap();
+            assert!(client.child.is_none());
+            let tokens = tokens.lock().unwrap();
+            assert_eq!(tokens.len(), 1);
+            assert_eq!(tokens[0].is_cancel_requested(), !accepted);
+            assert_eq!(roots.load(Ordering::SeqCst), usize::from(accepted));
+            if accepted {
+                assert_eq!(next_id, 4);
+                assert!(matches!(
+                    result.unwrap(),
+                    CoreResult::Final(FinalCoreResult::ToolsCall { .. })
+                ));
+            } else {
+                assert_eq!(next_id, 3);
+                let error = result.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert_eq!(error.message, "invalid sampling response content");
+                assert!(error.data.is_none());
+            }
+            cx.checkpoint().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_installed_sampling_rejects_edited_answers_before_sibling_or_retry() {
+        installed_sampling_reply_probe(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn async_installed_sampling_rejects_edited_answers_before_sibling_or_retry() {
+        installed_sampling_reply_probe(true);
     }
 
     #[cfg(unix)]
@@ -82148,6 +82630,60 @@ exec sleep 5
     fn client_subscription_cancel_write_failure() {
         for tasks in [false, true] {
             client_subscription_probe(tasks, "write-failure");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_catalog_renews_at_receipt_and_ignores_foreign_activity() {
+        let cx = Cx::for_request();
+        let script = modern_incremental_catalog_listener_with_tool_call_script();
+        let mut client = Client::stdio_with_protocol_plan_with_cx(
+            cx.clone(),
+            "sh",
+            &["-c", script.as_str()],
+            ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
+        )
+        .unwrap();
+        client
+            .open_subscriptions_listener(SubscriptionFilter {
+                tools_list_changed: Some(true),
+                ..SubscriptionFilter::default()
+            })
+            .unwrap();
+        let executor = client.multiplexed_stdio_executor().unwrap();
+        let before = executor.executor.pending_records().remove(0);
+        let (ack, received_at) = client
+            .recv_next_child_frame(&cx, Some(Instant::now() + Duration::from_secs(2)))
+            .unwrap();
+        client
+            .process_selected_ingress_frame(&cx, ack, received_at)
+            .unwrap();
+        let idle = SubscriptionTimeoutPolicy::default().idle_timeout();
+        let accepted = executor.executor.pending_records().remove(0);
+        assert_eq!(accepted.idle_deadline, received_at + idle);
+        assert_eq!(accepted.absolute_deadline, before.absolute_deadline);
+
+        let event_at = received_at + Duration::from_secs(1);
+        for id in [3, 2] {
+            let event = serde_json::json!({
+                "jsonrpc": "2.0", "method": "notifications/tools/list_changed",
+                "params": {"_meta": {"io.modelcontextprotocol/subscriptionId": id}}
+            });
+            let frame = ReceivedTransportFrame::admit(serde_json::to_vec(&event).unwrap()).unwrap();
+            client
+                .process_selected_ingress_frame(&cx, frame, event_at)
+                .unwrap();
+            let current = executor.executor.pending_records().remove(0);
+            let listener = client.live_catalog_subscription.as_ref().unwrap();
+            if id == 3 {
+                assert_eq!(current, accepted);
+                assert!(listener.pending_notifications.is_empty());
+            } else {
+                assert_eq!(current.idle_deadline, event_at + idle);
+                assert_eq!(current.absolute_deadline, before.absolute_deadline);
+                assert_eq!(listener.pending_notifications.len(), 1);
+            }
         }
     }
 

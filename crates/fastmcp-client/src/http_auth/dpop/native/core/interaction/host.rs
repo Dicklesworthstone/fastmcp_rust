@@ -15,7 +15,7 @@ use super::{
     ManagedInteractionError, ManagedInteractionLimits, Rounds, WaitBounds, admit_fresh_id,
     check_live, within,
 };
-use crate::http_auth::dpop::DpopSession;
+use crate::http_auth::dpop::{DpopSession, require_credential};
 use crate::http_auth::sampling::inputs::mixed::session::{
     CoreInputSession, CoreInputSessionError, CoreInputUsage,
 };
@@ -149,7 +149,7 @@ impl DpopHttpClient {
             limits.inputs,
             limits.resolutions,
         )?;
-        let bounds = host_bounds(bounds, &inputs);
+        let bounds = host_bounds(bounds, &mut inputs);
         let (mut rounds, mut wire, mut decoder) = Rounds::new(
             self.resource().as_str(),
             request,
@@ -176,7 +176,7 @@ impl DpopHttpClient {
             drop(result);
             let next_id = request_id(&id_prefix, rounds.continuations + 1)?;
             admit_fresh_id(&rounds.used_ids, &next_id)?;
-            let reply = resolve_host(
+            let reply = resolve_host::<DpopHostError, _>(
                 cx,
                 cancellation,
                 &self.session,
@@ -196,10 +196,17 @@ impl DpopHttpClient {
 // Freeze the intersection before request encoding. It also governs waits
 // that never invoke a resolver and the final reply after the last host effect.
 // Equal deadlines retain the existing credential-expiry classification.
-fn host_bounds(mut bounds: WaitBounds, inputs: &CoreInputSession) -> WaitBounds {
+pub(in crate::http_auth::dpop::native::core) fn host_bounds(
+    mut bounds: WaitBounds,
+    inputs: &mut CoreInputSession,
+) -> WaitBounds {
     if inputs.deadline() < bounds.deadline {
         bounds.deadline = inputs.deadline();
         bounds.terminal = DpopHttpError::TimedOut;
+    } else {
+        // The outer network guard cannot interrupt a single host poll. Inner
+        // callbacks must observe the same deadline before starting more work.
+        inputs.constrain_deadline(bounds.deadline);
     }
     bounds
 }
@@ -218,7 +225,7 @@ fn request_id(prefix: &str, ordinal: usize) -> Result<RequestId, DpopHostError> 
 // The outer native guard adds credential/session revocation to the common
 // host engine's own caller, cancellation, deadline and accumulated quotas.
 #[allow(clippy::too_many_arguments)]
-async fn resolve_host<H: CoreInputHost + ?Sized>(
+pub(in crate::http_auth::dpop::native::core) async fn resolve_host<E, H>(
     cx: &Cx,
     cancellation: &McpRequestCancellation,
     session: &DpopSession,
@@ -228,10 +235,18 @@ async fn resolve_host<H: CoreInputHost + ?Sized>(
     input: &InputRequiredResult,
     request_id: RequestId,
     host: &mut H,
-) -> Result<ManagedInputReply, DpopHostError> {
+) -> Result<ManagedInputReply, E>
+where
+    E: From<DpopHttpError> + From<CoreInputSessionError>,
+    H: CoreInputHost + ?Sized,
+{
+    let revoked =
+        || session.cancellation.is_cancel_requested() || require_credential(credential).is_err();
     Ok(
         within(cx, cancellation, session, credential, bounds, async {
-            Ok(inputs.resolve(cx, input.clone(), request_id, host).await)
+            Ok(inputs
+                .resolve_inner(cx, input.clone(), request_id, None, host, Some(&revoked))
+                .await)
         })
         .await??,
     )
@@ -263,7 +278,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    #[cfg(feature = "native-tls-roots")]
     use crate::http_auth::dpop::native::core::DpopCoreError;
     use crate::http_auth::rpc::interaction::input_required;
     use crate::http_auth::sampling::inputs::SamplingInputLimits;
@@ -339,6 +353,8 @@ mod tests {
     #[derive(Default)]
     struct Host {
         calls: Vec<&'static str>,
+        revoke_on_roots: Option<DpopCredential>,
+        roots_polls: usize,
         invalid_form: bool,
         deny: bool,
         hang: bool,
@@ -411,9 +427,13 @@ mod tests {
             _: &'a FinalEmbeddedRootsListParams,
         ) -> CoreInputHostFuture<'a, FinalEmbeddedRootsListResult> {
             self.calls.push("roots");
+            if let Some(credential) = &self.revoke_on_roots {
+                credential.revoke();
+            }
             let hang = self.hang;
             let drops = Arc::clone(&self.drops);
             Box::pin(async move {
+                self.roots_polls += 1;
                 if hang {
                     let _drop = PendingDrop(drops);
                     std::future::pending::<()>().await;
@@ -465,6 +485,63 @@ mod tests {
     }
 
     #[test]
+    fn credential_revoked_by_roots_factory_prevents_first_poll() {
+        use crate::http_auth::dpop::DpopClientError;
+
+        for revoke in [false, true] {
+            let (runtime, cx, timer, _) = runtime();
+            let (session, credential) = session();
+            let cancel = McpRequestCancellation::new();
+            let native = WaitBounds::new(&cx, Duration::from_secs(10), &credential).unwrap();
+            let mut inputs =
+                CoreInputSession::new(&cx, &cancel, original(), CoreInputLimits::default(), 1)
+                    .unwrap();
+            let bounds = host_bounds(native, &mut inputs);
+            let mut host = Host {
+                revoke_on_roots: revoke.then(|| credential.clone()),
+                ..Host::default()
+            };
+            let challenge = input(MIXED);
+            let result = ready(resolve_host::<DpopHostError, _>(
+                &cx,
+                &cancel,
+                &session,
+                &credential,
+                bounds,
+                &mut inputs,
+                &challenge,
+                RequestId::Number(1),
+                &mut host,
+            ));
+            if revoke {
+                assert!(matches!(
+                    result,
+                    Err(DpopHostError::Interaction(DpopInteractionError::Core(
+                        DpopCoreError::Transport(DpopHttpError::Authorization(
+                            DpopClientError::CredentialUnavailable
+                        ))
+                    )))
+                ));
+                assert_eq!(host.calls, ["approve", "roots"]);
+                assert_eq!(host.roots_polls, 0);
+                assert_eq!(inputs.usage().roots, 0);
+                assert_eq!(inputs.usage().reply_bytes, 0);
+                assert!(inputs.is_closed());
+            } else {
+                assert_eq!(result.unwrap().input_responses.unwrap().len(), 2);
+                assert_eq!(host.calls, ["approve", "roots", "form"]);
+                assert_eq!(host.roots_polls, 1);
+                assert_eq!(inputs.usage().roots, 1);
+            }
+            assert!(!session.cancellation.is_cancel_requested());
+            assert!(!cancel.is_cancel_requested());
+            assert_eq!(timer.pending_count(), 0);
+            drop(cx);
+            assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
+        }
+    }
+
+    #[test]
     fn typed_host_replies_use_common_form_validation_and_complete_maps() {
         for invalid in [false, true] {
             let (runtime, cx, timer, _) = runtime();
@@ -479,7 +556,7 @@ mod tests {
                 ..Host::default()
             };
             let challenge = input(MIXED);
-            let outcome = ready(resolve_host(
+            let outcome = ready(resolve_host::<DpopHostError, _>(
                 &cx,
                 &cancel,
                 &session,
@@ -528,7 +605,7 @@ mod tests {
         let mut host = Host::default();
         let challenge = input(MIXED);
         assert!(
-            ready(resolve_host(
+            ready(resolve_host::<DpopHostError, _>(
                 &cx,
                 &cancel,
                 &session,
@@ -543,7 +620,7 @@ mod tests {
         );
         let before = host.calls.clone();
         assert!(matches!(
-            ready(resolve_host(
+            ready(resolve_host::<DpopHostError, _>(
                 &cx,
                 &cancel,
                 &session,
@@ -584,7 +661,7 @@ mod tests {
                 true,
             ),
         ] {
-            let reply = ready(resolve_host(
+            let reply = ready(resolve_host::<DpopHostError, _>(
                 &cx,
                 &cancel,
                 &session,
@@ -628,20 +705,7 @@ mod tests {
         use crate::http_auth::dpop::DpopClientError;
         use asupersync::types::Time;
 
-        let (runtime, cx, _, clock) = runtime();
-        let cancel = McpRequestCancellation::new();
-        let inputs = CoreInputSession::new(
-            &cx,
-            &cancel,
-            original(),
-            input_limits(Duration::from_secs(2)),
-            4,
-        )
-        .unwrap();
-        let end = inputs.deadline();
-        assert_eq!(end, Time::from_nanos(2_000_000_000));
-        // Preparation consumes time rather than granting another two seconds.
-        clock.advance(1_000_000_000);
+        let end = Time::from_nanos(2_000_000_000);
         for (deadline, terminal) in [
             (Time::from_nanos(1_500_000_000), DpopHttpError::TimedOut),
             (
@@ -651,13 +715,26 @@ mod tests {
             (end, DpopClientError::CredentialUnavailable.into()),
             (Time::from_nanos(10_000_000_000), DpopHttpError::TimedOut),
         ] {
-            let selected = host_bounds(WaitBounds { deadline, terminal }, &inputs);
+            let (runtime, cx, _, clock) = runtime();
+            let cancel = McpRequestCancellation::new();
+            let mut inputs = CoreInputSession::new(
+                &cx,
+                &cancel,
+                original(),
+                input_limits(Duration::from_secs(2)),
+                4,
+            )
+            .unwrap();
+            assert_eq!(inputs.deadline(), end);
+            clock.advance(1_000_000_000);
+            let selected = host_bounds(WaitBounds { deadline, terminal }, &mut inputs);
             assert_eq!(selected.deadline, deadline.min(end));
             assert_eq!(selected.terminal, terminal);
+            assert_eq!(inputs.deadline(), selected.deadline);
             assert_eq!(inputs.usage(), CoreInputUsage::default());
+            drop(cx);
+            assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
         }
-        drop(cx);
-        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
     }
 
     #[test]
@@ -665,7 +742,7 @@ mod tests {
         let (runtime, cx, timer, clock) = runtime();
         let (session, credential) = session();
         let cancel = McpRequestCancellation::new();
-        let inputs = CoreInputSession::new(
+        let mut inputs = CoreInputSession::new(
             &cx,
             &cancel,
             original(),
@@ -674,7 +751,7 @@ mod tests {
         )
         .unwrap();
         let native = WaitBounds::new(&cx, Duration::from_secs(20), &credential).unwrap();
-        let bounds = host_bounds(native, &inputs);
+        let bounds = host_bounds(native, &mut inputs);
         let drops = Arc::new(AtomicUsize::new(0));
         let wakes = Arc::new(Wakes::default());
         let waker = Waker::from(Arc::clone(&wakes));
@@ -733,11 +810,11 @@ mod tests {
             )
             .unwrap();
             let native = WaitBounds::new(&cx, Duration::from_secs(20), &credential).unwrap();
-            let bounds = host_bounds(native, &inputs);
+            let bounds = host_bounds(native, &mut inputs);
             let mut host = Host::default();
             let challenge = input(MIXED);
             assert!(
-                ready(resolve_host(
+                ready(resolve_host::<DpopHostError, _>(
                     &cx,
                     &cancel,
                     &session,
@@ -750,7 +827,7 @@ mod tests {
                 ))
                 .is_ok()
             );
-            assert_eq!(host_bounds(native, &inputs).deadline, bounds.deadline);
+            assert_eq!(host_bounds(native, &mut inputs).deadline, bounds.deadline);
             let mut operation =
                 Box::pin(within(&cx, &cancel, &session, &credential, bounds, async {
                     clock.advance(bounds.deadline.as_nanos() - u64::from(!expired));
@@ -796,7 +873,7 @@ mod tests {
             let wakes = Arc::new(Wakes::default());
             let waker = Waker::from(Arc::clone(&wakes));
             let mut task = Context::from_waker(&waker);
-            let mut waiting = Box::pin(resolve_host(
+            let mut waiting = Box::pin(resolve_host::<DpopHostError, _>(
                 &cx,
                 &cancel,
                 &session,
@@ -853,7 +930,7 @@ mod tests {
         };
         let drops = Arc::clone(&host.drops);
         let challenge = input(MIXED);
-        let mut waiting = Box::pin(resolve_host(
+        let mut waiting = Box::pin(resolve_host::<DpopHostError, _>(
             &cx,
             &cancel,
             &session,

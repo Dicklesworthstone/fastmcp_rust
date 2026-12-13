@@ -18,7 +18,6 @@ use fastmcp_protocol::tasks_extension::{
 };
 use fastmcp_protocol::{
     CoreRequest, CoreResult, ExtensionDirection, FinalCoreResult, FinalRequestMeta, RequestId,
-    decode_strict_jsonrpc_response,
 };
 use serde_json::{Value, json};
 
@@ -27,10 +26,10 @@ use super::{
     DpopHttpResponse, FINAL_CLIENT_CAPABILITIES_META_KEY, FINAL_PROTOCOL_VERSION, ManagedCoreError,
     ManagedCoreLimits, ModernHttpRequest, WaitBounds, check_live, decode_response,
 };
-use crate::http_auth::managed::tasks::validate_task_input_shapes;
 pub use crate::http_auth::managed::tasks::{
     ManagedTaskEvent, ManagedTaskRequest, ManagedTasksError,
 };
+use crate::http_auth::managed::tasks::{TaskDecoder as Reply, decode_result};
 use crate::http_executor::parameter_headers::{ReviewedToolHeaders, ToolHeaderDispatchError};
 
 /// Bounded polling and explicit host input under one original credential.
@@ -159,16 +158,6 @@ impl From<ToolHeaderDispatchError> for DpopTasksError {
     fn from(error: ToolHeaderDispatchError) -> Self {
         Self::Header(error)
     }
-}
-
-// Method-owned reply state. No response discriminator alone can choose a
-// decoder, and a Get retains its expected task identity independently of the
-// JSON-RPC identity. No Clone or Debug can export this preparation's custody.
-enum Reply {
-    Tool(Box<CoreRequest>),
-    Get(TaskId),
-    Update,
-    Cancel,
 }
 
 struct Prepared {
@@ -446,80 +435,11 @@ impl Admitted {
             }
             .into());
         }
-        self.reply.decode(&self.id, response.body(), self.maximum)
-    }
-}
-
-impl Reply {
-    // JSON collectors and SSE operations use the same method-owned terminal
-    // admission. The transport must still establish HTTP success and clean EOF
-    // before publishing this decoded value; a discriminator is not authority.
-    fn decode(
-        &self,
-        id: &RequestId,
-        body: &[u8],
-        maximum: usize,
-    ) -> Result<ManagedTaskEvent, DpopTasksError> {
-        if body.len() > maximum {
+        let body = response.body();
+        if body.len() > self.maximum {
             return Err(ManagedCoreError::ResponseByteLimit.into());
         }
-        let admitted = decode_strict_jsonrpc_response(body, maximum)
-            .map_err(|_| ManagedTasksError::InvalidResponse)?;
-        let (response, source) = admitted.into_parts();
-        if !response
-            .id
-            .as_ref()
-            .is_some_and(|actual| actual.correlates_with(id))
-        {
-            return Err(ManagedTasksError::ResponseIdMismatch.into());
-        }
-        if let Some(error) = &response.error {
-            return Err(ManagedTasksError::Remote {
-                code: error.code.clone(),
-            }
-            .into());
-        }
-        let source = source.ok_or(ManagedTasksError::InvalidResponse)?;
-        let result = match self {
-            Self::Tool(request) => {
-                if response
-                    .result
-                    .as_ref()
-                    .and_then(|result| result.get("resultType"))
-                    .and_then(Value::as_str)
-                    == Some("task")
-                {
-                    validate_task_input_shapes(&response)?;
-                }
-                match request
-                    .decode_response_result(&response, &source)
-                    .map_err(|_| ManagedTasksError::InvalidResponse)?
-                {
-                    CoreResult::Final(
-                        result @ (FinalCoreResult::ToolsCall { .. }
-                        | FinalCoreResult::ToolsCallTask { .. }
-                        | FinalCoreResult::ToolsCallInputRequired { .. }),
-                    ) => ManagedTaskEvent::ToolResult(Box::new(result)),
-                    _ => return Err(ManagedTasksError::InvalidResponse.into()),
-                }
-            }
-            Self::Get(expected) => {
-                validate_task_input_shapes(&response)?;
-                let result: GetTaskResult = serde_json::from_str(&source)
-                    .map_err(|_| ManagedTasksError::InvalidResponse)?;
-                if &result.task.base().task_id != expected {
-                    return Err(ManagedTasksError::TaskIdMismatch.into());
-                }
-                ManagedTaskEvent::Snapshot(Box::new(result))
-            }
-            Self::Update => ManagedTaskEvent::Updated(
-                serde_json::from_str(&source).map_err(|_| ManagedTasksError::InvalidResponse)?,
-            ),
-            Self::Cancel => ManagedTaskEvent::Cancelled(
-                serde_json::from_str(&source).map_err(|_| ManagedTasksError::InvalidResponse)?,
-            ),
-        };
-        Ok(result)
+        Ok(decode_result(&self.reply, body, &self.id, self.maximum)?)
     }
 }
 

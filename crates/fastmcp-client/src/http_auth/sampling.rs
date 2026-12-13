@@ -11,7 +11,6 @@
 //! Host futures must be cancellation-correct on drop and must not hide blocking
 //! work or detached children. Already-committed host effects cannot be undone.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io::{self, Write};
@@ -25,10 +24,8 @@ use asupersync::time::Sleep;
 use asupersync::types::Time;
 use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::common_types::SamplingContentBlock;
-use fastmcp_protocol::sampling::{SamplingToolLoop, SamplingToolLoopStep};
-use fastmcp_protocol::{
-    AdmittedSchema, FinalCreateMessageResult, FinalEmbeddedCreateMessageParams, admit_final_schema,
-};
+use fastmcp_protocol::sampling::{SamplingToolLoop, SamplingToolLoopStep, SamplingToolResultBatch};
+use fastmcp_protocol::{FinalCreateMessageResult, FinalEmbeddedCreateMessageParams};
 
 use super::caller::with_caller;
 
@@ -139,6 +136,7 @@ pub enum SamplingRunError {
         reason: SamplingHostError,
     },
     Protocol(SamplingToolLoopError),
+    RequestedTokenLimit,
     ToolResultByteLimit,
 }
 
@@ -163,6 +161,7 @@ pub struct SamplingRunLimits {
     conversation: SamplingToolLoopLimits,
     timeout: Duration,
     tool_result_bytes: usize,
+    max_requested_tokens: u64,
 }
 
 impl SamplingRunLimits {
@@ -182,7 +181,21 @@ impl SamplingRunLimits {
             conversation,
             timeout,
             tool_result_bytes,
+            max_requested_tokens: u64::MAX,
         })
+    }
+
+    /// Cap the sum of `maxTokens` across model calls, including follow-ups
+    /// after tools. Embedded inputs share this budget across selected siblings
+    /// and, in a `CoreInputSession`, across successor challenges. Zero disables
+    /// model calls. By default only the per-call and round limits apply.
+    ///
+    /// Each started call costs its full requested maximum, regardless of the
+    /// provider's actual output, billing or success.
+    #[must_use]
+    pub const fn with_max_requested_tokens(mut self, maximum: u64) -> Self {
+        self.max_requested_tokens = maximum;
+        self
     }
 }
 
@@ -192,6 +205,7 @@ impl Default for SamplingRunLimits {
             conversation: SamplingToolLoopLimits::default(),
             timeout: Duration::from_secs(300),
             tool_result_bytes: 4 * 1024 * 1024,
+            max_requested_tokens: u64::MAX,
         }
     }
 }
@@ -201,6 +215,8 @@ impl Default for SamplingRunLimits {
 pub struct SamplingRunResult {
     pub response: FinalCreateMessageResult,
     pub model_rounds: usize,
+    /// Sum of the requested `maxTokens` for this invocation's model calls.
+    pub requested_tokens: u64,
     pub executed_tools: usize,
 }
 
@@ -224,147 +240,243 @@ pub async fn run_sampling_tool_loop<H: SamplingHost + ?Sized>(
     limits: SamplingRunLimits,
     host: &mut H,
 ) -> Result<SamplingRunResult, SamplingRunError> {
-    let deadline = deadline(cx, cancellation, limits.timeout)?;
+    let bounds = HostBounds::new(deadline(cx, cancellation, limits.timeout)?);
+    let mut tokens = 0;
+    let mut calls = 0;
+    let mut bytes = 0;
+    run_counted(
+        cx,
+        cancellation,
+        bounds,
+        request,
+        limits,
+        host,
+        &mut RunUsage {
+            requested_tokens: &mut tokens,
+            tool_calls: &mut calls,
+            result_bytes: &mut bytes,
+        },
+    )
+    .await
+}
+
+// Borrow the owner's counters so abandoning a pending run keeps every
+// started model and tool charge, including calls that never return.
+struct RunUsage<'a> {
+    requested_tokens: &'a mut u64,
+    tool_calls: &'a mut usize,
+    result_bytes: &'a mut usize,
+}
+
+// The controller admits a positive u32 and keeps it fixed across turns.
+// Widen before counting the mandatory follow-up for a required tool.
+fn model_tokens(request: &FinalEmbeddedCreateMessageParams) -> Result<u64, SamplingRunError> {
+    request
+        .max_tokens
+        .as_u32()
+        .map(u64::from)
+        .ok_or(SamplingRunError::Protocol(SamplingToolLoopError::TokenLimit))
+}
+
+fn minimum_tokens(per_call: u64, required: Option<usize>) -> u64 {
+    per_call * (1 + u64::from(required.is_some()))
+}
+
+async fn run_counted<H: SamplingHost + ?Sized>(
+    cx: &Cx,
+    cancellation: &McpRequestCancellation,
+    bounds: HostBounds<'_>,
+    request: FinalEmbeddedCreateMessageParams,
+    limits: SamplingRunLimits,
+    host: &mut H,
+    usage: &mut RunUsage<'_>,
+) -> Result<SamplingRunResult, SamplingRunError> {
+    check(cx, cancellation, bounds)?;
     let mut conversation = SamplingToolLoop::new(request, limits.conversation)?;
-    // Reuse the shared schema service for immediate per-result validation.
-    // The protocol controller owns final batch admission; retaining these
-    // admitted outputs avoids executing later tools after an invalid result.
-    let mut outputs: BTreeMap<String, AdmittedSchema> = BTreeMap::new();
-    for tool in conversation
-        .request()
-        .into_iter()
-        .flat_map(|request| request.tools.iter().flatten())
-    {
-        if let Some(schema) = &tool.output_schema {
-            outputs.insert(
-                tool.name.clone(),
-                admit_final_schema(schema.clone())
-                    .map_err(|_| SamplingToolLoopError::InvalidSchema)?,
-            );
-        }
+    let required = conversation.required_tool_result_bytes();
+    if required.is_some_and(|minimum| minimum > limits.tool_result_bytes) {
+        return Err(SamplingRunError::ToolResultByteLimit);
     }
-    let mut executed_tools = 0;
-    let mut result_bytes = 0_usize;
+    let initial = conversation
+        .request()
+        .ok_or(SamplingToolLoopError::WrongPhase)?;
+    let per_call = model_tokens(initial)?;
+    let mut remaining_tokens = limits.max_requested_tokens;
+    if minimum_tokens(per_call, required) > remaining_tokens {
+        return Err(SamplingRunError::RequestedTokenLimit);
+    }
+    let initial_calls = *usage.tool_calls;
+    let initial_bytes = *usage.result_bytes;
     loop {
-        check(cx, cancellation, deadline)?;
+        check(cx, cancellation, bounds)?;
         let request = conversation
             .request()
             .ok_or(SamplingToolLoopError::WrongPhase)?;
         // Callback construction itself is inside the guarded future, not an
         // eager argument expression that could perform work before admission.
-        let response = within(cx, cancellation, deadline, async {
-            host.sample(cx, cancellation, request)
-                .await
-                .map_err(|reason| SamplingRunError::Host {
-                    stage: SamplingStage::Model,
-                    reason,
-                })
+        let response = within(cx, cancellation, bounds, async {
+            remaining_tokens -= per_call;
+            *usage.requested_tokens += per_call;
+            let model = host.sample(cx, cancellation, request);
+            check(cx, cancellation, bounds)?;
+            model.await.map_err(|reason| SamplingRunError::Host {
+                stage: SamplingStage::Model,
+                reason,
+            })
         })
         .await?;
         match conversation.accept_response(response)? {
             SamplingToolLoopStep::Complete => {
-                check(cx, cancellation, deadline)?;
+                check(cx, cancellation, bounds)?;
                 let response = conversation
                     .result()
                     .ok_or(SamplingToolLoopError::WrongPhase)?
                     .clone();
-                check(cx, cancellation, deadline)?;
+                check(cx, cancellation, bounds)?;
                 return Ok(SamplingRunResult {
                     response,
                     model_rounds: conversation.round_count(),
-                    executed_tools,
+                    requested_tokens: limits.max_requested_tokens - remaining_tokens,
+                    executed_tools: *usage.tool_calls - initial_calls,
                 });
             }
             SamplingToolLoopStep::Tools { count } => {
+                check(cx, cancellation, bounds)?;
+                // Do not authorize effects if no model call can consume them.
+                if remaining_tokens < per_call {
+                    return Err(SamplingRunError::RequestedTokenLimit);
+                }
                 let calls: Vec<_> = conversation.pending_tool_calls().cloned().collect();
-                within(cx, cancellation, deadline, async {
-                    host.approve_tools(cx, cancellation, &calls)
-                        .await
-                        .map_err(|reason| SamplingRunError::Host {
-                            stage: SamplingStage::Approval,
-                            reason,
-                        })
+                let remaining = limits.tool_result_bytes - (*usage.result_bytes - initial_bytes);
+                let mut budget = ToolResultBudget::reserve(
+                    &conversation,
+                    remaining,
+                    usage.tool_calls,
+                    usage.result_bytes,
+                )?;
+                within(cx, cancellation, bounds, async {
+                    let approval = host.approve_tools(cx, cancellation, &calls);
+                    check(cx, cancellation, bounds)?;
+                    approval.await.map_err(|reason| SamplingRunError::Host {
+                        stage: SamplingStage::Approval,
+                        reason,
+                    })
                 })
                 .await?;
                 let parallel = with_caller(cx, || {
-                    check(cx, cancellation, deadline)?;
+                    check(cx, cancellation, bounds)?;
                     let executor = host.parallel_tools();
-                    check(cx, cancellation, deadline)?;
+                    check(cx, cancellation, bounds)?;
                     Ok::<_, SamplingRunError>(executor)
                 })?;
                 let results = if let Some(executor) = parallel {
                     executor
-                        .execute(
-                            cx,
-                            cancellation,
-                            deadline,
-                            &calls,
-                            &outputs,
-                            limits.tool_result_bytes,
-                            &mut result_bytes,
-                        )
+                        .execute(cx, cancellation, bounds, &calls, &mut budget)
                         .await?
                 } else {
                     let mut results = Vec::with_capacity(count);
-                    for call in &calls {
+                    for (index, call) in calls.iter().enumerate() {
                         // Yield even when every host callback is immediately ready.
-                        cooperate(cx, cancellation, deadline).await?;
-                        let result = within(cx, cancellation, deadline, async {
-                            host.execute_tool(cx, cancellation, call)
-                                .await
-                                .map_err(|reason| SamplingRunError::Host {
-                                    stage: SamplingStage::Tool,
-                                    reason,
-                                })
+                        cooperate(cx, cancellation, bounds).await?;
+                        let result = within(cx, cancellation, bounds, async {
+                            budget.start();
+                            let tool = host.execute_tool(cx, cancellation, call);
+                            check(cx, cancellation, bounds)?;
+                            tool.await.map_err(|reason| SamplingRunError::Host {
+                                stage: SamplingStage::Tool,
+                                reason,
+                            })
                         })
                         .await?;
-                        let remaining = limits.tool_result_bytes - result_bytes;
-                        let bytes = encoded_size(&result, remaining)?;
-                        validate_output(call, &result, &outputs)?;
-                        result_bytes += bytes;
+                        budget.accept(index, call, &result)?;
                         results.push(result);
                     }
                     results
                 };
-                executed_tools += results.len();
+                drop(budget);
                 conversation.submit_tool_results(results)?;
-                cooperate(cx, cancellation, deadline).await?;
+                cooperate(cx, cancellation, bounds).await?;
             }
         }
     }
 }
 
-fn validate_output(
-    call: &SamplingContentBlock,
-    result: &SamplingContentBlock,
-    outputs: &BTreeMap<String, AdmittedSchema>,
-) -> Result<(), SamplingRunError> {
-    let SamplingContentBlock::ToolUse { id, name, .. } = call else {
-        return Err(SamplingToolLoopError::InvalidResponse.into());
-    };
-    let SamplingContentBlock::ToolResult {
-        tool_use_id,
-        structured_content,
-        is_error,
-        ..
-    } = result
-    else {
-        return Err(SamplingToolLoopError::InvalidToolResults.into());
-    };
-    if tool_use_id != id {
-        return Err(SamplingToolLoopError::InvalidToolResults.into());
+// Every admitted tool call needs its own result, even if it returns no
+// content. Pending calls keep their reservations across out-of-order finishes.
+struct ToolResultBudget<'a> {
+    admission: SamplingToolResultBatch<'a>,
+    remaining: usize,
+    minimums: &'a [usize],
+    overflow: SamplingRunError,
+    calls: &'a mut usize,
+    bytes: &'a mut usize,
+}
+
+impl<'a> ToolResultBudget<'a> {
+    fn reserve(
+        conversation: &'a SamplingToolLoop,
+        result_limit: usize,
+        calls: &'a mut usize,
+        bytes: &'a mut usize,
+    ) -> Result<Self, SamplingRunError> {
+        let (transcript, minimums) = conversation
+            .pending_tool_result_budget()
+            .ok_or(SamplingToolLoopError::WrongPhase)?;
+        let capacity = transcript.min(result_limit);
+        let overflow = if transcript < result_limit {
+            SamplingRunError::Protocol(SamplingToolLoopError::ByteLimit)
+        } else {
+            SamplingRunError::ToolResultByteLimit
+        };
+        let remaining = capacity
+            .checked_sub(minimums.iter().sum())
+            .ok_or(overflow)?;
+        Ok(Self {
+            admission: conversation.pending_tool_result_batch()?,
+            remaining,
+            minimums,
+            overflow,
+            calls,
+            bytes,
+        })
     }
-    if *is_error != Some(true) {
-        if let Some(schema) = outputs.get(name) {
-            let value = structured_content
-                .as_ref()
-                .ok_or(SamplingToolLoopError::InvalidToolOutput)?;
-            schema
-                .validate(value)
-                .map_err(|_| SamplingToolLoopError::InvalidToolOutput)?;
-        }
+
+    fn start(&mut self) {
+        *self.calls += 1;
     }
-    Ok(())
+
+    fn accept(
+        &mut self,
+        index: usize,
+        call: &SamplingContentBlock,
+        result: &SamplingContentBlock,
+    ) -> Result<(), SamplingRunError> {
+        let SamplingContentBlock::ToolUse { id, .. } = call else {
+            return Err(SamplingToolLoopError::InvalidResponse.into());
+        };
+        let &minimum = self
+            .minimums
+            .get(index)
+            .ok_or(SamplingToolLoopError::WrongPhase)?;
+        *self.bytes += charge_reserved_bytes(&mut self.remaining, minimum, result)
+            .map_err(|error| match error {
+                SamplingRunError::ToolResultByteLimit => self.overflow,
+                other => other,
+            })?;
+        self.admission.accept(id, result)?;
+        Ok(())
+    }
+}
+
+fn charge_reserved_bytes(
+    remaining: &mut usize,
+    minimum: usize,
+    value: &impl serde::Serialize,
+) -> Result<usize, SamplingRunError> {
+    let available = *remaining + minimum;
+    let charged = encoded_size(value, available)?;
+    *remaining = available - charged;
+    Ok(charged)
 }
 
 // Measure without allocating an extra unbounded serialization buffer.
@@ -402,13 +514,31 @@ fn encoded_size(value: &impl serde::Serialize, maximum: usize) -> Result<usize, 
     Ok(counter.bytes)
 }
 
+// The outer authenticated driver owns wakeups and typed errors. Its guard
+// cannot intervene between two callbacks inside a single poll. Carry only a
+// read-only check into that poll, never the credential or its revoke handle.
+#[derive(Clone, Copy)]
+struct HostBounds<'a> {
+    deadline: Time,
+    revoked: Option<&'a (dyn Fn() -> bool + Sync)>,
+}
+
+impl HostBounds<'_> {
+    fn new(deadline: Time) -> Self {
+        Self {
+            deadline,
+            revoked: None,
+        }
+    }
+}
+
 fn deadline(
     cx: &Cx,
     cancellation: &McpRequestCancellation,
     timeout: Duration,
 ) -> Result<Time, SamplingRunError> {
     with_caller(cx, || {
-        check(cx, cancellation, Time::from_nanos(u64::MAX))?;
+        check(cx, cancellation, HostBounds::new(Time::from_nanos(u64::MAX)))?;
         require_timer(cx)?;
         let nanos =
             u64::try_from(timeout.as_nanos()).map_err(|_| SamplingRunError::InvalidLimits)?;
@@ -418,7 +548,7 @@ fn deadline(
             .checked_add(nanos)
             .ok_or(SamplingRunError::InvalidLimits)?;
         let deadline = Time::from_nanos(end);
-        check(cx, cancellation, deadline)?;
+        check(cx, cancellation, HostBounds::new(deadline))?;
         Ok(deadline)
     })
 }
@@ -438,13 +568,13 @@ fn require_timer(cx: &Cx) -> Result<(), SamplingRunError> {
 fn check(
     cx: &Cx,
     cancellation: &McpRequestCancellation,
-    deadline: Time,
+    bounds: HostBounds<'_>,
 ) -> Result<(), SamplingRunError> {
     use asupersync::{CancelKind, error::ErrorKind};
-    if cancellation.is_cancel_requested() {
+    if cancellation.is_cancel_requested() || bounds.revoked.is_some_and(|revoked| revoked()) {
         return Err(SamplingRunError::Cancelled);
     }
-    if cx.now() >= deadline || cx.budget().deadline.is_some_and(|end| cx.now() >= end) {
+    if cx.now() >= bounds.deadline || cx.budget().deadline.is_some_and(|end| cx.now() >= end) {
         return Err(SamplingRunError::TimedOut);
     }
     cx.checkpoint()
@@ -463,21 +593,20 @@ fn check(
 async fn within<T>(
     cx: &Cx,
     cancellation: &McpRequestCancellation,
-    deadline: Time,
+    mut bounds: HostBounds<'_>,
     future: impl Future<Output = Result<T, SamplingRunError>>,
 ) -> Result<T, SamplingRunError> {
-    let deadline = cx
-        .budget()
-        .deadline
-        .map_or(deadline, |parent| parent.min(deadline));
-    let mut sleep = std::pin::pin!(Sleep::new(deadline));
+    if let Some(parent) = cx.budget().deadline {
+        bounds.deadline = bounds.deadline.min(parent);
+    }
+    let mut sleep = std::pin::pin!(Sleep::new(bounds.deadline));
     let mut cancelled = std::pin::pin!(cancellation.cancelled());
     let (_sender, mut receiver) = oneshot::channel::<()>();
     let mut caller_cancelled = std::pin::pin!(receiver.recv(cx));
     let mut future = std::pin::pin!(future);
     poll_fn(|task| {
         with_caller(cx, || {
-            check(cx, cancellation, deadline)?;
+            check(cx, cancellation, bounds)?;
             require_timer(cx)?;
             if cancelled.as_mut().poll(task).is_ready()
                 || caller_cancelled.as_mut().poll(task).is_ready()
@@ -488,7 +617,7 @@ async fn within<T>(
                 return Poll::Ready(Err(SamplingRunError::TimedOut));
             }
             let result = future.as_mut().poll(task);
-            check(cx, cancellation, deadline)?;
+            check(cx, cancellation, bounds)?;
             result
         })
     })
@@ -498,13 +627,13 @@ async fn within<T>(
 async fn cooperate(
     cx: &Cx,
     cancellation: &McpRequestCancellation,
-    deadline: Time,
+    bounds: HostBounds<'_>,
 ) -> Result<(), SamplingRunError> {
     let mut yielded = false;
     within(
         cx,
         cancellation,
-        deadline,
+        bounds,
         poll_fn(|task| {
             if yielded {
                 Poll::Ready(Ok(()))

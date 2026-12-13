@@ -10,8 +10,8 @@ use crate::http_auth::sampling::{SamplingHostError, SamplingHostFuture, Sampling
 use fastmcp_protocol::common_types::SamplingContentBlock;
 use fastmcp_protocol::protocol_policy::ProtocolEra;
 use fastmcp_protocol::{
-    ClientCapabilities, FinalCreateMessageResult, FinalEmbeddedCreateMessageParams,
-    FinalRequestMeta,
+    ClientCapabilities, ElicitContentValue, FinalCreateMessageResult,
+    FinalEmbeddedCreateMessageParams, FinalRequestMeta, IncludeContext,
 };
 use serde_json::{Value, json};
 
@@ -77,6 +77,7 @@ struct Host {
     denied: Option<&'static str>,
     cancel: Option<&'static str>,
     hang: Option<&'static str>,
+    polls: Arc<AtomicUsize>,
     drops: Arc<AtomicUsize>,
 }
 impl Default for Host {
@@ -99,6 +100,7 @@ impl Default for Host {
             denied: None,
             cancel: None,
             hang: None,
+            polls: Arc::new(AtomicUsize::new(0)),
             drops: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -116,8 +118,10 @@ impl Host {
         }
         let denied = self.denied == Some(label);
         let hang = self.hang == Some(label);
+        let polls = self.polls.clone();
         let drops = self.drops.clone();
         Box::pin(async move {
+            polls.fetch_add(1, Ordering::SeqCst);
             if denied {
                 return Err(CoreInputHostError::Denied);
             }
@@ -701,6 +705,94 @@ fn input_and_minimum_reply_bytes_refuse_before_callbacks() {
 }
 
 #[test]
+fn selected_reply_budget_counts_only_selected_keys_before_approval() {
+    run(async |cx| {
+        let expected = json!({"z/root~\n":{"roots":[]},"q/url":{"action":"accept"}});
+        let exact = serde_json::to_vec(&expected).unwrap().len();
+        for maximum in [exact, exact - 1] {
+            let sampling =
+                SamplingInputLimits::new(SamplingRunLimits::default(), 4, 0, 0, 4096, maximum)
+                    .unwrap();
+            let mut host = Host::default();
+            host.roots.roots.clear();
+            let result = resolve_selected_core_inputs(
+                &cx,
+                &McpRequestCancellation::new(),
+                &all(),
+                input(MIXED),
+                RequestId::Number(42),
+                CoreInputLimits::new(sampling, 0, 0).unwrap(),
+                &["q/url", "z/root~\n"],
+                &mut host,
+            )
+            .await;
+            if maximum == exact {
+                let replies = result.unwrap().input_responses.unwrap();
+                assert_eq!(serde_json::to_value(replies).unwrap(), expected);
+                assert_eq!(host.approved, ["z/root~\n", "q/url"]);
+                assert_eq!(host.calls, ["approve", "roots", "url"]);
+            } else {
+                assert_eq!(result.err(), Some(CoreInputError::ReplyByteLimit));
+                assert!(host.calls.is_empty());
+                assert!(host.approved.is_empty());
+            }
+        }
+    });
+}
+
+#[test]
+fn form_byte_budget_and_invalid_numbers_are_distinct() {
+    run(async |cx| {
+        let expected =
+            r#"{"a/form":{"action":"accept","content":{"quantity":900719925474099312345}}}"#;
+        let exact = expected.len();
+        for (maximum, invalid, error) in [
+            (exact, None, None),
+            (exact - 1, None, Some(CoreInputError::ReplyByteLimit)),
+            (
+                exact,
+                Some(f64::INFINITY),
+                Some(CoreInputError::InvalidFormContent),
+            ),
+            (
+                exact,
+                Some(f64::NEG_INFINITY),
+                Some(CoreInputError::InvalidFormContent),
+            ),
+        ] {
+            let sampling =
+                SamplingInputLimits::new(SamplingRunLimits::default(), 4, 0, 0, 4096, maximum)
+                    .unwrap();
+            let mut host = Host::default();
+            if let Some(number) = invalid {
+                host.form.content.as_mut().unwrap().insert(
+                    "quantity".to_owned(),
+                    ElicitContentValue::Float(number),
+                );
+            }
+            let reply = resolve_selected_core_inputs(
+                &cx,
+                &McpRequestCancellation::new(),
+                &all(),
+                input(MIXED),
+                RequestId::Number(42),
+                CoreInputLimits::new(sampling, 0, 1).unwrap(),
+                &["a/form"],
+                &mut host,
+            )
+            .await;
+            assert_eq!(host.calls, ["approve", "form"]);
+            if let Some(error) = error {
+                assert_eq!(reply.err(), Some(error));
+            } else {
+                let responses = reply.unwrap().input_responses.unwrap();
+                assert_eq!(serde_json::to_string(&responses).unwrap(), expected);
+            }
+        }
+    });
+}
+
+#[test]
 fn nonfinite_form_number_is_not_silently_replaced_by_null() {
     run(async |cx| {
         let mut host = Host::default();
@@ -743,6 +835,46 @@ fn state_only_and_present_empty_maps_do_not_invoke_hosts() {
                     .is_none_or(|responses| responses.is_empty())
             );
             assert!(host.calls.is_empty());
+        }
+    });
+}
+
+#[test]
+fn cancelled_factory_never_polls_the_returned_input_future() {
+    run(async |cx| {
+        let stages = ["approve", "roots", "form", "url"];
+        for (index, stage) in stages.iter().enumerate() {
+            for cancelled in [false, true] {
+                let mut host = Host {
+                    cancel: cancelled.then_some(*stage),
+                    ..Host::default()
+                };
+                let result = resolve_selected_core_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    input(MIXED),
+                    RequestId::Number(43),
+                    CoreInputLimits::default(),
+                    &["z/root~\n", "a/form", "q/url"],
+                    &mut host,
+                )
+                .await;
+                if cancelled {
+                    assert_eq!(
+                        result.err(),
+                        Some(CoreInputError::Sampling(SamplingInputError::Run(
+                            SamplingRunError::Cancelled
+                        )))
+                    );
+                    assert_eq!(host.calls, &stages[..=index]);
+                    assert_eq!(host.polls.load(Ordering::SeqCst), index);
+                } else {
+                    assert_eq!(result.unwrap().input_responses.unwrap().len(), 3);
+                    assert_eq!(host.calls, stages);
+                    assert_eq!(host.polls.load(Ordering::SeqCst), stages.len());
+                }
+            }
         }
     });
 }

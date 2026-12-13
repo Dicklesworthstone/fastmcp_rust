@@ -1,11 +1,11 @@
-//! Exact server cancellation admission for native authenticated subscriptions.
+//! Exact server cancellation admission for native authenticated Tasks subscriptions.
 //! The response owner releases the stream after its first valid terminal.
 
+#![cfg(feature = "tasks")]
+
 use fastmcp_protocol::{
-    FINAL_SUBSCRIPTION_ID_META_KEY, JsonRpcMessage, RequestId, ServerNotification,
-    decode_strict_jsonrpc_message,
+    FINAL_SUBSCRIPTION_ID_META_KEY, JsonRpcRequest, RequestId, ServerNotification,
 };
-use serde::Deserialize;
 use serde_json::Value;
 
 use super::{DpopStreamError, ManagedCoreError};
@@ -15,15 +15,9 @@ use super::{DpopStreamError, ManagedCoreError};
 /// cancellation without subscription metadata cannot terminate its stream.
 /// The shared protocol notification codec owns payload/metadata validation.
 pub(super) fn admit_cancelled(
-    frame: &[u8],
+    request: &JsonRpcRequest,
     id: &RequestId,
-    maximum: usize,
 ) -> Result<(), DpopStreamError> {
-    let message = decode_strict_jsonrpc_message(frame, maximum)
-        .map_err(|_| ManagedCoreError::InvalidResponse)?;
-    let JsonRpcMessage::Request(request) = message else {
-        return Err(ManagedCoreError::UnexpectedNotification.into());
-    };
     if request.id.is_some() || request.method != "notifications/cancelled" {
         return Err(ManagedCoreError::UnexpectedNotification.into());
     }
@@ -39,16 +33,9 @@ pub(super) fn admit_cancelled(
         return Err(ManagedCoreError::ResponseIdMismatch.into());
     }
     check_subscription_marker(params, id)?;
-    #[derive(Deserialize)]
-    struct RawNotification {
-        params: Box<serde_json::value::RawValue>,
-    }
-    let raw: RawNotification =
-        serde_json::from_slice(frame).map_err(|_| ManagedCoreError::InvalidResponse)?;
     // Discard the typed payload immediately: reason/unknown fields are not
     // diagnostic authority and must never escape through the terminal error.
-    ServerNotification::decode_with_raw_params(&request, raw.params.get())
-        .map_err(|_| ManagedCoreError::UnexpectedNotification)?;
+    ServerNotification::decode(request).map_err(|_| ManagedCoreError::UnexpectedNotification)?;
     Ok(())
 }
 

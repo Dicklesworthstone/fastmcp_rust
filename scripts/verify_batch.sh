@@ -9,8 +9,11 @@ set -euo pipefail
 exec python3 - "$0" "$@" <<'PY'
 import argparse
 import collections
+import contextlib
 import hashlib
+import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -125,23 +128,80 @@ def admit_source_inputs(root, paths):
                        + changed + "\n" + untracked)
 
 
-def json_objects(text):
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise Rejected("duplicate JSON field in verification evidence")
+    return fields
+
+
+def reject_constant(_):
+    raise Rejected("non-finite JSON constant in verification evidence")
+
+
+def finite_float(raw, reject=reject_constant):
+    # JSON's exponent syntax can overflow float() without calling parse_constant.
+    value = float(raw)
+    return value if math.isfinite(value) else reject(raw)
+
+
+def json_objects(text, discriminator):
     # Product stderr can precede a libtest object without a newline. Decode
     # complete objects, advancing past each one so nested objects count once.
-    decoder = json.JSONDecoder()
+    # Only apply the duplicate-field rule to evidence. A test may legitimately
+    # print a malformed fixture alongside libtest's own JSON.
+    def fields(pairs):
+        nonlocal ambiguous
+        value = dict(pairs)
+        ambiguous |= len(value) != len(pairs)
+        return value
+
+    def constant(_):
+        nonlocal nonfinite
+        nonfinite = True
+        return None
+
+    # Consume arrays as whole values too. An array printed by the program
+    # under test cannot supply a sequence of top-level libtest or Cargo events.
+    decoder = json.JSONDecoder(object_pairs_hook=fields, parse_constant=constant,
+                               parse_float=lambda raw: finite_float(raw, constant))
+    container = re.compile(r"[\[{]")
+    structured = re.compile(r'\{\s*"|\[\s*(?:[\[{"\]]|(?:true|false|null|[-+0-9.eE]+)\s*,)')
+    flat_fixture = re.compile(r'\{[^{}\[\]\\\r\n]*\}')
     position = 0
-    while True:
-        start = text.find("{", position)
-        if start < 0:
-            return
+    while match := container.search(text, position):
+        start = match.start()
+        ambiguous = nonfinite = False
         try:
             value, end = decoder.raw_decode(text, start)
-        except ValueError:
+        except (ValueError, RecursionError) as error:
+            # Tests may print an invalid input as a diagnostic. Skip a flat,
+            # closed sample only when it cannot hide a child or escaped key.
+            sample = flat_fixture.match(text, start)
+            if sample and f'"{discriminator}"' not in sample.group():
+                position = sample.end()
+                continue
+            # A truncated wrapper must not promote its children to top-level
+            # events. Ordinary prefixes such as [worker] still pass through.
+            if structured.match(text, start):
+                raise Rejected("malformed JSON container in verification log") from error
             position = start + 1
             continue
         position = end
-        if isinstance(value, dict):
+        if isinstance(value, dict) and discriminator in value:
+            if ambiguous:
+                raise Rejected("duplicate JSON field in verification evidence")
+            if nonfinite:
+                raise Rejected("non-finite JSON constant in verification evidence")
             yield value
+
+
+def remote_completed(envelopes):
+    if len(envelopes) != 1:
+        return False
+    event = envelopes[0]
+    return (event.get("location") == "remote" and event.get("outcome") == "completed"
+            and type(event.get("remote_exit_code")) is int and event["remote_exit_code"] == 0)
 
 
 def sdk_batch_executable(target_directory, target):
@@ -202,20 +262,27 @@ class Gates:
         if any(value != required for value in registrations.values()):
             reasons.append("alias registrations differ from the frozen required inventory")
         try:
-            response = json.loads((directory / "dsr.json").read_text())
+            response = json.loads((directory / "dsr.json").read_text(),
+                                  object_pairs_hook=unique_fields, parse_constant=reject_constant,
+                                  parse_float=finite_float)
             details = response["details"]
             observed = details["checks"]
+            if not isinstance(observed, list) or not all(isinstance(item, dict) for item in observed):
+                raise Rejected("invalid DSR check inventory")
             if details.get("tool") != self.alias:
                 reasons.append("DSR result names another alias")
             if [item["command"] for item in observed] != commands:
                 reasons.append("DSR command inventory differs from required commands")
-            if details.get("total") != len(commands) or details.get("passed") != len(commands):
+            if any(type(details.get(key)) is not int or details[key] != len(commands)
+                   for key in ("total", "passed")):
                 reasons.append("DSR did not execute and pass every required check")
-            if details.get("failed") != 0 or details.get("skipped") or details.get("dry_run"):
+            if (type(details.get("failed")) is not int or details["failed"] != 0
+                    or details.get("skipped") is not False or details.get("dry_run") is not False):
                 reasons.append("DSR failed, skipped, or only dry-ran checks")
-            if response.get("status") != "success" or any(
-                item.get("exit_code") != 0 or item.get("passed") is not True for item in observed
-            ):
+            if (response.get("status") != "success" or type(response.get("exit_code")) is not int
+                    or response["exit_code"] != 0 or any(
+                        type(item.get("exit_code")) is not int or item["exit_code"] != 0
+                        or item.get("passed") is not True for item in observed)):
                 reasons.append("DSR retained a failed check")
             if any(
                 item.get("exit_code") == CARGO_LOCK_WAIT_EXIT
@@ -223,7 +290,7 @@ class Gates:
                 for item in observed
             ):
                 reasons.append("checkout Cargo hit a startup file lock (see the retained command log)")
-        except (ValueError, KeyError, TypeError) as error:
+        except (Rejected, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
             reasons.append(f"invalid DSR result: {error}")
         if process.returncode:
             reasons.append(f"DSR exited {process.returncode}")
@@ -315,6 +382,34 @@ def self_test(gates):
     for name in results:
         print(f"PASS {name}")
     # These are parser controls, separate from the installed-DSR cases above.
+    standalone = ["--self-test-dsr-contract", "--distribution-v015"]
+    scope = ["--scope", "-p fastmcp-protocol --lib"]
+    for mode in standalone:
+        parsed = parse_options([mode, "--alias", gates.alias, "--out", str(gates.output)])
+        if not (parsed.self_test_dsr_contract ^ parsed.distribution_v015) or parsed.scope is not None:
+            raise Rejected(f"wrong standalone selection for {mode}")
+    for mode in ("--check-only", "--clippy"):
+        parsed = parse_options([*scope, mode])
+        if not (parsed.check_only ^ parsed.clippy) or parsed.scope != scope[1]:
+            raise Rejected(f"wrong compiler selection for {mode}")
+    print("PASS verification_mode_positive")
+    conflicts = [[*scope, "--check-only", "--clippy"]]
+    for mode in standalone:
+        for extra in ([*scope, "--check-only"], ["--clippy"], ["--all-profiles"],
+                      ["--features", "tasks"], ["--target", "a-b-c"], ["--jobs", "1"],
+                      ["--test-threads", "1"], ["--beads", "bd-example"], ["--filter", "probe"]):
+            conflicts.append([mode, *extra])
+    for argv in conflicts:
+        errors = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(errors):
+                parse_options(argv)
+        except SystemExit as error:
+            if error.code != 2 or "conflicting verification modes" not in errors.getvalue():
+                raise Rejected(f"wrong selection failure for {argv}: {errors.getvalue()}") from error
+        else:
+            raise Rejected(f"accepted conflicting verification modes: {argv}")
+    print("PASS verification_mode_conflict_negative")
     library = {"package": "probe", "name": "probe", "kind": ["lib"], "test": True,
                "required_features": [], "enabled_features": [], "eligible": True}
     if len(select_targets([library], ["probe"], False, [("--lib", None)])) != 1:
@@ -337,7 +432,7 @@ def self_test(gates):
             raise Rejected("compile-only parser omitted a target from --all-targets")
         print(f"PASS {name}")
     listed = "alpha: test\nbeta: test\n"
-    positive_events = [
+    positive_events = [{"type": "suite", "event": "started", "test_count": 2}] + [
         {"type": "test", "event": event, "name": name}
         for name in ("alpha", "beta") for event in ("started", "ok")
     ] + [{"type": "suite", "event": "ok", "passed": 2, "failed": 0,
@@ -345,8 +440,8 @@ def self_test(gates):
     positive_log = "\n".join(json.dumps(event) for event in positive_events)
     if observe_tests(listed, positive_log, [])["reasons"]:
         raise Rejected("libtest parser refused exact positive inventories")
-    for name, omitted in (("required_started_missing_negative", 2),
-                          ("required_passed_missing_negative", 3)):
+    for name, omitted in (("required_started_missing_negative", 3),
+                          ("required_passed_missing_negative", 4)):
         negative_log = "\n".join(json.dumps(event) for index, event in enumerate(positive_events)
                                  if index != omitted)
         if not observe_tests(listed, negative_log, [])["reasons"]:
@@ -366,8 +461,10 @@ def self_test(gates):
     if not uses_libtest(positive, target) or uses_libtest(negative, target):
         raise Rejected("manifest harness declaration was ignored")
     print("PASS custom_harness_manifest_negative")
+    test_identity_self_test()
     source_admission_self_test(gates.output)
     sdk_batch_handoff_self_test(gates.output)
+    distribution_handoff_self_test(gates.output)
     compile_profiles_self_test(gates)
     compiler_evidence_self_test(gates)
     checkout_cargo_lock_self_test(gates)
@@ -496,6 +593,27 @@ def compiler_evidence_self_test(gates):
     if positive["reasons"] or [row["cached"] for row in positive["targets"][cli_id]["artifacts"]] != [False, True]:
         raise Rejected("did not retain both fresh and cached target evidence")
     print(f"PASS {label}")
+
+    warning = dict(error, message={"level": "warning"})
+    rows = [json.dumps(row) for row in (cli, cli_test, integration, complete)]
+    if observe_compile(targets, [json.dumps(warning), *rows]) != observe_compile(targets, ["log", *rows]):
+        raise Rejected("a warning changed the compiler evidence")
+    print("PASS compile_warning_positive")
+    dependency = dict(error, package_id="registry+https://example.invalid/probe#0.14.0")
+    for label, events, expected in (
+        ("compile_sequence_negative", [rows[-1], *rows[:-1]], "invalid Cargo compiler records"),
+        ("compile_truncated_negative", [*rows, '{"reason":"build-finished","success":fals'],
+         "invalid Cargo compiler records"),
+        ("compile_indented_failure_negative", [*rows, '  {"reason":"build-finished","success":false}'],
+         "one successful completion"),
+        ("compile_dependency_error_negative", [json.dumps(dependency), *rows], "compiler errors"),
+        ("compile_exponent_negative", [*rows[:-1], rows[-1][:-1] + ',"elapsed":1e9999}'],
+         "invalid Cargo compiler records"),
+    ):
+        result = observe_compile(targets, events)
+        if not any(expected in reason for reason in result["reasons"]):
+            raise Rejected(f"{label}: did not retain the contradictory compiler evidence")
+        print(f"PASS {label}")
 
     label = "compile_target_evidence_wrong_member_negative"
     wrong_member = dict(cli_test, manifest_path=manifest.replace("/fastmcp-cli/", "/unrelated/"))
@@ -743,33 +861,277 @@ def select_targets(inventory, packages, workspace, selectors, compile_only=False
     return sorted(selected, key=lambda target: target["id"])
 
 
-def listed_tests(list_log, filters):
+def test_obligations(rows, beads):
+    """Freeze the caller's full identities before Cargo discovery (bd-6mqfp).
+
+    A filter matched a different module and a suffixed test. The batch owner
+    supplies the approved names independently. Retire this check only when
+    installed DSR itself enforces the same target, feature and name binding.
+    """
+    obligations = {}
+    for bead, target, enabled, name in rows:
+        features = sorted(enabled.split(",")) if enabled else []
+        if (not bead.strip() or bead.strip() != bead or not target.strip()
+                or not name.strip() or name.startswith("-")
+                or any(c in name for c in "\r\n") or len(set(features)) != len(features)
+                or any(not feature or feature.strip() != feature for feature in features)):
+            raise Rejected("invalid --require-test identity or feature list")
+        entry = obligations.setdefault(target, {"features": features, "tests": {}})
+        if features != entry["features"]:
+            raise Rejected(f"{target}: conflicting feature requirements")
+        owners = entry["tests"].setdefault(name, [])
+        if bead in owners:
+            raise Rejected(f"{target}: duplicate obligation for {bead} and {name}")
+        owners.append(bead)
+    if sorted(beads) != sorted({row[0] for row in rows}):
+        raise Rejected("test evidence for --beads requires an exact --require-test mapping for every Bead")
+    return obligations
+
+
+def compiler_error(event):
+    diagnostic = event.get("message")
+    level = diagnostic.get("level") if isinstance(diagnostic, dict) else None
+    if not isinstance(level, str) or not level:
+        raise Rejected("malformed compiler diagnostic")
+    return level in ("error", "fatal", "ice")
+
+
+def test_artifact(log, target, features, triple):
+    """Cargo metadata can unify unrelated workspace features. Inspect the test build itself."""
+    matches = []
+    finished = []
+    for event in json_objects(log, "reason"):
+        reason = event["reason"]
+        if reason == "build-finished":
+            finished.append(event.get("success"))
+            continue
+        if finished and reason in ("compiler-artifact", "compiler-message", "build-script-executed"):
+            raise Rejected(f"{target['id']}: Cargo event after build-finished")
+        if reason == "compiler-message" and compiler_error(event):
+            raise Rejected(f"{target['id']}: compiler error in test build")
+        if reason != "compiler-artifact" or not event.get("executable"):
+            continue
+        item = event.get("target")
+        if (not isinstance(item, dict) or not isinstance(item.get("kind"), list)
+                or not all(isinstance(kind, str) for kind in item["kind"])
+                or not isinstance(item.get("name"), str) or not isinstance(event.get("profile"), dict)
+                or not all(isinstance(event.get(key), str) for key in ("package_id", "manifest_path", "executable"))
+                or not isinstance(event.get("features"), list)
+                or not all(isinstance(feature, str) for feature in event["features"])):
+            raise Rejected(f"{target['id']}: malformed compiler artifact")
+        if (item["name"] == target["name"] and target_flag(item["kind"]) == target["flag"]
+                and event["package_id"].startswith(("path+file://", "file://"))
+                and event["package_id"].rpartition("#")[2] == target["package_id_fragment"]
+                and event["manifest_path"].endswith("/" + target["manifest"])
+                and event["profile"].get("test") is True):
+            matches.append(event)
+    if len(finished) != 1 or finished[0] is not True or len(matches) != 1:
+        raise Rejected(f"{target['id']}: expected one completed test build and one matching executable")
+    artifact = matches[0]
+    executable = Path(artifact["executable"])
+    if not executable.is_absolute() or executable.parts[-4:-1] != (triple, "debug", "deps"):
+        raise Rejected(f"{target['id']}: test executable does not match --target {triple} and test profile")
+    actual = sorted(artifact["features"])
+    if actual != features:
+        raise Rejected(f"{target['id']}: expected features {features}, compiled {actual}")
+    return {"executable": executable.name, "features": actual, "profile": artifact["profile"],
+            "target": triple, "id": target["id"]}
+
+
+def listed_tests(list_log, filters, exact=None):
     listed = re.findall(r"^(.+): test$", list_log, re.MULTILINE)
+    if exact is not None:
+        missing = sorted(set(exact) - set(listed))
+        duplicates = sorted(name for name, count in collections.Counter(listed).items() if count > 1)
+        if not exact or missing or duplicates:
+            raise Rejected(f"exact discovery mismatch: missing={missing}, duplicate={duplicates}")
+        return listed, sorted(exact)
     required = [name for name in listed if not filters or any(value in name for value in filters)]
     return listed, required
 
 
-def observe_tests(list_log, run_log, filters):
-    listed, required = listed_tests(list_log, filters)
-    events = list(json_objects(run_log))
-    started = [event["name"] for event in events if event.get("type") == "test" and event.get("event") == "started"]
-    passed = [event["name"] for event in events if event.get("type") == "test" and event.get("event") == "ok"]
-    failed = [event.get("name") for event in events if event.get("type") == "test" and event.get("event") in ("failed", "ignored")]
-    suites = [event for event in events if event.get("type") == "suite" and event.get("event") in ("ok", "failed")]
+def observe_tests(list_log, run_log, filters, exact=None):
+    listed, required = listed_tests(list_log, filters, exact)
+    events = [event for event in json_objects(run_log, "type") if event["type"] in ("suite", "test")]
+    suites = [event for event in events if event["type"] == "suite"]
     expected = collections.Counter(required)
     reasons = []
+    if (len(suites) != 2 or events[0] is not suites[0] or events[-1] is not suites[1]
+            or suites[0].get("event") != "started" or type(suites[0].get("test_count")) is not int
+            or suites[0]["test_count"] != len(required)):
+        reasons.append("missing, misplaced, or inconsistent suite boundaries")
+
+    # Parallel tests may finish in any order, but each must have started first.
+    active = set()
+    started, passed, failed = [], [], []
+    for event in events:
+        if event["type"] != "test":
+            continue
+        name, action = event.get("name"), event.get("event")
+        if not isinstance(name, str) or not name:
+            reasons.append("malformed test identity")
+        elif action == "started":
+            started.append(name)
+            active.add(name)
+        elif action == "ok":
+            if name not in active:
+                reasons.append(f"test passed without a matching start: {name}")
+            active.discard(name)
+            passed.append(name)
+        elif action in ("failed", "ignored"):
+            failed.append(name)
+        elif action != "timeout" or name not in active:
+            reasons.append("unexpected test event")
     if not required or len(required) != len(set(required)):
         reasons.append("required test inventory is empty or contains duplicate IDs")
     if collections.Counter(started) != expected or collections.Counter(passed) != expected:
         reasons.append("required, started, and passed test inventories differ")
-    if failed or len(suites) != 1 or any(
-        suite.get("event") != "ok" or suite.get("failed") != 0 or suite.get("ignored") != 0
-        or suite.get("passed") != len(required)
-        or suite.get("filtered_out") != len(listed) - len(required) for suite in suites
-    ):
+    totals = {"passed": len(required), "failed": 0, "ignored": 0,
+              "filtered_out": len(listed) - len(required)}
+    if suites and "measured" in suites[-1]:
+        totals["measured"] = 0
+    if (failed or not suites or suites[-1].get("event") != "ok"
+            or any(type(suites[-1].get(key)) is not int or suites[-1][key] != count
+                   for key, count in totals.items())):
         reasons.append("missing suite completion, failed/ignored test, or inconsistent suite totals")
-    return {"discovered": sorted(listed), "required": sorted(required), "started": sorted(started),
-            "passed": sorted(passed), "failed_or_ignored": failed, "suites": suites, "reasons": reasons}
+    return {"discovered": sorted(listed), "required": sorted(required),
+            "nonselected": sorted((collections.Counter(listed) - expected).elements()),
+            "started": sorted(started),
+            "passed": sorted(passed), "failed_or_ignored": failed,
+            "suites": [suite for suite in suites if suite.get("event") != "started"], "reasons": reasons}
+
+
+def test_identity_self_test():
+    """Keep cardinality fixed when planting the same-leaf and suffixed substitutions."""
+    bead, triple = "bd-example", "x86_64-unknown-linux-gnu"
+    target = {"id": "probe::--test::smoke", "flag": "--test", "name": "smoke",
+              "manifest": "crates/probe/Cargo.toml", "package_id_fragment": "probe@1.0.0"}
+    positive, negative = "nested::positive", "planted_negative"
+    rows = [(bead, target["id"], "tasks,fixture", name) for name in (positive, negative)]
+    obligation = test_obligations(rows, [bead])[target["id"]]
+    exact = obligation["tests"]
+    artifact = {"reason": "compiler-artifact", "profile": {"test": True},
+                "target": {"kind": ["test"], "name": "smoke"}, "features": ["tasks", "fixture"],
+                "package_id": "path+file:///worker/crates/probe#probe@1.0.0",
+                "manifest_path": "/worker/crates/probe/Cargo.toml",
+                "executable": f"/worker/target/{triple}/debug/deps/smoke-123"}
+
+    def compiler_log(**changes):
+        return json.dumps(artifact | changes) + '\n{"reason":"build-finished","success":true}'
+
+    def listing(*names):
+        return "".join(f"{name}: test\n" for name in names)
+
+    def execution(*names):
+        events = [{"type": "suite", "event": "started", "test_count": len(names)}]
+        events.extend({"type": "test", "event": "started", "name": name} for name in names)
+        events.extend({"type": "test", "event": "ok", "name": name} for name in reversed(names))
+        events.append({"type": "suite", "event": "ok", "passed": len(names),
+                       "failed": 0, "ignored": 0, "filtered_out": 1})
+        return "\n".join(map(json.dumps, events))
+
+    required = json.dumps(obligation, sort_keys=True)
+    listed = listing(positive, negative, "unrelated")
+    test_artifact(compiler_log(), target, obligation["features"], triple)
+    observed = observe_tests(listed, execution(positive, negative), [], exact)
+    if observed["reasons"] or observed["nonselected"] != ["unrelated"]:
+        raise Rejected("exact identity baseline did not isolate the required pair")
+    print("PASS batch_exact_identity_positive")
+
+    begin, first, second, second_ok, first_ok, end = map(json.loads, execution(positive, negative).splitlines())
+    middle = [first, second, second_ok, first_ok]
+    for label, planted in (
+        ("batch_event_order_negative", [begin, first_ok, second, second_ok, first, end]),
+        ("batch_early_finish_negative", [begin, first, second, second_ok, end, first_ok]),
+        ("batch_missing_start_negative", [*middle, end]),
+        ("batch_suite_size_negative", [begin | {"test_count": 1}, *middle, end]),
+        ("batch_invalid_counts_negative", [begin, *middle, end | {"failed": False}]),
+        ("batch_float_count_negative", [begin, *middle, end | {"passed": 2.0}]),
+        ("batch_measured_negative", [begin, *middle, end | {"measured": 1}]),
+        ("batch_malformed_name_negative", [begin, first | {"name": []}, second, second_ok, first_ok, end]),
+    ):
+        if not observe_tests(listed, "\n".join(map(json.dumps, planted)), [], exact)["reasons"]:
+            raise Rejected(f"{label}: malformed execution received credit")
+        print(f"PASS {label}")
+
+    def refuses(label, reason, operation):
+        try:
+            operation()
+        except Rejected as error:
+            if reason not in str(error) or json.dumps(obligation, sort_keys=True) != required:
+                raise Rejected(f"{label}: wrong refusal or modified requirement: {error}") from error
+            print(f"PASS {label}")
+        else:
+            raise Rejected(f"{label}: accepted planted substitution")
+
+    noisy = '[worker] {"sample":bad}\ninput: {"sample":1,"sample":2}' + execution(positive, negative)
+    if observe_tests(listed, noisy, [], exact) != observed:
+        raise Rejected("an unrelated fixture changed the observed test results")
+    print("PASS batch_noisy_prefix_positive")
+    wrapped = json.dumps([begin, *middle, end])
+    if not observe_tests(listed, wrapped, [], exact)["reasons"]:
+        raise Rejected("an array supplied top-level test events")
+    print("PASS batch_array_events_negative")
+    truncated = '{"type":"suite","event":"failed","sample":' + execution(positive, negative)
+    refuses("batch_nested_failure_negative", "malformed JSON container",
+            lambda: observe_tests(listed, truncated, [], exact))
+    refuses("batch_truncated_array_negative", "malformed JSON container",
+            lambda: observe_tests(listed, "[0," + wrapped[1:-1], [], exact))
+    nonfinite = execution(positive, negative).replace('"passed":', '"exec_time":NaN,"passed":', 1)
+    refuses("batch_nonfinite_negative", "non-finite JSON constant",
+            lambda: observe_tests(listed, nonfinite, [], exact))
+    refuses("batch_exponent_negative", "non-finite JSON constant",
+            lambda: observe_tests(listed, nonfinite.replace("NaN", "1e9999"), [], exact))
+    remote = {"location": "remote", "outcome": "completed", "remote_exit_code": 0}
+    if not remote_completed([remote]) or any(
+            remote_completed([remote | {"remote_exit_code": code}]) for code in (False, 0.0, "0", 1)):
+        raise Rejected("remote completion must carry an integer zero exit code")
+    print("PASS batch_remote_exit_negative")
+    print("PASS batch_interleaved_fixture_positive")
+
+    for label, field, duplicate in (
+        ("batch_duplicate_event_negative", '"event": "ok"', r'"event":"failed","ev\u0065nt": "ok"'),
+        ("batch_duplicate_count_negative", '"failed": 0', '"failed":1,"failed": 0'),
+        ("batch_duplicate_name_negative", '"name": "nested::positive"',
+         '"name":"other","name": "nested::positive"'),
+    ):
+        planted = execution(positive, negative).replace(field, duplicate, 1)
+        refuses(label, "duplicate JSON field", lambda: observe_tests(listed, planted, [], exact))
+    malformed = compiler_log().replace('"test": true', '"test":false,"test":true', 1)
+    refuses("batch_duplicate_artifact_negative", "duplicate JSON field",
+            lambda: test_artifact(malformed, target, obligation["features"], triple))
+    reversed_build = "\n".join(reversed(compiler_log().splitlines()))
+    refuses("batch_artifact_order_negative", "after build-finished",
+            lambda: test_artifact(reversed_build, target, obligation["features"], triple))
+    error = '{"reason":"compiler-message","message":{"level":"error"}}\n'
+    refuses("batch_compiler_error_negative", "compiler error in test build",
+            lambda: test_artifact(error + compiler_log(), target, obligation["features"], triple))
+    if test_artifact(error.replace("error", "warning") + compiler_log(), target, obligation["features"],
+                     triple) != test_artifact(compiler_log(), target, obligation["features"], triple):
+        raise Rejected("a warning changed the identified test build")
+    print("PASS batch_compiler_warning_positive")
+
+    for label, replacement in (("batch_wrong_module_negative", "other::positive"),
+                               ("batch_suffix_negative", positive + "_other")):
+        refuses(label, "missing=", lambda: listed_tests(listing(replacement, negative, "unrelated"), [], exact))
+        if not observe_tests(listed, execution(replacement, negative), [], exact)["reasons"]:
+            raise Rejected(f"{label}: run substituted a name after correct discovery")
+    refuses("batch_target_swap_negative", "matching executable", lambda: test_artifact(
+        compiler_log(target={"kind": ["bin"], "name": "smoke"}), target, obligation["features"], triple))
+    refuses("batch_missing_feature_negative", "expected features", lambda: test_artifact(
+        compiler_log(features=["tasks"]), target, obligation["features"], triple))
+    refuses("batch_wrong_triple_negative", "does not match", lambda: test_artifact(
+        compiler_log(), target, obligation["features"], "aarch64-apple-darwin"))
+    refuses("batch_missing_pair_negative", "missing=", lambda: listed_tests(listing(negative), [], exact))
+    refuses("batch_zero_discovery_negative", "missing=", lambda: listed_tests("", [], exact))
+    refuses("batch_duplicate_id_negative", "duplicate=", lambda: listed_tests(
+        listing(positive, negative, negative), [], exact))
+    refuses("batch_unmapped_bead_negative", "every Bead", lambda: test_obligations(rows, [bead, "bd-other"]))
+    refuses("batch_duplicate_obligation_negative", "duplicate obligation",
+            lambda: test_obligations(rows + rows, [bead]))
+    if not observe_tests(listed, execution(positive, positive), [], exact)["reasons"]:
+        raise Rejected("duplicate passing event replaced a required ID")
+    print("PASS batch_duplicate_pass_negative")
 
 
 def run_compile_profiles(profiles, run):
@@ -798,18 +1160,29 @@ def observe_compile(targets, log):
         by_name[(target["name"], target["flag"], target["package_id_fragment"])].append(target)
     finished = []
     malformed = []
+    errors = []
     for line_number, line in enumerate(log, 1):
         # RCH keeps its envelope on stdout and interleaves worker Cargo stdout
         # and diagnostics on stderr. Only newline-framed Cargo objects count.
-        if not line.startswith("{"):
+        if not line.lstrip().startswith("{"):
             continue
         try:
-            message = json.loads(line)
-        except ValueError:
+            message = json.loads(line, object_pairs_hook=unique_fields, parse_constant=reject_constant,
+                                 parse_float=finite_float)
+            reason = message.get("reason")
+            is_error = reason == "compiler-message" and compiler_error(message)
+            if is_error:
+                # Even an error in a dependency outside the selected workspace
+                # contradicts a successful completion of this compilation.
+                errors.append(line_number)
+        except (Rejected, ValueError, RecursionError):
+            malformed.append(line_number)
             continue
-        reason = message.get("reason")
         if reason == "build-finished":
             finished.append(message.get("success"))
+            continue
+        if finished and reason in ("compiler-artifact", "compiler-message", "build-script-executed"):
+            malformed.append(line_number)
             continue
         if reason not in ("compiler-artifact", "compiler-message"):
             continue
@@ -844,12 +1217,8 @@ def observe_compile(targets, log):
                                             "features": features})
             else:
                 malformed.append(line_number)
-        else:
-            diagnostic = message.get("message")
-            if not isinstance(diagnostic, dict):
-                malformed.append(line_number)
-            elif diagnostic.get("level") in ("error", "fatal", "ice"):
-                record["compiler_error_lines"].append(line_number)
+        elif is_error:
+            record["compiler_error_lines"].append(line_number)
 
     for record in required.values():
         observed = {artifact["mode"] for artifact in record["artifacts"]}
@@ -866,6 +1235,8 @@ def observe_compile(targets, log):
         reasons.append("Cargo did not report one successful completion")
     if malformed:
         reasons.append(f"invalid Cargo compiler records at log lines {malformed}")
+    if errors:
+        reasons.append(f"compiler errors at log lines {errors}")
     incomplete = [name for name, record in required.items() if record["outcome"] != "checked"]
     if incomplete:
         reasons.append(f"missing or failed compile evidence for {len(incomplete)} target(s)")
@@ -874,6 +1245,12 @@ def observe_compile(targets, log):
 
 def qualify(args, gates, receipt):
     packages, workspace, selectors, scope_features = parse_scope(args.scope)
+    obligations = {}
+    if not (args.check_only or args.clippy):
+        obligations = test_obligations(args.require_test, receipt["beads"])
+        receipt["test_obligations"] = obligations
+        receipt["test_selection"] = ("exact" if obligations else
+                                     "diagnostic filter" if args.filter else "full target")
     feature_args = scope_features + (["--features", args.features] if args.features else [])
     if args.all_features:
         feature_args.append("--all-features")
@@ -916,7 +1293,9 @@ def qualify(args, gates, receipt):
         metadata[name] = path
     gates.run("cargo-metadata", metadata_checks)
     for name, path in metadata.items():
-        inventories[name] = target_inventory(json.loads(path.read_text()))
+        inventories[name] = target_inventory(json.loads(
+            path.read_text(), object_pairs_hook=unique_fields, parse_constant=reject_constant,
+            parse_float=finite_float))
     write_json(gates.output / "target-inventories.json", inventories)
     if git("rev-parse", "HEAD") != head:
         raise Rejected("compilation inputs moved while freezing metadata")
@@ -933,6 +1312,9 @@ def qualify(args, gates, receipt):
         selected = select_targets(inventories["selected"], packages, workspace, selectors,
                                   compile_only=args.check_only or args.clippy)
         receipt["required_targets"] = [target["id"] for target in selected]
+        if obligations and sorted(obligations) != sorted(receipt["required_targets"]):
+            raise Rejected(f"required test targets {sorted(obligations)} differ from selected "
+                           f"{receipt['required_targets']}")
         write_json(gates.output / "required-targets.json", selected)
     receipt["metadata_scope"] = (
         "Cargo metadata resolves workspace feature unification. Eligibility describes the planned "
@@ -964,7 +1346,7 @@ def qualify(args, gates, receipt):
             if compile_targets is None:
                 raise
             gate_error = error
-        envelopes = [item for item in json_objects(stdout.read_text()) if "outcome" in item] if stdout.is_file() else []
+        envelopes = list(json_objects(stdout.read_text(), "outcome")) if stdout.is_file() else []
         if compile_targets is not None:
             if stderr.is_file():
                 with stderr.open(errors="replace") as log:
@@ -979,8 +1361,7 @@ def qualify(args, gates, receipt):
             write_json(gates.output / f"{label}-targets.json", observed)
         if gate_error is not None:
             raise gate_error
-        if len(envelopes) != 1 or any(item.get("location") != "remote" or item.get("outcome") != "completed"
-                                     or item.get("remote_exit_code") != 0 for item in envelopes):
+        if not remote_completed(envelopes):
             raise Rejected(f"{label}: RCH did not confirm completed remote execution")
         receipt.setdefault("remote_runs", []).append(envelopes[0])
         if compile_targets is not None:
@@ -1116,17 +1497,27 @@ def qualify(args, gates, receipt):
             flags.append(target["name"])
         argv = cargo_base + ["test", *common, *flags]
         label = f"target-{index:03d}"
+        obligation = obligations.get(target["id"])
+        exact = obligation["tests"] if obligation else None
+        if exact:
+            argv.append("--message-format=json")
         # One runner per target, chosen by the declared partition. Compile,
         # discovery and execution all go to the SAME lane: compiling remotely
         # and running locally would bind a receipt to a binary this host never
         # produced.
         run = local if target["id"] in LOCAL_LANE else remote
-        run(label + "-compile", argv + ["--no-run"], [target["id"]])
+        compilation = run(label + "-compile", argv + ["--no-run"], [target["id"]])
+        if exact:
+            build = test_artifact(compilation, target, obligation["features"], args.target)
         listing = run(label + "-list", argv + ["--", "--list"], [target["id"]])
+        if exact and test_artifact(listing, target, obligation["features"], args.target) != build:
+            raise Rejected(f"{target['id']}: test build changed during discovery")
+        _, names = listed_tests(listing, args.filter, exact)
+        selection = ["--exact", *names] if exact else args.filter
         execution_argv = argv + ["--", "-Z", "unstable-options", "--format", "json",
-                                 "--test-threads", str(args.test_threads), *args.filter]
+                                 "--test-threads", str(args.test_threads), *selection]
         if target["id"] == FND01_POLICY_TARGET and any(
-            name.startswith("fnd_01_b_sdk_batch_") for name in listed_tests(listing, args.filter)[1]
+            name.startswith("fnd_01_b_sdk_batch_") for name in names
         ):
             # The example runs on the Git checkout host. RCH must build for
             # that host and return the executable to this run's new directory.
@@ -1150,7 +1541,14 @@ def qualify(args, gates, receipt):
                                               "sha256": hashlib.file_digest(binary, "sha256").hexdigest()}
             execution_argv = ["env", f"FASTMCP_FND01_SDK_BATCH_BIN={executable}", *execution_argv]
         execution = run(label + "-run", execution_argv, [target["id"]])
-        observed = observe_tests(listing, execution, args.filter)
+        observed = observe_tests(listing, execution, args.filter, exact)
+        if exact:
+            if test_artifact(execution, target, obligation["features"], args.target) != build:
+                raise Rejected(f"{target['id']}: test build changed during execution")
+            observed["test_artifact"] = build
+            observed["beads_by_test"] = exact
+            observed["output_sha256"] = {"compile": digest(compilation.encode()),
+                                         "list": digest(listing.encode()), "run": digest(execution.encode())}
         observed["lane"] = "local-policy" if target["id"] in LOCAL_LANE else "rch-remote"
         observed["lane_reason"] = LOCAL_LANE.get(target["id"])
         receipt.setdefault("test_targets", {})[target["id"]] = observed
@@ -1165,33 +1563,151 @@ def qualify(args, gates, receipt):
         raise Rejected(f"requested filters matched no discovered test: {unmatched}")
 
 
-def main():
+def distribution_handoff(directory, data, log):
+    # The checker emits the digest of its original buffer. Re-reading a
+    # replacement inputs.json must not silently redefine the expected files.
+    if re.findall(r"^INPUTS_SHA256 (.*)$", log, re.MULTILINE) != [digest(data)]:
+        raise Rejected("distribution input manifest changed")
+    verified = json.loads(data, object_pairs_hook=unique_fields, parse_constant=reject_constant,
+                          parse_float=finite_float)
+    for kind, field, checksum in (("binaries", "path", "program_sha256"),
+                                  ("binaries", "candidate", "candidate_sha256"),
+                                  ("packages", "path", "sha256")):
+        for name, item in verified[kind].items():
+            path = Path(item[field])
+            if (not path.is_relative_to(directory) or path.resolve() != path
+                    or not path.is_file() or digest(path.read_bytes()) != item[checksum]):
+                raise Rejected(f"{name}: distribution {field} changed")
+    return verified
+
+
+def distribution_handoff_self_test(output):
+    directory = output / "handoff"
+    directory.mkdir()
+    program, archive, package = (directory / name for name in ("fastmcp", "cli.zip", "cli.crate"))
+    for path in (program, archive, package):
+        path.write_bytes(path.name.encode())
+    binary = {"path": str(program), "program_sha256": digest(program.read_bytes()),
+              "candidate": str(archive), "candidate_sha256": digest(archive.read_bytes())}
+    crate = {"path": str(package), "sha256": digest(package.read_bytes())}
+    manifest = {"binaries": {"cli": binary}, "packages": {"cli": crate}}
+    data = json.dumps(manifest).encode()
+    log = "INPUTS_SHA256 " + digest(data)
+    if distribution_handoff(directory, data, log) != manifest:
+        raise Rejected("wrong distribution inputs")
+    print("PASS distribution_handoff_positive")
+    for kind, field, reason in ((None, None, "manifest"), ("binaries", "program_sha256", "path"),
+                                ("binaries", "candidate_sha256", "candidate"),
+                                ("packages", "sha256", "path")):
+        if kind is None:
+            changed, report = data + b"\n", log
+        else:
+            altered = json.loads(data)
+            altered[kind]["cli"][field] = digest(b"other")
+            changed = json.dumps(altered).encode()
+            report = "INPUTS_SHA256 " + digest(changed)
+        try:
+            distribution_handoff(directory, changed, report)
+        except Rejected as error:
+            if f"{reason} changed" not in str(error):
+                raise
+        else:
+            raise Rejected(f"accepted a substituted distribution {reason}")
+    print("PASS distribution_handoff_substitution_negative")
+
+
+def verify_distribution(gates, receipt):
+    checker = SCRIPT.with_name("verify_distribution.py")
+    checker_digest = digest(checker.read_bytes())
+    directory = gates.output / "distribution"
+    log = gates.output / "distribution.log"
+    required = ["distribution_v015_exact_set", "archive_member_exact",
+                "archive_member_duplicate_refused", "distribution_v015_substitution_refused",
+                "distribution_candidate_members"]
+    receipt["mode"] = "v0.15.0 distribution byte checks and dry packaging only"
+    command = redirected([sys.executable, "-I", checker, directory], log)
+    gates.run("distribution-v015", [("distribution", command)], required)
+    report = log.read_text()
+    passed = re.findall(r"^PASS (\S+)$", report, re.MULTILINE)
+    if passed != required:
+        raise Rejected(f"incomplete distribution controls: {passed}")
+    inputs = directory / "inputs.json"
+    if inputs.resolve() != inputs or not inputs.is_file():
+        raise Rejected("distribution input manifest moved")
+    data = inputs.read_bytes()
+    verified = distribution_handoff(directory, data, report)
+    if (verified["verifier_sha256"] != checker_digest or digest(checker.read_bytes()) != checker_digest
+            or verified["installed_dsr_sha256"] != receipt["installed_dsr"]["sha256"]
+            or verified["version"] != "0.15.0" or len(verified["binaries"]) != 5
+            or len(verified["packages"]) != 9 or verified["release_authorized"] is not False):
+        raise Rejected("distribution checker, DSR or subject inventory changed")
+    receipt["distribution"] = {"controls": passed, "inputs": str(inputs), "sha256": digest(data)}
+    for name in passed:
+        print(f"PASS {name}")
+
+
+def parse_options(argv):
     parser = argparse.ArgumentParser(prog="scripts/verify_batch.sh", description="Fail-closed installed DSR → RCH qualification. Logs are retained; no Beads are closed.")
     parser.add_argument("--scope", help="e.g. '-p fastmcp-rust --lib' or '--workspace --all-targets'")
-    parser.add_argument("--features", default="")
+    parser.add_argument("--features")
     parser.add_argument("--all-features", action="store_true")
     parser.add_argument("--no-default-features", action="store_true")
-    parser.add_argument("--filter", action="append", default=[])
+    parser.add_argument("--filter", action="append", default=[],
+                        help="exploratory substring only, never Bead evidence")
+    parser.add_argument("--require-test", action="append", nargs=4, default=[],
+                        metavar=("BEAD", "PACKAGE::FLAG::TARGET", "FEATURES", "FULL_NAME"),
+                        help="repeat per approved test with --beads and --target. Example: "
+                             "--require-test bd-example fastmcp-cli::--test::e2e_cli "
+                             "default,legacy-2024-11-05,tasks,e2e-fixture task_commands::cli_02_a_positive. "
+                             "Use all compiled package features, including defaults, or '' for none.")
     parser.add_argument("--alias", choices=ALIASES, default="fastmcp_rust")
     parser.add_argument("--worker", help="RCH worker ID; never an SSH hostname")
     parser.add_argument("--target", help="explicit Rust target triple")
     parser.add_argument("--toolchain", help="must match the repository pin")
-    parser.add_argument("--test-threads", type=int, default=1)
-    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--test-threads", type=int)
+    parser.add_argument("--jobs", type=int)
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--all-profiles", action="store_true",
                         help="check the whole workspace with default, no default, and all features")
     parser.add_argument("--clippy", action="store_true")
-    parser.add_argument("--beads", default="")
+    parser.add_argument("--beads")
     parser.add_argument("--out", help="parent directory for a fresh retained run directory")
-    parser.add_argument("--self-test-dsr-contract", action="store_true")
-    args = parser.parse_args(sys.argv[2:])
-    if not args.self_test_dsr_contract and not args.scope:
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--self-test-dsr-contract", action="store_true")
+    mode.add_argument("--distribution-v015", action="store_true",
+                      help="verify published CLI and crate bytes and dry-run packaging under DSR")
+    args = parser.parse_args(argv)
+    if args.self_test_dsr_contract or args.distribution_v015:
+        if (args.check_only or args.clippy or args.all_profiles or args.all_features
+                or args.no_default_features or args.require_test or args.filter
+                or any(value is not None for value in (args.scope, args.features, args.beads,
+                       args.target, args.toolchain, args.worker, args.test_threads, args.jobs))):
+            parser.error("conflicting verification modes: standalone checks accept only --alias and --out")
+    elif not args.scope:
         parser.error("--scope is required")
+    if args.check_only and args.clippy:
+        parser.error("conflicting verification modes: choose --check-only or --clippy")
+    args.jobs = 1 if args.jobs is None else args.jobs
+    args.test_threads = 1 if args.test_threads is None else args.test_threads
+    args.beads = args.beads or ""
+    args.features = args.features or ""
     if args.jobs < 1 or args.test_threads < 1:
         parser.error("--jobs and --test-threads must be positive")
     if args.filter and (args.check_only or args.clippy):
         parser.error("--filter is only valid for test execution")
+    if args.filter and (args.beads or args.require_test):
+        parser.error("--filter is exploratory and cannot select Bead evidence")
+    if args.require_test and (not args.target or args.check_only or args.clippy):
+        parser.error("--require-test needs test execution with an explicit --target triple")
+    if args.require_test and not re.fullmatch(r"[A-Za-z0-9_]+(?:-[A-Za-z0-9_.]+){2,}", args.target):
+        parser.error("--require-test needs a Rust target triple, not a target file")
+    if any(not value or value.startswith("-") for value in args.filter):
+        parser.error("--filter requires a nonempty test substring, not a libtest option")
+    return args
+
+
+def main():
+    args = parse_options(sys.argv[2:])
     if args.out:
         Path(args.out).mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="fastmcp-verify-", dir=args.out)).resolve()
@@ -1206,12 +1722,14 @@ def main():
         quality_module = installed.parent / "src" / "quality_gates.sh"
         if quality_module.is_file():
             receipt["installed_dsr"]["quality_module_sha256"] = digest(quality_module.read_bytes())
-        if args.self_test_dsr_contract:
+        if args.distribution_v015:
+            verify_distribution(gates, receipt)
+        elif args.self_test_dsr_contract:
             self_test(gates)
             receipt["mode"] = "installed-DSR configuration self-test; no Rust or MCP proof"
         else:
             qualify(args, gates, receipt)
-        receipt["verdict"] = "GREEN"
+        receipt["verdict"] = "DIAGNOSTIC" if args.filter else "GREEN"
     except (Rejected, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         receipt["reason"] = str(error)
         print(f"INVALID: {error}", file=sys.stderr)
@@ -1222,7 +1740,7 @@ def main():
             receipt["subject"]["source_claim"] = "the frozen committed revision, not subsequent working-tree edits"
         write_json(output / "receipt.json", receipt)
         print(f"artifacts: {output}", flush=True)
-    return 0 if receipt["verdict"] == "GREEN" else 1
+    return 0 if receipt["verdict"] in ("GREEN", "DIAGNOSTIC") else 1
 
 
 if sys.argv[2:3] == [CHECKOUT_CARGO_MODE] and len(sys.argv) > 3:

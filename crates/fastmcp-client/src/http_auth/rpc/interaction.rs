@@ -652,46 +652,8 @@ pub(crate) fn admit_fresh_id(
     Ok(())
 }
 
-/// Checks embedded parameter and sampling-control wire shapes before derived
-/// struct/enum decoders can accept sequence/tagged representations or erase
-/// explicit nulls. This borrowed check does not grant any client capability.
-pub(crate) fn validate_embedded_input_shape(
-    value: &serde_json::Value,
-) -> Result<(), ManagedInteractionError> {
-    if let Some(params) = value.get("params") {
-        if !params.is_object() {
-            return Err(ManagedCoreError::InvalidResult.into());
-        }
-        if value.get("method").and_then(serde_json::Value::as_str) == Some("sampling/createMessage")
-        {
-            // Derived Rust structs also accept sequences. Wire tool controls
-            // and tool descriptors must retain their required object shape.
-            if let Some(tools) = params.get("tools") {
-                if !tools
-                    .as_array()
-                    .is_some_and(|tools| tools.iter().all(serde_json::Value::is_object))
-                {
-                    return Err(ManagedCoreError::InvalidResult.into());
-                }
-            }
-            if let Some(choice) = params.get("toolChoice") {
-                if !choice.is_object() || choice.get("mode").is_some_and(|mode| !mode.is_string()) {
-                    return Err(ManagedCoreError::InvalidResult.into());
-                }
-            }
-            if params
-                .get("includeContext")
-                .is_some_and(|context| !context.is_string())
-            {
-                return Err(ManagedCoreError::InvalidResult.into());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Admits one received descriptor before optional-field deserialization can
-/// erase invalid presence. Only declared object capabilities grant authority;
+/// Checks the protocol-decoded descriptor against the caller's capabilities.
+/// Only declared object capabilities grant authority;
 /// unknown children do not stand in for the required leaf.
 ///
 /// Context is advisory. This admission preserves its received value for
@@ -701,7 +663,6 @@ pub(crate) fn admit_embedded_input(
     capabilities: &serde_json::Value,
     value: serde_json::Value,
 ) -> Result<FinalEmbeddedInputRequest, ManagedInteractionError> {
-    validate_embedded_input_shape(&value)?;
     let descriptor: FinalEmbeddedInputRequest =
         serde_json::from_value(value).map_err(|_| ManagedCoreError::InvalidResult)?;
     let advertised = match &descriptor {
@@ -825,18 +786,9 @@ pub(crate) fn validate_partial_responses(
     {
         return Err(ManagedInteractionError::InvalidInputResponses);
     }
-    for (key, response) in responses.entries() {
-        let request = requests
-            .get(key)
-            .ok_or(ManagedInteractionError::InvalidInputResponses)?;
-        let request = exact_json_to_serde(request)
-            .map_err(|_| ManagedInteractionError::InvalidInputResponses)?;
-        let descriptor: FinalEmbeddedInputRequest = serde_json::from_value(request)
-            .map_err(|_| ManagedInteractionError::InvalidInputResponses)?;
-        if !response.matches_kind(descriptor.response_kind()) {
-            return Err(ManagedInteractionError::InvalidInputResponses);
-        }
-    }
+    responses
+        .validate_supplied_against(requests)
+        .map_err(|_| ManagedInteractionError::InvalidInputResponses)?;
     if responses.len() < requests.members().len() && input.request_state().is_none_or(str::is_empty)
     {
         return Err(ManagedInteractionError::PartialStateRequired);
@@ -1426,6 +1378,56 @@ mod tests {
         }
         assert!(
             validate_partial_responses(&challenge, &answers(json!({"one":{"roots":[]}}))).is_ok()
+        );
+    }
+
+    #[test]
+    fn partial_replies_validate_issued_form_before_spending_state() {
+        let original = request(
+            "tools/call",
+            json!({"name":"echo"}),
+            json!({"elicitation":{"form":{}},"roots":{}}),
+        );
+        let before = original.encode_params().unwrap().unwrap();
+        let challenge = input(
+            &original,
+            r#"{"resultType":"input_required","requestState":"opaque","inputRequests":{
+                "one":{"method":"elicitation/create","params":{
+                    "message":"Quantity","requestedSchema":{
+                        "type":"object","properties":{"quantity":{"type":"number","maximum":1}},
+                        "required":["quantity"]
+                    }
+                }},
+                "two":{"method":"roots/list"}
+            }}"#,
+        );
+        let resume = |content: Value| {
+            continuation_request_selected(
+                &original,
+                &challenge,
+                Some(answers(json!({"one":{"action":"accept","content":content}}))),
+                InputSelection::Partial,
+            )
+        };
+        for invalid in [r#"{"quantity":1.0000000000000000001}"#, "{}"] {
+            assert!(matches!(
+                resume(serde_json::from_str(invalid).unwrap()),
+                Err(ManagedInteractionError::InvalidInputResponses)
+            ));
+            assert_eq!(original.encode_params().unwrap().unwrap(), before);
+            assert_eq!(challenge.request_state(), Some("opaque"));
+            assert_eq!(challenge.input_requests().unwrap().members().len(), 2);
+        }
+        let valid: Value = serde_json::from_str(r#"{"quantity":0.9999999999999999999}"#).unwrap();
+        let next = resume(valid.clone())
+            .unwrap()
+            .encode_params()
+            .unwrap()
+            .unwrap();
+        assert_eq!(next["requestState"], "opaque");
+        assert_eq!(
+            next["inputResponses"],
+            json!({"one":{"action":"accept","content":valid}})
         );
     }
 

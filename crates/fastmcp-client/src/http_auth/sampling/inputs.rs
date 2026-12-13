@@ -19,24 +19,74 @@ use asupersync::Cx;
 use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::{
     CoreRequest, FINAL_CLIENT_CAPABILITIES_META_KEY, FinalCreateMessageResult,
-    FinalEmbeddedCreateMessageParams, FinalEmbeddedInputRequest, FinalEmbeddedInputResponse,
-    FinalInputResponses, InputRequiredResult, RequestId, exact_json_to_serde,
+    FinalEmbeddedCreateMessageParams, FinalEmbeddedInputKind, FinalEmbeddedInputRequest,
+    FinalEmbeddedInputResponse, FinalInputResponses, InputRequiredResult, RequestId,
+    exact_json_to_serde,
 };
 
 use super::{
-    SamplingContentBlock, SamplingHost, SamplingHostError, SamplingHostFuture, SamplingRunError,
-    SamplingRunLimits, SamplingToolLoop, check, deadline, encoded_size, run_sampling_tool_loop,
+    HostBounds, RunUsage, SamplingContentBlock, SamplingHost, SamplingHostError, SamplingHostFuture,
+    SamplingRunError, SamplingRunLimits, SamplingToolLoop, charge_reserved_bytes, check, deadline,
+    encoded_size, minimum_tokens, model_tokens, parallel::ParallelSamplingTools, run_counted,
     within,
 };
 use crate::http_auth::rpc::interaction::{
-    ManagedInputReply, ManagedInteractionError, admit_embedded_input, validate_initial,
+    ManagedInputReply, ManagedInteractionError, admit_embedded_input,
+    normalize_embedded_input_context, validate_initial,
 };
 
 const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
+// Reserve the minimum encoded answer for every selected input before the
+// first effect. A larger answer can spend only the unreserved bytes, so a
+// later sibling never runs when even its smallest reply cannot fit.
+struct ReplyBudget {
+    remaining: usize,
+    first: bool,
+}
+
+impl ReplyBudget {
+    fn new(limit: usize) -> Self {
+        // Both the limits constructor and the session owner require room for {}.
+        Self {
+            remaining: limit - 2,
+            first: true,
+        }
+    }
+
+    fn reserve(&mut self, key_bytes: usize, kind: FinalEmbeddedInputKind) -> Option<usize> {
+        let minimum = match kind {
+            FinalEmbeddedInputKind::Roots => br#"{"roots":[]}"#.len(),
+            FinalEmbeddedInputKind::FormElicitation | FinalEmbeddedInputKind::UrlElicitation => {
+                br#"{"action":"cancel"}"#.len()
+            }
+            // The tool loop requires an assistant response with at least one
+            // block. A single empty text block needs no array or metadata.
+            FinalEmbeddedInputKind::Sampling => {
+                br#"{"role":"assistant","model":"","content":{"type":"text","text":""}}"#.len()
+            }
+        };
+        let framing = 1 + usize::from(!self.first); // colon and optional comma
+        self.remaining = self
+            .remaining
+            .checked_sub(key_bytes)?
+            .checked_sub(framing + minimum)?;
+        self.first = false;
+        Some(minimum)
+    }
+
+    fn charge(
+        &mut self,
+        minimum: usize,
+        answer: &impl serde::Serialize,
+    ) -> Result<(), SamplingRunError> {
+        charge_reserved_bytes(&mut self.remaining, minimum, answer).map(|_| ())
+    }
+}
+
 /// Whole-challenge limits. Each individual conversation also retains `run`'s
-/// own limits. Model calls, newly executed tools and encoded tool-result bytes
-/// are additionally charged across all siblings, never reset per input key.
+/// own limits. Model calls, requested tokens, newly executed tools and encoded
+/// tool-result bytes are charged across all siblings, never reset per input key.
 #[derive(Clone, Copy, Debug)]
 pub struct SamplingInputLimits {
     run: SamplingRunLimits,
@@ -164,12 +214,9 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
         .map_err(|_| SamplingInputError::InvalidRequest)?
         .ok_or(SamplingInputError::InvalidRequest)?;
     let capabilities = &original_params["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY];
-    let context_advertised = capabilities["sampling"]
-        .get("context")
-        .is_some_and(serde_json::Value::is_object);
-    let end = deadline(cx, cancellation, limits.run.timeout)?;
+    let bounds = HostBounds::new(deadline(cx, cancellation, limits.run.timeout)?);
     let Some(map) = input.input_requests() else {
-        check(cx, cancellation, end)?;
+        check(cx, cancellation, bounds)?;
         return Ok(ManagedInputReply {
             request_id,
             input_responses: None,
@@ -184,9 +231,12 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
     }
     let mut requests = Vec::with_capacity(map.members().len());
     let mut input_bytes = 2_usize; // Braces, including the present-empty case.
+    let mut replies = ReplyBudget::new(limits.reply_bytes);
+    let mut model_rounds = 0;
+    let mut budgeted = BatchHost::new(host, bounds, limits, &mut model_rounds);
     let mut context_ignored = false;
     for (index, member) in map.members().iter().enumerate() {
-        check(cx, cancellation, end)?;
+        check(cx, cancellation, bounds)?;
         // ExactJsonObject is the protocol's bounded, duplicate-aware input
         // boundary. Conversion of one descriptor is therefore independently
         // bounded even before this smaller aggregate policy is enforced.
@@ -202,61 +252,49 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
             .and_then(|n| n.checked_add(1 + usize::from(index != 0)))
             .filter(|n| *n <= limits.input_bytes)
             .ok_or(SamplingInputError::InputByteLimit)?;
-        let ignore_context = !context_advertised
-            && value["params"]
-                .get("includeContext")
-                .is_some_and(|context| context != "none");
-        let descriptor =
+        let mut descriptor =
             admit_embedded_input(capabilities, value).map_err(|error| match error {
                 ManagedInteractionError::CapabilityNotAdvertised => {
                     SamplingInputError::CapabilityNotAdvertised
                 }
                 _ => SamplingInputError::InvalidInput,
             })?;
-        let FinalEmbeddedInputRequest::Sampling(mut request) = descriptor else {
+        context_ignored |= normalize_embedded_input_context(capabilities, &mut descriptor);
+        let FinalEmbeddedInputRequest::Sampling(request) = descriptor else {
             return Err(SamplingInputError::UnsupportedInput);
         };
-        if ignore_context {
-            request.include_context = None;
-            context_ignored = true;
-        }
         // Fully validate later siblings now, not after an earlier model/tool
         // effect. The executing runner performs the same admission independently.
-        SamplingToolLoop::new(request.clone(), limits.run.conversation)
+        let conversation = SamplingToolLoop::new(request.clone(), limits.run.conversation)
             .map_err(SamplingRunError::from)?;
-        requests.push((member.name.clone(), request));
+        let required = budgeted.reserve_input(&conversation)?;
+        let minimum = replies
+            .reserve(key_bytes, FinalEmbeddedInputKind::Sampling)
+            .ok_or(SamplingInputError::ReplyByteLimit)?;
+        requests.push((member.name.clone(), request, minimum, required));
     }
-    check(cx, cancellation, end)?;
+    check(cx, cancellation, bounds)?;
     if context_ignored {
         log::warn!("Ignoring sampling includeContext because sampling.context was not advertised");
     }
-    let mut budgeted = BatchHost {
-        host,
-        models: limits.model_rounds,
-        tools: limits.tool_calls,
-        result_bytes: limits.run.tool_result_bytes,
-        refusal: None,
+    let mut requested_tokens = 0;
+    let mut tool_calls = 0;
+    let mut result_bytes = 0;
+    let mut usage = RunUsage {
+        requested_tokens: &mut requested_tokens,
+        tool_calls: &mut tool_calls,
+        result_bytes: &mut result_bytes,
     };
-    // An outer guarded wait caps all nested runs at the original deadline.
-    // The inner runner's per-conversation deadline can never extend this one.
-    let outcome = within(cx, cancellation, end, async {
+    // The outer guard wakes pending work. The runner also checks the same
+    // absolute deadline between callbacks that complete in a single poll.
+    let outcome = within(cx, cancellation, bounds, async {
         let mut entries = Vec::with_capacity(requests.len());
-        let mut reply_bytes = 2_usize;
-        for (index, (key, request)) in requests.into_iter().enumerate() {
-            let run = run_sampling_tool_loop(cx, cancellation, request, limits.run, &mut budgeted)
+        for (key, request, minimum, required) in requests {
+            let response = budgeted
+                .run_input(cx, cancellation, request, limits.run, required, &mut usage)
                 .await?;
-            let key_bytes = encoded_size(&key, limits.reply_bytes - reply_bytes)?;
-            let value_bytes = encoded_size(&run.response, limits.reply_bytes - reply_bytes)?;
-            let Some(total) = reply_bytes
-                .checked_add(key_bytes)
-                .and_then(|n| n.checked_add(value_bytes))
-                .and_then(|n| n.checked_add(1 + usize::from(index != 0)))
-                .filter(|n| *n <= limits.reply_bytes)
-            else {
-                return Err(SamplingRunError::ToolResultByteLimit);
-            };
-            reply_bytes = total;
-            entries.push((key, FinalEmbeddedInputResponse::Sampling(run.response)));
+            replies.charge(minimum, &response)?;
+            entries.push((key, FinalEmbeddedInputResponse::Sampling(response)));
         }
         Ok(entries)
     })
@@ -286,7 +324,7 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
     responses
         .validate_against_input_required(&input)
         .map_err(|_| SamplingInputError::InvalidInput)?;
-    check(cx, cancellation, end)?;
+    check(cx, cancellation, bounds)?;
     Ok(ManagedInputReply {
         request_id,
         input_responses: Some(responses),
@@ -295,10 +333,97 @@ pub async fn resolve_sampling_inputs<H: SamplingHost + ?Sized>(
 
 struct BatchHost<'a, H: ?Sized> {
     host: &'a mut H,
+    bounds: HostBounds<'a>,
+    // Capacity excludes the minimum work for all inputs yet to start.
     models: usize,
+    tokens: u64,
+    model_rounds: &'a mut usize,
     tools: usize,
     result_bytes: usize,
     refusal: Option<SamplingInputError>,
+}
+
+impl<'a, H: SamplingHost + ?Sized> BatchHost<'a, H> {
+    fn new(
+        host: &'a mut H,
+        bounds: HostBounds<'a>,
+        limits: SamplingInputLimits,
+        model_rounds: &'a mut usize,
+    ) -> Self {
+        Self {
+            host,
+            bounds,
+            models: limits.model_rounds,
+            tokens: limits.run.max_requested_tokens,
+            model_rounds,
+            tools: limits.tool_calls,
+            result_bytes: limits.run.tool_result_bytes,
+            refusal: None,
+        }
+    }
+
+    // Every input needs a model response. Required tool choice also needs a
+    // new tool, space for its result and a model round to consume the result.
+    fn reserve_input(
+        &mut self,
+        conversation: &SamplingToolLoop,
+    ) -> Result<Option<usize>, SamplingInputError> {
+        let required = conversation.required_tool_result_bytes();
+        self.models = self
+            .models
+            .checked_sub(1 + usize::from(required.is_some()))
+            .ok_or(SamplingInputError::ModelRoundLimit)?;
+        let request = conversation
+            .request()
+            .ok_or(SamplingInputError::InvalidInput)?;
+        self.tokens = self
+            .tokens
+            .checked_sub(minimum_tokens(model_tokens(request)?, required))
+            .ok_or(SamplingRunError::RequestedTokenLimit)?;
+        if let Some(bytes) = required {
+            self.tools = self
+                .tools
+                .checked_sub(1)
+                .ok_or(SamplingInputError::ToolCallLimit)?;
+            self.result_bytes = self
+                .result_bytes
+                .checked_sub(bytes)
+                .ok_or(SamplingInputError::ToolResultByteLimit)?;
+        }
+        Ok(required)
+    }
+
+    async fn run_input(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        request: FinalEmbeddedCreateMessageParams,
+        mut limits: SamplingRunLimits,
+        required: Option<usize>,
+        usage: &mut RunUsage<'_>,
+    ) -> Result<FinalCreateMessageResult, SamplingRunError> {
+        // Release just this input's reservations. Only actual callbacks and
+        // results are charged to the session counters.
+        self.tokens += minimum_tokens(model_tokens(&request)?, required);
+        self.models += 1;
+        if let Some(bytes) = required {
+            self.models += 1;
+            self.tools += 1;
+            self.result_bytes += bytes;
+        }
+        limits.tool_result_bytes = self.result_bytes;
+        limits.max_requested_tokens = self.tokens;
+        let before_bytes = *usage.result_bytes;
+        let before_tokens = *usage.requested_tokens;
+        let result =
+            run_counted(cx, cancellation, self.bounds, request, limits, self, usage).await;
+        self.result_bytes -= *usage.result_bytes - before_bytes;
+        self.tokens -= *usage.requested_tokens - before_tokens;
+        if matches!(result, Err(SamplingRunError::ToolResultByteLimit)) {
+            self.refusal = Some(SamplingInputError::ToolResultByteLimit);
+        }
+        result.map(|run| run.response)
+    }
 }
 
 impl<H: SamplingHost + ?Sized> SamplingHost for BatchHost<'_, H> {
@@ -313,6 +438,7 @@ impl<H: SamplingHost + ?Sized> SamplingHost for BatchHost<'_, H> {
             return Box::pin(std::future::ready(Err(SamplingHostError::Failed)));
         }
         self.models -= 1;
+        *self.model_rounds += 1;
         self.host.sample(cx, cancellation, request)
     }
 
@@ -335,6 +461,9 @@ impl<H: SamplingHost + ?Sized> SamplingHost for BatchHost<'_, H> {
             self.refusal = Some(refusal);
             return Box::pin(std::future::ready(Err(SamplingHostError::Failed)));
         }
+        // Reserve the full batch before either executor is selected. A failed
+        // approval or execution ends this resolution. Usage counts only starts.
+        self.tools -= calls.len();
         self.host.approve_tools(cx, cancellation, calls)
     }
 
@@ -344,22 +473,10 @@ impl<H: SamplingHost + ?Sized> SamplingHost for BatchHost<'_, H> {
         cancellation: &'a McpRequestCancellation,
         call: &'a SamplingContentBlock,
     ) -> SamplingHostFuture<'a, SamplingContentBlock> {
-        if self.tools == 0 {
-            self.refusal = Some(SamplingInputError::ToolCallLimit);
-            return Box::pin(std::future::ready(Err(SamplingHostError::Failed)));
-        }
-        self.tools -= 1;
-        Box::pin(async move {
-            let result = self.host.execute_tool(cx, cancellation, call).await?;
-            match encoded_size(&result, self.result_bytes) {
-                Ok(bytes) => self.result_bytes -= bytes,
-                Err(SamplingRunError::ToolResultByteLimit) => {
-                    self.refusal = Some(SamplingInputError::ToolResultByteLimit);
-                    return Err(SamplingHostError::Failed);
-                }
-                Err(_) => return Err(SamplingHostError::Failed),
-            }
-            Ok(result)
-        })
+        self.host.execute_tool(cx, cancellation, call)
+    }
+
+    fn parallel_tools(&self) -> Option<ParallelSamplingTools<'_>> {
+        self.host.parallel_tools()
     }
 }

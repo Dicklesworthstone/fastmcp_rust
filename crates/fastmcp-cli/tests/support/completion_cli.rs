@@ -328,6 +328,7 @@ fn completion_cli_rejects_invalid_input_before_contact() {
         r#"{"arguments":null}"#.to_owned(),
         r#"{"arguments":{"region":1}}"#.to_owned(),
         r#"{"arguments":{"region":"one","region":"two"}}"#.to_owned(),
+        r#"{"arguments":{"region":{"\u0024serde_json::private::RawValue":"\"one\""}}}"#.to_owned(),
         r#"{"arguments":{},"arguments":{}}"#.to_owned(),
         r#"{"inputResponses":{}}"#.to_owned(),
         format!(r#"{{"arguments":{{"{}":"value"}}}}"#, "k".repeat(1025)),
@@ -386,6 +387,7 @@ fn completion_cli_rejects_invalid_input_before_contact() {
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
     for extra in [
+        vec!["--protocol-policy", "modern-only", "--context", r#"{"arguments":{"region":{"$serde_json::private::RawValue":"\"one\""}}}"#],
         vec!["--protocol-policy", "modern-only", "--context", "{}", "--context-file", context_file.to_str().unwrap()],
         vec!["--protocol-policy", "modern-only", "--input-capability", "roots"],
         vec!["--protocol-policy", "modern-only", "--resume-result-file", "/never-read",

@@ -313,6 +313,71 @@ fn parse_heading(line: &str, limits: &Limits) -> Result<(String, String), Diagno
     Ok((id.to_owned(), title.to_owned()))
 }
 
+/// Parse the blank line and bullets following a structural Dependencies
+/// heading. The cursor stops before any surrounding plan or tracker prose.
+pub(super) fn dependency_bullets(
+    lines: &[&str],
+    id: &str,
+    limits: &Limits,
+) -> Result<(Vec<String>, usize), Diagnostic> {
+    if lines.first().copied() != Some("") {
+        return Err(Diagnostic::new(
+            Code::DependencySectionInvalid,
+            id,
+            "blank_line",
+            "`Dependencies:` is followed by exactly one blank line",
+        ));
+    }
+    let mut cursor = 1;
+    let mut sentinel = false;
+    let mut named = Vec::new();
+    while let Some(&line) = lines.get(cursor) {
+        if line == NONE_BULLET {
+            sentinel = true;
+            cursor += 1;
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("- ") else {
+            break;
+        };
+        let Some(candidate) = rest.strip_suffix('.') else {
+            return Err(Diagnostic::new(
+                Code::DependencyBulletInvalid,
+                id,
+                "bullet",
+                format!("{line:?} does not end in exactly one period"),
+            ));
+        };
+        if !is_package_id(candidate, limits.max_id_bytes) {
+            return Err(Diagnostic::new(
+                Code::DependencyBulletInvalid,
+                id,
+                "bullet",
+                format!("{candidate:?} is not a canonical package identifier"),
+            ));
+        }
+        named.push(candidate.to_owned());
+        cursor += 1;
+    }
+    if sentinel && !named.is_empty() {
+        return Err(Diagnostic::new(
+            Code::DependencyMixedSentinel,
+            id,
+            "bullet",
+            "`- None.` and named dependencies cannot both appear",
+        ));
+    }
+    if !sentinel && named.is_empty() {
+        return Err(Diagnostic::new(
+            Code::DependencySectionInvalid,
+            id,
+            "bullet",
+            "a dependency section declares `- None.` or at least one identifier",
+        ));
+    }
+    Ok((named, cursor))
+}
+
 /// Parse the canonical region of the plan.
 pub fn parse(bytes: &[u8], limits: &Limits) -> Result<Plan, Diagnostic> {
     let text = admit_bytes(bytes, limits)?;
@@ -409,64 +474,9 @@ pub fn parse(bytes: &[u8], limits: &Limits) -> Result<Plan, Diagnostic> {
                 ),
             ));
         };
-        if lines.get(dependency_index + 1).copied() != Some("") {
-            return Err(Diagnostic::new(
-                Code::DependencySectionInvalid,
-                &id,
-                "blank_line",
-                "`Dependencies:` is followed by exactly one blank line",
-            ));
-        }
-
-        let mut cursor = dependency_index + 2;
-        let mut sentinel = false;
-        let mut named: Vec<String> = Vec::new();
-        while cursor < stop {
-            let line = lines[cursor];
-            if line == NONE_BULLET {
-                sentinel = true;
-                cursor += 1;
-                continue;
-            }
-            let Some(rest) = line.strip_prefix("- ") else {
-                break;
-            };
-            let Some(candidate) = rest.strip_suffix('.') else {
-                return Err(Diagnostic::new(
-                    Code::DependencyBulletInvalid,
-                    &id,
-                    "bullet",
-                    format!("{line:?} does not end in exactly one period"),
-                ));
-            };
-            if !is_package_id(candidate, limits.max_id_bytes) {
-                return Err(Diagnostic::new(
-                    Code::DependencyBulletInvalid,
-                    &id,
-                    "bullet",
-                    format!("{candidate:?} is not a canonical package identifier"),
-                ));
-            }
-            named.push(candidate.to_owned());
-            cursor += 1;
-        }
-
-        if sentinel && !named.is_empty() {
-            return Err(Diagnostic::new(
-                Code::DependencyMixedSentinel,
-                &id,
-                "bullet",
-                "`- None.` and named dependencies cannot both appear",
-            ));
-        }
-        if !sentinel && named.is_empty() {
-            return Err(Diagnostic::new(
-                Code::DependencySectionInvalid,
-                &id,
-                "bullet",
-                "a dependency section declares `- None.` or at least one identifier",
-            ));
-        }
+        let start = dependency_index + 1;
+        let (named, consumed) = dependency_bullets(&lines[start..stop], &id, limits)?;
+        let cursor = start + consumed;
 
         // Everything after the bullets is interstitial region syntax and is
         // excluded from the package body. Only blank lines, separators, and

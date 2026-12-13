@@ -63,6 +63,7 @@ use fastmcp_client::{
 use fastmcp_console::console::{is_credential_key, redact_free_text_credentials_with};
 use fastmcp_core::McpResult;
 use fastmcp_protocol::protocol_policy::{ProtocolEra, ProtocolPolicy, ProtocolVersion};
+use fastmcp_protocol::{RawJsonTopLevel, admit_raw_json_for_value};
 
 const MAX_TEST_IDLE_TIMEOUT_SECS: u64 = 5 * 60;
 const MAX_TEST_ABSOLUTE_TIMEOUT_SECS: u64 = 15 * 60;
@@ -799,12 +800,20 @@ enum Commands {
 
     /// Watch catalog and resource changes.
     ///
-    /// Opens one modern subscriptions/listen request and emits the accepted
-    /// filter before notifications. A clean terminal result or --max-events
-    /// ends successfully. Timeout, cancellation, and broken streams fail
-    /// nonzero. There is no reconnect or replay; start a new watch after a gap.
-    /// Unix is required for bounded stdout and owned transport settlement.
-    /// Ctrl+C or SIGTERM stops observation and performs bounded cleanup.
+    /// Opens one stream by default. Modern servers acknowledge the accepted
+    /// filter before notifications. MCP 2024-11-05 reports local readiness.
+    ///
+    /// After acknowledgement, use --reconnect-attempts for interrupted HTTP
+    /// streams or --restart-attempts for exited modern-only stdio servers.
+    /// Each replacement must acknowledge its own filter. All attempts share
+    /// the original --timeout and --max-events. After an observation-gap,
+    /// refresh the affected catalogs or resources. Missed events are never replayed.
+    ///
+    /// Clean completion or reaching --max-events succeeds. Timeout, cancellation
+    /// and failed recovery exit nonzero. Requires Unix for bounded output and
+    /// cleanup, including on Ctrl+C or SIGTERM.
+    #[command(after_long_help = "Example\n  fastmcp watch --http-url https://mcp.example/mcp \
+        --tools --resource file:///notes.md --reconnect-attempts 2 --max-events 2 --json")]
     Watch {
         #[command(flatten)]
         watch: WatchArguments,
@@ -852,15 +861,17 @@ enum Commands {
 
     /// List configured MCP servers.
     ///
-    /// Scans configuration files for known MCP clients (Claude Desktop, Cursor, Cline)
-    /// and lists all registered servers.
+    /// By default, scans Claude Desktop, Cursor, Cline and project-local
+    /// mcp.json and mcp.toml files. Use --target to list just one client.
+    /// Native FastMCP bundles list each configured transport separately.
+    /// Auto shows both HTTP candidates without contacting the server.
     List {
-        /// Target client to list servers from (claude, cursor, cline).
-        /// If not specified, lists from all detected clients.
+        /// List only this client (claude, cursor, cline). With --config,
+        /// interpret the selected file using this client's format.
         #[arg(long, short = 't')]
         target: Option<InstallTarget>,
 
-        /// Path to a custom configuration file.
+        /// Read JSON, TOML, or JSON with comments (.jsonc or .vscode/mcp.json).
         #[arg(long, short = 'c')]
         config: Option<PathBuf>,
 
@@ -1238,16 +1249,14 @@ struct WatchArguments {
     #[arg(long, default_value_t = 100,
         value_parser = clap::value_parser!(u64).range(1..=10_000))]
     max_events: u64,
-    /// Reopen an interrupted, acknowledged HTTP subscription at most this many
-    /// times. Each recovery emits an observation-gap record; missed events are
-    /// not replayed. Requires --http-url and shares the original --timeout.
+    /// Reopen an acknowledged HTTP stream after an interruption between events
+    /// (0 to 8 times). Requires --http-url.
     #[arg(long, default_value_t = 0,
         value_parser = clap::value_parser!(u32).range(0..=8))]
     reconnect_attempts: u32,
-    /// Restart an exited stdio server at most this many times across the whole
-    /// watch. Requires --server and a previously acknowledged subscription.
-    /// Recovery reports an observation gap and shares the original --timeout;
-    /// missed notifications and ordinary requests are never replayed.
+    /// Restart an exited stdio server after acknowledgement (0 to 8 times).
+    /// Requires --server and --protocol-policy modern-only (the default).
+    /// Ordinary requests are never replayed.
     #[arg(long, default_value_t = 0,
         value_parser = clap::value_parser!(u32).range(0..=8))]
     restart_attempts: u32,
@@ -3346,18 +3355,51 @@ fn read_destination_snapshot_at(
     )))
 }
 
-fn read_bounded_config(path: &Path, source_name: &str) -> McpResult<String> {
+fn read_optional_config(path: &Path, source_name: &str) -> McpResult<Option<String>> {
     let context = format!("{} config", sanitize_terminal_text(source_name));
     let snapshot = read_destination_snapshot(path, &context, CONFIG_INPUT_MAX_BYTES)?;
     let DestinationSnapshot::Existing(snapshot) = snapshot else {
-        return Err(config_read_error(
-            path,
-            source_name,
-            &io::Error::from(io::ErrorKind::NotFound),
-        ));
+        return Ok(None);
     };
     String::from_utf8(snapshot.bytes)
+        .map(Some)
         .map_err(|_| invalid_config_document(path, source_name, "file must contain valid UTF-8"))
+}
+
+fn read_bounded_config(path: &Path, source_name: &str) -> McpResult<String> {
+    read_optional_config(path, source_name)?.ok_or_else(|| {
+        config_read_error(path, source_name, &io::Error::from(io::ErrorKind::NotFound))
+    })
+}
+
+fn parse_config_json(
+    bytes: &[u8],
+    path: &Path,
+    source_name: &str,
+) -> McpResult<serde_json::Value> {
+    use fastmcp_protocol::RawJsonAdmissionError;
+
+    if let Err(failure) =
+        admit_raw_json_for_value(bytes, CONFIG_INPUT_MAX_BYTES, RawJsonTopLevel::AnyValue)
+    {
+        // Keep line and column diagnostics for malformed JSON without ever
+        // interpreting raw-value markers or printing user-controlled keys.
+        if matches!(
+            failure.error(),
+            RawJsonAdmissionError::InvalidSyntax
+                | RawJsonAdmissionError::InvalidUtf8
+                | RawJsonAdmissionError::TopLevelNotObject
+        ) && let Err(error) = serde_json::from_slice::<serde::de::IgnoredAny>(bytes)
+        {
+            return Err(json_parse_error(path, source_name, &error));
+        }
+        return Err(invalid_config_document(
+            path,
+            source_name,
+            &failure.error().to_string(),
+        ));
+    }
+    serde_json::from_slice(bytes).map_err(|error| json_parse_error(path, source_name, &error))
 }
 
 fn json_parse_error(
@@ -3864,22 +3906,21 @@ fn cmd_list(
                     continue;
                 }
             };
-            if path.exists() {
-                let result = load_servers_from_client_config(&path, name, t, &mut servers);
-                if explicit_target {
-                    result?;
-                } else if let Err(error) = result {
-                    write_cli_warning(&format!(
-                        "failed to load {} config at {}: {error}",
-                        sanitize_terminal_text(name),
-                        sanitize_config_path(&path)
-                    ));
-                }
+            let result = load_servers_from_client_config(&path, name, t, &mut servers);
+            if explicit_target {
+                result?;
+            } else if let Err(error) = result {
+                write_cli_warning(&format!(
+                    "failed to load {} config at {}: {error}",
+                    sanitize_terminal_text(name),
+                    sanitize_config_path(&path)
+                ));
             }
         }
 
-        // Load from project-local configs
-        load_project_local_servers(&mut servers);
+        if !explicit_target {
+            load_project_local_servers(&mut servers);
+        }
     }
 
     // Output based on format
@@ -4370,9 +4411,10 @@ fn parse_json_server_entry(
                 classify_client_server_field(target, field, value)
                     == ClientServerFieldClass::Unsupported
             }),
-            None => fields
-                .keys()
-                .any(|field| !is_supported_server_config_field(field)),
+            None => fields.iter().any(|(field, value)| match field.as_str() {
+                "type" => value.as_str() != Some("stdio"),
+                _ => !is_supported_server_config_field(field),
+            }),
         })
     {
         return Err(invalid_server_entry(
@@ -4384,6 +4426,16 @@ fn parse_json_server_entry(
     }
     let mcp_config = McpServerConfig::deserialize(config)
         .map_err(|_| invalid_server_entry(path, source_name, name, "schema validation failed"))?;
+    stdio_server_entry(path, source_name, name, mcp_config, credentials_configured)
+}
+
+fn stdio_server_entry(
+    path: &Path,
+    source_name: &str,
+    name: &str,
+    mcp_config: McpServerConfig,
+    credentials_configured: Option<bool>,
+) -> McpResult<ServerEntry> {
     validate_server_entry_counts(path, source_name, name, &mcp_config)?;
 
     Ok(ServerEntry {
@@ -4400,11 +4452,71 @@ fn parse_json_server_entry(
     })
 }
 
+#[derive(Clone, Copy)]
+enum ListProfile {
+    Project,
+    Native,
+    Client(InstallTarget),
+}
+
+// Native serialization always includes "http" in JSON, even for stdio.
+// Only the client knows how to validate the complete immutable route bundle.
+fn append_native_transports(
+    path: &Path,
+    source_name: &str,
+    name: &str,
+    config: &serde_json::Value,
+    entries: &mut Vec<ServerEntry>,
+) -> McpResult<()> {
+    let invalid = || invalid_server_entry(path, source_name, name, "schema validation failed");
+    let server = fastmcp_client::mcp_config::ServerConfig::deserialize(config)
+        .map_err(|_| invalid())?;
+    let plan = server
+        .http_endpoint_config()
+        .map(fastmcp_client::mcp_config::HttpEndpointConfig::protocol_plan)
+        .transpose()
+        .map_err(|_| invalid())?;
+    if config.get("command").is_some() {
+        let local = McpServerConfig {
+            command: server.command,
+            args: server.args,
+            env: config.get("env").map(|_| server.env),
+            cwd: server.cwd,
+            disabled: server.disabled,
+        };
+        entries.push(stdio_server_entry(path, source_name, name, local, None)?);
+    }
+    if let Some(plan) = plan {
+        let mut add = |transport: &str, endpoint: Option<&str>| -> McpResult<()> {
+            let (endpoint, _) =
+                remote_endpoint_identity(endpoint.ok_or_else(invalid)?).map_err(|_| invalid())?;
+            entries.push(server_entry_from_remote(
+                source_name,
+                name,
+                RemoteServerProjection {
+                    transport: transport.to_owned(),
+                    endpoint,
+                    credentials_configured: false,
+                    enabled: !server.disabled,
+                },
+            ));
+            Ok(())
+        };
+        if plan.policy() != ProtocolPolicy::LegacyOnly {
+            add("streamable-http", plan.modern_post_target())?;
+        }
+        if plan.policy() != ProtocolPolicy::ModernOnly {
+            add("sse", plan.legacy_sse_target())?;
+        }
+    }
+    Ok(())
+}
+
 fn parse_json_server_entries(
     path: &std::path::Path,
     source_name: &str,
     map: &serde_json::Map<String, serde_json::Value>,
-    client_target: Option<InstallTarget>,
+    profile: ListProfile,
 ) -> McpResult<Vec<ServerEntry>> {
     if map.len() > CLI_OUTPUT_MAX_ITEMS {
         return Err(invalid_config_document(
@@ -4416,48 +4528,70 @@ fn parse_json_server_entries(
             ),
         ));
     }
-    map.iter()
-        .map(|(name, config)| {
-            parse_json_server_entry(path, source_name, name, config, client_target)
-        })
-        .collect()
+    let target = match profile {
+        ListProfile::Client(target) => Some(target),
+        ListProfile::Native | ListProfile::Project => None,
+    };
+    let mut entries = Vec::with_capacity(map.len());
+    for (name, config) in map {
+        if matches!(profile, ListProfile::Native) && config.get("http").is_some() {
+            append_native_transports(path, source_name, name, config, &mut entries)?;
+        } else {
+            entries.push(parse_json_server_entry(
+                path, source_name, name, config, target,
+            )?);
+        }
+        if entries.len() > CLI_OUTPUT_MAX_ITEMS {
+            return Err(invalid_config_document(
+                path,
+                source_name,
+                "MCP server registry exceeds the transport limit",
+            ));
+        }
+    }
+    Ok(entries)
 }
 
-fn parse_toml_server_entry(
-    path: &std::path::Path,
+/// Client profiles are defined over JSON. Reject TOML values that would be
+/// silently converted to null (nonfinite floats) or a different type (dates).
+fn client_toml_is_json_compatible(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Datetime(_) => false,
+        toml::Value::Float(number) => number.is_finite(),
+        toml::Value::Array(items) => items.iter().all(client_toml_is_json_compatible),
+        toml::Value::Table(table) => table.values().all(client_toml_is_json_compatible),
+        _ => true,
+    }
+}
+
+fn select_server_registry<'a, T>(
+    path: &Path,
     source_name: &str,
-    name: &str,
-    config: &toml::Value,
-) -> McpResult<ServerEntry> {
-    if config.as_table().is_some_and(|fields| {
-        fields
-            .keys()
-            .any(|field| !is_supported_server_config_field(field))
-    }) {
-        return Err(invalid_server_entry(
+    client_target: Option<InstallTarget>,
+    get: impl Fn(&str) -> Option<&'a T>,
+) -> McpResult<(&'a T, ListProfile)> {
+    // A project and a client can share a file. The two spellings of the
+    // native registry, however, describe the very same field.
+    let native = get("mcpServers");
+    let alias = get("mcp_servers");
+    if native.is_some() && alias.is_some() {
+        return Err(invalid_config_document(
             path,
             source_name,
-            name,
-            "schema validation failed",
+            "both mcpServers and mcp_servers are present",
         ));
     }
-    let mcp_config: McpServerConfig = config
-        .clone()
-        .try_into()
-        .map_err(|_| invalid_server_entry(path, source_name, name, "schema validation failed"))?;
-    validate_server_entry_counts(path, source_name, name, &mcp_config)?;
-
-    Ok(ServerEntry {
-        name: name.to_owned(),
-        source: source_name.to_owned(),
-        transport: "stdio".to_owned(),
-        command: mcp_config.command,
-        args: mcp_config.args,
-        env: mcp_config.env,
-        cwd: mcp_config.cwd,
-        endpoint: None,
-        credentials_configured: None,
-        enabled: !mcp_config.disabled,
+    let native = native.or(alias);
+    let project = get("servers");
+    let selected = if let Some(target) = client_target {
+        native.or(project).map(|value| (value, ListProfile::Client(target)))
+    } else {
+        project
+            .map(|value| (value, ListProfile::Project))
+            .or_else(|| native.map(|value| (value, ListProfile::Native)))
+    };
+    selected.ok_or_else(|| {
+        invalid_config_document(path, source_name, "expected MCP server registry is missing")
     })
 }
 
@@ -4508,18 +4642,27 @@ fn load_servers_from_client_config(
     target: InstallTarget,
     servers: &mut Vec<ServerEntry>,
 ) -> McpResult<()> {
-    let content = read_bounded_config(path, source_name)?;
+    // A client need not be installed. Use one bounded read so lookup errors
+    // and dangling links cannot masquerade as an absent registry.
+    let Some(content) = read_optional_config(path, source_name)? else {
+        return Ok(());
+    };
 
-    let json: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|error| json_parse_error(path, source_name, &error))?;
+    let json = parse_config_json(content.as_bytes(), path, source_name)?;
     let root = json
         .as_object()
         .ok_or_else(|| invalid_config_document(path, source_name, "root must be a JSON object"))?;
 
-    // Extract servers based on client type.
-    let registry_name = "mcpServers";
-
-    let registry = root.get(registry_name).ok_or_else(|| {
+    // The installed clients only read the canonical spelling. Do not
+    // present one of two incompatible native registries as authoritative.
+    if root.contains_key("mcp_servers") {
+        return Err(invalid_config_document(
+            path,
+            source_name,
+            "installed client registries require mcpServers without mcp_servers",
+        ));
+    }
+    let registry = root.get("mcpServers").ok_or_else(|| {
         invalid_config_document(path, source_name, "expected MCP server registry is missing")
     })?;
     let map = registry.as_object().ok_or_else(|| {
@@ -4532,7 +4675,7 @@ fn load_servers_from_client_config(
     // Client-owned registries legitimately carry target-specific extension
     // fields. Validate a narrow typed allowlist so supported metadata survives
     // listing without turning every misspelled key into silently ignored data.
-    let parsed = parse_json_server_entries(path, source_name, map, Some(target))?;
+    let parsed = parse_json_server_entries(path, source_name, map, ListProfile::Client(target))?;
     servers.extend(parsed);
 
     Ok(())
@@ -4546,32 +4689,27 @@ fn load_servers_from_path(
     servers: &mut Vec<ServerEntry>,
 ) -> McpResult<()> {
     let content = read_bounded_config(path, source_name)?;
+    parse_server_config(&content, path, source_name, client_target, servers)
+}
 
-    // Try to detect format by extension
-    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-
-    match extension {
-        "toml" => {
+fn parse_server_config(
+    content: &str,
+    path: &Path,
+    source_name: &str,
+    client_target: Option<InstallTarget>,
+    servers: &mut Vec<ServerEntry>,
+) -> McpResult<()> {
+    match path.extension() {
+        Some(extension) if extension.eq_ignore_ascii_case("toml") => {
             // Parse as TOML
             let toml_value: toml::Value =
-                toml::from_str(&content).map_err(|_| toml_parse_error(path, source_name))?;
+                toml::from_str(content).map_err(|_| toml_parse_error(path, source_name))?;
             let root = toml_value.as_table().ok_or_else(|| {
                 invalid_config_document(path, source_name, "root must be a TOML table")
             })?;
 
-            // Look for [servers] or [mcpServers] table.
-            let registry = root
-                .get("servers")
-                .map(|value| ("servers", value))
-                .or_else(|| root.get("mcpServers").map(|value| ("mcpServers", value)));
-
-            let (_registry_name, registry) = registry.ok_or_else(|| {
-                invalid_config_document(
-                    path,
-                    source_name,
-                    "expected MCP server registry is missing",
-                )
-            })?;
+            let (registry, profile) =
+                select_server_registry(path, source_name, client_target, |key| root.get(key))?;
             let table = registry.as_table().ok_or_else(|| {
                 invalid_config_document(
                     path,
@@ -4589,32 +4727,44 @@ fn load_servers_from_path(
                     ),
                 ));
             }
-            let parsed = table
-                .iter()
-                .map(|(name, config)| parse_toml_server_entry(path, source_name, name, config))
-                .collect::<McpResult<Vec<_>>>()?;
+            // Only the registry must be JSON-compatible. Other project
+            // settings can legitimately use TOML-specific types.
+            let invalid = || {
+                invalid_config_document(
+                    path,
+                    source_name,
+                    "server registry must contain only JSON-compatible values",
+                )
+            };
+            if !client_toml_is_json_compatible(registry) {
+                return Err(invalid());
+            }
+            let bytes = serde_json::to_vec(registry).map_err(|_| invalid())?;
+            let registry = parse_config_json(&bytes, path, source_name)?;
+            let map = registry.as_object().ok_or_else(invalid)?;
+            let parsed = parse_json_server_entries(path, source_name, map, profile)?;
             servers.extend(parsed);
         }
         _ => {
-            // Default to JSON
-            let json: serde_json::Value = serde_json::from_str(&content)
-                .map_err(|error| json_parse_error(path, source_name, &error))?;
+            let jsonc = fastmcp_client::mcp_config::jsonc_source_for_path(path, content)
+                .map_err(|_| invalid_config_document(path, source_name, "invalid JSONC"))?;
+            let bytes = jsonc.as_deref().unwrap_or_else(|| content.as_bytes());
+            let json = parse_config_json(bytes, path, source_name)?;
             let root = json.as_object().ok_or_else(|| {
                 invalid_config_document(path, source_name, "root must be a JSON object")
             })?;
 
-            let registry = root
-                .get("servers")
-                .map(|value| ("servers", value))
-                .or_else(|| root.get("mcpServers").map(|value| ("mcpServers", value)));
-
-            let (_registry_name, registry) = registry.ok_or_else(|| {
-                invalid_config_document(
-                    path,
-                    source_name,
-                    "expected MCP server registry is missing",
-                )
-            })?;
+            let uses_client_registry = client_target.is_some()
+                && (root.contains_key("mcpServers") || root.contains_key("mcp_servers"));
+            if jsonc.is_some() && !uses_client_registry && root.contains_key("servers") {
+                // Apply the client's VS Code import rules, including refusal
+                // of unresolved substitutions and unsupported input controls.
+                fastmcp_client::mcp_config::McpConfig::deserialize(&json).map_err(|_| {
+                    invalid_config_document(path, source_name, "unsupported VS Code configuration")
+                })?;
+            }
+            let (registry, profile) =
+                select_server_registry(path, source_name, client_target, |key| root.get(key))?;
             let map = registry.as_object().ok_or_else(|| {
                 invalid_config_document(
                     path,
@@ -4622,7 +4772,7 @@ fn load_servers_from_path(
                     "MCP server registry must be a JSON object",
                 )
             })?;
-            let parsed = parse_json_server_entries(path, source_name, map, client_target)?;
+            let parsed = parse_json_server_entries(path, source_name, map, profile)?;
             servers.extend(parsed);
         }
     }
@@ -4632,24 +4782,18 @@ fn load_servers_from_path(
 
 /// Load servers from project-local config files.
 fn load_project_local_servers(servers: &mut Vec<ServerEntry>) {
-    // Check for ./mcp.json
-    let mcp_json = PathBuf::from("./mcp.json");
-    if mcp_json.exists() {
-        if let Err(e) = load_servers_from_path(&mcp_json, "Project (mcp.json)", None, servers) {
+    for (path, source) in [
+        (Path::new("./mcp.json"), "Project (mcp.json)"),
+        (Path::new("./mcp.toml"), "Project (mcp.toml)"),
+    ] {
+        let result = read_optional_config(path, source).and_then(|content| match content {
+            Some(content) => parse_server_config(&content, path, source, None, servers),
+            None => Ok(()),
+        });
+        if let Err(e) = result {
             write_cli_warning(&format!(
                 "failed to load project config at {}: {e}",
-                sanitize_config_path(&mcp_json)
-            ));
-        }
-    }
-
-    // Check for ./mcp.toml
-    let mcp_toml = PathBuf::from("./mcp.toml");
-    if mcp_toml.exists() {
-        if let Err(e) = load_servers_from_path(&mcp_toml, "Project (mcp.toml)", None, servers) {
-            write_cli_warning(&format!(
-                "failed to load project config at {}: {e}",
-                sanitize_config_path(&mcp_toml)
+                sanitize_config_path(path)
             ));
         }
     }
@@ -6236,6 +6380,47 @@ fn take_dev_watcher_error(wake: &DevReloadWake) -> Option<String> {
         .take()
 }
 
+struct DevReloadFilter {
+    root: PathBuf,
+    build_dir: Option<PathBuf>,
+    patterns: Vec<glob::Pattern>,
+}
+
+impl DevReloadFilter {
+    fn observe(
+        &self,
+        paths: &[PathBuf],
+        wake: &DevReloadWake,
+        sender: &std::sync::mpsc::SyncSender<()>,
+        now: std::time::Instant,
+    ) {
+        let selected = paths.iter().any(|path| {
+            // A source directory merely named target elsewhere is valid.
+            if self
+                .build_dir
+                .as_ref()
+                .is_some_and(|dir| path.starts_with(dir))
+            {
+                return false;
+            }
+            let rel = path.strip_prefix(&self.root).unwrap_or(path);
+            if self.patterns.is_empty() {
+                rel.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("rs") || ext.eq_ignore_ascii_case("toml")
+                    })
+            } else {
+                let normalized = rel.to_string_lossy().replace('\\', "/");
+                self.patterns.iter().any(|p| p.matches(&normalized))
+            }
+        });
+        if selected {
+            coalesce_dev_reload_wakeup(wake, sender, now);
+        }
+    }
+}
+
 fn coalesce_dev_reload_wakeup(
     wake: &DevReloadWake,
     sender: &std::sync::mpsc::SyncSender<()>,
@@ -6259,14 +6444,21 @@ fn coalesce_dev_reload_wakeup(
     }
 }
 
-fn take_due_dev_reload(wake: &DevReloadWake, debounce: std::time::Duration) -> bool {
+fn take_due_dev_reload(
+    wake: &DevReloadWake,
+    debounce: std::time::Duration,
+    now: std::time::Instant,
+) -> bool {
     use std::sync::atomic::Ordering;
 
     let mut last_change = wake
         .last_change
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let due = last_change.is_some_and(|at| at.elapsed() >= debounce);
+    // The watcher can publish a newer event while this turn waits for the lock.
+    let due = last_change
+        .and_then(|at| now.checked_duration_since(at))
+        .is_some_and(|elapsed| elapsed >= debounce);
     if due
         && wake
             .pending
@@ -6635,46 +6827,20 @@ fn cmd_dev_supported(config: DevConfig) -> McpResult<()> {
         );
         path.canonicalize().unwrap_or(path)
     });
-    let patterns_for_cb = patterns.clone();
+    let filter = DevReloadFilter {
+        root: target_root,
+        build_dir: ignored_build_dir,
+        patterns,
+    };
 
     let mut watcher = RecommendedWatcher::new(
         move |res: Result<notify::Event, notify::Error>| match res {
-            Ok(event) => {
-                // Check if any path matches our patterns
-                let should_rebuild = event.paths.iter().any(|path| {
-                    // Skip only this project's effective Cargo build directory;
-                    // a source directory merely named `target` elsewhere is valid.
-                    if ignored_build_dir
-                        .as_ref()
-                        .is_some_and(|build_dir| path.starts_with(build_dir))
-                    {
-                        return false;
-                    }
-
-                    // Match against user-specified reload patterns (relative to the target root).
-                    // Normalize to forward slashes to match common glob patterns.
-                    let rel = path.strip_prefix(&target_root).unwrap_or(path);
-                    let rel_str = rel.to_string_lossy().replace('\\', "/");
-
-                    if patterns_for_cb.is_empty() {
-                        rel.extension()
-                            .and_then(|ext| ext.to_str())
-                            .is_some_and(|ext| {
-                                ext.eq_ignore_ascii_case("rs") || ext.eq_ignore_ascii_case("toml")
-                            })
-                    } else {
-                        patterns_for_cb.iter().any(|p| p.matches(&rel_str))
-                    }
-                });
-
-                if should_rebuild {
-                    coalesce_dev_reload_wakeup(
-                        &callback_reload_wake,
-                        &tx,
-                        std::time::Instant::now(),
-                    );
-                }
-            }
+            Ok(event) => filter.observe(
+                &event.paths,
+                &callback_reload_wake,
+                &tx,
+                std::time::Instant::now(),
+            ),
             Err(error) => {
                 record_dev_watcher_error(&callback_reload_wake, &tx, &error);
             }
@@ -6774,7 +6940,7 @@ fn cmd_dev_supported(config: DevConfig) -> McpResult<()> {
             break;
         }
 
-        if take_due_dev_reload(&reload_wake, debounce_duration) {
+        if take_due_dev_reload(&reload_wake, debounce_duration, std::time::Instant::now()) {
             if config.clear && term.clear_screen().is_err() {
                 return return_dev_error_with_cleanup(
                     &mut child,
@@ -7055,6 +7221,12 @@ fn completion_parameters(completion: &CompletionArguments) -> McpResult<serde_js
     let context = match (&completion.context, &completion.context_file) {
         (None, None) => None,
         (Some(document), None) if document.len() <= MAX_INPUT_BYTES => {
+            admit_raw_json_for_value(
+                document.as_bytes(),
+                MAX_INPUT_BYTES,
+                RawJsonTopLevel::JsonRpcObject,
+            )
+            .map_err(|_| invalid())?;
             Some(document.as_bytes().to_vec())
         }
         (None, Some(path)) => Some(read_operation_resume_file(
@@ -7141,7 +7313,7 @@ fn read_operation_arguments(
             bytes
         }
     };
-    fastmcp_protocol::admit_raw_jsonrpc_document(&bytes, MAX_ARGUMENT_BYTES)
+    admit_raw_json_for_value(&bytes, MAX_ARGUMENT_BYTES, RawJsonTopLevel::JsonRpcObject)
         .map_err(|_| invalid())?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     match value {
@@ -7241,7 +7413,8 @@ fn read_operation_resume_file(
     file.take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| invalid())?;
-    fastmcp_protocol::admit_raw_jsonrpc_document(&bytes, max_bytes).map_err(|_| invalid())?;
+    admit_raw_json_for_value(&bytes, max_bytes, RawJsonTopLevel::JsonRpcObject)
+        .map_err(|_| invalid())?;
     Ok(bytes)
 }
 
@@ -7255,8 +7428,7 @@ fn apply_operation_resume(
     parameters: &mut serde_json::Value,
     budget: OperationBudget,
 ) -> McpResult<()> {
-    use fastmcp_protocol::{CoreRequest, CoreResult, FinalCoreResult};
-    use fastmcp_protocol::{FinalInputResponseCorrelationError, FinalInputResponses};
+    use fastmcp_protocol::{CoreRequest, CoreResult, FinalCoreResult, FinalInputResponses};
 
     budget.remaining(cx)?;
     let (Some(result_path), Some(responses_path)) = (
@@ -7302,17 +7474,11 @@ fn apply_operation_resume(
     let response_value: serde_json::Value =
         serde_json::from_slice(&response_bytes).map_err(|_| invalid_responses())?;
     if let Some(input_requests) = input_required.input_requests() {
-        // The full validator checks every descriptor, key, and response kind
-        // before MissingResponse. Only that final cardinality check may fail
-        // for an explicit partial answer; unrelated or mismatched input cannot.
-        match responses.validate_against(input_requests) {
-            Ok(()) | Err(FinalInputResponseCorrelationError::MissingResponse) => {}
-            Err(_) => {
-                return Err(fastmcp_core::McpError::invalid_params(
-                    "input responses do not match the saved input_required request keys and response kinds",
-                ));
-            }
-        }
+        responses.validate_supplied_against(input_requests).map_err(|_| {
+            fastmcp_core::McpError::invalid_params(
+                "input responses do not match the saved input_required keys, kinds, or form schema",
+            )
+        })?;
     } else if !responses.is_empty() {
         return Err(fastmcp_core::McpError::invalid_params(
             "a state-only input_required result requires an empty input responses object",
@@ -9429,8 +9595,12 @@ fn read_task_inputs(path: &Path) -> McpResult<fastmcp_protocol::TaskInputRespons
     }
     // Validate the original object before map deserialization can collapse
     // duplicate response IDs or nested members into a different task update.
-    fastmcp_protocol::admit_raw_jsonrpc_document(&bytes, MAX_INPUT_BYTES as usize)
-        .map_err(|_| invalid())?;
+    admit_raw_json_for_value(
+        &bytes,
+        MAX_INPUT_BYTES as usize,
+        RawJsonTopLevel::JsonRpcObject,
+    )
+    .map_err(|_| invalid())?;
     // Do not echo parser errors: embedded input responses can contain secrets.
     serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
@@ -12820,28 +12990,49 @@ fn server_configs_semantically_equal(left: &McpServerConfig, right: &McpServerCo
         && left.disabled == right.disabled
 }
 
-/// Client-owned environment entries are retained across install updates. The
-/// generated policy always wins for its reserved key, so semantic no-op
-/// detection treats an existing retained environment as part of the desired
-/// installed state instead of rewriting the same entry on every invocation.
+/// Compute the environment once for both no-op detection and publication.
+/// A Cline migration may have both flat and nested entries. Only the policy
+/// belongs to FastMCP, so we cannot choose between conflicting client values.
 fn install_config_with_preserved_environment(
-    existing: &McpServerConfig,
+    target: InstallTarget,
+    existing: &serde_json::Map<String, serde_json::Value>,
     desired: &McpServerConfig,
-) -> McpServerConfig {
+) -> McpResult<McpServerConfig> {
     let mut merged = desired.clone();
-    let Some(existing_environment) = existing.env.as_ref() else {
-        return merged;
+    let nested = if target == InstallTarget::Cline {
+        existing
+            .get("transport")
+            .and_then(serde_json::Value::as_object)
+    } else {
+        None
     };
-    let Some(desired_environment) = merged.env.as_mut() else {
-        return merged;
+    let malformed = || {
+        fastmcp_core::McpError::invalid_params(
+            "Refusing to replace a malformed server environment (expected a string map)",
+        )
     };
-
-    for (key, value) in existing_environment {
-        desired_environment
-            .entry(key.clone())
-            .or_insert_with(|| value.clone());
+    for fields in std::iter::once(existing).chain(nested) {
+        let Some(env) = fields.get("env").filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let environment = merged.env.get_or_insert_with(HashMap::new);
+        for (key, value) in env.as_object().ok_or_else(malformed)? {
+            let value = value.as_str().ok_or_else(malformed)?;
+            if key == FASTMCP_PROTOCOL_POLICY_ENV {
+                continue;
+            }
+            if let Some(previous) = environment.get(key) {
+                if previous != value {
+                    return Err(fastmcp_core::McpError::invalid_params(
+                        "Refusing to merge conflicting flat and nested environment values",
+                    ));
+                }
+            } else {
+                environment.insert(key.clone(), value.to_owned());
+            }
+        }
     }
-    merged
+    Ok(merged)
 }
 
 fn serialize_server_config_object(
@@ -12905,8 +13096,20 @@ fn has_valid_install_profile_fields(
     target: InstallTarget,
     entry: &serde_json::Map<String, serde_json::Value>,
 ) -> bool {
-    entry.iter().all(|(field, value)| {
-        classify_client_server_field(target, field, value) != ClientServerFieldClass::Unsupported
+    entry.iter().all(|(field, value)| match field.as_str() {
+        "command" => value
+            .as_str()
+            .is_some_and(|command| !command.trim().is_empty()),
+        "args" => is_bounded_string_array(value),
+        "cwd" => value.is_null() || value.is_string(),
+        "disabled" => value.is_boolean(),
+        "url" => value.as_str().is_some_and(|url| !url.trim().is_empty()),
+        "headers" => is_bounded_string_map(value),
+        "auth" => is_bounded_optional_client_object(value),
+        "oauth" if target != InstallTarget::Cline => is_bounded_optional_client_object(value),
+        _ => {
+            classify_client_server_field(target, field, value) != ClientServerFieldClass::Unsupported
+        }
     })
 }
 
@@ -12969,10 +13172,8 @@ fn effective_installed_server_config(
 fn merge_install_server_entry(
     target: InstallTarget,
     existing: &mut serde_json::Map<String, serde_json::Value>,
-    mut desired: serde_json::Map<String, serde_json::Value>,
+    desired: serde_json::Map<String, serde_json::Value>,
 ) {
-    merge_existing_install_environment(target, existing, &mut desired);
-
     for owned_key in [
         "transport",
         "type",
@@ -12996,49 +13197,6 @@ fn merge_install_server_entry(
         existing.remove("envFile");
     }
     existing.extend(desired);
-}
-
-/// Preserve client-owned environment entries while making the selected
-/// FastMCP launch policy authoritative. Cline's current transport shape nests
-/// its environment, while the flat legacy shape is accepted so an update can
-/// migrate it without discarding environment entries.
-fn merge_existing_install_environment(
-    target: InstallTarget,
-    existing: &serde_json::Map<String, serde_json::Value>,
-    desired: &mut serde_json::Map<String, serde_json::Value>,
-) {
-    let existing_environment = if target == InstallTarget::Cline {
-        existing
-            .get("transport")
-            .and_then(serde_json::Value::as_object)
-            .and_then(|transport| transport.get("env"))
-            .or_else(|| existing.get("env"))
-    } else {
-        existing.get("env")
-    };
-    let Some(existing_environment) = existing_environment.and_then(serde_json::Value::as_object)
-    else {
-        return;
-    };
-
-    let desired_environment = if target == InstallTarget::Cline {
-        desired
-            .get_mut("transport")
-            .and_then(serde_json::Value::as_object_mut)
-            .and_then(|transport| transport.get_mut("env"))
-    } else {
-        desired.get_mut("env")
-    };
-    let Some(desired_environment) = desired_environment.and_then(serde_json::Value::as_object_mut)
-    else {
-        return;
-    };
-
-    for (key, value) in existing_environment {
-        desired_environment
-            .entry(key.clone())
-            .or_insert_with(|| value.clone());
-    }
 }
 
 fn generate_server_config(
@@ -13142,8 +13300,9 @@ fn redacted_install_config_snippet(
     let mut root = serde_json::Map::new();
     root.insert(registry_name.to_owned(), serde_json::Value::Object(servers));
 
-    serde_json::to_string_pretty(&serde_json::Value::Object(root)).map_err(|_| {
-        fastmcp_core::McpError::internal_error("Failed to serialize redacted install preview")
+    let preview = prepare_json_config(&serde_json::Value::Object(root))?;
+    String::from_utf8(preview).map_err(|_| {
+        fastmcp_core::McpError::internal_error("Redacted install preview is not valid UTF-8")
     })
 }
 
@@ -13165,8 +13324,9 @@ fn read_json_config_or_empty_at(
     )?;
     let value = match &snapshot {
         DestinationSnapshot::Missing => serde_json::json!({}),
-        DestinationSnapshot::Existing(existing) => serde_json::from_slice(&existing.bytes)
-            .map_err(|error| json_parse_error(config_path, "installation target", &error))?,
+        DestinationSnapshot::Existing(existing) => {
+            parse_config_json(&existing.bytes, config_path, "installation target")?
+        }
     };
     Ok((value, snapshot))
 }
@@ -13181,6 +13341,15 @@ fn prepare_json_config(value: &serde_json::Value) -> McpResult<Vec<u8>> {
             contents.len()
         )));
     }
+    // An inserted server name or a newly added entry can make a previously
+    // admissible document unreadable. Check before creating a backup.
+    admit_raw_json_for_value(&contents, CONFIG_INPUT_MAX_BYTES, RawJsonTopLevel::AnyValue)
+        .map_err(|failure| {
+            fastmcp_core::McpError::invalid_params(format!(
+                "Refusing to write installation config: {}",
+                failure.error()
+            ))
+        })?;
     Ok(contents)
 }
 
@@ -16677,6 +16846,15 @@ fn apply_install_entry(
             sanitize_config_path(config_path)
         ))
     })?;
+    // Creating the canonical key alongside its native alias would leave a
+    // file that neither the client loader nor custom list can read back.
+    if registry_name == "mcpServers" && root.contains_key("mcp_servers") {
+        return Err(invalid_config_document(
+            config_path,
+            "install",
+            "installed client registries require mcpServers without mcp_servers",
+        ));
+    }
     let registry = root
         .entry(registry_name.to_owned())
         .or_insert_with(|| serde_json::json!({}))
@@ -16689,38 +16867,32 @@ fn apply_install_entry(
         })?;
     let name = sanitize_peer_text(&config.0, PEER_FIELD_LIMIT);
     let config_path_display = sanitize_config_path(config_path);
-    let entry_existed = registry.contains_key(&config.0);
-    if registry
-        .get(&config.0)
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|entry| !has_valid_install_profile_fields(target, entry))
-    {
-        return Err(fastmcp_core::McpError::invalid_params(format!(
-            "Existing server entry '{name}' in {registry_name} at {config_path_display} contains unsupported or malformed per-server fields; refusing to preserve or discard them"
-        )));
-    }
-    let semantic_noop = registry
-        .get(&config.0)
-        .and_then(|existing| effective_installed_server_config(target, existing))
-        .is_some_and(|existing| {
-            let desired = install_config_with_preserved_environment(&existing, &config.1);
-            server_configs_semantically_equal(&existing, &desired)
-        });
-    if semantic_noop {
-        return Ok(InstallDocumentChange::AlreadyConfigured);
-    }
     validate_install_registry_counts(config_path, registry_name, registry, &config.0)?;
-    let server = shape_install_server_entry(target, serialize_server_config_object(&config.1)?);
-    if let Some(existing) = registry.get_mut(&config.0) {
-        let existing = existing.as_object_mut().ok_or_else(|| {
+    let entry_existed = if let Some(entry) = registry.get_mut(&config.0) {
+        let effective = effective_installed_server_config(target, entry);
+        let existing = entry.as_object_mut().ok_or_else(|| {
             fastmcp_core::McpError::invalid_params(format!(
                 "Existing server entry '{name}' in {registry_name} at {config_path_display} must be a JSON object; refusing to replace it"
             ))
         })?;
+        if !has_valid_install_profile_fields(target, existing) {
+            return Err(fastmcp_core::McpError::invalid_params(format!(
+                "Existing server entry '{name}' in {registry_name} at {config_path_display} contains unsupported or malformed per-server fields; refusing to preserve or discard them"
+            )));
+        }
+        let desired = install_config_with_preserved_environment(target, existing, &config.1)?;
+        validate_server_entry_counts(config_path, registry_name, &config.0, &desired)?;
+        if effective.is_some_and(|current| server_configs_semantically_equal(&current, &desired)) {
+            return Ok(InstallDocumentChange::AlreadyConfigured);
+        }
+        let server = shape_install_server_entry(target, serialize_server_config_object(&desired)?);
         merge_install_server_entry(target, existing, server);
+        true
     } else {
+        let server = shape_install_server_entry(target, serialize_server_config_object(&config.1)?);
         registry.insert(config.0.clone(), serde_json::Value::Object(server));
-    }
+        false
+    };
     Ok(InstallDocumentChange::Updated { entry_existed })
 }
 
@@ -16757,7 +16929,7 @@ mod portable_install {
 
     use super::{
         AtomicReplaceOutcome, CONFIG_INPUT_MAX_BYTES, InstallDocumentChange, InstallTarget,
-        McpServerConfig, PEER_FIELD_LIMIT, apply_install_entry, json_parse_error,
+        McpServerConfig, PEER_FIELD_LIMIT, apply_install_entry, parse_config_json,
         prepare_json_config, sanitize_config_path, sanitize_peer_text, usable_parent,
         validate_atomic_destination_name, write_cli_warning, write_install_stdout,
     };
@@ -16816,8 +16988,7 @@ mod portable_install {
         let original = read_bounded(config_path, CONFIG_INPUT_MAX_BYTES)?;
         let mut document = match &original {
             None => serde_json::json!({}),
-            Some(bytes) => serde_json::from_slice(bytes)
-                .map_err(|error| json_parse_error(config_path, "installation target", &error))?,
+            Some(bytes) => parse_config_json(bytes, config_path, "installation target")?,
         };
         let name = sanitize_peer_text(&config.0, PEER_FIELD_LIMIT);
         let display = sanitize_config_path(config_path);
@@ -17766,6 +17937,83 @@ fn get_cline_config_path() -> McpResult<PathBuf> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    fn watch_help_text() -> String {
+        let error = Cli::try_parse_from(["fastmcp", "watch", "--help"])
+            .err()
+            .expect("watch help exits before opening a transport");
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+        normalize_cli_help_whitespace(error.to_string().as_bytes())
+    }
+
+    fn describes_watch_recovery(help: &str) -> bool {
+        help.contains("one stream by default")
+            && help.contains("--reconnect-attempts for interrupted HTTP")
+            && help.contains("--restart-attempts for exited modern-only stdio")
+            && help.contains("local readiness")
+            && help.contains("original --timeout and --max-events")
+            && help.contains("refresh the affected catalogs or resources")
+            && help.contains("Missed events are never replayed")
+            && !help.contains("There is no reconnect")
+    }
+
+    #[test]
+    fn watch_help_matches_recovery_policy() {
+        let help = watch_help_text();
+        assert!(describes_watch_recovery(&help), "{help}");
+        let accepts = |transport, address, option, attempts, policy| {
+            let Ok(Cli {
+                command: Commands::Watch { watch },
+            }) = Cli::try_parse_from([
+                "fastmcp",
+                "watch",
+                "--tools",
+                transport,
+                address,
+                option,
+                attempts,
+                "--protocol-policy",
+                policy,
+            ]) else {
+                return false;
+            };
+            watch.filter().is_ok()
+        };
+        for (transport, address, allowed, forbidden) in [
+            (
+                "--http-url",
+                "https://mcp.example/mcp",
+                "--reconnect-attempts",
+                "--restart-attempts",
+            ),
+            (
+                "--server",
+                "example",
+                "--restart-attempts",
+                "--reconnect-attempts",
+            ),
+        ] {
+            for value in ["0", "1", "8", "9"] {
+                assert_eq!(
+                    accepts(transport, address, allowed, value, "modern-only"),
+                    value != "9",
+                    "{transport} {allowed} {value}"
+                );
+            }
+            assert!(!accepts(transport, address, forbidden, "1", "modern-only"));
+            for policy in ["auto", "legacy-only"] {
+                assert!(!accepts(transport, address, allowed, "1", policy));
+            }
+        }
+    }
+
+    #[test]
+    fn watch_help_rejects_stale_no_reconnect_claim() {
+        let help = watch_help_text();
+        assert!(describes_watch_recovery(&help));
+        let stale = format!("{help} There is no reconnect or replay.");
+        assert!(!describes_watch_recovery(&stale));
+    }
 
     #[test]
     fn inspect_http_budget_preserves_caller_ceiling_on_poll_and_drop() {
@@ -20332,7 +20580,7 @@ IFS= read -r end
 
         #[test]
         fn install_merge_preserves_environment_in_flat_client_configs() {
-            let (_, config) = generate_server_config(
+            let config = generate_server_config(
                 "server",
                 "command",
                 &[],
@@ -20342,24 +20590,24 @@ IFS= read -r end
             .expect("install config accepts the selected policy");
 
             for target in [InstallTarget::Claude, InstallTarget::Cursor] {
-                let mut existing = serde_json::json!({
+                let existing = serde_json::json!({
                     "type": "stdio",
                     "command": "previous-command",
                     "env": {
                         "EXISTING_SETTING": "preserve-exactly",
                         "FASTMCP_PROTOCOL_POLICY": "legacy-only",
                     },
-                })
-                .as_object()
-                .expect("flat client fixture object")
-                .clone();
-                let desired = shape_install_server_entry(
+                });
+                let mut document = serde_json::json!({"mcpServers": {"server": existing}});
+                apply_install_entry(
+                    &mut document,
+                    Path::new("client.json"),
+                    "mcpServers",
+                    &config,
                     target,
-                    serialize_server_config_object(&config)
-                        .expect("install config serializes to a JSON object"),
-                );
-
-                merge_install_server_entry(target, &mut existing, desired);
+                )
+                .expect("valid flat environment");
+                let existing = &document["mcpServers"]["server"];
 
                 assert_eq!(existing["type"], "stdio");
                 assert_eq!(existing["env"]["EXISTING_SETTING"], "preserve-exactly");
@@ -20370,7 +20618,7 @@ IFS= read -r end
         #[cfg(feature = "legacy-2024-11-05")]
         #[test]
         fn install_merge_preserves_environment_in_cline_transport_shapes() {
-            let (_, config) = generate_server_config(
+            let config = generate_server_config(
                 "server",
                 "command",
                 &[],
@@ -20378,15 +20626,7 @@ IFS= read -r end
                 CliProtocolPolicy::LegacyOnly,
             )
             .expect("install config accepts the selected policy");
-            let desired = || {
-                shape_install_server_entry(
-                    InstallTarget::Cline,
-                    serialize_server_config_object(&config)
-                        .expect("install config serializes to a JSON object"),
-                )
-            };
-
-            for mut existing in [
+            for existing in [
                 serde_json::json!({
                     "transport": {
                         "type": "stdio",
@@ -20407,9 +20647,16 @@ IFS= read -r end
                     },
                 }),
             ] {
-                let existing = existing.as_object_mut().expect("Cline fixture object");
-
-                merge_install_server_entry(InstallTarget::Cline, existing, desired());
+                let mut document = serde_json::json!({"mcpServers": {"server": existing}});
+                apply_install_entry(
+                    &mut document,
+                    Path::new("client.json"),
+                    "mcpServers",
+                    &config,
+                    InstallTarget::Cline,
+                )
+                .expect("valid Cline environment");
+                let existing = &document["mcpServers"]["server"];
 
                 assert_eq!(existing["transport"]["type"], "stdio");
                 assert_eq!(
@@ -20446,8 +20693,12 @@ IFS= read -r end
                 cwd: None,
                 disabled: false,
             };
-            let semantic_desired =
-                install_config_with_preserved_environment(&existing_with_selected_policy, &desired);
+            let semantic_desired = install_config_with_preserved_environment(
+                InstallTarget::Cursor,
+                &serialize_server_config_object(&existing_with_selected_policy).unwrap(),
+                &desired,
+            )
+            .expect("current policy");
             assert!(server_configs_semantically_equal(
                 &existing_with_selected_policy,
                 &semantic_desired
@@ -20463,8 +20714,12 @@ IFS= read -r end
                 ])),
                 ..existing_with_selected_policy
             };
-            let semantic_desired =
-                install_config_with_preserved_environment(&existing_with_stale_policy, &desired);
+            let semantic_desired = install_config_with_preserved_environment(
+                InstallTarget::Cursor,
+                &serialize_server_config_object(&existing_with_stale_policy).unwrap(),
+                &desired,
+            )
+            .expect("stale policy");
             assert_eq!(
                 semantic_desired
                     .env
@@ -20480,6 +20735,37 @@ IFS= read -r end
         }
 
         #[test]
+        fn native_transport_limit_is_atomic_for_a_final_stdio_row() {
+            let mut registry = serde_json::Map::from_iter([(
+                "a".to_owned(),
+                serde_json::json!({
+                    "command": "echo",
+                    "http": {
+                        "policy": "ModernOnly", "modernPost": "https://example.test/api",
+                        "credentialPartition": "credential", "securityPartition": "security",
+                        "transportProfile": "http", "policyGeneration": 1,
+                        "configurationGeneration": 1, "legacyReceiptGeneration": 0
+                    }
+                }),
+            )]);
+            for index in 0..CLI_OUTPUT_MAX_ITEMS - 2 {
+                registry.insert(format!("b{index}"), serde_json::json!({"command":"echo"}));
+            }
+            let parse = |rows: &serde_json::Map<String, serde_json::Value>, entries: &mut Vec<_>| {
+                let content = serde_json::json!({"mcpServers":rows}).to_string();
+                parse_server_config(&content, Path::new("native.json"), "test", None, entries)
+            };
+            let mut entries = Vec::new();
+            parse(&registry, &mut entries).unwrap();
+            assert_eq!(entries.len(), CLI_OUTPUT_MAX_ITEMS);
+            let before = serde_json::to_vec(&entries).unwrap();
+            registry.insert("z".to_owned(), serde_json::json!({"command":"echo"}));
+            let error = parse(&registry, &mut entries).unwrap_err();
+            assert!(error.message.contains("transport limit"));
+            assert_eq!(serde_json::to_vec(&entries).unwrap(), before);
+        }
+
+        #[test]
         fn config_registry_and_nested_counts_are_rejected_explicitly() {
             let registry = (0..=CLI_OUTPUT_MAX_ITEMS)
                 .map(|index| {
@@ -20489,9 +20775,13 @@ IFS= read -r end
                     )
                 })
                 .collect::<serde_json::Map<_, _>>();
-            let registry_error =
-                parse_json_server_entries(Path::new("config.json"), "test", &registry, None)
-                    .expect_err("oversized registry must be rejected");
+            let registry_error = parse_json_server_entries(
+                Path::new("config.json"),
+                "test",
+                &registry,
+                ListProfile::Project,
+            )
+            .expect_err("oversized registry must be rejected");
             assert!(registry_error.message.contains("registry contains"));
 
             let nested_arguments = serde_json::Map::from_iter([(
@@ -20660,10 +20950,18 @@ IFS= read -r end
                 assert!(!client_error.message.contains(SECRET));
             }
 
-            let toml_source = format!("command = \"server\"\ncredential_typo = [\"{SECRET}\"]\n");
-            let toml = toml::from_str::<toml::Value>(&toml_source).expect("valid TOML fixture");
-            let toml_error = parse_toml_server_entry(path, "test", "server", &toml)
-                .expect_err("unknown TOML entry fields must be rejected");
+            let toml_source =
+                format!("[servers.server]\ncommand = \"server\"\ncredential_typo = [\"{SECRET}\"]\n");
+            let mut servers = Vec::new();
+            let toml_error = parse_server_config(
+                &toml_source,
+                Path::new("config.toml"),
+                "test",
+                None,
+                &mut servers,
+            )
+            .expect_err("unknown TOML entry fields must be rejected");
+            assert!(servers.is_empty());
             assert!(toml_error.message.contains("schema validation failed"));
             assert!(!toml_error.message.contains(SECRET));
         }
@@ -25660,6 +25958,40 @@ IFS= read -r end
         }
 
         #[test]
+        fn dev_unrelated_change_preserves_generation() {
+            use std::sync::mpsc::TryRecvError;
+            use std::time::{Duration, Instant};
+
+            let filter = DevReloadFilter {
+                root: PathBuf::from("project"),
+                build_dir: Some(PathBuf::from("project/target")),
+                patterns: vec![glob::Pattern::new("**/*.txt").expect("valid pattern")],
+            };
+            let wake = DevReloadWake::new();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let now = Instant::now();
+            let quiet = Duration::from_secs(60);
+            let unrelated = filter.root.join("src/event.md");
+            let ignored = [unrelated.clone(), filter.root.join("target/event.txt")];
+            filter.observe(&ignored, &wake, &tx, now);
+            assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+            assert!(!take_due_dev_reload(&wake, Duration::ZERO, now));
+
+            // A rename may report both paths. Unrelated work after the rename
+            // must neither enqueue another generation nor postpone this one.
+            let rename = [unrelated, filter.root.join("src/target/event.txt")];
+            filter.observe(&rename, &wake, &tx, now);
+            for _ in 0..128 {
+                filter.observe(&ignored, &wake, &tx, now + quiet);
+            }
+            assert_eq!(rx.try_recv(), Ok(()));
+            assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+            assert!(!take_due_dev_reload(&wake, quiet, now + quiet - Duration::from_nanos(1)));
+            assert!(take_due_dev_reload(&wake, quiet, now + quiet));
+            assert!(!take_due_dev_reload(&wake, Duration::ZERO, now + quiet));
+        }
+
+        #[test]
         fn dev_reload_wakeup_is_capacity_one_and_tracks_the_latest_change() {
             use std::sync::atomic::Ordering;
             use std::sync::mpsc::TryRecvError;
@@ -25667,25 +25999,23 @@ IFS= read -r end
 
             let wake = DevReloadWake::new();
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-            coalesce_dev_reload_wakeup(&wake, &sender, Instant::now() - Duration::from_secs(120));
+            let now = Instant::now();
+            let quiet = Duration::from_secs(60);
+            let next = now + quiet;
+            coalesce_dev_reload_wakeup(&wake, &sender, now);
             // This event refreshes the quiet-period timestamp but does not
             // enqueue a second wake while the state is already pending.
-            coalesce_dev_reload_wakeup(&wake, &sender, Instant::now());
+            coalesce_dev_reload_wakeup(&wake, &sender, next);
 
             assert_eq!(receiver.try_recv(), Ok(()));
             assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
             assert!(wake.pending.load(Ordering::Acquire));
-            assert!(!take_due_dev_reload(&wake, Duration::from_secs(60)));
-
-            *wake
-                .last_change
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(Instant::now() - Duration::from_secs(120));
-            assert!(take_due_dev_reload(&wake, Duration::from_secs(60)));
+            assert!(!take_due_dev_reload(&wake, Duration::ZERO, now));
+            assert!(!take_due_dev_reload(&wake, quiet, next));
+            assert!(take_due_dev_reload(&wake, quiet, next + quiet));
             assert!(!wake.pending.load(Ordering::Acquire));
 
-            coalesce_dev_reload_wakeup(&wake, &sender, Instant::now());
+            coalesce_dev_reload_wakeup(&wake, &sender, next + quiet);
             assert_eq!(receiver.try_recv(), Ok(()));
         }
 

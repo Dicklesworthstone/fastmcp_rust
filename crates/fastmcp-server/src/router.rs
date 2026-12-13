@@ -12,8 +12,8 @@ use crate::FinalTaskRuntime;
 use crate::Session;
 use crate::auth::AuthRequest;
 use crate::bidirectional::{
-    MrtrCompletedInputs, MrtrExchangeBinding, MrtrExchangeRegistry, MrtrInputKind,
-    MrtrInputRequest, MrtrInputRequests, MrtrInputRequired, MrtrRetry,
+    MrtrCompletedInputs, MrtrExchangeBinding, MrtrExchangeRegistry, MrtrInputRequest,
+    MrtrInputRequests, MrtrInputRequired, MrtrRetry,
 };
 use crate::handler::{
     BidirectionalSenders, BoxFuture, FinalMethodOutcome, FinalResourceReadCacheHintProvenance,
@@ -885,12 +885,8 @@ fn handler_mrtr_input_requests(
                 let value = exact_json_to_serde(&member.value)
                     .map_err(|_| McpError::invalid_params("invalid MRTR input request"))?;
                 let request = MrtrInputRequest::from_wire(&value)?;
-                if request.kind() == MrtrInputKind::Sampling
-                    && !request_ctx.client_supports_sampling()
-                {
-                    return Err(McpError::invalid_request(
-                        "Final sampling is not advertised by the client",
-                    ));
+                if let Some(params) = request.sampling_params() {
+                    crate::handler::require_final_sampling_capability(request_ctx, params)?;
                 }
                 Ok((member.name.clone(), request))
             })
@@ -4237,6 +4233,50 @@ impl Router {
         self.resolve_resource_for_era(uri, Some(ProtocolEra::Modern2026))
             .and_then(|resolved| resolved.handler.proxy_catalog_client())
             .is_some_and(|owner| owner.same_upstream_route(client))
+    }
+
+    /// Only surviving private handlers constrain caching. Names can change
+    /// on mount, while modern resource URIs can remain absolute.
+    #[cfg(feature = "proxy")]
+    pub(crate) fn private_proxy_cache_policy(&self) -> Option<Box<dyn crate::Middleware>> {
+        let private = |origin: Option<&crate::proxy::ProxyClient>| {
+            origin.is_some_and(crate::proxy::ProxyClient::has_private_owner)
+        };
+        let mut policy = PrivateProxyCachePolicy::default();
+        for (name, entry) in &self.tools {
+            if private(entry.handler.proxy_catalog_client()) {
+                policy.tools.insert(name.clone());
+            }
+        }
+        for (name, handler) in &self.prompts {
+            if private(handler.proxy_catalog_client()) {
+                policy.prompts.insert(name.clone());
+            }
+        }
+        for (uri, handler) in &self.resources {
+            if private(handler.proxy_catalog_client()) {
+                policy.uris.insert(uri.clone());
+            }
+        }
+        for entry in self.resource_templates.values() {
+            if let Some(handler) = &entry.handler
+                && private(handler.proxy_catalog_client())
+            {
+                policy.templates.extend(entry.matcher.iter().cloned());
+                policy
+                    .legacy_templates
+                    .extend(entry.legacy_matcher.iter().cloned());
+            }
+        }
+        if policy.tools.is_empty()
+            && policy.prompts.is_empty()
+            && policy.uris.is_empty()
+            && policy.templates.is_empty()
+            && policy.legacy_templates.is_empty()
+        {
+            return None;
+        }
+        Some(Box::new(policy))
     }
 
     /// Returns only final component families with a surviving handler from
@@ -8708,6 +8748,59 @@ pub(crate) struct ResourceTemplateEntry {
     legacy_enabled: bool,
 }
 
+#[cfg(feature = "proxy")]
+#[derive(Default)]
+struct PrivateProxyCachePolicy {
+    tools: HashSet<String>,
+    prompts: HashSet<String>,
+    uris: HashSet<String>,
+    templates: Vec<ReversibleResourceTemplate>,
+    legacy_templates: Vec<LegacyResourceTemplateMatcher>,
+}
+
+#[cfg(feature = "proxy")]
+impl crate::Middleware for PrivateProxyCachePolicy {
+    fn on_request(
+        &self,
+        ctx: &McpContext,
+        request: &JsonRpcRequest,
+    ) -> McpResult<crate::MiddlewareDecision> {
+        let field = |key: &str| request.params.as_ref()?.get(key)?.as_str();
+        let excluded = match request.method.as_str() {
+            "tools/call" => field("name").is_some_and(|name| self.tools.contains(name)),
+            "prompts/get" => field("name").is_some_and(|name| self.prompts.contains(name)),
+            "resources/read" => field("uri").is_some_and(|uri| {
+                self.uris.contains(uri)
+                    || self.templates.iter().any(|template| {
+                        // Leave malformed inputs to normal dispatch.
+                        !matches!(template.match_uri(uri), Ok(None))
+                    })
+                    || self
+                        .legacy_templates
+                        .iter()
+                        .any(|template| template.matches(uri).is_some())
+            }),
+            _ => false,
+        };
+        if excluded {
+            ctx.exclude_from_response_cache();
+        }
+        Ok(crate::MiddlewareDecision::Continue)
+    }
+
+    fn on_response(
+        &self,
+        ctx: &McpContext,
+        request: &JsonRpcRequest,
+        mut response: serde_json::Value,
+    ) -> McpResult<serde_json::Value> {
+        if ctx.response_cache_excluded() {
+            crate::caching::disable_response_cache_hints(&request.method, &mut response);
+        }
+        Ok(response)
+    }
+}
+
 /// The frozen, exact-2024 template matcher. Legacy registrations deliberately
 /// do not inherit new RFC 6570 operators: their parameter surface is limited
 /// to `{name}` and `{+name}`, with the historical non-empty, percent-decoded
@@ -12072,6 +12165,12 @@ mod router_tests {
                                 "id": "weather-1",
                                 "name": "weather",
                                 "input": {"city": "Boston"},
+                            },
+                        }, {
+                            "role": "user",
+                            "content": {
+                                "type": "tool_result", "toolUseId": "weather-1",
+                                "content": [{"type": "text", "text": "Sunny"}],
                             },
                         }],
                         "maxTokens": 16,
@@ -25543,7 +25642,10 @@ mod router_tests {
             &connection,
         )
         .request_context()
-        .with_client_capabilities(ClientCapabilityInfo::new().with_sampling());
+        .with_client_capabilities(
+            ClientCapabilityInfo::new()
+                .with_sampling_capabilities(None, Some(serde_json::Map::new())),
+        );
         let admitted = block_on(router.dispatch_stateless(&admitted_context, &request))
             .expect("sampling capability admits final MRTR sampling");
         assert_eq!(admitted["resultType"], "input_required");
@@ -25555,6 +25657,19 @@ mod router_tests {
             admitted["inputRequests"]["sample"]["params"]["messages"][0]["content"]["type"],
             "tool_use"
         );
+        assert_eq!(router.mrtr_exchanges.active_len(), 1);
+
+        let basic_context = InboundRequestContext::with_modern_connection(
+            cx.clone(),
+            945,
+            InboundRequestTransport::Memory,
+            &connection,
+        )
+        .request_context()
+        .with_client_capabilities(ClientCapabilityInfo::new().with_sampling());
+        let basic = block_on(router.dispatch_stateless(&basic_context, &request))
+            .expect_err("handler-authored tools require the nested capability");
+        assert_eq!(basic.code, McpErrorCode::InvalidRequest);
         assert_eq!(router.mrtr_exchanges.active_len(), 1);
 
         let removed_capability_context = InboundRequestContext::with_modern_connection(
@@ -25572,7 +25687,7 @@ mod router_tests {
             1,
             "the one-field capability removal cannot mutate the admitted registry"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[test]

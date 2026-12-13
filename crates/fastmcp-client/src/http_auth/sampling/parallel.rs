@@ -6,18 +6,18 @@
 //! On failure, pending siblings are dropped and queued callbacks never start.
 //! Effects already committed by a sibling cannot be rolled back or retried.
 
-use std::collections::BTreeMap;
 use std::future::poll_fn;
 use std::task::Poll;
 
 use asupersync::Cx;
+#[cfg(test)]
 use asupersync::types::Time;
 use fastmcp_core::McpRequestCancellation;
-use fastmcp_protocol::{AdmittedSchema, common_types::SamplingContentBlock};
+use fastmcp_protocol::common_types::SamplingContentBlock;
 
 use super::{
-    SamplingHostFuture, SamplingRunError, SamplingStage, SamplingToolLoopError, check, cooperate,
-    encoded_size, validate_output, within,
+    HostBounds, SamplingHostFuture, SamplingRunError, SamplingStage, SamplingToolLoopError,
+    ToolResultBudget, check, cooperate, within,
 };
 
 /// A shared host boundary for independently executable tools. Implementations
@@ -62,27 +62,17 @@ impl<'a> ParallelSamplingTools<'a> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute(
         self,
         cx: &Cx,
         cancellation: &McpRequestCancellation,
-        deadline: Time,
+        bounds: HostBounds<'_>,
         calls: &[SamplingContentBlock],
-        outputs: &BTreeMap<String, AdmittedSchema>,
-        maximum_bytes: usize,
-        consumed_bytes: &mut usize,
+        budget: &mut ToolResultBudget<'_>,
     ) -> Result<Vec<SamplingContentBlock>, SamplingRunError> {
-        check(cx, cancellation, deadline)?;
+        check(cx, cancellation, bounds)?;
         let width = self.maximum_in_flight.min(calls.len());
-        let mut slots: Vec<_> = calls
-            .iter()
-            .take(width)
-            .enumerate()
-            .map(|(index, call)| {
-                Some((index, deferred_call(self.executor, cx, cancellation, call)))
-            })
-            .collect();
+        let mut slots: Vec<_> = (0..width).map(|index| Some((index, None))).collect();
         let mut results: Vec<Option<SamplingContentBlock>> =
             (0..calls.len()).map(|_| None).collect();
         let mut next = width;
@@ -90,36 +80,38 @@ impl<'a> ParallelSamplingTools<'a> {
 
         // No callback is invoked until the caller has crossed a cooperative
         // boundary and the guarded batch is polled with its own Cx installed.
-        cooperate(cx, cancellation, deadline).await?;
+        cooperate(cx, cancellation, bounds).await?;
         within(
             cx,
             cancellation,
-            deadline,
+            bounds,
             poll_fn(|task| {
                 for slot in &mut slots {
                     let Some((index, future)) = slot.as_mut() else {
                         continue;
                     };
-                    check(cx, cancellation, deadline)?;
+                    check(cx, cancellation, bounds)?;
+                    // Queued slots have no host future yet. Only the first
+                    // guarded poll both charges and invokes the factory.
+                    let future = future.get_or_insert_with(|| {
+                        budget.start();
+                        self.executor.execute_tool(cx, cancellation, &calls[*index])
+                    });
+                    check(cx, cancellation, bounds)?;
                     let polled = std::future::Future::poll(future.as_mut(), task);
-                    check(cx, cancellation, deadline)?;
+                    check(cx, cancellation, bounds)?;
                     let Poll::Ready(result) = polled else {
                         continue;
                     };
                     let index = *index;
                     // Retire the completed future before admitting any refill.
                     *slot = None;
-                    check(cx, cancellation, deadline)?;
+                    check(cx, cancellation, bounds)?;
                     let result = result.map_err(|reason| SamplingRunError::Host {
                         stage: SamplingStage::Tool,
                         reason,
                     })?;
-                    let remaining = maximum_bytes
-                        .checked_sub(*consumed_bytes)
-                        .ok_or(SamplingRunError::ToolResultByteLimit)?;
-                    let bytes = encoded_size(&result, remaining)?;
-                    validate_output(&calls[index], &result, outputs)?;
-                    *consumed_bytes += bytes;
+                    budget.accept(index, &calls[index], &result)?;
                     results[index] = Some(result);
                     completed += 1;
                 }
@@ -131,26 +123,14 @@ impl<'a> ParallelSamplingTools<'a> {
                     return Poll::Ready(Ok(ordered));
                 }
 
-                // Scan ALL currently active slots for errors before filling
-                // vacancies. A fast success cannot start new effects while an
-                // already-ready sibling failure is waiting in a later slot.
-                let mut refilled = false;
-                for slot in &mut slots {
-                    if next == calls.len() {
-                        break;
-                    }
-                    if slot.is_none() {
-                        *slot = Some((
-                            next,
-                            deferred_call(self.executor, cx, cancellation, &calls[next]),
-                        ));
-                        next += 1;
-                        refilled = true;
-                    }
-                }
-                if refilled {
-                    // New futures have not registered a waker yet. Yield before
-                    // polling them, bounding one turn even for all-ready hosts.
+                // An active sibling may fail during the yield. Keep all active
+                // futures ahead of new factories on the next poll, even when
+                // an earlier slot was the one that finished.
+                slots.retain(Option::is_some);
+                if slots.len() < width && next < calls.len() {
+                    let end = (next + width - slots.len()).min(calls.len());
+                    slots.extend((next..end).map(|index| Some((index, None))));
+                    next = end;
                     task.waker().wake_by_ref();
                 }
                 Poll::Pending
@@ -158,17 +138,6 @@ impl<'a> ParallelSamplingTools<'a> {
         )
         .await
     }
-}
-
-// Defer even the host's future factory: constructing a queued slot must never
-// execute host code before its own cancellation/deadline admission checkpoint.
-fn deferred_call<'a>(
-    executor: &'a dyn ParallelSamplingToolExecutor,
-    cx: &'a Cx,
-    cancellation: &'a McpRequestCancellation,
-    call: &'a SamplingContentBlock,
-) -> SamplingHostFuture<'a, SamplingContentBlock> {
-    Box::pin(async move { executor.execute_tool(cx, cancellation, call).await })
 }
 
 #[cfg(test)]

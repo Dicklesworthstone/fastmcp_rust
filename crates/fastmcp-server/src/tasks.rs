@@ -3022,7 +3022,7 @@ pub trait FinalTaskStore: Send + Sync {
         ))
     }
 
-    /// Durably records cooperative cancellation intent for a known task.
+    /// Durably records cooperative cancellation intent for a nonterminal task.
     fn request_cancellation(&self, task_id: &FinalTaskId) -> McpResult<()>;
 
     /// Atomically records cancellation intent only when the task retains
@@ -6458,23 +6458,16 @@ fn validate_final_task_runtime_durations(task: &FinalTask) -> McpResult<()> {
 /// with its variant. In particular, an empty `input_required` task would have
 /// no valid MRTR handoff to recover or deliver to a supervisor.
 fn validate_final_task_storage_shape(task: &FinalTask) -> McpResult<()> {
-    let expected_status = match task {
-        FinalTask::Working(_) => FinalTaskStatus::Working,
-        FinalTask::InputRequired { input_requests, .. } => {
-            if input_requests.is_empty() {
-                return Err(McpError::invalid_params(
-                    "input_required tasks require at least one input request",
-                ));
-            }
-            FinalTaskInputLedger::from_requests(input_requests)
-                .map_err(|error| McpError::invalid_params(error.to_string()))?;
-            FinalTaskStatus::InputRequired
+    if let FinalTask::InputRequired { input_requests, .. } = task {
+        if input_requests.is_empty() {
+            return Err(McpError::invalid_params(
+                "input_required tasks require at least one input request",
+            ));
         }
-        FinalTask::Completed { .. } => FinalTaskStatus::Completed,
-        FinalTask::Failed { .. } => FinalTaskStatus::Failed,
-        FinalTask::Cancelled(_) => FinalTaskStatus::Cancelled,
-    };
-    if task.base().status != expected_status {
+        FinalTaskInputLedger::validate_requests(input_requests)
+            .map_err(|error| McpError::invalid_params(error.to_string()))?;
+    }
+    if task.base().status != task.variant_status() {
         return Err(McpError::invalid_params(
             "Final task status must match its status-specific payload",
         ));
@@ -6660,6 +6653,17 @@ fn record_in_memory_final_task_cancellation(
     state: &mut InMemoryFinalTaskState,
     task_id: &FinalTaskId,
 ) -> McpResult<()> {
+    // Recheck the stored task under the mutation lock, including for callers
+    // that supplied a snapshot. A terminal record with pending intent would
+    // be rejected on the next durable open, stranding every task in the store.
+    if !matches!(
+        state.tasks.get(task_id),
+        Some(FinalTask::Working(_) | FinalTask::InputRequired { .. })
+    ) {
+        return Err(McpError::invalid_params(
+            "Cancellation intent requires a nonterminal Task",
+        ));
+    }
     let generation = state.generations.get(task_id).copied().ok_or_else(|| {
         McpError::internal_error("In-memory final task store is missing a task generation")
     })?;
@@ -9561,7 +9565,7 @@ impl FinalTaskRuntime {
                 "input_required tasks require at least one input request",
             ));
         }
-        FinalTaskInputLedger::from_requests(&input_requests)
+        FinalTaskInputLedger::validate_requests(&input_requests)
             .map_err(|error| McpError::invalid_params(error.to_string()))?;
         let current = self.load_handoff_snapshot(task_id, generation, owner_id, dispatch_fence)?;
         let FinalTask::Working(base) = current.task() else {
@@ -9816,7 +9820,7 @@ impl FinalTaskRuntime {
                 "input_required tasks require at least one input request",
             ));
         }
-        FinalTaskInputLedger::from_requests(&input_requests)
+        FinalTaskInputLedger::validate_requests(&input_requests)
             .map_err(|error| McpError::invalid_params(error.to_string()))?;
         let current = self.load_task_snapshot(task_id)?;
         let FinalTask::Working(base) = current.task() else {
@@ -13676,8 +13680,7 @@ fn prepare_task_input_update(
     else {
         return Ok(None);
     };
-    let mut input_requests = input_requests.clone();
-    let ledger = FinalTaskInputLedger::from_requests(&input_requests)
+    let ledger = FinalTaskInputLedger::from_requests(input_requests)
         .map_err(|error| McpError::invalid_params(error.to_string()))?;
     // Unknown and already-satisfied keys are ignored before type validation.
     // They cannot cause a new generation, notification or worker handoff.
@@ -13692,6 +13695,7 @@ fn prepare_task_input_update(
     ledger
         .validate_responses(&outstanding_responses)
         .map_err(|error| McpError::invalid_params(error.to_string()))?;
+    let mut input_requests = input_requests.clone();
     for key in outstanding_responses.keys() {
         input_requests.remove(key);
     }
@@ -20320,6 +20324,48 @@ mod tests {
                     Some("too-late")
                 );
                 assert_final_task_payload_accounting(&fixture.store);
+            }
+        }
+
+        #[test]
+        fn invalid_input_descriptors_leave_the_same_worker_free_to_retry() {
+            use fastmcp_protocol::FinalEmbeddedInputRequest;
+            use serde_json::json;
+
+            for resumed in [false, true] {
+                let fixture = Fixture::new(resumed);
+                let require = |requests| match &fixture.handoff {
+                    FinalTaskSupervisorHandoff::Initial(work) => work.require_input(requests, None),
+                    FinalTaskSupervisorHandoff::Resumed(work) => work.require_input(requests, None),
+                };
+                let state = || final_task_restoration_snapshot(&fixture.store, &fixture.task_id);
+                let before = state();
+                let facts = fixture.facts();
+                let valid: FinalTaskInputRequests = serde_json::from_value(json!({
+                    "next-roots":{"method":"roots/list"}
+                }))
+                .unwrap();
+                let mut edited = valid.clone();
+                let FinalEmbeddedInputRequest::Roots(params) = edited.get_mut("next-roots").unwrap()
+                else {
+                    unreachable!();
+                };
+                let meta = json!({"io.modelcontextprotocol/clientCapabilities":{}});
+                params.meta = Some(serde_json::from_value(meta).unwrap());
+                let error = require(edited).unwrap_err();
+                assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidParams);
+                assert_eq!(state(), before);
+                assert_eq!(fixture.facts(), facts);
+                assert!(fixture.events.lock().unwrap().is_empty());
+
+                let accepted = require(valid).unwrap();
+                assert!(matches!(accepted, FinalTask::InputRequired { .. }));
+                let wire = serde_json::to_value(&accepted).unwrap();
+                assert_eq!(wire["inputRequests"]["next-roots"]["method"], "roots/list");
+                assert_eq!(serde_json::to_value(fixture.snapshot().task()).unwrap(), wire);
+                let events = fixture.events.lock().unwrap();
+                assert_eq!(events.len(), 1);
+                assert_eq!(serde_json::to_value(&events[0]).unwrap(), wire);
             }
         }
 
@@ -31200,6 +31246,35 @@ mod tests {
     }
 
     #[test]
+    fn task_store_and_wire_reject_the_same_inconsistent_status() {
+        let store = InMemoryFinalTaskStore::default();
+        let task = final_working_task_with_ttl("status-consistency", 60_000);
+        let id = task.base().task_id.clone();
+        let before = final_task_restoration_snapshot(&store, &id);
+        let mut edited = task.clone();
+        let FinalTask::Working(base) = &mut edited else {
+            unreachable!();
+        };
+        base.status = FinalTaskStatus::Cancelled;
+        assert!(serde_json::to_string(&edited).is_err());
+        let create = |task: FinalTask| {
+            let notification = final_task_notification(&task);
+            store.create_task_with_work(task, notification, final_test_work_descriptor())
+        };
+        let error = create(edited).unwrap_err();
+        assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidParams);
+        assert_eq!(final_task_restoration_snapshot(&store, &id), before);
+        assert_eq!(store.task_count(), 0);
+
+        let snapshot = create(task).unwrap();
+        assert_eq!(snapshot.task().base().task_id, id);
+        assert_eq!(snapshot.task().base().status, FinalTaskStatus::Working);
+        let published = store.latest_notification(&id).unwrap();
+        assert!(final_tasks_match_exactly(snapshot.task(), &published.params.task).unwrap());
+        assert_eq!(store.task_count(), 1);
+    }
+
+    #[test]
     fn task_03_in_memory_store_rejects_one_field_notification_task_id_mismatch() {
         let store = Arc::new(InMemoryFinalTaskStore::default());
         let runtime = final_task_runtime(Arc::clone(&store), Arc::new(AtomicBool::new(false)));
@@ -36796,6 +36871,79 @@ mod tests {
             notification_before,
             "ignored keys cannot emit a replacement task notification"
         );
+    }
+
+    #[test]
+    fn task_form_rejection_preserves_generation_and_all_outstanding_inputs() {
+        use serde_json::json;
+
+        let store = Arc::new(InMemoryFinalTaskStore::default());
+        let runtime = final_task_runtime(Arc::clone(&store), Arc::new(AtomicBool::new(false)));
+        let task_id = create_final_task_state_fixture(&runtime, None)
+            .task
+            .base()
+            .task_id
+            .clone();
+        let requests = serde_json::from_value(json!({
+            "a-roots":{"method":"roots/list"},
+            "b-form":{"method":"elicitation/create","params":{
+                "message":"Choose a quantity","requestedSchema":{
+                    "type":"object","properties":{"quantity":{"type":"integer","maximum":5}},
+                    "required":["quantity"]
+                }
+            }}
+        }))
+        .unwrap();
+        runtime.require_input(&task_id, requests, None).unwrap();
+        let state = || {
+            let snapshot = store.get_task_snapshot(&task_id).unwrap().unwrap();
+            (
+                snapshot.generation(),
+                serde_json::to_value(snapshot.task()).unwrap(),
+                serde_json::to_value(store.latest_notification(&task_id)).unwrap(),
+            )
+        };
+        let before = state();
+        let answers = |quantity: u64| -> FinalTaskInputResponses {
+            serde_json::from_value(json!({
+                "a-roots":{"roots":[]},
+                "b-form":{"action":"accept","content":{"quantity":quantity}}
+            }))
+            .unwrap()
+        };
+        let error = runtime.update_task(&task_id, &answers(6)).unwrap_err();
+        assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidParams);
+        assert_eq!(error.message, "invalid form response content");
+        assert_eq!(state(), before);
+        assert!(runtime.take_accepted_input(&task_id).unwrap().is_none());
+
+        let dispatch = |responses: serde_json::Value| {
+            let mut params = final_task_method_parameters(&task_id);
+            params["inputResponses"] = responses;
+            ready_task_control(dispatch_final_tasks_update(
+                &runtime,
+                &McpContext::new(Cx::for_testing(), 1),
+                params,
+                crate::extensions::TaskControlReceipt::default(),
+            ))
+        };
+        let valid = answers(5);
+        let mut tagged = serde_json::to_value(&valid).unwrap();
+        tagged["b-form"]["action"] = json!({"accept":null});
+        for invalid in [tagged, serde_json::to_value(answers(6)).unwrap()] {
+            let error = dispatch(invalid).unwrap_err();
+            assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidParams);
+            assert_eq!(state(), before);
+            assert!(runtime.take_accepted_input(&task_id).unwrap().is_none());
+        }
+        let reply = dispatch(serde_json::to_value(&valid).unwrap()).unwrap();
+        assert_eq!(reply["resultType"], "complete");
+        let after = state();
+        assert!(after.0 > before.0);
+        assert_eq!(after.1["status"], "working");
+        let handoff = runtime.take_accepted_input(&task_id).unwrap().unwrap();
+        assert_eq!(handoff.input_responses(), &valid);
+        assert!(runtime.take_accepted_input(&task_id).unwrap().is_none());
     }
 
     #[test]

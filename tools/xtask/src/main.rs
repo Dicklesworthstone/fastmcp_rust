@@ -19,13 +19,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fastmcp_xtask::plan_tracker::{
     self, Mode,
     b_eval::{self, ReservationInputs},
+    integration::{self, ManifestInput},
     reservations,
 };
 
 fn usage() -> String {
     "usage: cargo xtask plan-tracker-check <all|snapshot|preclaim <issue-id>|preclose <issue-id>> \
      [--reservations-json <path|->] [--declaration-json <path|->] \
-     [--claimed-at <unix-seconds>]"
+     [--claimed-at <unix-seconds>]\nAll three inputs are required for a verdict. \
+     The snapshot mode emits manifests without a verdict."
         .to_owned()
 }
 
@@ -71,44 +73,57 @@ fn main() -> ExitCode {
         eprintln!("{}", usage());
         return ExitCode::FAILURE;
     };
+    if positional.len() != 1 + usize::from(mode.issue_id().is_some()) {
+        eprintln!("{}", usage());
+        return ExitCode::FAILURE;
+    }
 
-    let snapshot_source = argv
-        .iter()
-        .position(|argument| argument == "--reservations-json")
-        .and_then(|index| argv.get(index + 1))
-        .cloned();
-
-    let declaration_source = argv
-        .iter()
-        .position(|argument| argument == "--declaration-json")
-        .and_then(|index| argv.get(index + 1))
-        .cloned();
-
-    // When this issue acquired its leases. Deliberately an INPUT rather than
-    // a value derived from the snapshot's own history: the close pass checks
-    // that the history covers claim-to-now, and deriving the claim instant
-    // from that same history would make the earliest-gap half of the check
-    // unfalsifiable -- it could then only ever report interior and trailing
-    // gaps, never a missing claim-to-first-renewal interval.
-    let claimed_at = match argv
-        .iter()
-        .position(|argument| argument == "--claimed-at")
-        .and_then(|index| argv.get(index + 1))
-    {
-        Some(raw) => match raw.parse::<i64>() {
-            Ok(seconds) => Some(seconds),
-            Err(error) => {
-                eprintln!("--claimed-at {raw:?}: {error}");
+    // Consume every argument exactly once, before opening any input.
+    let mut snapshot_source = None;
+    let mut declaration_source = None;
+    let mut claimed_at = None;
+    let mut options = argv[2 + positional.len()..].iter().map(String::as_str);
+    while let Some(flag) = options.next() {
+        let Some(value) = options
+            .next()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+        else {
+            eprintln!("missing option value for {flag:?}\n{}", usage());
+            return ExitCode::FAILURE;
+        };
+        match flag {
+            "--reservations-json" if snapshot_source.is_none() => snapshot_source = Some(value),
+            "--declaration-json" if declaration_source.is_none() => declaration_source = Some(value),
+            "--claimed-at" if claimed_at.is_none() => match value.parse::<i64>() {
+                Ok(seconds) => claimed_at = Some(seconds),
+                Err(error) => {
+                    eprintln!("--claimed-at {value:?}: {error}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            _ => {
+                eprintln!("unknown or repeated option {flag:?}\n{}", usage());
                 return ExitCode::FAILURE;
             }
-        },
-        None => None,
-    };
+        }
+    }
+    // All verdicts include the close pass. Defaulting to the epoch or
+    // inferring the claim from the lease itself can conceal an initial gap.
+    // With no reservation inputs the evaluator already reports missing
+    // evidence. Preserve its other diagnostics for a bare `all` invocation.
+    if mode != Mode::Snapshot
+        && snapshot_source.is_some()
+        && declaration_source.is_some()
+        && claimed_at.is_none()
+    {
+        eprintln!("--claimed-at is required to verify claim-to-close coverage");
+        return ExitCode::FAILURE;
+    }
 
     // Both routes may read stdin, and stdin can only be consumed once. Two
     // `-` arguments would silently give the second reader an empty string,
     // which parses as a schema error and reads like a malformed file.
-    if snapshot_source.as_deref() == Some("-") && declaration_source.as_deref() == Some("-") {
+    if snapshot_source == Some("-") && declaration_source == Some("-") {
         eprintln!("--reservations-json and --declaration-json cannot both read stdin");
         return ExitCode::FAILURE;
     }
@@ -131,7 +146,7 @@ fn main() -> ExitCode {
         claimed_at: claimed_at.unwrap_or_default(),
         ..ReservationInputs::default()
     };
-    if let Some(source) = &declaration_source {
+    if let Some(source) = declaration_source {
         let text = match read_source(source) {
             Ok(text) => text,
             Err(message) => {
@@ -147,7 +162,7 @@ fn main() -> ExitCode {
             }
         }
     }
-    if let Some(source) = &snapshot_source {
+    if let Some(source) = snapshot_source {
         let text = match read_source(source) {
             Ok(text) => text,
             Err(message) => {
@@ -189,14 +204,27 @@ fn main() -> ExitCode {
     }
 
     println!("mode={}", mode.name());
+    let mut requested_issue_matches = true;
     if let Some(issue) = mode.issue_id() {
         println!("issue={issue}");
+        if !b_run.projection.contains_issue(issue) {
+            eprintln!("requested issue is absent from the tracker export");
+            requested_issue_matches = false;
+        }
+        if inputs.declaration.as_ref().is_none_or(|d| d.issue_id != issue) {
+            eprintln!("ownership declaration does not match the requested issue");
+            requested_issue_matches = false;
+        }
     }
+    let a = ManifestInput::from_a(&a_run.manifest);
+    let b = ManifestInput::from_b(&b_run.manifest);
+    let joined = integration::join(&a, &b, &a_run.manifest, &b_run.manifest);
     for subcase in a_run
         .manifest
         .subcases
         .iter()
         .chain(b_run.manifest.subcases.iter())
+        .chain(joined.manifest.subcases.iter())
     {
         println!(
             "{} {} {:?} diagnostics={}",
@@ -209,10 +237,14 @@ fn main() -> ExitCode {
     if !b_run.report.is_clean() {
         eprintln!("{}", b_run.report.render());
     }
-    println!("a_manifest_sha256={}", a_run.manifest.digest());
-    println!("b_manifest_sha256={}", b_run.manifest.digest());
+    if !joined.report.is_clean() {
+        eprintln!("{}", joined.report.render());
+    }
+    println!("a_manifest_sha256={}", a.declared_digest);
+    println!("b_manifest_sha256={}", b.declared_digest);
+    println!("integration_manifest_sha256={}", joined.manifest.digest());
 
-    if a_run.passed() && b_run.passed() {
+    if requested_issue_matches && a_run.passed() && b_run.passed() && joined.passed() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

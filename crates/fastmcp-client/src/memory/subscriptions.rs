@@ -432,6 +432,7 @@ impl MemorySubscriptionRegistry {
         executor: &MemoryExecutor,
         cx: &Cx,
         frame: &ReceivedTransportFrame,
+        received_at: Instant,
     ) -> McpResult<bool> {
         let JsonRpcMessage::Request(request) = frame.message() else {
             return Ok(false);
@@ -502,7 +503,7 @@ impl MemorySubscriptionRegistry {
         if state.finished || !state.inner.is_pending_subscription() {
             return Ok(true);
         }
-        let result = admit_notification(&mut state, executor, cx, frame);
+        let result = admit_notification(&mut state, executor, cx, frame, received_at);
         if let Err(error) = result {
             let failed = executor.fail_subscription(cx, &mut state.inner, error);
             state.discard_failed_events();
@@ -526,6 +527,7 @@ fn admit_notification(
     executor: &MemoryExecutor,
     cx: &Cx,
     frame: &ReceivedTransportFrame,
+    received_at: Instant,
 ) -> McpResult<()> {
     let JsonRpcMessage::Request(request) = frame.message() else {
         unreachable!("subscription router only admits notifications");
@@ -562,7 +564,7 @@ fn admit_notification(
                 MemorySubscriptionEvent::Task(Box::new(notification)),
                 reservation.expect("Task events reserve queue capacity before decoding"),
             );
-            executor.record_subscription_activity(&state.inner)?;
+            executor.record_subscription_activity(&state.inner, received_at)?;
             return Ok(());
         }
         #[cfg(not(feature = "tasks"))]
@@ -597,7 +599,7 @@ fn admit_notification(
                 reservation.expect("acknowledgements reserve queue capacity before decoding"),
             );
             state.accepted = Some(accepted);
-            executor.record_subscription_activity(&state.inner)?;
+            executor.record_subscription_activity(&state.inner, received_at)?;
         }
         ServerNotification::Cancelled(cancellation) => {
             if state.accepted.is_none() {
@@ -628,7 +630,7 @@ fn admit_notification(
                 MemorySubscriptionEvent::Notification(Box::new(notification)),
                 reservation.expect("data events reserve queue capacity before decoding"),
             );
-            executor.record_subscription_activity(&state.inner)?;
+            executor.record_subscription_activity(&state.inner, received_at)?;
         }
     }
     Ok(())
@@ -1934,6 +1936,57 @@ mod tests {
     }
 
     #[test]
+    fn memory_subscription_uses_one_receipt_for_expiry_and_renewal() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected(&cx).await;
+            let token = McpRequestCancellation::new();
+            let mut owner = open(&cx, &mut client, &mut peer, &token).await;
+            let initial = client.executor.pending_records().remove(0);
+            let idle = SubscriptionTimeoutPolicy::default().idle_timeout();
+            let start = initial.idle_deadline - idle;
+            let mut expected = initial.idle_deadline;
+            let changed = |id| notification("notifications/tools/list_changed", id, json!({}));
+            for (offset, owned, event) in [
+                (1, true, acknowledgement(2, json!({"toolsListChanged":true}))),
+                (2, false, changed(3)),
+                (3, true, changed(2)),
+            ] {
+                peer.send_async(&cx, &event).await.unwrap();
+                let (frame, _) = client.receiver.recv_with_source_async(&cx).await.unwrap();
+                let received_at = start + Duration::from_secs(offset);
+                admit_frame(
+                    &client.executor,
+                    &mut client.subscriptions,
+                    &cx,
+                    (frame, received_at),
+                )
+                .unwrap();
+                if owned {
+                    expected = received_at + idle;
+                }
+                let record = client.executor.pending_records().remove(0);
+                assert_eq!(record.idle_deadline, expected);
+                assert_eq!(record.absolute_deadline, initial.absolute_deadline);
+            }
+            assert!(matches!(
+                client
+                    .next_subscription_event(&cx, &token, &mut owner)
+                    .await
+                    .unwrap(),
+                Some(MemorySubscriptionEvent::Acknowledged { .. })
+            ));
+            assert!(matches!(
+                client
+                    .next_subscription_event(&cx, &token, &mut owner)
+                    .await
+                    .unwrap(),
+                Some(MemorySubscriptionEvent::Notification(_))
+            ));
+            assert_eq!(client.executor.pending_records()[0].idle_deadline, expected);
+        });
+    }
+
+    #[test]
     fn memory_subscription_cancellation_and_timeouts_beat_buffered_events() {
         run(|cx| async move {
             for cause in [
@@ -2637,7 +2690,7 @@ mod tests {
                 &client.executor,
                 &mut client.subscriptions,
                 &cx,
-                ReceivedTransportFrame::admit(source.to_vec()).unwrap(),
+                (ReceivedTransportFrame::admit(source.to_vec()).unwrap(), Instant::now()),
             )
             .unwrap();
             let Some(MemorySubscriptionEvent::Task(notification)) = client
@@ -2654,7 +2707,13 @@ mod tests {
             foreign["params"]["taskId"] = json!("task-b");
             let frame =
                 ReceivedTransportFrame::admit(serde_json::to_vec(&foreign).unwrap()).unwrap();
-            admit_frame(&client.executor, &mut client.subscriptions, &cx, frame).unwrap();
+            admit_frame(
+                &client.executor,
+                &mut client.subscriptions,
+                &cx,
+                (frame, Instant::now()),
+            )
+            .unwrap();
             assert_eq!(
                 client
                     .next_subscription_event(&cx, &token, &mut owner)

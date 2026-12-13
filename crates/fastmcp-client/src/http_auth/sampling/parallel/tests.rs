@@ -335,6 +335,67 @@ fn bounded_parallel_tools_overlap_and_reassemble_in_model_order() {
 }
 
 #[test]
+fn embedded_sampling_preserves_opt_in_overlap_and_sequential_default() {
+    use crate::http_auth::rpc::interaction::input_required;
+    use crate::http_auth::sampling::inputs::{SamplingInputLimits, resolve_sampling_inputs};
+    use fastmcp_protocol::protocol_policy::ProtocolEra;
+    use fastmcp_protocol::{ClientCapabilities, CoreRequest, FinalRequestMeta, RequestId};
+
+    with_context(Budget::INFINITE, |cx, _, _| {
+        let mut meta =
+            serde_json::to_value(FinalRequestMeta::new(ClientCapabilities::default())).unwrap();
+        meta[fastmcp_protocol::FINAL_CLIENT_CAPABILITIES_META_KEY] =
+            json!({"sampling":{"tools":{}}});
+        let original = CoreRequest::decode(
+            ProtocolEra::Modern2026,
+            "tools/call",
+            Some(&json!({"_meta":meta,"name":"weather","arguments":{}})),
+        )
+        .unwrap();
+        let challenge = original
+            .decode_result(
+                &json!({"resultType":"input_required","inputRequests":{
+                    "sample":{"method":"sampling/createMessage","params":request()}
+                }})
+                .to_string(),
+            )
+            .unwrap();
+        for width in [None, Some(2)] {
+            let mut host = host(2, width);
+            let controls = host.controls.clone();
+            let counts = Arc::clone(&host.counts);
+            let cancellation = McpRequestCancellation::new();
+            let wakes = scheduled();
+            let mut run = std::pin::pin!(resolve_sampling_inputs(
+                cx,
+                &cancellation,
+                &original,
+                input_required(&challenge).unwrap().clone(),
+                RequestId::Number(7),
+                SamplingInputLimits::default(),
+                &mut host,
+            ));
+            assert!(pump(run.as_mut(), &wakes).is_pending());
+            assert_eq!(counts.approvals.load(Ordering::SeqCst), 1);
+            assert_eq!(counts.selections.load(Ordering::SeqCst), 1);
+            assert_eq!(counts.active.load(Ordering::SeqCst), width.unwrap_or(1));
+            controls[1].release();
+            controls[0].release();
+            let reply = finish(run.as_mut(), &wakes).unwrap();
+            assert!(reply.input_responses.unwrap().get("sample").is_some());
+            assert_eq!(counts.samples.load(Ordering::SeqCst), 2);
+            assert_eq!(counts.factories.load(Ordering::SeqCst), 2);
+            assert_eq!(counts.peak.load(Ordering::SeqCst), width.unwrap_or(1));
+            assert_eq!(
+                counts.sequential.load(Ordering::SeqCst),
+                if width.is_none() { 2 } else { 0 }
+            );
+            assert_eq!(counts.active.load(Ordering::SeqCst), 0);
+        }
+    });
+}
+
+#[test]
 fn no_parallel_executor_preserves_sequential_admission() {
     with_context(Budget::INFINITE, |cx, _, _| {
         let mut host = host(2, None);
@@ -421,6 +482,60 @@ fn complete_batch_admission_and_consent_precede_executor_selection() {
 }
 
 #[test]
+fn ready_sibling_is_checked_before_a_queued_factory_after_yield() {
+    for fails in [false, true] {
+        with_context(Budget::INFINITE, |cx, timer, _| {
+            let mut host = host(3, Some(2));
+            let controls = host.controls.clone();
+            let counts = Arc::clone(&host.counts);
+            let cancellation = McpRequestCancellation::new();
+            let wakes = scheduled();
+            let mut run = std::pin::pin!(run_sampling_tool_loop(
+                cx,
+                &cancellation,
+                request(),
+                SamplingRunLimits::default(),
+                &mut host,
+            ));
+            assert!(pump(run.as_mut(), &wakes).is_pending());
+            assert_eq!(counts.active.load(Ordering::SeqCst), 2);
+            controls[0].release();
+            // Poll once to retire slot zero and schedule a refill. Make slot
+            // one ready only after that poll, before consuming its self-wake.
+            assert!(wakes.0.swap(0, Ordering::SeqCst) > 0);
+            let waker = Waker::from(Arc::clone(&wakes));
+            assert!(run.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+            assert!(wakes.0.load(Ordering::SeqCst) > 0);
+            assert_eq!(counts.active.load(Ordering::SeqCst), 1);
+            assert_eq!(counts.factories.load(Ordering::SeqCst), 2);
+            if fails {
+                controls[1].replace(Err(SamplingHostError::Failed));
+            }
+            controls[1].release();
+            controls[2].release();
+            let result = finish(run.as_mut(), &wakes);
+            if fails {
+                assert_eq!(
+                    result.err(),
+                    Some(SamplingRunError::Host {
+                        stage: SamplingStage::Tool,
+                        reason: SamplingHostError::Failed,
+                    })
+                );
+                assert_eq!(counts.factories.load(Ordering::SeqCst), 2);
+                assert_eq!(counts.samples.load(Ordering::SeqCst), 1);
+            } else {
+                assert_eq!(result.unwrap().executed_tools, 3);
+                assert_eq!(counts.factories.load(Ordering::SeqCst), 3);
+                assert_eq!(counts.samples.load(Ordering::SeqCst), 2);
+            }
+            assert_eq!(counts.active.load(Ordering::SeqCst), 0);
+            assert_eq!(timer.pending_count(), 0);
+        });
+    }
+}
+
+#[test]
 fn failed_active_tool_drops_siblings_and_never_starts_queued_work() {
     for first_ready in [false, true] {
         with_context(Budget::INFINITE, |cx, timer, _| {
@@ -454,6 +569,177 @@ fn failed_active_tool_drops_siblings_and_never_starts_queued_work() {
     }
 }
 
+fn minimal_error(index: usize) -> SamplingContentBlock {
+    serde_json::from_value(json!({
+        "type":"tool_result","toolUseId":index.to_string(),"content":[],"isError":true
+    }))
+    .unwrap()
+}
+
+#[test]
+fn impossible_result_budget_refuses_before_approval_and_executor_selection() {
+    let exact = 4 * serde_json::to_vec(&minimal_error(0)).unwrap().len();
+    for maximum in [1, exact - 1, exact] {
+        with_context(Budget::INFINITE, |cx, _, _| {
+            let mut host = host(4, Some(2));
+            for (index, control) in host.controls.iter().enumerate() {
+                control.replace(Ok(minimal_error(index)));
+                control.release();
+            }
+            let counts = Arc::clone(&host.counts);
+            let cancellation = McpRequestCancellation::new();
+            let limits = SamplingRunLimits::new(
+                SamplingToolLoopLimits::default(),
+                Duration::from_secs(1),
+                maximum,
+            )
+            .unwrap();
+            let mut run = std::pin::pin!(run_sampling_tool_loop(
+                cx,
+                &cancellation,
+                request(),
+                limits,
+                &mut host,
+            ));
+            let result = finish(run.as_mut(), &scheduled());
+            if maximum == exact {
+                assert_eq!(result.unwrap().executed_tools, 4);
+                assert_eq!(counts.approvals.load(Ordering::SeqCst), 1);
+                assert_eq!(counts.selections.load(Ordering::SeqCst), 1);
+                assert_eq!(counts.factories.load(Ordering::SeqCst), 4);
+                assert_eq!(counts.samples.load(Ordering::SeqCst), 2);
+            } else {
+                assert_eq!(result.err(), Some(SamplingRunError::ToolResultByteLimit));
+                assert_eq!(counts.approvals.load(Ordering::SeqCst), 0);
+                assert_eq!(counts.selections.load(Ordering::SeqCst), 0);
+                assert_eq!(counts.factories.load(Ordering::SeqCst), 0);
+                assert_eq!(counts.samples.load(Ordering::SeqCst), 1);
+            }
+            assert_eq!(counts.active.load(Ordering::SeqCst), 0);
+        });
+    }
+}
+
+#[test]
+fn aggregate_entry_limit_protects_the_pending_sibling_before_refill() {
+    fn entries(value: &Value) -> usize {
+        match value {
+            Value::Array(a) => a.len() + a.iter().map(entries).sum::<usize>(),
+            Value::Object(o) => o.len() + o.values().map(entries).sum::<usize>(),
+            _ => 0,
+        }
+    }
+
+    for extra in [0, 1] {
+        with_context(Budget::INFINITE, |cx, timer, _| {
+            let mut host = host(3, Some(2));
+            let mut expected = serde_json::to_value(request()).unwrap();
+            let messages = expected["messages"].as_array_mut().unwrap();
+            messages.push(json!({"role":"assistant","content":host.responses[0].content}));
+            messages.push(json!({"role":"user","content":[
+                minimal_error(0), answer(1), minimal_error(2)
+            ]}));
+            // Slot 1 completes first. Even minimal errors for the other two
+            // slots must still fit, including their required isError fields.
+            expected["messages"][2]["content"][1]["example.org/pad"] = json!([]);
+            let room = fastmcp_protocol::MAX_RAW_JSON_CONTAINER_ENTRIES - entries(&expected);
+            let mut second = answer(1);
+            if let SamplingContentBlock::ToolResult { additional, .. } = &mut second {
+                let pad = Value::Array(vec![Value::Null; room + extra]);
+                additional.insert("example.org/pad".to_owned(), pad);
+            }
+            host.controls[0].replace(Ok(minimal_error(0)));
+            host.controls[1].replace(Ok(second));
+            host.controls[2].replace(Ok(minimal_error(2)));
+            host.controls[1].release();
+            host.controls[2].release();
+            let first = Arc::clone(&host.controls[0]);
+            let counts = Arc::clone(&host.counts);
+            let cancellation = McpRequestCancellation::new();
+            let mut run = std::pin::pin!(run_sampling_tool_loop(
+                cx,
+                &cancellation,
+                request(),
+                SamplingRunLimits::default(),
+                &mut host,
+            ));
+            let wakes = scheduled();
+            if extra == 0 {
+                assert!(pump(run.as_mut(), &wakes).is_pending());
+                assert_eq!(counts.factories.load(Ordering::SeqCst), 3);
+                first.release();
+                assert_eq!(finish(run.as_mut(), &wakes).unwrap().executed_tools, 3);
+                assert_eq!(counts.samples.load(Ordering::SeqCst), 2);
+            } else {
+                assert_eq!(
+                    finish(run.as_mut(), &wakes).err(),
+                    Some(SamplingRunError::Protocol(SamplingToolLoopError::StructureLimit))
+                );
+                assert_eq!(counts.factories.load(Ordering::SeqCst), 2);
+                assert_eq!(counts.drops.load(Ordering::SeqCst), 2);
+                assert_eq!(counts.samples.load(Ordering::SeqCst), 1);
+            }
+            assert_eq!(counts.active.load(Ordering::SeqCst), 0);
+            assert_eq!(timer.pending_count(), 0);
+        });
+    }
+}
+
+#[test]
+fn duplicate_nested_result_member_stops_parallel_refill() {
+    use fastmcp_protocol::common_types::ContentBlock;
+
+    for key in ["example.org/text", "text"] {
+        with_context(Budget::INFINITE, |cx, timer, _| {
+            let mut host = host(3, Some(2));
+            let mut second = answer(1);
+            if let SamplingContentBlock::ToolResult { content, .. } = &mut second
+                && let ContentBlock::Text { additional, .. } = &mut content[0]
+            {
+                additional.insert(key.to_owned(), json!("extension"));
+            }
+            host.controls[1].replace(Ok(second));
+            // Slot 0 stays pending while slot 1 completes. Only a valid result
+            // may free a slot for the third tool.
+            host.controls[1].release();
+            host.controls[2].release();
+            let first = Arc::clone(&host.controls[0]);
+            let counts = Arc::clone(&host.counts);
+            let requests = Arc::clone(&host.requests);
+            let cancellation = McpRequestCancellation::new();
+            let mut run = std::pin::pin!(run_sampling_tool_loop(
+                cx,
+                &cancellation,
+                request(),
+                SamplingRunLimits::default(),
+                &mut host,
+            ));
+            let wakes = scheduled();
+            if key == "text" {
+                assert_eq!(
+                    finish(run.as_mut(), &wakes).err(),
+                    Some(SamplingRunError::Protocol(
+                        SamplingToolLoopError::InvalidToolResults
+                    ))
+                );
+                assert_eq!(counts.factories.load(Ordering::SeqCst), 2);
+                assert_eq!(counts.samples.load(Ordering::SeqCst), 1);
+            } else {
+                assert!(pump(run.as_mut(), &wakes).is_pending());
+                assert_eq!(counts.factories.load(Ordering::SeqCst), 3);
+                first.release();
+                assert_eq!(finish(run.as_mut(), &wakes).unwrap().executed_tools, 3);
+                let requests = requests.lock().unwrap();
+                let nested = &requests[1]["messages"][2]["content"][1]["content"][0];
+                assert_eq!(nested["text"], "answer-1");
+                assert_eq!(nested[key], "extension");
+            }
+            assert_eq!(counts.active.load(Ordering::SeqCst), 0);
+            assert_eq!(timer.pending_count(), 0);
+        });
+    }
+}
+
 #[test]
 fn malformed_or_over_budget_results_refuse_before_refilling() {
     for variant in 0..3 {
@@ -475,7 +761,12 @@ fn malformed_or_over_budget_results_refuse_before_refilling() {
                         SamplingRunError::Protocol(SamplingToolLoopError::InvalidToolOutput),
                     )
                 }
-                _ => (1, SamplingRunError::ToolResultByteLimit),
+                _ => {
+                    // One answer fits alone, but would crowd out pending results.
+                    let maximum = 4 * serde_json::to_vec(&minimal_error(0)).unwrap().len();
+                    assert!(serde_json::to_vec(&value).unwrap().len() < maximum);
+                    (maximum, SamplingRunError::ToolResultByteLimit)
+                }
             };
             host.controls[1].replace(Ok(serde_json::from_value(value).unwrap()));
             host.controls[1].release();

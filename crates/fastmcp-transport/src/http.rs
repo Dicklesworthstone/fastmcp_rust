@@ -94,8 +94,7 @@ use fastmcp_protocol::protocol_version::{
 };
 use fastmcp_protocol::{
     CorrelationKey, FINAL_SUBSCRIPTION_ID_META_KEY, FinalCancelledNotificationParams,
-    JsonRpcAdmissionError, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, JsonRpcResponseAdmission,
-    RequestId, decode_strict_jsonrpc_response,
+    JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, JsonRpcResponseAdmission, RequestId,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -105,7 +104,7 @@ use crate::sse::{
     ModernSseDecoder, ModernSseEndOfStream, ModernSseLimits, ModernSseParseError,
     ModernSsePushError,
 };
-use crate::{Codec, CodecError, Transport, TransportError};
+use crate::{Codec, CodecError, InvalidMessageKind, Transport, TransportError};
 
 /// Result of consuming one finite modern HTTP SSE response body.
 ///
@@ -131,9 +130,6 @@ pub enum ModernHttpSseCollectorError {
     Sse(ModernSseParseError),
     /// A completed SSE payload was not one valid bounded JSON-RPC message.
     Codec(CodecError),
-    /// A response could not retain the exact source JSON of its `result`
-    /// member after ordinary JSON-RPC admission classified it as a response.
-    ResponseAdmission(JsonRpcAdmissionError),
     /// The transport context expired while consuming the response body.
     Transport(TransportError),
     /// Notification delivery returned an application transport error.
@@ -178,12 +174,6 @@ impl std::fmt::Display for ModernHttpSseCollectorError {
             Self::Cancelled => formatter.write_str("modern HTTP SSE collection was cancelled"),
             Self::Sse(error) => error.fmt(formatter),
             Self::Codec(error) => error.fmt(formatter),
-            Self::ResponseAdmission(error) => {
-                write!(
-                    formatter,
-                    "modern HTTP SSE response admission failed: {error}"
-                )
-            }
             Self::Transport(error) => error.fmt(formatter),
             Self::NotificationDelivery(error) => error.fmt(formatter),
             Self::NonNotificationRequest { request_id } => write!(
@@ -214,7 +204,6 @@ impl std::error::Error for ModernHttpSseCollectorError {
         match self {
             Self::Sse(error) => Some(error),
             Self::Codec(error) => Some(error),
-            Self::ResponseAdmission(error) => Some(error),
             Self::Transport(error) => Some(error),
             Self::NotificationDelivery(error) => Some(error),
             Self::InvalidRequestId
@@ -263,6 +252,11 @@ impl ModernHttpSseCollector {
         chunk: &[u8],
         mut deliver_notification: impl FnMut(JsonRpcRequest) -> Result<(), TransportError>,
     ) -> Result<(), ModernHttpSseCollectorError> {
+        enum Event {
+            Request(JsonRpcRequest),
+            Response(JsonRpcResponseAdmission),
+        }
+
         if let Err(error) = Self::checkpoint(cx) {
             return Err(self.refuse(error));
         }
@@ -278,10 +272,17 @@ impl ModernHttpSseCollector {
             decoder.push_with(chunk, |event| {
                 Self::checkpoint(cx)?;
                 let message = codec
-                    .decode_complete_message(event.as_bytes())
+                    .decode_classified(event.as_bytes(), |frame, kind| match kind {
+                        InvalidMessageKind::Request => frame
+                            .decode_request()
+                            .map(|(request, _)| Event::Request(request)),
+                        InvalidMessageKind::Response => {
+                            frame.decode_response_admission().map(Event::Response)
+                        }
+                    })
                     .map_err(ModernHttpSseCollectorError::Codec)?;
                 match message {
-                    JsonRpcMessage::Request(notification) => {
+                    Event::Request(notification) => {
                         if terminal.is_some() {
                             return Err(ModernHttpSseCollectorError::NotificationAfterTerminal {
                                 request_id: request_id.clone(),
@@ -295,12 +296,13 @@ impl ModernHttpSseCollector {
                         deliver_notification(notification)
                             .map_err(ModernHttpSseCollectorError::NotificationDelivery)
                     }
-                    JsonRpcMessage::Response(response) => {
+                    Event::Response(admission) => {
                         if terminal.is_some() {
                             return Err(ModernHttpSseCollectorError::DuplicateTerminalResponse {
                                 request_id: request_id.clone(),
                             });
                         }
+                        let response = admission.response();
                         if !response
                             .id
                             .as_ref()
@@ -308,19 +310,9 @@ impl ModernHttpSseCollector {
                         {
                             return Err(ModernHttpSseCollectorError::TerminalResponseIdMismatch {
                                 expected: request_id.clone(),
-                                actual: response.id,
+                                actual: response.id.clone(),
                             });
                         }
-                        // `JsonRpcResponse` holds a deserialized `Value`, so it
-                        // cannot retain numeric spelling or member ordering in
-                        // `result`. Re-admit this response and retain its exact
-                        // result source for final-result consumers.
-                        let admission = decode_strict_jsonrpc_response(
-                            event.as_bytes(),
-                            codec.max_message_size(),
-                        )
-                        .map_err(ModernHttpSseCollectorError::ResponseAdmission)?;
-                        debug_assert_eq!(admission.response(), &response);
                         *terminal = Some(admission);
                         Ok(())
                     }
@@ -16670,6 +16662,35 @@ Content-Length: {}\r\n\
             response
         );
         assert_collector_is_closed(&mut collector, &cx);
+    }
+
+    #[test]
+    fn collector_keeps_successful_null_distinct_from_an_error() {
+        let cx = Cx::for_testing();
+        for (outcome, expected) in [
+            (r#""r\u0065sult": null"#, Some("null")),
+            (r#""error":{"code":-1,"message":"m"}"#, None),
+        ] {
+            let body = format!("data: {{\"jsonrpc\":\"2.0\",\"id\":7E0,{outcome}}}\n\n");
+            let limits = ModernSseLimits::new(4_096, 4_096, 8).unwrap();
+            let mut collector = ModernHttpSseCollector::new(RequestId::Number(7), limits).unwrap();
+            for chunk in body.as_bytes().chunks(3) {
+                collector
+                    .push(&cx, chunk, |_| panic!("unexpected notification"))
+                    .unwrap();
+            }
+            let admission = collector.finish_admission(&cx).unwrap();
+            assert_eq!(admission.raw_result(), expected);
+            assert_eq!(admission.response().is_error(), expected.is_none());
+            assert_eq!(
+                admission.response().result,
+                expected.map(|_| serde_json::Value::Null)
+            );
+            assert!(matches!(
+                collector.finish_admission(&cx),
+                Err(ModernHttpSseCollectorError::Closed)
+            ));
+        }
     }
 
     #[test]

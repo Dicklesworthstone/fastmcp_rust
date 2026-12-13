@@ -93,8 +93,7 @@ impl BManifest {
     }
 
     pub fn all_subcases_passed(&self) -> bool {
-        self.subcases.len() == B_SUBCASES.len()
-            && self.subcases.iter().all(|s| s.outcome == Outcome::Pass)
+        super::manifest::passed_exactly(&self.subcases, &B_SUBCASES)
     }
 }
 
@@ -368,12 +367,7 @@ pub fn run(root: &Path, reservations_input: &ReservationInputs) -> Result<BRun, 
 
     // B-15 generated-inventory-closure: canonical package/label mapping
     // parity, generated from the parsed graph and the tracker export.
-    let mut b15 = Report::new();
-    b15.extend(projection::check_package_label_parity(
-        &parsed.ids(),
-        &projected,
-    ));
-    reports.push(b15);
+    reports.push(super::check_projection(&parsed, &projected));
 
     let subcases: Vec<SubcaseOutcome> = B_SUBCASES
         .iter()

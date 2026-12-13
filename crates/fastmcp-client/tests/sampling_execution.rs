@@ -50,6 +50,14 @@ fn answer(id: &str) -> SamplingContentBlock {
         "content":[{"type":"text","text":"sunny"}],"structuredContent":null}))
     .unwrap()
 }
+fn empty_result(id: &str) -> SamplingContentBlock {
+    serde_json::from_value(json!({"type":"tool_result","toolUseId":id,"content":[]})).unwrap()
+}
+fn required_request() -> FinalEmbeddedCreateMessageParams {
+    let mut initial = request();
+    initial.tool_choice = Some(serde_json::from_value(json!({"mode":"required"})).unwrap());
+    initial
+}
 
 #[derive(Default)]
 struct WakeCount(AtomicUsize);
@@ -90,7 +98,7 @@ struct Host {
     cancel_after: Option<SamplingStage>,
     cancel_current: bool,
     pending_model_index: Option<usize>,
-    after_first_model: Option<(Arc<VirtualClock>, u64)>,
+    model_times: Option<(Arc<VirtualClock>, Vec<u64>)>,
     polls: Arc<AtomicUsize>,
     drops: Arc<AtomicUsize>,
 }
@@ -107,7 +115,7 @@ impl Host {
             cancel_after: None,
             cancel_current: false,
             pending_model_index: None,
-            after_first_model: None,
+            model_times: None,
             polls: Arc::new(AtomicUsize::new(0)),
             drops: Arc::new(AtomicUsize::new(0)),
         }
@@ -122,15 +130,15 @@ impl Host {
             Cx::current().unwrap().timer_driver().is_some(),
             "caller driver must be installed"
         );
+        if self.cancel_after == Some(stage) {
+            cancellation.cancel();
+        }
         if self.pending == Some(stage) {
             return Box::pin(Pending {
                 polls: self.polls.clone(),
                 drops: self.drops.clone(),
                 output: PhantomData,
             });
-        }
-        if self.cancel_after == Some(stage) {
-            cancellation.cancel();
         }
         if self.cancel_current {
             Cx::current().unwrap().set_cancel_requested(true);
@@ -150,10 +158,10 @@ impl SamplingHost for Host {
         request: &'a FinalEmbeddedCreateMessageParams,
     ) -> SamplingHostFuture<'a, FinalCreateMessageResult> {
         self.requests.push(serde_json::to_value(request).unwrap());
-        if self.requests.len() == 1 {
-            if let Some((clock, nanos)) = &self.after_first_model {
-                clock.advance(*nanos);
-            }
+        if let Some((clock, times)) = &self.model_times
+            && let Some(nanos) = times.get(self.requests.len() - 1)
+        {
+            clock.advance(*nanos);
         }
         if self.pending_model_index == Some(self.requests.len()) {
             self.pending = Some(SamplingStage::Model);
@@ -360,6 +368,152 @@ fn invalid_history_and_missing_timer_never_invoke_the_host() {
 }
 
 #[test]
+fn edited_media_stops_before_approval_or_a_sibling_tool() {
+    use fastmcp_protocol::FinalSamplingMessageContent;
+    use fastmcp_protocol::common_types::ContentBlock;
+
+    with_cx(|cx, _, timer| {
+        let media = json!({"type":"audio","data":"YQ==","mimeType":"audio/wav"});
+        for failure in [None, Some(SamplingStage::Model), Some(SamplingStage::Tool)] {
+            let mut generated = response(json!([call("a"), media, call("b")]));
+            let mut first: SamplingContentBlock = serde_json::from_value(json!({
+                "type":"tool_result","toolUseId":"a","content":[media]
+            }))
+            .unwrap();
+            if failure == Some(SamplingStage::Model)
+                && let FinalSamplingMessageContent::Blocks(blocks) = &mut generated.content
+                && let SamplingContentBlock::Audio { data, .. } = &mut blocks[1]
+            {
+                *data = "Y?==".to_owned();
+            }
+            if failure == Some(SamplingStage::Tool)
+                && let SamplingContentBlock::ToolResult { content, .. } = &mut first
+                && let ContentBlock::Audio { mime_type, .. } = &mut content[0]
+            {
+                *mime_type = "image/png".to_owned();
+            }
+            let mut host = Host::new(vec![generated, final_response()], vec![first, answer("b")]);
+            let result = complete(run_sampling_tool_loop(
+                &cx,
+                &McpRequestCancellation::new(),
+                request(),
+                SamplingRunLimits::default(),
+                &mut host,
+            ));
+            if let Some(stage) = failure {
+                let expected = if stage == SamplingStage::Model {
+                    assert_eq!(host.approvals, 0);
+                    assert!(host.calls.is_empty());
+                    SamplingToolLoopError::InvalidResponse
+                } else {
+                    assert_eq!(host.approvals, 1);
+                    assert_eq!(host.calls, ["a"]);
+                    SamplingToolLoopError::InvalidToolResults
+                };
+                assert_eq!(result.err(), Some(SamplingRunError::Protocol(expected)));
+                assert_eq!(host.requests.len(), 1);
+            } else {
+                assert_eq!(result.unwrap().executed_tools, 2);
+                assert_eq!(host.calls, ["a", "b"]);
+                let messages = &host.requests[1]["messages"];
+                assert_eq!(messages[1]["content"][1], media);
+                assert_eq!(messages[2]["content"][0]["content"][0], media);
+            }
+            assert_eq!(timer.pending_count(), 0);
+        }
+    });
+}
+
+#[test]
+fn aggregate_numeric_limit_stops_before_the_next_tool() {
+    with_cx(|cx, _, timer| {
+        for last in [1, 10] {
+            // maxTokens contributes three digits. The first two results
+            // contribute 262,140 more, leaving exactly one digit.
+            let mut answers = vec![answer("a"), answer("b"), answer("c")];
+            for (index, block) in answers[..2].iter_mut().enumerate() {
+                let mut numbers = vec![json!(1_000_000_000); 13_107];
+                if index == 1 {
+                    numbers.push(json!(last));
+                }
+                if let SamplingContentBlock::ToolResult {
+                    structured_content, ..
+                } = block
+                {
+                    *structured_content = Some(Value::Array(numbers));
+                }
+            }
+            let mut host = Host::new(
+                vec![
+                    response(json!([call("a"), call("b"), call("c")])),
+                    final_response(),
+                ],
+                answers,
+            );
+            let result = complete(run_sampling_tool_loop(
+                &cx,
+                &McpRequestCancellation::new(),
+                request(),
+                SamplingRunLimits::default(),
+                &mut host,
+            ));
+            if last == 1 {
+                assert_eq!(result.unwrap().executed_tools, 3);
+                assert_eq!(host.calls, ["a", "b", "c"]);
+                let second = &host.requests[1]["messages"][2]["content"][1];
+                assert_eq!(second["structuredContent"][13_107], last);
+            } else {
+                assert_eq!(
+                    result.err(),
+                    Some(SamplingRunError::Protocol(SamplingToolLoopError::StructureLimit))
+                );
+                assert_eq!(host.calls, ["a", "b"]);
+                assert_eq!(host.requests.len(), 1);
+            }
+            assert_eq!(host.approvals, 1);
+            assert_eq!(timer.pending_count(), 0);
+        }
+    });
+}
+
+#[test]
+fn invalid_wire_result_stops_before_the_second_tool() {
+    with_cx(|cx, _, timer| {
+        for key in ["example.org/toolUseId", "toolUseId"] {
+            let mut host = two_calls();
+            if let SamplingContentBlock::ToolResult { additional, .. } = &mut host.answers[0] {
+                additional.insert(key.to_owned(), json!("other"));
+            }
+            let result = complete(run_sampling_tool_loop(
+                &cx,
+                &McpRequestCancellation::new(),
+                request(),
+                SamplingRunLimits::default(),
+                &mut host,
+            ));
+            assert_eq!(host.approvals, 1);
+            if key == "toolUseId" {
+                assert_eq!(
+                    result.err(),
+                    Some(SamplingRunError::Protocol(
+                        SamplingToolLoopError::InvalidToolResults
+                    ))
+                );
+                assert_eq!(host.calls, ["a"]);
+                assert_eq!(host.requests.len(), 1);
+            } else {
+                assert_eq!(result.unwrap().executed_tools, 2);
+                assert_eq!(host.calls, ["a", "b"]);
+                let first = &host.requests[1]["messages"][2]["content"][0];
+                assert_eq!(first["toolUseId"], "a");
+                assert_eq!(first[key], "other");
+            }
+            assert_eq!(timer.pending_count(), 0);
+        }
+    });
+}
+
+#[test]
 fn foreign_result_id_stops_before_the_next_tool_and_cannot_be_used_for_its_sibling() {
     with_cx(|cx, _, _| {
         let mut host = two_calls();
@@ -459,6 +613,203 @@ fn round_limit_refuses_before_tool_approval_and_execution() {
         );
         assert_eq!(host.approvals, 0);
         assert!(host.calls.is_empty());
+    });
+}
+
+#[test]
+fn requested_tokens_cover_required_and_optional_tool_rounds() {
+    with_cx(|cx, _, timer| {
+        for (initial, maximum, started) in [
+            (request(), 99, 0),
+            (request(), 199, 1),
+            (request(), 200, 2),
+            (required_request(), 199, 0),
+            (required_request(), 200, 2),
+        ] {
+            let mut host =
+                Host::new(vec![response(call("a")), final_response()], vec![answer("a")]);
+            let result = complete(run_sampling_tool_loop(
+                &cx,
+                &McpRequestCancellation::new(),
+                initial,
+                SamplingRunLimits::default().with_max_requested_tokens(maximum),
+                &mut host,
+            ));
+            assert_eq!(host.requests.len(), started);
+            if started == 2 {
+                let run = result.unwrap();
+                assert_eq!(run.requested_tokens, 200);
+                assert_eq!(run.model_rounds, 2);
+                assert_eq!(host.approvals, 1);
+                assert_eq!(host.calls, ["a"]);
+            } else {
+                assert_eq!(result.err(), Some(SamplingRunError::RequestedTokenLimit));
+                assert_eq!(host.approvals, 0);
+                assert!(host.calls.is_empty());
+            }
+            assert_eq!(timer.pending_count(), 0);
+        }
+    });
+}
+
+#[test]
+fn requested_tokens_accumulate_without_u32_wraparound() {
+    with_cx(|cx, _, _| {
+        let exact = 3 * u64::from(u32::MAX);
+        for maximum in [exact - 1, exact] {
+            let mut initial = required_request();
+            initial.max_tokens = "4294967295".parse().unwrap();
+            let mut host = Host::new(
+                vec![response(call("a")), response(call("b")), final_response()],
+                vec![answer("a"), answer("b")],
+            );
+            let result = complete(run_sampling_tool_loop(
+                &cx,
+                &McpRequestCancellation::new(),
+                initial,
+                SamplingRunLimits::default().with_max_requested_tokens(maximum),
+                &mut host,
+            ));
+            if maximum == exact {
+                assert_eq!(result.unwrap().requested_tokens, exact);
+                assert_eq!(host.requests.len(), 3);
+                assert_eq!(host.approvals, 2);
+                assert_eq!(host.calls, ["a", "b"]);
+            } else {
+                assert_eq!(result.err(), Some(SamplingRunError::RequestedTokenLimit));
+                assert_eq!(host.requests.len(), 2);
+                assert_eq!(host.approvals, 1);
+                assert_eq!(host.calls, ["a"]);
+            }
+        }
+    });
+}
+
+#[test]
+fn required_tool_result_capacity_precedes_model_disclosure() {
+    with_cx(|cx, _, _| {
+        let exact = serde_json::to_vec(&empty_result("a")).unwrap().len();
+        for maximum in [exact, exact - 1] {
+            let mut host = Host::new(
+                vec![response(call("a")), final_response()],
+                vec![empty_result("a")],
+            );
+            let limits = SamplingRunLimits::new(
+                SamplingToolLoopLimits::default(),
+                Duration::from_secs(1),
+                maximum,
+            )
+            .unwrap();
+            let result = complete(run_sampling_tool_loop(
+                &cx,
+                &McpRequestCancellation::new(),
+                required_request(),
+                limits,
+                &mut host,
+            ));
+            if maximum == exact {
+                assert_eq!(result.unwrap().executed_tools, 1);
+                assert_eq!(host.requests.len(), 2);
+                assert_eq!(host.requests[0]["toolChoice"]["mode"], "required");
+                assert_eq!(host.requests[1]["toolChoice"]["mode"], "auto");
+                assert_eq!(host.approvals, 1);
+                assert_eq!(host.calls, ["a"]);
+            } else {
+                assert_eq!(result.err(), Some(SamplingRunError::ToolResultByteLimit));
+                assert!(host.requests.is_empty());
+                assert_eq!(host.approvals, 0);
+                assert!(host.calls.is_empty());
+            }
+        }
+    });
+}
+
+#[test]
+fn tool_result_reservations_count_escaped_ids_before_approval() {
+    with_cx(|cx, _, _| {
+        let ids = [r#"a"雪"#, "b"];
+        let last = empty_result(ids[1]);
+        for (first, executed_if_short) in [(empty_result(ids[0]), 0), (answer(ids[0]), 1)] {
+            let exact = serde_json::to_vec(&first).unwrap().len()
+                + serde_json::to_vec(&last).unwrap().len();
+            for maximum in [exact, exact - 1] {
+                let mut host = Host::new(
+                    vec![response(json!([call(ids[0]), call(ids[1])])), final_response()],
+                    vec![first.clone(), last.clone()],
+                );
+                let limits = SamplingRunLimits::new(
+                    SamplingToolLoopLimits::default(),
+                    Duration::from_secs(1),
+                    maximum,
+                )
+                .unwrap();
+                let result = complete(run_sampling_tool_loop(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    request(),
+                    limits,
+                    &mut host,
+                ));
+                if maximum == exact {
+                    assert_eq!(result.unwrap().executed_tools, 2);
+                    assert_eq!(host.calls, ids);
+                    assert_eq!(host.approvals, 1);
+                    assert_eq!(host.requests.len(), 2);
+                } else {
+                    assert_eq!(result.err(), Some(SamplingRunError::ToolResultByteLimit));
+                    assert_eq!(host.calls, &ids[..executed_if_short]);
+                    assert_eq!(host.approvals, executed_if_short);
+                    assert_eq!(host.requests.len(), 1);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn conversation_capacity_stops_the_next_tool_before_a_known_overflow() {
+    with_cx(|cx, _, _| {
+        let calls = json!([call("a"), call("b")]);
+        for (first, executed_if_short) in [(empty_result("a"), 0), (answer("a"), 1)] {
+            let results = vec![first, empty_result("b")];
+            let mut next = serde_json::to_value(request()).unwrap();
+            let messages = next["messages"].as_array_mut().unwrap();
+            messages.push(json!({"role":"assistant","content":calls}));
+            messages.push(json!({"role":"user","content":results}));
+            let exact = serde_json::to_vec(&next).unwrap().len();
+            for maximum in [exact, exact - 1] {
+                let mut host = Host::new(
+                    vec![response(calls.clone()), final_response()],
+                    results.clone(),
+                );
+                let limits = SamplingRunLimits::new(
+                    SamplingToolLoopLimits::new(2, 2, maximum).unwrap(),
+                    Duration::from_secs(1),
+                    4096,
+                )
+                .unwrap();
+                let result = complete(run_sampling_tool_loop(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    request(),
+                    limits,
+                    &mut host,
+                ));
+                if maximum == exact {
+                    assert_eq!(result.unwrap().executed_tools, 2);
+                    assert_eq!(host.calls, ["a", "b"]);
+                    assert_eq!(host.requests[1], next);
+                } else {
+                    assert_eq!(
+                        result.err(),
+                        Some(SamplingRunError::Protocol(SamplingToolLoopError::ByteLimit))
+                    );
+                    assert_eq!(host.calls.len(), executed_if_short);
+                    assert_eq!(host.approvals, executed_if_short);
+                    assert_eq!(host.requests.len(), 1);
+                }
+            }
+        }
     });
 }
 
@@ -641,6 +992,37 @@ fn absolute_and_shorter_parent_deadlines_wake_pending_model_without_repolling_it
             assert_eq!(timer.pending_count(), 0);
         });
     }
+}
+
+#[test]
+fn factory_cancellation_drops_unpolled_model_approval_and_tool_futures() {
+    with_cx(|cx, _, timer| {
+        for stage in [
+            SamplingStage::Model,
+            SamplingStage::Approval,
+            SamplingStage::Tool,
+        ] {
+            let cancellation = McpRequestCancellation::new();
+            let mut host = two_calls();
+            host.cancel_after = Some(stage);
+            host.pending = Some(stage);
+            let result = complete(run_sampling_tool_loop(
+                &cx,
+                &cancellation,
+                request(),
+                SamplingRunLimits::default(),
+                &mut host,
+            ));
+            assert_eq!(result.err(), Some(SamplingRunError::Cancelled));
+            assert!(cancellation.is_cancel_requested());
+            assert_eq!(host.drops.load(Ordering::SeqCst), 1);
+            assert_eq!(host.polls.load(Ordering::SeqCst), 0);
+            assert_eq!(host.requests.len(), 1);
+            assert_eq!(host.approvals, usize::from(stage != SamplingStage::Model));
+            assert_eq!(host.calls.len(), usize::from(stage == SamplingStage::Tool));
+            assert_eq!(timer.pending_count(), 0);
+        }
+    });
 }
 
 #[test]
@@ -861,6 +1243,61 @@ mod embedded_inputs {
     }
 
     #[test]
+    fn later_token_or_priority_refusal_precedes_every_model_callback() {
+        with_cx(|cx, _, timer| {
+            let conversation = SamplingToolLoopLimits::default()
+                .with_max_tokens_per_call(100)
+                .unwrap();
+            let run = SamplingRunLimits::new(conversation, Duration::from_secs(1), 4096).unwrap();
+            let token_error = SamplingInputError::Run(SamplingRunError::Protocol(
+                SamplingToolLoopError::TokenLimit,
+            ));
+            for (tokens, priority, expected) in [
+                (100, "1e-200", None),
+                (101, "1e-200", Some(token_error)),
+                (100, "1e-1000", Some(SamplingInputError::InvalidInput)),
+            ] {
+                let first = plain_descriptor();
+                let mut later = first.clone();
+                later["params"]["maxTokens"] = json!(tokens);
+                let value = serde_json::from_str::<Value>(priority).unwrap();
+                later["params"]["modelPreferences"] = json!({"costPriority":value});
+                let raw = format!(r#"{{"first":{first},"later":{later}}}"#);
+                let input = challenge(Some(&raw), Some("retained"));
+                let mut host = Host::new(vec![final_response(), final_response()], vec![]);
+                let resolved = complete(resolve_sampling_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    input.clone(),
+                    RequestId::Number(73),
+                    limits(run, 2, 1),
+                    &mut host,
+                ));
+                if let Some(error) = expected {
+                    assert_eq!(resolved.err(), Some(error));
+                    assert!(host.requests.is_empty());
+                    assert_eq!(host.models.len(), 2);
+                } else {
+                    let replies = resolved.unwrap().input_responses.unwrap();
+                    replies.validate_against_input_required(&input).unwrap();
+                    assert_eq!(host.requests.len(), 2);
+                    assert!(host.models.is_empty());
+                    assert_eq!(host.requests[1]["maxTokens"], 100);
+                    assert!(
+                        host.requests[1]["modelPreferences"]["costPriority"]
+                            .as_f64()
+                            .is_some_and(|cost| cost > 0.0)
+                    );
+                }
+                assert_eq!(host.approvals, 0);
+                assert!(host.calls.is_empty());
+                assert_eq!(timer.pending_count(), 0);
+            }
+        });
+    }
+
+    #[test]
     fn later_unsupported_or_invalid_descriptors_refuse_before_the_first_model_call() {
         with_cx(|cx, _, _| {
             for (later, expected) in [
@@ -988,10 +1425,47 @@ mod embedded_inputs {
     }
 
     #[test]
+    fn malformed_later_media_prevents_disclosure_of_earlier_inputs() {
+        with_cx(|cx, _, _| {
+            for data in ["YQ==", "Y?=="] {
+                let mut later = plain_descriptor();
+                let image = json!({"type":"image","mimeType":"image/png","data":data});
+                later["params"]["messages"][0]["content"] = image.clone();
+                let raw = format!(r#"{{"first":{},"later":{later}}}"#, descriptor());
+                let mut host = Host::new(vec![final_response(), final_response()], vec![]);
+                let result = complete(resolve_sampling_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    challenge(Some(&raw), None),
+                    RequestId::Number(71),
+                    SamplingInputLimits::default(),
+                    &mut host,
+                ));
+                if data == "YQ==" {
+                    assert_eq!(result.unwrap().input_responses.unwrap().len(), 2);
+                    assert_eq!(host.requests.len(), 2);
+                    assert_eq!(host.requests[1]["messages"][0]["content"], image);
+                } else {
+                    assert_eq!(result.err(), Some(SamplingInputError::InvalidInput));
+                    assert!(host.requests.is_empty());
+                }
+                assert_eq!(host.approvals, 0);
+                assert!(host.calls.is_empty());
+            }
+        });
+    }
+
+    #[test]
     fn malformed_sampling_presence_in_a_later_sibling_prevents_all_host_callbacks() {
         with_cx(|cx, _, _| {
             let first = plain_descriptor();
             let mut invalid = vec![json!({"method":"sampling/createMessage","params":[]})];
+            for field in ["annotations", "_meta"] {
+                let mut later = first.clone();
+                later["params"]["messages"][0]["content"][field] = Value::Null;
+                invalid.push(later);
+            }
             for field in ["tools", "toolChoice", "includeContext"] {
                 let mut later = first.clone();
                 later["params"][field] = Value::Null;
@@ -1111,6 +1585,192 @@ mod embedded_inputs {
         });
     }
 
+    fn optional_then_required() -> String {
+        let required = FinalEmbeddedInputRequest::Sampling(required_request());
+        format!(
+            r#"{{"first":{},"second":{}}}"#,
+            descriptor(),
+            serde_json::to_string(&required).unwrap()
+        )
+    }
+
+    #[test]
+    fn requested_tokens_reserve_each_siblings_own_model_cost() {
+        with_cx(|cx, _, timer| {
+            let mut later = required_request();
+            later.max_tokens = "17".parse().unwrap();
+            let later = FinalEmbeddedInputRequest::Sampling(later);
+            let later = serde_json::to_string(&later).unwrap();
+            let raw = format!(r#"{{"first":{},"later":{later}}}"#, descriptor());
+            // Later requires 2 x 17. First needs 100 to start and 100 more
+            // to consume its optional tool result.
+            for (maximum, started) in [(133, 0), (233, 1), (234, 4)] {
+                let mut host = Host::new(
+                    vec![
+                        response(call("a")),
+                        final_response(),
+                        response(call("b")),
+                        final_response(),
+                    ],
+                    vec![answer("a"), answer("b")],
+                );
+                let run = SamplingRunLimits::default().with_max_requested_tokens(maximum);
+                let input = challenge(Some(&raw), None);
+                let result = complete(resolve_sampling_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    input.clone(),
+                    RequestId::Number(81),
+                    limits(run, 4, 2),
+                    &mut host,
+                ));
+                assert_eq!(host.requests.len(), started);
+                if started == 4 {
+                    let replies = result.unwrap().input_responses.unwrap();
+                    replies.validate_against_input_required(&input).unwrap();
+                    assert_eq!(replies.len(), 2);
+                    assert_eq!(host.requests[2]["maxTokens"], 17);
+                    assert_eq!(host.approvals, 2);
+                    assert_eq!(host.calls, ["a", "b"]);
+                } else {
+                    assert_eq!(
+                        result.err(),
+                        Some(SamplingInputError::Run(SamplingRunError::RequestedTokenLimit))
+                    );
+                    assert_eq!(host.approvals, 0);
+                    assert!(host.calls.is_empty());
+                }
+                assert_eq!(timer.pending_count(), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn impossible_required_input_budget_prevents_the_first_model_call() {
+        with_cx(|cx, _, _| {
+            let size = serde_json::to_vec(&empty_result("b")).unwrap().len();
+            for (rounds, tools, bytes, error) in [
+                (3, 1, size, None),
+                (2, 1, size, Some(SamplingInputError::ModelRoundLimit)),
+                (3, 0, size, Some(SamplingInputError::ToolCallLimit)),
+                (3, 1, size - 1, Some(SamplingInputError::ToolResultByteLimit)),
+            ] {
+                let run = SamplingRunLimits::new(
+                    SamplingToolLoopLimits::default(),
+                    Duration::from_secs(1),
+                    bytes,
+                )
+                .unwrap();
+                let mut host = Host::new(
+                    vec![final_response(), response(call("b")), final_response()],
+                    vec![empty_result("b")],
+                );
+                let result = complete(resolve_sampling_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    challenge(Some(&optional_then_required()), None),
+                    RequestId::Number(57),
+                    limits(run, rounds, tools),
+                    &mut host,
+                ));
+                if let Some(error) = error {
+                    assert_eq!(result.err(), Some(error));
+                    assert!(host.requests.is_empty());
+                    assert_eq!(host.approvals, 0);
+                    assert!(host.calls.is_empty());
+                } else {
+                    assert_eq!(result.unwrap().input_responses.unwrap().len(), 2);
+                    assert_eq!(host.requests.len(), 3);
+                    assert_eq!(host.approvals, 1);
+                    assert_eq!(host.calls, ["b"]);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn required_sibling_reserves_round_tool_and_result_bytes_before_an_optional_batch() {
+        with_cx(|cx, _, _| {
+            let exact = 2 * serde_json::to_vec(&empty_result("a")).unwrap().len();
+            for (rounds, tools, bytes, error) in [
+                (4, 2, exact, None),
+                (3, 2, exact, Some(SamplingInputError::ModelRoundLimit)),
+                (4, 1, exact, Some(SamplingInputError::ToolCallLimit)),
+                (4, 2, exact - 1, Some(SamplingInputError::ToolResultByteLimit)),
+            ] {
+                let run = SamplingRunLimits::new(
+                    SamplingToolLoopLimits::default(),
+                    Duration::from_secs(1),
+                    bytes,
+                )
+                .unwrap();
+                let mut host = Host::new(
+                    vec![
+                        response(call("a")),
+                        final_response(),
+                        response(call("b")),
+                        final_response(),
+                    ],
+                    vec![empty_result("a"), empty_result("b")],
+                );
+                let result = complete(resolve_sampling_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    challenge(Some(&optional_then_required()), None),
+                    RequestId::Number(58),
+                    limits(run, rounds, tools),
+                    &mut host,
+                ));
+                if let Some(error) = error {
+                    assert_eq!(result.err(), Some(error));
+                    assert_eq!(host.requests.len(), 1);
+                    assert_eq!(host.approvals, 0);
+                    assert!(host.calls.is_empty());
+                } else {
+                    assert_eq!(result.unwrap().input_responses.unwrap().len(), 2);
+                    assert_eq!(host.requests.len(), 4);
+                    assert_eq!(host.approvals, 2);
+                    assert_eq!(host.calls, ["a", "b"]);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn tool_approval_reserves_a_model_round_per_later_input() {
+        with_cx(|cx, _, _| {
+            for rounds in [2, 3] {
+                let mut host = Host::new(
+                    vec![response(call("a")), final_response(), final_response()],
+                    vec![answer("a")],
+                );
+                let result = complete(resolve_sampling_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    challenge(Some(&two_inputs()), None),
+                    RequestId::Number(58),
+                    limits(SamplingRunLimits::default(), rounds, 1),
+                    &mut host,
+                ));
+                if rounds == 2 {
+                    assert_eq!(result.err(), Some(SamplingInputError::ModelRoundLimit));
+                    assert_eq!(host.requests.len(), 1);
+                    assert_eq!(host.approvals, 0);
+                    assert!(host.calls.is_empty());
+                } else {
+                    assert_eq!(result.unwrap().input_responses.unwrap().len(), 2);
+                    assert_eq!(host.requests.len(), 3);
+                    assert_eq!(host.approvals, 1);
+                    assert_eq!(host.calls, ["a"]);
+                }
+            }
+        });
+    }
+
     #[test]
     fn global_model_budget_stops_a_tool_batch_that_cannot_have_its_results_consumed() {
         with_cx(|cx, _, _| {
@@ -1161,6 +1821,50 @@ mod embedded_inputs {
             assert_eq!(error, SamplingInputError::ToolCallLimit);
             assert_eq!(host.approvals, 1);
             assert_eq!(host.calls, ["a"]);
+        });
+    }
+
+    #[test]
+    fn later_input_with_no_result_capacity_cannot_start_its_tool() {
+        with_cx(|cx, _, _| {
+            let one = serde_json::to_vec(&answer("a")).unwrap().len();
+            for maximum in [2 * one, one] {
+                let run = SamplingRunLimits::new(
+                    SamplingToolLoopLimits::default(),
+                    Duration::from_secs(1),
+                    maximum,
+                )
+                .unwrap();
+                let mut host = Host::new(
+                    vec![
+                        response(call("a")),
+                        final_response(),
+                        response(call("b")),
+                        final_response(),
+                    ],
+                    vec![answer("a"), answer("b")],
+                );
+                let result = complete(resolve_sampling_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    challenge(Some(&two_inputs()), None),
+                    RequestId::Number(60),
+                    limits(run, 4, 2),
+                    &mut host,
+                ));
+                if maximum == one {
+                    assert_eq!(result.err(), Some(SamplingInputError::ToolResultByteLimit));
+                    assert_eq!(host.calls, ["a"]);
+                    assert_eq!(host.approvals, 1);
+                    assert_eq!(host.requests.len(), 3);
+                } else {
+                    assert!(result.is_ok());
+                    assert_eq!(host.calls, ["a", "b"]);
+                    assert_eq!(host.approvals, 2);
+                    assert_eq!(host.requests.len(), 4);
+                }
+            }
         });
     }
 
@@ -1243,6 +1947,51 @@ mod embedded_inputs {
     }
 
     #[test]
+    fn minimum_reply_budget_precedes_sampling_and_protects_later_keys() {
+        with_cx(|cx, _, _| {
+            let smallest: FinalCreateMessageResult = serde_json::from_value(json!({
+                "role":"assistant","model":"","content":{"type":"text","text":""}
+            }))
+            .unwrap();
+            for (first, calls_if_short) in [(smallest.clone(), 0), (final_response(), 1)] {
+                let expected = json!({"z/first~\n":first,"a-second":smallest});
+                let exact = serde_json::to_vec(&expected).unwrap().len();
+                for maximum in [exact, exact - 1] {
+                    let limits = SamplingInputLimits::new(
+                        SamplingRunLimits::default(),
+                        2,
+                        2,
+                        0,
+                        4096,
+                        maximum,
+                    )
+                    .unwrap();
+                    let mut host = Host::new(vec![first.clone(), smallest.clone()], vec![]);
+                    let result = complete(resolve_sampling_inputs(
+                        &cx,
+                        &McpRequestCancellation::new(),
+                        &all(),
+                        challenge(Some(&two_inputs()), None),
+                        RequestId::Number(63),
+                        limits,
+                        &mut host,
+                    ));
+                    if maximum == exact {
+                        let responses = result.unwrap().input_responses.unwrap();
+                        assert_eq!(serde_json::to_value(responses).unwrap(), expected);
+                        assert_eq!(host.requests.len(), 2);
+                    } else {
+                        assert_eq!(result.err(), Some(SamplingInputError::ReplyByteLimit));
+                        assert_eq!(host.requests.len(), calls_if_short);
+                    }
+                    assert_eq!(host.approvals, 0);
+                    assert!(host.calls.is_empty());
+                }
+            }
+        });
+    }
+
+    #[test]
     fn aggregate_reply_limit_counts_escaped_keys_and_map_framing_exactly() {
         with_cx(|cx, _, _| {
             let expected = format!(
@@ -1278,10 +2027,53 @@ mod embedded_inputs {
     }
 
     #[test]
+    fn later_model_crossing_the_batch_deadline_cannot_request_tool_approval() {
+        with_cx(|cx, clock, timer| {
+            for elapsed in [1_999_999, 2_000_000] {
+                let mut host = Host::new(
+                    vec![final_response(), response(call("b")), final_response()],
+                    vec![answer("b")],
+                );
+                host.model_times = Some((clock.clone(), vec![3_000_000, elapsed]));
+                let run = SamplingRunLimits::new(
+                    SamplingToolLoopLimits::default(),
+                    Duration::from_millis(5),
+                    4096,
+                )
+                .unwrap();
+                let result = complete(resolve_sampling_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    challenge(Some(&two_inputs()), None),
+                    RequestId::Number(64),
+                    limits(run, 3, 1),
+                    &mut host,
+                ));
+                if elapsed == 2_000_000 {
+                    assert_eq!(
+                        result.err(),
+                        Some(SamplingInputError::Run(SamplingRunError::TimedOut))
+                    );
+                    assert_eq!(host.requests.len(), 2);
+                    assert_eq!(host.approvals, 0);
+                    assert!(host.calls.is_empty());
+                } else {
+                    assert_eq!(result.unwrap().input_responses.unwrap().len(), 2);
+                    assert_eq!(host.requests.len(), 3);
+                    assert_eq!(host.approvals, 1);
+                    assert_eq!(host.calls, ["b"]);
+                }
+                assert_eq!(timer.pending_count(), 0);
+            }
+        });
+    }
+
+    #[test]
     fn second_input_cannot_reset_the_whole_challenge_deadline() {
         with_cx(|cx, clock, timer| {
             let mut host = Host::new(vec![final_response(), final_response()], vec![]);
-            host.after_first_model = Some((clock.clone(), 3_000_000));
+            host.model_times = Some((clock.clone(), vec![3_000_000]));
             host.pending_model_index = Some(2);
             let cancellation = McpRequestCancellation::new();
             let original = all();

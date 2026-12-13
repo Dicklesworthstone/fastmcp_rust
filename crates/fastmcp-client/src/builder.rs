@@ -38,15 +38,14 @@ use std::time::{Duration, Instant};
 use asupersync::Cx;
 #[cfg(feature = "websocket-experimental")]
 use asupersync::io::{AsyncRead, AsyncWrite};
-use fastmcp_core::{McpContext, McpError, McpResult, SamplingRequest, SamplingRequestMessage};
+use fastmcp_core::{McpContext, McpError, McpResult};
 use fastmcp_protocol::extensions::{
     ClientExtensionDiscovery, ExtensionDescriptorRegistry, ExtensionSettingsCompatibilityResolver,
     McpAppsClientSettings,
 };
 use fastmcp_protocol::protocol_policy::ProtocolPolicy;
 use fastmcp_protocol::{
-    ClientCapabilities, ClientInfo, CreateMessageParams, CreateMessageResult, ListRootsResult,
-    Root, RootsCapability,
+    ClientCapabilities, ClientInfo, CreateMessageResult, ListRootsResult, Root, RootsCapability,
 };
 use fastmcp_transport::StdioTransport;
 #[cfg(feature = "websocket-experimental")]
@@ -580,9 +579,7 @@ impl ClientBuilder {
                                 "Sampling not available: client does not support sampling capability",
                             ));
                         }
-                        let response = inbound
-                            .sample_with_request(stdio_sampling_request_from_params(params)?)
-                            .await?;
+                        let response = inbound.sample_with_request(params.try_into()?).await?;
                         let stop_reason = response.stop_reason.as_wire_value().map(str::to_owned);
                         Ok(CreateMessageResult {
                             role: response.role.into(),
@@ -2060,58 +2057,6 @@ impl ClientBuilder {
     }
 }
 
-fn stdio_sampling_request_from_params(params: CreateMessageParams) -> McpResult<SamplingRequest> {
-    let max_tokens = params
-        .max_tokens
-        .as_i32()
-        .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(|| {
-            McpError::invalid_params("Stdio inbound sampling maxTokens must fit a u32 token budget")
-        })?;
-    let messages = params
-        .messages
-        .into_iter()
-        .map(|message| SamplingRequestMessage {
-            role: message.role.into(),
-            content: message.content.into(),
-        })
-        .collect();
-    let mut request = SamplingRequest::new(messages, max_tokens);
-    if let Some(system_prompt) = params.system_prompt {
-        request = request.with_system_prompt(system_prompt);
-    }
-    if let Some(temperature) = params.temperature {
-        request = request.with_temperature(temperature);
-    }
-    if !params.stop_sequences.is_empty() {
-        request = request.with_stop_sequences(params.stop_sequences);
-    }
-    request.model_preferences =
-        params
-            .model_preferences
-            .map(|preferences| fastmcp_core::SamplingModelPreferences {
-                hints: preferences
-                    .hints
-                    .into_iter()
-                    .map(|hint| fastmcp_core::SamplingModelHint { name: hint.name })
-                    .collect(),
-                cost_priority: preferences.cost_priority,
-                speed_priority: preferences.speed_priority,
-                intelligence_priority: preferences.intelligence_priority,
-            });
-    request.include_context = params.include_context.map(|context| match context {
-        fastmcp_protocol::IncludeContext::None => fastmcp_core::SamplingIncludeContext::None,
-        fastmcp_protocol::IncludeContext::ThisServer => {
-            fastmcp_core::SamplingIncludeContext::ThisServer
-        }
-        fastmcp_protocol::IncludeContext::AllServers => {
-            fastmcp_core::SamplingIncludeContext::AllServers
-        }
-    });
-    request.metadata = params.metadata;
-    Ok(request)
-}
-
 impl Default for ClientBuilder {
     fn default() -> Self {
         Self::new()
@@ -2121,7 +2066,8 @@ impl Default for ClientBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fastmcp_core::{McpErrorCode, block_on};
+    use fastmcp_core::{McpErrorCode, SamplingRequest, SamplingRequestMessage, block_on};
+    use fastmcp_protocol::CreateMessageParams;
 
     #[test]
     fn inbound_legacy_stdio_sampling_preserves_options_and_stop_reason() {
@@ -2193,9 +2139,10 @@ mod tests {
                         "provider": {"nested": [null, true, "kept"]},
                         "wide": 9007199254740993_u64
                     });
+                    let max_tokens = if with_options { u32::MAX } else { 12 };
                     let mut params = CreateMessageParams::new(
                         vec![fastmcp_protocol::SamplingMessage::user("sample")],
-                        fastmcp_protocol::JsonInteger::from(12_u64),
+                        fastmcp_protocol::JsonInteger::from(u64::from(max_tokens)),
                     )
                     .with_system_prompt("system")
                     .with_temperature(0.25)
@@ -2218,6 +2165,17 @@ mod tests {
                         });
                         params.metadata = Some(metadata.as_object().unwrap().clone());
                     }
+                    let mut oversized = params.clone();
+                    oversized.max_tokens =
+                        fastmcp_protocol::JsonInteger::from(u64::from(u32::MAX) + 1);
+                    let error = block_on(callback(
+                        &cx,
+                        crate::ReverseRequestCancellation::new(),
+                        oversized,
+                    ))
+                    .unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                    assert!(requests.lock().unwrap().is_empty());
                     let response = block_on(callback(
                         &cx,
                         crate::ReverseRequestCancellation::new(),
@@ -2239,7 +2197,7 @@ mod tests {
                         assert_eq!(recorded.len(), 1);
                         let request = &recorded[0];
                         assert_eq!(request.messages[0].text_content(), Some("sample"));
-                        assert_eq!(request.max_tokens, 12);
+                        assert_eq!(request.max_tokens, max_tokens);
                         assert_eq!(request.system_prompt.as_deref(), Some("system"));
                         assert_eq!(request.temperature, Some(0.25));
                         assert_eq!(request.stop_sequences, vec!["stop"]);

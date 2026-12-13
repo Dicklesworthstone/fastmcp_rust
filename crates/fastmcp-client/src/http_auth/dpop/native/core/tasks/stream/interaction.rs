@@ -25,7 +25,7 @@ use super::{
     ManagedCoreError, ManagedTaskEvent, Prepared, PreparedStream, Reply, TaskStreamDecoder,
     WaitBounds, check_live, progress_marker,
 };
-use crate::http_auth::dpop::native::within;
+use crate::http_auth::dpop::native::core::interaction::host::{host_bounds, resolve_host};
 use crate::http_auth::rpc::interaction::{
     ManagedInputReply, ManagedInteractionError, ManagedInteractionLimits, admit_challenge,
     admit_fresh_id, continuation_request, validate_initial,
@@ -270,10 +270,7 @@ impl DpopHttpClient {
             limits.inputs,
             limits.resolutions,
         )?;
-        if inputs.deadline() < bounds.deadline {
-            bounds.deadline = inputs.deadline();
-            bounds.terminal = DpopHttpError::TimedOut;
-        }
+        bounds = host_bounds(bounds, &mut inputs);
         loop {
             check_live(
                 cx,
@@ -347,12 +344,18 @@ impl DpopHttpClient {
                 Step::Input(input) => input,
             };
             let ids = conversation.next_ids(id_prefix)?;
-            let reply = within(cx, cancellation, &self.session, credential, bounds, async {
-                Ok(inputs
-                    .resolve(cx, (*input).clone(), ids.1.clone(), host)
-                    .await)
-            })
-            .await??;
+            let reply = resolve_host::<DpopTaskHostError, _>(
+                cx,
+                cancellation,
+                &self.session,
+                credential,
+                bounds,
+                &mut inputs,
+                &input,
+                ids.1.clone(),
+                host,
+            )
+            .await?;
             check_live(cx, cancellation, &self.session, credential, bounds)?;
             conversation.resume(&input, ids, reply)?;
             // A new idle allowance is per network round, never a new absolute

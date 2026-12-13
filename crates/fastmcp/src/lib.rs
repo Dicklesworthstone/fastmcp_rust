@@ -3580,6 +3580,20 @@ pub mod auto {
                 .map(|inner| Self { inner })
         }
 
+        /// Discovers the stdio catalog and limits forwarding to one verified owner.
+        /// Discovery remains shared. Configure `auth_provider` before registration.
+        #[cfg(feature = "proxy")]
+        pub fn as_proxy_for_owner(
+            self,
+            prefix: &str,
+            client: fastmcp_client::Client,
+            owner: crate::AuthContext,
+        ) -> McpResult<Self> {
+            self.inner
+                .as_proxy_for_owner(prefix, client, owner)
+                .map(|inner| Self { inner })
+        }
+
         /// Registers a prefixed proxy with a trusted finite Task retention contract.
         #[cfg(all(feature = "proxy", feature = "tasks"))]
         pub fn as_proxy_with_task_retention(
@@ -3633,6 +3647,22 @@ pub mod auto {
         ) -> McpResult<Self> {
             self.inner
                 .as_proxy_typed(prefix, client, catalog)
+                .map(|inner| Self { inner })
+        }
+
+        /// Restricts forwarding to one verified session owner in the selected era.
+        /// Discovery remains shared. Configure `auth_provider` before registration.
+        #[cfg(feature = "proxy")]
+        pub fn as_proxy_typed_for_owner(
+            self,
+            prefix: &str,
+            client: crate::ProxyClient,
+            catalog: crate::ProxyTypedCatalog,
+            generation: u64,
+            owner: crate::AuthContext,
+        ) -> McpResult<Self> {
+            self.inner
+                .as_proxy_typed_for_owner(prefix, client, catalog, generation, owner)
                 .map(|inner| Self { inner })
         }
 
@@ -11624,6 +11654,20 @@ pub mod modern {
                 .map(|inner| Self { inner })
         }
 
+        /// Discovers the final stdio catalog and limits forwarding to one verified owner.
+        /// Discovery remains shared. Configure `auth_provider` before registration.
+        #[cfg(feature = "proxy")]
+        pub fn as_proxy_for_owner(
+            self,
+            prefix: &str,
+            client: Client,
+            owner: crate::AuthContext,
+        ) -> McpResult<Self> {
+            self.inner
+                .as_proxy_for_owner(prefix, client.inner, owner)
+                .map(|inner| Self { inner })
+        }
+
         /// Registers a prefixed final proxy with a trusted finite Task retention contract.
         #[cfg(all(feature = "proxy", feature = "tasks"))]
         pub fn as_proxy_with_task_retention(
@@ -11689,6 +11733,27 @@ pub mod modern {
             }
             self.inner
                 .as_proxy_typed(prefix, client, catalog)
+                .map(|inner| Self { inner })
+        }
+
+        /// Restricts exact-final forwarding to one verified session owner.
+        /// Discovery remains shared. Configure `auth_provider` before registration.
+        #[cfg(feature = "proxy")]
+        pub fn as_proxy_typed_for_owner(
+            self,
+            prefix: &str,
+            client: crate::ProxyClient,
+            catalog: crate::ProxyTypedCatalog,
+            generation: u64,
+            owner: crate::AuthContext,
+        ) -> McpResult<Self> {
+            if catalog.era()? != fastmcp_protocol::protocol_policy::ProtocolEra::Modern2026 {
+                return Err(McpError::invalid_request(
+                    "ModernOnly facade rejects an exact-2024 typed proxy catalog",
+                ));
+            }
+            self.inner
+                .as_proxy_typed_for_owner(prefix, client, catalog, generation, owner)
                 .map(|inner| Self { inner })
         }
 
@@ -13076,6 +13141,20 @@ pub mod legacy_2024 {
                 .map(|inner| Self { inner })
         }
 
+        /// Discovers the exact-2024 stdio catalog and limits forwarding to one verified owner.
+        /// Discovery remains shared. Configure `auth_provider` before registration.
+        #[cfg(feature = "proxy")]
+        pub fn as_proxy_for_owner(
+            self,
+            prefix: &str,
+            client: Client,
+            owner: crate::AuthContext,
+        ) -> McpResult<Self> {
+            self.inner
+                .as_proxy_for_owner(prefix, client.inner, owner)
+                .map(|inner| Self { inner })
+        }
+
         /// Registers an unprefixed proxy from this facade's sealed exact-2024 client.
         #[cfg(feature = "proxy")]
         pub fn as_proxy_raw(self, client: Client) -> McpResult<Self> {
@@ -13116,6 +13195,27 @@ pub mod legacy_2024 {
             }
             self.inner
                 .as_proxy_typed(prefix, client, catalog)
+                .map(|inner| Self { inner })
+        }
+
+        /// Restricts exact-2024 forwarding to one verified session owner.
+        /// Discovery remains shared. Configure `auth_provider` before registration.
+        #[cfg(feature = "proxy")]
+        pub fn as_proxy_typed_for_owner(
+            self,
+            prefix: &str,
+            client: crate::ProxyClient,
+            catalog: crate::ProxyTypedCatalog,
+            generation: u64,
+            owner: crate::AuthContext,
+        ) -> McpResult<Self> {
+            if catalog.era()? != fastmcp_protocol::protocol_policy::ProtocolEra::Legacy2024 {
+                return Err(McpError::invalid_request(
+                    "LegacyOnly facade rejects an exact-final typed proxy catalog",
+                ));
+            }
+            self.inner
+                .as_proxy_typed_for_owner(prefix, client, catalog, generation, owner)
                 .map(|inner| Self { inner })
         }
 

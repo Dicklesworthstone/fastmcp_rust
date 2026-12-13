@@ -2248,6 +2248,11 @@ fn e2e_cli_operations_http_resume_preserves_absent_state_and_state_only_results(
             r#"{"roots":{"roots":[]},"approval":{"action":"decline"}}"#,
             true,
         ),
+        (
+            OPERATION_INPUT_REQUIRED,
+            r#"{"approval":{"action":"accept","content":{"approved":true}}}"#,
+            true,
+        ),
     ] {
         let (_result_file, result_path) = operation_json_file(challenge.as_bytes());
         let (_responses_file, responses_path) = operation_json_file(answers.as_bytes());
@@ -2326,6 +2331,14 @@ fn e2e_cli_operations_resume_rejects_invalid_inputs_before_contact() {
             (OPERATION_INPUT_REQUIRED, "[]"),
             (
                 OPERATION_INPUT_REQUIRED,
+                r#"{"approval":{"action":"accept","content":{"approved":{"\u0024serde_json::private::RawValue":"true"}}}}"#,
+            ),
+            (
+                r#"{"resultType":"input_required","requestState":{"$serde_json::private::RawValue":"\"resume-private\""}}"#,
+                "{}",
+            ),
+            (
+                OPERATION_INPUT_REQUIRED,
                 r#"{"unrequested-private":{"roots":[]}}"#,
             ),
             (
@@ -2333,6 +2346,10 @@ fn e2e_cli_operations_resume_rejects_invalid_inputs_before_contact() {
                 r#"{"roots":{"action":"decline"}}"#,
             ),
             (OPERATION_INPUT_REQUIRED, r#"{"approval":{"roots":[]}}"#),
+            (
+                OPERATION_INPUT_REQUIRED,
+                r#"{"approval":{"action":"accept","content":{"approved":"resume-private"}}}"#,
+            ),
             (
                 OPERATION_INPUT_REQUIRED,
                 r#"{"roots":{"roots":[]},"roots":{"roots":[]}}"#,
@@ -2647,6 +2664,39 @@ fn e2e_cli_operations_http_invoke_read_and_prompt_once() {
 }
 
 #[test]
+fn e2e_cli_operations_refuse_ambiguous_result_values() {
+    for (reading, accepted) in [
+        (r#"{"label":"$serde_json::private::Number","amount":1.2300}"#, true),
+        (r#"{"\u0024serde_json::private::Number":"123"}"#, false),
+        (r#"{"$serde_json::private::RawValue":"123"}"#, false),
+        (r#"{"a":1,"$serde_json::private::Number":"123"}"#, false),
+    ] {
+        let result = format!(
+            r#"{{"resultType":"complete","content":[],"structuredContent":{{"reading":{reading}}}}}"#
+        );
+        let stdio = run_stdio_operation_fixture("call", "echo", Some("{}"), "result", &result);
+        let stdio_wire = observed_protocol_wire(&stdio);
+        let (http, http_wire) =
+            run_http_operation_fixture("call", "echo", Some("{}"), "result", &result, true);
+        for (output, wire) in [(stdio, stdio_wire), (http, http_wire)] {
+            assert_eq!(wire.len(), 2, "one discovery and one call only");
+            assert_eq!(wire[1]["method"], "tools/call");
+            assert_eq!(output.status.success(), accepted, "{}", stderr_str(&output));
+            let rendered: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            if accepted {
+                let value = &rendered["structuredContent"]["reading"];
+                assert_eq!(value["label"], "$serde_json::private::Number");
+                assert_eq!(value["amount"].to_string(), "1.2300");
+            } else {
+                assert_eq!(rendered["exitCode"], 1);
+                assert!(rendered.get("structuredContent").is_none());
+                assert!(!stdout_str(&output).contains("$serde_json"));
+            }
+        }
+    }
+}
+
+#[test]
 fn e2e_cli_operations_refuse_invalid_arguments_and_resource_before_contact() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -2664,6 +2714,21 @@ fn e2e_cli_operations_refuse_invalid_arguments_and_resource_before_contact() {
         ),
         ("call", "echo", Some("[]")),
         ("call", "echo", Some("null")),
+        (
+            "call",
+            "echo",
+            Some(r#"{"nested":{"\u0024serde_json::private::Number":"123"}}"#),
+        ),
+        (
+            "call",
+            "echo",
+            Some(r#"{"nested":[{"$serde_json::private::RawValue":"\"opaque-first\""}]}"#),
+        ),
+        (
+            "prompt",
+            "greeting",
+            Some(r#"{"name":{"$serde_json::private::RawValue":"\"opaque-second\""}}"#),
+        ),
         ("prompt", "greeting", Some(r#"{"name":7}"#)),
         ("read", "relative/resource", None),
     ] {
@@ -2851,7 +2916,10 @@ fn e2e_cli_operations_argument_file_admission_preserves_input_and_refuses_duplic
         )
         .expect("anonymous regular argument file"),
     );
-    file.write_all(br#"{"message":"from-file"}"#).unwrap();
+    file.write_all(
+        br#"{"message":"from-file","label":"$serde_json::private::Number","amount":1.2300}"#,
+    )
+    .unwrap();
     let path = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
     let args = [
         "call",
@@ -2879,22 +2947,29 @@ fn e2e_cli_operations_argument_file_admission_preserves_input_and_refuses_duplic
     ];
     let output = run_cli(&args);
     assert!(output.status.success(), "{}", stderr_str(&output));
-    assert_eq!(
-        observed_protocol_wire(&output)[1]["params"]["arguments"]["message"],
-        "from-file"
-    );
-    file.set_len(0).unwrap();
-    file.rewind().unwrap();
-    file.write_all(br#"{"message":"from-file","message":"duplicate-private"}"#)
-        .unwrap();
-    let refused = run_cli(&args);
-    assert!(!refused.status.success());
-    assert!(
-        observed_protocol_wire(&refused).is_empty(),
-        "duplicate file input must be rejected before spawn/discovery"
-    );
-    assert!(!stdout_str(&refused).contains("duplicate-private"));
-    assert!(!stderr_str(&refused).contains("duplicate-private"));
+    let wire = observed_protocol_wire(&output);
+    assert_eq!(wire.len(), 2);
+    let arguments = &wire[1]["params"]["arguments"];
+    assert_eq!(arguments["message"], "from-file");
+    assert_eq!(arguments["label"], "$serde_json::private::Number");
+    assert_eq!(arguments["amount"].to_string(), "1.2300");
+    for invalid in [
+        r#"{"message":"from-file","message":"duplicate-private"}"#,
+        r#"{"message":{"\u0024serde_json::private::Number":"123"}}"#,
+        r#"{"message":{"$serde_json::private::RawValue":"\"duplicate-private\""}}"#,
+    ] {
+        file.set_len(0).unwrap();
+        file.rewind().unwrap();
+        file.write_all(invalid.as_bytes()).unwrap();
+        let refused = run_cli(&args);
+        assert!(!refused.status.success());
+        assert!(
+            observed_protocol_wire(&refused).is_empty(),
+            "ambiguous file input must be rejected before spawn/discovery"
+        );
+        assert!(!stdout_str(&refused).contains("duplicate-private"));
+        assert!(!stderr_str(&refused).contains("duplicate-private"));
+    }
     let refused = run_cli(&[
         "call",
         "echo",

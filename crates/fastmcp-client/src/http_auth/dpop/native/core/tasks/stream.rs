@@ -26,6 +26,7 @@ use super::{
     ManagedCoreLimits, ManagedTaskEvent, ModernHttpRequest, Prepared, Reply, WaitBounds,
     check_live,
 };
+use crate::http_auth::managed::tasks::decode_stream_result;
 use crate::http_auth::rpc::admit_http_notification;
 
 pub(super) struct TaskStreamDecoder {
@@ -110,11 +111,12 @@ impl StreamDecoder for TaskStreamDecoder {
         }
         // Raw duplicate/batch admission precedes both method decoding and any
         // progress/quota mutation. No rejected frame can spend or rewind state.
-        let message = decode_strict_jsonrpc_message(frame, maximum)
+        let (message, source) = JsonRpcMessage::decode_strict_with_source(frame, maximum)
             .map_err(|_| ManagedCoreError::InvalidResponse)?;
         let event = match message {
-            JsonRpcMessage::Response(_) => {
-                let result = self.reply.decode(&self.id, frame, maximum)?;
+            JsonRpcMessage::Response(response) => {
+                let result = decode_stream_result(&self.reply, response, source, &self.id)
+                    .map_err(super::DpopTasksError::from)?;
                 self.terminal = true;
                 StreamEvent::Result(result)
             }
@@ -126,7 +128,7 @@ impl StreamDecoder for TaskStreamDecoder {
                     return Err(ManagedCoreError::NotificationLimit.into());
                 }
                 let notification = admit_http_notification(
-                    frame,
+                    source,
                     &request,
                     self.progress.as_ref(),
                     self.last_progress.as_ref(),

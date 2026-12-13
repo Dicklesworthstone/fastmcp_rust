@@ -16,9 +16,11 @@ use fastmcp_protocol::{
 use super::{
     CompletedStream, CoreDecoder, DpopCoreError, DpopCredential, DpopHttpClient, DpopHttpError,
     DpopStreamError, DpopStreamLimits, Idle, Lifetime, ManagedCoreError, ModernHttpRequest,
-    PreparedStream, SseLimits, WaitBounds, check_live, prepare, with_caller, within,
+    PreparedStream, SseLimits, WaitBounds, check_live, prepare, with_caller,
 };
-use crate::http_auth::dpop::native::core::interaction::host::{DpopHostError, DpopHostResult};
+use crate::http_auth::dpop::native::core::interaction::host::{
+    DpopHostError, DpopHostResult, host_bounds, resolve_host,
+};
 use crate::http_auth::rpc::interaction::{
     ManagedInputReply, ManagedInteractionError, ManagedInteractionLimits, admit_challenge,
     admit_fresh_id, continuation_request, input_required, validate_initial,
@@ -262,7 +264,7 @@ impl DpopHttpClient {
     {
         let first_id = request_id(&id_prefix, 0)?;
         let timeout = self.policy.timeout.min(limits.interaction.core().timeout());
-        let mut bounds = WaitBounds::new(cx, timeout, credential)?;
+        let bounds = WaitBounds::new(cx, timeout, credential)?;
         check_live(cx, cancellation, &self.session, credential, bounds)?;
         let mut inputs = CoreInputSession::new(
             cx,
@@ -271,10 +273,7 @@ impl DpopHttpClient {
             limits.inputs,
             limits.resolutions,
         )?;
-        if inputs.deadline() < bounds.deadline {
-            bounds.deadline = inputs.deadline();
-            bounds.terminal = DpopHttpError::TimedOut;
-        }
+        let bounds = host_bounds(bounds, &mut inputs);
         let mut conversation = Conversation::new(request, first_id, limits.interaction)?;
         loop {
             let idle = Idle::new(cx.now(), limits.stream.idle);
@@ -322,12 +321,18 @@ impl DpopHttpClient {
             admit_fresh_id(&conversation.used_ids, &next_id)?;
             // Only the trusted input engine receives the opaque wire challenge.
             // The application's host sees preflighted descriptors, never state.
-            let reply = within(cx, cancellation, &self.session, credential, bounds, async {
-                Ok(inputs
-                    .resolve(cx, input.as_ref().clone(), next_id, host)
-                    .await)
-            })
-            .await??;
+            let reply = resolve_host::<DpopStreamHostError, _>(
+                cx,
+                cancellation,
+                &self.session,
+                credential,
+                bounds,
+                &mut inputs,
+                &input,
+                next_id,
+                host,
+            )
+            .await?;
             check_live(cx, cancellation, &self.session, credential, bounds)?;
             conversation.resume(&input, reply)?;
         }

@@ -8,7 +8,6 @@
 //! subscription owner releases its body on the first valid terminal signal.
 
 mod termination;
-use termination::TerminalDecoder;
 
 use asupersync::Cx;
 use fastmcp_core::McpRequestCancellation;
@@ -16,32 +15,9 @@ use fastmcp_protocol::{CoreResult, FinalSubscriptionsListenParams, RequestId, Se
 
 use super::{
     DpopCredential, DpopHttpClient, DpopStreamError, DpopStreamLimits, Idle, Lifetime,
-    PreparedStream, StreamDecoder, StreamEvent, WaitBounds, with_caller,
+    PreparedStream, WaitBounds, with_caller,
 };
-use crate::http_auth::rpc::subscription::{SubscriptionDecoder, prepare_bounded};
-
-impl StreamDecoder for SubscriptionDecoder {
-    type Terminal = CoreResult;
-
-    fn admit(
-        &mut self,
-        frame: &[u8],
-        allow_notification: bool,
-    ) -> Result<StreamEvent<CoreResult>, DpopStreamError> {
-        if !allow_notification {
-            // A finite JSON response can report a correlated refusal, never
-            // establish a subscription or pretend it delivered an SSE ack.
-            return Err(self.json_error(frame).into());
-        }
-        SubscriptionDecoder::admit(self, frame)
-            .map(StreamEvent::from)
-            .map_err(DpopStreamError::from)
-    }
-
-    fn usage(&self) -> (usize, usize) {
-        SubscriptionDecoder::usage(self)
-    }
-}
+use crate::http_auth::rpc::subscription::prepare_bounded;
 
 impl DpopHttpClient {
     /// Opens one authenticated core `subscriptions/listen` POST and delivers
@@ -104,11 +80,10 @@ impl DpopHttpClient {
         let (wire, decoder) = prepare_bounded(
             self.resource().as_str(),
             params,
-            request_id.clone(),
+            request_id,
             limits.core,
             self.policy.max_body_bytes,
         )?;
-        let decoder = TerminalDecoder::new(decoder, request_id, limits.core);
         self.execute_prepared_core_stream(
             cx,
             cancellation,
@@ -145,8 +120,9 @@ mod tests {
 
     use super::super::{
         CoreDecoder, DpopCoreError, DpopHttpError, DpopSession, ManagedCoreError,
-        ManagedCoreLimits, ModernHttpResponseKind, Reader,
+        ManagedCoreLimits, ModernHttpResponseKind, Reader, StreamDecoder, StreamEvent,
     };
+    use crate::http_auth::rpc::subscription::SubscriptionDecoder;
 
     mod termination;
 
@@ -214,7 +190,7 @@ mod tests {
         kind: ModernHttpResponseKind,
         requested: Value,
         limits: DpopStreamLimits,
-    ) -> Reader<TerminalDecoder> {
+    ) -> Reader<SubscriptionDecoder> {
         let (_, decoder) = prepare_bounded(
             TARGET,
             params(requested),
@@ -223,13 +199,37 @@ mod tests {
             8192,
         )
         .unwrap();
-        Reader::new(
-            kind,
-            TerminalDecoder::new(decoder, RequestId::Number(7), limits.core),
-            limits,
-            32768,
-        )
-        .unwrap()
+        Reader::new(kind, decoder, limits, 32768).unwrap()
+    }
+
+    #[test]
+    fn cancelled_stream_rejects_finite_and_sse_suffixes_without_charging() {
+        let mut reader = reader(ModernHttpResponseKind::Sse, filter(), limits());
+        let decoder = &mut reader.decoder;
+        let accepted = ack(json!(7), filter());
+        let cancel = notification(json!(7), "notifications/cancelled", json!({"requestId":7}));
+        assert!(matches!(
+            StreamDecoder::admit(decoder, accepted.as_bytes(), true),
+            Ok(StreamEvent::Notification(_))
+        ));
+        assert!(matches!(
+            StreamDecoder::admit(decoder, cancel.as_bytes(), true),
+            Ok(StreamEvent::Result(Err(
+                DpopStreamError::SubscriptionCancelled
+            )))
+        ));
+        let usage = (accepted.len() + cancel.len(), 1);
+        assert_eq!(decoder.usage(), usage);
+        let refusal = br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"late"}}"#;
+        for allow_notification in [false, true] {
+            assert!(matches!(
+                StreamDecoder::admit(decoder, refusal, allow_notification),
+                Err(DpopStreamError::Core(DpopCoreError::Protocol(
+                    ManagedCoreError::InvalidResponse
+                )))
+            ));
+            assert_eq!(decoder.usage(), usage);
+        }
     }
 
     fn fixture(f: impl FnOnce(&Lifetime<'_>, &Arc<VirtualClock>)) {

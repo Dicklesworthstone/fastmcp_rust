@@ -12,20 +12,13 @@ use std::fmt;
 
 use asupersync::{Cx, Time};
 use fastmcp_core::McpRequestCancellation;
-use fastmcp_protocol::common_types::SamplingContentBlock;
-use fastmcp_protocol::{
-    CoreRequest, FinalCreateMessageResult, FinalEmbeddedCreateMessageParams,
-    FinalEmbeddedElicitationResult, FinalEmbeddedFormElicitationParams,
-    FinalEmbeddedRootsListParams, FinalEmbeddedRootsListResult, FinalEmbeddedUrlElicitationParams,
-    InputRequiredResult, RequestId,
-};
+use fastmcp_protocol::{CoreRequest, InputRequiredResult, RequestId};
 
 use super::{
-    CoreInputError, CoreInputHost, CoreInputHostError, CoreInputHostFuture, CoreInputLimits,
-    CoreInputRequest, ManagedInputReply, SamplingInputError, SamplingRunError, check, deadline,
-    encoded_size, exact_json_to_serde, member_bytes, resolve_selection, validate_initial, within,
+    CoreInputError, CoreInputHost, CoreInputLimits, HostBounds, ManagedInputReply, SamplingRunError,
+    check, deadline, encoded_size, exact_json_to_serde, member_bytes, resolve_selection,
+    validate_initial, within,
 };
-use crate::http_auth::sampling::{SamplingHost, SamplingHostError, SamplingHostFuture};
 
 /// Non-secret cumulative usage. Input selections and model/tool invocations
 /// are charged before entering the host, including a subsequently denied call.
@@ -36,6 +29,8 @@ pub struct CoreInputUsage {
     pub resolutions: usize,
     pub selected_inputs: usize,
     pub model_rounds: usize,
+    /// Sum of `maxTokens` for started calls, including failed or dropped calls.
+    pub requested_tokens: u64,
     pub tool_calls: usize,
     pub input_bytes: usize,
     pub reply_bytes: usize,
@@ -149,6 +144,10 @@ impl CoreInputSession {
         self.deadline
     }
 
+    pub(crate) fn constrain_deadline(&mut self, end: Time) {
+        self.deadline = self.deadline.min(end);
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed
     }
@@ -165,7 +164,8 @@ impl CoreInputSession {
         request_id: RequestId,
         host: &mut H,
     ) -> Result<ManagedInputReply, CoreInputSessionError> {
-        self.resolve_inner(cx, input, request_id, None, host).await
+        self.resolve_inner(cx, input, request_id, None, host, None)
+            .await
     }
 
     /// Selects inputs using the same preflight, ordering and nonempty-state
@@ -179,17 +179,20 @@ impl CoreInputSession {
         keys: &[&str],
         host: &mut H,
     ) -> Result<ManagedInputReply, CoreInputSessionError> {
-        self.resolve_inner(cx, input, request_id, Some(keys), host)
+        self.resolve_inner(cx, input, request_id, Some(keys), host, None)
             .await
     }
 
-    async fn resolve_inner<H: CoreInputHost + ?Sized>(
+    // Authenticated drivers must also wait for revocation around the entire
+    // resolution so an idle host is woken even without a callback boundary.
+    pub(in crate::http_auth) async fn resolve_inner<H: CoreInputHost + ?Sized>(
         &mut self,
         cx: &Cx,
         input: InputRequiredResult,
         request_id: RequestId,
         keys: Option<&[&str]>,
         host: &mut H,
+        revoked: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<ManagedInputReply, CoreInputSessionError> {
         if self.closed {
             return Err(CoreInputSessionError::Closed);
@@ -197,7 +200,11 @@ impl CoreInputSession {
         // Election precedes every possible callback/suspension. Errors and
         // abandonment cannot restore a host effect's replay authority.
         self.closed = true;
-        check(cx, &self.cancellation, self.deadline)?;
+        let bounds = HostBounds {
+            deadline: self.deadline,
+            revoked,
+        };
+        check(cx, &self.cancellation, bounds)?;
         request_id
             .validate()
             .map_err(|_| CoreInputError::InvalidRequest)?;
@@ -213,6 +220,7 @@ impl CoreInputSession {
         }
         let mut remaining = self.limits;
         remaining.sampling.model_rounds -= self.usage.model_rounds;
+        remaining.sampling.run.max_requested_tokens -= self.usage.requested_tokens;
         remaining.sampling.tool_calls -= self.usage.tool_calls;
         remaining.sampling.input_bytes -= self.usage.input_bytes;
         remaining.sampling.reply_bytes -= self.usage.reply_bytes;
@@ -240,13 +248,9 @@ impl CoreInputSession {
         self.usage.resolutions += 1;
         self.usage.input_bytes += input_bytes;
         self.used_ids.push(request_id.clone());
-        let mut budgeted = SessionHost {
-            host,
-            usage: &mut self.usage,
-            limits: self.limits,
-            refusal: None,
-        };
-        let reply = within(cx, &self.cancellation, self.deadline, async {
+        // Charge the persistent counters at each guarded callback. A dropped
+        // resolution keeps its usage even when the host never returns a value.
+        let reply = within(cx, &self.cancellation, bounds, async {
             Ok(resolve_selection(
                 cx,
                 &self.cancellation,
@@ -255,31 +259,19 @@ impl CoreInputSession {
                 request_id,
                 remaining,
                 keys,
-                &mut budgeted,
+                host,
+                &mut self.usage,
+                Some(bounds),
             )
             .await)
         })
-        .await?;
-        let reply = match reply {
-            Ok(reply) => reply,
-            Err(error) => {
-                if matches!(
-                    error,
-                    CoreInputError::Sampling(SamplingInputError::Run(
-                        SamplingRunError::Cancelled | SamplingRunError::TimedOut
-                    ))
-                ) {
-                    return Err(error.into());
-                }
-                return Err(budgeted.refusal.unwrap_or(error).into());
-            }
-        };
+        .await??;
         let bytes = match &reply.input_responses {
             Some(responses) => encoded_size(responses, remaining.sampling.reply_bytes)
                 .map_err(|_| CoreInputError::ReplyByteLimit)?,
             None => 0,
         };
-        check(cx, &self.cancellation, self.deadline)?;
+        check(cx, &self.cancellation, bounds)?;
         self.usage.reply_bytes += bytes;
         self.closed = false;
         Ok(reply)
@@ -300,134 +292,6 @@ fn input_size(input: &InputRequiredResult, maximum: usize) -> Result<usize, Core
             .ok_or(CoreInputError::InputByteLimit)?;
     }
     Ok(total)
-}
-
-struct SessionHost<'a, H: ?Sized> {
-    host: &'a mut H,
-    usage: &'a mut CoreInputUsage,
-    limits: CoreInputLimits,
-    refusal: Option<CoreInputError>,
-}
-impl<H: CoreInputHost + ?Sized> SamplingHost for SessionHost<'_, H> {
-    fn sample<'a>(
-        &'a mut self,
-        cx: &'a Cx,
-        cancellation: &'a McpRequestCancellation,
-        request: &'a FinalEmbeddedCreateMessageParams,
-    ) -> SamplingHostFuture<'a, FinalCreateMessageResult> {
-        if self.usage.model_rounds >= self.limits.sampling.model_rounds {
-            self.refusal = Some(CoreInputError::Sampling(
-                SamplingInputError::ModelRoundLimit,
-            ));
-            return Box::pin(std::future::ready(Err(SamplingHostError::Failed)));
-        }
-        self.usage.model_rounds += 1;
-        self.host.sample(cx, cancellation, request)
-    }
-    fn approve_tools<'a>(
-        &'a mut self,
-        cx: &'a Cx,
-        cancellation: &'a McpRequestCancellation,
-        calls: &'a [SamplingContentBlock],
-    ) -> SamplingHostFuture<'a, ()> {
-        let refusal = if self.usage.model_rounds >= self.limits.sampling.model_rounds {
-            Some(SamplingInputError::ModelRoundLimit)
-        } else if calls.len() > self.limits.sampling.tool_calls - self.usage.tool_calls {
-            Some(SamplingInputError::ToolCallLimit)
-        } else if self.usage.tool_result_bytes >= self.limits.sampling.run.tool_result_bytes {
-            Some(SamplingInputError::ToolResultByteLimit)
-        } else {
-            None
-        };
-        if let Some(refusal) = refusal {
-            self.refusal = Some(CoreInputError::Sampling(refusal));
-            return Box::pin(std::future::ready(Err(SamplingHostError::Failed)));
-        }
-        self.host.approve_tools(cx, cancellation, calls)
-    }
-    fn execute_tool<'a>(
-        &'a mut self,
-        cx: &'a Cx,
-        cancellation: &'a McpRequestCancellation,
-        call: &'a SamplingContentBlock,
-    ) -> SamplingHostFuture<'a, SamplingContentBlock> {
-        if self.usage.tool_calls >= self.limits.sampling.tool_calls {
-            self.refusal = Some(CoreInputError::Sampling(SamplingInputError::ToolCallLimit));
-            return Box::pin(std::future::ready(Err(SamplingHostError::Failed)));
-        }
-        self.usage.tool_calls += 1;
-        Box::pin(async move {
-            let result = self.host.execute_tool(cx, cancellation, call).await?;
-            let maximum = self.limits.sampling.run.tool_result_bytes - self.usage.tool_result_bytes;
-            let bytes = encoded_size(&result, maximum).map_err(|_| {
-                self.refusal = Some(CoreInputError::Sampling(
-                    SamplingInputError::ToolResultByteLimit,
-                ));
-                SamplingHostError::Failed
-            })?;
-            self.usage.tool_result_bytes += bytes;
-            Ok(result)
-        })
-    }
-}
-impl<H: CoreInputHost + ?Sized> CoreInputHost for SessionHost<'_, H> {
-    fn approve_inputs<'a>(
-        &'a mut self,
-        cx: &'a Cx,
-        cancellation: &'a McpRequestCancellation,
-        requests: &'a [CoreInputRequest],
-    ) -> CoreInputHostFuture<'a, ()> {
-        if requests.len() > self.limits.sampling.inputs - self.usage.selected_inputs {
-            self.refusal = Some(CoreInputError::InputLimit);
-            return Box::pin(std::future::ready(Err(CoreInputHostError::Failed)));
-        }
-        self.usage.selected_inputs += requests.len();
-        self.host.approve_inputs(cx, cancellation, requests)
-    }
-    fn roots<'a>(
-        &'a mut self,
-        cx: &'a Cx,
-        cancellation: &'a McpRequestCancellation,
-        request: &'a FinalEmbeddedRootsListParams,
-    ) -> CoreInputHostFuture<'a, FinalEmbeddedRootsListResult> {
-        Box::pin(async move {
-            let result = self.host.roots(cx, cancellation, request).await?;
-            if result.roots.len() > self.limits.roots - self.usage.roots {
-                self.refusal = Some(CoreInputError::RootLimit);
-                return Err(CoreInputHostError::Failed);
-            }
-            self.usage.roots += result.roots.len();
-            Ok(result)
-        })
-    }
-    fn form<'a>(
-        &'a mut self,
-        cx: &'a Cx,
-        cancellation: &'a McpRequestCancellation,
-        request: &'a FinalEmbeddedFormElicitationParams,
-    ) -> CoreInputHostFuture<'a, FinalEmbeddedElicitationResult> {
-        Box::pin(async move {
-            let result = self.host.form(cx, cancellation, request).await?;
-            let fields = result
-                .content
-                .as_ref()
-                .map_or(0, std::collections::BTreeMap::len);
-            if fields > self.limits.form_fields - self.usage.form_fields {
-                self.refusal = Some(CoreInputError::FormFieldLimit);
-                return Err(CoreInputHostError::Failed);
-            }
-            self.usage.form_fields += fields;
-            Ok(result)
-        })
-    }
-    fn url<'a>(
-        &'a mut self,
-        cx: &'a Cx,
-        cancellation: &'a McpRequestCancellation,
-        request: &'a FinalEmbeddedUrlElicitationParams,
-    ) -> CoreInputHostFuture<'a, FinalEmbeddedElicitationResult> {
-        self.host.url(cx, cancellation, request)
-    }
 }
 
 #[cfg(test)]

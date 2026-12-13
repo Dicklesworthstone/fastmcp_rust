@@ -465,7 +465,7 @@ async fn dispatch_tracked(
         .await?;
     let (envelope, source) = response_source(&bytes, &ids.discovery, client.limits.frame_bytes)?;
     let CoreResult::Final(FinalCoreResult::Discover(discovered)) = discovery
-        .decode_response_result(&envelope, &source)
+        .decode_response_result(&envelope, source)
         .map_err(|_| ManagedTasksError::InvalidResponse)?
     else {
         return Err(ManagedTasksError::InvalidResponse.into());

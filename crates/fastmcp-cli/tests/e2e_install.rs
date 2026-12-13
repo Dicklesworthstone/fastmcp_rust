@@ -6,7 +6,7 @@
 //! - Honors `--dry-run` by not touching the filesystem
 //! - Fails cleanly on invalid JSON configs
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::io::Read;
 #[cfg(unix)]
@@ -612,6 +612,7 @@ fn run_cli_with_home(home: &Path, args: &[&str]) -> Output {
     let mut command = Command::new(get_binary_path());
     command
         .args(args)
+        .current_dir(home)
         .env("FASTMCP_CHECK_FOR_UPDATES", "0")
         .env("HOME", home)
         .env("USERPROFILE", home) // used as fallback for cursor path on non-unix
@@ -757,19 +758,818 @@ fn claude_path(home: &Path) -> PathBuf {
     home.join(".config/Claude/claude_desktop_config.json")
 }
 
+#[cfg(target_os = "macos")]
+fn claude_path(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/Claude/claude_desktop_config.json")
+}
+
 #[cfg(target_os = "linux")]
 fn claude_path_in_config_home(config_home: &Path) -> PathBuf {
     config_home.join("Claude/claude_desktop_config.json")
 }
 
-#[cfg(target_os = "linux")]
 fn cursor_path(home: &Path) -> PathBuf {
     home.join(".cursor/mcp.json")
 }
 
-#[cfg(target_os = "linux")]
 fn cline_path(home: &Path) -> PathBuf {
     home.join(".cline/data/settings/cline_mcp_settings.json")
+}
+
+type ClientPath = fn(&Path) -> PathBuf;
+const CLIENTS: [(&str, ClientPath); 3] = [
+    ("claude", claude_path),
+    ("cursor", cursor_path),
+    ("cline", cline_path),
+];
+
+fn install_args(target: &str) -> [&str; 7] {
+    [
+        "install",
+        "--target",
+        target,
+        "--protocol-policy",
+        "modern-only",
+        "probe",
+        "/bin/echo",
+    ]
+}
+
+fn private_registry(target: &str, client_path: ClientPath) -> (TestTempDir, PathBuf) {
+    let home = mktemp_home(target);
+    let path = client_path(&home);
+    let mut args = install_args(target).to_vec();
+    args.push("--dry-run");
+    let preview = run_cli_with_home(&home, &args);
+    assert!(preview.status.success(), "{target} preview failed");
+    assert!(
+        stdout_str(&preview)
+            .lines()
+            .next()
+            .is_some_and(|line| line.ends_with(&format!("{}:", path.display()))),
+        "{target} preview did not select the private registry"
+    );
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+    (home, path)
+}
+
+fn registry_snapshot(path: &Path) -> (Vec<u8>, u64, SystemTime, Vec<std::ffi::OsString>) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = std::fs::symlink_metadata(path).unwrap();
+    assert!(metadata.is_file());
+    let mut names = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    names.sort();
+    (
+        std::fs::read(path).unwrap(),
+        metadata.ino(),
+        metadata.modified().unwrap(),
+        names,
+    )
+}
+
+#[test]
+fn install_list_roundtrip_three_targets() {
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        let install = run_cli_with_home(&home, &install_args(target));
+        assert!(install.status.success(), "{target}: {}", stderr_str(&install));
+        let document: serde_json::Value = serde_json::from_str(&read_to_string(&path)).unwrap();
+        let entry = &document["mcpServers"]["probe"];
+        let transport = if target == "cline" {
+            assert!(entry.get("env").is_none());
+            &entry["transport"]
+        } else {
+            entry
+        };
+        assert_eq!(transport["command"], "/bin/echo");
+        assert_eq!(transport["env"]["FASTMCP_PROTOCOL_POLICY"], "modern-only");
+
+        // The same working directory must yield different sets depending on
+        // whether the user explicitly requested one installed client.
+        write_secure_config_fixture(
+            &home.join("mcp.json"),
+            r#"{"servers":{"local":{"command":"/bin/echo"}}}"#,
+        );
+        for explicit in [true, false] {
+            let mut args = vec!["list", "--format", "json", "--verbose"];
+            if explicit {
+                args.extend(["--target", target]);
+            }
+            let output = run_cli_with_home(&home, &args);
+            assert!(output.status.success(), "{target}: {}", stderr_str(&output));
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let servers = result["servers"].as_array().unwrap();
+            assert_eq!(servers.len(), if explicit { 1 } else { 2 }, "{target}");
+            let installed = servers.iter().find(|s| s["name"] == "probe").unwrap();
+            assert!(installed["source"].as_str().unwrap().eq_ignore_ascii_case(target));
+            assert_eq!(installed["env"]["FASTMCP_PROTOCOL_POLICY"], "<redacted>");
+            assert_eq!(servers.iter().any(|s| s["name"] == "local"), !explicit);
+        }
+    }
+}
+
+#[test]
+fn install_list_repeat_is_an_exact_noop() {
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        let args = install_args(target);
+        assert!(run_cli_with_home(&home, &args).status.success());
+        let before = registry_snapshot(&path);
+        assert_eq!(before.3.len(), 1);
+        let repeat = run_cli_with_home(&home, &args);
+        assert!(repeat.status.success(), "{target}: {}", stderr_str(&repeat));
+        assert_eq!(registry_snapshot(&path), before, "{target}");
+    }
+}
+
+#[test]
+fn install_list_malformed_preserves_state() {
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        write_secure_config_fixture(&path, r#"{"mcpServers":{"probe":"private-canary""#);
+        let before = registry_snapshot(&path);
+        let install = run_cli_with_home(&home, &install_args(target));
+        let list = run_cli_with_home(
+            &home,
+            &["list", "--target", target, "--format", "json", "-v"],
+        );
+        for output in [install, list] {
+            assert!(!output.status.success(), "{target}");
+            assert!(output.stdout.is_empty(), "{target}");
+            assert!(!stderr_str(&output).contains("private-canary"));
+        }
+        assert!(registry_snapshot(&path) == before, "{target} registry changed");
+    }
+}
+
+#[test]
+fn install_list_ambiguous_json_preserves_state() {
+    let cases = [
+        r#"{"mcpServers":{"old":{"command":"private-canary"}},"mcp\u0053ervers":{}}"#,
+        r#"{"mcpServers":{"private-canary":{},"private-canary":{}}}"#,
+        r#"{"mcpServers":{"probe":{"command":"/old","env":{"X":"private-canary","\u0058":"b"}}}}"#,
+        r#"{"mcpServers":{},"extra":[{"private-canary":1,"private-canary":2}]}"#,
+        r#"{"mcpServers":{},"private-canary":{"$serde_json::private::Number":"32"}}"#,
+        r#"{"mcpServers":{},"private-canary":{"\u0024serde_json::private::RawValue":"32"}}"#,
+    ];
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        for (index, input) in cases.iter().enumerate() {
+            write_secure_config_fixture(&path, *input);
+            let before = registry_snapshot(&path);
+            let list = ["list", "--target", target, "--format", "json", "-v"];
+            let mut custom = list.to_vec();
+            custom.extend(["--config", path.to_str().unwrap()]);
+            for args in [&list[..], &custom, &install_args(target)] {
+                let output = run_cli_with_home(&home, args);
+                assert!(!output.status.success(), "{target} case {index}");
+                assert!(output.stdout.is_empty(), "{target} case {index}");
+                let error = stderr_str(&output);
+                assert!(!error.contains("private-canary"));
+                assert!(
+                    error.contains("duplicate JSON object member")
+                        || error.contains("reserved by the value decoder"),
+                    "{target} case {index} failed for an unrelated reason"
+                );
+                assert!(registry_snapshot(&path) == before, "{target} case {index}");
+            }
+        }
+    }
+}
+
+#[test]
+fn install_list_preserves_unambiguous_json() {
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        let input = r#"{
+            "mcp\u0053ervers":{},
+            "servers":{"local":{"command":"/bin/echo"}},
+            "extra":[{"X":"$serde_json::private::Number"},{"X":"$serde_json::private::RawValue"}]
+        }"#;
+        write_secure_config_fixture(&path, input);
+        let install = run_cli_with_home(&home, &install_args(target));
+        assert!(install.status.success(), "{target}");
+        let saved: serde_json::Value = serde_json::from_str(&read_to_string(&path)).unwrap();
+        let original: serde_json::Value = serde_json::from_str(input).unwrap();
+        assert_eq!(saved["extra"], original["extra"]);
+        assert_eq!(saved["servers"], original["servers"]);
+        assert!(saved["mcpServers"]["probe"].is_object());
+        let list = ["list", "--target", target, "--format", "json", "-v"];
+        let mut custom = list.to_vec();
+        custom.extend(["--config", path.to_str().unwrap()]);
+        for args in [&list[..], &custom] {
+            let output = run_cli_with_home(&home, args);
+            assert!(output.status.success(), "{target}");
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["servers"][0]["name"], "probe");
+        }
+        let project = run_cli_with_home(
+            &home,
+            &["list", "--config", path.to_str().unwrap(), "--format", "json"],
+        );
+        assert!(project.status.success(), "{target}");
+        let result: serde_json::Value = serde_json::from_slice(&project.stdout).unwrap();
+        assert_eq!(result["servers"][0]["name"], "local");
+    }
+}
+
+#[test]
+fn install_rejects_unreadable_output() {
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        write_secure_config_fixture(&path, r#"{"mcpServers":{}}"#);
+        let before = registry_snapshot(&path);
+        for name in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {
+            let mut args = install_args(target);
+            args[5] = name;
+            let mut preview = args.to_vec();
+            preview.push("--dry-run");
+            for invocation in [&args[..], &preview] {
+                let output = run_cli_with_home(&home, invocation);
+                assert!(!output.status.success(), "{target}");
+                assert!(stderr_str(&output).contains("reserved by the value decoder"));
+                assert!(registry_snapshot(&path) == before, "{target}");
+            }
+        }
+    }
+}
+
+#[test]
+fn list_custom_toml_respects_client_registry_precedence() {
+    let home = mktemp_home("toml-precedence");
+    let path = home.join("both.toml");
+    write_secure_config_fixture(
+        &path,
+        "[servers.local]\ncommand='/bin/echo'\n[mcpServers.installed]\ncommand='/bin/echo'",
+    );
+    let base = ["list", "--config", path.to_str().unwrap(), "--format", "json"];
+    for expected in ["local", "installed"] {
+        let mut args = base.to_vec();
+        if expected == "installed" {
+            args.extend(["--target", "cursor"]);
+        }
+        let output = run_cli_with_home(&home, &args);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(result["servers"][0]["name"], expected);
+    }
+}
+
+fn native_registry() -> serde_json::Value {
+    serde_json::json!({
+        "mcpServers": {
+            "local": {"command":"/bin/echo","env":{"TOKEN":"private-canary"}},
+            "remote": {"type":"http","url":"https://modern.example/private-canary"},
+            "both": {
+                "command":"/bin/cat",
+                "disabled":true,
+                "http":{
+                    "policy":"Auto",
+                    "modernPost":"https://modern.example/private-canary",
+                    "legacySse":"https://legacy.example/sse?token=private-canary",
+                    "legacyMessagePost":"https://post.example/private-canary",
+                    "credentialPartition":"private-canary",
+                    "securityPartition":"private-canary",
+                    "transportProfile":"private-canary",
+                    "policyGeneration":1,
+                    "configurationGeneration":1,
+                    "legacyReceiptGeneration":1
+                }
+            }
+        }
+    })
+}
+
+#[test]
+fn list_round_trips_native_client_transports() {
+    const MODERN: &str = "https://modern.example/<redacted-route>";
+    const LEGACY: &str = "https://legacy.example/<redacted-route>";
+    let home = mktemp_home("native-round-trip");
+    for policy in ["Auto", "ModernOnly", "LegacyOnly"] {
+        let mut registry = native_registry();
+        registry["mcpServers"]["both"]["http"]["policy"] = policy.into();
+        let config =
+            fastmcp_client::mcp_config::McpConfig::from_json(&registry.to_string()).unwrap();
+        for (file, source) in [
+            ("native.json", config.to_json().unwrap()),
+            ("native.toml", config.to_toml().unwrap()),
+        ] {
+            let path = home.join(file);
+            write_secure_config_fixture(&path, source);
+            let before = registry_snapshot(&path);
+            for format in ["json", "table"] {
+                let args = ["list", "--config", path.to_str().unwrap(), "-v", "-f", format];
+                let output = run_cli_with_home(&home, &args);
+                assert!(output.status.success(), "{file}: {}", stderr_str(&output));
+                assert!(registry_snapshot(&path) == before);
+                assert!(!stdout_str(&output).contains("private-canary"));
+                assert!(!stdout_str(&output).contains("post.example"));
+                assert!(!stderr_str(&output).contains("private-canary"));
+                if format == "table" {
+                    assert!(stdout_str(&output).contains("/bin/cat"));
+                    assert!(stdout_str(&output).contains("modern.example"));
+                    assert_eq!(
+                        stdout_str(&output).contains("legacy.example"),
+                        policy != "ModernOnly"
+                    );
+                    continue;
+                }
+                let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(result["redacted"], true);
+                let rows = result["servers"].as_array().unwrap();
+                let mut expected = vec![
+                    ("local", "stdio", "/bin/echo", true),
+                    ("remote", "streamable-http", MODERN, true),
+                    ("both", "stdio", "/bin/cat", false),
+                ];
+                if policy != "LegacyOnly" {
+                    expected.push(("both", "streamable-http", MODERN, false));
+                }
+                if policy != "ModernOnly" {
+                    expected.push(("both", "sse", LEGACY, false));
+                }
+                assert_eq!(rows.len(), expected.len());
+                for (name, transport, destination, enabled) in expected {
+                    let row = rows
+                        .iter()
+                        .find(|row| row["name"] == name && row["transport"] == transport)
+                        .unwrap();
+                    let field = if transport == "stdio" {
+                        "command"
+                    } else {
+                        "endpoint"
+                    };
+                    assert_eq!(row[field], destination);
+                    assert_eq!(row["enabled"], enabled);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn list_rejects_invalid_native_bundles() {
+    let home = mktemp_home("native-invalid");
+    let path = home.join("native.json");
+    for (key, value) in [
+        ("legacyMessagePost", serde_json::Value::Null),
+        ("modernPost", "https://user:private-canary@modern.example/".into()),
+        ("modernPost", "https://post.example/private-canary".into()),
+        ("legacySse", "https://legacy.example/#private-canary".into()),
+        ("policy", "invalid".into()),
+        ("unknown", "private-canary".into()),
+    ] {
+        let mut registry = native_registry();
+        registry["mcpServers"]["both"]["http"][key] = value;
+        write_secure_config_fixture(&path, registry.to_string());
+        let before = registry_snapshot(&path);
+        let output = run_cli_with_home(
+            &home,
+            &["list", "--config", path.to_str().unwrap(), "-f", "json"],
+        );
+        assert!(!output.status.success(), "{key}");
+        assert!(output.stdout.is_empty());
+        assert!(!stderr_str(&output).contains("private-canary"));
+        assert!(registry_snapshot(&path) == before);
+    }
+    // Explicit client profiles must never inherit native bundle semantics.
+    write_secure_config_fixture(&path, native_registry().to_string());
+    let before = registry_snapshot(&path);
+    for (target, _) in CLIENTS {
+        let output = run_cli_with_home(
+            &home,
+            &["list", "--config", path.to_str().unwrap(), "--target", target, "-f", "json"],
+        );
+        assert!(!output.status.success(), "{target}");
+        assert!(output.stdout.is_empty());
+        assert!(!stderr_str(&output).contains("private-canary"));
+        assert!(registry_snapshot(&path) == before);
+    }
+}
+
+#[test]
+fn list_recognizes_client_file_dialects() {
+    let home = mktemp_home("list-dialects");
+    create_secure_fixture_directory(&home, &home.join(".vscode"));
+    for (file, source, target, transport) in [
+        (
+            "native.toml",
+            "[mcp_servers.probe]\ncommand='/bin/echo'\nenv={X='private-canary'}",
+            None,
+            "stdio",
+        ),
+        (
+            "native.TOML",
+            "[mcp_servers.probe]\ntype='http'\nurl='https://example.invalid/private-canary'",
+            None,
+            "streamable-http",
+        ),
+        (
+            "native.json",
+            r#"{"mcp_servers":{"probe":{"type":"stdio","command":"/bin/echo"}}}"#,
+            None,
+            "stdio",
+        ),
+        (
+            ".vscode/mcp.json",
+            r#"{"servers":{/*private-canary*/"probe":{"type":"stdio","command":"/bin/echo",},},}"#,
+            None,
+            "stdio",
+        ),
+        (
+            "editor.JSONC",
+            "\u{feff}{//comment\n\"servers\":{\"probe\":{\"type\":\"http\",\"url\":\"https://example.invalid/private-canary\",}}}",
+            None,
+            "streamable-http",
+        ),
+        (
+            "cursor.jsonc",
+            r#"{/*editor*/"mcpServers":{"probe":{"command":"/bin/echo","envFile":".env",}}}"#,
+            Some("cursor"),
+            "stdio",
+        ),
+    ] {
+        let path = home.join(file);
+        write_secure_config_fixture(&path, source);
+        let before = registry_snapshot(&path);
+        let mut args = vec!["list", "--config", path.to_str().unwrap(), "-f", "json"];
+        if let Some(target) = target {
+            args.extend(["--target", target]);
+        }
+        let output = run_cli_with_home(&home, &args);
+        assert!(output.status.success(), "{file}: {}", stderr_str(&output));
+        assert!(registry_snapshot(&path) == before);
+        assert!(!stdout_str(&output).contains("private-canary"));
+        assert!(!stderr_str(&output).contains("private-canary"));
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["servers"].as_array().unwrap().len(), 1);
+        let entry = &result["servers"][0];
+        assert_eq!(entry["name"], "probe");
+        assert_eq!(entry["transport"], transport);
+        if transport == "stdio" {
+            assert_eq!(entry["command"], "/bin/echo");
+        } else {
+            assert_eq!(entry["endpoint"], "https://example.invalid/<redacted-route>");
+        }
+    }
+}
+
+#[test]
+fn list_refuses_ambiguous_dialect_controls() {
+    let home = mktemp_home("list-invalid-dialects");
+    create_secure_fixture_directory(&home, &home.join(".vscode"));
+    for (file, source) in [
+        ("native.toml", "[mcp_servers]\n[mcpServers]"),
+        ("native.json", r#"{"mcp_servers":{},"mcpServers":{}}"#),
+        ("native.json", r#"{"servers":{/*comment*/"probe":{"command":"s"}}}"#),
+        ("native.jsonc", r#"{"servers":{}/*private-canary"#),
+        (
+            "native.jsonc",
+            r#"{"servers":{"probe":{"command":"s","env":{"KEY":"private-canary","K\u0045Y":"v"}}}}"#,
+        ),
+        (
+            "native.jsonc",
+            r#"{"servers":{"probe":{"command":"s","env":{"$serde_json::private::Number":"1"}}}}"#,
+        ),
+        (
+            ".vscode/mcp.json",
+            r#"{"servers":{"probe":{"command":"\u0024{input:private-canary}"}}}"#,
+        ),
+        (".vscode/mcp.json", r#"{"servers":{},"inputs":[{"id":"private-canary"}]}"#),
+    ] {
+        let path = home.join(file);
+        write_secure_config_fixture(&path, source);
+        let before = registry_snapshot(&path);
+        let output = run_cli_with_home(
+            &home,
+            &["list", "--config", path.to_str().unwrap(), "-f", "json"],
+        );
+        assert!(!output.status.success(), "{file}");
+        assert!(output.stdout.is_empty());
+        assert!(!stderr_str(&output).contains("private-canary"));
+        assert!(registry_snapshot(&path) == before, "{file}");
+        if file == ".vscode/mcp.json" {
+            let targeted = run_cli_with_home(
+                &home,
+                &["list", "--config", path.to_str().unwrap(), "--target", "cursor"],
+            );
+            assert!(!targeted.status.success());
+            assert!(targeted.stdout.is_empty());
+            assert!(!stderr_str(&targeted).contains("private-canary"));
+            assert!(stderr_str(&targeted).contains("unsupported VS Code configuration"));
+            assert!(registry_snapshot(&path) == before);
+        }
+    }
+
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        for source in [r#"{"mcp_servers":{}}"#, r#"{"mcp_servers":{},"mcpServers":{}}"#] {
+            write_secure_config_fixture(&path, source);
+            let before = registry_snapshot(&path);
+            let install = install_args(target);
+            let list = ["list", "--target", target, "-f", "json"];
+            for args in [&install[..], &list[..]] {
+                let output = run_cli_with_home(&home, args);
+                assert!(!output.status.success(), "{target}");
+                assert!(stderr_str(&output).contains("mcp_servers"));
+                assert!(registry_snapshot(&path) == before, "{target}");
+            }
+        }
+    }
+}
+
+#[test]
+fn list_targeted_toml_uses_the_selected_client_profile() {
+    let home = mktemp_home("toml-target");
+    let path = home.join("client.toml");
+    let json_path = home.join("client.json");
+    for (target, transport, entry) in [
+        (
+            "claude",
+            "stdio",
+            "type='stdio'\ncommand='/bin/echo'\nargs=['private-canary']",
+        ),
+        (
+            "cursor",
+            "stdio",
+            "command='/bin/echo'\nenvFile='.env'\nenv={X='private-canary'}",
+        ),
+        (
+            "cursor",
+            "streamable-http",
+            "type='http'\nurl='https://example.invalid/private-canary'\nheaders={X='private-canary'}",
+        ),
+        (
+            "cline",
+            "stdio",
+            "timeout=60\n[mcpServers.probe.transport]\ntype='stdio'\ncommand='/bin/echo'\nenv={X='private-canary'}",
+        ),
+        (
+            "cline",
+            "streamable-http",
+            "[mcpServers.probe.transport]\ntype='streamableHttp'\nurl='https://example.invalid/private-canary'",
+        ),
+    ] {
+        let table = format!("[mcpServers.probe]\n{entry}");
+        let value: toml::Value = toml::from_str(&table).unwrap();
+        write_secure_config_fixture(&json_path, serde_json::to_vec(&value).unwrap());
+        write_secure_config_fixture(&path, format!("release=2026-01-01\n{table}"));
+        let list = |file: &Path| {
+            let before = registry_snapshot(file);
+            let output = run_cli_with_home(
+                &home,
+                &["list", "--config", file.to_str().unwrap(), "--target", target, "-f", "json"],
+            );
+            assert!(registry_snapshot(file) == before);
+            assert!(!stdout_str(&output).contains("private-canary"));
+            assert!(!stderr_str(&output).contains("private-canary"));
+            assert!(output.status.success(), "{target}: {}", stderr_str(&output));
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+        };
+        let result = list(&path);
+        assert_eq!(result, list(&json_path));
+        assert_eq!(result["servers"][0]["name"], "probe");
+        assert_eq!(result["servers"][0]["transport"], transport);
+        if transport == "stdio" {
+            assert_eq!(result["servers"][0]["command"], "/bin/echo");
+        } else {
+            assert_eq!(
+                result["servers"][0]["endpoint"],
+                "https://example.invalid/<redacted-route>"
+            );
+        }
+    }
+}
+
+#[test]
+fn list_targeted_toml_rejects_lossy_or_invalid_entries() {
+    let home = mktemp_home("toml-invalid");
+    let path = home.join("client.toml");
+    for (target, extra) in [
+        ("cline", "metadata={value=nan}"),
+        ("cline", "metadata={value=inf}"),
+        ("cline", "metadata={value=2026-01-01}"),
+        ("cline", "metadata={'$serde_json::private::Number'='123'}"),
+        ("cline", "timeout=3601"),
+        ("cursor", "envFile=''"),
+        ("claude", "envFile='.env'"),
+    ] {
+        write_secure_config_fixture(
+            &path,
+            format!("[mcpServers.probe]\ncommand='/bin/echo'\nenv={{X='private-canary'}}\n{extra}"),
+        );
+        let before = registry_snapshot(&path);
+        let output = run_cli_with_home(
+            &home,
+            &["list", "--config", path.to_str().unwrap(), "--target", target, "-f", "json"],
+        );
+        assert!(!output.status.success(), "{target} accepted {extra}");
+        assert!(output.stdout.is_empty());
+        assert!(!stderr_str(&output).contains("private-canary"));
+        assert!(registry_snapshot(&path) == before);
+    }
+}
+
+#[test]
+fn install_environment_limit_is_checked_after_policy_merge() {
+    for (target, client_path) in CLIENTS {
+        for (count, replace_policy) in [(255, false), (255, true), (256, false)] {
+            let (home, path) = private_registry(target, client_path);
+            create_secure_fixture_directory(&home, path.parent().unwrap());
+            let mut env = serde_json::Map::new();
+            for index in 0..count {
+                env.insert(format!("K{index}"), serde_json::json!("private-value"));
+            }
+            if replace_policy {
+                env.insert("FASTMCP_PROTOCOL_POLICY".into(), serde_json::json!("auto"));
+            }
+            let transport = serde_json::json!({"type":"stdio","command":"/bin/echo","env":env});
+            let entry = if target == "cline" {
+                serde_json::json!({"transport": transport})
+            } else {
+                transport
+            };
+            let doc = serde_json::json!({"mcpServers":{"probe":entry}});
+            write_secure_config_fixture(&path, doc.to_string());
+            let list = ["list", "--target", target, "--format", "json"];
+            assert!(run_cli_with_home(&home, &list).status.success(), "{target}");
+            let before = registry_snapshot(&path);
+            let output = run_cli_with_home(&home, &install_args(target));
+            assert!(!stdout_str(&output).contains("private-value"));
+            assert!(!stderr_str(&output).contains("private-value"));
+            if count == 256 {
+                assert!(!output.status.success(), "{target}");
+                assert!(stderr_str(&output).contains("environment contains more than 256"));
+                assert!(registry_snapshot(&path) == before, "{target}");
+            } else {
+                assert!(output.status.success(), "{target}");
+                let saved: serde_json::Value =
+                    serde_json::from_str(&read_to_string(&path)).unwrap();
+                let entry = &saved["mcpServers"]["probe"];
+                let env = &entry.get("transport").unwrap_or(entry)["env"];
+                assert_eq!(env.as_object().unwrap().len(), 256);
+                assert_eq!(env["FASTMCP_PROTOCOL_POLICY"], "modern-only");
+                assert_eq!(env["K254"], "private-value");
+                let installed = registry_snapshot(&path);
+                let repeated = run_cli_with_home(&home, &install_args(target));
+                assert!(repeated.status.success(), "{target}");
+                assert!(registry_snapshot(&path) == installed, "{target}");
+            }
+            assert!(run_cli_with_home(&home, &list).status.success(), "{target}");
+        }
+    }
+}
+
+#[test]
+fn install_rejects_malformed_environment_without_mutation() {
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        for fields in [
+            serde_json::json!({"env":["private-value"]}),
+            serde_json::json!({"env":{"KEEP":"private-value","INVALID":123}}),
+            serde_json::json!({"env":{"FASTMCP_PROTOCOL_POLICY":["private-value"]}}),
+            serde_json::json!({"disabled":"private-value"}),
+            serde_json::json!({"args":["private-value",1]}),
+            serde_json::json!({"cwd":["private-value"]}),
+            serde_json::json!({"command":["private-value"]}),
+            serde_json::json!({"url":["private-value"]}),
+            serde_json::json!({"headers":{"X":["private-value"]}}),
+            serde_json::json!({"auth":"private-value"}),
+        ] {
+            let mut entry = serde_json::json!({"command":"/bin/echo"});
+            entry
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let doc = serde_json::json!({"mcpServers":{"probe":entry}});
+            write_secure_config_fixture(&path, doc.to_string());
+            let before = registry_snapshot(&path);
+            let output = run_cli_with_home(&home, &install_args(target));
+            assert!(!output.status.success(), "{target}");
+            assert!(!stdout_str(&output).contains("private-value"));
+            assert!(!stderr_str(&output).contains("private-value"));
+            assert!(registry_snapshot(&path) == before, "{target}");
+        }
+    }
+}
+
+#[test]
+fn install_cline_merges_disjoint_environment_and_refuses_conflicts() {
+    for shared in ["private-value", "private-conflict"] {
+        let (home, path) = private_registry("cline", cline_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        let doc = serde_json::json!({"mcpServers":{"probe":{
+            "env":{"FLAT":"a","SHARED":"private-value","FASTMCP_PROTOCOL_POLICY":"auto"},
+            "transport":{"type":"stdio","command":"/bin/echo",
+                "env":{"NESTED":"b","SHARED":shared,"FASTMCP_PROTOCOL_POLICY":"legacy-only"}}
+        }}});
+        write_secure_config_fixture(&path, doc.to_string());
+        let before = registry_snapshot(&path);
+        let output = run_cli_with_home(&home, &install_args("cline"));
+        assert!(!stdout_str(&output).contains("private-"));
+        assert!(!stderr_str(&output).contains("private-"));
+        if shared == "private-conflict" {
+            assert!(!output.status.success());
+            assert!(stderr_str(&output).contains("conflicting flat and nested"));
+            assert!(registry_snapshot(&path) == before);
+        } else {
+            assert!(output.status.success());
+            let saved: serde_json::Value = serde_json::from_str(&read_to_string(&path)).unwrap();
+            let entry = &saved["mcpServers"]["probe"];
+            assert!(entry.get("env").is_none());
+            assert_eq!(
+                entry["transport"]["env"],
+                serde_json::json!({"FLAT":"a","NESTED":"b","SHARED":"private-value",
+                    "FASTMCP_PROTOCOL_POLICY":"modern-only"})
+            );
+            let list =
+                run_cli_with_home(&home, &["list", "--target", "cline", "--format", "json"]);
+            assert!(list.status.success());
+        }
+    }
+}
+
+#[test]
+fn list_warns_only_for_present_but_unreadable_project_configs() {
+    let home = mktemp_home("project-config");
+    let args = ["list", "--format", "json"];
+    let absent = run_cli_with_home(&home, &args);
+    assert!(absent.status.success());
+    assert!(!stderr_str(&absent).contains("failed to load project config"));
+    std::os::unix::fs::symlink(home.join("missing.json"), home.join("mcp.json")).unwrap();
+    write_secure_config_fixture(
+        &home.join("mcp.toml"),
+        "[servers.local]\ncommand='/bin/echo'",
+    );
+    let output = run_cli_with_home(&home, &args);
+    assert!(output.status.success());
+    assert!(stderr_str(&output).contains("failed to load project config"));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["servers"][0]["name"], "local");
+    assert!(home.join("mcp.json").is_symlink());
+}
+
+#[test]
+fn install_list_preserves_unrelated_environment_without_printing_values() {
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        let transport = serde_json::json!({
+            "type": "stdio", "command": "/old", "env": {"KEEP": "private-value"}
+        });
+        let entry = if target == "cline" {
+            serde_json::json!({"transport": transport})
+        } else {
+            transport
+        };
+        let document = serde_json::json!({"mcpServers": {"probe": entry}});
+        write_secure_config_fixture(&path, document.to_string());
+        let install = run_cli_with_home(&home, &install_args(target));
+        assert!(install.status.success(), "{target} merge failed");
+        let saved: serde_json::Value = serde_json::from_str(&read_to_string(&path)).unwrap();
+        let entry = &saved["mcpServers"]["probe"];
+        let environment = &entry.get("transport").unwrap_or(entry)["env"];
+        assert_eq!(environment["KEEP"], "private-value");
+        assert_eq!(environment["FASTMCP_PROTOCOL_POLICY"], "modern-only");
+        let list = run_cli_with_home(
+            &home,
+            &["list", "--target", target, "--format", "json", "-v"],
+        );
+        assert!(list.status.success(), "{target} list failed");
+        let result: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+        assert_eq!(result["servers"][0]["env"]["KEEP"], "<redacted>");
+        for output in [install, list] {
+            assert!(!stdout_str(&output).contains("private-value"));
+            assert!(!stderr_str(&output).contains("private-value"));
+        }
+    }
+}
+
+#[test]
+fn list_distinguishes_an_absent_client_from_a_dangling_config() {
+    let (home, path) = private_registry("cursor", cursor_path);
+    let args = ["list", "--target", "cursor", "--format", "json"];
+    let absent = run_cli_with_home(&home, &args);
+    assert!(absent.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&absent.stdout).unwrap();
+    assert_eq!(result["servers"], serde_json::json!([]));
+    create_secure_fixture_directory(&home, path.parent().unwrap());
+    std::os::unix::fs::symlink(home.join("missing.json"), &path).unwrap();
+    let invalid = run_cli_with_home(&home, &args);
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    assert!(path.is_symlink());
 }
 
 #[cfg(target_os = "linux")]

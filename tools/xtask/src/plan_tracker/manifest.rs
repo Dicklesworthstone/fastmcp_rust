@@ -30,6 +30,20 @@ pub struct SubcaseOutcome {
     pub diagnostic_count: usize,
 }
 
+/// Every declared check must appear exactly once, in order, without diagnostics.
+pub(super) fn passed_exactly(
+    observed: &[SubcaseOutcome],
+    expected: &[(&str, &str)],
+) -> bool {
+    observed.len() == expected.len()
+        && observed.iter().zip(expected).all(|(result, &(id, name))| {
+            result.id == id
+                && result.name == name
+                && result.outcome == Outcome::Pass
+                && result.diagnostic_count == 0
+        })
+}
+
 /// One authoritative source, bound by content.
 #[derive(Debug, Clone, Serialize)]
 pub struct SourceReceipt {
@@ -106,20 +120,9 @@ impl AManifest {
                 .all(|binding| is_lowercase_hex(&binding.blob_sha1, 40))
     }
 
-    /// Binds the COUNT, not merely non-emptiness.
-    ///
-    /// `!is_empty()` accepts a manifest carrying one passing subcase out of
-    /// four, which reports a green A run over a fraction of the evaluation.
-    /// `BManifest` and the integration manifest both compare against their
-    /// subcase table's length; A did not, and was the weakest of the three.
-    /// `A_SUBCASES` is `[_; 4]`, so this binds the "four ordered subcase
-    /// outcomes" the acceptance item names.
+    /// Require the four ordered outcomes, including their identities.
     pub fn all_subcases_passed(&self) -> bool {
-        self.subcases.len() == super::A_SUBCASES.len()
-            && self
-                .subcases
-                .iter()
-                .all(|subcase| subcase.outcome == Outcome::Pass)
+        passed_exactly(&self.subcases, &super::A_SUBCASES)
     }
 }
 

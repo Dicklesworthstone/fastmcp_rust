@@ -502,7 +502,14 @@ impl JsonInteger {
     /// wire lexeme.
     #[must_use]
     pub fn as_i32(&self) -> Option<i32> {
-        json_integer_as_i32(self.as_str())
+        i32::try_from(json_integer_for_32_bit_conversion(self.as_str())?).ok()
+    }
+
+    /// Returns an exact unsigned budget, including integral decimal and
+    /// exponent spellings, without rounding or expanding a large exponent.
+    #[must_use]
+    pub fn as_u32(&self) -> Option<u32> {
+        u32::try_from(json_integer_for_32_bit_conversion(self.as_str())?).ok()
     }
 }
 
@@ -742,6 +749,20 @@ impl ExactNonNegativeJsonNumber {
         self.significant_digits == "0"
     }
 
+    // Compare the original decimal before narrowing. Both signed zeros are
+    // valid, but a nonzero priority must not become zero on the host.
+    fn as_priority(&self) -> Result<f64, CommonTypeError> {
+        let invalid = CommonTypeError::Invalid("priority");
+        if !self.is_zero() && (self.negative || self > &Self::parse("1")?) {
+            return Err(invalid);
+        }
+        self.as_str()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite() && (self.is_zero() || *value > 0.0))
+            .ok_or(invalid)
+    }
+
     fn cmp_magnitude(&self, other: &Self) -> std::cmp::Ordering {
         match self.decimal_point.cmp(&other.decimal_point) {
             std::cmp::Ordering::Equal => {}
@@ -965,7 +986,9 @@ fn validate_json_integer(value: &str) -> Result<(), CommonTypeError> {
     }
 }
 
-fn json_integer_as_i32(value: &str) -> Option<i32> {
+// The caller selects the signed or unsigned range with a checked conversion.
+// The intermediate can hold both ranges, including the magnitude of i32::MIN.
+fn json_integer_for_32_bit_conversion(value: &str) -> Option<i64> {
     let (mantissa, exponent) = match value.find(|character| matches!(character, 'e' | 'E')) {
         Some(index) => (
             &value[..index],
@@ -997,11 +1020,7 @@ fn json_integer_as_i32(value: &str) -> Option<i32> {
     } else {
         0
     };
-    let maximum = if negative {
-        i64::from(i32::MAX) + 1
-    } else {
-        i64::from(i32::MAX)
-    };
+    let maximum = i64::from(u32::MAX);
 
     let mut magnitude = 0_i64;
     let mut saw_nonzero = false;
@@ -1035,15 +1054,7 @@ fn json_integer_as_i32(value: &str) -> Option<i32> {
         }
     }
 
-    if negative {
-        if magnitude == i64::from(i32::MAX) + 1 {
-            Some(i32::MIN)
-        } else {
-            Some(-(magnitude as i32))
-        }
-    } else {
-        Some(magnitude as i32)
-    }
+    Some(if negative { -magnitude } else { magnitude })
 }
 
 fn parse_bounded_json_integer_exponent(value: &str) -> Result<isize, CommonTypeError> {
@@ -1356,6 +1367,15 @@ impl OpenMetadata {
                 .map(Some)
                 .map_err(|_| CommonTypeError::Invalid("implementation metadata"))
         })
+    }
+
+    /// Metadata copied from a notification is already bounded but may use
+    /// reserved keys or values that are invalid in ordinary metadata.
+    pub(crate) fn validate_as_ordinary(&self) -> Result<(), CommonTypeError> {
+        if !self.0.keys().all(|key| valid_metadata_key(key)) {
+            return Err(CommonTypeError::Invalid("metadata key"));
+        }
+        self.validate_reserved_values()
     }
 
     fn validate_reserved_values(&self) -> Result<(), CommonTypeError> {
@@ -1717,6 +1737,28 @@ pub enum AnnotationAudience {
     Assistant,
 }
 
+pub(crate) fn priority_from_json(value: &Value) -> Result<f64, CommonTypeError> {
+    let number = value
+        .as_number()
+        .ok_or(CommonTypeError::Invalid("priority"))?;
+    ExactNonNegativeJsonNumber::parse(number.as_str())?.as_priority()
+}
+
+// Missing fields use serde's default. A present field must be a number,
+// including when decoding ModelPreferences directly from the wire.
+pub(crate) fn deserialize_optional_priority<'de, D>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    ExactNonNegativeJsonNumber::deserialize(deserializer)
+        .ok()
+        .and_then(|number| number.as_priority().ok())
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("invalid sampling model priority"))
+}
+
 /// Optional content annotations.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1764,21 +1806,12 @@ impl<'de> Deserialize<'de> for Annotations {
             .map(serde_json::from_value::<Vec<AnnotationAudience>>)
             .transpose()
             .map_err(serde::de::Error::custom)?;
-        let priority = match object.remove("priority") {
-            Some(Value::Number(number)) => {
-                let priority = number
-                    .as_f64()
-                    .ok_or_else(|| serde::de::Error::custom("annotation priority must be finite"))?;
-                Self::try_with_priority(priority).map_err(serde::de::Error::custom)?;
-                Some(priority)
-            }
-            Some(_) => {
-                return Err(serde::de::Error::custom(
-                    "annotation priority must be a number",
-                ));
-            }
-            None => None,
-        };
+        let priority = object
+            .remove("priority")
+            .as_ref()
+            .map(priority_from_json)
+            .transpose()
+            .map_err(|_| serde::de::Error::custom("invalid annotation priority"))?;
         let last_modified = match object.remove("lastModified") {
             Some(Value::String(value)) => Some(value),
             Some(_) => {
@@ -2311,33 +2344,62 @@ pub enum SamplingContentBlock {
     /// Text sampling content.
     Text {
         text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         annotations: Option<Annotations>,
-        #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "_meta",
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         meta: Option<OpenMetadata>,
         #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
         additional: BTreeMap<String, Value>,
     },
     /// Image sampling content.
     Image {
+        #[serde(deserialize_with = "deserialize_binary_data")]
         data: String,
-        #[serde(rename = "mimeType")]
+        #[serde(rename = "mimeType", deserialize_with = "deserialize_image_mime")]
         mime_type: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         annotations: Option<Annotations>,
-        #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "_meta",
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         meta: Option<OpenMetadata>,
         #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
         additional: BTreeMap<String, Value>,
     },
     /// Audio sampling content.
     Audio {
+        #[serde(deserialize_with = "deserialize_binary_data")]
         data: String,
-        #[serde(rename = "mimeType")]
+        #[serde(rename = "mimeType", deserialize_with = "deserialize_audio_mime")]
         mime_type: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         annotations: Option<Annotations>,
-        #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "_meta",
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         meta: Option<OpenMetadata>,
         #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
         additional: BTreeMap<String, Value>,
@@ -2347,7 +2409,12 @@ pub enum SamplingContentBlock {
         id: String,
         name: String,
         input: serde_json::Map<String, Value>,
-        #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "_meta",
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         meta: Option<OpenMetadata>,
         #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
         additional: BTreeMap<String, Value>,
@@ -2358,27 +2425,133 @@ pub enum SamplingContentBlock {
         tool_use_id: String,
         content: Vec<ContentBlock>,
         /// Presence remains distinct from the protocol default of false.
-        #[serde(rename = "isError", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "isError",
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         is_error: Option<bool>,
         #[serde(
             rename = "structuredContent",
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_present_json_value"
+            deserialize_with = "deserialize_present"
         )]
         structured_content: Option<Value>,
-        #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "_meta",
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         meta: Option<OpenMetadata>,
         #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
         additional: BTreeMap<String, Value>,
     },
 }
 
-fn deserialize_present_json_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+impl SamplingContentBlock {
+    // Applications can construct or edit these public variants after wire
+    // admission. Check the borrowed fields again at the execution boundary.
+    pub(crate) fn validate_content(&self) -> Result<(), CommonTypeError> {
+        // A flattened member can fill in an absent field without duplicating
+        // any key. Do not let the next consumer see different typed fields.
+        let (additional, optional): (_, &[&str]) = match self {
+            Self::Text { additional, .. }
+            | Self::Image { additional, .. }
+            | Self::Audio { additional, .. } => (additional, &["annotations", "_meta"]),
+            Self::ToolUse { additional, .. } => (additional, &["_meta"]),
+            Self::ToolResult { additional, .. } => {
+                (additional, &["isError", "structuredContent", "_meta"])
+            }
+        };
+        if optional.iter().any(|key| additional.contains_key(*key)) {
+            return Err(CommonTypeError::Invalid("sampling extension field"));
+        }
+        match self {
+            Self::Image {
+                data,
+                mime_type,
+                annotations,
+                ..
+            } => {
+                FinalCommonTypesSchema::validate_annotations(annotations)?;
+                valid_binary_content(data, mime_type, "image/")
+            }
+            Self::Audio {
+                data,
+                mime_type,
+                annotations,
+                ..
+            } => {
+                FinalCommonTypesSchema::validate_annotations(annotations)?;
+                valid_binary_content(data, mime_type, "audio/")
+            }
+            Self::Text { annotations, .. } => {
+                FinalCommonTypesSchema::validate_annotations(annotations)
+            }
+            Self::ToolUse { .. } => Ok(()),
+            Self::ToolResult { content, .. } => content
+                .iter()
+                .try_for_each(FinalCommonTypesSchema::validate_content),
+        }
+    }
+}
+
+// Serde's default handles absence. For a present field, only a type like
+// Value that admits JSON null may preserve it as Some(Value::Null).
+pub(crate) fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_binary_data<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Value::deserialize(deserializer).map(Some)
+    let data = String::deserialize(deserializer)?;
+    validate_binary_size(&data).map_err(serde::de::Error::custom)?;
+    validate_standard_base64(&data).map_err(serde::de::Error::custom)?;
+    Ok(data)
+}
+
+fn deserialize_image_mime<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mime = String::deserialize(deserializer)?;
+    validate_binary_mime(&mime, "image/").map_err(serde::de::Error::custom)?;
+    Ok(mime)
+}
+
+fn deserialize_audio_mime<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mime = String::deserialize(deserializer)?;
+    validate_binary_mime(&mime, "audio/").map_err(serde::de::Error::custom)?;
+    Ok(mime)
+}
+
+fn validate_binary_size(data: &str) -> Result<(), CommonTypeError> {
+    if data.len() > MAX_CONTENT_ENCODED_BYTES {
+        return Err(CommonTypeError::TooLong("binary content"));
+    }
+    Ok(())
+}
+
+fn validate_binary_mime(mime_type: &str, required_prefix: &str) -> Result<(), CommonTypeError> {
+    if !mime_type.starts_with(required_prefix)
+        || mime_type.len() == required_prefix.len()
+        || !valid_mime_type(mime_type)
+    {
+        return Err(CommonTypeError::Invalid("binary MIME type"));
+    }
+    Ok(())
 }
 
 fn valid_binary_content(
@@ -2386,15 +2559,8 @@ fn valid_binary_content(
     mime_type: &str,
     required_prefix: &str,
 ) -> Result<(), CommonTypeError> {
-    if data.len() > MAX_CONTENT_ENCODED_BYTES {
-        return Err(CommonTypeError::TooLong("binary content"));
-    }
-    if !mime_type.starts_with(required_prefix)
-        || mime_type.len() == required_prefix.len()
-        || !valid_mime_type(mime_type)
-    {
-        return Err(CommonTypeError::Invalid("binary MIME type"));
-    }
+    validate_binary_size(data)?;
+    validate_binary_mime(mime_type, required_prefix)?;
     validate_standard_base64(data)
 }
 
@@ -2411,9 +2577,7 @@ fn validate_embedded_resource(resource: &EmbeddedResourceContents) -> Result<(),
         EmbeddedResourceContents::Blob {
             blob, mime_type, ..
         } => {
-            if blob.len() > MAX_CONTENT_ENCODED_BYTES {
-                return Err(CommonTypeError::TooLong("binary content"));
-            }
+            validate_binary_size(blob)?;
             validate_standard_base64(blob)?;
             if mime_type
                 .as_deref()
@@ -3077,6 +3241,27 @@ mod tests {
             serde_json::from_str::<JsonInteger>(source).is_err(),
             "deserialization must apply the same admission bound"
         );
+    }
+
+    #[test]
+    fn json_integer_unsigned_conversion_is_exact_at_both_boundaries() {
+        for (source, expected) in [
+            ("-1", None),
+            ("-0.0e+10000", Some(0)),
+            ("0e-10000", Some(0)),
+            ("0.00001e5", Some(1)),
+            ("10e-1", Some(1)),
+            ("2147483648", Some(2_147_483_648)),
+            ("4.294967295e9", Some(u32::MAX)),
+            ("4294967295000e-3", Some(u32::MAX)),
+            ("4294967296.0", None),
+            ("-4294967295", None),
+            ("1e10000", None),
+        ] {
+            let integer: JsonInteger = source.parse().unwrap();
+            assert_eq!(integer.as_u32(), expected, "{source}");
+            assert_eq!(integer.as_str(), source);
+        }
     }
 
     #[test]
@@ -4093,6 +4278,74 @@ mod tests {
     }
 
     #[test]
+    fn sampling_optional_members_validate_present_values_without_erasing_null() {
+        for mut wire in [
+            json!({"type":"text","text":"ok","annotations":{}}),
+            json!({"type":"image","data":"YQ==","mimeType":"image/png","annotations":{}}),
+            json!({"type":"audio","data":"YQ==","mimeType":"audio/wav","annotations":{}}),
+            json!({"type":"tool_use","id":"a","name":"lookup","input":{}}),
+            json!({"type":"tool_result","toolUseId":"a","content":[],
+                "isError":false,"structuredContent":null}),
+        ] {
+            wire["_meta"] = json!({"example.org/hint":null});
+            wire["example.org/extra"] = Value::Null;
+            for key in ["annotations", "_meta", "isError"] {
+                if wire.get(key).is_none() {
+                    continue;
+                }
+                let mut bad = wire.clone();
+                bad[key] = Value::Null;
+                assert!(serde_json::from_value::<SamplingContentBlock>(bad.clone()).is_err());
+                let raw = serde_json::to_vec(&bad).unwrap();
+                assert!(serde_json::from_slice::<SamplingContentBlock>(&raw).is_err());
+                bad.as_object_mut().unwrap().remove(key);
+                let absent: SamplingContentBlock = serde_json::from_value(bad.clone()).unwrap();
+                assert_eq!(serde_json::to_value(absent).unwrap(), bad);
+            }
+            let raw = serde_json::to_vec(&wire).unwrap();
+            let block: SamplingContentBlock = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(serde_json::to_value(block).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn sampling_media_enforces_the_common_wire_limits() {
+        for (kind, mime, wrong) in [
+            ("image", "image/png", "audio/wav"),
+            ("audio", "audio/wav", "image/png"),
+        ] {
+            for data in ["YQ==", "YQ"] {
+                let wire = json!({
+                    "type":kind,"data":data,"mimeType":mime,
+                    "annotations":{"priority":0.5},"_meta":{"example.org/id":1},
+                    "example.org/extra":true
+                });
+                let admitted: SamplingContentBlock = serde_json::from_value(wire.clone()).unwrap();
+                assert_eq!(serde_json::to_value(admitted).unwrap(), wire);
+                for (field, invalid) in [
+                    ("data", "Y?=="),
+                    ("mimeType", wrong),
+                    ("mimeType", "image/"),
+                ] {
+                    let mut bad = wire.clone();
+                    bad[field] = json!(invalid);
+                    assert!(serde_json::from_value::<ContentBlock>(bad.clone()).is_err());
+                    assert!(serde_json::from_value::<SamplingContentBlock>(bad).is_err());
+                }
+            }
+            // Each payload uses whole Base64 quartets. Only the size differs.
+            for extra in [0, 4] {
+                let wire = json!({
+                    "type":kind,"mimeType":mime,
+                    "data":"A".repeat(MAX_CONTENT_ENCODED_BYTES + extra)
+                });
+                let result = serde_json::from_value::<SamplingContentBlock>(wire);
+                assert_eq!(result.is_ok(), extra == 0);
+            }
+        }
+    }
+
+    #[test]
     fn final_sampling_tool_content_round_trips_without_widening_general_content() {
         let wire = json!({
             "type": "tool_result",
@@ -4148,6 +4401,29 @@ mod tests {
             serde_json::to_value(explicit_null).expect("explicit null re-encodes"),
             null_wire
         );
+    }
+
+    #[test]
+    fn annotation_priority_checks_decimal_range_before_conversion() {
+        for (value, accepted) in [
+            ("-0", true),
+            ("1.00000", true),
+            ("1.00000000000000000000001", false),
+            ("0e-1000", true),
+            ("-1e-1000", false),
+            ("1e-1000", false),
+            ("5e-324", true),
+            ("null", false),
+        ] {
+            let raw = format!(r#"{{"priority":{value},"custom":"retained"}}"#);
+            let decoded = serde_json::from_str::<Annotations>(&raw);
+            assert_eq!(decoded.is_ok(), accepted, "{raw}");
+            if accepted {
+                let annotations = decoded.unwrap();
+                assert_eq!(annotations.priority, value.parse::<f64>().ok());
+                assert_eq!(annotations.additional["custom"], "retained");
+            }
+        }
     }
 
     #[test]

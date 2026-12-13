@@ -1,6 +1,6 @@
 //! Configuration-driven startup must not silently discard a registry or controls.
 
-use fastmcp_client::mcp_config::McpConfig;
+use fastmcp_client::mcp_config::{ConfigError, McpConfig};
 use serde_json::{Value, json};
 
 fn literal_vscode() -> Value {
@@ -79,15 +79,41 @@ fn native_json_and_camel_case_toml_remain_supported() {
 #[test]
 fn serialization_keeps_the_existing_native_dialect() {
     let config = McpConfig::from_json(&literal_vscode().to_string()).unwrap();
-    let encoded: Value = serde_json::from_str(&config.to_json()).unwrap();
+    let encoded: Value = serde_json::from_str(&config.to_json().unwrap()).unwrap();
     assert!(encoded.get("mcpServers").is_some());
     assert!(encoded.get("servers").is_none());
     assert!(encoded.get("mcp_servers").is_none());
-    let reparsed = McpConfig::from_toml(&config.to_toml()).expect("native TOML round trip");
+    let reparsed =
+        McpConfig::from_toml(&config.to_toml().unwrap()).expect("native TOML round trip");
     let server = reparsed.get_server("local").unwrap();
     assert_eq!(server.command, "server");
     assert_eq!(server.cwd.as_deref(), Some("/workspace"));
     assert!(server.disabled);
+}
+
+#[test]
+fn serialization_failure_never_yields_an_empty_registry() {
+    let mut config = McpConfig::from_json(
+        r#"{"mcpServers":{"local":{"command":"echo"},
+            "remote":{"type":"http","url":"https://example.test/private-route"}}}"#,
+    )
+    .unwrap();
+    let json = config.to_json().unwrap();
+    let toml = config.to_toml().unwrap();
+    assert_eq!(McpConfig::from_json(&json).unwrap().mcp_servers.len(), 2);
+    assert_eq!(McpConfig::from_toml(&toml).unwrap().mcp_servers.len(), 2);
+
+    config.mcp_servers.get_mut("remote").unwrap().command = "private-command".to_owned();
+    for output in [config.to_json(), config.to_toml()] {
+        let error = output.unwrap_err();
+        assert!(matches!(error, ConfigError::SerializationFailed));
+        assert!(!format!("{error:?} {error}").contains("private-"));
+    }
+    assert_eq!(config.get_server("local").unwrap().command, "echo");
+    assert_eq!(config.get_server("remote").unwrap().command, "private-command");
+    config.mcp_servers.get_mut("remote").unwrap().command.clear();
+    assert_eq!(config.to_json().unwrap(), json);
+    assert_eq!(config.to_toml().unwrap(), toml);
 }
 
 #[test]

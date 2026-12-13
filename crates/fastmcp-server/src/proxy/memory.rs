@@ -164,6 +164,7 @@ impl ProxyMemoryClient {
             })
             .await?;
             self.ensure_open()?;
+            ctx.ensure_capability_live()?;
             Ok(client)
         })
         .await
@@ -1137,6 +1138,28 @@ mod tests {
             )
             .await;
             receive(&cx, &mut peer, "tools/call", Some(3)).await;
+        });
+    }
+
+    #[test]
+    fn native_memory_rechecks_queued_listener_authority() {
+        run(|cx| async move {
+            let (client, mut peer) = connected(&cx, json!({"tools":{}})).await;
+            let backend = ProxyMemoryClient::new(client).unwrap();
+            let guard = OwnedMutexGuard::lock(backend.client.clone(), &cx)
+                .await
+                .unwrap();
+            let mut listener = crate::proxy::tests::queued_private_listener(
+                &cx,
+                backend.clone(),
+                ProxyUpstreamAdapter::ModernMemory,
+                guard,
+            )
+            .await;
+            receive(&cx, &mut peer, "subscriptions/listen", Some(2)).await;
+            finish_proxy_catalog_listener(listener.as_mut()).await;
+            drop(listener);
+            backend.close(&cx).await.unwrap();
         });
     }
 

@@ -603,19 +603,9 @@ pub struct McpAppsSamplingCapability {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_present_sampling_capability"
+        deserialize_with = "crate::common_types::deserialize_present"
     )]
     pub tools: Option<McpAppsCapabilityMarker>,
-}
-
-fn deserialize_present_sampling_capability<'de, D, T>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
 }
 
 /// Stock sampling parameters carried from an Apps View to its Host.
@@ -679,7 +669,7 @@ pub struct McpAppsPinnedHostCapabilities {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_present_sampling_capability"
+        deserialize_with = "crate::common_types::deserialize_present"
     )]
     pub sampling: Option<McpAppsSamplingCapability>,
 }
@@ -1164,7 +1154,9 @@ impl McpAppsJsonRpcEnvelope {
             | McpAppsRoutedMethod::ResourceTemplatesList
             | McpAppsRoutedMethod::ResourcesRead
             | McpAppsRoutedMethod::PromptsList => require_bounded(Some(result)),
-            McpAppsRoutedMethod::SamplingCreateMessage => validate_sampling_result(result),
+            McpAppsRoutedMethod::SamplingCreateMessage => {
+                decode_sampling_result(result, None).map(drop)
+            }
             McpAppsRoutedMethod::Initialized
             | McpAppsRoutedMethod::SizeChanged
             | McpAppsRoutedMethod::RequestTeardown
@@ -1185,15 +1177,14 @@ impl McpAppsJsonRpcEnvelope {
 
     /// Applies the pinned request-dependent sampling response shape before
     /// the Host commits a reply. A request without `tools` uses the stock
-    /// single text/image/audio response; only a request with `tools` enables
-    /// array content and tool-use blocks. This does not execute View tools.
+    /// single text/image/audio response. Providing `tools` enables arrays.
+    /// Assistant calls must match the offered tools and their input schemas.
+    /// This does not execute View tools.
     pub fn validate_sampling_response_for(
         params: &McpAppsSamplingParams,
         result: &Value,
     ) -> Result<(), McpAppsBridgeError> {
-        validate_sampling_result(result)?;
-        let response: McpAppsSamplingResult = serde_json::from_value(result.clone())
-            .map_err(|_| McpAppsBridgeError::InvalidParams)?;
+        let response = decode_sampling_result(result, Some(params))?;
         if params.tools.is_none()
             && !matches!(
                 response.content,
@@ -1207,6 +1198,26 @@ impl McpAppsJsonRpcEnvelope {
             return Err(McpAppsBridgeError::InvalidParams);
         }
         Ok(())
+    }
+
+    /// Prepare a typed Host answer for a View. Check its original members
+    /// before conversion to a map can discard duplicates. The Apps response
+    /// envelope contributes one container and still needs its own size check.
+    pub fn sampling_response_value(
+        params: &McpAppsSamplingParams,
+        answer: &McpAppsSamplingResult,
+    ) -> Result<Value, McpAppsBridgeError> {
+        answer
+            .validate_embedded_answer(MAX_MCP_APPS_BRIDGE_MESSAGE_BYTES, 1)
+            .map_err(|error| match error {
+                crate::sampling::SamplingToolLoopError::ByteLimit => {
+                    McpAppsBridgeError::MessageTooLarge
+                }
+                _ => McpAppsBridgeError::InvalidParams,
+            })?;
+        let value = serde_json::to_value(answer).map_err(|_| McpAppsBridgeError::InvalidParams)?;
+        Self::validate_sampling_response_for(params, &value)?;
+        Ok(value)
     }
 }
 
@@ -1945,57 +1956,31 @@ fn validate_routed_payload(
 
 fn validate_sampling_params(params: Option<&Value>) -> Result<(), McpAppsBridgeError> {
     let value = params.ok_or(McpAppsBridgeError::InvalidParams)?;
-    reject_explicit_null_members(
-        value,
-        &[
-            "systemPrompt",
-            "temperature",
-            "stopSequences",
-            "modelPreferences",
-            "includeContext",
-            "metadata",
-            "tools",
-            "toolChoice",
-        ],
-    )?;
-    validate_typed::<McpAppsSamplingParams>(params)?;
-    if let Some(choice) = value.get("toolChoice") {
-        reject_explicit_null_members(choice, &["mode"])?;
+    if !bounded_json(value, 0) {
+        return Err(McpAppsBridgeError::InvalidParams);
     }
-    let Some(preferences) = value.get("modelPreferences") else {
-        return Ok(());
-    };
-    let zero = crate::common_types::ExactNonNegativeJsonNumber::parse("0")
-        .map_err(|_| McpAppsBridgeError::InvalidParams)?;
-    let one = crate::common_types::ExactNonNegativeJsonNumber::parse("1")
-        .map_err(|_| McpAppsBridgeError::InvalidParams)?;
-    for member in ["costPriority", "speedPriority", "intelligencePriority"] {
-        let Some(priority) = preferences.get(member) else {
-            continue;
-        };
-        let Value::Number(priority) = priority else {
-            return Err(McpAppsBridgeError::InvalidParams);
-        };
-        // Apply the schema range to the exact decimal spelling before the
-        // advisory f64 preference is exposed to the Host. Values immediately
-        // outside [0, 1] must not round into an accepted endpoint.
-        let priority = crate::common_types::ExactNonNegativeJsonNumber::parse(priority.as_str())
-            .map_err(|_| McpAppsBridgeError::InvalidParams)?;
-        if priority < zero || priority > one {
-            return Err(McpAppsBridgeError::InvalidParams);
-        }
-    }
-    if let Some(hints) = preferences.get("hints").and_then(Value::as_array) {
-        for hint in hints {
-            reject_explicit_null_members(hint, &["name"])?;
-        }
-    }
-    Ok(())
+    crate::messages::decode_embedded_sampling_params(value.clone())
+        .map(drop)
+        .map_err(|_| McpAppsBridgeError::InvalidParams)
 }
 
-fn validate_sampling_result(result: &Value) -> Result<(), McpAppsBridgeError> {
-    reject_explicit_null_members(result, &["stopReason", "_meta"])?;
-    validate_typed::<McpAppsSamplingResult>(Some(result))
+fn decode_sampling_result(
+    result: &Value,
+    params: Option<&McpAppsSamplingParams>,
+) -> Result<McpAppsSamplingResult, McpAppsBridgeError> {
+    if !result.is_object() || !bounded_json(result, 0) {
+        return Err(McpAppsBridgeError::InvalidParams);
+    }
+    let answer: McpAppsSamplingResult =
+        serde_json::from_value(result.clone()).map_err(|_| McpAppsBridgeError::InvalidParams)?;
+    let offer = params
+        .map(McpAppsSamplingParams::tool_offer)
+        .transpose()
+        .map_err(|_| McpAppsBridgeError::InvalidParams)?;
+    answer
+        .validate_tool_turn(offer.as_ref())
+        .map_err(|_| McpAppsBridgeError::InvalidParams)?;
+    Ok(answer)
 }
 
 fn validate_initialize(params: Option<&Value>) -> Result<(), McpAppsBridgeError> {
@@ -3008,7 +2993,10 @@ mod tests {
             ("tools", json!([{"name": "weather", "inputSchema": false}])),
             ("toolChoice", json!({"mode": "arbitrary"})),
             ("toolChoice", json!({"mode": null})),
+            ("toolChoice", json!({"mode": {"auto": null}})),
+            ("tools", json!([["weather",null,null,null,{"type":"object"}]])),
             ("includeContext", json!("other")),
+            ("includeContext", json!({"none":null})),
             ("modelPreferences", json!({"costPriority": null})),
             ("modelPreferences", json!({"hints": [{"name": null}]})),
             ("requestState", json!("unrelated-core-continuation")),
@@ -3044,6 +3032,10 @@ mod tests {
             ("0.9999999999999999999999999", true),
             ("1.0000000000000000000000001", false),
             ("-1e-1000", false),
+            ("0e-1000", true),
+            ("1e-1000", false),
+            ("5e-324", true),
+            ("1e-324", false),
             ("2", false),
         ] {
             let priority: Value = serde_json::from_str(lexeme).unwrap();
@@ -3063,6 +3055,216 @@ mod tests {
         }
     }
 
+    fn check_sampling_content(input: &Value, output: &Value, valid: bool) {
+        let mut params = json!({
+            "messages":[{"role":"user","content":{"type":"text","text":"listen"}}],
+            "maxTokens":128
+        });
+        let original: McpAppsSamplingParams = serde_json::from_value(params.clone()).unwrap();
+        params["messages"][0]["content"] = input.clone();
+        let wire = json!({
+            "jsonrpc":"2.0","id":"sample","method":"sampling/createMessage","params":params
+        });
+        let decoded =
+            McpAppsJsonRpcEnvelope::decode(McpAppsBridgeDirection::ViewToHost, &wire.to_string());
+        let reply = json!({"role":"assistant","model":"host","content":output});
+        let result = McpAppsJsonRpcEnvelope::validate_sampling_response_for(&original, &reply);
+        if valid {
+            assert!(matches!(decoded, Ok(McpAppsJsonRpcEnvelope::Request { .. })));
+            assert_eq!(result, Ok(()));
+        } else {
+            assert_eq!(decoded, Err(McpAppsBridgeError::InvalidParams));
+            assert_eq!(result, Err(McpAppsBridgeError::InvalidParams));
+        }
+    }
+
+    #[test]
+    fn typed_apps_sampling_checks_original_members_before_conversion() {
+        use crate::FinalSamplingMessageContent;
+        use crate::common_types::SamplingContentBlock;
+
+        let params: McpAppsSamplingParams = serde_json::from_value(json!({
+            "messages":[{"role":"user","content":{"type":"text","text":"listen"}}],
+            "maxTokens":128
+        }))
+        .unwrap();
+        let original: McpAppsSamplingResult = serde_json::from_value(json!({
+            "role":"assistant","model":"host","content":{"type":"text","text":"ok"}
+        }))
+        .unwrap();
+        for (key, value) in [
+            ("text", json!("ok")),
+            ("_meta", json!({})),
+            ("annotations", json!({})),
+        ] {
+            let with_extra = |name: &str| {
+                let mut answer = original.clone();
+                if let FinalSamplingMessageContent::Block(SamplingContentBlock::Text {
+                    additional, ..
+                }) = &mut answer.content
+                {
+                    additional.insert(name.to_owned(), value.clone());
+                }
+                answer
+            };
+            assert_eq!(
+                McpAppsJsonRpcEnvelope::sampling_response_value(&params, &with_extra(key)),
+                Err(McpAppsBridgeError::InvalidParams)
+            );
+            let extension = format!("example.org/{key}");
+            let answer = with_extra(&extension);
+            let admitted =
+                McpAppsJsonRpcEnvelope::sampling_response_value(&params, &answer).unwrap();
+            assert_eq!(admitted["content"]["text"], "ok");
+            assert_eq!(admitted["content"].get(&extension), Some(&value));
+        }
+    }
+
+    #[test]
+    fn apps_sampling_rejects_null_block_metadata_in_both_directions() {
+        for meta in [json!({}), Value::Null] {
+            let block = json!({"type":"text","text":"listen","_meta":meta});
+            check_sampling_content(&block, &block, !meta.is_null());
+        }
+    }
+
+    #[test]
+    fn apps_sampling_rejects_invalid_request_and_response_media() {
+        for mime in ["audio/wav", "image/png"] {
+            let media = json!({"type":"audio","mimeType":mime,"data":"YQ=="});
+            check_sampling_content(&json!([media]), &media, mime == "audio/wav");
+        }
+    }
+
+    #[test]
+    fn apps_sampling_checks_history_on_ingress_and_reply() {
+        let mut wire = json!({
+            "jsonrpc":"2.0","id":"sample","method":"sampling/createMessage",
+            "params":{
+                "maxTokens":16,"tools":[{"name":"lookup","inputSchema":{"type":"object"}}],
+                "messages":[
+                    {"role":"assistant","content":{
+                        "type":"tool_use","name":"lookup","id":"old","input":{}
+                    }},
+                    {"role":"user","content":{
+                        "type":"tool_result","toolUseId":"old","content":[]
+                    }}
+                ]
+            }
+        });
+        let decode = |wire: &Value| {
+            McpAppsJsonRpcEnvelope::decode(McpAppsBridgeDirection::ViewToHost, &wire.to_string())
+        };
+        decode(&wire).unwrap();
+        let issued = serde_json::from_value(wire["params"].clone()).unwrap();
+        let mut reply = json!({"role":"assistant","model":"local","content":{
+            "type":"tool_use","name":"lookup","id":"old","input":{}
+        }});
+        assert_eq!(
+            McpAppsJsonRpcEnvelope::validate_sampling_response_for(&issued, &reply),
+            Err(McpAppsBridgeError::InvalidParams)
+        );
+        reply["content"]["id"] = json!("next");
+        McpAppsJsonRpcEnvelope::validate_sampling_response_for(&issued, &reply).unwrap();
+        wire["params"]["messages"][1]["content"]["toolUseId"] = json!("foreign");
+        assert_eq!(decode(&wire), Err(McpAppsBridgeError::InvalidParams));
+    }
+
+    #[test]
+    fn apps_sampling_checks_schemas_before_dispatch_and_before_disclosure() {
+        let mut params = json!({
+            "messages":[{"role":"user","content":{"type":"text","text":"go"}}],
+            "maxTokens":16,"tools":[{"name":"lookup","inputSchema":{
+                "type":"object","properties":{"city":{"type":"string"}},"required":["city"]
+            }}]
+        });
+        validate_sampling_params(Some(&params)).unwrap();
+        let issued = serde_json::from_value(params.clone()).unwrap();
+        let mut answer = json!({"role":"assistant","model":"local","content":{
+            "type":"tool_use","name":"lookup","id":"a","input":{"city":"Paris"}
+        }});
+        McpAppsJsonRpcEnvelope::validate_sampling_response_for(&issued, &answer).unwrap();
+        answer["content"]["input"]["city"] = json!(7);
+        assert_eq!(
+            McpAppsJsonRpcEnvelope::validate_sampling_response_for(&issued, &answer),
+            Err(McpAppsBridgeError::InvalidParams)
+        );
+        params["tools"][0]["inputSchema"]["required"] = json!("city");
+        assert_eq!(
+            validate_sampling_params(Some(&params)),
+            Err(McpAppsBridgeError::InvalidParams)
+        );
+    }
+
+    #[test]
+    fn apps_sampling_refuses_ambiguous_tool_catalogs_before_dispatch() {
+        let mut wire = json!({
+            "jsonrpc":"2.0","id":"sample","method":"sampling/createMessage",
+            "params":{
+                "messages":[{"role":"user","content":{"type":"text","text":"go"}}],
+                "maxTokens":16,"tools":[
+                    {"name":"lookup","inputSchema":{"type":"object"}},
+                    {"name":"other","inputSchema":{"type":"object"}}
+                ]
+            }
+        });
+        let call = json!({"role":"assistant","model":"local","content":{
+            "type":"tool_use","name":"lookup","id":"a","input":{}
+        }});
+        for name in ["other", "lookup"] {
+            wire["params"]["tools"][1]["name"] = json!(name);
+            let params = serde_json::from_value(wire["params"].clone()).unwrap();
+            let request = McpAppsJsonRpcEnvelope::decode(
+                McpAppsBridgeDirection::ViewToHost,
+                &wire.to_string(),
+            );
+            let reply = McpAppsJsonRpcEnvelope::validate_sampling_response_for(&params, &call);
+            if name == "other" {
+                request.unwrap();
+                reply.unwrap();
+            } else {
+                assert_eq!(request, Err(McpAppsBridgeError::InvalidParams));
+                assert_eq!(reply, Err(McpAppsBridgeError::InvalidParams));
+            }
+        }
+    }
+
+    #[test]
+    fn apps_sampling_checks_model_turn_and_offered_names() {
+        let params: McpAppsSamplingParams = serde_json::from_value(json!({
+            "messages":[{"role":"user","content":{"type":"text","text":"go"}}],
+            "maxTokens":16,"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]
+        }))
+        .unwrap();
+        let valid = json!({"role":"assistant","model":"local","content":{
+            "type":"tool_use","name":"lookup","id":"a","input":{}
+        }});
+        let raw = |value: &Value| {
+            McpAppsJsonRpcEnvelope::validate_response_for(
+                McpAppsRoutedMethod::SamplingCreateMessage,
+                value,
+            )
+        };
+        let bound = |value: &Value| {
+            McpAppsJsonRpcEnvelope::validate_sampling_response_for(&params, value)
+        };
+        raw(&valid).unwrap();
+        bound(&valid).unwrap();
+        let mut foreign = valid.clone();
+        foreign["content"]["name"] = json!("other");
+        raw(&foreign).unwrap();
+        assert_eq!(bound(&foreign), Err(McpAppsBridgeError::InvalidParams));
+        let mut user = valid.clone();
+        user["role"] = json!("user");
+        let mut result = user.clone();
+        result["content"] = json!({"type":"tool_result","toolUseId":"a","content":[]});
+        for bad in [user, result] {
+            assert_eq!(raw(&bad), Err(McpAppsBridgeError::InvalidParams));
+            assert_eq!(bound(&bad), Err(McpAppsBridgeError::InvalidParams));
+        }
+        bound(&valid).unwrap();
+    }
+
     #[test]
     fn apps_sampling_response_shape_depends_on_the_exact_request_tools_member() {
         let mut params: McpAppsSamplingParams = serde_json::from_value(json!({
@@ -3076,6 +3278,18 @@ mod tests {
         });
         McpAppsJsonRpcEnvelope::validate_sampling_response_for(&params, &text)
             .expect("ordinary sampling returns a bounded single text block");
+        for (key, value) in [
+            ("role", json!({"assistant":null})),
+            ("stopReason", Value::Null),
+            ("_meta", Value::Null),
+        ] {
+            let mut invalid = text.clone();
+            invalid[key] = value;
+            assert_eq!(
+                McpAppsJsonRpcEnvelope::validate_sampling_response_for(&params, &invalid),
+                Err(McpAppsBridgeError::InvalidParams)
+            );
+        }
         let mut open_reason = text.clone();
         open_reason["stopReason"] = json!("toolUse");
         McpAppsJsonRpcEnvelope::validate_sampling_response_for(&params, &open_reason)

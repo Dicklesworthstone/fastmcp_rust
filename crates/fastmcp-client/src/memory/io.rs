@@ -120,15 +120,18 @@ where
 }
 
 impl ClientReceiver {
+    // Record delivery before the caller resumes a pending application write,
+    // control write or receive turn. All three dispatch the same observation.
     pub(super) async fn recv_with_source_async(
         &mut self,
         cx: &Cx,
-    ) -> Result<ReceivedTransportFrame, TransportError> {
-        match self {
+    ) -> Result<(ReceivedTransportFrame, Instant), TransportError> {
+        let frame = match self {
             Self::Memory(receiver) => receiver.recv_with_source_async(cx).await,
             Self::Stdio(Some(receiver)) => receiver.recv_with_source_async(cx).await,
             Self::Stdio(None) => Err(TransportError::Closed),
-        }
+        }?;
+        Ok((frame, Instant::now()))
     }
 
     pub(super) fn close(&mut self, cx: &Cx) -> Result<(), TransportError> {
@@ -473,13 +476,13 @@ impl ClientSender {
 
 enum WriteTurn {
     Sent(Result<(), TransportError>),
-    Received(Result<ReceivedTransportFrame, TransportError>),
+    Received(Result<(ReceivedTransportFrame, Instant), TransportError>),
     Refused(McpError),
 }
 
 enum ControlTurn {
     Sent((NativeWriter, McpResult<()>)),
-    Received(Result<ReceivedTransportFrame, TransportError>),
+    Received(Result<(ReceivedTransportFrame, Instant), TransportError>),
 }
 
 /// The transport marks a partial write terminal when its future is dropped.

@@ -4,8 +4,8 @@
 //! NDJSON encoders, which reject embedded line breaks before I/O.
 
 use fastmcp_protocol::{
-    JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, MAX_JSONRPC_STRING_ID_ENCODED_BYTES,
-    RawJsonAdmissionError, RawJsonRpcEnvelopeMember, RequestId, admit_raw_jsonrpc_envelope,
+    AdmittedJsonRpcEnvelope, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse,
+    MAX_JSONRPC_STRING_ID_ENCODED_BYTES, RawJsonAdmissionError, RawJsonRpcEnvelopeMember, RequestId,
 };
 use std::collections::BTreeSet;
 
@@ -599,6 +599,13 @@ fn decode_raw_request_id(
     let token = frame.get(start..end).ok_or_else(|| {
         <serde_json::Error as serde::de::Error>::custom("invalid JSON-RPC id token span")
     })?;
+    // This also runs during error recovery, when value admission may have
+    // refused the ID itself. Never reinterpret an object as an echoable ID.
+    if !matches!(token.first().copied(), Some(b'"' | b'-' | b'0'..=b'9')) {
+        return Err(<serde_json::Error as serde::de::Error>::custom(
+            "JSON-RPC id must be a string or mathematical integer",
+        ));
+    }
     if token.first() == Some(&b'"') && token.len() > MAX_JSONRPC_STRING_ID_ENCODED_BYTES {
         return Err(<serde_json::Error as serde::de::Error>::custom(
             "JSON-RPC string id exceeds raw encoded byte limit",
@@ -738,9 +745,8 @@ impl Codec {
     ///
     /// Returns an error if serialization fails.
     pub fn encode_request(&self, request: &JsonRpcRequest) -> Result<Vec<u8>, CodecError> {
-        request.validate().map_err(|message| {
-            CodecError::Json(<serde_json::Error as serde::ser::Error>::custom(message))
-        })?;
+        // The protocol serializer validates the entire current payload
+        // before writing its first byte. Do not walk the payload twice.
         self.encode_value(request)
     }
 
@@ -752,9 +758,6 @@ impl Codec {
     ///
     /// Returns an error if serialization fails.
     pub fn encode_response(&self, response: &JsonRpcResponse) -> Result<Vec<u8>, CodecError> {
-        response.validate().map_err(|message| {
-            CodecError::Json(<serde_json::Error as serde::ser::Error>::custom(message))
-        })?;
         self.encode_value(response)
     }
 
@@ -823,33 +826,49 @@ impl Codec {
     /// violates the bounded JSON admission policy, or is not a JSON-RPC
     /// message.
     pub fn decode_complete_message(&self, frame: &[u8]) -> Result<JsonRpcMessage, CodecError> {
-        self.decode_complete_message_retaining_raw_params(frame)
-            .map(|(message, _)| message)
+        self.decode_frame(frame).map(|(message, _)| message)
     }
 
-    /// Decodes one complete frame like [`Self::decode_complete_message`] and
-    /// also returns a request's exact `params` source from that single decode.
-    pub(crate) fn decode_complete_message_retaining_raw_params(
+    /// Retain only a span into the caller's frame. The admitted envelope
+    /// has unique, decoded member names and cannot mix both directions.
+    pub(crate) fn decode_frame(
         &self,
         frame: &[u8],
-    ) -> Result<(JsonRpcMessage, Option<String>), CodecError> {
-        let admission = self.admit_complete_frame(frame, None)?;
-        match admission.kind {
-            InvalidMessageKind::Request => JsonRpcRequest::decode_retaining_raw_params(frame)
-                .map(|(request, raw_params)| (JsonRpcMessage::Request(request), raw_params))
-                .map_err(|error| {
-                    typed_message_codec_error(
-                        error,
-                        InvalidMessageKind::Request,
-                        admission.request_id,
-                    )
-                }),
-            InvalidMessageKind::Response => serde_json::from_slice::<JsonRpcResponse>(frame)
-                .map(|response| (JsonRpcMessage::Response(response), None))
-                .map_err(|error| {
-                    typed_message_codec_error(error, InvalidMessageKind::Response, None)
-                }),
-        }
+    ) -> Result<(JsonRpcMessage, Option<std::ops::Range<usize>>), CodecError> {
+        self.decode_classified(frame, |envelope, kind| {
+            let (message, field) = match kind {
+                InvalidMessageKind::Request => {
+                    let (request, _) = envelope.decode_request()?;
+                    (JsonRpcMessage::Request(request), "params")
+                }
+                InvalidMessageKind::Response => {
+                    let (response, _) = envelope.decode_response()?;
+                    (JsonRpcMessage::Response(response), "result")
+                }
+            };
+            let body = envelope
+                .members()
+                .iter()
+                .find(|member| member.name == field)
+                .map(|member| member.value.clone());
+            Ok((message, body))
+        })
+    }
+
+    /// Run the selected typed decoder on the same checked frame, preserving
+    /// the direction and recoverable request ID for every typed error.
+    pub(crate) fn decode_classified<T>(
+        &self,
+        frame: &[u8],
+        decode: impl FnOnce(
+            &AdmittedJsonRpcEnvelope<'_>,
+            InvalidMessageKind,
+        ) -> serde_json::Result<T>,
+    ) -> Result<T, CodecError> {
+        let (envelope, admission) = self.admit_complete_frame(frame, None)?;
+        decode(&envelope, admission.kind).map_err(|error| {
+            typed_message_codec_error(error, admission.kind, admission.request_id)
+        })
     }
 
     /// Decodes one complete JSON-RPC request frame.
@@ -863,30 +882,36 @@ impl Codec {
     /// violates the bounded JSON admission policy, or is not a JSON-RPC
     /// request.
     pub fn decode_complete_request(&self, frame: &[u8]) -> Result<JsonRpcRequest, CodecError> {
-        let admission = self.admit_complete_frame(frame, Some(InvalidMessageKind::Request))?;
+        let (envelope, admission) =
+            self.admit_complete_frame(frame, Some(InvalidMessageKind::Request))?;
         debug_assert_eq!(admission.kind, InvalidMessageKind::Request);
-        serde_json::from_slice(frame).map_err(|error| {
-            typed_message_codec_error(error, InvalidMessageKind::Request, admission.request_id)
-        })
+        envelope
+            .decode_request()
+            .map(|(request, _)| request)
+            .map_err(|error| {
+                typed_message_codec_error(error, InvalidMessageKind::Request, admission.request_id)
+            })
     }
 
-    fn admit_complete_frame(
+    fn admit_complete_frame<'a>(
         &self,
-        frame: &[u8],
+        frame: &'a [u8],
         forced_kind: Option<InvalidMessageKind>,
-    ) -> Result<EnvelopeAdmission, CodecError> {
+    ) -> Result<(AdmittedJsonRpcEnvelope<'a>, EnvelopeAdmission), CodecError> {
         if frame.len() > self.max_message_size {
             return Err(CodecError::MessageTooLarge(frame.len()));
         }
         // The protocol-owned admission is authoritative and runs first. Its
-        // grammar and limits equal the local scanner's, and it adds the BOM and
-        // top-level-object rules, so every frame it admits the local scanner
-        // would admit with the same top-level members. An admitted frame is
+        // grammar and limits equal the local scanner's, and it adds the BOM,
+        // reserved member and root object rules. The local scanner would
+        // admit the same top-level members. An admitted frame is
         // classified from the members that single pass recorded; only a refused
         // frame is scanned again, so its diagnostic stays direction-safe.
-        match admit_raw_jsonrpc_envelope(frame, self.max_message_size) {
-            Ok(members) => {
-                classify_envelope(frame, RawEnvelopeShape::admitted(&members), forced_kind)
+        match AdmittedJsonRpcEnvelope::new(frame, self.max_message_size) {
+            Ok(envelope) => {
+                let shape = RawEnvelopeShape::admitted(envelope.members());
+                let admission = classify_envelope(frame, shape, forced_kind)?;
+                Ok((envelope, admission))
             }
             Err(refusal) => Err(self.refused_frame_error(frame, forced_kind, refusal)),
         }
@@ -921,6 +946,11 @@ impl Codec {
         };
         match classify_envelope(frame, envelope, forced_kind) {
             Err(error) => error,
+            // The JSON syntax is valid. Preserve a recoverable request ID,
+            // but never answer a response with another response.
+            Ok(admission) if refusal == RawJsonAdmissionError::ReservedObjectMember => {
+                invalid_message_codec_error(admission.kind, admission.request_id, refusal)
+            }
             Ok(_) => CodecError::Json(<serde_json::Error as serde::de::Error>::custom(
                 refusal.to_string(),
             )),
@@ -1102,6 +1132,7 @@ impl From<serde_json::Error> for CodecError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fastmcp_protocol::admit_raw_jsonrpc_envelope;
     use std::error::Error;
 
     #[test]
@@ -1115,6 +1146,50 @@ mod tests {
         let mut codec2 = Codec::new();
         let messages = codec2.decode(&encoded).unwrap();
         assert_eq!(messages.len(), 1);
+    }
+
+    #[test]
+    fn typed_value_markers_never_reach_wire() {
+        let mut codec = Codec::new();
+        let literal = serde_json::json!([{"label":"$serde_json::private::Number"}]);
+        let valid =
+            JsonRpcRequest::new("m", Some(literal.clone()), RequestId::Integer("7E0".into()));
+        let before = codec.encode_ndjson_request(&valid).unwrap();
+        assert!(before.ends_with(b"\"id\":7E0}\n"));
+        for key in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {
+            let mut payload = literal.clone();
+            payload[0][key] = serde_json::json!("7");
+            let mut request = valid.clone();
+            request.params = Some(payload.clone());
+            let result = JsonRpcResponse::success(RequestId::Number(7), payload.clone());
+            let error = JsonRpcResponse::error(
+                Some(RequestId::Number(7)),
+                fastmcp_protocol::JsonRpcError {
+                    code: (-1).into(),
+                    message: "m".to_owned(),
+                    data: Some(payload),
+                },
+            );
+            for encoded in [
+                codec.encode_request(&request),
+                codec.encode_ndjson_request(&request),
+                codec.encode_response(&result),
+                codec.encode_ndjson_response(&result),
+                codec.encode_response(&error),
+                codec.encode_ndjson_response(&error),
+            ] {
+                let refusal = encoded.unwrap_err();
+                assert!(matches!(refusal, CodecError::Json(_)));
+                assert!(refusal.to_string().contains("reserved by the value decoder"));
+            }
+            assert_eq!(codec.encode_ndjson_request(&valid).unwrap(), before);
+            let messages = codec.decode(&before).unwrap();
+            assert!(matches!(
+                messages.as_slice(),
+                [JsonRpcMessage::Request(decoded)]
+                    if decoded.params.as_ref() == Some(&literal) && decoded.id == valid.id
+            ));
+        }
     }
 
     #[test]
@@ -1689,6 +1764,58 @@ mod tests {
     }
 
     #[test]
+    fn complete_frame_retains_present_null_and_preserves_direction() {
+        let codec = Codec::new();
+        for token in ["null", r#"{ "z":1E0, "a":"\u0061" }"#] {
+            let text = format!(r#"{{"jsonrpc":"2.0","method":"test","params": {token} ,"id":7}}"#);
+            let bytes = text.as_bytes();
+            let expected: serde_json::Value = serde_json::from_str(token).unwrap();
+            let request = codec.decode_complete_request(bytes).unwrap();
+            assert_eq!(request.params, Some(expected));
+            let ordinary = codec.decode_complete_message(bytes).unwrap();
+            let (retained, source) = codec.decode_frame(bytes).unwrap();
+            assert_eq!(source.map(|range| &text[range]), Some(token));
+            for message in [ordinary, retained] {
+                let JsonRpcMessage::Request(decoded) = message else {
+                    panic!("expected request")
+                };
+                assert_eq!(decoded.method, request.method);
+                assert_eq!(decoded.id, request.id);
+                assert_eq!(decoded.params, request.params);
+            }
+        }
+        let absent = br#"{"jsonrpc":"2.0","method":"test","id":7}"#;
+        let (message, source) = codec.decode_frame(absent).unwrap();
+        assert!(matches!(message, JsonRpcMessage::Request(r) if r.params.is_none()));
+        assert!(source.is_none());
+
+        let request = br#"{"jsonrpc":"1.0","method":"test","params":null,"id":7}"#;
+        let response = br#"{"jsonrpc":"1.0","result":null,"id":7}"#;
+        for error in [
+            codec.decode_complete_request(request).unwrap_err(),
+            codec.decode_complete_message(request).unwrap_err(),
+            codec.decode_frame(request).unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                CodecError::InvalidMessage {
+                    kind: InvalidMessageKind::Request,
+                    request_id: Some(RequestId::Number(7)),
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(
+            codec.decode_complete_message(response),
+            Err(CodecError::InvalidMessage {
+                kind: InvalidMessageKind::Response,
+                request_id: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn test_complete_decoders_share_strict_admission_policy() {
         let codec = Codec::new();
         let duplicate =
@@ -2001,6 +2128,59 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn value_marker_refusals_keep_direction_and_reset_framing() {
+        let mut codec = Codec::new();
+        let request = br#"{"jsonrpc":"2.0","method":"m","params":{"\u0024serde_json::private::Number":"123"},"id":7}"#;
+        let response = br#"{"jsonrpc":"2.0","result":{"data":{"$serde_json::private::RawValue":"123"}},"id":7}"#;
+        for result in [
+            codec.decode_complete_request(request).unwrap_err(),
+            codec.decode_complete_message(request).unwrap_err(),
+        ] {
+            assert!(matches!(
+                result,
+                CodecError::InvalidMessage {
+                    kind: InvalidMessageKind::Request,
+                    request_id: Some(RequestId::Number(7)),
+                    ..
+                }
+            ));
+        }
+        for invalid in [
+            br#"{"jsonrpc":"2.0","method":"m","id":{"$serde_json::private::Number":"7"}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","method":"m","id":{"$serde_json::private::RawValue":"7"},"params":{"x":1,"x":1}}"#,
+        ] {
+            assert!(matches!(
+                codec.decode_complete_message(invalid),
+                Err(CodecError::InvalidMessage {
+                    kind: InvalidMessageKind::Request,
+                    request_id: None,
+                    ..
+                })
+            ));
+        }
+        assert!(codec.decode(response).unwrap().is_empty());
+        assert!(matches!(
+            codec.decode(b"\n"),
+            Err(CodecError::InvalidMessage {
+                kind: InvalidMessageKind::Response,
+                request_id: None,
+                ..
+            })
+        ));
+        let valid = br#"{"jsonrpc":"2.0","result":{"data":"$serde_json::private::RawValue"},"id":7}"#;
+        assert!(codec.decode(valid).unwrap().is_empty());
+        let messages = codec.decode(b"\n").unwrap();
+        let [JsonRpcMessage::Response(reply)] = messages.as_slice() else {
+            panic!("expected only the valid response");
+        };
+        assert_eq!(reply.id, Some(RequestId::Number(7)));
+        assert_eq!(
+            reply.result.as_ref().unwrap()["data"],
+            "$serde_json::private::RawValue"
+        );
     }
 
     #[test]

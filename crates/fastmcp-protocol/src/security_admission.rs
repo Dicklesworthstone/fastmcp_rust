@@ -7,7 +7,7 @@
 //! authorization server, the client's OAuth machinery, and the FND-09 signing
 //! ring) import this one implementation; none of them import each other.
 //!
-//! Every JSON boundary here reuses [`crate::jsonrpc::admit_raw_json_document`],
+//! Every JSON boundary here reuses [`crate::jsonrpc::admit_raw_json_for_value`],
 //! the same bounded streaming pass the JSON-RPC envelope slice uses, so a
 //! duplicate member, an over-deep document, an oversized numeric lexeme, a
 //! malformed UTF-8 sequence, or a byte-order mark is refused identically
@@ -218,7 +218,7 @@ pub fn admit_security_document(
     kind: SecurityDocumentKind,
     bytes: &[u8],
 ) -> Result<(), RawJsonAdmissionFailure> {
-    crate::jsonrpc::admit_raw_json_document(
+    crate::jsonrpc::admit_raw_json_for_value(
         bytes,
         kind.byte_limit(),
         RawJsonTopLevel::SecurityDocumentObject,
@@ -235,9 +235,8 @@ pub fn admit_security_document_object(
     bytes: &[u8],
 ) -> Result<Map<String, Value>, SecurityAdmissionError> {
     admit_security_document(kind, bytes)?;
-    // Admission already proved one bounded top-level object with no duplicate
-    // members, so this decode cannot observe a different shape or a
-    // last-member-wins reading.
+    // Admission ruled out duplicate members and object names that the
+    // value decoder would reinterpret inside an otherwise valid map.
     serde_json::from_slice::<Map<String, Value>>(bytes)
         .map_err(|_| SecurityAdmissionError::NotAJsonObject("document"))
 }

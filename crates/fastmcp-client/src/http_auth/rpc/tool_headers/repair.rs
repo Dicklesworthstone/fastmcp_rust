@@ -26,15 +26,15 @@ use fastmcp_protocol::protocol_policy::ProtocolEra;
 use fastmcp_protocol::{
     CoreRequest, CoreResult, FINAL_CLIENT_CAPABILITIES_META_KEY, FINAL_PROTOCOL_VERSION,
     FINAL_PROTOCOL_VERSION_META_KEY, FinalCoreRequest, FinalCoreResult, FinalTool,
-    HEADER_MISMATCH_ERROR_CODE, JsonInteger, RequestId, decode_strict_jsonrpc_response,
+    HEADER_MISMATCH_ERROR_CODE, JsonInteger, RequestId,
 };
 use serde_json::json;
 
 use super::super::catalog::{ManagedCatalogClient, ManagedCatalogError, ManagedCatalogLimits};
-use super::super::check_call;
 use super::super::interaction::{
     ManagedInteraction, ManagedInteractionError, ManagedInteractionLimits,
 };
+use super::super::{check_call, correlated_http_response};
 use super::{
     ManagedCoreCall, ManagedCoreError, ManagedCoreLimits, ManagedOAuthSession,
     ManagedToolHeaderError, ReviewedToolHeaders, ToolHeaderDispatchError, bounded_wait,
@@ -605,24 +605,10 @@ fn admit_rejection_body(
     id: &RequestId,
     maximum: usize,
 ) -> Result<(), ManagedCoreError> {
-    let admitted = decode_strict_jsonrpc_response(frame, maximum)
-        .map_err(|_| ManagedCoreError::InvalidResponse)?;
-    let response = admitted.response();
-    if !response
-        .id
-        .as_ref()
-        .is_some_and(|received| received.correlates_with(id))
-    {
-        return Err(ManagedCoreError::ResponseIdMismatch);
-    }
-    let error = response
-        .error
-        .as_ref()
-        .ok_or(ManagedCoreError::InvalidResponse)?;
+    let (response, _) = correlated_http_response(frame, id, maximum)?;
+    let error = response.error.ok_or(ManagedCoreError::InvalidResponse)?;
     if error.code != JsonInteger::from(HEADER_MISMATCH_ERROR_CODE) {
-        return Err(ManagedCoreError::Remote {
-            code: error.code.clone(),
-        });
+        return Err(ManagedCoreError::Remote { code: error.code });
     }
     Ok(())
 }

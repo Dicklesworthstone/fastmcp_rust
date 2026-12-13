@@ -49,7 +49,7 @@ use fastmcp_core::{AccessToken, CanonicalHttpUrl, McpRequestCancellation};
 use fastmcp_protocol::protocol_policy::ProtocolEra;
 use fastmcp_protocol::{
     CoreRequest, CoreResult, FINAL_CLIENT_CAPABILITIES_META_KEY, FINAL_PROTOCOL_VERSION,
-    FinalCoreResult, RequestId, SecurityDocumentKind, decode_strict_jsonrpc_response,
+    FinalCoreResult, RequestId, SecurityDocumentKind, ServerDiscoverResult,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -61,6 +61,7 @@ use super::{
 };
 use crate::http_auth::BoundBearerCredential;
 use crate::http_auth::managed::MAX_MANAGED_MCP_MESSAGE_BYTES;
+use crate::http_auth::rpc::correlated_http_response;
 use crate::http_executor::{
     ModernHttpExecutor, ModernHttpRequest, ModernHttpResponseKind, ModernHttpResponseMetadata,
     ModernHttpResponseStream, ModernHttpSseResponseStream, ResourceTlsTrust,
@@ -1079,16 +1080,10 @@ fn decoded_result(
     id: &RequestId,
     bytes: &[u8],
     maximum: usize,
-) -> Result<CoreResult, ClientCredentialsError> {
-    let admission = decode_strict_jsonrpc_response(bytes, maximum)
+) -> Result<(CoreResult, Value), ClientCredentialsError> {
+    let (response, source) = correlated_http_response(bytes, id, maximum)
         .map_err(|_| ClientCredentialsError::UnexpectedResponse)?;
-    let (response, source) = admission.into_parts();
-    if response.error.is_some()
-        || !response
-            .id
-            .as_ref()
-            .is_some_and(|actual| actual.correlates_with(id))
-    {
+    if response.error.is_some() {
         return Err(ClientCredentialsError::UnexpectedResponse);
     }
     if response
@@ -1100,18 +1095,23 @@ fn decoded_result(
     {
         return Err(ClientCredentialsError::UnexpectedResponse);
     }
-    request
+    let result = request
         .decode_response_result(
             &response,
-            &source.ok_or(ClientCredentialsError::UnexpectedResponse)?,
+            source.ok_or(ClientCredentialsError::UnexpectedResponse)?,
         )
-        .map_err(|_| ClientCredentialsError::UnexpectedResponse)
+        .map_err(|_| ClientCredentialsError::UnexpectedResponse)?;
+    let wire = response
+        .result
+        .ok_or(ClientCredentialsError::UnexpectedResponse)?;
+    Ok((result, wire))
 }
+
 fn admit_resource(
     request: &CoreRequest,
     id: &RequestId,
     bytes: &[u8],
-) -> Result<(), ClientCredentialsError> {
+) -> Result<ServerDiscoverResult, ClientCredentialsError> {
     // Optional server advertisement is not implicit client activation. Require
     // the exact declaration on THIS discovery request, including Tasks callers.
     let params = request
@@ -1129,9 +1129,9 @@ fn admit_resource(
     {
         return Err(ClientCredentialsError::Negotiation);
     }
-    let result = decoded_result(request, id, bytes, MAX_MANAGED_MCP_MESSAGE_BYTES)
+    let (result, wire) = decoded_result(request, id, bytes, MAX_MANAGED_MCP_MESSAGE_BYTES)
         .map_err(|_| ClientCredentialsError::Negotiation)?;
-    let CoreResult::Final(FinalCoreResult::Discover(discovery)) = &result else {
+    let CoreResult::Final(FinalCoreResult::Discover(discovery)) = result else {
         return Err(ClientCredentialsError::Negotiation);
     };
     if !discovery
@@ -1141,14 +1141,10 @@ fn admit_resource(
     {
         return Err(ClientCredentialsError::Negotiation);
     }
-    // First admit the whole bounded response with its strict method/ID codec.
-    // Then inspect its admitted wire presence, not a typed re-serialization:
-    // Option fields can otherwise turn a present null into an absent member.
-    let document: Value =
-        serde_json::from_slice(bytes).map_err(|_| ClientCredentialsError::Negotiation)?;
-    let capabilities = document
-        .get("result")
-        .and_then(|result| result.get("capabilities"))
+    // Inspect the original admitted value. Typed optional fields can turn a
+    // present null into an absent member during re-serialization.
+    let capabilities = wire
+        .get("capabilities")
         .and_then(Value::as_object)
         .ok_or(ClientCredentialsError::Negotiation)?;
     if let Some(extensions) = capabilities.get("extensions") {
@@ -1166,7 +1162,7 @@ fn admit_resource(
     // advertisement. Unselected server extensions neither activate another
     // profile nor substitute for the required current client declaration.
     // Tasks still perform their independent, mandatory negotiation afterward.
-    Ok(())
+    Ok(discovery)
 }
 fn check_token(
     token: &BoundBearerCredential,
@@ -1311,6 +1307,7 @@ impl ClientCredentialsResponse {
                     .await
                     .map_err(|_| ClientCredentialsError::UnexpectedResponse)?;
                 decoded_result(&request, &request_id, &bytes, maximum_bytes)
+                    .map(|(result, _)| result)
             },
         )
         .await
@@ -1596,8 +1593,10 @@ mod tests {
     #[test]
     fn typed_json_admission_preserves_exact_members_and_refuses_foreign_ids() {
         let wire=br#"{"jsonrpc":"2.0","id":7,"result":{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private","x-exact":1.20e+4}}"#;
-        let result = decoded_result(&core(), &RequestId::Number(7), wire, 4096).unwrap();
+        let (result, admitted) =
+            decoded_result(&core(), &RequestId::Number(7), wire, 4096).unwrap();
         assert!(result.encode().unwrap().contains("1.20e+4"));
+        assert_eq!(admitted["x-exact"].as_number().unwrap().as_str(), "1.20e+4");
         assert!(decoded_result(&core(), &RequestId::Number(8), wire, 4096).is_err());
         assert!(decoded_result(&core(), &RequestId::Number(7), wire, 20).is_err());
     }

@@ -14,14 +14,13 @@ use fastmcp_protocol::{
     CoreRequest, CoreResult, FINAL_CLIENT_CAPABILITIES_META_KEY, FINAL_PROTOCOL_VERSION,
     FINAL_SUBSCRIPTION_ID_META_KEY, FinalCoreRequest, FinalCoreResult,
     FinalSubscriptionsListenParams, JsonRpcMessage, RequestId, ServerNotification,
-    SubscriptionFilter, decode_strict_jsonrpc_message, decode_strict_jsonrpc_response,
+    SubscriptionFilter,
 };
-use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
     BoundedWriter, ManagedCoreError, ManagedCoreEvent, ManagedCoreLimits, bounded_wait,
-    call_deadline, check_call,
+    call_deadline, check_call, correlated_http_response,
 };
 use crate::http_auth::managed::{ManagedOAuthSession, ManagedOAuthSseStream};
 use crate::http_executor::{ModernHttpRequest, ModernHttpResponseKind};
@@ -133,17 +132,10 @@ pub(crate) fn json_subscription_error(
     if frame.len() > limits.frame_bytes || frame.len() > limits.total_bytes {
         return ManagedCoreError::ResponseByteLimit;
     }
-    let response = match decode_strict_jsonrpc_response(frame, limits.frame_bytes) {
-        Ok(decoded) => decoded.into_parts().0,
-        Err(_) => return ManagedCoreError::InvalidResponse,
+    let response = match correlated_http_response(frame, request_id, limits.frame_bytes) {
+        Ok((response, _)) => response,
+        Err(error) => return error,
     };
-    if !response
-        .id
-        .as_ref()
-        .is_some_and(|id| id.correlates_with(request_id))
-    {
-        return ManagedCoreError::ResponseIdMismatch;
-    }
     match response.error {
         Some(error) => ManagedCoreError::Remote { code: error.code },
         None => ManagedCoreError::InvalidResponse,
@@ -356,10 +348,13 @@ impl SubscriptionDecoder {
     }
 
     pub(crate) fn json_error(&self, frame: &[u8]) -> ManagedCoreError {
+        if let Err(error) = self.check_frame(frame) {
+            return error;
+        }
         json_subscription_error(frame, &self.request_id, self.limits)
     }
 
-    pub(crate) fn admit(&mut self, frame: &[u8]) -> Result<ManagedCoreEvent, ManagedCoreError> {
+    fn check_frame(&self, frame: &[u8]) -> Result<(), ManagedCoreError> {
         if self.terminal {
             return Err(ManagedCoreError::InvalidResponse);
         }
@@ -368,8 +363,14 @@ impl SubscriptionDecoder {
         {
             return Err(ManagedCoreError::ResponseByteLimit);
         }
-        let message = decode_strict_jsonrpc_message(frame, self.limits.frame_bytes)
-            .map_err(|_| ManagedCoreError::InvalidResponse)?;
+        Ok(())
+    }
+
+    pub(crate) fn admit(&mut self, frame: &[u8]) -> Result<ManagedCoreEvent, ManagedCoreError> {
+        self.check_frame(frame)?;
+        let (message, source) =
+            JsonRpcMessage::decode_strict_with_source(frame, self.limits.frame_bytes)
+                .map_err(|_| ManagedCoreError::InvalidResponse)?;
         let mut accepted = None;
         let event = match message {
             JsonRpcMessage::Response(response) => {
@@ -386,14 +387,10 @@ impl SubscriptionDecoder {
                 if self.accepted.is_none() {
                     return Err(ManagedCoreError::UnexpectedNotification);
                 }
-                let (response, source) =
-                    decode_strict_jsonrpc_response(frame, self.limits.frame_bytes)
-                        .map_err(|_| ManagedCoreError::InvalidResponse)?
-                        .into_parts();
                 let source = source.ok_or(ManagedCoreError::InvalidResult)?;
                 let result = self
                     .request
-                    .decode_response_result(&response, &source)
+                    .decode_response_result(&response, source)
                     .map_err(|_| ManagedCoreError::InvalidResult)?;
                 if !matches!(
                     &result,
@@ -422,15 +419,9 @@ impl SubscriptionDecoder {
                 if !subscription_id.correlates_with(&self.request_id) {
                     return Err(ManagedCoreError::ResponseIdMismatch);
                 }
-                #[derive(Deserialize)]
-                struct RawNotification {
-                    params: Box<serde_json::value::RawValue>,
-                }
-                let raw: RawNotification =
-                    serde_json::from_slice(frame).map_err(|_| ManagedCoreError::InvalidResponse)?;
-                let notification =
-                    ServerNotification::decode_with_raw_params(&request, raw.params.get())
-                        .map_err(|_| ManagedCoreError::UnexpectedNotification)?;
+                let params = source.ok_or(ManagedCoreError::InvalidResponse)?;
+                let notification = ServerNotification::decode_with_raw_params(&request, params)
+                    .map_err(|_| ManagedCoreError::UnexpectedNotification)?;
                 if let ServerNotification::Cancelled(params) = &notification {
                     if self.accepted.is_none() {
                         return Err(ManagedCoreError::UnexpectedNotification);
