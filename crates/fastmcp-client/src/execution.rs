@@ -2347,7 +2347,7 @@ where
         }
         self.drain_abandoned_locked(cx, &mut state)?;
         self.expire_timeouts_locked(cx, &mut state, Instant::now())?;
-        self.flush_deferred_rejections_locked(cx, &mut state)?;
+        self.finish_control_turn_locked(cx, &mut state)?;
         checkpoint()?;
         if external_writes && state.deferred_control_count() != 0 {
             return Ok(false);
@@ -2768,7 +2768,7 @@ where
         // application work. Its fresh Cx is transport authority, not a way
         // to extend another execution's original lifetime.
         self.expire_timeouts_locked(cx, &mut state, Instant::now())?;
-        self.flush_deferred_rejections_locked(cx, &mut state)?;
+        self.finish_control_turn_locked(cx, &mut state)?;
         if state.external_writes && state.deferred_control_count() != 0 {
             return Ok(None);
         }
@@ -3124,7 +3124,7 @@ where
         }
         // Flush before the final read checkpoint. A rejection can spend the
         // last poll, in which case only this caller may lose its wait.
-        let flush = self.flush_deferred_rejections_locked(cx, &mut state);
+        let flush = self.finish_control_turn_locked(cx, &mut state);
         // Maintenance may consume the last poll while deferring a control.
         // A stopped caller cannot read past it or poison unrelated waiters.
         if cx.checkpoint().is_err() {
@@ -3835,9 +3835,10 @@ where
             ));
         }
         let owned_request_id = active.request_id.clone();
-        if !state.deferred_rejections.is_empty() {
+        if !state.external_writes && state.deferred_control_count() != 0 {
             let turn = ExecutionTurn::new(cx);
-            self.flush_deferred_rejections_locked(&turn, &mut state)?;
+            self.flush_deferred_cancellations_locked(&turn, &mut state)?;
+            self.finish_control_turn_locked(&turn, &mut state)?;
             turn.checkpoint()?;
         }
         state
@@ -3883,11 +3884,10 @@ where
     /// context. The connection owner must service the executor with its live
     /// context through [`Self::poll_timeouts_at`], [`Self::drive`], another
     /// execution, or [`Self::shutdown`]. That turn sends the control before any
-    /// new application frame or peer read. Cancellation never creates or masks
-    /// a context, starts a worker, or silently retries a failed transport write.
-    /// Once a transport write is attempted, any error remains terminal to the
-    /// connection: the generic transport contract cannot prove whether a
-    /// cancellation racing that write left partial bytes on the wire.
+    /// new application frame or peer read. An atomic full-queue refusal also
+    /// leaves the control queued. A later live turn can retry that exact
+    /// unsent message. Any uncertain write still fails the connection, even
+    /// if it reports cancellation or `WouldBlock`.
     pub fn cancel(&self, cx: &Cx, execution: &mut RequestExecution<T>) -> McpResult<()> {
         self.cancel_in_turn(&ExecutionTurn::new(cx), execution)
     }
@@ -4020,7 +4020,7 @@ where
         let mut state = self.state.borrow_mut();
         self.drain_abandoned_locked(cx, &mut state)?;
         self.expire_timeouts_locked(cx, &mut state, observed_at)?;
-        self.flush_deferred_rejections_locked(cx, &mut state)
+        self.service_deferred_rejections_locked(cx, &mut state, true)
     }
 
     /// Returns the earliest live request deadline for an external ingress
@@ -4113,7 +4113,7 @@ where
         }
         let mut cleanup_error = self
             .flush_deferred_cancellations_locked(cx, &mut state)
-            .and_then(|()| self.flush_deferred_rejections_locked(cx, &mut state))
+            .and_then(|()| self.finish_control_turn_locked(cx, &mut state))
             .err();
         state.shutdown = true;
         let request_ids = state
@@ -4130,6 +4130,12 @@ where
             ) {
                 cleanup_error.get_or_insert(error);
             }
+        }
+        // No later turn can deliver a control refused during shutdown.
+        if !state.external_writes && !state.deferred_cancellations.is_empty() {
+            cleanup_error.get_or_insert_with(|| {
+                McpError::internal_error("Client shutdown left an unsent cancellation")
+            });
         }
         state.cancel_reverse_requests();
         if let Err(error) = state.transport.close(cx) {
@@ -4245,7 +4251,7 @@ where
         let request_id = request.id.expect("reverse request has an ID");
         let rejection =
             JsonRpcMessage::Response(JsonRpcResponse::error(Some(request_id), error.into()));
-        if state.external_writes || !state.deferred_rejections.is_empty() {
+        if state.external_writes || state.deferred_control_count() != 0 {
             return state.defer_rejection(rejection);
         }
         match state.transport.send_with_commit_status(cx, &rejection) {
@@ -4260,11 +4266,19 @@ where
         }
     }
 
-    fn flush_deferred_rejections_locked(
+    // Cancellation service runs first, before expiring origins and electing
+    // any new controls. A refused head must stay ahead of application I/O.
+    fn finish_control_turn_locked(
         &self,
         cx: &ExecutionTurn<'_>,
         state: &mut ExecutorState<T>,
     ) -> McpResult<()> {
+        if !state.external_writes && !state.deferred_cancellations.is_empty() {
+            cx.checkpoint()?;
+            return Err(McpError::internal_error(
+                "Client cancellation is awaiting transport capacity",
+            ));
+        }
         self.service_deferred_rejections_locked(cx, state, false)
     }
 
@@ -4274,7 +4288,7 @@ where
         state: &mut ExecutorState<T>,
         may_defer: bool,
     ) -> McpResult<()> {
-        if state.external_writes {
+        if state.external_writes || !state.deferred_cancellations.is_empty() {
             return Ok(());
         }
         while let Some(rejection) = state.deferred_rejections.front() {
@@ -4501,7 +4515,13 @@ where
                 .deferred_cancellations
                 .pop_front()
                 .expect("a deferred cancellation remains queued under the executor lock");
-            self.write_admitted_cancellation_control_locked(cx, state, cancellation)?;
+            if let Some(unsent) =
+                self.write_admitted_cancellation_control_locked(cx, state, cancellation)?
+            {
+                // Restore the slot we just removed. Do not spin on a full queue.
+                state.deferred_cancellations.push_front(unsent);
+                break;
+            }
         }
         Ok(())
     }
@@ -4512,34 +4532,49 @@ where
         state: &mut ExecutorState<T>,
         cancellation: PendingCancellationControl,
     ) -> McpResult<()> {
-        if state.external_writes || cx.checkpoint().is_err() {
+        if state.external_writes
+            || !state.deferred_cancellations.is_empty()
+            || cx.checkpoint().is_err()
+        {
             return state.defer_cancellation(cancellation);
         }
-        self.write_admitted_cancellation_control_locked(cx, state, cancellation)
+        if let Some(unsent) =
+            self.write_admitted_cancellation_control_locked(cx, state, cancellation)?
+        {
+            state.defer_cancellation(unsent)?;
+        }
+        Ok(())
     }
 
-    /// The caller admits the write before removing a deferred control. A
-    /// transport failure after admission still fails the connection because
-    /// the generic transport cannot prove that no bytes reached the peer.
+    /// Return ownership only on an atomic full-queue refusal. Count each
+    /// synchronous transport attempt, including refused attempts.
     fn write_admitted_cancellation_control_locked(
         &self,
         cx: &ExecutionTurn<'_>,
         state: &mut ExecutorState<T>,
         cancellation: PendingCancellationControl,
-    ) -> McpResult<()> {
+    ) -> McpResult<Option<PendingCancellationControl>> {
         if let Some(record) = state
             .terminal_records
-            .get_mut(&(cancellation.request_id, cancellation.generation))
+            .get_mut(&(cancellation.request_id.clone(), cancellation.generation))
         {
             record.cancellation_transport_attempts =
                 record.cancellation_transport_attempts.saturating_add(1);
         }
-        if let Err(error) = state.transport.send(cx, &cancellation.message) {
-            let error = transport_error_to_mcp(error);
-            state.fail_all(error.clone(), ExecutionTerminalReason::ConnectionLost);
-            return Err(error);
-        }
-        Ok(())
+        let error = match state.transport.send_with_commit_status(cx, &cancellation.message) {
+            Ok(()) => return Ok(None),
+            Err(TransportSendError::BackpressureBeforeCommit(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return Ok(Some(cancellation));
+            }
+            Err(TransportSendError::BackpressureBeforeCommit(error)) => TransportError::Io(error),
+            Err(TransportSendError::CancelledBeforeCommit) => TransportError::Cancelled,
+            Err(TransportSendError::Uncertain(error)) => error,
+        };
+        let error = transport_error_to_mcp(error);
+        state.fail_all(error.clone(), ExecutionTerminalReason::ConnectionLost);
+        Err(error)
     }
 
     fn cancel_pending_locked(
@@ -9490,6 +9525,109 @@ mod tests {
             message
         }
 
+        fn assert_cancellation(peer: &mut MemoryTransport, cx: &Cx, id: i64) {
+            let JsonRpcMessage::Request(control) = take_queued(peer, cx) else {
+                panic!("expected one cancellation notification");
+            };
+            assert!(control.is_notification());
+            assert_eq!(control.method, "notifications/cancelled");
+            assert_eq!(control.params.unwrap()["requestId"], id);
+        }
+
+        #[test]
+        fn full_memory_cancellation_keeps_siblings_and_flushes_in_order() {
+            let cx = Cx::for_testing();
+            let (transport, mut peer) = create_memory_transport_pair_with_capacity(3);
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+            let mut first = executor.execute(&cx, request(1)).unwrap();
+            let mut second = executor.execute(&cx, request(2)).unwrap();
+            let mut live = executor.execute(&cx, request(3)).unwrap();
+            executor.cancel(&cx, &mut first).unwrap();
+            executor.cancel(&cx, &mut second).unwrap();
+            assert_eq!(executor.state.borrow().deferred_cancellations.len(), 2);
+            assert_eq!(executor.pending_records().len(), 1);
+            assert!(executor.terminal_error().is_none());
+            assert_eq!(executor.take_cancellation_events().len(), 2);
+            // Still full. One service turn must yield on the same head.
+            executor.poll_timeouts_at(&cx, Instant::now()).unwrap();
+            {
+                let state = executor.state.borrow();
+                let attempts = |id, generation| {
+                    state.terminal_records[&(RequestId::Number(id), generation)]
+                        .cancellation_transport_attempts
+                };
+                assert_eq!(attempts(1, first.generation()), 2);
+                assert_eq!(attempts(2, second.generation()), 0);
+            }
+            for owner in [&mut first, &mut second] {
+                assert_eq!(
+                    executor.try_take_response(owner).unwrap_err().code,
+                    McpErrorCode::RequestCancelled
+                );
+            }
+            // One free slot can hold only the first control. The second
+            // refusal must retain its place even after consuming its receipt.
+            assert_request(take_queued(&mut peer, &cx), request(1));
+            executor.poll_timeouts_at(&cx, Instant::now()).unwrap();
+            assert_eq!(executor.state.borrow().deferred_cancellations.len(), 1);
+            for id in [2, 3] {
+                assert_request(take_queued(&mut peer, &cx), request(id));
+            }
+            peer.send(&cx, &JsonRpcMessage::Response(complete(3))).unwrap();
+            assert_eq!(executor.wait(&cx, &mut live).unwrap(), complete(3));
+            assert_cancellation(&mut peer, &cx, 1);
+            assert_cancellation(&mut peer, &cx, 2);
+            assert_memory_empty(&mut peer, &cx);
+            assert!(executor.take_cancellation_events().is_empty());
+            assert!(executor.state.borrow().deferred_cancellations.is_empty());
+        }
+
+        #[test]
+        fn full_memory_cancellation_allows_admitted_response_and_blocks_new_traffic() {
+            let cx = Cx::for_testing();
+            let (transport, mut peer) = create_memory_transport_pair_with_capacity(2);
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+            let abandoned = executor.execute(&cx, request(1)).unwrap();
+            let mut live = executor.execute(&cx, request(2)).unwrap();
+            drop(abandoned);
+            assert!(executor.execute(&cx, request(3)).is_err());
+            assert!(executor.send_notification(&cx, notification()).is_err());
+            assert_eq!(executor.state.borrow().next_generation, 2);
+            assert_eq!(executor.state.borrow().deferred_cancellations.len(), 1);
+            executor
+                .drive_frame(&cx, admitted(&JsonRpcMessage::Response(complete(2))))
+                .unwrap();
+            assert_eq!(executor.try_take_response(&mut live).unwrap(), Some(complete(2)));
+            assert!(executor.terminal_error().is_none());
+            for id in [1, 2] {
+                assert_request(take_queued(&mut peer, &cx), request(id));
+            }
+            let next = executor.execute(&cx, request(3)).unwrap();
+            assert_eq!(next.generation(), 3);
+            assert_cancellation(&mut peer, &cx, 1);
+            assert_request(take_queued(&mut peer, &cx), request(3));
+            assert_memory_empty(&mut peer, &cx);
+        }
+
+        #[test]
+        fn full_memory_shutdown_reports_unsent_cancellation_once() {
+            for deferred in [false, true] {
+                let cx = Cx::for_testing();
+                let (transport, mut peer) = create_memory_transport_pair_with_capacity(1);
+                let executor = RequestExecutor::new(transport);
+                let mut first = executor.execute(&cx, request(1)).unwrap();
+                if deferred {
+                    executor.cancel(&cx, &mut first).unwrap();
+                }
+                let error = executor.shutdown(&cx).unwrap_err();
+                assert_eq!(executor.shutdown(&cx).unwrap_err().message, error.message);
+                assert_eq!(executor.take_cancellation_events().len(), 1);
+                assert!(executor.state.borrow().deferred_cancellations.is_empty());
+                assert_request(take_queued(&mut peer, &cx), request(1));
+                assert!(matches!(peer.recv(&cx), Err(TransportError::Closed)));
+            }
+        }
+
         #[test]
         fn full_memory_queue_preserves_siblings_and_allows_exact_retry() {
             let cx = Cx::for_testing();
@@ -9777,6 +9915,34 @@ mod tests {
                 bytes.push(b'\n');
             }
             Cursor::new(bytes)
+        }
+
+        #[test]
+        fn partial_stdio_cancellation_is_terminal_and_never_retried() {
+            let cx = Cx::for_testing();
+            let writer = ObservedWriter::default();
+            let transport = StdioTransport::new(stdio_responses(), writer.clone());
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+            let mut first = executor.execute(&cx, request(1)).unwrap();
+            let mut live = executor.execute(&cx, request(2)).unwrap();
+            let limit = writer.0.lock().unwrap().bytes.len() + 7;
+            writer.0.lock().unwrap().block_at = Some(limit);
+            assert!(executor.cancel(&cx, &mut first).is_err());
+            assert!(executor.terminal_error().is_some());
+            assert!(executor.state.borrow().transport.is_closed());
+            assert!(executor.state.borrow().deferred_cancellations.is_empty());
+            assert_eq!(
+                executor.try_take_response(&mut first).unwrap_err().code,
+                McpErrorCode::RequestCancelled
+            );
+            assert_ne!(
+                executor.try_take_response(&mut live).unwrap_err().code,
+                McpErrorCode::RequestCancelled
+            );
+            writer.0.lock().unwrap().block_at = None;
+            executor.poll_timeouts_at(&cx, Instant::now()).unwrap();
+            assert_eq!(writer.0.lock().unwrap().bytes.len(), limit);
+            assert_eq!(executor.take_cancellation_events().len(), 1);
         }
 
         #[test]
