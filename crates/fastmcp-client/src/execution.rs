@@ -217,6 +217,7 @@ pub(crate) struct MrtrDriver<'cx> {
     limits: MrtrDriverLimits,
     continuation_rounds: usize,
     total_input_responses: usize,
+    pub(crate) requested_sampling_tokens: u64,
 }
 
 impl<'cx> MrtrDriver<'cx> {
@@ -229,6 +230,7 @@ impl<'cx> MrtrDriver<'cx> {
             limits,
             continuation_rounds: 0,
             total_input_responses: 0,
+            requested_sampling_tokens: 0,
         };
         driver.before_request()?;
         Ok(driver)

@@ -278,6 +278,7 @@ pub struct FinalTaskDriver {
     handle: FinalTaskHandle,
     policy: FinalTaskDrivePolicy,
     inputs: DriverState,
+    requested_sampling_tokens: u64,
     remote_cancellation: FinalTaskCancellationHandle,
     input_resolution_interrupted: bool,
     // A listen gap, changed freshness hint or acknowledged update must not
@@ -586,6 +587,7 @@ impl FinalTaskHandle {
             handle: self,
             policy,
             inputs: DriverState::default(),
+            requested_sampling_tokens: 0,
             remote_cancellation: FinalTaskCancellationHandle::new(),
             input_resolution_interrupted: false,
             reconcile_before_input: false,
@@ -2435,6 +2437,7 @@ async fn resolve_driver_inputs<T: TaskInputTransport>(
                 .maximum_input_keys
                 .min(fastmcp_protocol::tasks_extension::MAX_TASK_INPUT_MAP_ENTRIES),
             policy.maximum_payload_bytes,
+            &mut driver.requested_sampling_tokens,
             || *interrupted = true,
         ))
         .await?;

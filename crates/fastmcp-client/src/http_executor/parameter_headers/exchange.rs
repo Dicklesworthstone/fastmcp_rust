@@ -76,8 +76,9 @@ impl HttpClient {
     ///
     /// The client's absolute timeout bounds the whole exchange, including
     /// catalog refresh and reverse handlers, rather than restarting each round.
-    /// The cumulative input-response bound also survives catalog refresh. A
-    /// round that exceeds it is rejected before invoking any of its handlers.
+    /// The cumulative input-response and configured sampling token limits
+    /// survive catalog refresh. A round that exceeds either limit is rejected
+    /// before invoking any of its handlers.
     pub async fn call_tool_with_reviewed_headers(
         &mut self,
         cx: &Cx,
@@ -170,6 +171,7 @@ impl HttpClient {
         let mut repair_used = false;
         let mut rounds = 0;
         let mut remaining_input_responses = MAX_MRTR_TOTAL_INPUT_RESPONSES;
+        let mut requested_tokens = 0;
         loop {
             checkpoint(cx, cancellation)?;
             let result = self
@@ -220,12 +222,18 @@ impl HttpClient {
                     McpError::invalid_params("MRTR total input-response limit exceeded")
                 })?;
             let responses = handlers
-                .respond_to_input_required_async(cx, &capabilities, input_required, || {
-                    if cancellation.is_some_and(McpRequestCancellation::is_cancel_requested) {
-                        return Err(McpError::request_cancelled());
-                    }
-                    cx.checkpoint().map_err(|_| McpError::request_cancelled())
-                })
+                .respond_to_input_required_async(
+                    cx,
+                    &capabilities,
+                    input_required,
+                    &mut requested_tokens,
+                    || {
+                        if cancellation.is_some_and(McpRequestCancellation::is_cancel_requested) {
+                            return Err(McpError::request_cancelled());
+                        }
+                        cx.checkpoint().map_err(|_| McpError::request_cancelled())
+                    },
+                )
                 .await?;
             parameters = mrtr_retry_parameters(original.clone(), input_required, responses)?;
         }
@@ -571,14 +579,6 @@ mod tests {
         deny_review: bool,
         pre_cancel: bool,
     ) -> (Result<CoreResult, HttpClientError>, Vec<Captured>, usize) {
-        let peer = Peer::start(replies);
-        let reviewed = ReviewedToolHeaders::new_for_loopback_http(
-            peer.endpoint.clone(),
-            "lookup",
-            schema("OldRegion"),
-            |_| true,
-        )
-        .unwrap();
         let callback_count = Arc::new(AtomicUsize::new(0));
         let observed_count = callback_count.clone();
         let handlers = if with_handlers {
@@ -589,6 +589,25 @@ mod tests {
         } else {
             ReverseRequestHandlers::new()
         };
+        let (outcome, captured) =
+            exercise_with_handlers(replies, handlers, deny_review, pre_cancel);
+        (outcome, captured, observed_count.load(Ordering::SeqCst))
+    }
+
+    fn exercise_with_handlers(
+        replies: Vec<Reply>,
+        handlers: ReverseRequestHandlers,
+        deny_review: bool,
+        pre_cancel: bool,
+    ) -> (Result<CoreResult, HttpClientError>, Vec<Captured>) {
+        let peer = Peer::start(replies);
+        let reviewed = ReviewedToolHeaders::new_for_loopback_http(
+            peer.endpoint.clone(),
+            "lookup",
+            schema("OldRegion"),
+            |_| true,
+        )
+        .unwrap();
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
             .blocking_threads(0, 2)
@@ -616,11 +635,7 @@ mod tests {
                     .await
             }
         });
-        (
-            outcome,
-            peer.finish(),
-            observed_count.load(Ordering::SeqCst),
-        )
+        (outcome, peer.finish())
     }
 
     fn mirrored(request: &Captured, field: &str) -> Option<String> {
@@ -1435,6 +1450,70 @@ mod tests {
     #[test]
     fn live_loopback_schema_repair_cannot_reset_cumulative_input_limit() {
         cumulative_input_budget_exchange(true, true);
+    }
+
+    #[test]
+    fn live_loopback_schema_repair_retains_sampling_token_reservations() {
+        let sample = |state: &str| {
+            result(
+                "tools/call",
+                json!({
+                    "resultType":"input_required", "requestState":state,
+                    "inputRequests":{"sample":{"method":"sampling/createMessage","params":{
+                        "messages":[{"role":"user","content":{"type":"text","text":"hello"}}],
+                        "maxTokens":8
+                    }}}
+                }),
+            )
+        };
+        for limit in [15, 16] {
+            let mut replies = vec![sample("first"), mismatch(), catalog(), sample("second")];
+            if limit == 16 {
+                replies.push(complete());
+            }
+            let count = Arc::new(AtomicUsize::new(0));
+            let called = Arc::clone(&count);
+            let handlers = ReverseRequestHandlers::new()
+                .with_modern_sampling_create_message(move |_, _, params| {
+                    assert_eq!(params.max_tokens.as_u32(), Some(8));
+                    called.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async {
+                        Ok(serde_json::from_value(json!({
+                            "role":"assistant", "model":"fixture",
+                            "content":{"type":"text","text":"answer"}
+                        }))
+                        .unwrap())
+                    })
+                })
+                .with_modern_sampling_token_limits(8, limit);
+            let (outcome, captured) = exercise_with_handlers(replies, handlers, false, false);
+            assert_eq!(captured.len(), 5 + usize::from(limit == 16));
+            assert_eq!(captured[3].body["method"], "tools/list");
+            let retry = &captured[2].body["params"];
+            assert_eq!(retry["requestState"], "first");
+            assert_eq!(retry["inputResponses"]["sample"]["model"], "fixture");
+            assert_eq!(&captured[4].body["params"], retry);
+            assert_eq!(
+                mirrored(&captured[4], "Mcp-Param-Region").as_deref(),
+                Some("east")
+            );
+            if limit == 16 {
+                assert!(matches!(
+                    outcome,
+                    Ok(CoreResult::Final(FinalCoreResult::ToolsCall { .. }))
+                ));
+                assert_eq!(captured[5].body["params"]["requestState"], "second");
+                assert_eq!(count.load(Ordering::SeqCst), 2);
+            } else {
+                assert!(matches!(
+                    outcome,
+                    Err(HttpClientError::CoreResult(error))
+                        if error.code == McpErrorCode::InvalidParams
+                            && error.message == "MRTR sampling token limit exceeded"
+                ));
+                assert_eq!(count.load(Ordering::SeqCst), 1);
+            }
+        }
     }
 
     #[test]

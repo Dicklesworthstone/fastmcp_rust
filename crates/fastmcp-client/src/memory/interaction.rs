@@ -1331,6 +1331,97 @@ mod tests {
     }
 
     #[test]
+    fn memory_mrtr_sampling_budget_spans_successors_and_resets_for_new_operations() {
+        run(|cx| async move {
+            for maximum in [15, 16] {
+                let roots = Arc::new(AtomicUsize::new(0));
+                let samples = Arc::new(AtomicUsize::new(0));
+                let called = Arc::clone(&samples);
+                let handlers = roots_handler(&roots)
+                    .with_modern_sampling_token_limits(8, maximum)
+                    .with_modern_sampling_create_message(move |_, _, params| {
+                        assert_eq!(params.max_tokens.as_u32(), Some(8));
+                        called.fetch_add(1, Ordering::SeqCst);
+                        Box::pin(async {
+                            Ok(serde_json::from_value(json!({
+                                "role":"assistant", "model":"fixture",
+                                "content":{"type":"text","text":"sampled"}
+                            }))
+                            .unwrap())
+                        })
+                    });
+                let (mut client, mut peer) =
+                    connected(&cx, builder().reverse_request_handlers(handlers), json!({})).await;
+                let verb = Verb::Tool;
+                let mut serving = cx
+                    .spawn(move |peer_cx| async move {
+                        let first = json!({
+                            "resultType":"input_required", "requestState":"first",
+                            "inputRequests":{"sample":{"method":"sampling/createMessage","params":{
+                                "messages":[{"role":"user","content":{"type":"text","text":"hi"}}],
+                                "maxTokens":8
+                            }}}
+                        });
+                        let mut id = 2;
+                        for operation in 0..2 {
+                            let start = receive(&peer_cx, &mut peer, verb.method(), id).await;
+                            assert!(start.params.unwrap().get("requestState").is_none());
+                            peer.send_async(&peer_cx, &response(id, first.clone()))
+                                .await
+                                .unwrap();
+                            id += 1;
+                            let retry = receive(&peer_cx, &mut peer, verb.method(), id).await;
+                            let params = retry.params.unwrap();
+                            assert_eq!(params["requestState"], "first");
+                            assert_eq!(params["inputResponses"]["sample"]["model"], "fixture");
+                            if operation == 0 {
+                                let mut second = input("second");
+                                second["inputRequests"]["sample"] =
+                                    first["inputRequests"]["sample"].clone();
+                                peer.send_async(&peer_cx, &response(id, second))
+                                    .await
+                                    .unwrap();
+                                id += 1;
+                                if maximum == 15 {
+                                    continue;
+                                }
+                                let retry = receive(&peer_cx, &mut peer, verb.method(), id).await;
+                                let params = retry.params.unwrap();
+                                assert_eq!(params["requestState"], "second");
+                                assert_eq!(params["inputResponses"]["roots"], json!({"roots":[]}));
+                                assert_eq!(params["inputResponses"]["sample"]["model"], "fixture");
+                            }
+                            peer.send_async(&peer_cx, &response(id, verb.completed()))
+                                .await
+                                .unwrap();
+                            id += 1;
+                        }
+                        peer
+                    })
+                    .unwrap();
+                let live = McpRequestCancellation::new();
+                let result = verb.call(&cx, &mut client, &live).await;
+                if maximum == 15 {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                    assert_eq!(error.message, "MRTR sampling token limit exceeded");
+                    assert_eq!(client.next_id, 4);
+                } else {
+                    verb.assert_completed(result.unwrap());
+                    assert_eq!(client.next_id, 5);
+                }
+                let admitted = usize::from(maximum == 16);
+                assert_eq!(samples.load(Ordering::SeqCst), 1 + admitted);
+                assert_eq!(roots.load(Ordering::SeqCst), admitted);
+                verb.assert_completed(verb.call(&cx, &mut client, &live).await.unwrap());
+                assert_eq!(samples.load(Ordering::SeqCst), 2 + admitted);
+                let _peer = serving.join(&cx).await.unwrap();
+                client.close(&cx).unwrap();
+            }
+        });
+    }
+
+    #[test]
     fn memory_mrtr_all_verbs_preserve_original_parameters_and_replace_round_state() {
         run(|cx| async move {
             for verb in [Verb::Tool, Verb::Resource, Verb::Prompt] {

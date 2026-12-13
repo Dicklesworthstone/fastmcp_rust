@@ -441,6 +441,7 @@ pub struct ReverseRequestHandlers {
     sampling_create_message: Option<SamplingRequestHandler>,
     roots_list: Option<RootsRequestHandler>,
     modern_sampling_create_message: Option<ModernSamplingRequestHandler>,
+    modern_sampling_token_limits: Option<(u32, u64)>,
     modern_roots_list: Option<ModernRootsRequestHandler>,
     modern_elicitation_create: Option<ModernElicitationRequestHandler>,
 }
@@ -453,6 +454,7 @@ impl ReverseRequestHandlers {
             sampling_create_message: None,
             roots_list: None,
             modern_sampling_create_message: None,
+            modern_sampling_token_limits: None,
             modern_roots_list: None,
             modern_elicitation_create: None,
         }
@@ -507,6 +509,51 @@ impl ReverseRequestHandlers {
     {
         self.modern_sampling_create_message = Some(Arc::new(handler));
         self
+    }
+
+    /// Limits declared `maxTokens` for automatic modern sampling callbacks.
+    ///
+    /// Each sampling descriptor must request a positive integer up to
+    /// `per_request`. The sum across a whole operation, including retries,
+    /// must fit `per_operation`. Either limit set to zero refuses all sampling.
+    /// An excessive batch is rejected before any sibling callback runs.
+    /// By default the handler receives the original unrestricted integer.
+    ///
+    /// A reusable Task driver retains the total across updates and resumptions.
+    /// Each one-shot Task resolution starts a new budget. These limits count
+    /// each admitted descriptor once. The host remains responsible for any
+    /// model turns inside its handler and for caller-supplied resolvers.
+    #[must_use]
+    pub const fn with_modern_sampling_token_limits(
+        mut self,
+        per_request: u32,
+        per_operation: u64,
+    ) -> Self {
+        self.modern_sampling_token_limits = Some((per_request, per_operation));
+        self
+    }
+
+    fn sampling_token_total<'a>(
+        &self,
+        requests: impl IntoIterator<Item = &'a FinalEmbeddedInputRequest>,
+        mut total: u64,
+    ) -> McpResult<u64> {
+        let Some((per_request, per_operation)) = self.modern_sampling_token_limits else {
+            return Ok(total);
+        };
+        for request in requests {
+            let FinalEmbeddedInputRequest::Sampling(params) = request else {
+                continue;
+            };
+            total = params
+                .max_tokens
+                .as_u32()
+                .filter(|&tokens| tokens > 0 && tokens <= per_request)
+                .and_then(|tokens| total.checked_add(u64::from(tokens)))
+                .filter(|&sum| sum <= per_operation)
+                .ok_or_else(|| McpError::invalid_params("MRTR sampling token limit exceeded"))?;
+        }
+        Ok(total)
     }
 
     /// Configures handling for modern `roots/list`.
@@ -567,10 +614,11 @@ impl ReverseRequestHandlers {
         cx: &Cx,
         capabilities: &serde_json::Value,
         input_required: &InputRequiredResult,
+        requested_tokens: &mut u64,
         checkpoint: impl Fn() -> McpResult<()>,
     ) -> McpResult<MrtrInputResponses> {
         checkpoint()?;
-        let requests = self.prepare_input_required(capabilities, input_required)?;
+        let requests = self.prepare_input_required(capabilities, input_required, requested_tokens)?;
         checkpoint()?;
         let mut responses = MrtrInputResponses::new();
         for (input_key, request) in requests {
@@ -591,10 +639,11 @@ impl ReverseRequestHandlers {
         cx: &Cx,
         capabilities: &serde_json::Value,
         input_required: &InputRequiredResult,
+        requested_tokens: &mut u64,
         checkpoint: impl Fn() -> McpResult<()>,
     ) -> McpResult<MrtrInputResponses> {
         checkpoint()?;
-        let requests = self.prepare_input_required(capabilities, input_required)?;
+        let requests = self.prepare_input_required(capabilities, input_required, requested_tokens)?;
         checkpoint()?;
         let mut responses = MrtrInputResponses::new();
         for (input_key, request) in requests {
@@ -613,6 +662,7 @@ impl ReverseRequestHandlers {
         &self,
         capabilities: &serde_json::Value,
         input_required: &'input InputRequiredResult,
+        requested_tokens: &mut u64,
     ) -> McpResult<Vec<(&'input str, FinalEmbeddedInputRequest)>> {
         let mut requests = admit_mrtr_input_required(capabilities, input_required)?;
         // Explicit capabilities also support caller-provided resolvers, so
@@ -639,6 +689,10 @@ impl ReverseRequestHandlers {
                 )));
             }
         }
+        *requested_tokens = self.sampling_token_total(
+            requests.iter().map(|(_, request)| request),
+            *requested_tokens,
+        )?;
         let mut context_ignored = false;
         for (_, request) in &mut requests {
             context_ignored |= crate::http_auth::rpc::interaction::normalize_embedded_input_context(
@@ -782,9 +836,7 @@ impl ReverseRequestHandlers {
         }
     }
 
-    /// Adds the exact 2024-11-05 client capabilities implied by these
-    /// callbacks. Roots-list-change remains disabled because registering a
-    /// roots handler does not authorize the client to originate change events.
+    /// Adds the modern capabilities implied by installed embedded input handlers.
     pub(crate) fn derive_modern_capabilities(&self, capabilities: &mut ClientCapabilities) {
         if self.modern_sampling_create_message.is_some() {
             capabilities
@@ -803,6 +855,8 @@ impl ReverseRequestHandlers {
         }
     }
 
+    /// Adds the exact 2024-11-05 capabilities implied by legacy callbacks.
+    /// A roots handler alone does not authorize list-change notifications.
     pub(crate) fn derive_legacy_capabilities(&self, capabilities: &mut ClientCapabilities) {
         if self.sampling_create_message.is_some() {
             capabilities
@@ -1170,6 +1224,7 @@ where
                             cx,
                             capabilities,
                             input_required,
+                            &mut driver.requested_sampling_tokens,
                             || check_mrtr_operation(cx, cancellation, deadline),
                         )
                         .await
@@ -11132,9 +11187,13 @@ where
                 cx,
                 cancellation,
                 deadline,
-                handlers.respond_to_input_required_async(cx, &capabilities, input_required, || {
-                    check_mrtr_operation(cx, cancellation, deadline)
-                }),
+                handlers.respond_to_input_required_async(
+                    cx,
+                    &capabilities,
+                    input_required,
+                    &mut driver.requested_sampling_tokens,
+                    || check_mrtr_operation(cx, cancellation, deadline),
+                ),
             )
             .await?;
             parameters = mrtr_retry_parameters(
@@ -20070,9 +20129,13 @@ impl HttpClient {
                         .map_or(0, |inputs| inputs.members().len()),
                 )?;
                 let input_responses = handlers
-                    .respond_to_input_required_async(cx, &capabilities, input_required, || {
-                        check_mrtr_operation(cx, cancellation, deadline)
-                    })
+                    .respond_to_input_required_async(
+                        cx,
+                        &capabilities,
+                        input_required,
+                        &mut driver.requested_sampling_tokens,
+                        || check_mrtr_operation(cx, cancellation, deadline),
+                    )
                     .await?;
                 parameters = mrtr_retry_parameters(
                     original_parameters.clone(),
@@ -28897,6 +28960,7 @@ impl Client {
             &InputRequiredResult,
             &serde_json::Value,
             Instant,
+            &mut u64,
         ) -> McpResult<MrtrInputResponses>,
     {
         self.ensure_initialized()?;
@@ -28941,7 +29005,12 @@ impl Client {
             } else {
                 admit_complete_mrtr_input_batch(&mut driver, &capabilities, input_required)?;
             }
-            let input_responses = respond(input_required, &capabilities, driver.deadline())?;
+            let input_responses = respond(
+                input_required,
+                &capabilities,
+                driver.deadline(),
+                &mut driver.requested_sampling_tokens,
+            )?;
             let retry_parameters = mrtr_retry_parameters(
                 original_parameters.clone(),
                 input_required,
@@ -28986,10 +29055,14 @@ impl Client {
                 "tools/call",
                 original_parameters,
                 MrtrResponderKind::Installed,
-                |input_required, capabilities, deadline| {
-                    handlers.respond_to_input_required(&cx, capabilities, input_required, || {
-                        check_mrtr_operation(&cx, None, deadline)
-                    })
+                |input_required, capabilities, deadline, requested_tokens| {
+                    handlers.respond_to_input_required(
+                        &cx,
+                        capabilities,
+                        input_required,
+                        requested_tokens,
+                        || check_mrtr_operation(&cx, None, deadline),
+                    )
                 },
             );
         }
@@ -29059,7 +29132,7 @@ impl Client {
             "tools/call",
             original_parameters,
             MrtrResponderKind::CallerProvided,
-            |input_required, _, _| respond(input_required),
+            |input_required, _, _, _| respond(input_required),
         )
     }
 
@@ -30128,10 +30201,14 @@ impl Client {
                 "resources/read",
                 serde_json::json!({"uri": uri}),
                 MrtrResponderKind::Installed,
-                |input_required, capabilities, deadline| {
-                    handlers.respond_to_input_required(&cx, capabilities, input_required, || {
-                        check_mrtr_operation(&cx, None, deadline)
-                    })
+                |input_required, capabilities, deadline, requested_tokens| {
+                    handlers.respond_to_input_required(
+                        &cx,
+                        capabilities,
+                        input_required,
+                        requested_tokens,
+                        || check_mrtr_operation(&cx, None, deadline),
+                    )
                 },
             );
         }
@@ -30183,7 +30260,7 @@ impl Client {
             "resources/read",
             original_parameters,
             MrtrResponderKind::CallerProvided,
-            |input_required, _, _| respond(input_required),
+            |input_required, _, _, _| respond(input_required),
         )
     }
 
@@ -30435,10 +30512,14 @@ impl Client {
                 "prompts/get",
                 original_parameters,
                 MrtrResponderKind::Installed,
-                |input_required, capabilities, deadline| {
-                    handlers.respond_to_input_required(&cx, capabilities, input_required, || {
-                        check_mrtr_operation(&cx, None, deadline)
-                    })
+                |input_required, capabilities, deadline, requested_tokens| {
+                    handlers.respond_to_input_required(
+                        &cx,
+                        capabilities,
+                        input_required,
+                        requested_tokens,
+                        || check_mrtr_operation(&cx, None, deadline),
+                    )
                 },
             );
         }
@@ -30500,7 +30581,7 @@ impl Client {
             "prompts/get",
             retry_parameters,
             MrtrResponderKind::CallerProvided,
-            |input_required, _, _| respond(input_required),
+            |input_required, _, _, _| respond(input_required),
         )
     }
 
@@ -34942,6 +35023,7 @@ mod tests {
             capabilities: &serde_json::Value,
             input: &InputRequiredResult,
         ) -> McpResult<MrtrInputResponses> {
+            let mut requested_tokens = 0;
             if asynchronous {
                 let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
                     .blocking_threads(0, 0)
@@ -34950,16 +35032,25 @@ mod tests {
                 let result = runtime.block_on(async {
                     let cx = Cx::current().unwrap();
                     handlers
-                        .respond_to_input_required_async(&cx, capabilities, input, || {
-                            cx.checkpoint().map_err(|_| McpError::request_cancelled())
-                        })
+                        .respond_to_input_required_async(
+                            &cx,
+                            capabilities,
+                            input,
+                            &mut requested_tokens,
+                            || cx.checkpoint().map_err(|_| McpError::request_cancelled()),
+                        )
                         .await
                 });
                 assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
                 result
             } else {
-                handlers
-                    .respond_to_input_required(&Cx::for_testing(), capabilities, input, || Ok(()))
+                handlers.respond_to_input_required(
+                    &Cx::for_testing(),
+                    capabilities,
+                    input,
+                    &mut requested_tokens,
+                    || Ok(()),
+                )
             }
         }
 
@@ -35107,6 +35198,65 @@ mod tests {
                 assert!(owners[0].is_cancel_requested());
                 assert!(!owners[1].is_cancel_requested());
             }
+        }
+
+        #[test]
+        fn installed_sampling_token_limits_preflight_the_whole_batch() {
+            for asynchronous in [false, true] {
+                for (last, limits, admitted) in [
+                    ("80e-1", Some((8, 16)), true),
+                    ("80e-1", Some((8, 15)), false),
+                    ("9", Some((8, 17)), false),
+                    ("0", Some((8, 16)), false),
+                    ("-1", Some((8, 16)), false),
+                    ("8", Some((0, 16)), false),
+                    ("8", Some((8, 0)), false),
+                    ("4294967295", Some((u32::MAX, u64::from(u32::MAX) + 8)), true),
+                    ("4294967296", Some((u32::MAX, u64::MAX)), false),
+                    ("4294967296", None, true),
+                ] {
+                    let mut batch = requests([0, 1, 1]);
+                    batch["input-2"]["params"]["maxTokens"] = serde_json::from_str(last).unwrap();
+                    let input = peer_result(batch);
+                    let before = input.input_requests().cloned();
+                    let calls = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+                    let mut installed = handlers(None, &calls);
+                    if let Some((per_request, total)) = limits {
+                        installed = installed.with_modern_sampling_token_limits(per_request, total);
+                    }
+                    let (result, diagnostics) = observe_diagnostics(|| {
+                        dispatch(asynchronous, &installed, &capabilities(), &input)
+                    });
+                    if admitted {
+                        let replies = result.unwrap();
+                        assert_eq!(replies.len(), 3);
+                        assert_eq!(replies["input-1"], sampling_response());
+                        assert_eq!(replies["input-2"], sampling_response());
+                    } else {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code, McpErrorCode::InvalidParams);
+                        assert_eq!(error.message, "MRTR sampling token limit exceeded");
+                    }
+                    assert_eq!(diagnostics, usize::from(admitted));
+                    assert_eq!(
+                        calls.each_ref().map(|count| count.load(Ordering::SeqCst)),
+                        if admitted { [1, 2, 0] } else { [0, 0, 0] }
+                    );
+                    assert_eq!(input.input_requests(), before.as_ref());
+                    assert_eq!(input.request_state(), Some(STATE));
+                }
+            }
+
+            let calls = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+            let installed = handlers(None, &calls).with_modern_sampling_token_limits(8, u64::MAX);
+            let mut total = u64::MAX - 8;
+            let input = peer_result(requests([0, 1, 1]));
+            assert!(
+                installed
+                    .prepare_input_required(&capabilities(), &input, &mut total)
+                    .is_err()
+            );
+            assert_eq!(total, u64::MAX - 8);
         }
 
         #[test]
@@ -35283,7 +35433,7 @@ mod tests {
             let handlers = handlers(None, &calls);
             let deadline = Instant::now() + Duration::from_secs(60);
             let (result, diagnostics) = observe_diagnostics(|| {
-                handlers.respond_to_input_required(&cx, &capabilities(), &input, || {
+                handlers.respond_to_input_required(&cx, &capabilities(), &input, &mut 0, || {
                     check_mrtr_operation(&cx, None, deadline)
                 })
             });
@@ -35476,11 +35626,13 @@ mod tests {
             deadline: Instant,
         ) -> McpResult<MrtrInputResponses> {
             let capabilities = serde_json::json!({"roots": {}});
+            let mut requested_tokens = 0;
             if asynchronous {
                 let mut operation = std::pin::pin!(handlers.respond_to_input_required_async(
                     cx,
                     &capabilities,
                     input,
+                    &mut requested_tokens,
                     || check_mrtr_operation(cx, None, deadline),
                 ));
                 let mut task_cx = Context::from_waker(std::task::Waker::noop());
@@ -35492,9 +35644,13 @@ mod tests {
                     },
                 }
             } else {
-                handlers.respond_to_input_required(cx, &capabilities, input, || {
-                    check_mrtr_operation(cx, None, deadline)
-                })
+                handlers.respond_to_input_required(
+                    cx,
+                    &capabilities,
+                    input,
+                    &mut requested_tokens,
+                    || check_mrtr_operation(cx, None, deadline),
+                )
             }
         }
 
@@ -35772,11 +35928,13 @@ mod tests {
                         }
                         Ok(())
                     };
+                    let mut requested_tokens = 0;
                     let result = if asynchronous {
                         let mut operation = std::pin::pin!(handlers.respond_to_input_required_async(
                             &cx,
                             &capabilities,
                             &input,
+                            &mut requested_tokens,
                             checkpoint,
                         ));
                         let mut task_cx = Context::from_waker(std::task::Waker::noop());
@@ -35785,7 +35943,13 @@ mod tests {
                         };
                         result
                     } else {
-                        handlers.respond_to_input_required(&cx, &capabilities, &input, checkpoint)
+                        handlers.respond_to_input_required(
+                            &cx,
+                            &capabilities,
+                            &input,
+                            &mut requested_tokens,
+                            checkpoint,
+                        )
                     };
                     assert_eq!(after_cleanup.load(Ordering::SeqCst), 2);
                     assert_eq!(observed.calls.load(Ordering::SeqCst), 1);
@@ -35910,10 +36074,12 @@ mod tests {
             let input = inputs(true);
             let capabilities = serde_json::json!({"roots": {}});
             let deadline = Instant::now() + Duration::from_secs(60);
+            let mut requested_tokens = 0;
             let mut operation = Box::pin(handlers.respond_to_input_required_async(
                 &cx,
                 &capabilities,
                 &input,
+                &mut requested_tokens,
                 || check_mrtr_operation(&cx, None, deadline),
             ));
             let mut task_cx = Context::from_waker(std::task::Waker::noop());
@@ -35969,10 +36135,12 @@ mod tests {
             let input = inputs(true);
             let capabilities = serde_json::json!({"roots": {}});
             let deadline = Instant::now() + Duration::from_secs(60);
+            let mut requested_tokens = 0;
             let mut operation = Box::pin(handlers.respond_to_input_required_async(
                 &cx,
                 &capabilities,
                 &input,
+                &mut requested_tokens,
                 || check_mrtr_operation(&cx, None, deadline),
             ));
             let mut task_cx = Context::from_waker(std::task::Waker::noop());

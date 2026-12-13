@@ -555,6 +555,7 @@ async fn resolve_with_transport<T: TaskInputTransport>(
     let snapshot = transport.read(cx, cancellation, task_id).await?;
     asupersync::runtime::yield_now().await;
     checkpoint(cx, cancellation)?;
+    let mut requested_tokens = 0;
     resolve_snapshot_with_transport(
         cx,
         cancellation,
@@ -562,6 +563,7 @@ async fn resolve_with_transport<T: TaskInputTransport>(
         &snapshot,
         max_inputs,
         max_payload_bytes,
+        &mut requested_tokens,
         || {},
     )
     .await
@@ -579,6 +581,7 @@ pub(crate) async fn resolve_snapshot_with_transport<T: TaskInputTransport>(
     snapshot: &FinalTask,
     max_inputs: usize,
     max_payload_bytes: usize,
+    requested_tokens: &mut u64,
     on_resolution_started: impl FnOnce(),
 ) -> Result<FinalUpdateTaskResult, T::Error> {
     admit_input_limits(max_inputs, max_payload_bytes)?;
@@ -597,6 +600,7 @@ pub(crate) async fn resolve_snapshot_with_transport<T: TaskInputTransport>(
         max_inputs,
         max_payload_bytes,
     )?;
+    let total = handlers.sampling_token_total(effective.values(), *requested_tokens)?;
     // Emit no peer-controlled keys or values. The diagnostic precedes host
     // effects, and only after the entire batch passed capability admission.
     if omitted_contexts != 0 {
@@ -604,6 +608,7 @@ pub(crate) async fn resolve_snapshot_with_transport<T: TaskInputTransport>(
     }
     checkpoint(cx, cancellation)?;
     retention.check(cx)?;
+    *requested_tokens = total;
     on_resolution_started();
     let (responses, owners) = resolve_batch(
         cx,
@@ -1265,6 +1270,101 @@ mod native_tests {
                 .unwrap();
             receive(cx, peer, "tasks/get", Some(2)).await;
             handle
+        }
+
+        #[test]
+        fn public_memory_task_driver_reserves_sampling_tokens_across_updates() {
+            run(|cx| async move {
+                for limit in [31, 32] {
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let owners = Arc::new(Mutex::new(Vec::new()));
+                    let installed =
+                        handlers(&calls, &owners).with_modern_sampling_token_limits(16, limit);
+                    let (mut client, mut peer) = connect(&cx, builder(installed)).await;
+                    let handle = attach(&cx, &mut client, &mut peer, snapshot(inputs())).await;
+                    let mut server = cx
+                        .spawn(move |peer_cx| async move {
+                            let update =
+                                receive(&peer_cx, &mut peer, "tasks/update", Some(3)).await;
+                            assert_eq!(update.params.unwrap()["inputResponses"], answers());
+                            peer.send_async(
+                                &peer_cx,
+                                &response(3, json!({"resultType":"complete"})),
+                            )
+                            .await
+                            .unwrap();
+                            // An unchanged snapshot consumes the first poll. On
+                            // resumption only the two new keys may run.
+                            receive(&peer_cx, &mut peer, "tasks/get", Some(4)).await;
+                            peer.send_async(&peer_cx, &response(4, snapshot(inputs())))
+                                .await
+                                .unwrap();
+                            receive(&peer_cx, &mut peer, "tasks/get", Some(5)).await;
+                            let mut next = inputs();
+                            next["d-roots"] = inputs()["a-roots"].clone();
+                            next["e-sampling"] = inputs()["b-sampling"].clone();
+                            peer.send_async(&peer_cx, &response(5, snapshot(next)))
+                                .await
+                                .unwrap();
+                            let next_id = if limit == 32 {
+                                let update =
+                                    receive(&peer_cx, &mut peer, "tasks/update", Some(6)).await;
+                                assert_eq!(
+                                    update.params.unwrap()["inputResponses"],
+                                    json!({
+                                        "d-roots":{"roots":[]},
+                                        "e-sampling":answers()["b-sampling"]
+                                    })
+                                );
+                                peer.send_async(
+                                    &peer_cx,
+                                    &response(6, json!({"resultType":"complete"})),
+                                )
+                                .await
+                                .unwrap();
+                                receive(&peer_cx, &mut peer, "tasks/get", Some(7)).await;
+                                peer.send_async(&peer_cx, &response(7, completed()))
+                                    .await
+                                    .unwrap();
+                                8
+                            } else {
+                                6
+                            };
+                            receive(&peer_cx, &mut peer, "tools/list", Some(next_id)).await;
+                            peer.send_async(&peer_cx, &response(next_id, catalog()))
+                                .await
+                                .unwrap();
+                            peer
+                        })
+                        .unwrap();
+                    let mut driver = handle.into_driver(drive_policy(1, 1, 5));
+                    let live = McpRequestCancellation::new();
+                    assert_eq!(
+                        driver.drive_with_memory(&cx, &mut client, &live).await.unwrap(),
+                        FinalTaskWaitOutcome::PollLimitReached
+                    );
+                    assert_eq!(calls.load(Ordering::SeqCst), 3);
+                    for expected in [
+                        FinalTaskWaitOutcome::PollLimitReached,
+                        FinalTaskWaitOutcome::Completed,
+                    ] {
+                        let result = driver.drive_with_memory(&cx, &mut client, &live).await;
+                        if limit == 32 {
+                            assert_eq!(result.unwrap(), expected);
+                            assert_eq!(calls.load(Ordering::SeqCst), 5);
+                        } else {
+                            let error = result.unwrap_err();
+                            assert_eq!(error.code, McpErrorCode::InvalidParams);
+                            assert_eq!(error.message, "MRTR sampling token limit exceeded");
+                            assert_eq!(calls.load(Ordering::SeqCst), 3);
+                        }
+                        assert!(!driver.input_resolution_interrupted());
+                    }
+                    client.list_tools(&cx, &live, None).await.unwrap();
+                    let _peer = server.join(&cx).await.unwrap();
+                    client.close(&cx).unwrap();
+                }
+            });
         }
 
         #[test]
