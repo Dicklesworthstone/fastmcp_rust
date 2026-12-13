@@ -82,12 +82,13 @@ use crate::session::{
 };
 use crate::sse::{BoundedSseParser, SseEndOfStream, SseLimits, SseParseError, SsePushError};
 use crate::{
-    ClientHttpNegotiation, ClientHttpNegotiationDecision, ClientHttpNegotiationError,
-    ClientProtocolPlan, MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_INPUT_RESPONSES,
-    MAX_MRTR_TOTAL_INPUT_RESPONSES, MrtrInputResponses, RequestTimeoutPolicy, RequestTimeoutSource,
+    AsyncMrtrResponderFn, ClientHttpNegotiation, ClientHttpNegotiationDecision,
+    ClientHttpNegotiationError, ClientProtocolPlan, HttpClientError, MAX_MRTR_CONTINUATION_ROUNDS,
+    MAX_MRTR_TOTAL_INPUT_RESPONSES, MrtrInputResponses, MrtrResponderFuture, OperationMrtrResponder,
+    RequestTimeoutPolicy, RequestTimeoutSource,
     ResourceSubscriptionRelations, ReverseRequestHandlers, SubscriptionListenRequest,
-    AsyncMrtrResponderFn, HttpClientError, MrtrResponderFuture, OperationMrtrResponder,
-    SubscriptionTimeoutPolicy, SyncMrtrResponderFn, validate_protocol_plan_feature,
+    SubscriptionTimeoutPolicy, SyncMrtrResponderFn, mrtr_input_required_for_method,
+    mrtr_retry_parameters, validate_protocol_plan_feature,
 };
 #[cfg(feature = "legacy-2024-11-05")]
 use crate::{ReverseCallbackState, ReverseRequestCancellation};
@@ -15414,89 +15415,6 @@ async fn await_mrtr_until<T>(
                 "MRTR operation absolute deadline elapsed",
             ))
         })?
-}
-
-fn mrtr_retry_parameters(
-    mut parameters: serde_json::Value,
-    input_required: &InputRequiredResult,
-    input_responses: MrtrInputResponses,
-) -> McpResult<serde_json::Value> {
-    if input_responses.len() > MAX_MRTR_INPUT_RESPONSES {
-        return Err(McpError::invalid_params(format!(
-            "MRTR inputResponses must not exceed {MAX_MRTR_INPUT_RESPONSES} entries",
-        )));
-    }
-
-    let input_requests = input_required.input_requests();
-    if input_requests.is_none() && !input_responses.is_empty() {
-        return Err(McpError::invalid_params(
-            "MRTR inputResponses require peer inputRequests",
-        ));
-    }
-    if let Some(input_requests) = input_requests {
-        for key in input_responses.keys() {
-            if !input_requests
-                .members()
-                .iter()
-                .any(|request| request.name == *key)
-            {
-                return Err(McpError::invalid_params(
-                    "MRTR inputResponses contain a key not requested by the peer",
-                ));
-            }
-        }
-        for request in input_requests.members() {
-            if !input_responses.contains_key(&request.name) {
-                return Err(McpError::invalid_params(
-                    "MRTR inputResponses must include every key requested by the peer",
-                ));
-            }
-        }
-    }
-    if input_responses.is_empty() && input_required.request_state().is_none() {
-        return Err(McpError::invalid_params(
-            "MRTR retry requires inputResponses or requestState",
-        ));
-    }
-
-    let parameters = parameters
-        .as_object_mut()
-        .ok_or_else(|| McpError::internal_error("MRTR retry parameters must remain an object"))?;
-    if !input_responses.is_empty() {
-        parameters.insert(
-            "inputResponses".to_owned(),
-            serde_json::to_value(input_responses).map_err(|error| {
-                McpError::internal_error(format!(
-                    "MRTR inputResponses could not serialize: {error}"
-                ))
-            })?,
-        );
-    }
-    if let Some(request_state) = input_required.request_state() {
-        parameters.insert(
-            "requestState".to_owned(),
-            serde_json::Value::String(request_state.to_owned()),
-        );
-    }
-    Ok(serde_json::Value::Object(parameters.clone()))
-}
-
-fn mrtr_input_required_for_method<'a>(
-    method: &str,
-    result: &'a CoreResult,
-) -> Option<&'a InputRequiredResult> {
-    match (method, result) {
-        (TOOLS_CALL, CoreResult::Final(FinalCoreResult::ToolsCallInputRequired { result, .. }))
-        | (
-            RESOURCES_READ,
-            CoreResult::Final(FinalCoreResult::ResourcesReadInputRequired { result, .. }),
-        )
-        | (
-            PROMPTS_GET,
-            CoreResult::Final(FinalCoreResult::PromptsGetInputRequired { result, .. }),
-        ) => Some(result),
-        _ => None,
-    }
 }
 
 fn decode_mrtr_json_response(
@@ -31508,41 +31426,62 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
         assert_public_http_mrtr_requires_every_input_key(false);
     }
 
-    fn assert_http_manual_mrtr_capability_admission(
-        method: &'static str,
-        declared_tools: bool,
-        malformed_tools: bool,
-    ) {
-        let capabilities = if declared_tools {
-            serde_json::json!({"roots":{},"sampling":{"tools":{}}})
-        } else {
-            serde_json::json!({"roots":{},"sampling":{}})
-        };
-        let mut sampling = serde_json::json!({
-            "method":"sampling/createMessage",
-            "params":{
-                "messages":[{"role":"user","content":{"type":"text","text":"sample"}}],
-                "maxTokens":8,"tools":[],"includeContext":"allServers"
+    enum ManualMrtrCase {
+        Sampling,
+        UndeclaredTools,
+        MalformedTools,
+        Form { quantity: u64, accepted: bool },
+    }
+
+    fn assert_http_manual_mrtr_capability_admission(method: &'static str, case: ManualMrtrCase) {
+        let (capabilities, descriptor, answer, accepted) = match case {
+            ManualMrtrCase::Form { quantity, accepted } => (
+                serde_json::json!({"roots":{},"elicitation":{"form":{}}}),
+                serde_json::json!({"method":"elicitation/create","params":{
+                    "message":"Quantity","requestedSchema":{
+                        "type":"object","properties":{"quantity":{"type":"integer","maximum":5}},
+                        "required":["quantity"]
+                    }
+                }}),
+                serde_json::json!({"action":"accept","content":{"quantity":quantity}}),
+                accepted,
+            ),
+            _ => {
+                let capabilities = if matches!(case, ManualMrtrCase::UndeclaredTools) {
+                    serde_json::json!({"roots":{},"sampling":{}})
+                } else {
+                    serde_json::json!({"roots":{},"sampling":{"tools":{}}})
+                };
+                let mut sampling = serde_json::json!({
+                    "method":"sampling/createMessage",
+                    "params":{
+                        "messages":[{"role":"user","content":{"type":"text","text":"sample"}}],
+                        "maxTokens":8,"tools":[],"includeContext":"allServers"
+                    }
+                });
+                if matches!(case, ManualMrtrCase::MalformedTools) {
+                    sampling["params"]["tools"] = serde_json::Value::Null;
+                }
+                let answer = serde_json::json!({
+                    "role":"assistant","model":"test-model",
+                    "content":{"type":"text","text":"resolved"},
+                });
+                (
+                    capabilities,
+                    sampling,
+                    answer,
+                    matches!(case, ManualMrtrCase::Sampling),
+                )
             }
-        });
-        if malformed_tools {
-            sampling["params"]["tools"] = serde_json::Value::Null;
-        }
+        };
         let input_requests = serde_json::json!({
             "a-valid":{"method":"roots/list"},
-            "z-private-input-key":sampling,
+            "z-private-input-key":descriptor,
         });
         let responses = BTreeMap::from([
             ("a-valid".to_owned(), serde_json::json!({"roots":[]})),
-            (
-                "z-private-input-key".to_owned(),
-                serde_json::json!({
-                    "role":"assistant","model":"test-model",
-                    "content":{"type":"text","text":"resolved"},
-                }),
-            ),
+            ("z-private-input-key".to_owned(), answer),
         ]);
-        let accepted = declared_tools && !malformed_tools;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let target = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -31728,6 +31667,15 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
             assert!(matches!(result, Ok(CoreResult::Final(_))), "{result:?}");
             assert_eq!(callbacks, 1);
             assert_eq!(next_id, 4);
+        } else if matches!(case, ManualMrtrCase::Form { .. }) {
+            let Err(ModernHttpMrtrError::Driver(error)) = result else {
+                panic!("the invalid form reply must fail locally: {result:?}");
+            };
+            assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidParams);
+            assert_eq!(error.message, "invalid form response content");
+            assert!(error.data.is_none());
+            assert_eq!(callbacks, 1, "the descriptor itself is valid");
+            assert_eq!(next_id, 3, "a rejected reply cannot allocate a retry ID");
         } else {
             let Err(ModernHttpMrtrError::Driver(error)) = result else {
                 panic!("the input round must fail locally: {result:?}");
@@ -31735,7 +31683,7 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
             assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidRequest);
             assert_eq!(
                 error.message,
-                if malformed_tools {
+                if matches!(case, ManualMrtrCase::MalformedTools) {
                     "MRTR input-required result contains an invalid embedded input request"
                 } else {
                     "MRTR input-required result requests an unadvertised client capability"
@@ -31766,21 +31714,33 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
     #[test]
     fn public_http_manual_mrtr_admits_declared_inputs_and_preserves_context() {
         for method in [TOOLS_CALL, RESOURCES_READ, PROMPTS_GET] {
-            assert_http_manual_mrtr_capability_admission(method, true, false);
+            assert_http_manual_mrtr_capability_admission(method, ManualMrtrCase::Sampling);
+        }
+    }
+
+    #[test]
+    fn public_http_manual_mrtr_checks_form_before_continuation_id_or_post() {
+        for method in [TOOLS_CALL, RESOURCES_READ, PROMPTS_GET] {
+            for (quantity, accepted) in [(5, true), (6, false)] {
+                assert_http_manual_mrtr_capability_admission(
+                    method,
+                    ManualMrtrCase::Form { quantity, accepted },
+                );
+            }
         }
     }
 
     #[test]
     fn public_http_manual_mrtr_rejects_missing_hard_leaf_before_callback_or_retry() {
         for method in [TOOLS_CALL, RESOURCES_READ, PROMPTS_GET] {
-            assert_http_manual_mrtr_capability_admission(method, false, false);
+            assert_http_manual_mrtr_capability_admission(method, ManualMrtrCase::UndeclaredTools);
         }
     }
 
     #[test]
     fn public_http_manual_mrtr_rejects_later_malformed_descriptor_before_callback_or_retry() {
         for method in [TOOLS_CALL, RESOURCES_READ, PROMPTS_GET] {
-            assert_http_manual_mrtr_capability_admission(method, true, true);
+            assert_http_manual_mrtr_capability_admission(method, ManualMrtrCase::MalformedTools);
         }
     }
 

@@ -345,6 +345,20 @@ impl FinalInputResponses {
         &self,
         input_requests: &ExactJsonObject,
     ) -> Result<(), FinalInputResponseCorrelationError> {
+        self.validate_supplied_against(input_requests)?;
+        if self.entries.len() != input_requests.members().len() {
+            return Err(FinalInputResponseCorrelationError::MissingResponse);
+        }
+        Ok(())
+    }
+
+    /// Validates every supplied answer against its issued descriptor, allowing
+    /// omissions. The caller must enforce any state and progress requirements
+    /// for partial retries.
+    pub fn validate_supplied_against(
+        &self,
+        input_requests: &ExactJsonObject,
+    ) -> Result<(), FinalInputResponseCorrelationError> {
         let mut requested = BTreeMap::new();
         for member in input_requests.members() {
             let value = exact_json_to_serde(&member.value)
@@ -364,9 +378,6 @@ impl FinalInputResponses {
                 return Err(FinalInputResponseCorrelationError::UnknownResponseKey);
             };
             contract.validate(response)?;
-        }
-        if self.entries.len() != requested.len() {
-            return Err(FinalInputResponseCorrelationError::MissingResponse);
         }
         Ok(())
     }
@@ -2297,16 +2308,28 @@ pub enum FinalEmbeddedInputRequest {
 }
 
 impl FinalEmbeddedInputRequest {
-    pub(crate) fn response_contract(&self) -> FinalInputContract {
-        let form = match self {
+    /// Checks one answer before a resolver accepts it and advances to the next
+    /// input. Map-level callers must also correlate keys and enforce coverage.
+    pub fn validate_response(
+        &self,
+        response: &FinalEmbeddedInputResponse,
+    ) -> Result<(), FinalInputResponseCorrelationError> {
+        response.validate_for(self.response_kind(), self.form_schema())
+    }
+
+    fn form_schema(&self) -> Option<&AdmittedFinalFormSchema> {
+        match self {
             Self::Elicitation(FinalEmbeddedElicitationParams::Form(params)) => {
-                Some(params.requested_schema.clone())
+                Some(&params.requested_schema)
             }
             _ => None,
-        };
+        }
+    }
+
+    pub(crate) fn response_contract(&self) -> FinalInputContract {
         FinalInputContract {
             kind: self.response_kind(),
-            form,
+            form: self.form_schema().cloned(),
         }
     }
 
@@ -2525,29 +2548,7 @@ impl FinalInputContract {
         &self,
         response: &FinalEmbeddedInputResponse,
     ) -> Result<(), FinalInputResponseCorrelationError> {
-        if !response.matches_kind(self.kind) {
-            return Err(FinalInputResponseCorrelationError::ResponseKindMismatch);
-        }
-        let Some(schema) = &self.form else {
-            return Ok(());
-        };
-        let FinalEmbeddedInputResponse::Elicitation(answer) = response else {
-            return Err(FinalInputResponseCorrelationError::ResponseKindMismatch);
-        };
-        // A decline or cancellation has no submitted form to validate.
-        let Some(content) = &answer.content else {
-            return Ok(());
-        };
-        let invalid = FinalInputResponseCorrelationError::InvalidFormContent;
-        // Locally constructed non-finite floats would serialize as JSON null.
-        if content
-            .values()
-            .any(|value| matches!(value, ElicitContentValue::Float(n) if !n.is_finite()))
-        {
-            return Err(invalid);
-        }
-        let value = serde_json::to_value(content).map_err(|_| invalid)?;
-        schema.validate(&value).map_err(|_| invalid)
+        response.validate_for(self.kind, self.form.as_ref())
     }
 }
 
@@ -2756,6 +2757,30 @@ pub enum FinalEmbeddedInputResponse {
 }
 
 impl FinalEmbeddedInputResponse {
+    fn validate_for(
+        &self,
+        kind: FinalEmbeddedInputKind,
+        form: Option<&AdmittedFinalFormSchema>,
+    ) -> Result<(), FinalInputResponseCorrelationError> {
+        if !self.matches_kind(kind) {
+            return Err(FinalInputResponseCorrelationError::ResponseKindMismatch);
+        }
+        let Some(schema) = form else {
+            return Ok(());
+        };
+        let Self::Elicitation(answer) = self else {
+            return Err(FinalInputResponseCorrelationError::ResponseKindMismatch);
+        };
+        // A decline or cancellation has no submitted form to validate.
+        let Some(content) = &answer.content else {
+            return Ok(());
+        };
+        let invalid = FinalInputResponseCorrelationError::InvalidFormContent;
+        // ElicitContentValue rejects non-finite numbers during serialization.
+        let value = serde_json::to_value(content).map_err(|_| invalid)?;
+        schema.validate(&value).map_err(|_| invalid)
+    }
+
     /// Returns whether this response can answer the supplied descriptor kind.
     #[must_use]
     pub fn matches_kind(&self, kind: FinalEmbeddedInputKind) -> bool {
@@ -2860,33 +2885,7 @@ fn deserialize_optional_elicitation_content<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    let fields = BTreeMap::<String, Value>::deserialize(deserializer)?;
-    let mut content = BTreeMap::new();
-    for (key, value) in fields {
-        let field = match value {
-            Value::Number(number) => {
-                // Preserve the mathematical value through schema validation.
-                // Narrow only when serialization gives back the same number.
-                if let Ok(integer) = number.as_str().parse::<JsonInteger>() {
-                    ElicitContentValue::Int(integer)
-                } else if let Some(float) = number.as_f64()
-                    && serde_json::Number::from_f64(float).as_ref() == Some(&number)
-                {
-                    ElicitContentValue::Float(float)
-                } else {
-                    ElicitContentValue::Decimal(number)
-                }
-            }
-            Value::Object(_) => {
-                return Err(serde::de::Error::custom(
-                    "elicitation value cannot be an object",
-                ));
-            }
-            value => serde_json::from_value(value).map_err(serde::de::Error::custom)?,
-        };
-        content.insert(key, field);
-    }
-    Ok(Some(content))
+    BTreeMap::deserialize(deserializer).map(Some)
 }
 
 impl FinalEmbeddedElicitationResult {
@@ -6800,15 +6799,41 @@ pub enum ElicitContentValue {
     Bool(bool),
     /// Arbitrary-width JSON integer value.
     Int(JsonInteger),
-    /// Float value.
-    Float(f64),
-    /// An embedded form number whose decimal representation would change
+    /// Finite floating-point value.
+    Float(#[serde(serialize_with = "serialize_elicitation_float")] f64),
+    /// A form number whose decimal representation would change
     /// if converted to a floating-point value.
     Decimal(serde_json::Number),
     /// String value.
     String(String),
     /// Array of strings (for multi-select).
     StringArray(Vec<String>),
+}
+
+fn serialize_elicitation_float<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    if !value.is_finite() {
+        return Err(serde::ser::Error::custom("non-finite elicitation number"));
+    }
+    serializer.serialize_f64(*value)
+}
+
+impl ElicitContentValue {
+    // Embedded MRTR values and handler-facing ElicitResult share this rule.
+    // Narrow only when serialization gives back the same decimal number.
+    fn from_number(number: serde_json::Number) -> Self {
+        if let Ok(integer) = number.as_str().parse::<JsonInteger>() {
+            Self::Int(integer)
+        } else if let Some(float) = number.as_f64()
+            && serde_json::Number::from_f64(float).as_ref() == Some(&number)
+        {
+            Self::Float(float)
+        } else {
+            Self::Decimal(number)
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for ElicitContentValue {
@@ -6845,8 +6870,26 @@ impl<'de> Deserialize<'de> for ElicitContentValue {
                 Ok(ElicitContentValue::Int(JsonInteger::from(value)))
             }
 
+            fn visit_i128<E: serde::de::Error>(self, value: i128) -> Result<Self::Value, E> {
+                value
+                    .to_string()
+                    .parse()
+                    .map(ElicitContentValue::Int)
+                    .map_err(E::custom)
+            }
+
+            fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<Self::Value, E> {
+                value
+                    .to_string()
+                    .parse()
+                    .map(ElicitContentValue::Int)
+                    .map_err(E::custom)
+            }
+
             fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                Ok(ElicitContentValue::Float(value))
+                serde_json::Number::from_f64(value)
+                    .map(ElicitContentValue::from_number)
+                    .ok_or_else(|| E::custom("non-finite elicitation number"))
             }
 
             fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
@@ -6872,27 +6915,27 @@ impl<'de> Deserialize<'de> for ElicitContentValue {
             where
                 A: serde::de::MapAccess<'de>,
             {
-                // The arbitrary-precision magic map is the only object shape
-                // an elicitation value can take; classify its number lexeme
-                // as an exact integer first, then as a float.
+                // serde_json delivers arbitrary-precision tokens through a
+                // private map when no primitive visitor can retain the value.
                 let Some(key) = map.next_key::<std::borrow::Cow<'_, str>>()? else {
                     return Err(serde::de::Error::custom(
                         "elicitation value cannot be an object",
                     ));
                 };
-                if key != "$serde_json::private::Number" && key != "$serde_json::private::RawValue"
-                {
+                if key != SERDE_JSON_NUMBER_TOKEN && key != SERDE_JSON_RAW_VALUE_TOKEN {
                     return Err(serde::de::Error::custom(
                         "elicitation value cannot be an object",
                     ));
                 }
                 let lexeme = map.next_value::<std::borrow::Cow<'_, str>>()?;
-                if let Ok(integer) = lexeme.parse::<JsonInteger>() {
-                    return Ok(ElicitContentValue::Int(integer));
+                if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "elicitation value cannot be an object",
+                    ));
                 }
                 lexeme
-                    .parse::<f64>()
-                    .map(ElicitContentValue::Float)
+                    .parse::<serde_json::Number>()
+                    .map(ElicitContentValue::from_number)
                     .map_err(|_| serde::de::Error::custom("invalid elicitation number"))
             }
         }
@@ -6958,6 +7001,7 @@ impl<T: Into<ElicitContentValue>> From<Option<T>> for ElicitContentValue {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ElicitResult {
     /// The user action in response to the elicitation.
+    #[serde(deserialize_with = "deserialize_string_discriminant")]
     pub action: ElicitAction,
     /// The submitted form data, only present when action is "accept" in form mode.
     /// Contains values matching the requested schema.
@@ -12827,18 +12871,54 @@ mod tests {
             "the exact integer elicitation value lexeme round-trips"
         );
 
-        let fractional: ElicitResult = serde_json::from_str(
-            r#"{"action":"accept","content":{"count":922337203685477580812345678901234567890.5}}"#,
-        )
-        .expect("changing only the elicitation value to fractional remains a valid float");
+        let fractional_wire =
+            r#"{"action":"accept","content":{"count":922337203685477580812345678901234567890.5}}"#;
+        let fractional: ElicitResult = serde_json::from_str(fractional_wire)
+            .expect("changing only the elicitation value to fractional remains valid");
         assert!(matches!(
             fractional
                 .content
                 .as_ref()
                 .and_then(|content| content.get("count")),
-            Some(ElicitContentValue::Float(_))
+            Some(ElicitContentValue::Decimal(number))
+                if number.as_str() == "922337203685477580812345678901234567890.5"
         ));
         assert!(fractional.get_int("count").is_none());
+        assert_eq!(serde_json::to_string(&fractional).unwrap(), fractional_wire);
+    }
+
+    #[test]
+    fn embedded_and_handler_elicitation_values_agree_on_exact_numbers() {
+        for number in [
+            "18446744073709551617",
+            "-18446744073709551617",
+            "1.0000000000000000001",
+            "0.9999999999999999999",
+            "-1e-1000",
+            "1.25",
+        ] {
+            let text = format!(r#"{{"action":"accept","content":{{"n":{number}}}}}"#);
+            let wire: Value = serde_json::from_str(&text).unwrap();
+            let embedded: FinalEmbeddedElicitationResult =
+                serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&embedded).unwrap(), wire);
+            for handler in [
+                serde_json::from_str::<ElicitResult>(&text).unwrap(),
+                serde_json::from_value::<ElicitResult>(wire.clone()).unwrap(),
+            ] {
+                assert_eq!(serde_json::to_value(&handler).unwrap(), wire);
+                let value = &handler.content.as_ref().unwrap()["n"];
+                assert_eq!(value, &embedded.content.as_ref().unwrap()["n"]);
+                if number == "1.25" {
+                    assert!(matches!(value, ElicitContentValue::Float(_)));
+                }
+            }
+        }
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(serde_json::to_value(ElicitContentValue::Float(invalid)).is_err());
+        }
+        let tagged = serde_json::json!({"action":{"accept":null},"content":{}});
+        assert!(serde_json::from_value::<ElicitResult>(tagged).is_err());
     }
 
     #[test]

@@ -713,14 +713,10 @@ impl ReverseRequestHandlers {
                     cx,
                     handler,
                     ReverseRequestCancellation::new(),
-                    elicit_request_params_from_embedded(input_key, params),
+                    elicit_request_params_from_embedded(input_key, &params),
                     checkpoint,
                 )?;
-                let value = serde_json::to_value(result).map_err(|error| {
-                    McpError::internal_error(format!(
-                        "MRTR elicitation input response could not serialize: {error}"
-                    ))
-                })?;
+                let value = checked_mrtr_elicitation_response(params, result)?;
                 Ok((value, owner))
             }
         }
@@ -778,15 +774,11 @@ impl ReverseRequestHandlers {
                 let (result, owner) = invoke_mrtr_request_handler_async(
                     cx,
                     handler,
-                    elicit_request_params_from_embedded(input_key, params),
+                    elicit_request_params_from_embedded(input_key, &params),
                     checkpoint,
                 )
                 .await?;
-                let value = serde_json::to_value(result).map_err(|error| {
-                    McpError::internal_error(format!(
-                        "MRTR elicitation input response could not serialize: {error}"
-                    ))
-                })?;
+                let value = checked_mrtr_elicitation_response(params, result)?;
                 Ok((value, owner))
             }
         }
@@ -1212,25 +1204,44 @@ fn final_create_message_params_from_embedded(
 
 fn elicit_request_params_from_embedded(
     input_key: &str,
-    params: FinalEmbeddedElicitationParams,
+    params: &FinalEmbeddedElicitationParams,
 ) -> ElicitRequestParams {
     match params {
         FinalEmbeddedElicitationParams::Form(form) => {
             ElicitRequestParams::Form(ElicitRequestFormParams {
                 mode: form.mode,
-                message: form.message,
+                message: form.message.clone(),
                 requested_schema: form.requested_schema.schema().clone(),
             })
         }
         FinalEmbeddedElicitationParams::Url(url) => {
             ElicitRequestParams::Url(ElicitRequestUrlParams {
                 mode: url.mode,
-                message: url.message,
+                message: url.message.clone(),
                 url: url.url.as_str().to_owned(),
                 elicitation_id: input_key.to_owned(),
             })
         }
     }
+}
+
+// Keep the callback owner live until its answer has passed the issued schema.
+// A failure drops the owner before a later sibling can run.
+fn checked_mrtr_elicitation_response(
+    params: FinalEmbeddedElicitationParams,
+    result: ElicitResult,
+) -> McpResult<serde_json::Value> {
+    use fastmcp_protocol::{FinalEmbeddedElicitationResult, FinalEmbeddedInputResponse};
+
+    let response = FinalEmbeddedInputResponse::Elicitation(FinalEmbeddedElicitationResult {
+        action: result.action,
+        content: result.content.map(|fields| fields.into_iter().collect()),
+    });
+    FinalEmbeddedInputRequest::Elicitation(params)
+        .validate_response(&response)
+        .map_err(|error| McpError::invalid_params(error.to_string()))?;
+    serde_json::to_value(response)
+        .map_err(|_| McpError::internal_error("MRTR elicitation response could not serialize"))
 }
 
 /// Maximum input responses accepted for one MRTR continuation.
@@ -1451,26 +1462,28 @@ fn mrtr_retry_parameters(
         ));
     }
 
-    let parameters = parameters
+    let object = parameters
         .as_object_mut()
         .ok_or_else(|| McpError::internal_error("MRTR retry parameters must remain an object"))?;
     if !input_responses.is_empty() {
-        parameters.insert(
-            "inputResponses".to_owned(),
-            serde_json::to_value(input_responses).map_err(|error| {
-                McpError::internal_error(format!(
-                    "MRTR inputResponses could not serialize: {error}"
-                ))
-            })?,
-        );
+        // Caller-supplied responders return raw JSON. Check the same contracts
+        // as typed responders before allocating a retry ID, then forward the
+        // original values without re-encoding them through the typed model.
+        let wire = serde_json::Value::Object(input_responses.into_iter().collect());
+        let supplied: fastmcp_protocol::FinalInputResponses = serde::Deserialize::deserialize(&wire)
+            .map_err(|_| McpError::invalid_params("invalid MRTR input response payload"))?;
+        supplied
+            .validate_against_input_required(input_required)
+            .map_err(|error| McpError::invalid_params(error.to_string()))?;
+        object.insert("inputResponses".to_owned(), wire);
     }
     if let Some(request_state) = input_required.request_state() {
-        parameters.insert(
+        object.insert(
             "requestState".to_owned(),
             serde_json::Value::String(request_state.to_owned()),
         );
     }
-    Ok(serde_json::Value::Object(parameters.clone()))
+    Ok(parameters)
 }
 
 fn mrtr_input_required_for_method<'a>(
@@ -35031,6 +35044,57 @@ mod tests {
                     assert_eq!(count.load(Ordering::SeqCst), 0);
                 }
                 assert_eq!(diagnostics, 0);
+            }
+        }
+
+        #[test]
+        fn installed_form_rejection_cancels_only_its_owner_and_stops_siblings() {
+            for asynchronous in [false, true] {
+                let mut descriptors = requests([2, 0, 1]);
+                descriptors["input-0"]["params"]["requestedSchema"] = serde_json::json!({
+                    "type":"object","properties":{"approved":{"type":"boolean"}},
+                    "required":["approved"]
+                });
+                let input = peer_result(descriptors);
+                let before = input.input_requests().cloned();
+                let calls = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+                let tokens = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let handlers = handlers(Some(2), &calls).with_modern_elicitation_create({
+                    let tokens = Arc::clone(&tokens);
+                    move |_cx, token, _params| {
+                        let mut owners = tokens.lock().unwrap();
+                        let approved = if owners.is_empty() {
+                            fastmcp_protocol::ElicitContentValue::String("true".to_owned())
+                        } else {
+                            fastmcp_protocol::ElicitContentValue::Bool(true)
+                        };
+                        owners.push(token);
+                        Box::pin(async move {
+                            Ok(ElicitResult::accept(std::collections::HashMap::from([(
+                                "approved".to_owned(),
+                                approved,
+                            )])))
+                        })
+                    }
+                });
+                let error = dispatch(asynchronous, &handlers, &capabilities(), &input).unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert_eq!(error.message, "invalid form response content");
+                assert_eq!(input.input_requests(), before.as_ref());
+                assert_eq!(input.request_state(), Some(STATE));
+                assert!(tokens.lock().unwrap()[0].is_cancel_requested());
+                for count in &calls[..2] {
+                    assert_eq!(count.load(Ordering::SeqCst), 0);
+                }
+                let corrected = dispatch(asynchronous, &handlers, &capabilities(), &input).unwrap();
+                assert_eq!(corrected["input-0"]["content"]["approved"], true);
+                for count in &calls[..2] {
+                    assert_eq!(count.load(Ordering::SeqCst), 1);
+                }
+                let owners = tokens.lock().unwrap();
+                assert_eq!(owners.len(), 2);
+                assert!(owners[0].is_cancel_requested());
+                assert!(!owners[1].is_cancel_requested());
             }
         }
 

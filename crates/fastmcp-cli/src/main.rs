@@ -7428,8 +7428,7 @@ fn apply_operation_resume(
     parameters: &mut serde_json::Value,
     budget: OperationBudget,
 ) -> McpResult<()> {
-    use fastmcp_protocol::{CoreRequest, CoreResult, FinalCoreResult};
-    use fastmcp_protocol::{FinalInputResponseCorrelationError, FinalInputResponses};
+    use fastmcp_protocol::{CoreRequest, CoreResult, FinalCoreResult, FinalInputResponses};
 
     budget.remaining(cx)?;
     let (Some(result_path), Some(responses_path)) = (
@@ -7475,17 +7474,11 @@ fn apply_operation_resume(
     let response_value: serde_json::Value =
         serde_json::from_slice(&response_bytes).map_err(|_| invalid_responses())?;
     if let Some(input_requests) = input_required.input_requests() {
-        // The full validator checks every descriptor, key, and response kind
-        // before MissingResponse. Only that final cardinality check may fail
-        // for an explicit partial answer; unrelated or mismatched input cannot.
-        match responses.validate_against(input_requests) {
-            Ok(()) | Err(FinalInputResponseCorrelationError::MissingResponse) => {}
-            Err(_) => {
-                return Err(fastmcp_core::McpError::invalid_params(
-                    "input responses do not match the saved input_required request keys and response kinds",
-                ));
-            }
-        }
+        responses.validate_supplied_against(input_requests).map_err(|_| {
+            fastmcp_core::McpError::invalid_params(
+                "input responses do not match the saved input_required keys, kinds, or form schema",
+            )
+        })?;
     } else if !responses.is_empty() {
         return Err(fastmcp_core::McpError::invalid_params(
             "a state-only input_required result requires an empty input responses object",

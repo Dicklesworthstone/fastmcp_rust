@@ -2248,6 +2248,11 @@ fn e2e_cli_operations_http_resume_preserves_absent_state_and_state_only_results(
             r#"{"roots":{"roots":[]},"approval":{"action":"decline"}}"#,
             true,
         ),
+        (
+            OPERATION_INPUT_REQUIRED,
+            r#"{"approval":{"action":"accept","content":{"approved":true}}}"#,
+            true,
+        ),
     ] {
         let (_result_file, result_path) = operation_json_file(challenge.as_bytes());
         let (_responses_file, responses_path) = operation_json_file(answers.as_bytes());
@@ -2341,6 +2346,10 @@ fn e2e_cli_operations_resume_rejects_invalid_inputs_before_contact() {
                 r#"{"roots":{"action":"decline"}}"#,
             ),
             (OPERATION_INPUT_REQUIRED, r#"{"approval":{"roots":[]}}"#),
+            (
+                OPERATION_INPUT_REQUIRED,
+                r#"{"approval":{"action":"accept","content":{"approved":"resume-private"}}}"#,
+            ),
             (
                 OPERATION_INPUT_REQUIRED,
                 r#"{"roots":{"roots":[]},"roots":{"roots":[]}}"#,

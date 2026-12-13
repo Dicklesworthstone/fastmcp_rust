@@ -1082,28 +1082,8 @@ impl ElicitationSender for TransportElicitationSender {
             let content = {
                 let mut map = std::collections::HashMap::new();
                 for (key, value) in content {
-                    let json_value = match value {
-                        fastmcp_protocol::ElicitContentValue::Null => serde_json::Value::Null,
-                        fastmcp_protocol::ElicitContentValue::Bool(b) => serde_json::Value::Bool(b),
-                        fastmcp_protocol::ElicitContentValue::Int(i) => serde_json::to_value(i)
-                            .map_err(|_| McpError::internal_error(RESPONSE_PAYLOAD_ERROR))?,
-                        fastmcp_protocol::ElicitContentValue::Decimal(number) => {
-                            serde_json::Value::Number(number)
-                        }
-                        fastmcp_protocol::ElicitContentValue::Float(f) => {
-                            serde_json::Number::from_f64(f)
-                                .map(serde_json::Value::Number)
-                                .unwrap_or(serde_json::Value::Null)
-                        }
-                        fastmcp_protocol::ElicitContentValue::String(s) => {
-                            serde_json::Value::String(s)
-                        }
-                        fastmcp_protocol::ElicitContentValue::StringArray(arr) => {
-                            serde_json::Value::Array(
-                                arr.into_iter().map(serde_json::Value::String).collect(),
-                            )
-                        }
-                    };
+                    let json_value = serde_json::to_value(value)
+                        .map_err(|_| McpError::internal_error(RESPONSE_PAYLOAD_ERROR))?;
                     map.insert(key, json_value);
                 }
                 Some(map)
@@ -1366,55 +1346,21 @@ impl MrtrInputRequest {
     /// handler cannot smuggle an arbitrary JSON-RPC request or outer metadata
     /// through the framework-minted input-required result.
     pub(crate) fn from_wire(value: &serde_json::Value) -> McpResult<Self> {
-        let Some(object) = value.as_object() else {
-            return Err(McpError::invalid_params(MRTR_INPUT_MAP_ERROR));
-        };
-        if object.len() > 2 || object.keys().any(|key| key != "method" && key != "params") {
-            return Err(McpError::invalid_params(MRTR_INPUT_MAP_ERROR));
-        }
-        let Some(method) = object.get("method").and_then(serde_json::Value::as_str) else {
-            return Err(McpError::invalid_params(MRTR_INPUT_MAP_ERROR));
-        };
-        let params = object.get("params");
-        match method {
-            "elicitation/create" => {
-                let params =
-                    params.ok_or_else(|| McpError::invalid_params(MRTR_INPUT_MAP_ERROR))?;
-                Self::final_elicitation(
-                    serde_json::from_value(params.clone())
-                        .map_err(|_| McpError::invalid_params(MRTR_INPUT_MAP_ERROR))?,
-                )
+        use fastmcp_protocol::FinalEmbeddedInputRequest;
+
+        // Check the original wire shapes before typed parameters can turn
+        // explicit nulls into omissions or positional arrays into structs.
+        let descriptor: FinalEmbeddedInputRequest = serde::Deserialize::deserialize(value)
+            .map_err(|_| McpError::invalid_params(MRTR_INPUT_MAP_ERROR))?;
+        match descriptor {
+            FinalEmbeddedInputRequest::Elicitation(params) => Self::final_elicitation(params),
+            FinalEmbeddedInputRequest::Sampling(params) => Self::sampling(params),
+            // Handler-authored roots allow omitted or empty params only.
+            // Peer metadata cannot become framework-issued request metadata.
+            FinalEmbeddedInputRequest::Roots(params) if params.meta.is_none() => Ok(Self::roots()),
+            FinalEmbeddedInputRequest::Roots(_) => {
+                Err(McpError::invalid_params(MRTR_INPUT_MAP_ERROR))
             }
-            "sampling/createMessage" => {
-                let params =
-                    params.ok_or_else(|| McpError::invalid_params(MRTR_INPUT_MAP_ERROR))?;
-                Self::sampling(
-                    serde_json::from_value(params.clone())
-                        .map_err(|_| McpError::invalid_params(MRTR_INPUT_MAP_ERROR))?,
-                )
-            }
-            // `roots/list` carries no inputs of its own, so the 2026-07-28
-            // schema makes `params` an optional object whose only member is
-            // the common `_meta`. Both the absent and the empty-object form
-            // are therefore on the wire -- the vendored
-            // examples/ListRootsRequest omits `params` while the official
-            // conformance suite sends `"params": {}` -- and both normalize to
-            // the same parameterless descriptor. Requiring absence rejected
-            // every mixed-method input map the suite builds.
-            //
-            // A PRESENT, NON-EMPTY `params` stays refused, including one
-            // carrying only `_meta`: this match is the boundary that stops a
-            // handler smuggling an arbitrary request or outer metadata through
-            // a framework-minted input-required result, and nothing on the
-            // wire needs it to be looser than this.
-            "roots/list"
-                if params.is_none_or(|params| {
-                    params.as_object().is_some_and(serde_json::Map::is_empty)
-                }) =>
-            {
-                Ok(Self::roots())
-            }
-            _ => Err(McpError::invalid_params(MRTR_INPUT_MAP_ERROR)),
         }
     }
 
@@ -1554,6 +1500,9 @@ impl MrtrInputResponse {
     }
 
     fn from_wire(kind: MrtrInputKind, value: serde_json::Value) -> McpResult<Self> {
+        if !value.is_object() {
+            return Err(McpError::invalid_params(MRTR_RESPONSE_KIND_ERROR));
+        }
         if kind == MrtrInputKind::Elicitation
             && value
                 .get("content")
@@ -1577,6 +1526,11 @@ impl MrtrInputResponse {
                 // payload: MRTR admits inert peer siblings on this object.
                 let roots = value
                     .get("roots")
+                    .filter(|roots| {
+                        roots
+                            .as_array()
+                            .is_some_and(|items| items.iter().all(serde_json::Value::is_object))
+                    })
                     .cloned()
                     .ok_or_else(|| McpError::invalid_params(MRTR_RESPONSE_KIND_ERROR))?;
                 Self::roots(fastmcp_protocol::FinalEmbeddedRootsListResult {
@@ -4256,6 +4210,37 @@ mod tests {
     }
 
     #[test]
+    fn mrtr_handler_descriptors_preserve_raw_sampling_shape_checks() {
+        let wire = serde_json::json!({
+            "method":"sampling/createMessage", "params": final_sampling_params(),
+        });
+        let request = MrtrInputRequest::from_wire(&wire).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+        for pointer in [
+            "/params/tools",
+            "/params/toolChoice",
+            "/params/messages/0/role",
+        ] {
+            let mut invalid = wire.clone();
+            *invalid.pointer_mut(pointer).unwrap() = serde_json::Value::Null;
+            assert_eq!(
+                MrtrInputRequest::from_wire(&invalid).unwrap_err().code,
+                McpErrorCode::InvalidParams
+            );
+        }
+        let mut tagged = wire.clone();
+        tagged["params"]["messages"][0]["role"] = serde_json::json!({"assistant":null});
+        assert!(MrtrInputRequest::from_wire(&tagged).is_err());
+        for (params, admitted) in [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"_meta":{}}), false),
+        ] {
+            let roots = serde_json::json!({"method":"roots/list", "params":params});
+            assert_eq!(MrtrInputRequest::from_wire(&roots).is_ok(), admitted);
+        }
+    }
+
+    #[test]
     fn mrtr_modern_roots_wire_siblings_remain_inert() {
         let response = MrtrInputResponse::from_wire(
             MrtrInputKind::Roots,
@@ -4279,6 +4264,7 @@ mod tests {
             serde_json::json!({"unknown": {"roots": []}}),
             serde_json::json!({"roots": null}),
             serde_json::json!({"roots": {}}),
+            serde_json::json!({"roots": [["file:///workspace", ""]]}),
         ] {
             assert_eq!(
                 MrtrInputResponse::from_wire(MrtrInputKind::Roots, invalid)
@@ -4412,6 +4398,52 @@ mod tests {
             fastmcp_protocol::ElicitContentValue::String("Ada".to_owned())
         );
         assert_eq!(registry.active_len(), 0);
+    }
+
+    #[test]
+    fn mrtr_form_bounds_hold_through_wire_admission_and_handler_resume() {
+        let registry = MrtrExchangeRegistry::new();
+        let form = MrtrInputRequest::from_wire(&serde_json::json!({
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form", "message": "Quantity",
+                "requestedSchema": {
+                    "type": "object", "properties": {"quantity": {"type": "number", "maximum": 1}},
+                    "required": ["quantity"]
+                }
+            }
+        }))
+        .unwrap();
+        let required = registry
+            .issue(
+                McpRequestCancellation::new(),
+                MrtrInputRequests::new([("form".to_owned(), form)]).unwrap(),
+            )
+            .unwrap();
+        let state = mrtr_state_from_wire(&required);
+        let resume = |answer| {
+            registry.accept_wire(&state, &BTreeMap::from([("form".to_owned(), answer)]))
+        };
+        for invalid in [
+            r#"{"action":"accept","content":{"quantity":1.0000000000000000001}}"#,
+            r#"{"action":{"accept":null},"content":{"quantity":1}}"#,
+            r#"["accept",{"quantity":1}]"#,
+        ] {
+            let error = resume(serde_json::from_str(invalid).unwrap()).unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidParams);
+            assert_eq!(registry.active_len(), 1);
+        }
+        let corrected: serde_json::Value = serde_json::from_str(
+            r#"{"action":"accept","content":{"quantity":0.9999999999999999999}}"#,
+        )
+        .unwrap();
+        let MrtrRetry::Complete(complete) = resume(corrected.clone()).unwrap() else {
+            panic!("the corrected form must complete the original exchange");
+        };
+        let result = complete.elicitation("form").unwrap().unwrap();
+        assert_eq!(serde_json::to_value(result).unwrap(), corrected);
+        assert_eq!(registry.active_len(), 0);
+        assert!(resume(corrected).is_err());
     }
 
     #[test]
