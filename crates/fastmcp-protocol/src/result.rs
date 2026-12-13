@@ -1466,20 +1466,25 @@ pub fn decode_peer_result(
     era: ResultPeerEra,
     policy: &dyn ResultDiscriminatorPolicy,
 ) -> Result<(DecodedResult, Option<ResultPeerDiagnostic>), ResultDecodeError> {
-    decode_peer_result_with_metadata_role(input, era, policy, FinalResultMetadataRole::Ordinary)
+    decode_admitted_peer_result(
+        parse_exact_result_object(input)?,
+        era,
+        policy,
+        FinalResultMetadataRole::Ordinary,
+    )
 }
 
-/// Decodes one peer result with the selected method-owned metadata role.
+/// Consumes the object from [`parse_exact_result_object`] after method dispatch
+/// has inspected its discriminator. Keep the original members and lexemes.
 ///
 /// This remains crate-visible because core method decoding is the sole caller
 /// permitted to select the `subscriptions/listen` terminal-result exception.
-pub(crate) fn decode_peer_result_with_metadata_role(
-    input: &str,
+pub(crate) fn decode_admitted_peer_result(
+    mut members: ExactJsonObject,
     era: ResultPeerEra,
     policy: &dyn ResultDiscriminatorPolicy,
     metadata_role: FinalResultMetadataRole,
 ) -> Result<(DecodedResult, Option<ResultPeerDiagnostic>), ResultDecodeError> {
-    let mut members = parse_exact_result_object(input)?;
     let result_type = match members.get("resultType") {
         None if era == ResultPeerEra::Legacy => ("complete".to_owned(), None),
         None => (
@@ -1611,18 +1616,6 @@ pub fn decode_peer_result_for_era(
     policy: &dyn ResultDiscriminatorPolicy,
 ) -> Result<(DecodedResult, Option<ResultPeerDiagnostic>), ResultDecodeError> {
     decode_peer_result(input, era.into(), policy)
-}
-
-/// Decodes a peer result through the selected era and method-owned metadata
-/// role. The special role is crate-private to prevent unrelated public result
-/// consumers from accepting notification-only subscription metadata.
-pub(crate) fn decode_peer_result_for_era_with_metadata_role(
-    input: &str,
-    era: ProtocolEra,
-    policy: &dyn ResultDiscriminatorPolicy,
-    metadata_role: FinalResultMetadataRole,
-) -> Result<(DecodedResult, Option<ResultPeerDiagnostic>), ResultDecodeError> {
-    decode_peer_result_with_metadata_role(input, era.into(), policy, metadata_role)
 }
 
 /// Decodes a selected method-specific `complete` composition.

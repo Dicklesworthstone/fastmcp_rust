@@ -30,9 +30,9 @@ use crate::protocol_version::{FINAL_PROTOCOL_VERSION, RequestVersionMetadata};
 use crate::result::{
     CompleteResult, CoreResultDiscriminatorPolicy, DecodedResult, ExactJsonObject, ExactJsonValue,
     FinalResultMetadataRole, InputRequiredResult, ResultDecodeError, ResultPeerDiagnostic,
-    UnknownResultMembers, decode_peer_result_for_era_with_metadata_role, deserialize_exact_object,
+    UnknownResultMembers, decode_admitted_peer_result, deserialize_exact_object,
     deserialize_exact_value, encode_complete_result, encode_result, exact_json_to_serde,
-    has_final_only_metadata,
+    has_final_only_metadata, parse_exact_result_object,
 };
 use crate::schema::AdmittedFinalFormSchema;
 use crate::types::{
@@ -5487,19 +5487,35 @@ enum FinalMethodResult<T> {
     },
 }
 
-fn decode_final_tools_call(input: &str) -> Result<FinalCoreResult, CoreDispatchError> {
-    let wire = crate::result::parse_exact_result_object(input).map_err(|_| {
-        CoreDispatchError::InvalidResult {
-            era: ProtocolEra::Modern2026,
-            method: TOOLS_CALL,
+// Inspect the discriminator on the same bounded object consumed by the
+// method decoder. A separate Value would parse and allocate the entire
+// result before admission, even for a rejected response.
+fn parse_final_method_object(
+    method: &'static str,
+    input: &str,
+) -> Result<ExactJsonObject, CoreDispatchError> {
+    let invalid = CoreDispatchError::InvalidResult {
+        era: ProtocolEra::Modern2026,
+        method,
+    };
+    let wire = match parse_exact_result_object(input) {
+        Ok(wire) => wire,
+        Err(error)
+            if method != TOOLS_CALL
+                && error.kind() != crate::result::ResultDecodeErrorKind::InvalidJson =>
+        {
+            return Err(error.into());
         }
-    })?;
+        Err(_) => return Err(invalid),
+    };
     if wire.get("serverInfo").is_some() {
-        return Err(CoreDispatchError::InvalidResult {
-            era: ProtocolEra::Modern2026,
-            method: TOOLS_CALL,
-        });
+        return Err(invalid);
     }
+    Ok(wire)
+}
+
+fn decode_final_tools_call(input: &str) -> Result<FinalCoreResult, CoreDispatchError> {
+    let wire = parse_final_method_object(TOOLS_CALL, input)?;
     if matches!(
         wire.get("resultType"),
         Some(ExactJsonValue::String(result_type)) if result_type == "task"
@@ -5518,9 +5534,9 @@ fn decode_final_tools_call(input: &str) -> Result<FinalCoreResult, CoreDispatchE
             return Err(CoreDispatchError::FeatureUnavailable { feature: "tasks" });
         }
     }
-    decode_final_complete_or_input_required(
+    decode_admitted_final_method(
         TOOLS_CALL,
-        input,
+        wire,
         &["content", "isError", "structuredContent"],
     )
     .map(|result| match result {
@@ -5551,31 +5567,26 @@ fn decode_final_complete_or_input_required<T: DeserializeOwned>(
     input: &str,
     known_names: &[&str],
 ) -> Result<FinalMethodResult<T>, CoreDispatchError> {
-    let wire: Value =
-        serde_json::from_str(input).map_err(|_| CoreDispatchError::InvalidResult {
-            era: ProtocolEra::Modern2026,
-            method,
-        })?;
-    if wire
-        .as_object()
-        .is_some_and(|object| object.contains_key("serverInfo"))
-    {
-        return Err(CoreDispatchError::InvalidResult {
-            era: ProtocolEra::Modern2026,
-            method,
-        });
-    }
-    if wire.get("resultType").and_then(Value::as_str) == Some("task") {
+    let wire = parse_final_method_object(method, input)?;
+    if matches!(wire.get("resultType"), Some(ExactJsonValue::String(kind)) if kind == "task") {
         return Err(CoreDispatchError::UnexpectedFinalResultType { method });
     }
+    decode_admitted_final_method(method, wire, known_names)
+}
+
+fn decode_admitted_final_method<T: DeserializeOwned>(
+    method: &'static str,
+    wire: ExactJsonObject,
+    known_names: &[&str],
+) -> Result<FinalMethodResult<T>, CoreDispatchError> {
     let metadata_role = if method == SUBSCRIPTIONS_LISTEN {
         FinalResultMetadataRole::SubscriptionsListen
     } else {
         FinalResultMetadataRole::Ordinary
     };
-    let (decoded, diagnostic) = decode_peer_result_for_era_with_metadata_role(
-        input,
-        ProtocolEra::Modern2026,
+    let (decoded, diagnostic) = decode_admitted_peer_result(
+        wire,
+        ProtocolEra::Modern2026.into(),
         &CoreResultDiscriminatorPolicy,
         metadata_role,
     )?;
@@ -10007,6 +10018,76 @@ mod tests {
             assert_eq!(
                 legacy_result.encode().expect("legacy result re-encodes"),
                 legacy_wire
+            );
+        }
+    }
+
+    #[test]
+    fn modern_method_result_admission_preserves_exact_extras_and_errors() {
+        let params = serde_json::json!({"_meta":{
+            "io.modelcontextprotocol/protocolVersion":FINAL_PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientCapabilities":{}
+        }});
+        for (method, fields) in [
+            (TOOLS_CALL, r#""content":[],"structuredContent":null"#),
+            (TOOLS_LIST, r#""tools":[],"ttlMs":0,"cacheScope":"private""#),
+        ] {
+            let mut selected = params.clone();
+            if method == TOOLS_CALL {
+                selected["name"] = serde_json::json!("echo");
+            }
+            let request =
+                CoreRequest::decode(ProtocolEra::Modern2026, method, Some(&selected)).unwrap();
+            let extra = r#""future":[1.20e+4,18446744073709551616,-0]"#;
+            let wire = format!(r#"{{{fields},{extra}}}"#);
+            let accepted = request.decode_result(&wire).unwrap();
+            let (diagnostic, extras) = match &accepted {
+                CoreResult::Final(FinalCoreResult::ToolsCall { result, diagnostic }) => {
+                    assert_eq!(result.payload.structured_content, Some(Value::Null));
+                    (diagnostic, &result.extras)
+                }
+                CoreResult::Final(FinalCoreResult::ToolsList { result, diagnostic }) => {
+                    assert!(result.payload.tools.is_empty());
+                    (diagnostic, &result.extras)
+                }
+                _ => panic!("unexpected result for {method}"),
+            };
+            assert_eq!(
+                *diagnostic,
+                Some(ResultPeerDiagnostic::ModernMissingResultType)
+            );
+            assert_eq!(extras.members().len(), 1);
+            assert_eq!(extras.members()[0].name, "future");
+            let emitted = accepted.encode().unwrap();
+            assert!(emitted.contains(extra));
+            assert!(emitted.contains(r#""resultType":"complete""#));
+            let repeated = wire.replacen(r#""future":"#, r#""future":0,"f\u0075ture":"#, 1);
+            let error = request.decode_result(&repeated).unwrap_err();
+            if method == TOOLS_CALL {
+                assert!(matches!(
+                    error,
+                    CoreDispatchError::InvalidResult {
+                        method: TOOLS_CALL,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    CoreDispatchError::ResultCodec(error)
+                        if error.kind() == crate::result::ResultDecodeErrorKind::DuplicateMember
+                ));
+            }
+            for bad in [
+                wire.replacen("future", "serverInfo", 1),
+                wire.replacen("future", "$serde_json::private::RawValue", 1),
+                wire.replacen('{', r#"{"resultType":null,"#, 1),
+            ] {
+                assert!(request.decode_result(&bad).is_err());
+            }
+            assert_eq!(
+                request.decode_result(&wire).unwrap().encode().unwrap(),
+                emitted
             );
         }
     }
