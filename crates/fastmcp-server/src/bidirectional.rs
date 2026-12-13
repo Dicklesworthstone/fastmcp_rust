@@ -1087,6 +1087,9 @@ impl ElicitationSender for TransportElicitationSender {
                         fastmcp_protocol::ElicitContentValue::Bool(b) => serde_json::Value::Bool(b),
                         fastmcp_protocol::ElicitContentValue::Int(i) => serde_json::to_value(i)
                             .map_err(|_| McpError::internal_error(RESPONSE_PAYLOAD_ERROR))?,
+                        fastmcp_protocol::ElicitContentValue::Decimal(number) => {
+                            serde_json::Value::Number(number)
+                        }
                         fastmcp_protocol::ElicitContentValue::Float(f) => {
                             serde_json::Number::from_f64(f)
                                 .map(serde_json::Value::Number)

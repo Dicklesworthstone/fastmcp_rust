@@ -22006,11 +22006,17 @@ mod tests {
             initial["inputRequests"] = serde_json::json!({
                 "roots-a":{"method":"roots/list"},
                 "roots-b":{"method":"roots/list"},
+                "form":{"method":"elicitation/create","params":{
+                    "message":"Choose a quantity","requestedSchema":{
+                        "type":"object","properties":{"quantity":{"type":"integer","minimum":1}},
+                        "required":["quantity"]
+                    }
+                }},
             });
             let retained: crate::FinalTask = serde_json::from_value(initial.clone()).unwrap();
             let before = serde_json::to_vec(&retained).unwrap();
 
-            for case in ["wrong-kind", "expired", "wrong-phase", "foreign-only"] {
+            for case in ["wrong-kind", "form", "expired", "wrong-phase", "foreign-only"] {
                 let mut invalid = initial.clone();
                 if case == "expired" {
                     invalid["ttlMs"] = serde_json::json!(1);
@@ -22021,6 +22027,10 @@ mod tests {
                 let invalid = serde_json::from_value(invalid).unwrap();
                 let responses = match case {
                     "wrong-kind" => serde_json::json!({"roots-a":{"action":"accept"}}),
+                    "form" => serde_json::json!({
+                        "roots-a":{"roots":[]},
+                        "form":{"action":"accept","content":{"quantity":0}}
+                    }),
                     "foreign-only" => serde_json::json!({"foreign":{"roots":[]}}),
                     _ => serde_json::json!({"roots-a":{"roots":[]}}),
                 };
@@ -22066,6 +22076,10 @@ mod tests {
                 serde_json::json!({"roots-a":{"roots":[]}}),
                 serde_json::json!({"roots-a":{"roots":[]},"foreign":{"roots":[]}}),
                 serde_json::json!({}),
+                serde_json::json!({
+                    "roots-a":{"roots":[]},
+                    "form":{"action":"accept","content":{"quantity":1}}
+                }),
             ];
             let expected = accepted.clone();
             let peer = thread::spawn(move || {

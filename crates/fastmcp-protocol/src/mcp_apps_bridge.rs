@@ -1164,7 +1164,7 @@ impl McpAppsJsonRpcEnvelope {
             | McpAppsRoutedMethod::ResourceTemplatesList
             | McpAppsRoutedMethod::ResourcesRead
             | McpAppsRoutedMethod::PromptsList => require_bounded(Some(result)),
-            McpAppsRoutedMethod::SamplingCreateMessage => validate_sampling_result(result),
+            McpAppsRoutedMethod::SamplingCreateMessage => decode_sampling_result(result).map(drop),
             McpAppsRoutedMethod::Initialized
             | McpAppsRoutedMethod::SizeChanged
             | McpAppsRoutedMethod::RequestTeardown
@@ -1191,9 +1191,7 @@ impl McpAppsJsonRpcEnvelope {
         params: &McpAppsSamplingParams,
         result: &Value,
     ) -> Result<(), McpAppsBridgeError> {
-        validate_sampling_result(result)?;
-        let response: McpAppsSamplingResult = serde_json::from_value(result.clone())
-            .map_err(|_| McpAppsBridgeError::InvalidParams)?;
+        let response = decode_sampling_result(result)?;
         if params.tools.is_none()
             && !matches!(
                 response.content,
@@ -1950,9 +1948,11 @@ fn validate_sampling_params(params: Option<&Value>) -> Result<(), McpAppsBridgeE
         .map_err(|_| McpAppsBridgeError::InvalidParams)
 }
 
-fn validate_sampling_result(result: &Value) -> Result<(), McpAppsBridgeError> {
-    reject_explicit_null_members(result, &["stopReason", "_meta"])?;
-    validate_typed::<McpAppsSamplingResult>(Some(result))
+fn decode_sampling_result(result: &Value) -> Result<McpAppsSamplingResult, McpAppsBridgeError> {
+    if !result.is_object() || !bounded_json(result, 0) {
+        return Err(McpAppsBridgeError::InvalidParams);
+    }
+    serde_json::from_value(result.clone()).map_err(|_| McpAppsBridgeError::InvalidParams)
 }
 
 fn validate_initialize(params: Option<&Value>) -> Result<(), McpAppsBridgeError> {
@@ -3036,6 +3036,18 @@ mod tests {
         });
         McpAppsJsonRpcEnvelope::validate_sampling_response_for(&params, &text)
             .expect("ordinary sampling returns a bounded single text block");
+        for (key, value) in [
+            ("role", json!({"assistant":null})),
+            ("stopReason", Value::Null),
+            ("_meta", Value::Null),
+        ] {
+            let mut invalid = text.clone();
+            invalid[key] = value;
+            assert_eq!(
+                McpAppsJsonRpcEnvelope::validate_sampling_response_for(&params, &invalid),
+                Err(McpAppsBridgeError::InvalidParams)
+            );
+        }
         let mut open_reason = text.clone();
         open_reason["stopReason"] = json!("toolUse");
         McpAppsJsonRpcEnvelope::validate_sampling_response_for(&params, &open_reason)

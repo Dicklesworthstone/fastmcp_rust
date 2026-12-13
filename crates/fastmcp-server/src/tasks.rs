@@ -6466,7 +6466,7 @@ fn validate_final_task_storage_shape(task: &FinalTask) -> McpResult<()> {
                     "input_required tasks require at least one input request",
                 ));
             }
-            FinalTaskInputLedger::from_requests(input_requests)
+            FinalTaskInputLedger::validate_requests(input_requests)
                 .map_err(|error| McpError::invalid_params(error.to_string()))?;
             FinalTaskStatus::InputRequired
         }
@@ -9572,7 +9572,7 @@ impl FinalTaskRuntime {
                 "input_required tasks require at least one input request",
             ));
         }
-        FinalTaskInputLedger::from_requests(&input_requests)
+        FinalTaskInputLedger::validate_requests(&input_requests)
             .map_err(|error| McpError::invalid_params(error.to_string()))?;
         let current = self.load_handoff_snapshot(task_id, generation, owner_id, dispatch_fence)?;
         let FinalTask::Working(base) = current.task() else {
@@ -9827,7 +9827,7 @@ impl FinalTaskRuntime {
                 "input_required tasks require at least one input request",
             ));
         }
-        FinalTaskInputLedger::from_requests(&input_requests)
+        FinalTaskInputLedger::validate_requests(&input_requests)
             .map_err(|error| McpError::invalid_params(error.to_string()))?;
         let current = self.load_task_snapshot(task_id)?;
         let FinalTask::Working(base) = current.task() else {
@@ -13687,8 +13687,7 @@ fn prepare_task_input_update(
     else {
         return Ok(None);
     };
-    let mut input_requests = input_requests.clone();
-    let ledger = FinalTaskInputLedger::from_requests(&input_requests)
+    let ledger = FinalTaskInputLedger::from_requests(input_requests)
         .map_err(|error| McpError::invalid_params(error.to_string()))?;
     // Unknown and already-satisfied keys are ignored before type validation.
     // They cannot cause a new generation, notification or worker handoff.
@@ -13703,6 +13702,7 @@ fn prepare_task_input_update(
     ledger
         .validate_responses(&outstanding_responses)
         .map_err(|error| McpError::invalid_params(error.to_string()))?;
+    let mut input_requests = input_requests.clone();
     for key in outstanding_responses.keys() {
         input_requests.remove(key);
     }
@@ -36807,6 +36807,79 @@ mod tests {
             notification_before,
             "ignored keys cannot emit a replacement task notification"
         );
+    }
+
+    #[test]
+    fn task_form_rejection_preserves_generation_and_all_outstanding_inputs() {
+        use serde_json::json;
+
+        let store = Arc::new(InMemoryFinalTaskStore::default());
+        let runtime = final_task_runtime(Arc::clone(&store), Arc::new(AtomicBool::new(false)));
+        let task_id = create_final_task_state_fixture(&runtime, None)
+            .task
+            .base()
+            .task_id
+            .clone();
+        let requests = serde_json::from_value(json!({
+            "a-roots":{"method":"roots/list"},
+            "b-form":{"method":"elicitation/create","params":{
+                "message":"Choose a quantity","requestedSchema":{
+                    "type":"object","properties":{"quantity":{"type":"integer","maximum":5}},
+                    "required":["quantity"]
+                }
+            }}
+        }))
+        .unwrap();
+        runtime.require_input(&task_id, requests, None).unwrap();
+        let state = || {
+            let snapshot = store.get_task_snapshot(&task_id).unwrap().unwrap();
+            (
+                snapshot.generation(),
+                serde_json::to_value(snapshot.task()).unwrap(),
+                serde_json::to_value(store.latest_notification(&task_id)).unwrap(),
+            )
+        };
+        let before = state();
+        let answers = |quantity: u64| -> FinalTaskInputResponses {
+            serde_json::from_value(json!({
+                "a-roots":{"roots":[]},
+                "b-form":{"action":"accept","content":{"quantity":quantity}}
+            }))
+            .unwrap()
+        };
+        let error = runtime.update_task(&task_id, &answers(6)).unwrap_err();
+        assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidParams);
+        assert_eq!(error.message, "invalid form response content");
+        assert_eq!(state(), before);
+        assert!(runtime.take_accepted_input(&task_id).unwrap().is_none());
+
+        let dispatch = |responses: serde_json::Value| {
+            let mut params = final_task_method_parameters(&task_id);
+            params["inputResponses"] = responses;
+            ready_task_control(dispatch_final_tasks_update(
+                &runtime,
+                &McpContext::new(Cx::for_testing(), 1),
+                params,
+                crate::extensions::TaskControlReceipt::default(),
+            ))
+        };
+        let valid = answers(5);
+        let mut tagged = serde_json::to_value(&valid).unwrap();
+        tagged["b-form"]["action"] = json!({"accept":null});
+        for invalid in [tagged, serde_json::to_value(answers(6)).unwrap()] {
+            let error = dispatch(invalid).unwrap_err();
+            assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidParams);
+            assert_eq!(state(), before);
+            assert!(runtime.take_accepted_input(&task_id).unwrap().is_none());
+        }
+        let reply = dispatch(serde_json::to_value(&valid).unwrap()).unwrap();
+        assert_eq!(reply["resultType"], "complete");
+        let after = state();
+        assert!(after.0 > before.0);
+        assert_eq!(after.1["status"], "working");
+        let handoff = runtime.take_accepted_input(&task_id).unwrap().unwrap();
+        assert_eq!(handoff.input_responses(), &valid);
+        assert!(runtime.take_accepted_input(&task_id).unwrap().is_none());
     }
 
     #[test]

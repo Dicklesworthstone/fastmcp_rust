@@ -34,6 +34,7 @@ use crate::result::{
     deserialize_exact_value, encode_complete_result, encode_result, exact_json_to_serde,
     has_final_only_metadata,
 };
+use crate::schema::AdmittedFinalFormSchema;
 use crate::types::{
     ClientCapabilities, ClientInfo, LegacyContent, LegacyMetadata, LegacyPromptMessage,
     LegacyResourceContent, Prompt, Resource, ResourceTemplate, ServerCapabilities, ServerInfo,
@@ -339,29 +340,30 @@ impl FinalInputResponses {
     ///
     /// A retry must answer every requested key exactly once, and each reply
     /// must have the result shape selected by its corresponding descriptor.
+    /// An accepted form must also satisfy that descriptor's schema.
     pub fn validate_against(
         &self,
         input_requests: &ExactJsonObject,
     ) -> Result<(), FinalInputResponseCorrelationError> {
-        let mut requested = Vec::with_capacity(input_requests.members().len());
+        let mut requested = BTreeMap::new();
         for member in input_requests.members() {
             let value = exact_json_to_serde(&member.value)
                 .map_err(|_| FinalInputResponseCorrelationError::InvalidInputRequest)?;
             let request = serde_json::from_value::<FinalEmbeddedInputRequest>(value)
                 .map_err(|_| FinalInputResponseCorrelationError::InvalidInputRequest)?;
-            requested.push((member.name.as_str(), request.response_kind()));
+            if requested
+                .insert(member.name.as_str(), request.response_contract())
+                .is_some()
+            {
+                return Err(FinalInputResponseCorrelationError::InvalidInputRequest);
+            }
         }
 
         for (key, response) in &self.entries {
-            let Some((_, kind)) = requested
-                .iter()
-                .find(|(requested_key, _)| *requested_key == key)
-            else {
+            let Some(contract) = requested.get(key.as_str()) else {
                 return Err(FinalInputResponseCorrelationError::UnknownResponseKey);
             };
-            if !response.matches_kind(*kind) {
-                return Err(FinalInputResponseCorrelationError::ResponseKindMismatch);
-            }
+            contract.validate(response)?;
         }
         if self.entries.len() != requested.len() {
             return Err(FinalInputResponseCorrelationError::MissingResponse);
@@ -445,6 +447,8 @@ pub enum FinalInputResponseCorrelationError {
     MissingResponse,
     /// A response did not match its request descriptor's selected result kind.
     ResponseKindMismatch,
+    /// Accepted form content violated the schema issued for that input.
+    InvalidFormContent,
     /// A state-only input-required result was retried with a present
     /// `inputResponses` member, including an explicitly empty map.
     StateOnlyInputResponses,
@@ -460,6 +464,7 @@ impl std::fmt::Display for FinalInputResponseCorrelationError {
             Self::ResponseKindMismatch => {
                 formatter.write_str("final input response does not match request kind")
             }
+            Self::InvalidFormContent => formatter.write_str("invalid form response content"),
             Self::StateOnlyInputResponses => formatter
                 .write_str("state-only final input-required result cannot accept input responses"),
         }
@@ -2185,20 +2190,47 @@ pub struct FinalCreateMessageResult {
     /// Model name selected by the client.
     pub model: String,
     /// Generated message role.
+    #[serde(deserialize_with = "deserialize_string_discriminant")]
     pub role: crate::types::Role,
     /// Optional open sampling stop reason.
     #[serde(
         rename = "stopReason",
         default,
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null_string"
     )]
     pub stop_reason: Option<String>,
     /// Optional final metadata on this embedded MRTR input response value.
     ///
     /// This payload is not a JSON-RPC result envelope, so it deliberately
     /// carries no `resultType` discriminator.
-    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "_meta",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_input_metadata"
+    )]
     pub meta: Option<OpenMetadata>,
+}
+
+// A JSON unit variant can also deserialize from a single-key object. The
+// final protocol requires a string for both roles and elicitation actions.
+fn deserialize_string_discriminant<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    T::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(value))
+}
+
+fn deserialize_optional_input_metadata<'de, D>(
+    deserializer: D,
+) -> Result<Option<OpenMetadata>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    OpenMetadata::deserialize(deserializer).map(Some)
 }
 
 /// Exact final `sampling/createMessage` input-required result.
@@ -2265,6 +2297,19 @@ pub enum FinalEmbeddedInputRequest {
 }
 
 impl FinalEmbeddedInputRequest {
+    pub(crate) fn response_contract(&self) -> FinalInputContract {
+        let form = match self {
+            Self::Elicitation(FinalEmbeddedElicitationParams::Form(params)) => {
+                Some(params.requested_schema.clone())
+            }
+            _ => None,
+        };
+        FinalInputContract {
+            kind: self.response_kind(),
+            form,
+        }
+    }
+
     /// Returns the response kind that may answer this descriptor.
     #[must_use]
     pub const fn response_kind(&self) -> FinalEmbeddedInputKind {
@@ -2457,6 +2502,55 @@ pub(crate) fn validate_embedded_sampling_shape(params: &Value) -> Result<(), &'s
     Ok(())
 }
 
+/// Retain the issued form's validator when correlating replies. The kind
+/// alone cannot distinguish two forms with different required fields.
+#[derive(Clone, Debug)]
+pub(crate) struct FinalInputContract {
+    kind: FinalEmbeddedInputKind,
+    form: Option<AdmittedFinalFormSchema>,
+}
+
+impl PartialEq for FinalInputContract {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.form.as_ref().map(AdmittedFinalFormSchema::schema)
+                == other.form.as_ref().map(AdmittedFinalFormSchema::schema)
+    }
+}
+
+impl Eq for FinalInputContract {}
+
+impl FinalInputContract {
+    pub(crate) fn validate(
+        &self,
+        response: &FinalEmbeddedInputResponse,
+    ) -> Result<(), FinalInputResponseCorrelationError> {
+        if !response.matches_kind(self.kind) {
+            return Err(FinalInputResponseCorrelationError::ResponseKindMismatch);
+        }
+        let Some(schema) = &self.form else {
+            return Ok(());
+        };
+        let FinalEmbeddedInputResponse::Elicitation(answer) = response else {
+            return Err(FinalInputResponseCorrelationError::ResponseKindMismatch);
+        };
+        // A decline or cancellation has no submitted form to validate.
+        let Some(content) = &answer.content else {
+            return Ok(());
+        };
+        let invalid = FinalInputResponseCorrelationError::InvalidFormContent;
+        // Locally constructed non-finite floats would serialize as JSON null.
+        if content
+            .values()
+            .any(|value| matches!(value, ElicitContentValue::Float(n) if !n.is_finite()))
+        {
+            return Err(invalid);
+        }
+        let value = serde_json::to_value(content).map_err(|_| invalid)?;
+        schema.validate(&value).map_err(|_| invalid)
+    }
+}
+
 /// The selected final MRTR response kind for one Task map key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinalEmbeddedInputKind {
@@ -2631,7 +2725,7 @@ pub struct FinalEmbeddedFormElicitationParams {
     pub message: String,
     /// Requested form schema.
     #[serde(rename = "requestedSchema")]
-    pub requested_schema: crate::schema::AdmittedFinalFormSchema,
+    pub requested_schema: AdmittedFinalFormSchema,
 }
 
 /// URL elicitation request parameters without legacy elicitation identity.
@@ -2714,7 +2808,13 @@ impl<'de> Deserialize<'de> for FinalEmbeddedInputResponse {
                 .map(Self::Sampling)
                 .map_err(serde::de::Error::custom);
         }
-        if object.contains_key("roots") {
+        if let Some(roots) = object.get("roots") {
+            if !roots
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_object))
+            {
+                return Err(serde::de::Error::custom("roots must be an array of objects"));
+            }
             return serde_json::from_value(value)
                 .map(Self::Roots)
                 .map_err(serde::de::Error::custom);
@@ -2743,6 +2843,7 @@ pub struct FinalEmbeddedRootsListResult {
 #[serde(deny_unknown_fields)]
 pub struct FinalEmbeddedElicitationResult {
     /// User action.
+    #[serde(deserialize_with = "deserialize_string_discriminant")]
     pub action: ElicitAction,
     /// Optional submitted form data.
     #[serde(
@@ -2759,7 +2860,33 @@ fn deserialize_optional_elicitation_content<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    BTreeMap::deserialize(deserializer).map(Some)
+    let fields = BTreeMap::<String, Value>::deserialize(deserializer)?;
+    let mut content = BTreeMap::new();
+    for (key, value) in fields {
+        let field = match value {
+            Value::Number(number) => {
+                // Preserve the mathematical value through schema validation.
+                // Narrow only when serialization gives back the same number.
+                if let Ok(integer) = number.as_str().parse::<JsonInteger>() {
+                    ElicitContentValue::Int(integer)
+                } else if let Some(float) = number.as_f64()
+                    && serde_json::Number::from_f64(float).as_ref() == Some(&number)
+                {
+                    ElicitContentValue::Float(float)
+                } else {
+                    ElicitContentValue::Decimal(number)
+                }
+            }
+            Value::Object(_) => {
+                return Err(serde::de::Error::custom(
+                    "elicitation value cannot be an object",
+                ));
+            }
+            value => serde_json::from_value(value).map_err(serde::de::Error::custom)?,
+        };
+        content.insert(key, field);
+    }
+    Ok(Some(content))
 }
 
 impl FinalEmbeddedElicitationResult {
@@ -6675,6 +6802,9 @@ pub enum ElicitContentValue {
     Int(JsonInteger),
     /// Float value.
     Float(f64),
+    /// An embedded form number whose decimal representation would change
+    /// if converted to a floating-point value.
+    Decimal(serde_json::Number),
     /// String value.
     String(String),
     /// Array of strings (for multi-select).
@@ -7426,6 +7556,70 @@ mod tests {
         }
         let replay = decode(valid.clone()).unwrap();
         assert_eq!(serde_json::to_value(replay).unwrap(), valid);
+    }
+
+    #[test]
+    fn embedded_answers_require_wire_objects_and_string_discriminants() {
+        use serde_json::json;
+
+        let decode = serde_json::from_value::<FinalEmbeddedInputResponse>;
+        let sampling = json!({
+            "role":"assistant","model":"m","content":{"type":"text","text":"done"}
+        });
+        assert!(decode(sampling.clone()).is_ok());
+        for (name, value) in [
+            ("role", json!({"assistant":null})),
+            ("stopReason", Value::Null),
+            ("_meta", Value::Null),
+        ] {
+            let mut malformed = sampling.clone();
+            malformed[name] = value;
+            assert!(decode(malformed).is_err(), "{name}");
+        }
+        for action in ["accept", "cancel", "decline"] {
+            assert!(decode(json!({"action":action})).is_ok());
+            assert!(decode(json!({"action":{(action):null}})).is_err());
+        }
+        assert!(decode(json!({"roots":[{"uri":"file:///a","name":"a"}]})).is_ok());
+        assert!(decode(json!({"roots":[["file:///a","a"]]})).is_err());
+    }
+
+    #[test]
+    fn form_retry_validates_the_issued_schema_without_rounding() {
+        let ExactJsonValue::Object(requests) = crate::result::parse_exact_json(
+            r#"{"form":{"method":"elicitation/create","params":{
+                "message":"Choose a quantity","requestedSchema":{
+                    "type":"object","properties":{"quantity":{"type":"number","maximum":1}},
+                    "required":["quantity"]
+                }
+            }}}"#,
+        )
+        .unwrap() else {
+            panic!("expected an input request map");
+        };
+        for (quantity, accepted) in [
+            ("1", true),
+            ("0.99999999999999999999999", true),
+            ("1.00000000000000000000001", false),
+            ("1e400", false),
+            ("18446744073709551617", false),
+        ] {
+            let wire =
+                format!(r#"{{"form":{{"action":"accept","content":{{"quantity":{quantity}}}}}}}"#);
+            let answers: FinalInputResponses = serde_json::from_str(&wire).unwrap();
+            let before = serde_json::to_value(&answers).unwrap();
+            assert_eq!(before, serde_json::from_str::<Value>(&wire).unwrap());
+            let expected = if accepted {
+                Ok(())
+            } else {
+                Err(FinalInputResponseCorrelationError::InvalidFormContent)
+            };
+            assert_eq!(answers.validate_against(&requests), expected, "{wire}");
+            assert_eq!(serde_json::to_value(&answers).unwrap(), before);
+        }
+        let declined: FinalInputResponses =
+            serde_json::from_str(r#"{"form":{"action":"decline"}}"#).unwrap();
+        declined.validate_against(&requests).unwrap();
     }
 
     #[test]

@@ -17,8 +17,8 @@ use serde_json::{Map, Value};
 use crate::common_types::{JsonInteger, OpenMetadata};
 use crate::jsonrpc::{JSONRPC_VERSION, RequestId};
 use crate::messages::{
-    FinalCallToolResult, FinalEmbeddedInputKind, FinalEmbeddedInputRequest,
-    FinalEmbeddedInputResponse, SubscriptionFilter,
+    FinalCallToolResult, FinalEmbeddedInputRequest, FinalEmbeddedInputResponse, FinalInputContract,
+    FinalInputResponseCorrelationError, SubscriptionFilter,
 };
 use crate::protocol_version::FINAL_PROTOCOL_VERSION;
 
@@ -457,18 +457,24 @@ pub type TaskInputResponses = BTreeMap<String, FinalEmbeddedInputResponse>;
 
 /// Correlates input responses with the exact embedded descriptors that requested them.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TaskInputLedger(BTreeMap<String, FinalEmbeddedInputKind>);
+pub struct TaskInputLedger(BTreeMap<String, FinalInputContract>);
 
 impl TaskInputLedger {
-    /// Records every request kind in an input-required task.
-    pub fn from_requests(requests: &TaskInputRequests) -> Result<Self, TaskWireError> {
+    /// Checks the typed request map without copying schemas into a ledger.
+    pub fn validate_requests(requests: &TaskInputRequests) -> Result<(), TaskWireError> {
         if requests.len() > MAX_TASK_INPUT_MAP_ENTRIES {
             return Err(TaskWireError::Invalid("inputRequests"));
         }
+        Ok(())
+    }
+
+    /// Records the expected response kind and any admitted form schema.
+    pub fn from_requests(requests: &TaskInputRequests) -> Result<Self, TaskWireError> {
+        Self::validate_requests(requests)?;
         Ok(Self(
             requests
                 .iter()
-                .map(|(key, request)| (key.clone(), request.response_kind()))
+                .map(|(key, request)| (key.clone(), request.response_contract()))
                 .collect(),
         ))
     }
@@ -478,18 +484,21 @@ impl TaskInputLedger {
     /// Task updates may acknowledge a strict subset of outstanding requests;
     /// the task remains `input_required` until all required input arrives.
     /// Unknown or already-satisfied keys are intentionally ignored by this
-    /// shape check; the state machine filters them before mutating its ledger.
+    /// check. The state machine filters them before mutating its ledger.
     pub fn validate_responses(&self, responses: &TaskInputResponses) -> Result<(), TaskWireError> {
         if responses.len() > MAX_TASK_INPUT_MAP_ENTRIES {
             return Err(TaskWireError::Invalid("inputResponses"));
         }
         for (key, response) in responses {
-            let Some(kind) = self.0.get(key) else {
+            let Some(contract) = self.0.get(key) else {
                 continue;
             };
-            if !response.matches_kind(*kind) {
-                return Err(TaskWireError::InputResponseKind);
-            }
+            contract.validate(response).map_err(|error| match error {
+                FinalInputResponseCorrelationError::InvalidFormContent => {
+                    TaskWireError::Invalid("form response content")
+                }
+                _ => TaskWireError::InputResponseKind,
+            })?;
         }
         Ok(())
     }
@@ -937,7 +946,7 @@ fn decode_task_members(wire: &str, mut members: Map<String, Value>) -> Result<Ta
         (TaskStatus::InputRequired, Some((_, Some(value)))) => {
             let input_requests = serde_json::from_value(value)
                 .map_err(|_| TaskWireError::Invalid("inputRequests"))?;
-            TaskInputLedger::from_requests(&input_requests)?;
+            TaskInputLedger::validate_requests(&input_requests)?;
             Ok(Task::InputRequired {
                 base,
                 input_requests,
@@ -1755,6 +1764,85 @@ mod tests {
         }))
         .expect("final task request");
         assert_eq!(get_request.method, TASK_GET);
+    }
+
+    #[test]
+    fn task_form_answers_validate_required_fields_and_exact_bounds() {
+        use serde_json::json;
+
+        let requests: TaskInputRequests = serde_json::from_value(json!({
+            "roots":{"method":"roots/list"},
+            "form":{"method":"elicitation/create","params":{
+                "message":"Choose a quantity","requestedSchema":{
+                    "type":"object","properties":{"quantity":{"type":"number","minimum":0}},
+                    "required":["quantity"]
+                }
+            }},
+            "url":{"method":"elicitation/create","params":{
+                "mode":"url","message":"Review","url":"https://example.org/review"
+            }}
+        }))
+        .unwrap();
+        let ledger = TaskInputLedger::from_requests(&requests).unwrap();
+        let before = ledger.clone();
+        for wire in [
+            r#"{"form":{"action":"accept","content":{}}}"#,
+            r#"{"form":{"action":"accept","content":{"quantity":-1e-1000}}}"#,
+            r#"{"form":{"action":"accept","content":{"quantity":"1"}}}"#,
+            r#"{"url":{"action":"accept","content":{"quantity":1}}}"#,
+        ] {
+            let responses = serde_json::from_str(wire).unwrap();
+            assert!(ledger.validate_responses(&responses).is_err(), "{wire}");
+            assert_eq!(ledger, before);
+        }
+        for wire in [
+            r#"{"form":{"action":"accept","content":{"quantity":0}}}"#,
+            r#"{"form":{"action":"accept","content":{"quantity":18446744073709551617}}}"#,
+            r#"{"form":{"action":"decline"},"url":{"action":"accept"}}"#,
+            r#"{"form":{"action":"cancel"},"unknown":{"action":"accept","content":{}}}"#,
+        ] {
+            let responses = serde_json::from_str(wire).unwrap();
+            ledger.validate_responses(&responses).unwrap();
+            assert_eq!(ledger, before);
+        }
+        let mut nonfinite: TaskInputResponses = serde_json::from_value(json!({
+            "form":{"action":"accept","content":{"quantity":0}}
+        }))
+        .unwrap();
+        let Some(FinalEmbeddedInputResponse::Elicitation(answer)) = nonfinite.get_mut("form")
+        else {
+            panic!("expected a form answer");
+        };
+        answer.content.as_mut().unwrap().insert(
+            "quantity".to_owned(),
+            crate::messages::ElicitContentValue::Float(f64::NAN),
+        );
+        assert_eq!(
+            ledger.validate_responses(&nonfinite),
+            Err(TaskWireError::Invalid("form response content"))
+        );
+        let mut changed = serde_json::to_value(&requests).unwrap();
+        changed["form"]["params"]["requestedSchema"]["properties"]["quantity"]["minimum"] =
+            json!(1);
+        let changed = serde_json::from_value(changed).unwrap();
+        assert_ne!(TaskInputLedger::from_requests(&changed).unwrap(), ledger);
+
+        let mut fields = requests;
+        let root = fields["roots"].clone();
+        while fields.len() < MAX_TASK_INPUT_MAP_ENTRIES {
+            fields.insert(format!("root-{}", fields.len()), root.clone());
+        }
+        TaskInputLedger::validate_requests(&fields).unwrap();
+        TaskInputLedger::from_requests(&fields).unwrap();
+        fields.insert("one-too-many".to_owned(), root);
+        assert_eq!(
+            TaskInputLedger::validate_requests(&fields),
+            Err(TaskWireError::Invalid("inputRequests"))
+        );
+        assert_eq!(
+            TaskInputLedger::from_requests(&fields),
+            Err(TaskWireError::Invalid("inputRequests"))
+        );
     }
 
     #[test]

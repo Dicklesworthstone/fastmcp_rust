@@ -1068,6 +1068,31 @@ fn public_stdio_input_rejects_bad_phase_kind_and_expiry_without_spending_an_id()
                 .await
                 .unwrap_err();
             assert_eq!(wrong_kind.code, McpErrorCode::InvalidParams);
+            let mut form = serde_json::to_value(handle.task()).unwrap();
+            form["inputRequests"]["form"] = json!({
+                "method":"elicitation/create","params":{
+                    "message":"Choose a quantity","requestedSchema":{
+                        "type":"object","properties":{"quantity":{"type":"integer","minimum":1}},
+                        "required":["quantity"]
+                    }
+                }
+            });
+            let task: FinalTask = serde_json::from_value(form).unwrap();
+            let error = client
+                .update_task_final_with_cx(
+                    &cx,
+                    &cancellation,
+                    &task,
+                    answers(json!({
+                        "roots":{"roots":[]},
+                        "form":{"action":"accept","content":{"quantity":0}}
+                    })),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidParams);
+            assert_eq!(error.message, "invalid form response content");
+            assert_eq!(client.peek_next_request_id(), next_id);
             for status in ["working", "completed", "cancelled"] {
                 let mut value = serde_json::to_value(handle.task()).unwrap();
                 value["status"] = json!(status);
