@@ -3122,6 +3122,9 @@ where
                 ));
             }
         }
+        // Flush before the final read checkpoint. A rejection can spend the
+        // last poll, in which case only this caller may lose its wait.
+        let flush = self.flush_deferred_rejections_locked(cx, &mut state);
         // Maintenance may consume the last poll while deferring a control.
         // A stopped caller cannot read past it or poison unrelated waiters.
         if cx.checkpoint().is_err() {
@@ -3135,10 +3138,7 @@ where
             }
             return Err(McpError::request_cancelled());
         }
-        // Service an unsent peer reply before another blocking read. A
-        // drive_frame caller already owns an admitted frame and must be
-        // allowed to route it even while this writer is backpressured.
-        self.flush_deferred_rejections_locked(cx, &mut state)?;
+        flush?;
         // The mode election belongs to this admitted read, not to an
         // observation that returned above without touching the transport.
         self.claim_ingress_owner_locked(&mut state, IngressOwner::SelfReader)?;
@@ -3212,7 +3212,15 @@ where
         let mut state = self.state.borrow_mut();
         self.claim_ingress_owner_locked(&mut state, IngressOwner::ExternalDriver)?;
         let received_at = self.prepare_drive_locked(cx, &mut state, received_at)?;
-        self.route_inbound_message_locked(cx, &mut state, InboundMessage::Frame(frame), received_at)
+        // Route the already-consumed input first. Give previously blocked
+        // replies a service turn even if this caller only drives frames.
+        let retry_rejections = !state.deferred_rejections.is_empty();
+        let inbound = InboundMessage::Frame(frame);
+        self.route_inbound_message_locked(cx, &mut state, inbound, received_at)?;
+        if retry_rejections {
+            self.service_deferred_rejections_locked(cx, &mut state, true)?;
+        }
+        Ok(())
     }
 
     fn claim_ingress_owner_locked(
@@ -3827,7 +3835,11 @@ where
             ));
         }
         let owned_request_id = active.request_id.clone();
-        self.flush_deferred_rejections_locked(&ExecutionTurn::new(cx), &mut state)?;
+        if !state.deferred_rejections.is_empty() {
+            let turn = ExecutionTurn::new(cx);
+            self.flush_deferred_rejections_locked(&turn, &mut state)?;
+            turn.checkpoint()?;
+        }
         state
             .transport
             .send_with_commit_status(
@@ -4253,13 +4265,30 @@ where
         cx: &ExecutionTurn<'_>,
         state: &mut ExecutorState<T>,
     ) -> McpResult<()> {
+        self.service_deferred_rejections_locked(cx, state, false)
+    }
+
+    fn service_deferred_rejections_locked(
+        &self,
+        cx: &ExecutionTurn<'_>,
+        state: &mut ExecutorState<T>,
+        may_defer: bool,
+    ) -> McpResult<()> {
         if state.external_writes {
             return Ok(());
         }
         while let Some(rejection) = state.deferred_rejections.front() {
-            cx.checkpoint()?;
-            if let Err(error) = state.transport.send_with_commit_status(cx, rejection) {
-                return Err(self.handle_send_error_locked(state, error));
+            if let Err(error) = cx.checkpoint() {
+                return if may_defer { Ok(()) } else { Err(error) };
+            }
+            match state.transport.send_with_commit_status(cx, rejection) {
+                Ok(()) => {}
+                Err(TransportSendError::BackpressureBeforeCommit(error))
+                    if may_defer && error.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(self.handle_send_error_locked(state, error)),
             }
             state.deferred_rejections.pop_front();
         }
@@ -9533,7 +9562,9 @@ mod tests {
             let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
             let mut first = executor.execute(&cx, request(1)).unwrap();
             for id in [700, 701] {
-                executor.drive_frame(&cx, admitted(&legacy_reverse_request(id))).unwrap();
+                executor
+                    .drive_frame(&cx, admitted(&legacy_reverse_request(id)))
+                    .unwrap();
             }
             assert_eq!(executor.state.borrow().deferred_rejections.len(), 2);
             assert!(executor.execute(&cx, request(2)).is_err());
@@ -9541,7 +9572,10 @@ mod tests {
             executor
                 .drive_frame(&cx, admitted(&JsonRpcMessage::Response(complete(1))))
                 .unwrap();
-            assert_eq!(executor.try_take_response(&mut first).unwrap(), Some(complete(1)));
+            assert_eq!(
+                executor.try_take_response(&mut first).unwrap(),
+                Some(complete(1))
+            );
             assert_request(take_queued(&mut peer, &cx), request(1));
             for id in [700, 701] {
                 assert!(executor.execute(&cx, request(2)).is_err());
@@ -9549,7 +9583,10 @@ mod tests {
                     panic!("a deferred rejection must precede the next request");
                 };
                 assert_eq!(reply.id, Some(RequestId::Number(id)));
-                assert!(reply.error.is_some());
+                assert_eq!(
+                    reply.error.unwrap().code.as_i32(),
+                    Some(i32::from(McpErrorCode::MethodNotFound))
+                );
                 assert!(executor.terminal_error().is_none());
                 assert_eq!(executor.state.borrow().next_generation, 1);
             }
@@ -9558,6 +9595,70 @@ mod tests {
             assert_eq!(next.generation(), 2);
             assert_request(take_queued(&mut peer, &cx), request(2));
             assert_memory_empty(&mut peer, &cx);
+        }
+
+        #[test]
+        fn frame_driven_rejections_resume_when_the_peer_drains() {
+            let cx = Cx::for_testing();
+            let (transport, mut peer) = create_memory_transport_pair_with_capacity(1);
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+            let mut first = executor.execute(&cx, request(1)).unwrap();
+            executor
+                .drive_frame(&cx, admitted(&legacy_reverse_request(700)))
+                .unwrap();
+            assert_eq!(executor.state.borrow().deferred_rejections.len(), 1);
+            assert_request(take_queued(&mut peer, &cx), request(1));
+            executor
+                .drive_frame(&cx, admitted(&JsonRpcMessage::Response(complete(1))))
+                .unwrap();
+            assert_eq!(
+                executor.try_take_response(&mut first).unwrap(),
+                Some(complete(1))
+            );
+            let JsonRpcMessage::Response(reply) = take_queued(&mut peer, &cx) else {
+                panic!("frame ingress must resume a backpressured reply");
+            };
+            assert_eq!(reply.id, Some(RequestId::Number(700)));
+            assert!(reply.error.is_some());
+            assert!(executor.state.borrow().deferred_rejections.is_empty());
+            executor.poll_timeouts_at(&cx, Instant::now()).unwrap();
+            assert_memory_empty(&mut peer, &cx);
+        }
+
+        #[test]
+        fn rejection_maintenance_cannot_spend_the_read_budget() {
+            for quota in [1, 2] {
+                let cx = Cx::for_testing();
+                let (transport, mut peer) = create_memory_transport_pair_with_capacity(1);
+                let executor =
+                    RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+                let mut first = executor.execute(&cx, request(1)).unwrap();
+                peer.send(&cx, &legacy_reverse_request(700)).unwrap();
+                executor.drive(&cx).unwrap();
+                assert_request(take_queued(&mut peer, &cx), request(1));
+                peer.send(&cx, &JsonRpcMessage::Response(complete(1))).unwrap();
+                let caller =
+                    Cx::for_testing_with_budget(asupersync::Budget::new().with_poll_quota(quota));
+                let result = executor.drive(&caller);
+                if quota == 1 {
+                    assert_eq!(result.unwrap_err().code, McpErrorCode::RequestCancelled);
+                    assert!(executor.try_take_response(&mut first).unwrap().is_none());
+                    assert!(executor.terminal_error().is_none());
+                    executor.drive(&cx).unwrap();
+                } else {
+                    result.unwrap();
+                }
+                assert_eq!(
+                    executor.try_take_response(&mut first).unwrap(),
+                    Some(complete(1))
+                );
+                let JsonRpcMessage::Response(reply) = take_queued(&mut peer, &cx) else {
+                    panic!("maintenance must commit exactly one error response");
+                };
+                assert_eq!(reply.id, Some(RequestId::Number(700)));
+                assert!(reply.error.is_some());
+                assert_memory_empty(&mut peer, &cx);
+            }
         }
 
         fn memory_admission_preserves_siblings(as_notification: bool, era: ProtocolEra) {
@@ -9681,7 +9782,11 @@ mod tests {
         #[test]
         fn would_block_after_partial_stdio_write_or_flush_retires_every_waiter() {
             for as_notification in [false, true] {
-                let message = if as_notification { notification() } else { request(3) };
+                let message = if as_notification {
+                    notification()
+                } else {
+                    request(3)
+                };
                 let encoded = fastmcp_transport::Codec::new()
                     .encode_ndjson_request(&message)
                     .unwrap();
@@ -9727,7 +9832,11 @@ mod tests {
                 if era == ProtocolEra::Legacy2024 {
                     executor.drive_frame(&cx, incoming).unwrap();
                     let reverse = executor.take_reverse_requests().pop().unwrap();
-                    assert!(executor.respond_to_reverse_request(&cx, &reverse, Value::Null).is_err());
+                    assert!(
+                        executor
+                            .respond_to_reverse_request(&cx, &reverse, Value::Null)
+                            .is_err()
+                    );
                     assert!(reverse.cancellation().is_cancel_requested());
                 } else {
                     assert!(executor.drive_frame(&cx, incoming).is_err());
