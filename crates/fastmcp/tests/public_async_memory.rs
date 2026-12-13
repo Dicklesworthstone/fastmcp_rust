@@ -270,7 +270,8 @@ mod typed_client {
     use super::*;
     use fastmcp_rust::{
         ClientCapabilities, ClientInfo, ContentBlock, CoreResult, FinalCoreResult, McpErrorCode,
-        McpRequestCancellation, MemoryRequestEvent, MemoryRequestExecution, ReceivedTransportFrame,
+        McpRequestCancellation, MemoryRecvHalf, MemoryRequestEvent, MemoryRequestExecution,
+        MemorySendHalf, ReceivedTransportFrame,
     };
     use std::future::poll_fn;
     use std::pin::Pin;
@@ -453,42 +454,44 @@ mod typed_client {
         );
     }
 
-    async fn forward(cx: &Cx, destination: &mut MemoryTransport, frame: ReceivedTransportFrame) {
-        destination
-            .reserve_send_async(cx)
-            .await
-            .unwrap()
-            .send_frame(frame)
-            .unwrap();
+    struct Relay {
+        requests: MemoryRecvHalf,
+        to_server: MemorySendHalf,
+        replies: MemoryRecvHalf,
+        to_client: MemorySendHalf,
     }
 
-    // Hold the actual server reply at the channel boundary so the caller
-    // can inject a single altered ID or lose the link before delivery.
-    async fn exchange(
-        cx: &Cx,
-        client_link: &mut MemoryTransport,
-        server_link: &mut MemoryTransport,
-        id: i64,
-        method: &str,
-    ) -> ReceivedTransportFrame {
-        let frame = client_link.recv_with_source_async(cx).await.unwrap();
-        // Read the exchanged documents independently of both typed endpoints.
-        let request: JsonValue = serde_json::from_slice(frame.source()).unwrap();
-        assert_eq!(request["jsonrpc"], "2.0");
-        assert_eq!(request["id"], id);
-        assert_eq!(request["method"], method);
-        assert_eq!(
-            request["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
-            "2026-07-28"
-        );
-        forward(cx, server_link, frame).await;
-        let reply = server_link.recv_with_source_async(cx).await.unwrap();
-        let response: JsonValue = serde_json::from_slice(reply.source()).unwrap();
-        assert_eq!(response["jsonrpc"], "2.0");
-        assert_eq!(response["id"], id);
-        assert!(response.get("error").is_none());
-        assert_eq!(response["result"]["resultType"], "complete");
-        reply
+    impl Relay {
+        // Read both documents independently of the typed endpoints. Hold the
+        // reply for ID substitution or loss until the test allows delivery.
+        async fn exchange(&mut self, cx: &Cx, id: i64, method: &str) {
+            let source = self.requests.peek_source_async(cx).await.unwrap();
+            let request: JsonValue = serde_json::from_slice(source).unwrap();
+            assert_eq!(request["jsonrpc"], "2.0");
+            assert_eq!(request["id"], id);
+            assert_eq!(request["method"], method);
+            assert_eq!(
+                request["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
+                "2026-07-28"
+            );
+            self.requests
+                .forward_to_async(cx, &mut self.to_server)
+                .await
+                .unwrap();
+            let source = self.replies.peek_source_async(cx).await.unwrap();
+            let response: JsonValue = serde_json::from_slice(source).unwrap();
+            assert_eq!(response["jsonrpc"], "2.0");
+            assert_eq!(response["id"], id);
+            assert!(response.get("error").is_none());
+            assert_eq!(response["result"]["resultType"], "complete");
+        }
+
+        async fn deliver(&mut self, cx: &Cx) {
+            self.replies
+                .forward_to_async(cx, &mut self.to_client)
+                .await
+                .unwrap();
+        }
     }
 
     #[test]
@@ -500,8 +503,16 @@ mod typed_client {
         runtime.block_on(async {
             let cx = Cx::current().unwrap();
             asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
-                let (transport, mut client_link) = create_memory_transport_pair_with_capacity(1);
-                let (mut server_link, server) = create_memory_transport_pair_with_capacity(1);
+                let (transport, client_end) = create_memory_transport_pair_with_capacity(1);
+                let (server_end, server) = create_memory_transport_pair_with_capacity(1);
+                let (requests, to_client) = client_end.into_split();
+                let (replies, to_server) = server_end.into_split();
+                let mut relay = Relay {
+                    requests,
+                    to_server,
+                    replies,
+                    to_client,
+                };
                 let stopped = Arc::new(AtomicBool::new(false));
                 let server_stopped = Arc::clone(&stopped);
                 let mut serving = cx
@@ -515,9 +526,8 @@ mod typed_client {
                 });
                 let mut connecting = Box::pin(builder.connect(&cx, transport));
                 pending(connecting.as_mut()).await;
-                let discovery =
-                    exchange(&cx, &mut client_link, &mut server_link, 1, "server/discover").await;
-                forward(&cx, &mut client_link, discovery).await;
+                relay.exchange(&cx, 1, "server/discover").await;
+                relay.deliver(&cx).await;
                 let mut client = connecting.await.unwrap();
 
                 let live = McpRequestCancellation::new();
@@ -531,16 +541,33 @@ mod typed_client {
                     )
                     .await
                     .unwrap();
-                let reply =
-                    exchange(&cx, &mut client_link, &mut server_link, 2, "tools/call").await;
+                relay.exchange(&cx, 2, "tools/call").await;
+                let source = relay.replies.peek_source_async(&cx).await.unwrap();
+                let reply = ReceivedTransportFrame::admit(source).unwrap();
                 let raw = reply.raw_result().unwrap();
                 let wrong_id = format!(r#"{{"jsonrpc":"2.0","result":{raw},"id":"2"}}"#);
                 let altered = ReceivedTransportFrame::admit(wrong_id.into_bytes()).unwrap();
                 assert_eq!(altered.raw_result(), reply.raw_result());
-                forward(&cx, &mut client_link, altered).await;
+                relay
+                    .to_client
+                    .reserve_send_async(&cx)
+                    .await
+                    .unwrap()
+                    .send_frame(altered)
+                    .unwrap();
+                // The uncorrelated reply occupies the only slot. Abandoning
+                // this send must leave the matching reply available exactly once.
+                {
+                    let mut blocked = Box::pin(relay.deliver(&cx));
+                    pending(blocked.as_mut()).await;
+                }
+                assert_eq!(
+                    relay.replies.peek_source_async(&cx).await.unwrap(),
+                    reply.source()
+                );
                 let mut result = Box::pin(finish(&cx, &mut client, &live, &mut call));
                 pending(result.as_mut()).await;
-                forward(&cx, &mut client_link, reply).await;
+                relay.deliver(&cx).await;
                 assert_echo(result.await, value);
 
                 let owner = McpRequestCancellation::new();
@@ -548,14 +575,12 @@ mod typed_client {
                     .execute_core(&cx, &owner, "tools/list", json!({}))
                     .await
                     .unwrap();
-                let lost =
-                    exchange(&cx, &mut client_link, &mut server_link, 3, "tools/list").await;
+                relay.exchange(&cx, 3, "tools/list").await;
                 {
                     let mut waiting = Box::pin(client.next_event(&cx, &live, &mut list));
                     pending(waiting.as_mut()).await;
                     owner.cancel();
-                    drop(lost);
-                    drop(client_link);
+                    drop(relay);
                     assert_eq!(
                         waiting.await.unwrap_err().code,
                         McpErrorCode::RequestCancelled
@@ -570,7 +595,6 @@ mod typed_client {
                         .is_none()
                 );
                 client.close(&cx).unwrap();
-                drop(server_link);
                 serving.join(&cx).await.unwrap().unwrap();
                 assert!(stopped.load(Ordering::Acquire));
             })

@@ -6,7 +6,8 @@
 //!
 //! A pending send owns at most one bounded encoded frame. Capacity and runtime
 //! send-obligation admission are reserved before publication. Dropping a pending
-//! operation releases its waiter without publishing or consuming a message.
+//! operation releases its waiter. A relay keeps any inspected input available
+//! on the receive half until it can commit the transfer.
 //! Successful publication is never subsequently reported as cancellation.
 //! Context checkpoints respect cancellation masking and enforce deadline,
 //! poll-quota, and cost-quota exhaustion before admission. Cancellation also
@@ -45,20 +46,30 @@ pub(super) fn encode_message(
     })
 }
 
-fn send_error<T>(error: mpsc::SendError<T>) -> TransportError {
+fn send_error<T>(error: mpsc::SendError<T>) -> (TransportError, T) {
     match error {
-        mpsc::SendError::Disconnected(_) => TransportError::Closed,
-        mpsc::SendError::Cancelled(_) => TransportError::Cancelled,
-        mpsc::SendError::Full(_) => TransportError::Io(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "memory transport queue is full",
-        )),
+        mpsc::SendError::Disconnected(value) => (TransportError::Closed, value),
+        mpsc::SendError::Cancelled(value) => (TransportError::Cancelled, value),
+        mpsc::SendError::Full(value) => (
+            TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "memory transport queue is full",
+            )),
+            value,
+        ),
     }
+}
+
+fn check_frame_size(codec: &Codec, size: usize) -> Result<(), TransportError> {
+    if size > codec.max_message_size() {
+        return Err(TransportError::Codec(crate::CodecError::MessageTooLarge(size)));
+    }
+    Ok(())
 }
 
 fn reservation_error(error: mpsc::CheckedSendError<()>) -> TransportError {
     match error {
-        mpsc::CheckedSendError::Channel(error) => send_error(error),
+        mpsc::CheckedSendError::Channel(error) => send_error(error).0,
         // Refusing an obligation must not silently fall back to an untracked
         // send. The refusal's own Display is appended rather than the error
         // object: `ObligationAdmissionError`'s messages are fixed category
@@ -106,7 +117,7 @@ async fn send_message(
             .reserve_checked(cx)
             .await
             .map_err(reservation_error)?;
-        permit.try_send(queued).map_err(send_error)
+        permit.try_send(queued).map_err(|error| send_error(error).0)
     })
     .await;
     if matches!(result, Err(TransportError::Closed)) {
@@ -178,7 +189,7 @@ impl MemorySendPermit<'_> {
     /// disconnect releases the slot and latches the endpoint closed.
     pub fn send(self, message: &JsonRpcMessage) -> Result<(), TransportError> {
         let queued = encode_message(self.codec, message)?;
-        self.commit(queued)
+        self.commit(queued).map_err(|(error, _)| error)
     }
 
     /// Forwards one admitted JSON-RPC document without reserializing it.
@@ -192,17 +203,18 @@ impl MemorySendPermit<'_> {
     /// A size error releases the reservation without publishing anything.
     /// Cancellation and peer closure follow the same rules as [`Self::send`].
     pub fn send_frame(self, frame: ReceivedTransportFrame) -> Result<(), TransportError> {
-        let size = frame.source().len();
-        if size > self.codec.max_message_size() {
-            return Err(TransportError::Codec(crate::CodecError::MessageTooLarge(size)));
-        }
+        check_frame_size(self.codec, frame.source().len())?;
         let (_, source) = frame.into_parts();
         self.commit(MemoryQueuedMessage { source })
+            .map_err(|(error, _)| error)
     }
 
-    fn commit(self, queued: MemoryQueuedMessage) -> Result<(), TransportError> {
+    fn commit(
+        self,
+        queued: MemoryQueuedMessage,
+    ) -> Result<(), (TransportError, MemoryQueuedMessage)> {
         let result = self.permit.try_send(queued).map_err(send_error);
-        if matches!(result, Err(TransportError::Closed)) {
+        if matches!(result, Err((TransportError::Closed, _))) {
             *self.closed = true;
         }
         result
@@ -304,6 +316,70 @@ impl MemoryTransport {
 }
 
 impl MemoryRecvHalf {
+    /// Inspects the exact next JSON-RPC document without consuming it.
+    ///
+    /// The first peek frees one input queue slot. This half holds at most one
+    /// additional bounded document until a receive, successful forward or
+    /// explicit close. Repeated peeks observe the same bytes in FIFO order.
+    pub async fn peek_source_async(&mut self, cx: &Cx) -> Result<&[u8], TransportError> {
+        if self.is_closed() {
+            return Err(TransportError::Closed);
+        }
+        let frame = match &mut self.staged {
+            Some(frame) => {
+                cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
+                frame
+            }
+            slot @ None => {
+                let receiver = self.receiver.as_mut().ok_or(TransportError::Closed)?;
+                let source = recv_source(receiver, &mut self.closed, cx).await?;
+                let (_, source) = ReceivedTransportFrame::admit(source)?.into_parts();
+                slot.insert(MemoryQueuedMessage { source })
+            }
+        };
+        Ok(&frame.source)
+    }
+
+    /// Forwards the next admitted document to another bounded endpoint.
+    ///
+    /// Dropping this future or cancelling while waiting for output capacity
+    /// leaves the frame on this half. A destination size limit or disconnect
+    /// also leaves it available for a receive or an explicit retry. A failed
+    /// source decode consumes only the invalid document. Once the destination
+    /// accepts the frame there is no further cancellation check.
+    ///
+    /// No output slot is held while waiting for input. Use a cancellable
+    /// context to stop an idle source when the other direction shuts down.
+    pub async fn forward_to_async(
+        &mut self,
+        cx: &Cx,
+        destination: &mut MemorySendHalf,
+    ) -> Result<(), TransportError> {
+        if destination.is_closed()
+            || destination
+                .sender
+                .as_ref()
+                .is_some_and(mpsc::Sender::is_closed)
+        {
+            destination.closed = true;
+            return Err(TransportError::Closed);
+        }
+        let size = self.peek_source_async(cx).await?.len();
+        check_frame_size(&destination.codec, size)?;
+        let permit = destination.reserve_send_async(cx).await?;
+        self.commit_staged(permit)
+    }
+
+    fn commit_staged(&mut self, permit: MemorySendPermit<'_>) -> Result<(), TransportError> {
+        // Exclusive access keeps the inspected head stable across the wait.
+        let queued = self.staged.take().expect("peek staged one admitted frame");
+        if let Err((error, unsent)) = permit.commit(queued) {
+            self.staged = Some(unsent);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Receives without sleeping, independently of the matching send half.
     ///
     /// Cancellation leaves queued messages for a subsequent operation with a
@@ -319,8 +395,8 @@ impl MemoryRecvHalf {
         &mut self,
         cx: &Cx,
     ) -> Result<ReceivedTransportFrame, TransportError> {
-        if self.is_closed() {
-            return Err(TransportError::Closed);
+        if let Some(frame) = self.take_staged(cx)? {
+            return ReceivedTransportFrame::admit(frame.source);
         }
         let receiver = self.receiver.as_mut().ok_or(TransportError::Closed)?;
         let source = recv_source(receiver, &mut self.closed, cx).await?;
@@ -366,8 +442,9 @@ mod tests {
     use fastmcp_protocol::{JsonRpcRequest, JsonRpcResponse, RequestId};
 
     use super::*;
+    use crate::memory::tests::CancelOnWake;
     use crate::memory::{MemoryTransportBuilder, create_memory_transport_pair_with_capacity};
-    use crate::{Transport, TransportRecvHalf, TransportSendHalf};
+    use crate::{ClientTransportRecvHalf, Transport, TransportRecvHalf, TransportSendHalf};
 
     #[derive(Default)]
     struct WakeCounter(AtomicUsize);
@@ -736,6 +813,202 @@ mod tests {
     }
 
     #[test]
+    fn forwarding_preserves_the_head_on_cancel_drop_and_retry() {
+        let live = Cx::for_testing();
+        let (mut producer, source) = create_memory_transport_pair_with_capacity(1);
+        let (destination, mut consumer) = create_memory_transport_pair_with_capacity(1);
+        let (mut input, _reverse_out) = source.into_split();
+        let (mut reverse_in, mut output) = destination.into_split();
+        let wire = br#"{"jsonrpc":"2.0","id":1,"result":{ "a":"\u0061", "n":1.20e+4 }}"#;
+        ready(producer.reserve_send_async(&live))
+            .unwrap()
+            .send_frame(ReceivedTransportFrame::admit(wire.as_slice()).unwrap())
+            .unwrap();
+        output.send(&live, &request(0)).unwrap();
+        let stopped = Cx::for_testing();
+        {
+            let mut relay = pin!(input.forward_to_async(&stopped, &mut output));
+            assert!(poll(relay.as_mut(), Waker::noop()).is_pending());
+            // The head has left the input queue. A second message can arrive
+            // and the opposite direction can progress during backpressure.
+            producer.send(&live, &request(2)).unwrap();
+            consumer.send(&live, &request(3)).unwrap();
+            assert_eq!(
+                request_id(ready(reverse_in.recv_async(&live)).unwrap()),
+                RequestId::Number(3)
+            );
+            stopped.set_cancel_requested(true);
+            assert!(matches!(
+                poll(relay.as_mut(), Waker::noop()),
+                Poll::Ready(Err(TransportError::Cancelled))
+            ));
+        }
+        assert!(matches!(input.recv(&stopped), Err(TransportError::Cancelled)));
+        assert!(matches!(
+            ready(input.recv_async(&stopped)),
+            Err(TransportError::Cancelled)
+        ));
+        assert_eq!(ready(input.peek_source_async(&live)).unwrap(), wire);
+        {
+            let mut relay = pin!(input.forward_to_async(&live, &mut output));
+            assert!(poll(relay.as_mut(), Waker::noop()).is_pending());
+        }
+        assert_eq!(ready(input.peek_source_async(&live)).unwrap(), wire);
+        let first = ready(consumer.recv_async(&live)).unwrap();
+        assert_eq!(request_id(first), RequestId::Number(0));
+        ready(input.forward_to_async(&live, &mut output)).unwrap();
+        let received = ready(consumer.recv_with_source_async(&live)).unwrap();
+        assert_eq!(received.source(), wire);
+        ready(input.forward_to_async(&live, &mut output)).unwrap();
+        let second = ready(consumer.recv_async(&live)).unwrap();
+        assert_eq!(request_id(second), RequestId::Number(2));
+        assert_eq!(consumer.receiver.len(), 0);
+    }
+
+    #[test]
+    fn forwarding_distinguishes_cancellation_at_dequeue_from_publication() {
+        let live = Cx::for_testing();
+        let (mut producer, source) = create_memory_transport_pair_with_capacity(1);
+        let (destination, mut consumer) = create_memory_transport_pair_with_capacity(1);
+        let (mut input, _out) = source.into_split();
+        let (_in, mut output) = destination.into_split();
+        producer.send(&live, &request(1)).unwrap();
+        let second = request(2);
+        {
+            // Freeing the input slot wakes a producer that cancels the relay.
+            let relay = Cx::for_testing();
+            let waker = Waker::from(Arc::new(CancelOnWake(relay.clone())));
+            let mut sending = pin!(producer.send_async(&live, &second));
+            assert!(poll(sending.as_mut(), &waker).is_pending());
+            assert!(matches!(
+                ready(input.forward_to_async(&relay, &mut output)),
+                Err(TransportError::Cancelled)
+            ));
+            assert!(relay.is_cancel_requested());
+            assert_eq!(consumer.receiver.len(), 0);
+            assert!(matches!(poll(sending.as_mut(), &waker), Poll::Ready(Ok(()))));
+        }
+        {
+            // Retrying that head wakes a consumer that cancels the relay.
+            let relay = Cx::for_testing();
+            let waker = Waker::from(Arc::new(CancelOnWake(relay.clone())));
+            let mut receiving = pin!(consumer.recv_async(&live));
+            assert!(poll(receiving.as_mut(), &waker).is_pending());
+            ready(input.forward_to_async(&relay, &mut output)).unwrap();
+            assert!(relay.is_cancel_requested());
+            let Poll::Ready(Ok(first)) = poll(receiving.as_mut(), &waker) else {
+                panic!("the first frame was already published");
+            };
+            assert_eq!(request_id(first), RequestId::Number(1));
+        }
+        ready(input.forward_to_async(&live, &mut output)).unwrap();
+        let next = ready(consumer.recv_async(&live)).unwrap();
+        assert_eq!(request_id(next), RequestId::Number(2));
+        assert_eq!(consumer.receiver.len(), 0);
+    }
+
+    #[test]
+    fn forwarding_respects_limits_and_all_receive_paths() {
+        let cx = Cx::for_testing();
+        let (mut producer, source) = create_memory_transport_pair_with_capacity(1);
+        let (mut input, _out) = source.into_split();
+        let wire = br#"{"jsonrpc":"2.0","id":7,"method":"ping","params":{ }}"#;
+        let (destination, mut consumer) = MemoryTransportBuilder::new()
+            .max_message_size(wire.len())
+            .build();
+        let (_in, mut output) = destination.into_split();
+        let mut larger = wire.to_vec();
+        larger.push(b' ');
+        for path in 0..4 {
+            ready(producer.reserve_send_async(&cx))
+                .unwrap()
+                .send_frame(ReceivedTransportFrame::admit(larger.clone()).unwrap())
+                .unwrap();
+            assert!(matches!(
+                ready(input.forward_to_async(&cx, &mut output)),
+                Err(TransportError::Codec(crate::CodecError::MessageTooLarge(n)))
+                    if n == larger.len()
+            ));
+            assert_eq!(consumer.receiver.len(), 0);
+            assert_eq!(ready(input.peek_source_async(&cx)).unwrap(), larger.as_slice());
+            producer.send(&cx, &request(8)).unwrap();
+            let message = match path {
+                0 => input.recv(&cx).unwrap(),
+                1 => ready(input.recv_async(&cx)).unwrap(),
+                2 => input.recv_with_source(&cx).unwrap().into_message(),
+                _ => ready(input.recv_with_source_async(&cx)).unwrap().into_message(),
+            };
+            assert_eq!(request_id(message), RequestId::Number(7));
+            let later = ready(input.recv_async(&cx)).unwrap();
+            assert_eq!(request_id(later), RequestId::Number(8));
+        }
+        ready(producer.reserve_send_async(&cx))
+            .unwrap()
+            .send_frame(ReceivedTransportFrame::admit(wire.as_slice()).unwrap())
+            .unwrap();
+        ready(input.forward_to_async(&cx, &mut output)).unwrap();
+        let received = ready(consumer.recv_with_source_async(&cx)).unwrap();
+        assert_eq!(received.source(), wire);
+    }
+
+    #[test]
+    fn forwarding_recovers_the_frame_on_peer_loss_and_close_releases_it() {
+        let cx = Cx::for_testing();
+        let (mut producer, source) = create_memory_transport_pair_with_capacity(1);
+        let (mut input, _out) = source.into_split();
+        let (gone, peer) = create_memory_transport_pair_with_capacity(1);
+        let (_rx, mut disconnected) = gone.into_split();
+        drop(peer);
+        // A destination already gone cannot strand the relay on idle input.
+        assert!(matches!(
+            ready(input.forward_to_async(&cx, &mut disconnected)),
+            Err(TransportError::Closed)
+        ));
+        assert!(disconnected.is_closed());
+        let (destination, mut consumer) = create_memory_transport_pair_with_capacity(1);
+        let (_in, mut output) = destination.into_split();
+        producer.send(&cx, &request(1)).unwrap();
+        output.send(&cx, &request(0)).unwrap();
+        {
+            let mut relay = pin!(input.forward_to_async(&cx, &mut output));
+            assert!(poll(relay.as_mut(), Waker::noop()).is_pending());
+            consumer.close(&cx).unwrap();
+            assert!(matches!(
+                poll(relay.as_mut(), Waker::noop()),
+                Poll::Ready(Err(TransportError::Closed))
+            ));
+        }
+        assert!(output.is_closed());
+        assert!(!input.is_closed());
+        // Loss after reservation returns the uncommitted value to this same
+        // input half. A third destination can still accept that original head.
+        let (late, peer) = create_memory_transport_pair_with_capacity(1);
+        let (_rx, mut late_output) = late.into_split();
+        let permit = ready(late_output.reserve_send_async(&cx)).unwrap();
+        drop(peer);
+        assert!(matches!(
+            input.commit_staged(permit),
+            Err(TransportError::Closed)
+        ));
+        assert!(late_output.is_closed());
+        let (replacement, mut sink) = create_memory_transport_pair_with_capacity(1);
+        let (_reply, mut retry) = replacement.into_split();
+        ready(input.forward_to_async(&cx, &mut retry)).unwrap();
+        let delivered = ready(sink.recv_async(&cx)).unwrap();
+        assert_eq!(request_id(delivered), RequestId::Number(1));
+        producer.send(&cx, &request(2)).unwrap();
+        ready(input.peek_source_async(&cx)).unwrap();
+        producer.send(&cx, &request(3)).unwrap();
+        input.close(&cx).unwrap();
+        assert!(input.staged.is_none());
+        assert!(matches!(
+            ready(input.forward_to_async(&cx, &mut retry)),
+            Err(TransportError::Closed)
+        ));
+        assert_eq!(sink.receiver.len(), 0);
+    }
+
+    #[test]
     fn async_futures_are_send() {
         fn assert_send<T: Send>(_: T) {}
         let (mut client, server) = create_memory_transport_pair_with_capacity(1);
@@ -748,6 +1021,8 @@ mod tests {
         assert_send(send.send_async(&cx, &message));
         assert_send(recv.recv_async(&cx));
         assert_send(recv.recv_with_source_async(&cx));
+        assert_send(recv.peek_source_async(&cx));
+        assert_send(recv.forward_to_async(&cx, &mut send));
     }
 
     #[test]

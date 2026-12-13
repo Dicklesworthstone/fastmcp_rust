@@ -352,6 +352,7 @@ impl MemoryTransport {
         (
             MemoryRecvHalf {
                 receiver: Some(receiver),
+                staged: None,
                 closed,
                 poll_interval,
             },
@@ -405,6 +406,9 @@ impl Transport for MemoryTransport {
 /// half observes a terminal channel on its next send attempt.
 pub struct MemoryRecvHalf {
     receiver: Option<mpsc::Receiver<MemoryQueuedMessage>>,
+    // An inspected frame stays here while a relay waits for outbound capacity.
+    // Keep just its admitted bytes, and deliver it before the next queue entry.
+    staged: Option<MemoryQueuedMessage>,
     closed: bool,
     poll_interval: Duration,
 }
@@ -424,19 +428,26 @@ impl MemoryRecvHalf {
     pub fn is_closed(&self) -> bool {
         self.closed || self.receiver.is_none()
     }
+
+    fn take_staged(&mut self, cx: &Cx) -> Result<Option<MemoryQueuedMessage>, TransportError> {
+        if self.is_closed() {
+            return Err(TransportError::Closed);
+        }
+        if self.staged.is_some() {
+            cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
+        }
+        Ok(self.staged.take())
+    }
 }
 
 impl TransportRecvHalf for MemoryRecvHalf {
     fn recv(&mut self, cx: &Cx) -> Result<JsonRpcMessage, TransportError> {
-        if self.is_closed() {
-            return Err(TransportError::Closed);
-        }
-
-        let receiver = self.receiver.as_mut().ok_or(TransportError::Closed)?;
-        recv_memory_message(receiver, &mut self.closed, self.poll_interval, cx)
+        self.recv_with_source(cx)
+            .map(ReceivedTransportFrame::into_message)
     }
 
     fn close(&mut self, _cx: &Cx) -> Result<(), TransportError> {
+        self.staged = None;
         close_memory_receiver(&mut self.receiver, &mut self.closed);
         Ok(())
     }
@@ -444,8 +455,8 @@ impl TransportRecvHalf for MemoryRecvHalf {
 
 impl ClientTransportRecvHalf for MemoryRecvHalf {
     fn recv_with_source(&mut self, cx: &Cx) -> Result<ReceivedTransportFrame, TransportError> {
-        if self.is_closed() {
-            return Err(TransportError::Closed);
+        if let Some(frame) = self.take_staged(cx)? {
+            return ReceivedTransportFrame::admit(frame.source);
         }
 
         let receiver = self.receiver.as_mut().ok_or(TransportError::Closed)?;
@@ -1557,7 +1568,7 @@ mod tests {
         assert_eq!(json(&received), json(&request));
     }
 
-    struct CancelOnWake(Cx);
+    pub(super) struct CancelOnWake(pub(super) Cx);
 
     impl std::task::Wake for CancelOnWake {
         fn wake(self: std::sync::Arc<Self>) {
