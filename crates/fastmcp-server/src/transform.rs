@@ -24,11 +24,11 @@
 //!     .build();
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use asupersync::Cx;
-use fastmcp_core::{McpContext, McpOutcome, McpResult, Outcome};
+use fastmcp_core::{McpContext, McpError, McpOutcome, McpResult, Outcome};
 use fastmcp_protocol::common_types::{OpenMetadata, RawIcon};
 use fastmcp_protocol::{
     CallToolResult, CompleteResult, Content, FinalCallToolResult, FinalTool, Icon, Tool,
@@ -168,10 +168,12 @@ pub struct TransformedTool {
     parent: BoxedToolHandler,
     /// Transformed tool definition.
     definition: Tool,
+    /// Exact catalog snapshot checked against the same argument mapping.
+    final_definition: Option<FinalTool>,
     /// Argument transformations (keyed by original argument name).
     arg_transforms: HashMap<String, ArgTransform>,
-    /// Mapping from new arg names to original arg names.
-    name_mapping: HashMap<String, String>,
+    /// Hidden aliases left over after consuming all visible arguments.
+    hidden_aliases: HashSet<String>,
 }
 
 impl TransformedTool {
@@ -203,9 +205,7 @@ impl TransformedTool {
             serde_json::Value::Object(map) => map,
             serde_json::Value::Null => serde_json::Map::new(),
             _ => {
-                return Err(fastmcp_core::McpError::invalid_params(
-                    "Arguments must be an object",
-                ));
+                return Err(McpError::invalid_params("Arguments must be an object"));
             }
         };
 
@@ -226,7 +226,7 @@ impl TransformedTool {
                     result.insert(original_name.clone(), default.clone());
                     continue;
                 }
-                return Err(fastmcp_core::McpError::invalid_params(format!(
+                return Err(McpError::invalid_params(format!(
                     "Hidden argument '{original_name}' requires a default value"
                 )));
             }
@@ -242,7 +242,7 @@ impl TransformedTool {
         // are owned by the transformation above: neither may overwrite a
         // mapped value or a server-owned hidden default.
         for (key, value) in args {
-            if !self.arg_transforms.contains_key(&key) && !self.name_mapping.contains_key(&key) {
+            if !self.arg_transforms.contains_key(&key) && !self.hidden_aliases.contains(&key) {
                 result.insert(key, value);
             }
         }
@@ -298,14 +298,7 @@ impl ToolHandler for TransformedTool {
     }
 
     fn final_definition(&self) -> Option<FinalTool> {
-        let mut definition = self.parent.final_definition()?;
-        definition.name.clone_from(&self.definition.name);
-        definition
-            .description
-            .clone_from(&self.definition.description);
-        definition.input_schema =
-            transform_input_schema(&self.arg_transforms, &definition.input_schema);
-        Some(definition)
+        self.final_definition.clone()
     }
 
     fn final_tool_schema_authority(&self) -> FinalToolSchemaAuthority {
@@ -563,50 +556,101 @@ impl TransformedToolBuilder {
     }
 
     /// Builds the transformed tool.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the parent definitions cannot be read or the argument mapping
+    /// is ambiguous. Use [`Self::try_build`] to handle configuration errors.
     #[must_use]
     pub fn build(self) -> TransformedTool {
-        let parent_def = self.parent.definition();
+        self.try_build().expect("invalid tool transformation")
+    }
 
-        // Build name mapping (new name -> original name)
-        let mut name_mapping = HashMap::new();
+    /// Snapshots both parent catalogs and checks the complete argument mapping.
+    ///
+    /// Names can be swapped or reused after hiding or renaming the original.
+    /// Two visible arguments cannot share a name. An alias (even a hidden one)
+    /// cannot consume an untransformed property or required input.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a definition hook panics or a name is ambiguous.
+    pub fn try_build(self) -> McpResult<TransformedTool> {
+        let mut visible = HashSet::new();
+        let mut hidden_aliases = HashSet::new();
         for (original, transform) in &self.arg_transforms {
-            if let Some(new_name) = &transform.name {
-                name_mapping.insert(new_name.clone(), original.clone());
+            if transform.hide {
+                if let Some(alias) = &transform.name {
+                    hidden_aliases.insert(alias.clone());
+                }
+            } else {
+                let name = transform.name.as_deref().unwrap_or(original);
+                if !visible.insert(name) {
+                    return Err(McpError::invalid_params(format!(
+                        "Multiple transformed arguments use the name {name:?}"
+                    )));
+                }
             }
         }
 
-        // Transform the tool definition
-        let definition = self.build_definition(&parent_def);
+        let (mut definition, mut final_definition) = crate::catch_extension_unwind(|| {
+            (self.parent.definition(), self.parent.final_definition())
+        })
+        .map_err(|_| McpError::internal_error("Parent tool definition hook panicked"))?;
+        // Check untouched fields before rewriting either schema. An insertion
+        // into properties would otherwise silently replace the original field.
+        for schema in std::iter::once(&definition.input_schema)
+            .chain(final_definition.as_ref().map(|tool| &tool.input_schema))
+        {
+            let properties = schema
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+                .into_iter()
+                .flat_map(serde_json::Map::keys)
+                .map(String::as_str);
+            let required = schema
+                .get("required")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str);
+            for name in properties.chain(required) {
+                if !self.arg_transforms.contains_key(name)
+                    && (visible.contains(name) || hidden_aliases.contains(name))
+                {
+                    return Err(McpError::invalid_params(format!(
+                        "Transformed argument shadows existing input {name:?}"
+                    )));
+                }
+            }
+        }
 
-        TransformedTool {
+        if let Some(name) = self.name {
+            definition.name = name;
+        }
+        definition.input_schema =
+            transform_input_schema(&self.arg_transforms, &definition.input_schema);
+        if let Some(exact) = &mut final_definition {
+            exact.name.clone_from(&definition.name);
+            if !self.arg_transforms.is_empty() {
+                exact.input_schema =
+                    transform_input_schema(&self.arg_transforms, &exact.input_schema);
+            }
+        }
+        if let Some(description) = self.description {
+            if let Some(exact) = &mut final_definition {
+                exact.description = Some(description.clone());
+            }
+            definition.description = Some(description);
+        }
+
+        Ok(TransformedTool {
             parent: self.parent,
             definition,
+            final_definition,
             arg_transforms: self.arg_transforms,
-            name_mapping,
-        }
-    }
-
-    /// Builds the transformed tool definition.
-    fn build_definition(&self, parent: &Tool) -> Tool {
-        let name = self.name.clone().unwrap_or_else(|| parent.name.clone());
-        let description = self
-            .description
-            .clone()
-            .or_else(|| parent.description.clone());
-
-        // Transform the input schema
-        let input_schema = transform_input_schema(&self.arg_transforms, &parent.input_schema);
-
-        Tool {
-            name,
-            description,
-            input_schema,
-            output_schema: parent.output_schema.clone(),
-            icon: parent.icon.clone(),
-            version: parent.version.clone(),
-            tags: parent.tags.clone(),
-            annotations: parent.annotations.clone(),
-        }
+            hidden_aliases,
+        })
     }
 }
 
@@ -751,6 +795,69 @@ mod tests {
     use fastmcp_core::block_on;
     use fastmcp_protocol::Content;
     use fastmcp_protocol::common_types::ContentBlock;
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn duplicate_visible_aliases_are_rejected_before_dispatch() {
+        for (first, second) in [("q", "n"), ("n", "q")] {
+            let parent = FinalAwareParent::new();
+            let recorded = Arc::clone(&parent.recorded);
+            let error = TransformedTool::from_tool(parent)
+                .rename_arg(first, "input")
+                .rename_arg(second, "input")
+                .try_build()
+                .unwrap_err();
+            assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidParams);
+            assert!(error.message.contains("input"));
+            assert!(recorded.lock().unwrap().is_none());
+        }
+
+        // A transformed argument can still own its original name.
+        let result = TransformedTool::from_tool(SearchToolFixture::new("search"))
+            .rename_arg("q", "n")
+            .transform_arg("n", ArgTransform::new().default_int(5))
+            .try_build();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn aliases_cannot_shadow_untransformed_inputs() {
+        for schema in [
+            json!({"type": "object", "properties": {"n": {"type": "integer"}}}),
+            json!({"type": "object", "required": ["n"]}),
+        ] {
+            for hidden in [false, true] {
+                for alias in ["limit", "n"] {
+                    let mut parent = SearchToolFixture::new("search");
+                    parent.schema = schema.clone();
+                    parent.schema["properties"]["q"] = json!({"type": "string"});
+                    let mut transform = ArgTransform::new().name(alias);
+                    if hidden {
+                        transform = transform.default_str("fixed").hide();
+                    }
+                    let result = TransformedTool::from_tool(parent)
+                        .transform_arg("q", transform)
+                        .try_build();
+                    if alias == "n" {
+                        assert_eq!(
+                            result.unwrap_err().code,
+                            fastmcp_core::McpErrorCode::InvalidParams
+                        );
+                    } else {
+                        let tool = result.unwrap();
+                        let input = json!({"n": 7, "limit": "given"});
+                        let query = if hidden { "fixed" } else { "given" };
+                        assert_eq!(
+                            tool.transform_arguments(input).unwrap(),
+                            json!({"n": 7, "q": query})
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn regression_argument_name_swap_is_simultaneous() {
@@ -2040,6 +2147,132 @@ mod tests {
         }
     }
 
+    struct SeparateCatalog {
+        exact: FinalTool,
+        legacy_reads: Arc<AtomicUsize>,
+        exact_reads: Arc<AtomicUsize>,
+    }
+
+    impl SeparateCatalog {
+        fn new(exact: FinalTool) -> Self {
+            Self {
+                exact,
+                legacy_reads: Arc::new(AtomicUsize::new(0)),
+                exact_reads: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl ToolHandler for SeparateCatalog {
+        fn definition(&self) -> Tool {
+            self.legacy_reads.fetch_add(1, Ordering::Relaxed);
+            SearchToolFixture::new("search").definition()
+        }
+
+        fn final_definition(&self) -> Option<FinalTool> {
+            self.exact_reads.fetch_add(1, Ordering::Relaxed);
+            Some(self.exact.clone())
+        }
+
+        fn call(&self, ctx: &McpContext, arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+            SearchToolFixture::new("search").call(ctx, arguments)
+        }
+    }
+
+    #[test]
+    fn checked_catalog_is_reused_without_reinvoking_parent_hooks() {
+        let mut exact = FinalAwareParent::new().final_definition().unwrap();
+        exact.input_schema = json!({"type": "object"});
+        let parent = SeparateCatalog::new(exact);
+        let legacy = Arc::clone(&parent.legacy_reads);
+        let modern = Arc::clone(&parent.exact_reads);
+        let tool = TransformedTool::from_tool(parent)
+            .name("lookup")
+            .try_build()
+            .unwrap();
+        assert_eq!(legacy.load(Ordering::Relaxed), 1);
+        assert_eq!(modern.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            tool.final_definition().unwrap().input_schema,
+            json!({"type": "object"})
+        );
+        let mut router = crate::Router::new();
+        router.add_tool(tool).unwrap();
+        assert_eq!(router.tools()[0].name, "lookup");
+        assert_eq!(legacy.load(Ordering::Relaxed), 1);
+        assert_eq!(modern.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn exact_catalog_conflicts_are_checked_before_publication() {
+        let mut exact = FinalAwareParent::new().final_definition().unwrap();
+        exact.input_schema["properties"]["term"] = json!({"type": "boolean"});
+        let mut router = crate::Router::new();
+        for alias in ["query", "term"] {
+            let result = TransformedTool::from_tool(SeparateCatalog::new(exact.clone()))
+                .rename_arg("q", alias)
+                .try_build()
+                .and_then(|tool| router.add_tool(tool));
+            if alias == "query" {
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code,
+                    fastmcp_core::McpErrorCode::InvalidParams
+                );
+            }
+            assert_eq!(router.tools_count(), 1);
+            let active = router
+                .get_tool("search")
+                .unwrap()
+                .final_definition()
+                .unwrap();
+            assert_eq!(active.input_schema["properties"]["term"]["type"], "boolean");
+            assert_eq!(active.input_schema["properties"]["query"]["type"], "string");
+        }
+    }
+
+    #[test]
+    fn catalog_descriptions_survive_renaming_unless_explicitly_replaced() {
+        use fastmcp_protocol::{FINAL_PROTOCOL_VERSION, JsonRpcRequest};
+
+        for description in [None, Some("Modern search")] {
+            for replace in [false, true] {
+                let mut exact = FinalAwareParent::new().final_definition().unwrap();
+                exact.description = description.map(str::to_owned);
+                let mut builder = TransformedTool::from_tool(SeparateCatalog::new(exact))
+                    .name("lookup")
+                    .rename_arg("q", "query");
+                if replace {
+                    builder = builder.description("Shared");
+                }
+                let tool = builder.try_build().unwrap();
+                let mut router = crate::Router::new();
+                router.add_tool(tool).unwrap();
+                let expected = if replace { "Shared" } else { "Search tool" };
+                assert_eq!(router.tools()[0].description.as_deref(), Some(expected));
+                let request = JsonRpcRequest::new(
+                    "tools/list",
+                    Some(json!({"_meta": {
+                        "io.modelcontextprotocol/protocolVersion": FINAL_PROTOCOL_VERSION,
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }})),
+                    1_i64,
+                );
+                let ctx = McpContext::new(Cx::for_testing(), 1);
+                let result = block_on(router.dispatch_stateless(&ctx, &request)).unwrap();
+                let listed = &result["tools"][0];
+                assert_eq!(listed["name"], "lookup");
+                assert_eq!(listed["title"], "Search");
+                let expected = if replace { Some("Shared") } else { description };
+                assert_eq!(
+                    listed.get("description"),
+                    expected.map(serde_json::Value::from).as_ref()
+                );
+            }
+        }
+    }
+
     #[test]
     fn transformed_tool_forwards_timeout_and_final_definition() {
         let transformed = TransformedTool::from_tool(FinalAwareParent::new())
@@ -2344,9 +2577,60 @@ mod tests {
     }
 
     #[test]
-    fn router_dispatch_applies_defaults_but_preserves_explicit_required_and_type_checks() {
-        use std::sync::Arc;
+    fn transformed_chain_reaches_parent_with_distinct_values() {
+        use crate::{InboundRequestContext, InboundRequestTransport, ModernConnection};
+        use fastmcp_protocol::protocol_policy::ProtocolPolicy;
+        use fastmcp_protocol::{FINAL_PROTOCOL_VERSION, JsonRpcRequest};
 
+        let parent = FinalAwareParent::new();
+        let recorded = Arc::clone(&parent.recorded);
+        let tool = TransformedTool::from_tool(AsyncDefaultParent(parent))
+            .rename_arg("q", "n")
+            .rename_arg("n", "limit")
+            .try_build()
+            .unwrap();
+        let server = crate::Server::new("transform", "1")
+            .transformed_tool(tool)
+            .try_build()
+            .unwrap();
+        for (limit, rejected) in [(json!("7"), true), (json!(7), false)] {
+            let request = JsonRpcRequest::new(
+                "tools/call",
+                Some(json!({
+                    "name": "search",
+                    "arguments": {"n": "query", "limit": limit},
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": FINAL_PROTOCOL_VERSION,
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                })),
+                1_i64,
+            );
+            let connection = ModernConnection::new_request_local();
+            let inbound = InboundRequestContext::with_modern_connection(
+                Cx::for_testing(),
+                1,
+                InboundRequestTransport::Http,
+                &connection,
+            );
+            let response = block_on(server.dispatch_with_protocol_policy(
+                ProtocolPolicy::ModernOnly,
+                &inbound,
+                &request,
+            ))
+            .unwrap();
+            assert!(response.error.is_none());
+            let result = response.result.unwrap();
+            assert_eq!(result["resultType"], "complete");
+            let payload: FinalCallToolResult = serde_json::from_value(result).unwrap();
+            assert_eq!(payload.is_error, rejected);
+            let expected = (!rejected).then(|| json!({"q": "query", "n": 7}));
+            assert_eq!(recorded.lock().unwrap().take(), expected);
+        }
+    }
+
+    #[test]
+    fn router_dispatch_applies_defaults_but_preserves_explicit_required_and_type_checks() {
         use fastmcp_protocol::{FINAL_PROTOCOL_VERSION, JsonRpcRequest};
 
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
