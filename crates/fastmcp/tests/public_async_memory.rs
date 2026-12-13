@@ -270,8 +270,11 @@ mod typed_client {
     use super::*;
     use fastmcp_rust::{
         ClientCapabilities, ClientInfo, ContentBlock, CoreResult, FinalCoreResult, McpErrorCode,
-        McpRequestCancellation, MemoryRequestEvent, MemoryRequestExecution,
+        McpRequestCancellation, MemoryRequestEvent, MemoryRequestExecution, ReceivedTransportFrame,
     };
+    use std::future::poll_fn;
+    use std::pin::Pin;
+    use std::task::Poll;
 
     fn assert_echo(result: CoreResult, expected: &str) {
         let CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) = result else {
@@ -440,6 +443,141 @@ mod typed_client {
     #[test]
     fn modern_memory_client_drives_real_server_without_reactor_or_blocking_pool() {
         run(Facade::Modern);
+    }
+
+    async fn pending<F: Future>(mut future: Pin<&mut F>) {
+        assert!(
+            poll_fn(|task| Poll::Ready(future.as_mut().poll(task)))
+                .await
+                .is_pending()
+        );
+    }
+
+    async fn forward(cx: &Cx, destination: &mut MemoryTransport, frame: ReceivedTransportFrame) {
+        destination
+            .reserve_send_async(cx)
+            .await
+            .unwrap()
+            .send_frame(frame)
+            .unwrap();
+    }
+
+    // Hold the actual server reply at the channel boundary so the caller
+    // can inject a single altered ID or lose the link before delivery.
+    async fn exchange(
+        cx: &Cx,
+        client_link: &mut MemoryTransport,
+        server_link: &mut MemoryTransport,
+        id: i64,
+        method: &str,
+    ) -> ReceivedTransportFrame {
+        let frame = client_link.recv_with_source_async(cx).await.unwrap();
+        // Read the exchanged documents independently of both typed endpoints.
+        let request: JsonValue = serde_json::from_slice(frame.source()).unwrap();
+        assert_eq!(request["jsonrpc"], "2.0");
+        assert_eq!(request["id"], id);
+        assert_eq!(request["method"], method);
+        assert_eq!(
+            request["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
+            "2026-07-28"
+        );
+        forward(cx, server_link, frame).await;
+        let reply = server_link.recv_with_source_async(cx).await.unwrap();
+        let response: JsonValue = serde_json::from_slice(reply.source()).unwrap();
+        assert_eq!(response["jsonrpc"], "2.0");
+        assert_eq!(response["id"], id);
+        assert!(response.get("error").is_none());
+        assert_eq!(response["result"]["resultType"], "complete");
+        reply
+    }
+
+    #[test]
+    fn modern_channel_handoff_correlates_replies_and_cancels_on_loss() {
+        let runtime = RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
+                let (transport, mut client_link) = create_memory_transport_pair_with_capacity(1);
+                let (mut server_link, server) = create_memory_transport_pair_with_capacity(1);
+                let stopped = Arc::new(AtomicBool::new(false));
+                let server_stopped = Arc::clone(&stopped);
+                let mut serving = cx
+                    .spawn(move |child| async move {
+                        Facade::Modern.serve(&child, server, server_stopped).await
+                    })
+                    .unwrap();
+                let builder = modern::MemoryClient::builder(ClientInfo {
+                    name: "channel-client".to_owned(),
+                    version: "1".to_owned(),
+                });
+                let mut connecting = Box::pin(builder.connect(&cx, transport));
+                pending(connecting.as_mut()).await;
+                let discovery =
+                    exchange(&cx, &mut client_link, &mut server_link, 1, "server/discover").await;
+                forward(&cx, &mut client_link, discovery).await;
+                let mut client = connecting.await.unwrap();
+
+                let live = McpRequestCancellation::new();
+                let value = "résumé 東京\\literal\nline";
+                let mut call = client
+                    .execute_core(
+                        &cx,
+                        &live,
+                        "tools/call",
+                        json!({"name":"memory_echo","arguments":{"value":value}}),
+                    )
+                    .await
+                    .unwrap();
+                let reply =
+                    exchange(&cx, &mut client_link, &mut server_link, 2, "tools/call").await;
+                let raw = reply.raw_result().unwrap();
+                let wrong_id = format!(r#"{{"jsonrpc":"2.0","result":{raw},"id":"2"}}"#);
+                let altered = ReceivedTransportFrame::admit(wrong_id.into_bytes()).unwrap();
+                assert_eq!(altered.raw_result(), reply.raw_result());
+                forward(&cx, &mut client_link, altered).await;
+                let mut result = Box::pin(finish(&cx, &mut client, &live, &mut call));
+                pending(result.as_mut()).await;
+                forward(&cx, &mut client_link, reply).await;
+                assert_echo(result.await, value);
+
+                let owner = McpRequestCancellation::new();
+                let mut list = client
+                    .execute_core(&cx, &owner, "tools/list", json!({}))
+                    .await
+                    .unwrap();
+                let lost =
+                    exchange(&cx, &mut client_link, &mut server_link, 3, "tools/list").await;
+                {
+                    let mut waiting = Box::pin(client.next_event(&cx, &live, &mut list));
+                    pending(waiting.as_mut()).await;
+                    owner.cancel();
+                    drop(lost);
+                    drop(client_link);
+                    assert_eq!(
+                        waiting.await.unwrap_err().code,
+                        McpErrorCode::RequestCancelled
+                    );
+                }
+                assert!(!live.is_cancel_requested());
+                assert!(
+                    client
+                        .next_event(&cx, &live, &mut list)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                client.close(&cx).unwrap();
+                drop(server_link);
+                serving.join(&cx).await.unwrap().unwrap();
+                assert!(stopped.load(Ordering::Acquire));
+            })
+            .await
+            .expect("bounded channel handoff timed out");
+        });
+        assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
     }
 
     #[cfg(feature = "legacy-2024-11-05")]

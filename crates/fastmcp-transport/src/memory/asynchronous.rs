@@ -152,10 +152,10 @@ async fn recv_source(
 /// response. Reservation awaits channel capacity and checks runtime obligation
 /// admission before returning, without retaining an encoded message.
 ///
-/// [`Self::send`] validates and commits synchronously, with no subsequent
-/// cancellation checkpoint. Success means the queue owns the message, not that
-/// the peer has processed it. Encoding or peer closure can still fail. Dropping
-/// or aborting a permit releases its capacity without publishing anything.
+/// [`Self::send`] and [`Self::send_frame`] commit synchronously, with no subsequent
+/// cancellation checkpoint. Success transfers ownership to the queue. Encoding,
+/// size checks or peer closure can still fail. Dropping or aborting a permit
+/// releases its capacity without publishing anything.
 #[must_use = "send or abort the reserved message; dropping releases capacity"]
 pub struct MemorySendPermit<'a> {
     permit: mpsc::SendPermit<'a, MemoryQueuedMessage>,
@@ -178,6 +178,29 @@ impl MemorySendPermit<'_> {
     /// disconnect releases the slot and latches the endpoint closed.
     pub fn send(self, message: &JsonRpcMessage) -> Result<(), TransportError> {
         let queued = encode_message(self.codec, message)?;
+        self.commit(queued)
+    }
+
+    /// Forwards one admitted JSON-RPC document without reserializing it.
+    ///
+    /// A channel adapter can use [`ReceivedTransportFrame::admit`] on a complete
+    /// MCP document, or forward a frame received from another endpoint. The
+    /// destination limit applies to all source bytes, including whitespace.
+    /// Admission checks the envelope. The receiving client or server still
+    /// owns protocol negotiation, request correlation and method validation.
+    ///
+    /// A size error releases the reservation without publishing anything.
+    /// Cancellation and peer closure follow the same rules as [`Self::send`].
+    pub fn send_frame(self, frame: ReceivedTransportFrame) -> Result<(), TransportError> {
+        let size = frame.source().len();
+        if size > self.codec.max_message_size() {
+            return Err(TransportError::Codec(crate::CodecError::MessageTooLarge(size)));
+        }
+        let (_, source) = frame.into_parts();
+        self.commit(MemoryQueuedMessage { source })
+    }
+
+    fn commit(self, queued: MemoryQueuedMessage) -> Result<(), TransportError> {
         let result = self.permit.try_send(queued).map_err(send_error);
         if matches!(result, Err(TransportError::Closed)) {
             *self.closed = true;
@@ -639,6 +662,77 @@ mod tests {
         let frame = ready(client_recv.recv_with_source_async(&cx)).unwrap();
         assert_eq!(frame.source(), expected);
         assert!(matches!(frame.message(), JsonRpcMessage::Response(_)));
+    }
+
+    #[test]
+    fn admitted_frames_preserve_both_directions_and_exact_byte_limits() {
+        let cx = Cx::for_testing();
+        let body = r#"{ "z":1.20e+4, "a":"\u0061" }"#;
+        let request = format!(r#"{{"jsonrpc":"2.0","method":"echo","id":7,"params":{body}}}"#);
+        let reply = format!(r#"{{"jsonrpc":"2.0","id":7,"result":{body}}}"#);
+        let (mut client, mut server) = MemoryTransportBuilder::new()
+            .max_message_size(request.len())
+            .build();
+
+        // One more byte of legal whitespace changes no typed fields. The
+        // original document must still fit the destination's smaller limit.
+        let larger = ReceivedTransportFrame::admit(format!(" {request}").into_bytes()).unwrap();
+        assert!(matches!(
+            ready(client.reserve_send_async(&cx))
+                .unwrap()
+                .send_frame(larger),
+            Err(TransportError::Codec(crate::CodecError::MessageTooLarge(n)))
+                if n == request.len() + 1
+        ));
+        assert_eq!(server.receiver.len(), 0);
+        let frame = ReceivedTransportFrame::admit(request.as_bytes()).unwrap();
+        ready(client.reserve_send_async(&cx))
+            .unwrap()
+            .send_frame(frame)
+            .unwrap();
+        let received = ready(server.recv_with_source_async(&cx)).unwrap();
+        assert_eq!(received.source(), request.as_bytes());
+        assert_eq!(received.raw_params(), Some(body));
+
+        let (_rx, mut tx) = server.into_split();
+        let frame = ReceivedTransportFrame::admit(reply.as_bytes()).unwrap();
+        ready(tx.reserve_send_async(&cx))
+            .unwrap()
+            .send_frame(frame)
+            .unwrap();
+        let received = client.recv_with_source(&cx).unwrap();
+        assert_eq!(received.source(), reply.as_bytes());
+        assert_eq!(received.raw_result(), Some(body));
+    }
+
+    #[test]
+    fn admitted_frame_reservation_respects_cancellation_and_peer_loss() {
+        let (mut client, mut server) = create_memory_transport_pair_with_capacity(1);
+        let source = br#"{"jsonrpc":"2.0","id":7,"result":null}"#;
+        let frame = || ReceivedTransportFrame::admit(source.as_slice()).unwrap();
+        let cx = Cx::for_testing();
+        let cancelled = Cx::for_testing();
+        let permit = ready(client.reserve_send_async(&cancelled)).unwrap();
+        cancelled.set_cancel_requested(true);
+        permit.send_frame(frame()).unwrap();
+        assert_eq!(
+            ready(server.recv_with_source_async(&cx))
+                .unwrap()
+                .raw_result(),
+            Some("null")
+        );
+        assert!(matches!(
+            ready(client.reserve_send_async(&cancelled)),
+            Err(TransportError::Cancelled)
+        ));
+        assert_eq!(server.receiver.len(), 0);
+        let permit = ready(client.reserve_send_async(&cx)).unwrap();
+        server.close(&cx).unwrap();
+        assert!(matches!(
+            permit.send_frame(frame()),
+            Err(TransportError::Closed)
+        ));
+        assert!(client.is_closed());
     }
 
     #[test]

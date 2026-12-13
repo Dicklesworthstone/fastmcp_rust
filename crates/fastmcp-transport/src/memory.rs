@@ -237,10 +237,9 @@ fn close_memory_receiver(
 
 /// One bounded memory queue entry with the source committed by its sender.
 ///
-/// Memory endpoints do not accept raw wire input, so this source is the
-/// canonical bounded encoding that the sender committed from its typed value.
-/// The receiver derives its typed message from this one source document, so a
-/// later serialization cannot fabricate a distinct final result source.
+/// A typed send commits the bounded encoding of its message. Forwarding an
+/// admitted frame commits its original document instead. The receiver derives
+/// the message and exact body token from the same immutable bytes in both cases.
 struct MemoryQueuedMessage {
     source: Box<[u8]>,
 }
@@ -605,7 +604,7 @@ impl MemoryTransportBuilder {
         self
     }
 
-    /// Sets the maximum serialized bytes admitted for one typed message.
+    /// Sets the maximum document bytes for a typed message or forwarded frame.
     #[must_use]
     pub fn max_message_size(mut self, max_message_size: usize) -> Self {
         self.max_message_size = max_message_size;
